@@ -27,6 +27,7 @@ index for the `docs/` tree.
 | `docs/operator-observability.md` | Observability surface: logging pipeline, structured trace vars, crashdump workflow, cluster health probes. |
 | `docs/mix-release-guide.md` | Running a `mix release` bundle on DREAM: what works, what needs workarounds, rolling-restart procedure (hot upgrade is not yet implemented). |
 | `docs/perf-posture.md` | Performance posture: what DREAM measures, known gaps vs C BEAM, the v0.6 perf bar. |
+| `docs/profilers-guide.md` | Per-profiler migration guide: status (Works / Partial / Blocked), substrate dependencies, and workarounds. Covers `mix profile.cprof`, `tprof`, `fprof`, `eprof`, `:fprof.apply/3`, `:eprof.start_profiling/1`, `recon_trace:calls/2`. |
 
 ---
 
