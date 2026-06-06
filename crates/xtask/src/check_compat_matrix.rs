@@ -1,0 +1,1273 @@
+//! `cargo xtask check-compat-matrix` -- cross-check the compat matrix doc
+//! against the BIF inventory.
+//!
+//! ## What this checks
+//!
+//! The compat matrix (`docs/beam-compat-matrix.md`) documents per-module
+//! coverage status for operators deploying DREAM.  When BIFs land or get
+//! removed, the matrix can drift without anyone noticing -- a module gets
+//! native BIFs but still shows "auto-loaded", or a module ships BIFs with no
+//! matrix entry at all.
+//!
+//! Three checks are run:
+//!
+//! 1. **Missing matrix rows** -- a module has at least one registered BIF in
+//!    the workspace source (or an interp dispatch intercept) but the compat
+//!    matrix has no row for it.
+//!
+//! 2. **Stale matrix rows** -- a matrix row with a `partial` or `faithful`
+//!    status implies native BIFs are present, but the BIF inventory has none
+//!    and the interp does not intercept it.
+//!
+//! 3. **Status mismatch** -- a matrix row says `auto-loaded` or
+//!    `unimplemented` (i.e., "no native implementation at all") but the BIF
+//!    inventory or interp dispatch has one or more entries for that module.
+//!    Note: `stubbed` + native BIFs is acceptable (the BIFs are the stubs).
+//!
+//! ## BIF inventory sources
+//!
+//! Two sources contribute to the per-module implementation set:
+//!
+//! 1. **BIF registry source scan** -- workspace `.rs` files are scanned for
+//!    `module = "…"` patterns in `#[bif(…)]` annotations and static
+//!    `BifEntry` struct-literal blocks.
+//!
+//! 2. **Interp dispatch intercepts** -- `dreamvm-interp/src/lib.rs` is
+//!    scanned (using the same parser as `check-bif-duplicates`) for hard-coded
+//!    intercept functions (`dispatch_erlang_runtime_bif`,
+//!    `dispatch_erts_internal_bif`, `try_intercept_*`).  Modules handled
+//!    exclusively via interp dispatch (e.g. `application`, `code`, `pg`) have
+//!    no BIF-registry entries but are still "natively implemented."
+//!
+//! ## Internal-module exclusions
+//!
+//! Several modules in the BIF inventory are DREAM-internal infrastructure and
+//! are not operator-facing BEAM modules.  They are excluded from the "missing
+//! matrix entry" check:
+//!
+//! - `dream_internal` -- DREAM logging plumbing, not a real OTP module.
+//! - `erts_internal`  -- OTP-internal BIF surface; routes `atomics:*` and
+//!   other VM-primitive calls through thin wrappers.
+//! - `erts_debug`     -- OTP debug/introspection; not a supported public API.
+//!
+//! ## Output
+//!
+//! On success: a one-line summary.
+//! On failure: one line per finding in the form
+//! `docs/beam-compat-matrix.md:LINE: <TYPE> -- <detail>`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::check_bif_duplicates::extract_interp_intercept_mfas;
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Entry point for `cargo xtask check-compat-matrix`.
+pub fn cmd_check_compat_matrix() -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+    let matrix_path = workspace_root.join("docs").join("beam-compat-matrix.md");
+
+    if !matrix_path.exists() {
+        return Err(format!(
+            "compat matrix not found at {}",
+            matrix_path.display()
+        ));
+    }
+
+    let matrix_source = std::fs::read_to_string(&matrix_path)
+        .map_err(|e| format!("could not read {}: {e}", matrix_path.display()))?;
+
+    // Parse the matrix: module -> (line number, status category).
+    let matrix_modules = parse_matrix_modules(&matrix_source);
+
+    // Build the BIF inventory: set of module names that have at least one
+    // registered BIF in the workspace source.
+    let bif_modules = collect_bif_modules(&workspace_root)?;
+
+    // Build the interp-dispatch module set: modules handled by hard-coded
+    // intercepts in dreamvm-interp (not in BIF registry).
+    let interp_modules = collect_interp_modules(&workspace_root)?;
+
+    // Union of BIF registry and interp dispatch.
+    let mut impl_modules: HashSet<String> = bif_modules.clone();
+    impl_modules.extend(interp_modules);
+
+    // Run all three checks.
+    let mut findings: Vec<String> = Vec::new();
+    let rel_matrix = matrix_path
+        .strip_prefix(&workspace_root)
+        .unwrap_or(&matrix_path)
+        .display()
+        .to_string();
+
+    check_missing_matrix_rows(
+        &impl_modules,
+        &matrix_modules,
+        &rel_matrix,
+        &mut findings,
+    );
+    check_stale_matrix_rows(
+        &matrix_modules,
+        &impl_modules,
+        &rel_matrix,
+        &mut findings,
+    );
+    check_status_mismatch(
+        &matrix_modules,
+        &impl_modules,
+        &rel_matrix,
+        &mut findings,
+    );
+
+    if findings.is_empty() {
+        eprintln!(
+            "check-compat-matrix: ok ({} matrix modules, {} impl modules (bif+interp); no drift)",
+            matrix_modules.len(),
+            impl_modules.len(),
+        );
+        Ok(())
+    } else {
+        for f in &findings {
+            eprintln!("{f}");
+        }
+        Err(format!(
+            "{} compat-matrix finding(s) -- update docs/beam-compat-matrix.md",
+            findings.len()
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status classification
+// ---------------------------------------------------------------------------
+
+/// Broad coverage category parsed from the status column of a matrix row.
+///
+/// The status column uses informal English (e.g. "partial/faithful",
+/// "faithful (via auto-load + AC intercept)"), so we classify by prefix
+/// substring match after lower-casing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatrixStatus {
+    /// `partial` or `faithful` -- implies at least some native implementation
+    /// present (BIFs or interp dispatch).
+    HasImpl,
+    /// `stubbed` -- intercepted by the VM dispatch loop as no-ops or
+    /// synthetics.  BIFs and interp intercepts can both be stubs; this is a
+    /// valid status alongside a BIF inventory entry.
+    Stubbed,
+    /// `auto-loaded` -- no native implementation; loads real OTP `.beam`.
+    AutoLoaded,
+    /// `unimplemented` -- no native implementation, not auto-loaded.
+    Unimplemented,
+}
+
+impl MatrixStatus {
+    /// Return true if the status *claims* some native implementation (BIFs or
+    /// interp dispatch).
+    pub(crate) fn claims_native_impl(self) -> bool {
+        matches!(self, MatrixStatus::HasImpl | MatrixStatus::Stubbed)
+    }
+
+    /// Return true if the status *claims* no native implementation at all.
+    ///
+    /// `stubbed` is NOT included: stubs can be implemented as native BIFs
+    /// or interp intercepts, so `stubbed` + BIFs is correct, not a mismatch.
+    pub(crate) fn claims_no_native_impl(self) -> bool {
+        matches!(self, MatrixStatus::AutoLoaded | MatrixStatus::Unimplemented)
+    }
+}
+
+/// Parse the raw status cell text into a [`MatrixStatus`].
+pub(crate) fn classify_status(raw: &str) -> MatrixStatus {
+    let lower = raw.to_lowercase();
+    if lower.contains("unimplemented") {
+        MatrixStatus::Unimplemented
+    } else if lower.contains("auto-loaded") || lower.contains("auto loaded") {
+        MatrixStatus::AutoLoaded
+    } else if lower.contains("stubbed") {
+        MatrixStatus::Stubbed
+    } else {
+        // "partial", "faithful", or any combination thereof.
+        MatrixStatus::HasImpl
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matrix parser
+// ---------------------------------------------------------------------------
+
+/// A parsed row from the compat matrix stdlib-modules table.
+#[derive(Debug, Clone)]
+pub(crate) struct MatrixRow {
+    /// 1-based line number in the markdown file.
+    pub line: usize,
+    /// Erlang module name (without backticks).
+    pub module: String,
+    /// Classified status.
+    pub status: MatrixStatus,
+    /// Raw status cell text, for diagnostics.
+    pub raw_status: String,
+}
+
+/// Parse all stdlib-module table rows from the compat matrix markdown source.
+///
+/// Extracts rows of the form `| \`module\` | status | … |`.
+/// The Phoenix-stack table (rows like `| ETS for PubSub routing tables | … |`)
+/// uses requirement descriptions, not module names; those rows are skipped
+/// because the module name pattern requires the first cell to be a backtick-
+/// quoted identifier matching `[a-z_][a-z0-9_]*`.
+///
+/// Returns a map from module name to the first matching row (duplicates in the
+/// doc are intentional only in the Phoenix-stack table, which is filtered).
+pub(crate) fn parse_matrix_modules(source: &str) -> HashMap<String, MatrixRow> {
+    let mut result = HashMap::new();
+
+    for (idx, line) in source.lines().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = line.trim();
+
+        // Table rows start with `|`.
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+
+        // Split on `|` and take the first two non-empty cells.
+        let cells: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        // cells[0] is empty (before the leading `|`), cells[1] is module cell,
+        // cells[2] is status cell.
+        if cells.len() < 4 {
+            continue;
+        }
+        let module_cell = cells[1].trim();
+        let status_cell = cells[2].trim();
+
+        // Module cell must be `name` (backtick-quoted lowercase identifier).
+        if !module_cell.starts_with('`') || !module_cell.ends_with('`') {
+            continue;
+        }
+        let module_name = &module_cell[1..module_cell.len() - 1];
+        // Validate: must be a valid Erlang module atom (lowercase, underscores, digits).
+        if !is_erlang_module_name(module_name) {
+            continue;
+        }
+
+        // Skip header/separator rows (status cell is `---` etc.).
+        if status_cell.starts_with("---") || status_cell == "Status" {
+            continue;
+        }
+
+        let status = classify_status(status_cell);
+        result.entry(module_name.to_string()).or_insert(MatrixRow {
+            line: lineno,
+            module: module_name.to_string(),
+            status,
+            raw_status: status_cell.to_string(),
+        });
+    }
+
+    result
+}
+
+/// Return true if `s` looks like a valid Erlang module name atom:
+/// starts with a lowercase ASCII letter or underscore, remainder is
+/// lowercase ASCII letters, digits, or underscores.
+fn is_erlang_module_name(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut chars = s.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_lowercase() && first != '_' {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+// ---------------------------------------------------------------------------
+// BIF inventory builder
+// ---------------------------------------------------------------------------
+
+/// Modules excluded from the "missing matrix entry" check.
+///
+/// These are DREAM-internal or OTP-internal infrastructure modules that are
+/// not part of the operator-facing BEAM compatibility surface:
+///
+/// - `dream_internal`: DREAM-private logging / event plumbing.
+/// - `erts_internal`: OTP-internal BIF surface; routes `atomics:*` and other
+///   VM-primitive calls through thin wrappers; `erts_internal` itself is not
+///   a documented public OTP API.
+/// - `erts_debug`: OTP debug/introspection utilities; not a supported public
+///   API for application code.
+const INTERNAL_MODULES: &[&str] = &["dream_internal", "erts_internal", "erts_debug"];
+
+/// Scan workspace source files and return the set of module names that have
+/// at least one registered BIF.
+///
+/// Two forms are recognized:
+///
+/// 1. `#[bif(… module = "name" …)]` annotation (inventory-based BIFs).
+/// 2. Struct-literal `module: "name",` inside static `BIF_REGISTRY` slices.
+///
+/// Test directories (`/tests/`), inline test modules (`#[cfg(test)] mod
+/// tests`), the proc-macro crate (`dreamvm-bif-macro`), the xtask crate, and
+/// benchmark directories (`/benches/`) are skipped.
+pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
+    let crates_dir = workspace_root.join("crates");
+
+    // Use rg to find all .rs files that contain `module = "` or `module: "`.
+    let output = Command::new("rg")
+        .args([
+            "--files-with-matches",
+            r#"module\s*[=:]\s*""#,
+            crates_dir.to_str().unwrap_or("."),
+            "--glob",
+            "*.rs",
+        ])
+        .output()
+        .map_err(|e| {
+            format!(
+                "could not spawn rg -- is ripgrep installed? (error: {e}). \
+                 check-compat-matrix requires rg on PATH."
+            )
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut modules = HashSet::new();
+
+    for file_path_str in stdout.lines() {
+        if file_path_str.is_empty() {
+            continue;
+        }
+        let file_path = PathBuf::from(file_path_str);
+
+        // Skip excluded paths.
+        if should_skip_path(&file_path) {
+            continue;
+        }
+
+        let source = std::fs::read_to_string(&file_path)
+            .map_err(|e| format!("could not read {}: {e}", file_path.display()))?;
+
+        for module in extract_bif_modules_from_source(&source) {
+            modules.insert(module);
+        }
+    }
+
+    Ok(modules)
+}
+
+/// Scan `dreamvm-interp/src/lib.rs` and return the set of module names whose
+/// functions are intercepted by the hard-coded dispatch functions.
+///
+/// This covers modules like `code`, `net_kernel`, and `init` that have no
+/// BIF-registry entries but are handled natively by the interp intercepts
+/// (`dispatch_erlang_runtime_bif`, `dispatch_erts_internal_bif`, or the
+/// `try_intercept_*` functions).
+///
+/// Two strategies are combined:
+///
+/// 1. `extract_interp_intercept_mfas` (from `check_bif_duplicates`) -- parses
+///    match arms in `dispatch_erlang_runtime_bif` and
+///    `dispatch_erts_internal_bif`.  Yields module names `erlang` and
+///    `erts_internal`.
+///
+/// 2. Module-name guard scan -- scans for `module_name != "X"` or
+///    `module_name == "X"` guard patterns that appear at the top of
+///    `try_intercept_*` functions.  These guards are the reliable indicator
+///    that module `"X"` is intercepted.
+fn collect_interp_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
+    let interp_lib = workspace_root
+        .join("crates")
+        .join("dreamvm-interp")
+        .join("src")
+        .join("lib.rs");
+
+    if !interp_lib.exists() {
+        // Not an error -- the interp crate may be absent in minimal test setups.
+        return Ok(HashSet::new());
+    }
+
+    let source = std::fs::read_to_string(&interp_lib)
+        .map_err(|e| format!("could not read {}: {e}", interp_lib.display()))?;
+
+    // Strategy 1: MFA match-arm parser (covers erlang + erts_internal).
+    let mfas = extract_interp_intercept_mfas(&source);
+    let mut modules: HashSet<String> = mfas.into_iter().map(|(m, _, _)| m).collect();
+
+    // Strategy 2: module-name guard scan.
+    modules.extend(extract_interp_module_guards(&source));
+
+    Ok(modules)
+}
+
+/// Scan the interp source for `module_name != "X"` and `module_name == "X"`
+/// guard patterns that appear inside `try_intercept_*` function bodies.
+///
+/// These guards are how each `try_intercept_*` function identifies its target
+/// module (the function returns `None` immediately when the guard fails).
+/// Extracting them gives a reliable list of modules that are intercepted.
+///
+/// Only module names matching the Erlang atom pattern are returned.
+pub(crate) fn extract_interp_module_guards(source: &str) -> Vec<String> {
+    let mut result = Vec::new();
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+        // Skip comments.
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        // Look for `module_name != "X"` or `module_name == "X"`.
+        for op in &[r#"module_name != ""#, r#"module_name == ""#] {
+            if let Some(rest) = trimmed.find(op).map(|pos| &trimmed[pos + op.len()..]) {
+                if let Some(end) = rest.find('"') {
+                    let name = &rest[..end];
+                    if is_erlang_module_name(name) {
+                        result.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    result.sort();
+    result.dedup();
+    result
+}
+
+/// Return true if the file path should be skipped (test dirs, macro crate,
+/// xtask, benches, test helper crates).
+fn should_skip_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == "tests"
+            || s == "benches"
+            || s == "dreamvm-bif-macro"
+            || s == "xtask"
+            || s == "dreamvm-test-harness"
+            || s == "dreamvm-test-fixtures"
+            || s == "dreamvm-acceptance"
+    })
+}
+
+/// Extract all BIF module names from a single source file's text.
+///
+/// Recognizes two patterns (both may appear in BIF crates):
+///
+/// 1. `#[bif(` annotation block containing `module = "name"`.
+/// 2. `module: "name",` struct field literal in `BIF_REGISTRY` slices.
+///
+/// Lines inside `#[cfg(test)]` blocks (inline `mod tests { … }` sections in
+/// production source files) are skipped; only top-level BIF registrations
+/// count.
+///
+/// Comment lines and `#[cfg(test)]` test module blocks are skipped.
+/// Only module names matching the Erlang atom pattern
+/// (`[a-z_][a-z0-9_]*`) are returned; string literals that look like
+/// function/variable names or test scaffolding are discarded.
+pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+
+    // Track nesting depth inside `#[cfg(test)]` + `mod tests {` blocks so we
+    // skip test scaffolding in production source files.
+    let mut test_block_depth: u32 = 0;
+    let mut entering_test_block = false;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+
+        // Detect `#[cfg(test)]` annotation.
+        if trimmed == "#[cfg(test)]" {
+            entering_test_block = true;
+            i += 1;
+            continue;
+        }
+
+        // Detect the `mod tests {` that follows `#[cfg(test)]`.
+        if entering_test_block {
+            if trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+                test_block_depth += 1;
+            }
+            entering_test_block = false;
+            i += 1;
+            continue;
+        }
+
+        // Track brace depth while inside a test block.
+        if test_block_depth > 0 {
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => test_block_depth += 1,
+                    '}' => {
+                        if test_block_depth > 0 {
+                            test_block_depth -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Skip comment lines.
+        if trimmed.starts_with("//") {
+            i += 1;
+            continue;
+        }
+
+        // Pattern 1: #[bif(…)] annotation block.
+        if trimmed.starts_with("#[bif(") || trimmed.starts_with("#[dreamvm_bif_macro::bif(") {
+            // Collect the full attribute block (may span multiple lines).
+            let mut block = trimmed.to_string();
+            let mut j = i + 1;
+            if !is_attr_block_closed(trimmed) {
+                while j < lines.len() {
+                    let next = lines[j].trim();
+                    block.push(' ');
+                    block.push_str(next);
+                    j += 1;
+                    if is_attr_block_closed(next) {
+                        break;
+                    }
+                }
+            }
+            i = j;
+
+            if let Some(m) = extract_module_from_bif_attr(&block) {
+                if is_erlang_module_name(&m) {
+                    result.push(m);
+                }
+            }
+            continue;
+        }
+
+        // Pattern 2: struct field `module: "name",` in BifEntry / BIF_REGISTRY.
+        if let Some(m) = extract_module_from_struct_field(trimmed) {
+            if is_erlang_module_name(&m) {
+                result.push(m);
+            }
+        }
+
+        i += 1;
+    }
+
+    result.sort();
+    result.dedup();
+    result
+}
+
+/// Return true if the attribute block string contains the closing `)]`.
+fn is_attr_block_closed(s: &str) -> bool {
+    s.contains(")]")
+}
+
+/// Extract `module = "name"` from a flattened `#[bif(…)]` attribute block.
+fn extract_module_from_bif_attr(block: &str) -> Option<String> {
+    // Find `module = "` in the block.
+    let needle = "module = \"";
+    let start = block.find(needle)? + needle.len();
+    let rest = &block[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Extract `module: "name"` from a struct-literal field line.
+///
+/// Matches lines of the form (with optional whitespace):
+/// `module: "name",`
+/// as found in static `BIF_REGISTRY: &[BifEntry] = &[…]` slices.
+fn extract_module_from_struct_field(line: &str) -> Option<String> {
+    // Must contain `module:` followed by a string literal.
+    let needle = "module:";
+    let start = line.find(needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+/// Check 1: modules in the implementation set (BIF + interp) that have no
+/// entry in the matrix.
+///
+/// Internal-only modules are excluded (see [`INTERNAL_MODULES`]).
+fn check_missing_matrix_rows(
+    impl_modules: &HashSet<String>,
+    matrix_modules: &HashMap<String, MatrixRow>,
+    matrix_rel_path: &str,
+    findings: &mut Vec<String>,
+) {
+    let internal: HashSet<&str> = INTERNAL_MODULES.iter().copied().collect();
+
+    let mut missing: Vec<String> = impl_modules
+        .iter()
+        .filter(|m| !matrix_modules.contains_key(m.as_str()))
+        .filter(|m| !internal.contains(m.as_str()))
+        .cloned()
+        .collect();
+    missing.sort();
+
+    for module in missing {
+        findings.push(format!(
+            "{matrix_rel_path}: MISSING -- {module} has registered BIFs or \
+             interp-dispatch intercepts in the workspace but has no entry in \
+             the compat matrix"
+        ));
+    }
+}
+
+/// Check 2: matrix rows that claim native implementation (`partial`/`faithful`)
+/// but the implementation set has nothing for that module.
+///
+/// This catches stale rows that were not updated when a crate's BIFs were
+/// removed or reorganised under a different module name.
+fn check_stale_matrix_rows(
+    matrix_modules: &HashMap<String, MatrixRow>,
+    impl_modules: &HashSet<String>,
+    matrix_rel_path: &str,
+    findings: &mut Vec<String>,
+) {
+    let mut stale: Vec<&MatrixRow> = matrix_modules
+        .values()
+        .filter(|row| {
+            row.status.claims_native_impl() && !impl_modules.contains(&row.module)
+        })
+        .collect();
+    stale.sort_by_key(|r| r.line);
+
+    for row in stale {
+        findings.push(format!(
+            "{matrix_rel_path}:{}: STALE -- {} has status `{}` (implies native \
+             implementation) but neither the BIF inventory nor the interp dispatch \
+             has any entry for this module",
+            row.line, row.module, row.raw_status
+        ));
+    }
+}
+
+/// Check 3: matrix rows that say "no native implementation at all" (`auto-loaded`
+/// or `unimplemented`) but the implementation set has entries for that module.
+///
+/// `stubbed` is intentionally excluded from this check: a module's BIFs can
+/// themselves be stubs (synthetic no-ops or synthetic returns), so
+/// `stubbed` + BIFs is correct, not a mismatch.
+fn check_status_mismatch(
+    matrix_modules: &HashMap<String, MatrixRow>,
+    impl_modules: &HashSet<String>,
+    matrix_rel_path: &str,
+    findings: &mut Vec<String>,
+) {
+    let mut mismatches: Vec<&MatrixRow> = matrix_modules
+        .values()
+        .filter(|row| {
+            row.status.claims_no_native_impl() && impl_modules.contains(&row.module)
+        })
+        .collect();
+    mismatches.sort_by_key(|r| r.line);
+
+    for row in mismatches {
+        findings.push(format!(
+            "{matrix_rel_path}:{}: STATUS-MISMATCH -- {} has status `{}` (implies \
+             no native implementation) but the BIF inventory or interp dispatch has \
+             entries for this module; update the status to `partial`, `faithful`, \
+             or `stubbed`",
+            row.line, row.module, row.raw_status
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace root helper
+// ---------------------------------------------------------------------------
+
+fn workspace_root() -> Result<PathBuf, String> {
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    xtask_dir
+        .ancestors()
+        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
+        .ok_or_else(|| {
+            "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })
+        .map(|p| p.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // classify_status
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classify_faithful_is_has_impl() {
+        assert_eq!(classify_status("faithful"), MatrixStatus::HasImpl);
+    }
+
+    #[test]
+    fn classify_partial_is_has_impl() {
+        assert_eq!(classify_status("partial"), MatrixStatus::HasImpl);
+    }
+
+    #[test]
+    fn classify_partial_faithful_combo() {
+        assert_eq!(
+            classify_status("partial/faithful"),
+            MatrixStatus::HasImpl
+        );
+    }
+
+    #[test]
+    fn classify_auto_loaded() {
+        assert_eq!(classify_status("auto-loaded"), MatrixStatus::AutoLoaded);
+    }
+
+    #[test]
+    fn classify_stubbed() {
+        assert_eq!(classify_status("stubbed"), MatrixStatus::Stubbed);
+    }
+
+    #[test]
+    fn classify_unimplemented() {
+        assert_eq!(
+            classify_status("unimplemented"),
+            MatrixStatus::Unimplemented
+        );
+    }
+
+    #[test]
+    fn classify_faithful_with_parens() {
+        // e.g. "faithful (via auto-load + AC intercept)"
+        assert_eq!(
+            classify_status("faithful (via auto-load + AC intercept)"),
+            MatrixStatus::HasImpl
+        );
+    }
+
+    #[test]
+    fn classify_partial_faithful_for_phoenix_path() {
+        assert_eq!(
+            classify_status("partial (faithful for Phoenix path)"),
+            MatrixStatus::HasImpl
+        );
+    }
+
+    #[test]
+    fn stubbed_does_not_claim_no_native_impl() {
+        // Stubs can be implemented as BIFs; stubbed + BIFs is acceptable.
+        assert!(!MatrixStatus::Stubbed.claims_no_native_impl());
+    }
+
+    // -----------------------------------------------------------------------
+    // parse_matrix_modules
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_simple_table() {
+        let src = "\
+## Test
+| Module | Status | Notes |
+| ------ | ------ | ----- |
+| `erlang` | partial | some notes |
+| `lists` | faithful | list BIFs |
+| `string` | auto-loaded | no native BIFs |
+";
+        let modules = parse_matrix_modules(src);
+        assert_eq!(modules.len(), 3);
+
+        let erlang = modules.get("erlang").expect("erlang row");
+        assert_eq!(erlang.status, MatrixStatus::HasImpl);
+        assert_eq!(erlang.raw_status, "partial");
+
+        let lists = modules.get("lists").expect("lists row");
+        assert_eq!(lists.status, MatrixStatus::HasImpl);
+
+        let string = modules.get("string").expect("string row");
+        assert_eq!(string.status, MatrixStatus::AutoLoaded);
+    }
+
+    #[test]
+    fn parse_skips_non_module_cells() {
+        // Phoenix-stack table rows use description strings, not module names.
+        let src = "\
+| ETS for PubSub routing tables | faithful | evidence |
+| `gen_tcp` for Bandit listener | faithful | evidence |
+| `ssl` TLS listener (Bandit) | faithful | evidence |
+| `gen_tcp` | faithful | actual module row |
+";
+        let modules = parse_matrix_modules(src);
+        // Only the last row has a valid module-name cell.
+        assert!(modules.contains_key("gen_tcp"), "gen_tcp should be found");
+        // Description-style rows should not be parsed as modules.
+        assert_eq!(modules.len(), 1, "only one valid module row");
+    }
+
+    #[test]
+    fn parse_line_numbers_are_one_based() {
+        let src = "| `erlang` | partial | notes |\n";
+        let modules = parse_matrix_modules(src);
+        let row = modules.get("erlang").expect("erlang row");
+        assert_eq!(row.line, 1);
+    }
+
+    #[test]
+    fn parse_deduplicates_first_occurrence() {
+        let src = "\
+| `lists` | faithful | first |
+| `lists` | auto-loaded | second (should be ignored) |
+";
+        let modules = parse_matrix_modules(src);
+        assert_eq!(modules.len(), 1);
+        let row = modules.get("lists").expect("lists row");
+        assert_eq!(row.status, MatrixStatus::HasImpl);
+        assert_eq!(row.raw_status, "faithful");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_bif_modules_from_source
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn extract_bif_annotation_single_line() {
+        let src = r#"
+#[dreamvm_bif_macro::bif(module = "math", name = "sin", arity = 1, cost = 1)]
+fn bif_sin(arg: Term) -> Result<Term, Exception> { todo!() }
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["math"]);
+    }
+
+    #[test]
+    fn extract_bif_annotation_multi_line() {
+        let src = r#"
+#[bif(
+    module = "counters",
+    name = "new",
+    arity = 2,
+    cost = 1,
+)]
+fn bif_counters_new(a: Term, b: Term) -> Result<Term, Exception> { todo!() }
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["counters"]);
+    }
+
+    #[test]
+    fn extract_struct_field_module() {
+        let src = r#"
+pub static BIF_REGISTRY: &[BifEntry] = &[
+    BifEntry {
+        module: "asn1rt_nif",
+        function: "encode_per_complete",
+        arity: 1,
+        cost: 10,
+        func: encode_per_complete_shim,
+    },
+];
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["asn1rt_nif"]);
+    }
+
+    #[test]
+    fn extract_skips_comment_lines() {
+        let src = r#"
+// module: "this_is_a_comment",
+// #[bif(module = "comment_module", name = "foo", arity = 0, cost = 1)]
+#[bif(module = "real_module", name = "bar", arity = 0, cost = 1)]
+fn bif_bar() -> Result<Term, Exception> { todo!() }
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["real_module"]);
+    }
+
+    #[test]
+    fn extract_deduplicates_module_names() {
+        let src = r#"
+#[bif(module = "lists", name = "reverse", arity = 1, cost = 1)]
+fn bif_rev(_a: Term) -> Result<Term, Exception> { todo!() }
+
+#[bif(module = "lists", name = "flatten", arity = 1, cost = 1)]
+fn bif_flat(_a: Term) -> Result<Term, Exception> { todo!() }
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["lists"]);
+    }
+
+    #[test]
+    fn extract_ignores_non_module_string_fields() {
+        // Struct fields named `function:` and `arity:` must not be confused
+        // with `module:`.
+        let src = r#"
+BifEntry {
+    module: "ssl",
+    function: "listen",
+    arity: 2,
+}
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["ssl"]);
+    }
+
+    #[test]
+    fn extract_skips_cfg_test_inline_mod() {
+        // Inline `#[cfg(test)] mod tests { ... }` blocks in production files
+        // often contain test fixtures with scaffold module names like "mymod",
+        // "my_mod", "ti3_mod".  These must not appear in the BIF inventory.
+        let src = r#"
+// Production BIF.
+#[bif(module = "real_module", name = "foo", arity = 0, cost = 1)]
+fn bif_foo() -> Result<Term, Exception> { todo!() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn some_test() {
+        let x = BifEntry {
+            module: "mymod",
+            function: "bar",
+            arity: 0,
+        };
+        assert_eq!(x.module, "mymod");
+    }
+}
+"#;
+        let modules = extract_bif_modules_from_source(src);
+        assert_eq!(modules, vec!["real_module"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // check_missing_matrix_rows
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn missing_row_reported() {
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("zlib".to_string());
+
+        let matrix_modules: HashMap<String, MatrixRow> = HashMap::new();
+
+        let mut findings = Vec::new();
+        check_missing_matrix_rows(
+            &impl_modules,
+            &matrix_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("MISSING"));
+        assert!(findings[0].contains("zlib"));
+    }
+
+    #[test]
+    fn internal_modules_not_flagged_as_missing() {
+        let mut impl_modules = HashSet::new();
+        for m in INTERNAL_MODULES {
+            impl_modules.insert(m.to_string());
+        }
+
+        let matrix_modules: HashMap<String, MatrixRow> = HashMap::new();
+
+        let mut findings = Vec::new();
+        check_missing_matrix_rows(
+            &impl_modules,
+            &matrix_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert!(
+            findings.is_empty(),
+            "internal modules must not generate MISSING findings"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // check_stale_matrix_rows
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn stale_row_reported_when_no_impl() {
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "phantom".to_string(),
+            MatrixRow {
+                line: 10,
+                module: "phantom".to_string(),
+                status: MatrixStatus::HasImpl,
+                raw_status: "faithful".to_string(),
+            },
+        );
+
+        let impl_modules: HashSet<String> = HashSet::new();
+
+        let mut findings = Vec::new();
+        check_stale_matrix_rows(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("STALE"));
+        assert!(findings[0].contains("phantom"));
+        assert!(findings[0].contains(":10:"));
+    }
+
+    #[test]
+    fn auto_loaded_row_not_stale_when_no_impl() {
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "string".to_string(),
+            MatrixRow {
+                line: 5,
+                module: "string".to_string(),
+                status: MatrixStatus::AutoLoaded,
+                raw_status: "auto-loaded".to_string(),
+            },
+        );
+
+        let impl_modules: HashSet<String> = HashSet::new();
+
+        let mut findings = Vec::new();
+        check_stale_matrix_rows(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert!(findings.is_empty(), "auto-loaded rows with no impl are fine");
+    }
+
+    // -----------------------------------------------------------------------
+    // check_status_mismatch
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn status_mismatch_auto_loaded_with_bifs() {
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "rand".to_string(),
+            MatrixRow {
+                line: 116,
+                module: "rand".to_string(),
+                status: MatrixStatus::AutoLoaded,
+                raw_status: "auto-loaded".to_string(),
+            },
+        );
+
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("rand".to_string());
+
+        let mut findings = Vec::new();
+        check_status_mismatch(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("STATUS-MISMATCH"));
+        assert!(findings[0].contains("rand"));
+        assert!(findings[0].contains(":116:"));
+    }
+
+    #[test]
+    fn status_mismatch_unimplemented_with_bifs() {
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "public_key".to_string(),
+            MatrixRow {
+                line: 99,
+                module: "public_key".to_string(),
+                status: MatrixStatus::Unimplemented,
+                raw_status: "unimplemented".to_string(),
+            },
+        );
+
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("public_key".to_string());
+
+        let mut findings = Vec::new();
+        check_status_mismatch(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("STATUS-MISMATCH"));
+        assert!(findings[0].contains("public_key"));
+    }
+
+    #[test]
+    fn no_mismatch_for_stubbed_with_bifs() {
+        // `stubbed` + BIFs is acceptable: the BIFs implement the stubs.
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "prim_tty".to_string(),
+            MatrixRow {
+                line: 78,
+                module: "prim_tty".to_string(),
+                status: MatrixStatus::Stubbed,
+                raw_status: "stubbed".to_string(),
+            },
+        );
+
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("prim_tty".to_string());
+
+        let mut findings = Vec::new();
+        check_status_mismatch(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert!(
+            findings.is_empty(),
+            "stubbed + BIFs must not generate a STATUS-MISMATCH finding"
+        );
+    }
+
+    #[test]
+    fn no_mismatch_for_partial_with_bifs() {
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "crypto".to_string(),
+            MatrixRow {
+                line: 97,
+                module: "crypto".to_string(),
+                status: MatrixStatus::HasImpl,
+                raw_status: "partial".to_string(),
+            },
+        );
+
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("crypto".to_string());
+
+        let mut findings = Vec::new();
+        check_status_mismatch(
+            &matrix_modules,
+            &impl_modules,
+            "docs/beam-compat-matrix.md",
+            &mut findings,
+        );
+
+        assert!(findings.is_empty(), "partial+bifs is correct, no mismatch");
+    }
+
+    // -----------------------------------------------------------------------
+    // Integration: run all three checks on a mock scenario
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn integration_all_three_checks() {
+        // Scenario:
+        //   impl_modules  = {zlib, rand, crypto, dream_internal, prim_tty}
+        //   matrix_modules = {
+        //     rand -> auto-loaded,    // STATUS-MISMATCH (has impl)
+        //     crypto -> partial,      // ok
+        //     phantom -> faithful,    // STALE (no impl)
+        //     prim_tty -> stubbed,    // ok (stubbed+BIFs is fine)
+        //   }
+        //
+        // Expected findings:
+        //   MISSING: zlib (has impl, not in matrix, not internal)
+        //   STALE:   phantom (matrix says faithful, no impl)
+        //   STATUS-MISMATCH: rand (matrix says auto-loaded, has impl)
+        //
+        // dream_internal is internal -- must not appear as MISSING.
+        // prim_tty with stubbed status -- must not generate STATUS-MISMATCH.
+
+        let mut impl_modules = HashSet::new();
+        impl_modules.insert("zlib".to_string());
+        impl_modules.insert("rand".to_string());
+        impl_modules.insert("crypto".to_string());
+        impl_modules.insert("dream_internal".to_string());
+        impl_modules.insert("prim_tty".to_string());
+
+        let mut matrix_modules = HashMap::new();
+        matrix_modules.insert(
+            "rand".to_string(),
+            MatrixRow {
+                line: 116,
+                module: "rand".to_string(),
+                status: MatrixStatus::AutoLoaded,
+                raw_status: "auto-loaded".to_string(),
+            },
+        );
+        matrix_modules.insert(
+            "crypto".to_string(),
+            MatrixRow {
+                line: 97,
+                module: "crypto".to_string(),
+                status: MatrixStatus::HasImpl,
+                raw_status: "partial".to_string(),
+            },
+        );
+        matrix_modules.insert(
+            "phantom".to_string(),
+            MatrixRow {
+                line: 42,
+                module: "phantom".to_string(),
+                status: MatrixStatus::HasImpl,
+                raw_status: "faithful".to_string(),
+            },
+        );
+        matrix_modules.insert(
+            "prim_tty".to_string(),
+            MatrixRow {
+                line: 78,
+                module: "prim_tty".to_string(),
+                status: MatrixStatus::Stubbed,
+                raw_status: "stubbed".to_string(),
+            },
+        );
+
+        let path = "docs/beam-compat-matrix.md";
+        let mut findings = Vec::new();
+
+        check_missing_matrix_rows(&impl_modules, &matrix_modules, path, &mut findings);
+        check_stale_matrix_rows(&matrix_modules, &impl_modules, path, &mut findings);
+        check_status_mismatch(&matrix_modules, &impl_modules, path, &mut findings);
+
+        assert_eq!(findings.len(), 3, "expected exactly 3 findings: {findings:?}");
+
+        let missing = findings.iter().filter(|f| f.contains("MISSING")).count();
+        let stale = findings.iter().filter(|f| f.contains("STALE")).count();
+        let mismatch = findings
+            .iter()
+            .filter(|f| f.contains("STATUS-MISMATCH"))
+            .count();
+
+        assert_eq!(missing, 1, "one MISSING finding");
+        assert_eq!(stale, 1, "one STALE finding");
+        assert_eq!(mismatch, 1, "one STATUS-MISMATCH finding");
+    }
+}

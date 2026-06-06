@@ -71,6 +71,11 @@
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
+//! - `check-compat-matrix` -- cross-check `docs/beam-compat-matrix.md` against
+//!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
+//!   entry), stale rows (matrix claims native BIFs but none are registered),
+//!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
+//!   native BIFs exist). Wired into `just gate`.
 //! - `prune-worktrees`      -- remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
@@ -91,6 +96,7 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 
 mod bif_gap_sweep;
 mod check_bif_duplicates;
+mod check_compat_matrix;
 mod check_shim_callers;
 mod fixtures;
 mod install;
@@ -127,6 +133,9 @@ fn main() {
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
+        }
+        Some("check-compat-matrix") => {
+            exit_on_err(check_compat_matrix::cmd_check_compat_matrix())
         }
         Some("check-shim-callers") => {
             exit_on_err(check_shim_callers::cmd_check_shim_callers())
@@ -203,6 +212,10 @@ fn usage() {
     eprintln!(
         "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
+    );
+    eprintln!(
+        "  check-compat-matrix   cross-check docs/beam-compat-matrix.md against the BIF \
+         inventory; reports missing/stale rows and status mismatches; fast-fail gate"
     );
     eprintln!(
         "  prune-worktrees       remove stale .claude/worktrees/agent-* worktrees + \
