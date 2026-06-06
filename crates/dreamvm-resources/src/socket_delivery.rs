@@ -2,11 +2,19 @@
 //!
 //! # What this is
 //!
-//! A process-global registry that bridges socket reader tasks (which live in
-//! the socket BIF crates `dreamvm-bif-inet` / `dreamvm-bif-ssl`, where the
-//! `OwnedReadHalf` / TLS `ReadHalf` are owned) to the scheduler's mailbox
-//! delivery loop (`dreamvm-sched`). It is the socket analogue of
-//! `dreamvm_port::PortTable::drain_port_messages`.
+//! A per-VM registry (task #39e -- Phase 2) that bridges socket reader tasks
+//! (which live in the socket BIF crates `dreamvm-bif-inet` /
+//! `dreamvm-bif-ssl`, where the `OwnedReadHalf` / TLS `ReadHalf` are owned) to
+//! the scheduler's mailbox delivery loop (`dreamvm-sched`). It is the socket
+//! analogue of `dreamvm_port::PortTable::drain_port_messages`.
+//!
+//! Each `Scheduler` owns one [`SocketDeliveryRegistry`] inside an `Arc`. The
+//! Scheduler installs that Arc into the slot-scoped thread-local
+//! [`CURRENT_REGISTRY`] at the top of every dispatch slot and clears it at the
+//! bottom, mirroring `dreamvm_bif_erlang::vm_registries::CURRENT_VM`. Two VMs
+//! in the same process see distinct registration ids, distinct buffered
+//! messages, and never cross-deliver. Off-slot callers (unit tests, daemon
+//! pre-slot wiring) fall back to a process-wide instance.
 //!
 //! # Why it lives here (layer placement)
 //!
@@ -61,7 +69,9 @@
 //! each delivered data message; `INET_ONCE`/`INET_MULTI`/`INET_ACTIVE` constants
 //! at `inet_drv.c:786-789`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
@@ -195,96 +205,283 @@ pub struct PendingDelivery {
     pub emit_passive: bool,
 }
 
-/// Process-global registry. Keyed by a monotonically-issued registration id.
-struct Registry {
+/// Per-VM active-mode socket-delivery registry, keyed by a monotonically-issued
+/// registration id.
+///
+/// # Per-VM ownership (task #39e -- Phase 2)
+///
+/// Previously this struct lived behind a process-wide `OnceLock<Mutex<_>>`
+/// static, making the registry a single point of cross-VM contamination: two
+/// Schedulers in the same process would have shared the same registration ids,
+/// the same owner pids, and the same buffered messages. Phase 2 lifts it to
+/// per-VM by giving each `Scheduler` its own `Arc<SocketDeliveryRegistry>`
+/// installed into a thread-local slot around every dispatch step. The free
+/// functions in this module (`register`, `arm`, `active_mode`, `set_owner`,
+/// `deregister`, `drain`) delegate to [`current_or_fallback`] so on-slot BIFs
+/// see *their* Scheduler's registry. Off-slot callers (unit tests, daemon
+/// pre-slot wiring) fall back to a process-wide instance.
+///
+/// The Scheduler also drains its own Arc directly via
+/// [`SocketDeliveryRegistry::drain`] each slot, avoiding the thread-local
+/// entirely on the hot path.
+pub struct SocketDeliveryRegistry {
+    inner: Mutex<RegistryInner>,
+}
+
+struct RegistryInner {
     next_id: u64,
     sockets: HashMap<u64, SocketRegistration>,
 }
 
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        Mutex::new(Registry {
-            next_id: 1,
-            sockets: HashMap::new(),
-        })
-    })
+impl SocketDeliveryRegistry {
+    /// Create an empty per-VM registry.
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(RegistryInner {
+                next_id: 1,
+                sockets: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Register a socket for active-mode delivery; returns the registration id.
+    ///
+    /// The socket starts `Passive` with no reader task; [`Self::arm`] attaches
+    /// the reader channel and the active mode when `setopts({active, _})` is
+    /// issued.
+    pub fn register(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
+        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let id = reg.next_id;
+        reg.next_id += 1;
+        reg.sockets.insert(
+            id,
+            SocketRegistration {
+                owner,
+                socket_term,
+                kind,
+                active: ActiveMode::Passive,
+                rx: None,
+                finished: false,
+            },
+        );
+        id
+    }
+
+    /// Arm (or re-arm) active-mode delivery on a registered socket.
+    ///
+    /// `rx` is the receiver end of the channel the reader task pushes onto; it
+    /// is supplied only the first time a reader task is spawned (subsequent
+    /// re-arms pass `None` to keep the existing channel). `owner` refreshes
+    /// the controlling process (a `controlling_process/2` may have re-targeted
+    /// it).
+    ///
+    /// Returns `false` if the id is unknown (socket already closed/deregistered).
+    pub fn arm(
+        &self,
+        id: u64,
+        active: ActiveMode,
+        owner: Pid,
+        rx: Option<Receiver<SocketMessage>>,
+    ) -> bool {
+        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        match reg.sockets.get_mut(&id) {
+            Some(s) => {
+                s.active = active;
+                s.owner = owner;
+                if rx.is_some() {
+                    s.rx = rx;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Read the current active mode of a registration, if it exists.
+    pub fn active_mode(&self, id: u64) -> Option<ActiveMode> {
+        let reg = self.inner.lock().expect("socket registry poisoned");
+        reg.sockets.get(&id).map(|s| s.active)
+    }
+
+    /// Refresh just the owner pid (called by `controlling_process/2`).
+    pub fn set_owner(&self, id: u64, owner: Pid) -> bool {
+        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        match reg.sockets.get_mut(&id) {
+            Some(s) => {
+                s.owner = owner;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove a socket from the registry (on close / owner exit).
+    pub fn deregister(&self, id: u64) {
+        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        reg.sockets.remove(&id);
+    }
+
+    /// Drain all pending socket messages across every armed registration,
+    /// applying the active-mode state machine. See the [`drain`] free-function
+    /// docs for the per-message semantics.
+    pub fn drain(&self) -> Vec<PendingDelivery> {
+        let mut out = Vec::new();
+        let mut reg = self.inner.lock().expect("socket registry poisoned");
+
+        for s in reg.sockets.values_mut() {
+            if s.finished {
+                continue;
+            }
+            let Some(rx) = s.rx.as_ref() else {
+                continue;
+            };
+
+            // Pull from the channel only while the socket is delivering. A
+            // passive socket leaves everything (including a buffered close) in
+            // the channel until it is re-armed -- matching OTP, where the
+            // close/error message is an active-mode message queued only while
+            // the socket is active.
+            while s.active.is_active() {
+                let msg = match rx.try_recv() {
+                    Ok(m) => m,
+                    Err(_) => break, // empty or disconnected: nothing more right now.
+                };
+
+                match msg {
+                    SocketMessage::Data(bytes) => {
+                        let emit_passive = s.active.consume_one();
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.clone(),
+                            kind: s.kind,
+                            message: SocketMessage::Data(bytes),
+                            emit_passive,
+                        });
+                    }
+                    SocketMessage::Datagram { from, data } => {
+                        // UDP datagrams use the same active-mode budget as TCP
+                        // data. Each datagram is one active-mode credit,
+                        // matching OTP `inet_drv.c:1554` -- one message per
+                        // credit regardless of whether the message is TCP data
+                        // or a UDP datagram.
+                        let emit_passive = s.active.consume_one();
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.clone(),
+                            kind: s.kind,
+                            message: SocketMessage::Datagram { from, data },
+                            emit_passive,
+                        });
+                    }
+                    close_or_err @ (SocketMessage::Closed | SocketMessage::Error(_)) => {
+                        // A close/error is terminal: deliver once, mark
+                        // finished, and stop pulling. OTP delivers
+                        // `{tcp_closed, S}` then the socket produces no further
+                        // active messages.
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.clone(),
+                            kind: s.kind,
+                            message: close_or_err,
+                            emit_passive: false,
+                        });
+                        s.finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        out
+    }
 }
 
-/// Register a socket for active-mode delivery and return its registration id.
+impl Default for SocketDeliveryRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    /// The per-VM socket-delivery registry installed by the Scheduler driving
+    /// the current slot. `None` outside a slot (unit tests, daemon pre-slot
+    /// wiring); the free-function shims fall back to [`fallback_registry`] in
+    /// that case so legacy off-slot callers still see a functioning registry.
+    static CURRENT_REGISTRY: RefCell<Option<Arc<SocketDeliveryRegistry>>> =
+        const { RefCell::new(None) };
+}
+
+/// Install `registry` as the per-VM socket-delivery registry for the running
+/// scheduler slot. Paired with [`clear_current_registry`] at slot end. The
+/// `Arc` is cheap to clone; each Scheduler holds its own and installs the same
+/// `Arc` every slot.
+pub fn set_current_registry(registry: Arc<SocketDeliveryRegistry>) {
+    CURRENT_REGISTRY.with(|c| *c.borrow_mut() = Some(registry));
+}
+
+/// Remove the per-VM socket-delivery registry from the slot-scoped
+/// thread-local. Paired with [`set_current_registry`] at slot start.
+pub fn clear_current_registry() {
+    CURRENT_REGISTRY.with(|c| *c.borrow_mut() = None);
+}
+
+/// The slot-scoped per-VM registry, if a scheduler slot is currently active on
+/// this thread.
+pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
+    CURRENT_REGISTRY.with(|c| c.borrow().clone())
+}
+
+/// Process-wide fallback for off-slot callers (unit tests, daemon pre-slot
+/// wiring).
 ///
-/// Called by the socket BIF crates when a socket is created. The socket starts
-/// `Passive` with no reader task; [`arm`] attaches the reader channel and the
-/// active mode when `setopts({active, _})` is issued.
+/// Cross-VM isolation still holds *between schedulers*: each Scheduler carries
+/// its own `Arc<SocketDeliveryRegistry>` and installs it; only off-slot legacy
+/// paths land here. Pre-1.0 we accept that off-slot daemon paths and the
+/// fallback share state because there is exactly one daemon per process and
+/// multi-tenant is explicitly v0.6-OUT (CLAUDE.md trust model).
+pub fn fallback_registry() -> &'static Arc<SocketDeliveryRegistry> {
+    static FALLBACK: OnceLock<Arc<SocketDeliveryRegistry>> = OnceLock::new();
+    FALLBACK.get_or_init(|| Arc::new(SocketDeliveryRegistry::new()))
+}
+
+/// The slot-scoped current registry, or the process-wide fallback when off-slot.
+pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
+    current_registry().unwrap_or_else(|| Arc::clone(fallback_registry()))
+}
+
+/// Register a socket on the currently-installed per-VM registry.
+///
+/// See [`SocketDeliveryRegistry::register`].
 pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
-    let mut reg = registry().lock().expect("socket registry poisoned");
-    let id = reg.next_id;
-    reg.next_id += 1;
-    reg.sockets.insert(
-        id,
-        SocketRegistration {
-            owner,
-            socket_term,
-            kind,
-            active: ActiveMode::Passive,
-            rx: None,
-            finished: false,
-        },
-    );
-    id
+    current_or_fallback().register(owner, socket_term, kind)
 }
 
 /// Arm (or re-arm) active-mode delivery on a registered socket.
 ///
-/// `rx` is the receiver end of the channel the reader task pushes onto; it is
-/// supplied only the first time a reader task is spawned (subsequent re-arms
-/// pass `None` to keep the existing channel). `owner` refreshes the controlling
-/// process (a `controlling_process/2` may have re-targeted it).
-///
-/// Returns `false` if the id is unknown (socket already closed/deregistered).
+/// See [`SocketDeliveryRegistry::arm`].
 pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMessage>>) -> bool {
-    let mut reg = registry().lock().expect("socket registry poisoned");
-    match reg.sockets.get_mut(&id) {
-        Some(s) => {
-            s.active = active;
-            s.owner = owner;
-            if rx.is_some() {
-                s.rx = rx;
-            }
-            true
-        }
-        None => false,
-    }
+    current_or_fallback().arm(id, active, owner, rx)
 }
 
 /// Read the current active mode of a registration, if it exists.
 ///
-/// Used by `inet:getopts` / `ssl:getopts` to report the real `{active, _}`
-/// state (rather than a hardcoded default). Returns `None` for an unknown id
-/// (the socket was never armed): the caller reports the default `false`.
+/// See [`SocketDeliveryRegistry::active_mode`].
 pub fn active_mode(id: u64) -> Option<ActiveMode> {
-    let reg = registry().lock().expect("socket registry poisoned");
-    reg.sockets.get(&id).map(|s| s.active)
+    current_or_fallback().active_mode(id)
 }
 
 /// Refresh just the owner pid (called by `controlling_process/2`).
 ///
-/// Returns `false` if the id is unknown.
+/// See [`SocketDeliveryRegistry::set_owner`].
 pub fn set_owner(id: u64, owner: Pid) -> bool {
-    let mut reg = registry().lock().expect("socket registry poisoned");
-    match reg.sockets.get_mut(&id) {
-        Some(s) => {
-            s.owner = owner;
-            true
-        }
-        None => false,
-    }
+    current_or_fallback().set_owner(id, owner)
 }
 
 /// Remove a socket from the registry (on close / owner exit).
+///
+/// See [`SocketDeliveryRegistry::deregister`].
 pub fn deregister(id: u64) {
-    let mut reg = registry().lock().expect("socket registry poisoned");
-    reg.sockets.remove(&id);
+    current_or_fallback().deregister(id);
 }
 
 /// Drain all pending socket messages across every armed registration, applying
@@ -301,73 +498,12 @@ pub fn deregister(id: u64) {
 /// (they are not pulled), matching OTP: a passive socket queues nothing into the
 /// mailbox; the data waits for the next `recv` or the next active arming.
 ///
-/// Called once per scheduler slot. Never blocks.
+/// Called once per scheduler slot. Never blocks. The Scheduler itself prefers
+/// [`SocketDeliveryRegistry::drain`] on its owned `Arc` to skip the
+/// thread-local lookup on the hot path; this free-function form is for callers
+/// that don't carry the Arc directly.
 pub fn drain() -> Vec<PendingDelivery> {
-    let mut out = Vec::new();
-    let mut reg = registry().lock().expect("socket registry poisoned");
-
-    for s in reg.sockets.values_mut() {
-        if s.finished {
-            continue;
-        }
-        let Some(rx) = s.rx.as_ref() else {
-            continue;
-        };
-
-        // Pull from the channel only while the socket is delivering. A passive
-        // socket leaves everything (including a buffered close) in the channel
-        // until it is re-armed -- matching OTP, where the close/error message is
-        // an active-mode message queued only while the socket is active.
-        while s.active.is_active() {
-            let msg = match rx.try_recv() {
-                Ok(m) => m,
-                Err(_) => break, // empty or disconnected: nothing more right now.
-            };
-
-            match msg {
-                SocketMessage::Data(bytes) => {
-                    let emit_passive = s.active.consume_one();
-                    out.push(PendingDelivery {
-                        owner: s.owner.clone(),
-                        socket_term: s.socket_term.clone(),
-                        kind: s.kind,
-                        message: SocketMessage::Data(bytes),
-                        emit_passive,
-                    });
-                }
-                SocketMessage::Datagram { from, data } => {
-                    // UDP datagrams use the same active-mode budget as TCP data.
-                    // Each datagram is one active-mode credit, matching OTP
-                    // `inet_drv.c:1554` -- one message per credit regardless of
-                    // whether the message is TCP data or a UDP datagram.
-                    let emit_passive = s.active.consume_one();
-                    out.push(PendingDelivery {
-                        owner: s.owner.clone(),
-                        socket_term: s.socket_term.clone(),
-                        kind: s.kind,
-                        message: SocketMessage::Datagram { from, data },
-                        emit_passive,
-                    });
-                }
-                close_or_err @ (SocketMessage::Closed | SocketMessage::Error(_)) => {
-                    // A close/error is terminal: deliver once, mark finished, and
-                    // stop pulling. OTP delivers `{tcp_closed, S}` then the socket
-                    // produces no further active messages.
-                    out.push(PendingDelivery {
-                        owner: s.owner.clone(),
-                        socket_term: s.socket_term.clone(),
-                        kind: s.kind,
-                        message: close_or_err,
-                        emit_passive: false,
-                    });
-                    s.finished = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    out
+    current_or_fallback().drain()
 }
 
 /// Build the BEAM mailbox term for a delivery's data/close/error message.
@@ -473,15 +609,6 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    /// The registry is process-global, and `drain()` pulls from every armed
-    /// socket. Parallel tests would race on that shared state (one test's
-    /// `drain()` draining another's channel). Serialise the registry tests
-    /// behind a lock so each runs against a quiescent registry.
-    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn test_pid(n: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
         Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
@@ -495,112 +622,122 @@ mod tests {
 
     #[test]
     fn passive_socket_buffers_and_delivers_nothing() {
-        let _g = test_lock();
+        let reg = SocketDeliveryRegistry::new();
         let (tx, rx) = channel();
-        let id = register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
-        arm(id, ActiveMode::Passive, test_pid(1), Some(rx));
+        let id = reg.register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::Passive, test_pid(1), Some(rx));
         tx.send(SocketMessage::Data(b"hello".to_vec())).unwrap();
 
-        let delivered = drain();
-        assert!(
-            delivered.iter().all(|d| !pid_eq(&d.owner, &test_pid(1))),
-            "passive socket must deliver nothing"
-        );
-        deregister(id);
+        let delivered = reg.drain();
+        assert!(delivered.is_empty(), "passive socket must deliver nothing");
+        reg.deregister(id);
     }
 
     #[test]
     fn active_once_delivers_exactly_one_then_reverts() {
-        let _g = test_lock();
+        let reg = SocketDeliveryRegistry::new();
         let (tx, rx) = channel();
-        let id = register(test_pid(2), dummy_socket_term(), SocketKind::Tcp);
-        arm(id, ActiveMode::Once, test_pid(2), Some(rx));
+        let id = reg.register(test_pid(2), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::Once, test_pid(2), Some(rx));
         tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
 
-        let first = drain();
-        let mine: Vec<_> = first
-            .iter()
-            .filter(|d| pid_eq(&d.owner, &test_pid(2)))
-            .collect();
-        assert_eq!(mine.len(), 1, "active:once delivers exactly one");
-        assert!(!mine[0].emit_passive, "once does not emit a passive notice");
+        let first = reg.drain();
+        assert_eq!(first.len(), 1, "active:once delivers exactly one");
+        assert!(!first[0].emit_passive, "once does not emit a passive notice");
 
         // Second drain: socket is now passive, second message stays buffered.
-        let second = drain();
+        let second = reg.drain();
         assert!(
-            second.iter().all(|d| !pid_eq(&d.owner, &test_pid(2))),
+            second.is_empty(),
             "after once, socket is passive: no further delivery"
         );
-        deregister(id);
     }
 
     #[test]
     fn active_multi_counts_down_and_emits_passive() {
-        let _g = test_lock();
+        let reg = SocketDeliveryRegistry::new();
         let (tx, rx) = channel();
-        let id = register(test_pid(3), dummy_socket_term(), SocketKind::Tcp);
-        arm(id, ActiveMode::Multi(2), test_pid(3), Some(rx));
+        let id = reg.register(test_pid(3), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::Multi(2), test_pid(3), Some(rx));
         tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
 
-        let delivered: Vec<_> = drain()
-            .into_iter()
-            .filter(|d| pid_eq(&d.owner, &test_pid(3)))
-            .collect();
+        let delivered = reg.drain();
         assert_eq!(delivered.len(), 2, "active:2 delivers exactly two");
         assert!(!delivered[0].emit_passive, "first does not emit passive");
         assert!(
             delivered[1].emit_passive,
             "second (count -> 0) emits a passive notice"
         );
-        deregister(id);
     }
 
     #[test]
     fn active_true_delivers_all_buffered() {
-        let _g = test_lock();
+        let reg = SocketDeliveryRegistry::new();
         let (tx, rx) = channel();
-        let id = register(test_pid(4), dummy_socket_term(), SocketKind::Tcp);
-        arm(id, ActiveMode::True, test_pid(4), Some(rx));
+        let id = reg.register(test_pid(4), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::True, test_pid(4), Some(rx));
         for i in 0..5 {
             tx.send(SocketMessage::Data(vec![i])).unwrap();
         }
-        let delivered: Vec<_> = drain()
-            .into_iter()
-            .filter(|d| pid_eq(&d.owner, &test_pid(4)))
-            .collect();
+        let delivered = reg.drain();
         assert_eq!(delivered.len(), 5, "active:true delivers all buffered");
-        deregister(id);
     }
 
     #[test]
     fn closed_is_terminal() {
-        let _g = test_lock();
+        let reg = SocketDeliveryRegistry::new();
         let (tx, rx) = channel();
-        let id = register(test_pid(5), dummy_socket_term(), SocketKind::Tcp);
-        arm(id, ActiveMode::True, test_pid(5), Some(rx));
+        let id = reg.register(test_pid(5), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::True, test_pid(5), Some(rx));
         tx.send(SocketMessage::Data(b"x".to_vec())).unwrap();
         tx.send(SocketMessage::Closed).unwrap();
         tx.send(SocketMessage::Data(b"never".to_vec())).unwrap();
 
-        let delivered: Vec<_> = drain()
-            .into_iter()
-            .filter(|d| pid_eq(&d.owner, &test_pid(5)))
-            .collect();
+        let delivered = reg.drain();
         // Data then Closed; the post-close data is never delivered.
         assert_eq!(delivered.len(), 2);
         assert!(matches!(delivered[0].message, SocketMessage::Data(_)));
         assert!(matches!(delivered[1].message, SocketMessage::Closed));
 
         // Subsequent drains yield nothing (finished).
-        let after = drain();
-        assert!(after.iter().all(|d| !pid_eq(&d.owner, &test_pid(5))));
-        deregister(id);
+        let after = reg.drain();
+        assert!(after.is_empty());
     }
 
-    fn pid_eq(a: &Pid, b: &Pid) -> bool {
-        a.inner() == b.inner()
+    #[test]
+    fn two_registries_isolate() {
+        // Independent SocketDeliveryRegistry instances must never see each
+        // other's registrations -- the cross-VM isolation invariant.
+        let reg_a = SocketDeliveryRegistry::new();
+        let reg_b = SocketDeliveryRegistry::new();
+
+        let (tx_a, rx_a) = channel();
+        let (tx_b, rx_b) = channel();
+
+        let id_a = reg_a.register(test_pid(10), dummy_socket_term(), SocketKind::Tcp);
+        let id_b = reg_b.register(test_pid(11), dummy_socket_term(), SocketKind::Tcp);
+
+        reg_a.arm(id_a, ActiveMode::True, test_pid(10), Some(rx_a));
+        reg_b.arm(id_b, ActiveMode::True, test_pid(11), Some(rx_b));
+
+        tx_a.send(SocketMessage::Data(b"alpha".to_vec())).unwrap();
+        tx_b.send(SocketMessage::Data(b"beta".to_vec())).unwrap();
+
+        let drained_a = reg_a.drain();
+        let drained_b = reg_b.drain();
+
+        assert_eq!(drained_a.len(), 1, "VM A drained its own message");
+        assert!(
+            matches!(&drained_a[0].message, SocketMessage::Data(b) if b == b"alpha"),
+            "VM A's drain returns only its own payload"
+        );
+        assert_eq!(drained_b.len(), 1, "VM B drained its own message");
+        assert!(
+            matches!(&drained_b[0].message, SocketMessage::Data(b) if b == b"beta"),
+            "VM B's drain returns only its own payload"
+        );
     }
 }
