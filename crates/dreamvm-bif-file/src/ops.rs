@@ -645,6 +645,66 @@ pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:pread/3
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:pread/3`.
+///
+/// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:336`.
+pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::pread_pwrite::pread3(&args[0], &args[1], &args[2])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:pread/2
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:pread/2`.
+///
+/// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:344`.
+pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::pread_pwrite::pread2(&args[0], &args[1])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:pwrite/3
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:pwrite/3`.
+///
+/// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:370`.
+pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::pread_pwrite::pwrite3(&args[0], &args[1], &args[2])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:pwrite/2
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:pwrite/2`.
+///
+/// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:393`.
+pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::pread_pwrite::pwrite2(&args[0], &args[1])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:copy/3
 // ---------------------------------------------------------------------------
 
