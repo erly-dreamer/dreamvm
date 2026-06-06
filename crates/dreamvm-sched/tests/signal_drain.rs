@@ -711,3 +711,97 @@ fn system_task_dead_target_produces_no_reply() {
         "dead-requester system task must not put any message in the requester's mailbox"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 6 (BL-STDLIB-01): `kill` reason bypasses trap_exit.
+//
+// Scenario:
+//   1. Spawn a process running `receive _ -> ok end` with trap_exit = true.
+//   2. Run one slot: process parks (Waiting).
+//   3. Push Signal::Exit { reason: ExitReason::Kill, link_exit: false }.
+//      ExitReason::Kill maps from the atom `kill`; the scheduler's drain
+//      must NOT convert this to a mailbox message even though trap_exit = true.
+//   4. Call wake_for_signal.
+//   5. Run one more slot: LoopRec drains the Kill signal; despite trap_exit,
+//      the process dies with reason `killed` (OTP maps Kill -> killed at the
+//      exception-raise site).
+//
+// OTP: `handle_exit_signal` in `erl_proc_sig_queue.c:4633` -- the Kill branch
+// at line 4741 is taken BEFORE the `trap_exit` check at line 4741 so that
+// `kill` is untrappable.  The exit reason in the resulting exception is `killed`
+// (the atom), not `kill`.
+// OTP `bif.c` `exit_2` line 1862; `erl_proc_sig_queue.c` `am_kill` handling.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signal_drain_kill_bypasses_trap_exit() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Enable trap_exit -- the Kill signal must bypass it.
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .flags
+        .trap_exit = true;
+
+    // Slot 1: process parks -- trap_exit does not prevent parking.
+    let slot1 = sched.run_one();
+    assert!(
+        matches!(slot1, RunResult::Waiting(ref p) if p == &pid),
+        "trap_exit process must park on empty receive; got: {:?}",
+        slot1
+    );
+
+    // Push a Kill exit signal: reason `kill` atom -> ExitReason::Kill.
+    let from = dummy_sender_pid(994);
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("target must be in table")
+        .push_signal(Signal::Exit {
+            from,
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+        });
+
+    sched.wake_for_signal(pid.clone());
+
+    // Slot 2: LoopRec drains the Kill signal; despite trap_exit = true,
+    // the process must die.  OTP maps ExitReason::Kill -> reason `killed`
+    // at the exception site.
+    let slot2 = sched.run_one();
+    match slot2 {
+        RunResult::Exception(ref p, InterpError::Exception(ref exc)) if p == &pid => {
+            // OTP maps kill -> killed at the raise site
+            // (`erl_proc_sig_queue.c` `erts_proc_exit_reason_is_kill_like`
+            // + `EXIT_REASON_KILL_DEFAULT_HANDLING` -> reason becomes `killed`).
+            let killed_idx = sched.atom_table().intern("killed").expect("intern");
+            assert_eq!(
+                exc.value,
+                Term(Repr::Atom(killed_idx)),
+                "kill exit reason must become `killed` in the exception, got {:?}",
+                exc.value
+            );
+        }
+        other => panic!(
+            "trap_exit process must still die on a Kill signal; got: {other:?}"
+        ),
+    }
+
+    assert!(
+        !sched.process_table().contains(&pid),
+        "kill-signalled process must be removed from the process table"
+    );
+}

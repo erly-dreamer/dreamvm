@@ -8066,6 +8066,118 @@ mod tests {
         );
     }
 
+    /// `erlang:exit/2` to a pid that is not in the table at all (fully gone, not
+    /// merely Exiting) must return `true` without enqueueing a signal or wakeup.
+    ///
+    /// OTP: `erts_proc_sig_send_exit` in `erl_proc_sig_queue.c` -- the send
+    /// path silently drops the signal when the target is not found
+    /// (`erts_proc_lookup` returns NULL).  `exit/2` itself always returns `am_true`
+    /// regardless.  OTP `bif.c` line 1862 (`exit_2`).
+    #[test]
+    fn exit_2_to_absent_pid_returns_true_no_signal_no_wakeup() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        // Construct a pid that was never registered in this table.
+        let absent_erl = {
+            let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+            erly_symbols::Pid::new(node, 0xDEAD, 0xBEEF, 0)
+        };
+        let reason = Term::from(42i64);
+        let mut wakeups = Vec::new();
+
+        let result = do_exit_2(&caller, &absent_erl, reason, &mut pt, &mut wakeups).unwrap();
+
+        assert!(
+            is_atom_named(&result, "true"),
+            "exit/2 to absent pid must return true, got {result:?}"
+        );
+        assert!(
+            wakeups.is_empty(),
+            "exit/2 to absent pid must not produce a wakeup"
+        );
+    }
+
+    /// `erlang:exit/2` with reason `normal` pushed at a non-trapping process
+    /// produces a `Signal::Exit { reason: ExitReason::Normal, normal_kills: false }`.
+    ///
+    /// With `normal_kills = false` the scheduler's drain discards the signal
+    /// silently -- the process is unaffected.  The BIF itself is not responsible
+    /// for that decision; it pushes the correctly-typed signal.
+    ///
+    /// OTP: `term_to_exit_reason` maps atom `normal` to `ExitReason::Normal`.
+    /// `deliver_exit_signal` in `erl_proc_sig_queue.c` ignores a Normal signal
+    /// for a non-trapping process when `normal_kills` is clear.
+    #[test]
+    fn exit_2_normal_reason_to_non_trap_pushes_normal_signal() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let at = AtomTable::default();
+        let normal_term = Term(Repr::Atom(at.intern("normal").unwrap()));
+        let mut wakeups = Vec::new();
+
+        // Non-trap is the default; no flags to set.
+        do_exit_2(&caller, &target_erl, normal_term, &mut pt, &mut wakeups).unwrap();
+
+        let target = pt.get_mut(&target_erl).unwrap();
+        let sig = target.next_signal().expect("must have signal");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    reason: ExitReason::Normal,
+                    normal_kills: false,
+                    ..
+                }
+            ),
+            "exit(Pid, normal) to non-self must push ExitReason::Normal with normal_kills=false; got {sig:?}"
+        );
+    }
+
+    /// `erlang:exit/2` with reason `kill` to a process that has `trap_exit = true`
+    /// still produces `Signal::Exit { reason: ExitReason::Kill }`.
+    ///
+    /// The trap_exit flag is checked at signal-drain time in the scheduler, not
+    /// at BIF dispatch; the BIF always pushes `ExitReason::Kill` for the `kill`
+    /// atom, which the drain refuses to convert to a message regardless of
+    /// trap_exit.
+    ///
+    /// OTP: `erts_proc_sig_send_exit` sets `SIG_EXIT_KILL` for the `am_kill`
+    /// atom.  `handle_exit_signal` (`erl_proc_sig_queue.c:4633`) checks
+    /// `SIG_EXIT_KILL` before the `trap_exit` gate and takes the unconditional-
+    /// kill branch.
+    #[test]
+    fn exit_2_kill_reason_to_trap_exit_process_pushes_kill_signal() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Enable trap_exit on the target (the BIF must still push Kill).
+        pt.get_mut(&target_erl).unwrap().flags.trap_exit = true;
+
+        let at = AtomTable::default();
+        let kill_term = Term(Repr::Atom(at.intern("kill").unwrap()));
+        let mut wakeups = Vec::new();
+
+        do_exit_2(&caller, &target_erl, kill_term, &mut pt, &mut wakeups).unwrap();
+
+        let target = pt.get_mut(&target_erl).unwrap();
+        let sig = target.next_signal().expect("must have signal");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    reason: ExitReason::Kill,
+                    ..
+                }
+            ),
+            "exit(TrapExitPid, kill) must push ExitReason::Kill (not Abnormal); got {sig:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // erlang:monitor/2
     // -----------------------------------------------------------------------
