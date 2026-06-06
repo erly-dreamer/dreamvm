@@ -68,6 +68,7 @@
 
 #![forbid(unsafe_code)]
 
+mod copy;
 mod dispatch;
 mod handles;
 mod iolist;

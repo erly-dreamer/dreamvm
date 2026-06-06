@@ -600,6 +600,36 @@ pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:copy/3
+// ---------------------------------------------------------------------------
+
+/// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
+///
+/// Copies at most `Length` bytes from the open file `Source` to the open file
+/// `Dest`. `Length` is a non-negative integer or the atom `infinity` (copy to
+/// EOF). Returns `{ok, BytesCopied}` or `{error, Reason}`.
+///
+/// Both `Source` and `Dest` must be `#file_descriptor{module=prim_file}`
+/// handles returned by `prim_file:open/2`. The current seek position of each
+/// handle is used and advanced as data flows, matching the behaviour of OTP's
+/// `file:copy_opened_int/4` which calls `file:read/2` + `file:write/2` on the
+/// live handles.
+///
+/// On Linux: tries `copy_file_range(2)` first (zero-copy kernel path); falls
+/// back to a read/write loop on `ENOSYS` / `EXDEV`. On non-Linux: read/write
+/// loop with 128 KB chunks.
+///
+/// OTP references:
+/// - `erts/preloaded/src/prim_file.erl:124` `copy/3`.
+/// - `lib/kernel/src/file.erl:2141` `copy_opened_int/4`.
+pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::copy::copy(&args[0], &args[1], &args[2])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:sendfile/8
 // ---------------------------------------------------------------------------
 
