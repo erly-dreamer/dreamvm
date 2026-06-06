@@ -831,6 +831,81 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:monitor_node/{2,3} -- per-process node-down monitoring.
+// ---------------------------------------------------------------------------
+
+/// `erlang:monitor_node/2` -- start or stop monitoring a node for disconnect.
+///
+/// When `Flag` is `true`, the calling process subscribes to a `{nodedown,
+/// Node}` message if `Node` disconnects (or was never connected). When
+/// `Flag` is `false`, one subscription is cancelled. Multiple `true` calls
+/// stack: each requires a matching `false` call to fully unsubscribe.
+///
+/// DREAM single-node: the subscription is accepted as a no-op because there
+/// are no distribution connections to drop. The return is `true` per OTP
+/// (the BIF always returns `true` regardless of distribution state).
+///
+/// Raises `badarg` if `Node` is not an atom or `Flag` is not a boolean.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/2` (NIF entry
+/// point); C body: `erts/emulator/beam/dist.c::monitor_node_3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "monitor_node", arity = 2, cost = 1)]
+pub fn bif_monitor_node_2(node: Term, flag: Term) -> Result<Term, Exception> {
+    // Node must be an atom.
+    match &node.0 {
+        Repr::Atom(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    // Flag must be a boolean.
+    let _ = bool_val(&flag)?;
+    // Single-node: no active distribution connections; subscription is a no-op.
+    Ok(atom_true())
+}
+
+/// `erlang:monitor_node/3` -- start or stop monitoring a node with options.
+///
+/// Behaves as `monitor_node/2` with an additional `Options` list. The only
+/// defined option is `allow_passive_connect`, which tells the BIF to wait for
+/// a passive connection setup to complete before returning. DREAM has no
+/// passive-connect machinery; the option is accepted and silently ignored.
+///
+/// Raises `badarg` if:
+/// - `Node` is not an atom.
+/// - `Flag` is not a boolean.
+/// - `Options` is not a proper list.
+/// - Any element of `Options` is not a recognised option atom.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/3` (NIF entry
+/// point); C body: `erts/emulator/beam/dist.c::monitor_node_3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "monitor_node", arity = 3, cost = 1)]
+pub fn bif_monitor_node_3(node: Term, flag: Term, options: Term) -> Result<Term, Exception> {
+    // Node must be an atom.
+    match &node.0 {
+        Repr::Atom(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    // Flag must be a boolean.
+    let _ = bool_val(&flag)?;
+    // Options must be a proper list of recognised option atoms.
+    let mut cur = &options;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                match &pair.0.0 {
+                    Repr::Atom(a) if a.atom().as_str() == "allow_passive_connect" => {}
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = &pair.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    // Single-node: subscription is a no-op (no distribution connections).
+    Ok(atom_true())
+}
+
+// ---------------------------------------------------------------------------
 // erlang:system_flag/2 -- VM-global system flags.
 // ---------------------------------------------------------------------------
 
