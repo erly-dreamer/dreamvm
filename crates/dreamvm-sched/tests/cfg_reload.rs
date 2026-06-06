@@ -16,6 +16,12 @@
 //!   5. Asserts `get_env(greeting)` == `world`.
 //!   6. Stops the app.
 //!
+//! Boot preamble: the real OTP `application_controller` gen_server is started
+//! via the `kernelProcess(application_controller, start, [PackedKernel])`
+//! directive (same shape as the phase3/4/5/6 probes).  The `cfg_reload_driver`
+//! fixture then talks to the live gen_server rather than the retired Rust-AC
+//! intercept.
+//!
 //! Skipped (not failed) when OTP 29.0.1 is not installed (the `application.beam`
 //! auto-load needs the OTP ebin path).
 //!
@@ -31,11 +37,16 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{
+    BootExecutor, EntryPoint, RunResult, Scheduler, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf,
+};
 use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -44,34 +55,106 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// OTP 29.0.1 `kernel` ebin directory.
-fn kernel_ebin() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/kernel-11.0.1/ebin")
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-/// OTP 29.0.1 `stdlib` ebin directory.
-fn stdlib_ebin() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/stdlib-8.0/ebin")
+/// OTP 29.0.1 install root. Returns `None` when not installed -- the calling
+/// test prints a skip notice and returns cleanly.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// Collect all `<app>-<vsn>/ebin` directories under `<otp_root>/lib/`.
+fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
+    let lib_dir = otp_root.join("lib");
+    let Ok(read) = std::fs::read_dir(&lib_dir) else {
+        return Vec::new();
+    };
+    let mut ebins: Vec<PathBuf> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    ebins.sort();
+    ebins
 }
 
 /// Build and run the `cfg_reload_driver:run/0` fixture against a scheduler
 /// that has the OTP ebin dirs on its code path (so `application.beam` and
 /// friends auto-load).
 ///
+/// Boot phase: starts the real OTP `application_controller` gen_server via the
+/// `kernelProcess(application_controller, start, [PackedKernel])` directive,
+/// mirroring the phase3/4/5/6 probe preamble.  The driver then calls into the
+/// live gen_server rather than the retired Rust-AC intercept.
+///
 /// Returns `pass` when every step succeeds or a `{fail, Step, Got}` tuple when
 /// any step fails.
-fn run_cfg_reload_driver() -> Term {
+fn run_cfg_reload_driver(otp_root: &Path) -> Term {
+    let ebins = collect_otp_ebin_dirs(otp_root);
+    assert!(
+        !ebins.is_empty(),
+        "expected at least one ebin dir under {}/lib",
+        otp_root.display()
+    );
+
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let mut sched = Scheduler::new(atom_table, bif_table);
 
-    sched.code_path_mut().add_pathz(kernel_ebin());
-    sched.code_path_mut().add_pathz(stdlib_ebin());
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
 
-    // Load and register both committed fixtures.
-    // cfg_reload_cb is the application callback (start/2, stop/1; no config_change/3).
+    // --- Phase 1: boot the real OTP application_controller gen_server. ---
+    //
+    // Build the packed kernel descriptor off the code path.  Same shape as
+    // `daemon_cmd::run_start_apps` and the phase3 OTP-AC probe.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
+    // Boot script: start the real OTP AC gen_server then the logger server.
+    // The `logger_server` kernel process is required so that `logger_config`'s
+    // ETS table exists before any call to `application:stop/1` -- OTP's
+    // `stop_appl` calls `info_exited` which calls `?LOG_NOTICE` which reaches
+    // `logger:log_allowed/4` -> `logger_config:get/2` -> badarg when the
+    // table is absent (application_controller.erl:2165, logger.erl:597).
+    //
+    // OTP source: kernel/src/logger_server.erl:start_link/0 creates the
+    // `?LOGGER_TABLE` ETS table in its init callback.
+    let boot_script = BootScript {
+        name: "cfg_reload_ac_boot".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("application_controller"),
+                module: atom("application_controller"),
+                function: atom("start"),
+                args: vec![packed_kernel],
+            }),
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("logger"),
+                module: atom("logger_server"),
+                function: atom("start_link"),
+                args: vec![],
+            }),
+        ],
+    };
+
+    if let Err(e) = BootExecutor::new(&mut sched).run(&boot_script) {
+        panic!("cfg_reload: real-AC boot failed: {e}");
+    }
+
+    // --- Phase 2: register the fixture modules. ---
+    //
+    // cfg_reload_cb is the application callback (start/2, stop/1; no
+    // config_change/3).  cfg_reload_driver orchestrates the reload sequence
+    // and returns `pass` / `{fail, Step, Got}`.
     let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb");
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb.beam must parse");
     let cb_module: DreamModule = lower(
@@ -88,6 +171,10 @@ fn run_cfg_reload_driver() -> Term {
         .expect("cfg_reload_driver.beam must lower");
     sched.register_module(Arc::new(module.clone()));
 
+    // --- Phase 3: run the driver and capture its return value. ---
+    //
+    // `BootExecutor::Apply` only exposes ok/err, not the actual return term,
+    // so we spawn + run_one manually to capture `pass` vs `{fail, _, _}`.
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let entry = sched.spawn(
         module,
@@ -98,7 +185,7 @@ fn run_cfg_reload_driver() -> Term {
         SpawnOpts::default(),
     );
 
-    for _ in 0..200_000 {
+    for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return value;
@@ -106,42 +193,41 @@ fn run_cfg_reload_driver() -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("cfg_reload_driver raised: {err:?}");
             }
-            RunResult::Drained => panic!("run queue drained before cfg_reload_driver exited"),
+            RunResult::Drained => panic!(
+                "run queue drained before cfg_reload_driver exited\n{}",
+                sched.render_process_snapshot()
+            ),
             RunResult::NodeTerminated(reason) => {
                 panic!("node terminated: {reason:?}")
             }
             _ => {}
         }
     }
-    panic!("cfg_reload_driver did not finish within 200_000 scheduler slots");
+    panic!("cfg_reload_driver did not finish within 500_000 scheduler slots");
 }
 
-/// Live config reload sequence through the Rust-AC intercept.
+/// Live config reload sequence through the real OTP `application_controller`
+/// gen_server (Chain A keystone: real AC now runs via `kernelProcess`).
 ///
 /// Exercises `prep_config_change/0`, `config_change/1`, and the env-diff
-/// logic without Chain A (real OTP `application_controller.beam` gen_server).
+/// logic end-to-end.  The driver's `cfg_reload_app` uses `cfg_reload_cb` as
+/// its callback module; `cfg_reload_cb` does NOT export `config_change/3`
+/// (optional_callback per OTP), so `do_config_change` takes the
+/// `{'EXIT',{undef,_}} -> ok` path (application_controller.erl:1829).
 ///
 /// Skip when OTP 29.0.1 ebin is not installed (the `application.beam`
 /// auto-load path is not available).
-///
-/// Chain A #36 keystone (items 2/3/4) retired the Rust-AC intercept this
-/// test was built on; the driver now hits `noproc` on
-/// `gen_server:call(application_controller, ...)` because the placeholder
-/// pid is no longer registered. Re-enable once the test is rebuilt on top
-/// of a real-AC boot (prepend `kernelProcess(application_controller, start,
-/// [PackedKernel])` like the phase3/4/5/6.3 probes do).
 #[test]
-#[ignore = "Chain A #36 keystone: rebuild on top of real-AC boot, see test docstring"]
 fn cfg_reload_driver_returns_pass() {
-    if !Path::new(&kernel_ebin()).is_dir() {
+    let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "SKIP cfg_reload_driver_returns_pass: OTP 29.0.1 kernel ebin not found at {}",
-            kernel_ebin().display()
+            "SKIP cfg_reload_driver_returns_pass: OTP 29.0.1 not installed at \
+             ~/.local/share/mise/installs/erlang/29.0.1"
         );
         return;
-    }
+    };
 
-    let result = run_cfg_reload_driver();
+    let result = run_cfg_reload_driver(&otp_root);
 
     assert!(
         matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "pass"),

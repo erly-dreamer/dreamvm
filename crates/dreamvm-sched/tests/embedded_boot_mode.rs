@@ -270,8 +270,7 @@ fn interactive_missing_module_lazy_loads() {
     match outcome {
         Outcome::Exited(v) => match &v.0 {
             dreamvm_term::Repr::Int(n) => assert_eq!(
-                *n,
-                42,
+                *n, 42,
                 "interactive mode: callee must have loaded and returned 42"
             ),
             other => panic!("expected integer 42, got {other:?}"),

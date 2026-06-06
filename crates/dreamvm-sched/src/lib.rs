@@ -4210,7 +4210,10 @@ impl Scheduler {
             (mk_atom("filters"), Term::nil()),
             (mk_atom("handlers"), Term::nil()),
             // SAFETY: empty Vec is trivially in sorted order.
-            (mk_atom("metadata"), Term::map_from_sorted_unchecked(Vec::new())),
+            (
+                mk_atom("metadata"),
+                Term::map_from_sorted_unchecked(Vec::new()),
+            ),
         ]);
 
         let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
