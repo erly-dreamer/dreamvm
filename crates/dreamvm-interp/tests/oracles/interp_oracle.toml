@@ -1292,6 +1292,88 @@ args = ["<<9,1,2,3>>"]
 expected_value = "<<1,2,3>>"
 
 # ---------------------------------------------------------------------------
+# bs_test_tail2_fixture: opcode 121 (bs_test_tail2) -- standalone tail-size
+# assertion (v0.6 opcode coverage).
+#
+# OTP 25+ compilers fold this into bs_match's ensure_exactly command. The
+# standalone opcode remains in .beam files compiled with OTP <= 24. The
+# fixture is hand-assembled (sources/bs_test_tail2_fixture.S) since no
+# OTP 25+ compiler emits it as a standalone instruction.
+#
+# Semantics: branches to fail if bits_remaining(ctx) != N; falls through
+# otherwise. Context position is unchanged on both paths.
+#
+# Verified against OTP 29.0.1 (erl -noshell -pa /tmp):
+#   bs_test_tail2_fixture:check_16bits_or_fail(<<1,2>>).   -> ok
+#   bs_test_tail2_fixture:check_16bits_or_fail(<<1,2,3>>). -> fail
+#   bs_test_tail2_fixture:check_16bits_or_fail(<<1>>).     -> fail
+#   bs_test_tail2_fixture:check_16bits_or_fail(<<>>).      -> fail
+#   bs_test_tail2_fixture:check_zero_bits(<<>>).           -> ok
+#   bs_test_tail2_fixture:check_zero_bits(<<1>>).          -> fail
+#   bs_test_tail2_fixture:check_24bits(<<1,2,3>>).         -> ok
+#   bs_test_tail2_fixture:check_24bits(<<1,2>>).           -> fail
+#
+# OTP source: genop.tab:451 (opcode 121); beam_disasm.erl:1141;
+# JIT: erts/emulator/beam/jit/x86/instr_bs.cpp:379.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "bs_test_tail2_exact_match"
+fixture = "bs_test_tail2_fixture"
+function = "check_16bits_or_fail"
+args = ["<<1,2>>"]
+expected_value = "ok"
+
+[[entries]]
+name = "bs_test_tail2_too_long"
+fixture = "bs_test_tail2_fixture"
+function = "check_16bits_or_fail"
+args = ["<<1,2,3>>"]
+expected_value = "fail"
+
+[[entries]]
+name = "bs_test_tail2_too_short"
+fixture = "bs_test_tail2_fixture"
+function = "check_16bits_or_fail"
+args = ["<<1>>"]
+expected_value = "fail"
+
+[[entries]]
+name = "bs_test_tail2_empty_vs_16"
+fixture = "bs_test_tail2_fixture"
+function = "check_16bits_or_fail"
+args = ["<<>>"]
+expected_value = "fail"
+
+[[entries]]
+name = "bs_test_tail2_zero_bits_empty"
+fixture = "bs_test_tail2_fixture"
+function = "check_zero_bits"
+args = ["<<>>"]
+expected_value = "ok"
+
+[[entries]]
+name = "bs_test_tail2_zero_bits_nonempty"
+fixture = "bs_test_tail2_fixture"
+function = "check_zero_bits"
+args = ["<<1>>"]
+expected_value = "fail"
+
+[[entries]]
+name = "bs_test_tail2_24bits_exact"
+fixture = "bs_test_tail2_fixture"
+function = "check_24bits"
+args = ["<<1,2,3>>"]
+expected_value = "ok"
+
+[[entries]]
+name = "bs_test_tail2_24bits_too_short"
+fixture = "bs_test_tail2_fixture"
+function = "check_24bits"
+args = ["<<1,2>>"]
+expected_value = "fail"
+
+# ---------------------------------------------------------------------------
 # bin_construct fixture: real binary construction (chunk A2).
 #
 # Exercises bs_create_bin across integer (big/little), binary/all, utf8,

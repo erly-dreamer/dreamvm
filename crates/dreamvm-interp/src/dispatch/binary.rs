@@ -750,6 +750,41 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_test_tail2 {fail, ms, bits}` -- assert exactly `bits` bits remain in
+/// the match context; branch to `fail` if not.
+///
+/// The pre-OTP-25 standalone tail-size assertion (opcode 121). OTP 25+
+/// compilers fold this into the `ensure_exactly` command inside a `bs_match`
+/// command list; DREAM handles the standalone form for backward compat with
+/// `.beam` files compiled by OTP <= 24.
+///
+/// Semantics (from `emit_bs_test_tail2` in OTP's x86 JIT,
+/// `erts/emulator/beam/jit/x86/instr_bs.cpp:379`):
+///   if bits_remaining(ms) != bits { jump fail } else { fall through }
+///
+/// The context position is unchanged on both paths -- this is a pure read.
+pub(crate) fn test_tail2<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    bits: u64,
+) -> Result<(), InterpError> {
+    let value = eval_operand(ms, process)?;
+    let ctx = value
+        .as_match_context()
+        .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 121, // bs_test_tail2
+            name: "bs_test_tail2: source register did not hold a match context",
+        })?;
+    if ctx.bits_remaining() != bits as usize {
+        branch_fail(process, module, fail)
+    } else {
+        process.ip += 1;
+        Ok(())
+    }
+}
+
 /// `bs_match_string {fail, ms, bits, string}` -- match a literal byte
 /// string against the head of the match context.
 ///

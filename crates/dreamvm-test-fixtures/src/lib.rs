@@ -281,6 +281,16 @@ static TELEMETRY_HANDLER_FIRE_PROBE_BEAM: &[u8] =
 static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
+// Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
+// compilers fold this into bs_match's ensure_exactly command; the standalone
+// opcode still appears in .beam files compiled with OTP <= 24.
+// Fixture compiled from a hand-crafted .S file (sources/bs_test_tail2_fixture.S)
+// since no OTP 25+ compiler emits the standalone opcode.
+// ---------------------------------------------------------------------------
+static BS_TEST_TAIL2_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/bs_test_tail2_fixture.beam");
+
+// ---------------------------------------------------------------------------
 // v0.5 A2: real binary construction.
 // Exercises the bs_create_bin combined opcode across integer (big/little),
 // binary/all, utf8, float, string-literal, append, and sub-byte WS-header
@@ -550,6 +560,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
+        // v0.6 opcode 121: bs_test_tail2 standalone tail-size assertion.
+        "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
         // v0.5 A2 binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
         // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
@@ -666,6 +678,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_construct",
         "bin_match",
         "bs_skip_utf_test",
+        "bs_test_tail2_fixture",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
         "cfg_reload_driver",

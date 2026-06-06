@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T14:05:27Z"
-git_commit   = "ff533f39cd275f91313280e6a136f4b10eff32ab"
+generated_at = "2026-06-06T14:24:47Z"
+git_commit   = "f24e0caea5c6c3e00ce3b2f0c9e5c323714c5867"
 
 [sources]
 dreamvm_app_master = "787b691ceb5263d9710d5df163d564861a067746f7c5d4c8fe94d98f71d2e7fc"

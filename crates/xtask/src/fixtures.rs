@@ -669,20 +669,26 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
                 }
             };
 
-            // The corresponding .erl source must exist.
+            // Locate the source: prefer .erl, fall back to .S (hand-crafted
+            // assembly fixtures that no current OTP compiler emits directly).
             let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
-            if !erl_path.exists() {
+            let asm_path = loc.sources_dir.join(format!("{stem}.S"));
+            let (source_path, source_ext) = if erl_path.exists() {
+                (erl_path, "erl")
+            } else if asm_path.exists() {
+                (asm_path, "S")
+            } else {
                 errors.push(format!(
-                    "MISSING SOURCE [{label}]: {stem}.erl not found in {} \
+                    "MISSING SOURCE [{label}]: {stem}.erl (or {stem}.S) not found in {} \
                      (provenance entry exists but source is gone)",
                     loc.sources_dir.display(),
                     label = loc.label
                 ));
                 continue;
-            }
+            };
 
             // The source hash must match the recorded hash.
-            let actual = sha256_of_file(&erl_path)?;
+            let actual = sha256_of_file(&source_path)?;
             if actual == recorded_hash {
                 eprintln!(
                     "check-fixture-provenance [{label}]: ok  {stem}",
@@ -691,7 +697,7 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
                 ok_count += 1;
             } else {
                 errors.push(format!(
-                    "STALE [{label}]: {stem}.erl hash mismatch\n  \
+                    "STALE [{label}]: {stem}.{source_ext} hash mismatch\n  \
                      provenance: {recorded_hash}\n  actual:     {actual}\n  \
                      (source edited without running `cargo xtask gen-fixtures` \
                      or `cargo xtask refresh-fixture-provenance`)",
@@ -779,7 +785,9 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading sources entry: {e}"))?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("erl") {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // Accept .erl sources and .S hand-crafted assembly sources.
+        if ext == "erl" || ext == "S" {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -789,10 +797,18 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
             let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
             if !beam_path.exists() {
                 eprintln!(
-                    "refresh-fixture-provenance [{label}]: skipping {stem}.erl (no matching .beam)",
+                    "refresh-fixture-provenance [{label}]: skipping {stem}.{ext} (no matching .beam)",
                     label = loc.label
                 );
                 continue;
+            }
+            // Prefer .erl over .S when both exist for the same stem.
+            if ext == "S" {
+                let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
+                if erl_path.exists() {
+                    // .erl takes precedence; the .S iteration will be skipped.
+                    continue;
+                }
             }
             let sha256_hex = sha256_of_file(&path)?;
             source_hashes.push((stem, sha256_hex));

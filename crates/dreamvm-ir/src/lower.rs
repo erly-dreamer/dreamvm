@@ -1927,6 +1927,34 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_test_tail2/3 -- assert the match context has exactly N bits
+        // remaining; branch to fail if not.
+        //
+        // Operands: Fail Ms Bits. `Bits` is a compile-time unsigned literal
+        // (`u`) -- the exact bit count.
+        //
+        // OTP source: `lib/compiler/src/genop.tab:451` (opcode 121, arity 3);
+        // `lib/compiler/src/beam_disasm.erl:1141` (resolve_inst form);
+        // JIT implementation: `erts/emulator/beam/jit/x86/instr_bs.cpp:379`.
+        //
+        // The OTP 25+ compiler folds this into `ensure_exactly` inside a
+        // `bs_match` command list. The standalone opcode remains in `.beam`
+        // files compiled with OTP <= 24 and must be handled for backward
+        // compat.
+        // ------------------------------------------------------------------
+        "bs_test_tail2" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let bits = require_u(op, args, 2, "bits")?;
+            out.push(Instruction::BsTestTail2 {
+                fail,
+                ms,
+                bits: bits as u64,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_match_string/4 -- match a literal byte string in the match
         // context.
         //

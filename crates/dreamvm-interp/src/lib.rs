@@ -5552,6 +5552,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unit,
             } => self.op_bs_skip_bits2(fail, ms, size, unit, module),
 
+            Instruction::BsTestTail2 { fail, ms, bits } => {
+                self.op_bs_test_tail2(fail, ms, bits, module)
+            }
+
             Instruction::BsMatchString {
                 fail,
                 ms,
@@ -11839,6 +11843,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::skip_bits2(self.process, &self.cur_module, *fail, ms, size, *unit)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `bs_test_tail2 {fail, ms, bits}` -- assert the match context has exactly
+    /// `bits` bits remaining. Branches to `fail` on mismatch; falls through on
+    /// success without consuming any bits.
+    ///
+    /// Opcode 121. The pre-OTP-25 standalone form; OTP 25+ folds this into
+    /// `ensure_exactly` inside a `bs_match` command list. Context position is
+    /// unchanged on either path.
+    fn op_bs_test_tail2(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        bits: &u64,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::test_tail2(self.process, &self.cur_module, *fail, ms, *bits)?;
         Ok(DispatchStep::Continue)
     }
 

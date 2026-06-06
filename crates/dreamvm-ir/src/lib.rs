@@ -1360,6 +1360,34 @@ pub enum Instruction {
         unit: u32,
     },
 
+    /// `bs_test_tail2 {fail, ms, bits}` -- assert the match context has
+    /// exactly `bits` bits remaining; branch to `fail` if not.
+    ///
+    /// The standalone pre-OTP-25 form of the tail-size assertion. OTP 25+
+    /// compilers fold this into the `ensure_exactly` command inside a
+    /// `bs_match` command list. The standalone opcode still appears in
+    /// `.beam` files compiled with OTP <= 24, and DREAM must handle it for
+    /// full backward compatibility.
+    ///
+    /// Semantics (from OTP JIT `emit_bs_test_tail2`,
+    /// `erts/emulator/beam/jit/x86/instr_bs.cpp:379`):
+    ///   if bits_remaining(ms) != bits { jump fail } else { fall through }
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab:451` (opcode 121, arity 3);
+    /// `lib/compiler/src/beam_disasm.erl:1141`
+    /// (`resolve_inst({bs_test_tail2, ...})`); JIT implementation at
+    /// `erts/emulator/beam/jit/x86/instr_bs.cpp:379` and
+    /// `erts/emulator/beam/jit/arm/instr_bs.cpp:360`.
+    BsTestTail2 {
+        /// Failure label: branched to when the remaining bit count does not
+        /// equal `bits`.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Exact number of bits that must remain (compile-time constant `u`).
+        bits: u64,
+    },
+
     /// `bs_match_string {fail, ms, bits, string}` -- match a literal byte
     /// string against the head of the match context.
     ///
