@@ -10,20 +10,28 @@ Live probe added: `crates/dreamvm/tests/rebar3_probe.rs`. Exercises the
 cargo test -p dreamvm --test rebar3_probe -- --nocapture
 ```
 
-**Live probe result (2026-06-06):**
+**Live probe result (2026-06-06, after set_primary_archive landed):**
 
 ```
-{error, {step3_set_primary_archive, error, badarg}}
+{ok, rebar3_loaded}
 ```
 
-Steps 1 (`file:read_file/1`) and 2 (`file:read_file_info/1`) both pass.
-Step 3 (`erl_prim_loader:set_primary_archive/4`) raises `badarg`.
+All 5 steps pass.  The probe is now green.
 
-**Root cause:** `set_primary_archive` calls `erl_prim_loader:request/1`
-which calls `whereis(erl_prim_loader)` and sends a message to the
-registered process. DREAM has no running `erl_prim_loader` process; the
-`whereis/1` call returns `undefined`, and `undefined ! Msg` raises
-`badarg` (OTP `erts/preloaded/src/erl_prim_loader.erl:403-410`).
+**Previous blocker (now closed):** `set_primary_archive` raised `badarg`
+because DREAM had no `erl_prim_loader` process; the `whereis` call
+returned `undefined` and `undefined ! Msg` raised `badarg`.
+
+**Fix:** `("set_primary_archive", 4)` arm added to
+`dispatch_erl_prim_loader` in `dreamvm-interp`.  `CodePath` gained
+a `primary_archive` field and `set_primary_archive` /
+`enumerate_archive_ebin_dirs` / `read_from_primary_archive` methods.
+`which` and `read_module_bytes` now handle virtual paths under the
+primary archive root (Case 3).  OTP ref:
+`erl_prim_loader.erl::prim_set_primary_archive/5`.
+
+Also landed: `("add_pathsa", 2)` arm in `dispatch_code_bif` (the OTP
+27+ two-arg form used by step 4 of the probe, `cache` flag ignored).
 
 **Prior blocker closed:** `file:consult/1` is no longer the first blocker.
 DREAM now intercepts it as a Rust BIF (`dispatch_file_consult` in
@@ -270,7 +278,7 @@ now resolved. Items marked **[CONFIRMED]** were verified by the live probe.
 
 | Priority | Cliff | Commands blocked | Fix size | Status |
 | -------- | ----- | ---------------- | -------- | ------ |
-| 1 | `erl_prim_loader:set_primary_archive/4` not wired: `badarg` | ALL (escript archive startup) | Medium (intercept in dispatch_erl_prim_loader) | **[CONFIRMED, new #1]** |
+| 1 | `erl_prim_loader:set_primary_archive/4` not wired: `badarg` | ALL (escript archive startup) | Medium (intercept in dispatch_erl_prim_loader) | **[CLOSED: wired, probe green]** |
 | 2 | `open_port` `use_stdio` option: `badarg` | compile, shell (dep fetch) | Trivial (2 lines in dreamvm-port/ops.rs) | v0.5 #1 |
 | 3 | `file:consult` / `file_io_server` (Chain A `file_server_2`) | init_config, beam_lib | Medium for file:consult (wired); Large for file_io_server (Up Next #2) | **[CLOSED: file:consult wired as Rust BIF]** |
 | 4 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) | v0.5 #3 |
