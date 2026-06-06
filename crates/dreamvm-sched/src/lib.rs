@@ -4524,6 +4524,170 @@ impl Scheduler {
         }
     }
 
+    /// Apply the kernel env shutdown hooks before beginning the drain.
+    ///
+    /// Reads two keys from `application:get_env(kernel, ...)` and acts on each:
+    ///
+    /// * `shutdown_timeout` -- if set to a non-zero integer, overrides
+    ///   `shutdown_time_ms` (the `-shutdown_time` CLI deadline) with the
+    ///   env value.  Matches OTP `application_controller:terminate/2` lines
+    ///   1271-1274 (`application_controller.erl`).
+    ///
+    /// * `shutdown_func = {Mod, Fun}` -- if set to a `{atom, atom}` tuple,
+    ///   spawns a BEAM process calling `Mod:Fun(shutdown)` and drives it to
+    ///   completion before the caller proceeds with `begin_shutdown_drain`.
+    ///   The call is `catch Mod:Fun(Reason)` in OTP, so abnormal exits from
+    ///   the function are tolerated.  Matches OTP
+    ///   `application_controller:terminate/2` lines 1264-1270.
+    ///
+    /// # OTP reference
+    ///
+    /// `application_controller.erl:terminate/2` (lines 1264-1280):
+    /// ```erlang
+    /// terminate(Reason, S) ->
+    ///     case application:get_env(kernel, shutdown_func) of
+    ///         {ok, {M, F}} -> catch M:F(Reason);
+    ///         _ -> ok
+    ///     end,
+    ///     ShutdownTimeout = case application:get_env(kernel, shutdown_timeout) of
+    ///         undefined -> infinity;
+    ///         {ok, T}   -> T
+    ///     end,
+    ///     foreach(fun({_AppName, Id}) when is_pid(Id) ->
+    ///         ...
+    ///         after ShutdownTimeout -> exit(Id, kill) ...
+    ///     end, S#state.running), ...
+    /// ```
+    pub fn apply_kernel_shutdown_hooks(&mut self, shutdown_time_ms: &mut Option<u64>) {
+        // 1. Read shutdown_timeout: if set as a positive integer, override the
+        //    `-shutdown_time` CLI value.  OTP uses it as a per-app wait in the
+        //    AC terminate foreach loop; here we apply it to the overall drain
+        //    deadline when no CLI value was provided (matching the intent of
+        //    giving operators control via the kernel env).
+        let timeout_val: Option<u64> = {
+            let key = match self.atom_table.intern("shutdown_timeout") {
+                Ok(k) => Term(Repr::Atom(k)),
+                Err(_) => Term::nil(),
+            };
+            let (ctrl, ets) = (&self.application_controller, &self.ets_registry);
+            ctrl.get_env("kernel", &key, ets, &self.atom_table)
+                .and_then(|v| match v.0 {
+                    Repr::Int(n) if n > 0 => Some(n as u64),
+                    _ => None,
+                })
+        };
+        if let Some(ms) = timeout_val
+            && shutdown_time_ms.is_none()
+        {
+            tracing::info!(
+                shutdown_timeout_ms = ms,
+                "kernel env: shutdown_timeout overrides shutdown_time deadline"
+            );
+            *shutdown_time_ms = Some(ms);
+        }
+
+        // 2. Read shutdown_func: {Mod, Fun}.  If present and valid, spawn a
+        //    BEAM process that calls Mod:Fun(shutdown) and drive it to
+        //    completion before the caller hands off to begin_shutdown_drain.
+        //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
+        let shutdown_func: Option<(String, String)> = {
+            let key = match self.atom_table.intern("shutdown_func") {
+                Ok(k) => Term(Repr::Atom(k)),
+                Err(_) => Term::nil(),
+            };
+            let (ctrl, ets) = (&self.application_controller, &self.ets_registry);
+            ctrl.get_env("kernel", &key, ets, &self.atom_table)
+                .and_then(|v| match v.0 {
+                    Repr::Tuple(ref elems) if elems.len() == 2 => {
+                        let m = match &elems[0].0 {
+                            Repr::Atom(a) => a.atom().as_str().to_owned(),
+                            _ => return None,
+                        };
+                        let f = match &elems[1].0 {
+                            Repr::Atom(a) => a.atom().as_str().to_owned(),
+                            _ => return None,
+                        };
+                        Some((m, f))
+                    }
+                    _ => None,
+                })
+        };
+
+        let Some((mod_name, fun_name)) = shutdown_func else {
+            return;
+        };
+
+        tracing::info!(
+            module = %mod_name,
+            function = %fun_name,
+            "kernel env: calling shutdown_func before drain"
+        );
+
+        // Intern the module and function atoms.
+        let mod_idx = match self.atom_table.intern(&mod_name) {
+            Ok(idx) => idx,
+            Err(_) => {
+                tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
+                return;
+            }
+        };
+        let fun_idx = match self.atom_table.intern(&fun_name) {
+            Ok(idx) => idx,
+            Err(_) => {
+                tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
+                return;
+            }
+        };
+
+        // Resolve the module from the dispatch table.  If it is not loaded we
+        // skip the call (mirrors OTP `catch` semantics on an undefined module:
+        // the error is swallowed, shutdown proceeds normally).
+        let dm = match self.module_table.get(&mod_idx) {
+            Some(m) => (**m).clone(),
+            None => {
+                tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
+                return;
+            }
+        };
+
+        // Build the `shutdown` atom argument (OTP passes `Reason`).
+        let shutdown_arg = Term(Repr::Atom(match self.atom_table.intern("shutdown") {
+            Ok(a) => a,
+            Err(_) => return,
+        }));
+
+        // Spawn Mod:Fun(shutdown).  Uses the same pattern as
+        // `run_on_load_for_module`.
+        let hook_pid = self.spawn(
+            dm,
+            EntryPoint {
+                function: fun_idx,
+                args: vec![shutdown_arg],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Drive until the hook process exits or the slot budget is exhausted.
+        // OTP uses `catch`, so any exit reason (normal or abnormal) is fine.
+        // Budget: generous but bounded to prevent a wedged shutdown_func
+        // from hanging the node indefinitely.
+        const SHUTDOWN_FUNC_SLOT_BUDGET: usize = 500_000;
+        for _ in 0..SHUTDOWN_FUNC_SLOT_BUDGET {
+            match self.run_one() {
+                RunResult::Exited(pid, _, _) if pid == hook_pid => {
+                    tracing::debug!("shutdown_func {mod_name}:{fun_name}/1 completed");
+                    return;
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return,
+                _ => {}
+            }
+        }
+        tracing::warn!(
+            "shutdown_func {mod_name}:{fun_name}/1 did not complete within \
+             {SHUTDOWN_FUNC_SLOT_BUDGET} slots; proceeding with drain"
+        );
+    }
+
     /// Enqueue `exit(Master, shutdown)` to every running application master,
     /// preparing for a graceful teardown drain.
     ///

@@ -1,4 +1,5 @@
-//! Unit tests for `Scheduler::begin_shutdown_drain` and the `-shutdown_time`
+//! Unit tests for `Scheduler::begin_shutdown_drain`,
+//! `Scheduler::apply_kernel_shutdown_hooks`, and the `-shutdown_time`
 //! teardown fence.
 //!
 //! # What these tests cover
@@ -8,7 +9,17 @@
 //! teardown signal is drained at its next `LoopRec` boundary.  After the
 //! call the scheduler is ready for a drain loop that completes gracefully.
 //!
-//! Two scenarios are tested:
+//! `Scheduler::apply_kernel_shutdown_hooks` reads two `kernel` application
+//! env keys before the drain:
+//!
+//! * `shutdown_func = {Mod, Fun}` -- spawns `Mod:Fun(shutdown)` and drives
+//!   it to completion.  OTP: `application_controller:terminate/2` line 1264.
+//!
+//! * `shutdown_timeout = N` -- overrides the `-shutdown_time` CLI deadline
+//!   with `N` when no CLI value was given.  OTP:
+//!   `application_controller:terminate/2` line 1271.
+//!
+//! Scenarios tested:
 //!
 //! 1. **Well-behaved master** -- a process that enters `receive` and handles
 //!    any message exits normally after receiving the shutdown signal (trap_exit
@@ -19,10 +30,21 @@
 //! 2. **No-applications case** -- when no application masters are registered,
 //!    `begin_shutdown_drain` is a no-op and the process table stays empty.
 //!
+//! 3. **`shutdown_func` hook runs** -- when `kernel` env holds
+//!    `shutdown_func = {my_shutdown_hook, run}`, `apply_kernel_shutdown_hooks`
+//!    spawns the function and drives it to completion before the drain.
+//!
+//! 4. **`shutdown_timeout` overrides deadline** -- when `kernel` env holds
+//!    `shutdown_timeout = 50` and no CLI `-shutdown_time` was given,
+//!    `apply_kernel_shutdown_hooks` sets the effective deadline to 50 ms.
+//!
 //! # OTP citations
 //!
 //! - `application_controller.erl:1263`: iterates `S#state.running` and calls
 //!   `exit(Id, shutdown)` for each master.
+//! - `application_controller.erl:1264-1270`: reads `shutdown_func` env key
+//!   and calls `catch M:F(Reason)`.
+//! - `application_controller.erl:1271-1274`: reads `shutdown_timeout` env key.
 //! - `init.erl:shutdown_pids/4`: drives the drain loop bounded by the
 //!   `-shutdown_time` flag.
 //! - Signal delivery: `erl_proc_sig_queue.c:handle_exit_signal` (trap_exit
@@ -252,5 +274,154 @@ fn is_process_table_empty_false_for_fresh_scheduler() {
         sched.process_count(),
         0,
         "fresh scheduler run pool must be empty"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a minimal arity-1 module that discards its argument and
+// returns `ok`.  Used as the `shutdown_func` target in hook tests.
+//
+// The function `run/1` accepts one argument (X[0]) and immediately returns
+// `ok` without inspecting it -- matching the `catch M:F(Reason)` OTP call
+// pattern where the return value is ignored.
+// ---------------------------------------------------------------------------
+
+fn noop_shutdown_func_module(atom_table: &AtomTable, mod_name: &str) -> (DreamModule, AtomIndex) {
+    let name_idx = atom_table.intern(mod_name).expect("intern mod");
+    let func_idx = atom_table.intern("run").expect("intern run");
+    let ok_idx = atom_table.intern("ok").expect("intern ok");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        // X[0] holds the `shutdown` argument; discard it and return `ok`.
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Atom(ok_idx))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
+            name: func_idx.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+
+    (module, func_idx)
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `apply_kernel_shutdown_hooks` runs `shutdown_func` before the drain.
+//
+// When `kernel` env holds `shutdown_func = {my_shutdown_hook, run}`, the hook
+// runner process is spawned, calls `run/1` with `shutdown`, and exits normally
+// before the drain begins.  After the call the run pool is empty (hook process
+// has completed).
+//
+// OTP reference: `application_controller:terminate/2` lines 1264-1270
+// (`lib/kernel/src/application_controller.erl`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
+    let mut sched = make_scheduler();
+
+    // Build the shutdown_func target module and register it in the scheduler.
+    let (module, _func_idx) = noop_shutdown_func_module(sched.atom_table(), "my_shutdown_hook");
+    let mod_idx = module.name.clone();
+    sched.register_module(std::sync::Arc::new(module));
+
+    // Seed `kernel` env: `shutdown_func = {my_shutdown_hook, run}`.
+    {
+        let atoms = sched.arc_atom_table();
+        let key = Term(Repr::Atom(atoms.intern("shutdown_func").expect("intern")));
+        let mod_atom = Term(Repr::Atom(mod_idx));
+        let fun_atom = Term(Repr::Atom(atoms.intern("run").expect("intern")));
+        let val = Term(Repr::Tuple(vec![mod_atom, fun_atom]));
+        let (ctrl, ets) = sched.application_env_mut();
+        ctrl.set_env("kernel", key, val, false, ets, &atoms);
+    }
+
+    // No runnable processes before the hooks call.
+    assert_eq!(
+        sched.process_count(),
+        0,
+        "run pool must be empty before apply_kernel_shutdown_hooks"
+    );
+
+    // Apply hooks: must spawn and complete the shutdown_func process.
+    let mut deadline = None::<u64>;
+    sched.apply_kernel_shutdown_hooks(&mut deadline);
+
+    // The hook process ran and exited; the run pool is empty again.
+    assert_eq!(
+        sched.process_count(),
+        0,
+        "run pool must be empty after shutdown_func hook completes"
+    );
+
+    // `shutdown_timeout` was not set, so the deadline must remain None.
+    assert_eq!(
+        deadline, None,
+        "shutdown_timeout not set; deadline must remain None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: `apply_kernel_shutdown_hooks` overrides the deadline from
+//          `shutdown_timeout` when no CLI `-shutdown_time` was given.
+//
+// When `kernel` env holds `shutdown_timeout = 50` and the caller passes
+// `shutdown_time_ms = None` (no CLI value), the hook updates the deadline
+// to `Some(50)`.  When the caller already has a CLI value (e.g. 200ms) the
+// env value is ignored -- the CLI deadline wins.
+//
+// OTP reference: `application_controller:terminate/2` lines 1271-1274
+// (`lib/kernel/src/application_controller.erl`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
+    let mut sched = make_scheduler();
+
+    // Seed `kernel` env: `shutdown_timeout = 50`.
+    {
+        let atoms = sched.arc_atom_table();
+        let key = Term(Repr::Atom(
+            atoms.intern("shutdown_timeout").expect("intern"),
+        ));
+        let val = Term::from(50i64);
+        let (ctrl, ets) = sched.application_env_mut();
+        ctrl.set_env("kernel", key, val, false, ets, &atoms);
+    }
+
+    // Case A: no CLI value -- env value must be used.
+    let mut deadline_a = None::<u64>;
+    sched.apply_kernel_shutdown_hooks(&mut deadline_a);
+    assert_eq!(
+        deadline_a,
+        Some(50),
+        "shutdown_timeout=50 must set deadline to Some(50) when CLI value is None"
+    );
+
+    // Case B: CLI value already present -- env value must NOT override it.
+    let mut deadline_b = Some(200_u64);
+    sched.apply_kernel_shutdown_hooks(&mut deadline_b);
+    assert_eq!(
+        deadline_b,
+        Some(200),
+        "shutdown_timeout env must not override an existing CLI deadline"
     );
 }
