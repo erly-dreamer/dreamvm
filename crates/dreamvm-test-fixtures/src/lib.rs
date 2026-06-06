@@ -484,6 +484,20 @@ static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.beam");
 
 // ---------------------------------------------------------------------------
+// inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
+//
+// Exercises the inets application boot chain through DREAM:
+//   application:start(inets) -> inets:start(httpd, Config) ->
+//   httpd:info(Pid, [port]) -> httpc:request(Url) -> 200 ->
+//   application:stop(inets)
+//
+// Used by crates/dreamvm/tests/inets_probe.rs.
+// Source: sources/inets_probe.erl.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static INETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/inets_probe.beam");
+
+// ---------------------------------------------------------------------------
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
@@ -744,6 +758,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
         // dets readiness probe (v0.6 investigation).
         "dets_probe" => DETS_PROBE_BEAM,
+        // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
+        "inets_probe" => INETS_PROBE_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
@@ -877,6 +893,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gen_event_probe",
         "guards",
         "ho_bif_oracle",
+        "inets_probe",
         "jump_test",
         "logger_calls",
         "logger_olp_probe",

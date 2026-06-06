@@ -3977,6 +3977,38 @@ fn dispatch_runtime_bif(
             func_name, arity, args, ctx, caller_pid,
         );
     }
+    // erlang:alias/{0,1} and erlang:unalias/1 -- process-context BIFs that create
+    // and deactivate message aliases. These are in PROCESS_BIF_REGISTRY but need
+    // intercepting here to ensure they reach the correct dispatch path even when
+    // erlang.beam is loaded in the module table (otherwise the nif_error(undefined)
+    // stub body in erlang.beam would execute, raising error:undefined).
+    //
+    // OTP source: erts/preloaded/src/erlang.erl alias/0,1 + unalias/1;
+    //             erts/emulator/beam/bif.c alias_0, alias_1, unalias_1.
+    //
+    // The intercept is placed here (in dispatch_runtime_bif) rather than in
+    // dispatch_erlang_runtime_bif because we need the `caller_pid` argument,
+    // which is only available at this level.
+    if module_name == "erlang" {
+        match (func_name, arity) {
+            ("alias", 0) | ("alias", 1) | ("unalias", 1) => {
+                if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
+                    let caller = Pid::new(caller_pid.clone());
+                    return Some(
+                        ctx.process_bif_table
+                            .dispatch(idx, &caller, args, ctx.table)
+                            .map(|r| match r {
+                                dreamvm_error::BifReturn::Term(t) => t,
+                                _ => unreachable!(
+                                    "alias/unalias BIFs do not trap or use HO dispatch"
+                                ),
+                            }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver)
 }
 

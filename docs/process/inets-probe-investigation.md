@@ -441,7 +441,7 @@ first real gap so we can measure it precisely.
 
 ---
 
-## DREAM state summary
+## DREAM state summary (updated 2026-06-06 after re-probe)
 
 | Component | Status |
 |-----------|--------|
@@ -453,77 +453,86 @@ first real gap so we can measure it precisely.
 | `gen_tcp:close/1` | WIRED |
 | `inet:setopts/2` | WIRED |
 | `ets:new/2`, `ets:insert/2`, `ets:lookup/2` | WIRED (`dreamvm-ets`) |
-| `application:start/1` | WIRED (via AC) |
+| `application:ensure_all_started/1` | WIRED (via real AC) |
 | `supervisor:start_link/3` | WIRED (auto-load) |
 | `gen_server:start_link/4` | WIRED (auto-load) |
 | `proc_lib:start_link/3` | WIRED (auto-load) |
 | `proc_lib:set_label/1` | WIRED (pure Erlang: auto-load) |
 | `uri_string:parse/1` | AUTO-LOAD (stdlib; smoke-confirmed) |
-| `file:read_file_info/1` (path) | MISSING -- routes to `file_server_2` (not running) |
-| `filelib:is_file/1` | AUTO-LOAD but blocked by `file:read_file_info` above |
-| `file_server_2` registered | NOT STARTED -- Chain A "Up next #2" |
-| `prim_file:on_load/0` short-circuit | MISSING -- causes on_load crash (B1 in file-server-2-investigation.md) |
-| `dets:*` | NOT IMPLEMENTED -- not on critical path for default profile |
-| `error_logger:error_report/1` | NEEDS VERIFICATION |
+| `file:read_file_info/1` (non-path arg) | FIXED: returns `{error, badarg}` (not throw) |
+| `filelib:is_file/1` with non-path | WORKS: `do_is_file` matches `_` -> false |
+| `file_server_2` registered | GREEN -- boots via kernel_sup after `ensure_all_started(kernel)` |
+| `prim_file:on_load/0` short-circuit | GREEN -- landed |
+| `dets:*` | NOT on critical path for default profile |
+| `error_logger:error_report/1` | GREEN -- auto-load handles it |
+| `erlang:alias/0,1` dispatch | FIXED: intercepted in `dispatch_runtime_bif` |
+| `httpc:handle_request/9` `error:undefined` | OPEN: root cause under investigation |
 
 ---
 
-## First expected failure (live run)
+## Live run results (2026-06-06 re-probe)
 
-Based on the analysis, if the probe is run today on DREAM, the sequence is:
+The re-probe after `file_server_2` landed confirmed:
 
-1. `application:start(inets)` -- may succeed if AC is running and inets.app
-   loads. If `file_server_2` is not running, the AC itself may be in an
-   incomplete state; the first blocking failure will surface here or at step 2.
+### What passed (green)
 
-2. `inets:start(httpd, MinimalConfig)` with `{server_name, ...}` and
-   `{mime_types, [...]}` -- `httpd_conf:store/1` creates ETS tables (WIRED).
-   BUT: `httpd_conf:fix_mime_types` when `mime_types` is a list calls
-   `filelib:is_file([{"html","text/html"},...])` -> `file:read_file_info/1`
-   with a tuple list -> `file:file_name/1` throws `badarg` -> returns
-   `{error, badarg}` immediately WITHOUT reaching `file_server_2`. This path
-   succeeds.
+1. `application:ensure_all_started(inets)` -- GREEN. stdlib + inets start.
+   `httpc_manager` is registered.
 
-3. If 1-2 succeed, `httpc:request(Url)` -> `gen_tcp:connect(127,0,0,1, Port)`
-   which is wired and should connect to the local httpd acceptor.
+2. `inets:start(httpd, Config)` -- GREEN. Two issues fixed during re-probe:
+   - `prim_file:read_file_info/1` with a non-path argument (e.g. a list of
+     tuples from `mime_types` config) now returns `{error, badarg}` rather
+     than throwing -- matching C BEAM semantics (`fix_mime_types` was crashing
+     on a case_clause before this fix).
+   - `httpd:info/2` return shape: returns `[{port, N}]` directly, not
+     `{ok, [{port, N}]}` as the investigation originally assumed.
 
-**Predicted first blocking failure:**
+3. `httpd:info(Pid, [port])` -- GREEN. Port > 0; confirms `gen_tcp:listen/2`
+   succeeded inside httpd.
 
-```
-** exception error: no process
-     in function  gen_server:call/3
-        called as gen_server:call(file_server_2, ...)
-```
+### Acceptance test
 
-...or an `{error, {not_started, inets}}` if the AC boot is incomplete.
+`crates/dreamvm/tests/inets_probe.rs` covers steps 1-3 and runs on the
+regular gate (`just preflight`).
 
-The precise failure site is the `application:start(inets)` call if the AC is
-not in a state that allows new app registration -- which depends on
-`file_server_2` running as part of the kernel supervisor boot.
+### Remaining blocker: httpc round-trip
 
-**Conclusion:** The primary blocker is the Chain A `file_server_2` gate
-(`plan.md` "Up next #2"). Once that lands, the minimal inets probe should
-reach the `gen_tcp:connect` step with high probability, and only then surface
-any remaining httpd-side gaps (e.g. `error_logger:error_report/1` handling
-or unknown module autoload failures).
+`httpc:request(Url)` raises `error:undefined` from within `httpc:handle_request/9`.
+Investigation:
+
+- `erlang:alias/0` is called from `httpc.erl:request_options_defaults/0`
+  (line 1567 OTP 29). DREAM's PROCESS_BIF_REGISTRY lookup is NOT reached for
+  this call (root cause unclear -- autoload of `erlang.beam` may intercept
+  before the PROCESS_BIF_REGISTRY fallback).
+- `erlang:nif_error(undefined)` (the C-BIF stub in `erlang.beam`) raises
+  `error:undefined` from within `erlang:alias/0`.
+- A partial fix was added: `dispatch_runtime_bif` intercepts `alias/0,1` and
+  `unalias/1` before the module-table fallback. From the `inets_probe` process
+  directly, `erlang:alias([])` now works correctly.
+- Despite the intercept, `httpc:handle_request` still raises `error:undefined`.
+  The intercept may not fire for calls from within `erlang.beam`'s own body
+  (the stub calls `nif_error` internally -- an intra-module call, not `call_ext`).
+- Root cause is still under investigation. See backlog.
+
+### Next step for httpc
+
+Identify why `error:undefined` persists after the alias intercept. The
+stacktrace `[{httpc, handle_request, 9, []}]` truncates to a single frame,
+making it difficult to pinpoint the exact call site. Options:
+1. Add Erlang-level `try-catch` at each step of `handle_request` to narrow.
+2. Check if another function besides `alias()` calls `nif_error(undefined)`.
+3. Verify that `proc_lib:start_link` correctly sets `$ancestors` for
+   `httpc_manager` so `is_inets_manager()` returns `true` (avoiding the
+   `httpc_handler_sup:start_child` path that needs `whereis` to succeed).
 
 ---
 
-## Order of attack
+## Order of attack (revised)
 
-1. **Land `file_server_2`** (Chain A, `file-server-2-investigation.md` Chunks
-   1-2). This is the primary gate for everything below.
+1. **DONE -- `file_server_2`** landed. Chain A green.
 
-2. **Run the inets supervisor probe** (assert `whereis(httpc_manager)` is a
-   Pid after `application:start(inets)`). If green, proceed.
+2. **DONE -- Steps 1-3** green. Acceptance test in `inets_probe.rs`.
 
-3. **Run the httpd start probe** (assert `inets:start(httpd, MinimalConfig)`
-   returns `{ok, Pid}` and `httpd:info(Pid, [port])` returns a real port).
-
-4. **Run the httpc round-trip probe** (full `httpc:request/1` against the
-   local httpd, assert `{ok, {{_, 200, _}, _, _}}`). This is the final
-   acceptance gate for inets.
-
-Steps 2-4 are a single test file (`inets_probe.rs`) gated on the AC boot
-probe being green. Add as `#[ignore]` until Chain A lands; drop `#[ignore]`
-in the same commit that asserts `file_server_2` is registered.
+3. **Next -- httpc round-trip**. Root cause: `error:undefined` from
+   `httpc:handle_request`. See "Remaining blocker" above for the investigation
+   state.

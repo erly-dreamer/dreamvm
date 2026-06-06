@@ -51,8 +51,8 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    TimeFormat, error_atom, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list,
-    ok_file_info,
+    TimeFormat, error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist,
+    ok_charlist_list, ok_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -157,7 +157,23 @@ pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term
 }
 
 fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
-    let path = extract_path(filename)?;
+    // OTP `file:read_file_info/1,2` (and thus `prim_file:read_file_info/1,2`)
+    // always returns `{ok, Info} | {error, Reason}` -- it NEVER throws.  When
+    // the filename argument is not a valid path (e.g. a list of tuples as
+    // `filelib:is_file/1` passes when `mime_types` is a proplist), C BEAM
+    // returns `{error, badarg}`.  DREAM must do the same; propagating the
+    // exception as a throw diverges from BEAM and crashes callers that only
+    // pattern-match on the `{error, _}` return shape (e.g. `filelib:do_is_file`
+    // matching `_` -> false).
+    //
+    // OTP source: `prim_file_nif.c::read_info_nif` returns `{error, badarg}`
+    // for a non-path argument; `file.erl:check_and_call` forwards that value
+    // unchanged.  `filelib:eval_read_file_info/2` passes the value through
+    // without catching it; `filelib:do_is_file/2` catches any non-ok result
+    // in its wildcard arm and returns `false`.
+    let Ok(path) = extract_path(filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::read_file_info(&path) {
         Ok(info) => Ok(ok_file_info(info, time)),
         Err(p) => Ok(error_posix(p)),

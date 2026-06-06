@@ -131,6 +131,18 @@ pub(crate) fn error_posix(err: PosixError) -> Term {
     Term(Repr::Tuple(vec![term_atom(atom_error()), term_posix(err)]))
 }
 
+/// `{error, ReasonAtom}` for a named failure reason (e.g. `{error, badarg}`).
+///
+/// Used when C BEAM returns a typed error tuple rather than throwing -- for
+/// example `prim_file:read_file_info/1` with a non-path argument returns
+/// `{error, badarg}` on C BEAM but DREAM's `extract_path` would throw.
+pub(crate) fn error_named_reason(reason: &str) -> Term {
+    Term(Repr::Tuple(vec![
+        term_atom(atom_error()),
+        term_named_atom(reason),
+    ]))
+}
+
 /// `error` -- the bare atom `erl_prim_loader:read_file/1` returns on failure.
 pub(crate) fn error_atom() -> Term {
     term_atom(atom_error())
