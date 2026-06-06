@@ -42,8 +42,6 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
-mod application_controller;
-mod boot_executor;
 pub mod controllers;
 mod environment;
 mod module_registry;
@@ -51,12 +49,13 @@ mod pool;
 pub mod queue;
 mod task;
 
-pub use application_controller::{
+pub use controllers::ControllerSet;
+pub use controllers::application::{
     AppCallback, AppKeys, AppKeysLoadError, ApplicationController, MaxLimit, StartType, StartedApp,
     is_app_running, kernel_app_keys_from_code_path, load_app_keys_from_bytes,
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
-pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use environment::Environment;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
@@ -329,13 +328,13 @@ pub struct NoprocReply {
 /// (per `docs/crates/dreamvm-sched.md`) is infrastructure-ready but
 /// only `LatencyPolicy` is populated.
 ///
-/// After Phase 3 of the god-object decomposition the field set is:
+/// After Phase 4 of the god-object decomposition the field set is:
 ///   - `pool`, `table` -- run-loop state
 ///   - `env: Environment` -- VM-wide shared state (atoms, BIF tables, ETS,
 ///     module registry, code server, persistent terms, VM registries)
-///   - `port_table`, `application_controller` -- I/O glue + OTP services
-///     (will move to `SchedulerIo` / `ControllerSet` in Phases 4-5)
-///   - `pending_dist_replies`, `dist_inbox_*`, `pending_halt` -- I/O glue
+///   - `controllers: ControllerSet` -- OTP-service state (AC, future controllers)
+///   - `port_table`, `pending_dist_replies`, `dist_inbox_*`, `pending_halt`
+///     -- I/O glue (will move to `SchedulerIo` in Phase 5)
 ///
 /// See `docs/design/sched-decomposition.md` for the full decomposition plan.
 pub struct Scheduler {
@@ -359,15 +358,13 @@ pub struct Scheduler {
     /// The scheduler holds the authoritative `PortTable`; callers that need
     /// to open ports should obtain a `&mut PortTable` via `port_table_mut()`.
     port_table: PortTable,
-    /// Scheduler-side application-controller state (ADR 0012 stripped version).
+    /// OTP-service controllers bundled together (Phase 4 of the god-object
+    /// decomposition). Holds the `ApplicationController` and any future
+    /// controller-shaped state that belongs to OTP services rather than the
+    /// run loop.
     ///
-    /// Owns the pre-boot `ac_tab` env table and tracks started applications
-    /// for the Rust-side start-type exit policy. The placeholder pid is
-    /// registered as `application_controller` so pre-boot `gen_server:call`s
-    /// from OTP code reach it (calls wedge without the Rust-AC intercept;
-    /// tests that trigger this are `#[ignore]`d pending a proper pre-boot
-    /// `kernelProcess(application_controller)` setup).
-    application_controller: ApplicationController,
+    /// See `docs/design/sched-decomposition.md` Phase 4.
+    controllers: ControllerSet,
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
     ///
     /// Accumulated by [`Self::apply_dist_events`] when a `DistEvent::MonitorP`
@@ -532,7 +529,7 @@ impl Scheduler {
         // still happens on demand for pre-AC Rust-side env seeding; the
         // boot-script-time-ordering of those seeds vs the AC kernelProcess
         // directive is the substrate follow-on tracked in plan.md.
-        let application_controller = ApplicationController::new(controller_pid);
+        let controllers = ControllerSet::new(ApplicationController::new(controller_pid));
 
         // Bundle the 17 VM-environment fields into an `Environment` value.
         // The `dispatch_table` Arc<HashMap> and `export_registry` Arc are passed
@@ -552,7 +549,7 @@ impl Scheduler {
             table,
             env,
             port_table: PortTable::new(),
-            application_controller,
+            controllers,
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
@@ -728,7 +725,7 @@ impl Scheduler {
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         pids.sort_by_key(|p| p.id());
-        let ac_placeholder = self.application_controller.controller_pid().clone();
+        let ac_placeholder = self.controllers.ac.controller_pid().clone();
         for pid in pids {
             let status_str = self
                 .table
@@ -2461,7 +2458,8 @@ impl Scheduler {
             _ => None,
         };
         let (app_name, down) = self
-            .application_controller
+            .controllers
+            .ac
             .master_exited(exited_pid, reason_atom.as_deref())?;
         if !down {
             return None;
@@ -2502,11 +2500,11 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     fn deliver_node_teardown(&mut self) {
-        let masters = self.application_controller.drain_running_masters();
+        let masters = self.controllers.ac.drain_running_masters();
         if masters.is_empty() {
             return;
         }
-        let controller = self.application_controller.controller_pid().clone();
+        let controller = self.controllers.ac.controller_pid().clone();
         let from = dreamvm_term::Pid::new(controller);
         let shutdown = Term(dreamvm_term::Repr::Atom(
             self.env
@@ -4070,7 +4068,7 @@ impl Scheduler {
     /// lives in the registry; the controller gates the `set_env` writes), and a
     /// single split borrow avoids two overlapping `&mut self` calls.
     pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &mut EtsRegistry) {
-        (&mut self.application_controller, &mut self.env.ets_registry)
+        (&mut self.controllers.ac, &mut self.env.ets_registry)
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary
@@ -4541,7 +4539,7 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.application_controller, &self.env.ets_registry);
+            let (ctrl, ets) = (&self.controllers.ac, &self.env.ets_registry);
             ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Int(n) if n > 0 => Some(n as u64),
@@ -4567,7 +4565,7 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.application_controller, &self.env.ets_registry);
+            let (ctrl, ets) = (&self.controllers.ac, &self.env.ets_registry);
             ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Tuple(ref elems) if elems.len() == 2 => {
