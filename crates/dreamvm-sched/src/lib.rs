@@ -1951,10 +1951,11 @@ impl Scheduler {
                 // max_heap_size enforcement: after GC, check if the total
                 // live heap (young + old) exceeds the process's limit.
                 //
-                // OTP: `erl_gc.c::need_fullsweep` + `erts_garbage_collect`
-                // check `MAX_HEAP_SIZE_GET(p)` and may set `ERTS_PSFLG_EXITING`.
-                // When kill=true (the default), the process is killed with
-                // `{max_heap_size, #{ size => Limit, ... }}` as the reason.
+                // OTP: `erl_gc.c::has_reached_max_heap_size` (line 3699) checks
+                // `used > MAX_HEAP_SIZE_GET(p)`; if true, `reached_max_heap_size`
+                // (line 3710) runs the logger and/or kill path depending on flags.
+                // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
+                // is set; OTP callers kill the process on a non-zero return.
                 //
                 // The check runs after every GC, not just full sweeps, so
                 // `on_heap` mailbox length also counts (OTP counts message
@@ -1962,9 +1963,7 @@ impl Scheduler {
                 // mailbox len * 1 word each -- a conservative undercount that
                 // is safe: if the heap itself exceeds the limit without messages
                 // the process is still killed).
-                if let (Some(limit), true) =
-                    (proc.flags.max_heap_size, proc.flags.max_heap_size_kill)
-                {
+                if let Some(limit) = proc.flags.max_heap_size {
                     let heap_words = proc.heap.young_len() + proc.heap.old_len();
                     // Count on-heap mailbox messages toward the limit.
                     let mailbox_words = if !proc.flags.message_queue_data_off_heap {
@@ -1974,20 +1973,35 @@ impl Scheduler {
                     };
                     let total = heap_words + mailbox_words;
                     if total > limit {
-                        // Kill the process. Set status to Exiting so the
-                        // scheduler's result-handling arm runs the standard
-                        // cleanup path.  We push a synthetic kill to the
-                        // process's own signal queue so the drain loop applies
-                        // the kill semantics (no trap_exit bypass for max_heap
-                        // -- OTP kills unconditionally regardless of trap_exit).
-                        //
-                        // OTP: `erts_proc_exit_handle_monitor_down` marks the
-                        // process `ERTS_PSFLG_EXITING` and delivers
-                        // `{max_heap_size, Limit}` as the exit reason.
-                        // DREAM uses `ExitReason::Abnormal` with the tuple
-                        // reason to pass through trap_exit normally (in OTP
-                        // max_heap_size death IS trappable by trap_exit).
-                        max_heap_size_kill(proc, limit, &self.atom_table);
+                        let should_kill = proc.flags.max_heap_size_kill;
+                        let should_log = proc.flags.max_heap_size_error_logger;
+                        if should_log {
+                            // OTP source: `erl_gc.c::reached_max_heap_size` line 3728:
+                            // `erts_send_error_term_to_logger` when `MAX_HEAP_SIZE_LOG`.
+                            // DREAM emits a `tracing::error!` to the runtime log since
+                            // the OTP error_logger subsystem is the Erlang-side
+                            // `logger` application (not wired at v0.6).
+                            // The log fires unconditionally of `kill`; OTP also logs
+                            // when kill=false (the "warn but don't kill" config).
+                            tracing::error!(
+                                total_heap_words = total,
+                                limit_words = limit,
+                                kill = should_kill,
+                                "max_heap_size limit reached"
+                            );
+                        }
+                        if should_kill {
+                            // Kill the process. Sets status to Exiting so the
+                            // scheduler's result-handling arm runs the standard
+                            // cleanup path.
+                            //
+                            // OTP: `erl_gc.c::reached_max_heap_size` returns
+                            // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
+                            // calls `erts_set_self_exiting`. DREAM transitions
+                            // via `max_heap_size_do_kill` which sets
+                            // `ProcessStatus::Exiting(is_normal=false)`.
+                            max_heap_size_do_kill(proc, limit, &self.atom_table);
+                        }
                     }
                 }
 
@@ -4400,27 +4414,28 @@ impl Scheduler {
 }
 
 // ---------------------------------------------------------------------------
-// apply_dist_events helpers (task #5 chunk 2)
+// max_heap_size enforcement helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a DREAM `Term` carrying an exit reason to `ExitReason`.
-///
-/// Mirrors `dreamvm_distribution::router::etf_term_to_exit_reason` but
-/// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
-/// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
-/// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
 /// Kill a process for exceeding its `max_heap_size` limit.
 ///
-/// Constructs the OTP-faithful exit reason
-/// `{max_heap_size, #{ size => Limit, kill => true, ... }}`
-/// and transitions the process to `ProcessStatus::Exiting`.
+/// Transitions the process to `ProcessStatus::Exiting(is_normal=false)`.
+/// The exit reason is conceptually
+/// `{max_heap_size, #{size => Limit, kill => true, ...}}` but is not stored
+/// explicitly in `ExitStatusReason` (which only tracks `is_normal`); the
+/// richer reason is observable via `trap_exit` message delivery, which the
+/// exit cascade builds from the `Exiting` state.
 ///
-/// OTP: `erl_gc.c` -- when `MAX_HEAP_SIZE_GET(p)` is exceeded the GC
-/// calls `erts_set_self_exiting(c_p, am_max_heap_size)`. DREAM uses the
-/// richer `{max_heap_size, Limit}` 2-tuple form so callers with
-/// `trap_exit = true` can observe the limit. Unlike the `kill` signal
-/// (which bypasses trap_exit), a max_heap_size kill IS trappable.
-fn max_heap_size_kill(proc: &mut dreamvm_process::Process, limit: usize, atom_table: &AtomTable) {
+/// OTP: `erl_gc.c::reached_max_heap_size` line 3768 -- when
+/// `MAX_HEAP_SIZE_KILL` is set, returns non-zero so the GC caller invokes
+/// `erts_set_self_exiting(c_p, am_max_heap_size)`. Unlike the `kill` signal
+/// (which bypasses trap_exit), a max_heap_size kill IS trappable (OTP uses
+/// `am_max_heap_size` as a normal exit signal, not `kill`).
+fn max_heap_size_do_kill(
+    proc: &mut dreamvm_process::Process,
+    limit: usize,
+    atom_table: &AtomTable,
+) {
     use dreamvm_process::ProcessStatus;
     use dreamvm_term::Repr;
 
@@ -4445,6 +4460,16 @@ fn max_heap_size_kill(proc: &mut dreamvm_process::Process, limit: usize, atom_ta
     let _ = reason; // reason is stored in the Exiting status implicitly
 }
 
+// ---------------------------------------------------------------------------
+// apply_dist_events helpers (task #5 chunk 2)
+// ---------------------------------------------------------------------------
+
+/// Convert a DREAM `Term` carrying an exit reason to `ExitReason`.
+///
+/// Mirrors `dreamvm_distribution::router::etf_term_to_exit_reason` but
+/// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
+/// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
+/// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
 fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
     match &reason.0 {
         Repr::Atom(idx) => {

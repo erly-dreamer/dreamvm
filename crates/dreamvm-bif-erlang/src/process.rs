@@ -2829,8 +2829,10 @@ fn bif_process_flag(
         //   `{max_heap_size, #{ size => N, kill => Kill, ... }}`.
         //
         // OTP source: `erl_gc.c::need_fullsweep` + `erts_set_gc_state`.
+        // Capture the old flags before mutating.
         let prev_size = proc.flags.max_heap_size.unwrap_or(0);
         let prev_kill = proc.flags.max_heap_size_kill;
+        let prev_error_logger = proc.flags.max_heap_size_error_logger;
         match &value.0 {
             Repr::Int(n) if *n >= 0 => {
                 proc.flags.max_heap_size = if *n == 0 {
@@ -2838,14 +2840,21 @@ fn bif_process_flag(
                 } else {
                     Some(*n as usize)
                 };
-                proc.flags.max_heap_size_kill = true; // default: kill
+                // Integer form resets kill=true, error_logger=true (OTP defaults).
+                // OTP source: `bif.c::erts_max_heap_size` integer arm sets
+                // `*max_heap_flags = H_MAX_FLAGS` which includes both bits.
+                proc.flags.max_heap_size_kill = true;
+                proc.flags.max_heap_size_error_logger = true;
             }
             Repr::Map(map) => {
                 // Parse `#{ size => N, kill => Bool, error_logger => Bool }`.
                 // OTP `bif.c::process_flag_2` parses the map with
-                // `erts_check_max_heap_size_map`.
-                let mut size: Option<usize> = None;
-                let mut kill = true;
+                // `erts_check_max_heap_size_map` / `erts_max_heap_size`.
+                // OTP source: `bif.c:3804` -- `am_error_logger` key,
+                // `am_kill` key, `am_size` key.
+                let mut size: Option<usize> = proc.flags.max_heap_size; // keep existing if absent
+                let mut kill = proc.flags.max_heap_size_kill;
+                let mut error_logger = proc.flags.max_heap_size_error_logger;
                 for (k, v) in map {
                     if is_atom_named(k, "size") {
                         if let Repr::Int(n) = &v.0 {
@@ -2853,18 +2862,23 @@ fn bif_process_flag(
                         }
                     } else if is_atom_named(k, "kill") {
                         kill = is_atom_named(v, "true");
+                    } else if is_atom_named(k, "error_logger") {
+                        error_logger = is_atom_named(v, "true");
                     }
-                    // `error_logger` accepted but not acted on.
+                    // `include_shared_binaries` accepted but not acted on
+                    // (DREAM has no separate binary vheap at v0.6).
                 }
                 proc.flags.max_heap_size = size;
                 proc.flags.max_heap_size_kill = kill;
+                proc.flags.max_heap_size_error_logger = error_logger;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
-        // Return the previous value as an integer (or 0 for "no limit").
-        // OTP returns the previous integer value; DREAM follows the same rule.
-        let _ = prev_kill; // kill flag read-back is in map form only; skip for now
-        Ok(Term::from(prev_size as i64))
+        // Return the previous value as a map `#{size => N, kill => Bool, error_logger => Bool}`.
+        // OTP source: `bif.c:2149` -- `old_value = erts_max_heap_size_map(...)`.
+        // The map form is the canonical return even when set via integer.
+        let old_map = build_max_heap_size_map(prev_size, prev_kill, prev_error_logger);
+        Ok(old_map)
     } else if is_atom_named(&flag, "fullsweep_after") {
         // `process_flag(fullsweep_after, N)` -- major GC after N minor GCs.
         //
@@ -3364,15 +3378,15 @@ fn bif_process_info(
         let fullsweep_after = proc.heap.max_minor_gcs() as i64;
         let min_heap_size = proc.flags.min_heap_size as i64;
         let min_bin_vheap = proc.flags.min_bin_vheap_size as i64;
-        // max_heap_size: OTP returns a map `#{size => N, kill => bool, ...}` or
-        // the integer 0 when unset.  Return the integer size form for simplicity
-        // (observer_cli reads it as an integer via `maps:get(size, Val, 0)`
-        // which handles both; crash reports display it directly).
-        let max_heap_val = proc
-            .flags
-            .max_heap_size
-            .map(|n| Term(Repr::Int(n as i64)))
-            .unwrap_or(Term(Repr::Int(0)));
+        // max_heap_size: OTP returns a map `#{size => N, kill => Bool, error_logger => Bool}`.
+        // OTP source: `erl_bif_info.c::erts_process_info` calls `erts_max_heap_size_map`.
+        // The 3-key map mirrors `process_info(Pid, max_heap_size)`.
+        let max_heap_val = {
+            let size = proc.flags.max_heap_size.unwrap_or(0);
+            let kill = proc.flags.max_heap_size_kill;
+            let error_logger = proc.flags.max_heap_size_error_logger;
+            build_max_heap_size_map(size, kill, error_logger)
+        };
 
         let items = vec![
             Term(Repr::Tuple(vec![
@@ -3587,14 +3601,15 @@ fn bif_process_info(
         let n = proc.flags.min_bin_vheap_size as i64;
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
     } else if is_atom_named(&key, "max_heap_size") {
-        // OTP: `{max_heap_size, #{size => N, kill => Bool, error_logger => Bool}}`
-        // or the integer 0 when unset.  OTP source: `erl_bif_info.c:2014`
-        // `ERTS_PI_IX_MAX_HEAP_SIZE` -- `erts_max_heap_size_map(...)`.
-        // Real-impl: return the integer size (0 = unset) -- a subset of the
-        // full map that is sufficient for `observer_cli` and crash reports.
-        // Full map form requires building an Erlang map, deferred to v0.6.
-        let n = proc.flags.max_heap_size.map(|s| s as i64).unwrap_or(0);
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+        // OTP: `{max_heap_size, #{size => N, kill => Bool, error_logger => Bool}}`.
+        // OTP source: `erl_bif_info.c:2014` `ERTS_PI_IX_MAX_HEAP_SIZE` calls
+        // `erts_max_heap_size_map(factory, MAX_HEAP_SIZE_GET(rp), MAX_HEAP_SIZE_FLAGS_GET(rp))`.
+        // The map is always returned; 0 means "no limit" when size=0.
+        let size = proc.flags.max_heap_size.unwrap_or(0);
+        let kill = proc.flags.max_heap_size_kill;
+        let error_logger = proc.flags.max_heap_size_error_logger;
+        let map = build_max_heap_size_map(size, kill, error_logger);
+        Ok(Term(Repr::Tuple(vec![key, map])))
     } else if is_atom_named(&key, "message_queue_data") {
         // OTP: `{message_queue_data, off_heap | on_heap}` -- the mailbox storage
         // policy set by `process_flag(message_queue_data, Mode)`.
@@ -5407,6 +5422,35 @@ fn bif_resume_process_1(
         table.pending_wakeups.push(target_erl);
     }
     Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// max_heap_size map builder
+// ---------------------------------------------------------------------------
+
+/// Build the OTP `#{size => N, kill => Bool, error_logger => Bool}` map for
+/// `max_heap_size`.
+///
+/// Used by `process_flag/2` (return the old value) and `process_info/2`
+/// (return the current value).
+///
+/// OTP source: `erl_gc.c::erts_max_heap_size_map` (line 3776) builds a 4-key
+/// map `#{error_logger, include_shared_binaries, kill, size}`. DREAM omits
+/// `include_shared_binaries` (no separate binary vheap at v0.6); the 3-key
+/// form `#{error_logger, kill, size}` is what OTP observers actually inspect.
+fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term {
+    let bool_atom = |b: bool| -> Term {
+        if b {
+            cached_atom!("true")
+        } else {
+            cached_atom!("false")
+        }
+    };
+    Term::map_from_pairs(vec![
+        (cached_atom!("size"), Term::from(size as i64)),
+        (cached_atom!("kill"), bool_atom(kill)),
+        (cached_atom!("error_logger"), bool_atom(error_logger)),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -9890,13 +9934,23 @@ mod tests {
                     match &cell.0.0 {
                         Repr::Tuple(elems) if elems.len() == 2 => {
                             if let Repr::Atom(a) = &elems[0].0 {
-                                keys.push(a.atom().as_str().to_owned());
-                                // Value must be an integer.
-                                assert!(
-                                    matches!(&elems[1].0, Repr::Int(_)),
-                                    "gc_list value for key {} must be integer",
-                                    a.atom().as_str()
-                                );
+                                let key_name = a.atom().as_str().to_owned();
+                                keys.push(key_name.clone());
+                                // All values are integers except max_heap_size,
+                                // which OTP returns as a map (#{size=>N, kill=>bool,
+                                // error_logger=>bool}). OTP source: `erl_gc.c:3776`.
+                                if key_name == "max_heap_size" {
+                                    assert!(
+                                        matches!(&elems[1].0, Repr::Map(_)),
+                                        "gc_list max_heap_size value must be a map, got {:?}",
+                                        &elems[1].0
+                                    );
+                                } else {
+                                    assert!(
+                                        matches!(&elems[1].0, Repr::Int(_)),
+                                        "gc_list value for key {key_name} must be integer"
+                                    );
+                                }
                             }
                         }
                         other => panic!("gc list element must be a 2-tuple, got {other:?}"),

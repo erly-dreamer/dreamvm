@@ -424,9 +424,24 @@ pub struct ProcessFlags {
     /// Whether to kill the process when `max_heap_size` is exceeded.
     ///
     /// OTP source: the `kill` key in the `max_heap_size` map option; stored
-    /// in `ERTS_PROC_SET_MAX_HEAP_SIZE` flags. When false, the GC logs a
-    /// warning but does not kill. Default: true (kill on exceed).
+    /// in `ERTS_PROC_SET_MAX_HEAP_SIZE` flags (`MAX_HEAP_SIZE_KILL`).
+    /// When false, the GC logs a warning (if `error_logger` is set) but does
+    /// not kill. Default: true (kill on exceed).
+    ///
+    /// OTP source: `erl_process.h::MAX_HEAP_SIZE_KILL`; `erl_gc.c::reached_max_heap_size`.
     pub max_heap_size_kill: bool,
+
+    /// Whether to emit an error-logger message when `max_heap_size` is exceeded.
+    ///
+    /// OTP source: the `error_logger` key in the `max_heap_size` map option;
+    /// stored in the `MAX_HEAP_SIZE_LOG` bit of `MAX_HEAP_SIZE_FLAGS_GET(p)`.
+    /// When true, a `heap_size_limit_reached` diagnostic is logged regardless
+    /// of whether the process is also killed. Default: true (log on exceed).
+    ///
+    /// OTP source: `erl_process.h::MAX_HEAP_SIZE_LOG`;
+    /// `erl_gc.c::reached_max_heap_size` `MAX_HEAP_SIZE_LOG` branch;
+    /// `bif.c::erts_max_heap_size` `am_error_logger` key.
+    pub max_heap_size_error_logger: bool,
 
     /// `process_flag(fullsweep_after, N)` -- major GC after N minor GCs.
     ///
@@ -587,6 +602,7 @@ impl Default for ProcessFlags {
             error_handler: None,
             max_heap_size: None,
             max_heap_size_kill: true,
+            max_heap_size_error_logger: true,
             fullsweep_after: None,
             min_bin_vheap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             message_queue_data_off_heap: false,
