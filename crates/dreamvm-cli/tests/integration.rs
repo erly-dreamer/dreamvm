@@ -649,6 +649,40 @@ fn daemon_check_seeds_sys_config_without_error() {
     let _ = std::fs::remove_file(&sys);
 }
 
+#[test]
+fn daemon_check_accepts_multiple_sys_config_flags() {
+    // Two --sys-config flags are accepted by clap (Vec<PathBuf> / append) and
+    // both must resolve cleanly. The CLI exits 0 -- proving the multi-flag path
+    // wires through without error.
+    //
+    // OTP ref: erlexec.c accumulates -config flags in config_scripts[] and
+    // passes each as a separate -config init arg (erts/etc/common/erlexec.c
+    // line ~673).
+    let dir = std::env::temp_dir();
+    let id = std::process::id();
+    let first = dir.join(format!("dreamvm-cli-multi-a-{id}.config"));
+    let second = dir.join(format!("dreamvm-cli-multi-b-{id}.config"));
+    std::fs::write(&first, b"[{myapp, [{port, 1234}]}].").unwrap();
+    std::fs::write(&second, b"[{myapp, [{debug, true}]}].").unwrap();
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--name",
+            "dream_multi_cfg@127.0.0.1",
+            "--sys-config",
+            first.to_str().unwrap(),
+            "--sys-config",
+            second.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+}
+
 // ---------------------------------------------------------------------------
 // Phase 6.0: `daemon --start <app>` auto-starts the OTP application tree.
 //

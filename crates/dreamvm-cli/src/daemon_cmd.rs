@@ -4413,6 +4413,44 @@ mod tests {
         );
     }
 
+    /// A missing path in the middle of a stack is a loud usage error -- the
+    /// entire seed_env_table call fails immediately (fail-fast, operator-facing
+    /// startup).
+    ///
+    /// OTP note: `application_controller:check_conf_sys/4` accumulates file
+    /// errors and logs them without halting (kernel/src/application_controller.erl
+    /// `check_conf_sys/4` pattern clause for `{error, ...}`).  DREAM diverges
+    /// intentionally: a missing config file at startup is an operator mistake
+    /// that should fail loudly rather than silently produce a partially-configured
+    /// node.  The error message includes the missing path so the operator can
+    /// identify the problem immediately.
+    #[test]
+    fn seed_env_missing_middle_path_is_loud_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.config");
+        let missing = dir.path().join("does_not_exist.config");
+        let third = dir.path().join("third.config");
+        std::fs::write(&first, b"[{myapp, [{port, 1}]}].").unwrap();
+        // `missing` is intentionally not created.
+        std::fs::write(&third, b"[{myapp, [{port, 3}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![first, missing.clone(), third];
+
+        let mut sched = test_scheduler();
+        let result = seed_env_table(&mut sched, &args);
+
+        assert!(
+            result.is_err(),
+            "seed_env_table must return an error when a path in the stack does not exist"
+        );
+        let msg = result.unwrap_err().message;
+        assert!(
+            msg.contains(missing.to_str().unwrap()),
+            "error message must name the missing path; got: {msg}"
+        );
+    }
+
     // -- configure_vm_flags end-to-end scheduler wiring -----------------------
     //
     // These tests pin that configure_vm_flags actually reaches into the
@@ -4536,20 +4574,25 @@ mod tests {
     fn configure_vm_flags_stored_only_flags_succeed_without_error() {
         let mut args = bare_daemon_args();
         args.erl_flags = vec![
-            "+Q".to_string(), "65536".to_string(),
-            "+S".to_string(), "8".to_string(),
-            "+t".to_string(), "2097152".to_string(),
+            "+Q".to_string(),
+            "65536".to_string(),
+            "+S".to_string(),
+            "8".to_string(),
+            "+t".to_string(),
+            "2097152".to_string(),
             "+Bd".to_string(),
-            "+W".to_string(), "w".to_string(),
+            "+W".to_string(),
+            "w".to_string(),
         ];
         let mut sched = test_scheduler();
 
         // All of these are parsed-and-stored; none produces a DaemonError.
-        configure_vm_flags(&mut sched, &args)
-            .unwrap_or_else(|e| panic!(
+        configure_vm_flags(&mut sched, &args).unwrap_or_else(|e| {
+            panic!(
                 "configure_vm_flags must not error on stored-only flags: {}",
                 e.message
-            ));
+            )
+        });
 
         // ProcessTable is unaffected (only +P touches it).
         let default_sched = test_scheduler();
