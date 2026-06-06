@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T13:58:29Z"
-git_commit   = "0d7d87190462b7e4289680735793c5db8bedaa9f"
+generated_at = "2026-06-06T14:05:27Z"
+git_commit   = "ff533f39cd275f91313280e6a136f4b10eff32ab"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -31,6 +31,8 @@ compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
 cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
+dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
+dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 ets_foldl_receive_park_test = "8c131af141d9b8db2238c4b3205f942c6b427a0e33294bb178b45eba09e4b325"

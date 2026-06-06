@@ -309,6 +309,22 @@ static WRITABLE_BINARY_BEAM: &[u8] = include_bytes!("../fixtures/writable_binary
 static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_change_test.beam");
 
 // ---------------------------------------------------------------------------
+// Scenario 1 (DREAM 2PC) rolling-upgrade sentinel (v1 and v2).
+//
+// `dreamvm_rolling_sentinel` (v1) exports `which/0 -> v1`.
+// `dreamvm_rolling_sentinel_v2` has the same *module name* (`dreamvm_rolling_sentinel`)
+// but returns `v2` from `which/0`. Both are needed by the 2PC rolling-upgrade
+// smoke test in `crates/dreamvm-code-server-cluster/tests/rolling_upgrade_2pc.rs`:
+// the test pre-loads v1 on every node, then runs a 2PC reload with v2 bytecode
+// and asserts atomicity before/after the commit across all 3 instances.
+// ---------------------------------------------------------------------------
+
+static DREAMVM_ROLLING_SENTINEL_BEAM: &[u8] =
+    include_bytes!("../fixtures/dreamvm_rolling_sentinel.beam");
+static DREAMVM_ROLLING_SENTINEL_V2_BEAM: &[u8] =
+    include_bytes!("../fixtures/dreamvm_rolling_sentinel_v2.beam");
+
+// ---------------------------------------------------------------------------
 // C.3 failure-path fixtures: code_change/3 error paths.
 // Verify OTP semantics for the three code_change failure modes:
 //   g3_cc_error_test:     code_change/3 returns {error, Reason}
@@ -553,6 +569,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
         // G3 gen_statem code_change/4 fixture.
         "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
+        // Scenario 1 (DREAM 2PC) rolling-upgrade sentinel.
+        // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
+        "dreamvm_rolling_sentinel" => DREAMVM_ROLLING_SENTINEL_BEAM,
+        "dreamvm_rolling_sentinel_v2" => DREAMVM_ROLLING_SENTINEL_V2_BEAM,
         // C.4 supervisor max_restarts exceeded.
         "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
         "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
@@ -661,6 +681,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1d_sup_driver",
         "g1d_sup_probe",
         "g1d_sup_smoke",
+        "dreamvm_rolling_sentinel",
+        // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
+        // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
+        // including it would cause registry_iter_is_deterministic_and_complete in
+        // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
+        // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "g3_cc_error_test",
         "g3_cc_exception_test",
         "g3_cc_undef_test",
