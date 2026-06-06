@@ -1270,11 +1270,12 @@ impl DreamNode {
                 let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
                 let local_monitors = old_peer.conn.local_monitors.downs_on_nodedown();
                 if !link_pairs.is_empty() || !local_monitors.is_empty() {
-                    self.pending_restart_fanouts.push_back(PendingRestartFanout {
-                        node: node.to_owned(),
-                        link_pairs,
-                        local_monitors,
-                    });
+                    self.pending_restart_fanouts
+                        .push_back(PendingRestartFanout {
+                            node: node.to_owned(),
+                            link_pairs,
+                            local_monitors,
+                        });
                 }
             }
         }
@@ -2338,7 +2339,11 @@ impl DreamNode {
                     .into_iter()
                     .map(|(watcher, ref_, target)| {
                         use dreamvm_term::Ref as DreamRef;
-                        (DreamPid::new(watcher), DreamRef::new(ref_), DreamPid::new(target))
+                        (
+                            DreamPid::new(watcher),
+                            DreamRef::new(ref_),
+                            DreamPid::new(target),
+                        )
                     })
                     .collect(),
             });
@@ -3617,11 +3622,12 @@ mod tests {
 
         // Inject what check_peer_restart would have extracted from the old pool
         // entry if one existed.
-        node.pending_restart_fanouts.push_back(PendingRestartFanout {
-            node: "peer@host".to_owned(),
-            link_pairs: link_table.links_on_nodedown(),
-            local_monitors: monitor_table.downs_on_nodedown(),
-        });
+        node.pending_restart_fanouts
+            .push_back(PendingRestartFanout {
+                node: "peer@host".to_owned(),
+                link_pairs: link_table.links_on_nodedown(),
+                local_monitors: monitor_table.downs_on_nodedown(),
+            });
 
         // poll_all Phase-0 drains pending_restart_fanouts and pushes NodeDown.
         // We exercise it via a synchronous inbox drain (no live peers needed).
@@ -3649,7 +3655,11 @@ mod tests {
                         .local_monitors
                         .into_iter()
                         .map(|(w, r, t)| {
-                            (DreamPid::new(w), dreamvm_term::Ref::new(r), DreamPid::new(t))
+                            (
+                                DreamPid::new(w),
+                                dreamvm_term::Ref::new(r),
+                                DreamPid::new(t),
+                            )
                         })
                         .collect(),
                 });
@@ -3663,7 +3673,11 @@ mod tests {
             // The NodeDown event carries a link pair; the scheduler would deliver
             // the EXIT signal.  We verify the inbox shape here.
             let events = rx.drain();
-            assert_eq!(events.len(), 1, "exactly one NodeDown event for the restarted peer");
+            assert_eq!(
+                events.len(),
+                1,
+                "exactly one NodeDown event for the restarted peer"
+            );
             match &events[0] {
                 dreamvm_resources::DistEvent::NodeDown {
                     node,

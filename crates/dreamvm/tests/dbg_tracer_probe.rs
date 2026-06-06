@@ -76,7 +76,7 @@
 //!   - `p/2`              -- routes to `trace:process/4`
 //!   - `tpl/4`            -- routes to `trace:function/4` via rpc on local node
 //!   - `get_trace_session/1` -- reads session from dbg server's pdict via
-//!                           `process_info(ensure(), [{dictionary, Node}])`
+//!     `process_info(ensure(), [{dictionary, Node}])`
 //!
 //! ## Skipped (not failed) when `mise` OTP 29.0.1 is not installed
 //!
