@@ -1330,10 +1330,23 @@ impl Process {
         // subsequent spawns, matching OTP's `H_MIN_SIZE` behaviour.
         let defaults = SpawnDefaults::get();
         let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
+        // Wire the VM-wide fullsweep_after default to the process heap.
+        //
+        // OTP sets `p->max_gen_gcs = so->max_gen_gcs` at spawn time
+        // (`erl_process.c:12564`); `so->max_gen_gcs` is initialised from
+        // `erts_max_gen_gcs` (the VM-wide default written by
+        // `system_flag(fullsweep_after, N)`) at `erl_process.c:12247`.
+        // u16::MAX is the "no override" sentinel; when the default is
+        // u16::MAX the GC heap's own default already matches, so skip the
+        // call to avoid a redundant write.
+        let mut heap = ProcessHeap::with_capacity(initial_heap);
+        if defaults.fullsweep_after != u16::MAX as u32 {
+            heap.set_max_minor_gcs(defaults.fullsweep_after.min(u16::MAX as u32) as u16);
+        }
         Self {
             pid,
             parent: None,
-            heap: ProcessHeap::with_capacity(initial_heap),
+            heap,
             mailbox: Mailbox::new(),
             links: BTreeSet::new(),
             links_unlinking: HashMap::new(),
@@ -1677,5 +1690,59 @@ mod tests {
         );
 
         SpawnDefaults::with_mut(|d| d.min_heap_size = orig_min);
+    }
+
+    // -----------------------------------------------------------------------
+    // fullsweep_after spawn-time wire
+    //
+    // OTP wires `p->max_gen_gcs = so->max_gen_gcs` at spawn time
+    // (`erl_process.c:12564`).  DREAM must do the same: when
+    // `system_flag(fullsweep_after, N)` has been called, newly spawned
+    // processes must have their heap's `max_minor_gcs` initialised to N.
+    // -----------------------------------------------------------------------
+
+    /// A `Process::new` with the default `SpawnDefaults` leaves the heap's
+    /// `max_minor_gcs` at the GC default (`u16::MAX`).
+    #[test]
+    fn process_new_default_fullsweep_leaves_heap_at_gc_default() {
+        // Ensure the global is at the default sentinel.
+        let orig = SpawnDefaults::get().fullsweep_after;
+        SpawnDefaults::with_mut(|d| d.fullsweep_after = u16::MAX as u32);
+
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert_eq!(
+            p.heap.max_minor_gcs(),
+            u16::MAX,
+            "heap max_minor_gcs must remain u16::MAX when SpawnDefaults is at sentinel"
+        );
+
+        SpawnDefaults::with_mut(|d| d.fullsweep_after = orig);
+    }
+
+    /// When `system_flag(fullsweep_after, N)` has been called with a
+    /// non-default value, newly spawned processes must have their heap's
+    /// `max_minor_gcs` initialised to N.
+    ///
+    /// OTP source: `erl_process.c:12247` (`so->max_gen_gcs` from
+    /// `erts_max_gen_gcs`) and `erl_process.c:12564` (`p->max_gen_gcs =
+    /// so->max_gen_gcs`).
+    #[test]
+    fn process_new_inherits_fullsweep_after_from_spawn_defaults() {
+        let orig = SpawnDefaults::get().fullsweep_after;
+        SpawnDefaults::with_mut(|d| d.fullsweep_after = 5);
+
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert_eq!(
+            p.heap.max_minor_gcs(),
+            5,
+            "heap max_minor_gcs must match the active SpawnDefaults fullsweep_after"
+        );
+        assert_eq!(
+            p.flags.fullsweep_after,
+            Some(5),
+            "flags.fullsweep_after must also reflect the default"
+        );
+
+        SpawnDefaults::with_mut(|d| d.fullsweep_after = orig);
     }
 }

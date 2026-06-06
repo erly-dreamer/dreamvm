@@ -8805,6 +8805,99 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // erlang:process_flag/2 -- fullsweep_after
+    //
+    // OTP `bif.c::process_flag_2` `am_fullsweep_after` arm stores the value
+    // in `c_p->max_gen_gcs` and sets `F_NEED_FULLSWEEP` when the counter
+    // has already reached the (now lower) limit.  DREAM wires this directly
+    // to `ProcessHeap::set_max_minor_gcs`.
+    // -----------------------------------------------------------------------
+
+    /// `process_flag(fullsweep_after, N)` updates the process heap's
+    /// `max_minor_gcs` to N immediately.
+    ///
+    /// OTP source: `erl_process.c:12351` (`am_fullsweep_after` arm in
+    /// `process_flag_aux`).
+    #[test]
+    fn process_flag_fullsweep_after_wires_heap_max_minor_gcs() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let flag = Term(Repr::Atom(at.intern("fullsweep_after").unwrap()));
+        let new_val = Term::from(3i64);
+
+        let prev = bif_process_flag_inner(&caller, flag, new_val, &mut pt).unwrap();
+        // Previous value is non-negative integer (u16::MAX when unset).
+        assert!(
+            matches!(prev.0, Repr::Int(n) if n >= 0),
+            "process_flag(fullsweep_after, N) must return a non-negative integer"
+        );
+
+        let proc = pt.get(&caller_erl).unwrap();
+        assert_eq!(
+            proc.heap.max_minor_gcs(),
+            3,
+            "process_flag(fullsweep_after, 3) must set heap max_minor_gcs to 3"
+        );
+        assert_eq!(
+            proc.flags.fullsweep_after,
+            Some(3),
+            "flags.fullsweep_after must be updated to Some(3)"
+        );
+    }
+
+    /// `process_flag(fullsweep_after, N)` returns the previous value.
+    ///
+    /// OTP: the return is `make_small(c_p->max_gen_gcs)` (or `u16::MAX`
+    /// for an unset process).
+    #[test]
+    fn process_flag_fullsweep_after_returns_previous_value() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let flag = Term(Repr::Atom(at.intern("fullsweep_after").unwrap()));
+
+        // First call: returns the default (u16::MAX), sets to 10.
+        let first_prev =
+            bif_process_flag_inner(&caller, flag.clone(), Term::from(10i64), &mut pt).unwrap();
+        assert_eq!(
+            first_prev,
+            Term::from(u16::MAX as i64),
+            "first call must return the OTP default (u16::MAX)"
+        );
+
+        // Second call: returns 10 (the value just set), sets to 20.
+        let second_prev =
+            bif_process_flag_inner(&caller, flag, Term::from(20i64), &mut pt).unwrap();
+        assert_eq!(
+            second_prev,
+            Term::from(10i64),
+            "second call must return the previously-set value (10)"
+        );
+    }
+
+    /// `process_flag(fullsweep_after, -1)` raises `badarg`.
+    ///
+    /// OTP: `bif.c` validates `is_small(val) && signed_val(val) >= 0`.
+    #[test]
+    fn process_flag_fullsweep_after_negative_raises_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let flag = Term(Repr::Atom(at.intern("fullsweep_after").unwrap()));
+        let neg = Term::from(-1i64);
+
+        let err = bif_process_flag_inner(&caller, flag, neg, &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "process_flag(fullsweep_after, -1) must raise badarg"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // erlang:process_info/2
     // -----------------------------------------------------------------------
 

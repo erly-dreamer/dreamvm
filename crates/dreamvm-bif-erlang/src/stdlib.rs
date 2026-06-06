@@ -2569,7 +2569,7 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
         // erts/emulator/beam/global.h NBYTES macro.
         Repr::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
-            Ok(Term::from(((bits + 7) / 8) as i64))
+            Ok(Term::from(bits.div_ceil(8) as i64))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
