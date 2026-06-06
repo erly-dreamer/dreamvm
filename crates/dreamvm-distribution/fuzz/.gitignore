@@ -1,0 +1,3 @@
+# cargo-fuzz output directories -- not committed.
+artifacts/
+coverage/

@@ -72,6 +72,7 @@ members = [
 exclude = [
     "crates/dreamvm-loader/fuzz",
     "crates/dreamvm-etf/fuzz",
+    "crates/dreamvm-distribution/fuzz",
 ]
 
 [workspace.package]
