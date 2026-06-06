@@ -100,9 +100,10 @@ Per `docs/stewardship/scope-and-completeness.md`:
   work; DREAM does not. Scheduler-fairness divergence.
 - **Allocation-pressure GC trigger** + `need` parameter for
   `allocate_heap`. Currently GC fires every slot regardless.
-- **Live-tagged x_reg root subset.** GC root set includes all 1024
-  x_regs; OTP narrows to `live` operand. Over-conserves binaries
-  in dead registers.
+- **Live-tagged x_reg root subset.** GC root set scan converted to
+  HashSet (O(N*R) -> O(N+R)); root set still includes all 1024 x_regs;
+  OTP narrows to `live` operand only. Over-conserves binaries in dead
+  registers. Narrowing to live operand is the remaining item.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
@@ -123,8 +124,8 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **Bit-level binary / sub-binary representation.** Non-byte-
   aligned bitstrings surface as `UnsupportedInstruction`. Affects
   `bs_match`, `bs_get_binary2`, `bs_create_bin`, `bs_get_tail`,
-  `bs_get_utf{8,16,32}`, `bs_skip_utf{16,32}`, `bs_get_float2`.
-  See `dreamvm-term.md` + `dreamvm-interp.md`.
+  `bs_get_utf{8,16,32}`, `bs_get_float2`. (`bs_skip_utf16/32` and
+  `bs_test_tail2` now landed.) See `dreamvm-term.md` + `dreamvm-interp.md`.
 - **Refc-binary repr.** Binary cloning on send is a measured
   Phoenix HTML broadcast cost. Refc-binary semantics needed.
 
@@ -185,10 +186,10 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `time_warp_mode`, `time_correction`, `time_offset`,
   `os_monotonic_time_source`, `os_system_time_source` (needed for
   `start_timer/4 {abs, true}`).
-- **OTP 28+ `kernel:erl_debugger`** BIFs:
-  `erts_internal:breakpoint/4`, `erts_internal:notify_breakpoint_hit/3`.
-  Backs the `erl_debugger` kernel module (OTP 28+ process-level
-  debugger).
+- **OTP 28+ `kernel:erl_debugger`** BIFs: `erts_internal:breakpoint/4`
+  now returns `ok` (OTP-faithful stub). `erts_internal:notify_breakpoint_hit/3`
+  stub is in place. Full debugger attach (live breakpoint suspension + resume)
+  is a separate chunk when a consumer drives it.
 - Cross-node seq_trace token propagation: local-node send/receive
   propagation landed; remote sends carry no token. Wire
   `DOP_SEQ_TRACE_TOKEN` augmentation on the dist wire so tokens
@@ -256,10 +257,12 @@ high-priority missing/stubbed entries that block real workloads:
   with a warning.
 - `rand:seed_s/*` + `rand:uniform_s/*` state-passing API.
 - `rand:` pdict `rand_seed` key written.
-- `io:format` group-leader routing landed (`~p` + `~g` covered).
-  Remaining: real `io_server` protocol replacing the full set of
-  `io:format` / `put_chars` / `setopts` / `getopts` intercepts that
-  shadow OTP `io.beam`.
+- `io:format` group-leader routing + Phase B sync io_request
+  round-trip + Phase C `io:get_line/{1,2}` + `io:get_chars/{2,3}`
+  all landed. Phase D (`-remsh` CLI flag) is *Now* in plan.md.
+  Remaining after D: real `io_server` protocol replacing the full
+  set of `put_chars` / `setopts` / `getopts` intercepts that shadow
+  OTP `io.beam`.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
 - `zlib:*` native NIF surface: `compress`, `uncompress`, `zip`,
   `unzip`, `deflate`, `inflate`, `open`, `close`, `deflateInit`,
@@ -287,6 +290,16 @@ high-priority missing/stubbed entries that block real workloads:
 - `xmerl` autoload -- `xmerl_scan` calls `file:get_cwd/0` which
   requires `file_server_2` (Chain F + Chain A). Re-test once Chain A
   AC lands.
+- **`escript` BIF surface verification.** rebar3 is an OTP escript;
+  `escript:script_name/0` auto-loads but the full BIF surface
+  (`escript:foldl/3`, `escript:run/2`, `escript:create/2`) is untested.
+  Verify against the compat matrix before unblocking rebar3's startup
+  path. See `docs/process/rebar3-empirical-investigation.md`.
+- **`inets` OTP application boot.** rebar3 starts `inets:start(httpc,
+  [{profile, rebar}])` for hex.pm downloads. `inets` is a gen_server
+  pool application; untested in DREAM. Can sidestep with
+  `REBAR_OFFLINE=1` during initial rebar3 testing. Block: Chain A
+  `file_server_2` must land first.
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
@@ -327,6 +340,18 @@ high-priority missing/stubbed entries that block real workloads:
 
 ## Network / TLS
 
+- **`erlang:decode_packet/3`** -- HTTP/1.1 line parser used by
+  `cowboy_http`. Not in current BIF surface. Cowboy dependency on top
+  of ranch; ranch echo round-trip probe succeeds once B1+B2 land,
+  but cowboy HTTP round-trip requires this. Check compat matrix first.
+- **`crypto:exor/2`** -- binary XOR for cowboy WebSocket frame
+  masking. Not in current crypto BIF surface (DREAM has hash + HMAC +
+  CSPRNG). Required for cowboy WebSocket upgrade path.
+- **Ranch echo round-trip probe** -- static investigation complete;
+  B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
+  ordered blockers. Once both land, un-ignore the ranch probe and
+  confirm no additional BIF gaps. See
+  `docs/process/ranch-verify-investigation.md`.
 - Mutual TLS (client certificate verification on the server side).
   Client cert on the *connect* side landed (`certfile/keyfile/cert/key`
   forms). CN/SAN-to-node-name pinning in mTLS dist landed.
@@ -535,10 +560,10 @@ high-priority missing/stubbed entries that block real workloads:
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run. Requires `logger_sup` + `logger_olp` as
   real supervised kernel processes (Chain A).
-- **`user_drv` + `group` + `io_server` stack for remsh.** Phase A
-  landed (`dreamvm_user_io` registered as `user` at boot). Phases
-  B (sync io_request round-trip), C (`io:get_line`/`get_chars`), D
-  (`-remsh` CLI flag dispatch) remain. Largest daily-ops pain.
+- **`user_drv` + `group` + `io_server` stack for remsh.** Phases A
+  (user registration), B (sync io_request round-trip), and C
+  (`io:get_line`/`get_chars`) landed. Phase D (`-remsh` CLI flag
+  dispatch) is *Now* in plan.md. Largest daily-ops pain.
 
 ## Cluster ops + discovery
 
@@ -861,6 +886,15 @@ specific v0.6 use case + wire-up location.
 
 # Concrete v0.6-IN items with known fix locations
 
+- **`put_record/6` (opcode 189) -- OTP 29+ native-record creation.**
+  Opcodes 187/188/190/191 are stubbed as always-branch. Opcode 189
+  is the construction/update path: `put_record Src, Dst, RecordId,
+  {field_name_1, Val_1, ...}`. Requires a new `Repr::NativeRecord`
+  or map-based runtime shape. Rated Large (1-2 days) in the opcode
+  coverage audit. Needed before OTP 29 native-record adoption widens.
+  See `docs/process/opcode-coverage-audit-2026-06-06.md`.
+- **`erlang:list_to_existing_atom/1`** -- landed (surfaced by
+  `proc_lib` crash report path).
 - **`cargo xtask check-compat-matrix` lint** -- landed; wired into
   `just gate`. Monitor for drift on each BIF surface addition.
 - **`cargo xtask check-bif-duplicates`** -- extended to flag interp-BIF
@@ -874,6 +908,20 @@ specific v0.6 use case + wire-up location.
 
 # Cross-cutting design observations
 
+- **Opcode coverage at 91.7% (132 active; 11 unsupported).** The
+  coverage audit (`docs/process/opcode-coverage-audit-2026-06-06.md`)
+  surfaced 11 gaps: `set_tuple_element/3` (pre-OTP-29 `.beam` only;
+  zero impact on OTP 29 compiled code), `executable_line/2` and
+  `debug_line/4` (coverage-instrumentation-only), native-record opcodes
+  187/188/190/191 (stubbed as always-branch; no widespread OTP stdlib
+  use yet), and `put_record/6` (opcode 189, Large). The Concrete items
+  section above has the actionable entry for opcode 189.
+- **`persistent_term:info/0` memory estimate is ~10x-100x low.**
+  Fresh-eyes v3 F8: DREAM returns `count * size_of::<Term>() * 2`
+  rather than walking stored terms. Observable if an operator reads
+  `persistent_term:info()` and compares with OTP. Not blocking; fix
+  when a v0.6 perf-instrumentation chunk touches it. Walk with a
+  `Term::flat_size`-style estimator and sum.
 - **The "stub returns wrong value silently" class of bug** is the
   recurring trap. Each is "accept and return plausible value" rather
   than "fail honestly." **Discipline:** when adding or auditing a
@@ -1093,6 +1141,7 @@ Trigger: after the observability surface lands; rerun on regressions.
 ## 4. Phoenix-feature empirical loop
 Drive the next Phoenix feature trace: channels, sessions, ecto /
 dbconnection, presence under heavy churn. Surface the next BIF cliff.
+First investigation round landed (`docs/process/phoenix-feature-investigation.md`).
 Trigger: after each previous round lands.
 
 ## 5. OTP-version-bump dry run
@@ -1103,34 +1152,50 @@ Trigger: when the OTP bump becomes ripe (Phoenix-dep forcing).
 ## 6. Perf bar measurement sweep
 Run the v0.6 perf workloads (Phoenix LiveView under load, ring/fib/
 sieve/gen_server/ets compute, dist throughput, cold start) against
-current main. Record numbers.
+current main. Record numbers. First v0.6 criterion baseline landed
+(`docs/process/perf-bar-baseline-2026-06-06.md`); ring, sieve, and
+gen_server ping-pong criterion benches added.
 Trigger: after substrate cleanups land; rerun on each substrate chunk.
 
 ## 7. Cluster ops smoke
 Drive `release_handler` rolling upgrade across 3 nodes; net
-partition + heal; node drain; dynamic add / remove.
-Trigger: after `release_handler` scaffolding lands.
+partition + heal; node drain; dynamic add / remove. Plan doc at
+`docs/process/cluster-ops-smoke-plan.md`. Acceptance scenarios for
+partition+heal and dynamic add/remove landed; rolling-upgrade 2PC
+smoke landed. Full release_handler end-to-end gated on Chain A.
+Trigger: after `release_handler` scaffolding + Chain A land.
 
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
-shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`.
-Trigger: after compat-binary phase lands.
+shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Static BIF
+cliff map landed (`docs/process/rebar3-empirical-investigation.md`).
+Hard blocker on all commands: `file:consult/1` for `rebar.config`
+(needs Chain A `file_server_2`). Use `REBAR_OFFLINE=1` for initial
+testing post-Chain A.
+Trigger: after Chain A `file_server_2` lands.
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
-runtime.
+runtime. Static dependency analysis landed at
+`docs/process/dialyzer-empirical-investigation.md`.
 Trigger: after dialyzer scoping pass lands.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
-against DREAM.
-Trigger: after ct_run scoping pass lands.
+against DREAM. Empirical investigation landed
+(`docs/process/ct-run-empirical-investigation.md`): all opcodes on
+the startup path are handled; B1 (os:timestamp) and B2/B3
+(init:script_id / code:objfile_extension) now landed; remaining
+blocker is Chain A `file_server_2` for the full ct_log path.
+Trigger: after Chain A `file_server_2` lands.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
 load. Watch for memory leaks, FD leaks, process-table growth,
-atom-table growth, signal-queue growth.
-Trigger: as v0.6 approaches readiness.
+atom-table growth, signal-queue growth. Three gate durations (S1 1h,
+S2 8h, S3 24h) and measurement metrics defined in
+`docs/process/stress-soak-plan.md`.
+Trigger: as v0.6 approaches readiness (S1 before each readiness-walk).
 
 ## 12. Migration documentation smoke
 Walk the BEAM-user-to-DREAM migration path with the

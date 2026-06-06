@@ -52,13 +52,13 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**`user_drv` + `group` + `io_server` stack.** The highest daily-ops
-pain point: `erl -remsh n@host` and `iex --remsh` require `user_drv`,
-`group`, and a functional `io_server` protocol on the target node.
-Start with `user_drv.beam` auto-loading (bs_skip_utf8 already unblocked)
-and trace through the first live remsh session. The tprof end-to-end
-probe (Gap 2 onwards) is a secondary consumer of the same io_server
-substrate.
+**`user_drv` + `group` + `io_server` stack -- Phase D (`-remsh` CLI
+flag dispatch).** Phases A (user registration), B (sync io_request),
+and C (io:get_line/get_chars) have all landed. Phase D is the final
+piece: wire the `-remsh n@host` CLI flag through `dreamvm-cli` into
+`user_drv.beam` and drive a live remsh session end-to-end. The
+`tprof` end-to-end probe (Gap 2+) is a secondary consumer of the
+same io_server substrate.
 
 ## Up next
 
@@ -67,52 +67,53 @@ substrate.
    tprof probe at `crates/dreamvm/tests/tprof_probe.rs`. Drive the
    probe green.
 
-2. **Chain A AC boot -- `file_server_2` phase.** The daemon-path
-   seed reordering landed; the env-seed-after-AC probe is `#[ignore]`d.
-   The next hard blocker is `file_server_2` booting via the real AC
+2. **Chain A AC boot -- `file_server_2` phase.** Prim_tty on_load
+   short-circuit landed; the env-seed-after-AC probe is `#[ignore]`d.
+   The next hard gate is `file_server_2` booting via the real AC
    kernel supervisor. Unblocks: `net_adm:host_file/0`, `xmerl`
-   autoload, `file_io_server` Pid-based IoDevice, `:dets`, the Config.Provider
-   runtime injection path, and `logger_olp` full smoke.
+   autoload, `file_io_server` Pid-based IoDevice, `:dets`, the
+   Config.Provider runtime injection path, `logger_olp` full smoke,
+   rebar3 `file:consult/1`, and the ranch + cowboy boot chain.
 
-3. **Fresh-eyes review on sched / signal / trace / per-VM substrate.**
-   Multiple parallel-agent landings across the v0.6 sweep haven't
-   been cross-validated. High-value targets: (a) every site that
-   constructs `Repr::Map` / `HamtMap`, (b) every `ProcessBifCtx`
-   initialiser, (c) the persistent_term shim panic surface.
-
-4. **Multi-scheduler substrate Phase 1: `dreamvm-sched`
+3. **Multi-scheduler substrate Phase 1: `dreamvm-sched`
    god-object decomposition.** Must land before the threaded pool.
    See `dreamvm-sched.md` for the split into `Scheduler` (run loop),
    `Environment` (code/atoms/modules/ets), `ControllerSet` (AC/boot).
 
+4. **`put_record/6` (opcode 189) implementation.** The other three
+   native-record opcodes (187/188/190/191) are stubbed as always-branch;
+   opcode 189 is the creation/update path and is Large (1-2 days per
+   the coverage audit). Implement before OTP 29 native-record adoption
+   widens. See `docs/process/opcode-coverage-audit-2026-06-06.md`.
+
 ## Last completed
 
-**Phase 11 backlog grooming + plan refresh.** Closed ~200 completed
-entries from the backlog (per-VM Phase 2 socket delivery + AsyncBifVmState,
-PortConfig Default, DOP_ALTACT_SIG_SEND, send-side fragmentation,
-cross-node alias delivery, OTP text crashdump, prim_file full read/write/seek/sync
-surface, prim_buffer NIF, prim_file:sendfile/8 + copy/3, binary_to_term
-safe + depth/size caps, ETF inbound term depth cap, all 8 missing ETS BIFs,
-rand exsss OTP-compat, zlib native NIF surface, all listed stdlib BIF additions,
-erts_internal port + process + debug stubs, system_info key sweep, statistics/1
-parity, system_flag real surface, error/3 EEP-54 materialisation, io:format
-group-leader routing, re option handling, Aho-Corasick compile_pattern, imbl
-migration, SIGHUP fd reopen, -shutdown_time enforcement, release-dir auto-discovery,
-multiple --sys-config stacking, embedded boot mode gate, EPMD bypass, /healthz,
-CN/SAN dist pinning, mTLS client cert, exit_on_close, TLS handshake oracle,
-scheduling-fairness oracle, signal-propagation oracle, mailbox-ordering oracle,
-HO BIF oracle, atom-table oracle, gen-exception-oracle, check-fixture-provenance,
-GC reduction-count oracle scaffold, check-compat-matrix, check-bif-duplicates
-extension, check-shim-callers, prune-worktrees, is_pdict_bif HashSet fix,
-UnsupportedInstruction structured, dispatch_runtime_bif per-area split,
-interp_override_ok acknowledgement, alias_table dead-process cleanup, max_heap_size
-enforcement split, crash dump per-process fields + module_info, distributed failover
-probe, cargo-fuzz harnesses for loader/etf/distribution, loom SocketDeliveryRegistry
-harness, peer blockers 1-4, code:load_abs/1, code:replace_path/2, sys.config
-includes, RELEASES reader/writer, sync_nodes wiring, install guide, known-limitations
-page, vm-args tuning guide, hot-upgrade workaround doc, profilers migration guide,
-Chain A keystone items 2/3/4 + daemon seed reordering). Backlog reduced from
-~1450 to ~900 lines.
+**Phase 12 backlog grooming + plan refresh.** 70+ commits landed since Phase
+11: investigation docs for stress/soak harness, cluster-ops smoke, OTP version
+bump procedure, ct_run empirical (blockers and per-module status), first v0.6
+criterion baseline sweep, GC pause regression profile + fix path, file_server_2
+boot investigation, ranch 2.2.0 verification probe, gen_event full lifecycle
+verification (all 9 scenarios pass), BEAM opcode coverage audit (91.7%, 11
+unsupported), Phoenix feature empirical loop, dialyzer static dependency analysis,
+and rebar3 BIF cliff map. BIF/opcode landings: os:timestamp/0, init:script_id/0,
+code:objfile_extension/0, io:format/3 prim_file fd routing, io:format Phase B
+sync io_request round-trip, io:get_line/{1,2} + io:get_chars/{2,3} (Phase C),
+list_to_existing_atom/1, erts_internal:breakpoint/4 returns ok (OTP-faithful),
+bs_test_tail2 (opcode 121), bs_skip_utf16/32 (opcodes 141/143), native-record
+opcodes 187/188/190/191 stubbed as always-branch, fresh-eyes v3 findings applied
+(HamtMap BIF re-sort eliminated F1; erts_internal:term_type/map_to_tuple_keys
+HamtMap arms F2/F3; rand + process_flag HamtMap-blind fixes F4/F5; io:format
+remote-GL fresh-ref F10; io_reply_waiters GL-monitor fix F11; user atom alias
+fix F12). Substrate: prim_tty + prim_file + prim_buffer on_load short-circuits,
+GC root-set replaced with HashSet (eliminates O(N*R) is_live scan), drain
+dist-listener close + sd_notify STOPPING=1, ProcessBifCtx::for_test helper
+(eliminated 200+ lines of repeated test scaffolding), dreamvm_dist_ac BEAM
+skeleton + dist_app_failover probe un-ignored, fix ref_to_list/pid_to_list/
+port_to_list numeric channel_no, max_heap_size kill reason propagated to monitor
+DOWN. Acceptance: scenario 2 partition+heal, scenario 4 dynamic add/remove
+(nodeup/nodedown + pg convergence), rolling-upgrade 2PC smoke. Benches: ring,
+sieve, gen_server ping-pong criterion suite landed. Backlog updated to reflect
+closed items and newly surfaced gaps.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -138,15 +139,14 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 
 ### Active regressions from the v0.6 sweep
 
-- **Multiple cross-agent design dust-ups during the sweep.** Three
-  pieces of in-flight refactor (SortedMap+HamtMap, persistent_term
-  per-VM table, port_table on `ProcessBifCtx`) landed via different
-  agents and required hand-merging at cherry-pick time. The repo
-  builds + `just gate` passes, but there are likely subtle
-  inconsistencies. A fresh-eyes review on (a) every site that
-  constructs `Repr::Map`/`HamtMap`, (b) every `ProcessBifCtx`
-  initialiser, (c) the persistent_term shim panic surface, would be
-  high-value before more sweep work.
+- **Fresh-eyes v3 review complete; resolved.** The cross-agent
+  design dust-ups (SortedMap+HamtMap, persistent_term per-VM,
+  port_table on ProcessBifCtx) were audited by fresh-eyes v3.
+  All critical/important findings (F1-F5, F10-F12) are applied.
+  Remaining nits (F6 for_test helper, F7/F8/F9 persistent_term)
+  are documented in the findings doc -- F6 was already addressed by
+  ProcessBifCtx::for_test, F7/F8 are acceptable non-blocking
+  divergences, F9 is a framework-invariant panic only.
 
 ### Standing landmines (pre-session)
 
