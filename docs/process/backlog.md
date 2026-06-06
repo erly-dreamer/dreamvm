@@ -1145,14 +1145,6 @@ specific v0.6 use case + wire-up location.
   policy, SHAs rot on rebase. Sweep: `dreamvm-bif-erlang.md`,
   `dreamvm-interp.md`. Replace with semantic references (chunk name
   + behaviour).
-- **`debug_assert!` masking release-build silent corruption.** The
-  `gc_bif2` arity check at `dreamvm-interp::lib.rs:7606` is a
-  `debug_assert!`. In release builds it compiles out and the mis-
-  dispatched BIF runs with wrong arity. Audit pass: grep all
-  `debug_assert!` in `dreamvm-interp`, `dreamvm-sched`,
-  `dreamvm-bif-erlang`, `dreamvm-jit-cranelift`; classify each as
-  guard-against-programmer-error (keep) or
-  guard-against-silent-corruption (promote to hard `assert!`).
 - **`cargo xtask check-compat-matrix` lint** -- cross-checks
   matrix against BIF table. Stale-row prevention.
 - **`cargo xtask check-bif-duplicates` extension** -- also flag any
