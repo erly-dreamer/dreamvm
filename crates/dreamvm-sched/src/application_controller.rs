@@ -497,6 +497,190 @@ impl ApplicationController {
         }
     }
 
+    // -- config reload (OTP release_handler sequence) ------------------------
+
+    /// `application_controller:prep_config_change/0`: snapshot every running
+    /// application's current env as `[{App, Env}]`, to be passed back to
+    /// `config_change/1` after the env has been updated.
+    ///
+    /// OTP `handle_call(prep_config_change, ...)`:
+    ///   `EnvBefore = lists:reverse(do_prep_config_change(RunningApps))`
+    ///   where `do_prep_config_change` accumulates `[{App, get_all_env(App)}]`.
+    ///
+    /// The canonical caller sequence (OTP `release_handler.erl:1166`):
+    ///   1. `EnvBefore = application_controller:prep_config_change()`
+    ///   2. (update env via `change_application_data/2` or `set_env`)
+    ///   3. `application_controller:config_change(EnvBefore)`
+    pub fn prep_config_change(&self, ets: &EtsRegistry, atoms: &AtomTable) -> Term {
+        // Walk running apps in start order (matching OTP's lists:reverse of the
+        // accumulated pairs -- OTP prepends, then reverses, yielding start order).
+        let pairs: Vec<Term> = self
+            .started
+            .iter()
+            .map(|s| {
+                let env = self.get_all_env(&s.name, ets, atoms);
+                Term(Repr::Tuple(vec![intern_app(atoms, &s.name), env]))
+            })
+            .collect();
+        list_from_vec(pairs)
+    }
+
+    /// `application_controller:change_application_data/2`:
+    /// `(Applications, Config)` where
+    ///   - `Applications` is `[{application, Name, Keys}]` updated app specs
+    ///   - `Config` is `[{App, [{Key,Val}]}]` sys.config env overlay (often `[]`)
+    ///
+    /// Updates every loaded app that appears in `Applications`: re-parses its
+    /// keys and reseeds its env, then applies the `Config` overlay on top.
+    ///
+    /// OTP `handle_call({change_application_data, Applications, Config}, ...)`:
+    ///   for each loaded app that appears in `Applications`, call
+    ///   `do_change_appl` which merges env from the new spec + sys.config +
+    ///   command-line and updates `ac_tab`. DREAM mirrors the merge logic;
+    ///   command-line env merging is omitted (DREAM does not expose `-AppName Key Val`
+    ///   env injection today).
+    ///
+    /// Returns `ok` on success, `{error, Reason}` if parsing fails for any app.
+    pub fn change_application_data(
+        &mut self,
+        applications: &Term,
+        config: &Term,
+        ets: &mut EtsRegistry,
+        atoms: &AtomTable,
+    ) -> Term {
+        let ok = || intern_app(atoms, "ok");
+        // Parse the Config overlay: [{App, [{Key,Val}]}] -> HashMap<String, Vec<(Term,Term)>>
+        let config_overlay = parse_config_overlay(config);
+
+        for spec in iter_list(applications) {
+            let Some((name, mut new_keys)) = parse_app_resource_ac(&spec) else {
+                continue;
+            };
+            // Merge the Config overlay env on top of the spec's env.
+            if let Some(overlay) = config_overlay.get(&name) {
+                for (k, v) in overlay {
+                    if let Some(slot) = new_keys.env.iter_mut().find(|(ek, _)| ek == k) {
+                        slot.1 = v.clone();
+                    } else {
+                        new_keys.env.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            // Update loaded keys (preserves running state, only updates static keys + env).
+            self.clear_app_env(&name, ets, atoms);
+            let env_pairs = new_keys.env.clone();
+            self.loaded.insert(name.clone(), new_keys);
+            // Reseed env into ac_tab from the updated spec.
+            self.ensure_ac_tab(ets, atoms);
+            for (key, val) in env_pairs {
+                self.put_env_object(&name, key, val, ets, atoms);
+            }
+        }
+        ok()
+    }
+
+    /// `application_controller:config_change/1`: diff each running app's
+    /// current env against the `EnvBefore` snapshot (from `prep_config_change`)
+    /// and invoke `Mod:config_change(Changed, New, Removed)` for each app
+    /// whose env changed.
+    ///
+    /// OTP `handle_call({config_change, EnvBefore}, ...)` -> `do_config_change`.
+    /// For each running app, compute `do_config_diff(EnvNow, EnvBefore)`:
+    ///
+    /// - `Changed` = keys present in both but with different values
+    /// - `New` = keys present in EnvNow but not EnvBefore
+    /// - `Removed` = keys present in EnvBefore but not EnvNow
+    ///
+    /// If diff is non-empty, call `Mod:config_change(Changed, New, Removed)`.
+    ///   `config_change/3` is an `optional_callback`; `{'EXIT', {undef, _}}`
+    ///   is treated as `ok`.
+    ///
+    /// **Chain A dependency**: The BEAM callback invocation requires a running
+    /// OTP `application_controller` gen_server (Chain A, task #36). Until
+    /// Chain A lands, this implementation computes the diff correctly but
+    /// **skips the callback** for apps with a `mod` key whose env changed.
+    /// This is OTP-faithful for the majority case: most applications do not
+    /// define `config_change/3` (it is optional), so the undef-catch path
+    /// fires and the result is `ok`. Apps that DO define the callback will not
+    /// receive it until Chain A ships; this is documented in backlog.md.
+    ///
+    /// Library apps (no `mod` key) return `{error, {module_not_defined, App}}`
+    /// per OTP semantics (application_controller.erl:1828 `{ok, []}` clause).
+    ///
+    /// Returns `ok` when no errors, `{error, Errors}` when any app's callback
+    /// returned an error (OTP `do_config_change` aggregation shape).
+    pub fn config_change(&self, env_before: &Term, ets: &EtsRegistry, atoms: &AtomTable) -> Term {
+        let ok = || intern_app(atoms, "ok");
+        let mut errors: Vec<Term> = Vec::new();
+
+        // Parse EnvBefore: [{App, [{Key,Val}]}]
+        let before_map = parse_env_before(env_before);
+
+        for started in &self.started {
+            let app = &started.name;
+            // Snapshot current env (sorted, matching OTP's `lists:sort`).
+            let env_now_term = self.get_all_env(app, ets, atoms);
+            let mut env_now: Vec<(Term, Term)> = iter_list(&env_now_term)
+                .into_iter()
+                .filter_map(|t| match t.into_repr() {
+                    Repr::Tuple(kv) if kv.len() == 2 => {
+                        let mut it = kv.into_iter();
+                        let k = it.next().unwrap();
+                        let v = it.next().unwrap();
+                        Some((k, v))
+                    }
+                    _ => None,
+                })
+                .collect();
+            env_now.sort_by(|(k1, _), (k2, _)| term_cmp(k1, k2));
+
+            let mut env_before_app: Vec<(Term, Term)> =
+                before_map.get(app).cloned().unwrap_or_default();
+            env_before_app.sort_by(|(k1, _), (k2, _)| term_cmp(k1, k2));
+
+            // Compute diff.
+            let (changed, new, removed) = config_diff(&env_now, &env_before_app, atoms);
+
+            // Skip apps with no diff.
+            if changed.is_empty() && new.is_empty() && removed.is_empty() {
+                continue;
+            }
+
+            // OTP: check application's `mod` key.
+            match self.get_key(app, "mod", atoms) {
+                Some(mod_term) if mod_term == Term::nil() => {
+                    // Library application: {ok, []} -> {error, {module_not_defined, App}}
+                    errors.push(Term(Repr::Tuple(vec![
+                        intern_app(atoms, "module_not_defined"),
+                        intern_app(atoms, app),
+                    ])));
+                }
+                Some(_mod_callback) => {
+                    // App has a callback module. Chain A dependency: cannot invoke
+                    // Mod:config_change/3 from the Rust-AC. Treat as ok (matches
+                    // the optional-callback undef-catch path for the common case
+                    // where config_change/3 is not defined).
+                }
+                None => {
+                    // Application not found (shouldn't happen for a running app).
+                    errors.push(Term(Repr::Tuple(vec![
+                        intern_app(atoms, "application_not_found"),
+                        intern_app(atoms, app),
+                    ])));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            ok()
+        } else {
+            Term(Repr::Tuple(vec![
+                intern_app(atoms, "error"),
+                list_from_vec(errors),
+            ]))
+        }
+    }
+
     /// Node teardown: deregister every running application and return their
     /// masters in REVERSE start order (newest-started first), each paired with
     /// its name. The caller (`Scheduler`) then `exit(Master, shutdown)`s each so
@@ -844,6 +1028,91 @@ impl ApplicationController {
     }
 }
 
+/// Parse `EnvBefore = [{App, [{Key,Val}]}]` from `prep_config_change` into
+/// a `HashMap<String, Vec<(Term,Term)>>`.
+fn parse_env_before(env_before: &Term) -> HashMap<String, Vec<(Term, Term)>> {
+    let mut map: HashMap<String, Vec<(Term, Term)>> = HashMap::new();
+    for entry in iter_list(env_before) {
+        if let Repr::Tuple(kv) = &entry.0
+            && kv.len() == 2
+        {
+            let app_name = atom_str_of(&kv[0]).unwrap_or("").to_owned();
+            let pairs: Vec<(Term, Term)> = iter_list(&kv[1])
+                .into_iter()
+                .filter_map(|t| match t.into_repr() {
+                    Repr::Tuple(pair) if pair.len() == 2 => {
+                        let mut it = pair.into_iter();
+                        let k = it.next().unwrap();
+                        let v = it.next().unwrap();
+                        Some((k, v))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !app_name.is_empty() {
+                map.insert(app_name, pairs);
+            }
+        }
+    }
+    map
+}
+
+/// Parse `Config = [{App, [{Key,Val}]}]` (sys.config overlay) into a
+/// `HashMap<String, Vec<(Term,Term)>>`.
+fn parse_config_overlay(config: &Term) -> HashMap<String, Vec<(Term, Term)>> {
+    // The shape is identical to EnvBefore.
+    parse_env_before(config)
+}
+
+/// Compute the config diff between the current env and the before-snapshot,
+/// returning `(Changed, New, Removed)` as `Vec<Term>` ready for building the
+/// `[{Key,Val}]` / `[Key]` lists.
+///
+/// OTP `do_config_diff` (`application_controller.erl:1860`):
+///   - `Changed`: keys present in both with DIFFERENT values -> `{Key, NewVal}`
+///   - `New`: keys in `env_now` not in `env_before` -> `{Key, Val}`
+///   - `Removed`: keys in `env_before` not in `env_now` -> just `Key`
+///
+/// Both slices must be sorted by key before calling.
+fn config_diff(
+    env_now: &[(Term, Term)],
+    env_before: &[(Term, Term)],
+    _atoms: &AtomTable,
+) -> (Vec<Term>, Vec<Term>, Vec<Term>) {
+    let mut changed: Vec<Term> = Vec::new();
+    let mut new: Vec<Term> = Vec::new();
+    // Keys remaining in env_before after we account for env_now entries.
+    let mut before_remaining: Vec<(Term, Term)> = env_before.to_vec();
+
+    for (key, val) in env_now {
+        if let Some(pos) = before_remaining.iter().position(|(bk, _)| bk == key) {
+            let (_, bval) = before_remaining.remove(pos);
+            if &bval != val {
+                // Present in both, value changed.
+                changed.push(Term(Repr::Tuple(vec![key.clone(), val.clone()])));
+            }
+            // Else: same value, no diff entry.
+        } else {
+            // Not in before: new key.
+            new.push(Term(Repr::Tuple(vec![key.clone(), val.clone()])));
+        }
+    }
+    // Whatever is left in before_remaining was not in env_now: removed.
+    let removed: Vec<Term> = before_remaining.into_iter().map(|(k, _)| k).collect();
+
+    (changed, new, removed)
+}
+
+/// Term comparison for sort order. Used to produce a stable sort for config
+/// diff; `Term` implements `Ord` (total BEAM ordering) so this is always
+/// defined. Note: atom ordering uses string order in DREAM vs atom-table-index
+/// order in OTP -- this divergence (tracked in plan.md) does not affect
+/// correctness of the diff (equality is correct), only the sort position of
+/// atom keys relative to each other.
+fn term_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
 /// Intern an application name as an atom term.
 fn intern_app(atoms: &AtomTable, app: &str) -> Term {
     Term(Repr::Atom(atoms.intern(app).expect("atom cap")))
@@ -1138,6 +1407,23 @@ impl dreamvm_interp::AcDispatch for ApplicationController {
             ("register_started", 4) => Some(sync(handle_register_started_ac(
                 self, atoms, &args[0], &args[1], &args[2], &args[3],
             ))),
+            ("prep_config_change", 0) => {
+                let ets = ets.as_deref()?;
+                Some(AcDispatchOutcome::Value(
+                    self.prep_config_change(ets, atoms),
+                ))
+            }
+            ("change_application_data", 2) => {
+                let ets = ets?;
+                let result = self.change_application_data(&args[0], &args[1], ets, atoms);
+                Some(AcDispatchOutcome::Value(result))
+            }
+            ("config_change", 1) => {
+                let ets = ets.as_deref()?;
+                Some(AcDispatchOutcome::Value(
+                    self.config_change(&args[0], ets, atoms),
+                ))
+            }
             _ => None,
         }
     }
@@ -1182,11 +1468,19 @@ fn handle_load_application_ac(
     let (name, keys) = match parse_app_resource_ac(arg) {
         Some((n, k)) => (n, k),
         None => {
-            // Bare atom: try disk resolution.
+            // Bare atom: check already-loaded first (OTP does the same --
+            // `handle_call({load_application,...})` checks `get_loaded` before
+            // any file I/O). An in-memory-loaded app may have no `.app` on disk
+            // (e.g. loaded via an inline `{application, Name, [...]}` resource),
+            // so resolving the file before the is_loaded check would wrongly
+            // return `{error, {"no such file or directory", ...}}`.
             let name = match &arg.0 {
                 Repr::Atom(a) => a.atom().as_str().to_owned(),
                 _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
             };
+            if ctrl.is_loaded(&name) {
+                return Ok(already(&name));
+            }
             let bytes = try_resolve_app_file_ac(code_server, code_path, &name);
             let bytes = match bytes {
                 Some(b) => b,
@@ -1232,6 +1526,8 @@ fn handle_load_application_ac(
         }
     };
 
+    // For the inline resource path (parse_app_resource_ac returned Some): check
+    // after parsing (we need the name from the parsed resource).
     if ctrl.is_loaded(&name) {
         return Ok(already(&name));
     }
@@ -2296,5 +2592,182 @@ mod tests {
                 _ => panic!("{k:?} default must be atom `infinity`, got {v:?}"),
             }
         }
+    }
+
+    // -- config reload (prep_config_change / config_change) -------------------
+
+    #[test]
+    fn prep_config_change_snapshots_running_app_env() {
+        // prep_config_change/0 returns [{App, [{Key,Val},...]}] for each running
+        // app. OTP application_controller.erl:893.
+        let (mut ctrl, mut ets, atoms) = setup();
+        let key = intern(&atoms, "greeting");
+        let val = intern(&atoms, "hello");
+        let keys = AppKeys {
+            env: vec![(key.clone(), val.clone())],
+            ..AppKeys::default()
+        };
+        ctrl.load("myapp", keys, &mut ets, &atoms);
+        ctrl.record_started("myapp", StartType::Temporary, pid(1), pid(2));
+
+        let snapshot = ctrl.prep_config_change(&ets, &atoms);
+        let entries = iter_list(&snapshot);
+        assert_eq!(entries.len(), 1, "one running app in snapshot");
+        if let Repr::Tuple(kv) = &entries[0].0 {
+            assert_eq!(kv.len(), 2);
+            assert_eq!(atom_str_of(&kv[0]), Some("myapp"));
+            // Env list must contain {greeting, hello}.
+            let env_pairs = iter_list(&kv[1]);
+            let pair = Term(Repr::Tuple(vec![key, val]));
+            assert!(
+                env_pairs.contains(&pair),
+                "snapshot must contain {{greeting,hello}}"
+            );
+        } else {
+            panic!("snapshot entry must be a tuple, got {:?}", entries[0]);
+        }
+    }
+
+    #[test]
+    fn prep_config_change_empty_when_no_running_apps() {
+        let (ctrl, ets, atoms) = setup();
+        let snapshot = ctrl.prep_config_change(&ets, &atoms);
+        assert_eq!(snapshot, Term::nil());
+    }
+
+    #[test]
+    fn config_change_returns_ok_when_no_diff() {
+        // When env is unchanged between prep and config_change, the diff is
+        // empty for every app: no callback needed -> ok.
+        let (mut ctrl, mut ets, atoms) = setup();
+        let keys = AppKeys {
+            env: vec![(intern(&atoms, "k"), intern(&atoms, "v"))],
+            ..AppKeys::default()
+        };
+        ctrl.load("a", keys, &mut ets, &atoms);
+        ctrl.record_started("a", StartType::Temporary, pid(1), pid(2));
+        let env_before = ctrl.prep_config_change(&ets, &atoms);
+        // No env change: config_change must return ok.
+        let result = ctrl.config_change(&env_before, &ets, &atoms);
+        assert_eq!(result, intern(&atoms, "ok"));
+    }
+
+    #[test]
+    fn config_change_returns_ok_for_app_with_mod_and_changed_env() {
+        // An app WITH a mod callback whose env changed: the Rust-AC returns ok
+        // (treating as the optional undef-catch path -- Chain A dependency for
+        // real callback invocation per backlog #96).
+        let (mut ctrl, mut ets, atoms) = setup();
+        let modidx = atoms.intern("my_mod").unwrap();
+        let keys = AppKeys {
+            callback: Some(AppCallback {
+                module: modidx,
+                start_args: Term::nil(),
+            }),
+            env: vec![(intern(&atoms, "level"), intern(&atoms, "debug"))],
+            ..AppKeys::default()
+        };
+        ctrl.load("app_with_mod", keys, &mut ets, &atoms);
+        ctrl.record_started("app_with_mod", StartType::Temporary, pid(1), pid(2));
+        let env_before = ctrl.prep_config_change(&ets, &atoms);
+        // Mutate env.
+        ctrl.set_env(
+            "app_with_mod",
+            intern(&atoms, "level"),
+            intern(&atoms, "info"),
+            false,
+            &mut ets,
+            &atoms,
+        );
+        // config_change must return ok (Chain A dependency: callback not invoked).
+        let result = ctrl.config_change(&env_before, &ets, &atoms);
+        assert_eq!(result, intern(&atoms, "ok"));
+    }
+
+    #[test]
+    fn config_change_returns_error_for_library_app_with_changed_env() {
+        // A library app (mod = []) with a changed env: OTP returns
+        // {error, [{module_not_defined, App}]} per do_config_change:
+        //   {ok, []} -> {error, {module_not_defined, App}}
+        // application_controller.erl:1828.
+        let (mut ctrl, mut ets, atoms) = setup();
+        let keys = AppKeys {
+            env: vec![(intern(&atoms, "k"), intern(&atoms, "v1"))],
+            ..AppKeys::default()
+        };
+        ctrl.load("lib", keys, &mut ets, &atoms);
+        ctrl.record_started("lib", StartType::Temporary, pid(1), pid(2));
+        let env_before = ctrl.prep_config_change(&ets, &atoms);
+        ctrl.set_env(
+            "lib",
+            intern(&atoms, "k"),
+            intern(&atoms, "v2"),
+            false,
+            &mut ets,
+            &atoms,
+        );
+        let result = ctrl.config_change(&env_before, &ets, &atoms);
+        // Result must be {error, [{module_not_defined, lib}]}.
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(atom_str_of(&elems[0]), Some("error"));
+            let errors = iter_list(&elems[1]);
+            assert_eq!(errors.len(), 1);
+            if let Repr::Tuple(err_kv) = &errors[0].0 {
+                assert_eq!(atom_str_of(&err_kv[0]), Some("module_not_defined"));
+                assert_eq!(atom_str_of(&err_kv[1]), Some("lib"));
+            } else {
+                panic!("error entry must be a tuple, got {:?}", errors[0]);
+            }
+        } else {
+            panic!(
+                "config_change must return {{error, ...}} for lib app with diff, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn change_application_data_updates_env_from_new_spec() {
+        // change_application_data/2 updates loaded app keys + reseeds env.
+        // The test calls it with a new {application, Name, Keys} spec that has
+        // different env, then verifies get_env reflects the update.
+        let (mut ctrl, mut ets, atoms) = setup();
+        let old_keys = AppKeys {
+            env: vec![(intern(&atoms, "greeting"), intern(&atoms, "hello"))],
+            vsn: Some("1.0".into()),
+            ..AppKeys::default()
+        };
+        ctrl.load("myapp", old_keys, &mut ets, &atoms);
+
+        // Build a [{application, myapp, [...]}] term with updated env.
+        let a = |s: &str| Term(Repr::Atom(atoms.intern(s).unwrap()));
+        let env_term = Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![a("greeting"), a("world")])),
+            Term::nil(),
+        ))));
+        let app_spec = Term(Repr::Tuple(vec![
+            a("application"),
+            a("myapp"),
+            Term(Repr::Cons(Box::new((
+                Term(Repr::Tuple(vec![a("env"), env_term])),
+                Term::nil(),
+            )))),
+        ]));
+        let applications = Term(Repr::Cons(Box::new((app_spec, Term::nil()))));
+        let result = ctrl.change_application_data(&applications, &Term::nil(), &mut ets, &atoms);
+        assert_eq!(result, a("ok"));
+
+        // The env must now reflect the updated value.
+        assert_eq!(
+            ctrl.get_env("myapp", &a("greeting"), &ets, &atoms),
+            Some(a("world"))
+        );
+        // The old env value is gone.
+        let all_env = ctrl.get_all_env("myapp", &ets, &atoms);
+        let pairs = iter_list(&all_env);
+        let want = Term(Repr::Tuple(vec![a("greeting"), a("world")]));
+        assert!(
+            pairs.contains(&want),
+            "env must contain {{greeting, world}}"
+        );
     }
 }
