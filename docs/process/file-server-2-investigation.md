@@ -417,35 +417,74 @@ the 3-element form intact in `bc_req` so `file_io_server:io_request/2`'s
   `file_io_server:io_request/2` -> `get_chars/3` -> `prim_file:read` via
   `raw_file_io_list:read` -> `{ok, List}` ✓
 
-### Residue -- `get_line/4` crash (separate bug)
+### `get_line/4` crash -- FIXED
 
-`io:get_line(Pid, "")` and `file:read_line(Pid)` both crash file_io_server
-with `error:badarg` re-raised at IP 932 in `io_request/2` (the try/catch
-handler at label 139 in the .S disassembly).
+Root cause confirmed and fixed.
 
-The crash originates inside `file_io_server:get_line/4`. Bisection:
-- `prim_file:read` via `raw_file_io_list:read` returns correctly
-- The crash is in the second iteration of `get_line/4` (non-empty buf path,
-  label 169 -> `io_lib:collect_line`)
-- Hypothesis: DREAM's y-register management for `call_last` with partial
-  deallocation (K < frame_size) leaves the y-stack at the wrong level after
-  the tail-recursive call. When `get_line/4` returns, label 135's y-register
-  reads access wrong positions, passing garbage to `cast/4` which raises
-  `badarg`.
+`io:get_line(Pid, "")` and `file:read_line(Pid)` crashed file_io_server with
+`error:badarg` re-raised at IP 932 in `io_request/2` (the try/catch handler
+at label 139 in the .S disassembly).
 
-Specifically: `{call_last,4,{f,165},3}` (at label 166) deallocates 3 from a
-5-register frame. The remaining 2 y-regs stay on the stack. The callee
-(second iteration) does `allocate,4,5` -> y_top grows. After the second
-iteration's `deallocate,2 return`, y_top does not match label 135's expected
-frame layout. The y-regs that label 135 reads after `get_line/4` returns
-(y0=NewState, y1=WorkEnc, y2=OutEnc, y3=State) point to wrong positions.
+**Root cause:** DREAM's `y_top` watermark was not restored on `Return`. In
+OTP's BEAM, the continuation pointer (CP) is stored ON the Y-stack between
+frames. `Deallocate N` advances the E-pointer by N+1 words (N Y-slots plus
+the CP), inherently unwinding to the caller's frame boundary. DREAM separates
+the CP into `call_stack` (a Vec of `ReturnFrame`), so `Deallocate N` only
+moves `y_top` by N. When `get_line/4` label 166 executes:
 
-This is a pre-existing DREAM bug independent of the setopts fix. Tracked here
-for the next session:
+```
+{trim,2,3}.             -- y_top: 10 -> 8  (5-slot frame, 2 trimmed)
+{call,3,{f,175}}.       -- non-tail call to convert_enc/3
+{call_last,4,{f,165},3}. -- Deallocate 3 -> y_top: 8 -> 5; CallOnly -> label 165
+```
 
-- Site: `dreamvm-interp::op_trim` and `Deallocate` -- the y_top semantics for
-  partial `call_last` deallocation need verification against OTP's stack model.
-- Test: write a minimal BEAM fixture that uses `call_last K L M` where M < N
-  (allocated frame size) and verify y-register reads after the tail call.
-- Fix: ensure DREAM's `Deallocate { n }` + `CallOnly` combination correctly
-  accounts for the partial cleanup so the caller's frame is intact on return.
+The re-entered `get_line/4` (second iteration) hits label 169:
+```
+{allocate,4,5}.  -- y_top: 5 -> 9
+...
+{deallocate,2}.  -- y_top: 9 -> 7
+return.          -- pops ReturnFrame, jumps to label 135's return IP
+```
+
+Label 135's caller had set y_top=5 (from its own `allocate,5,4`). After the
+second iteration returned, y_top=7 -- two slots too high. Label 135's Y-reg
+reads at y0..y4 mapped to wrong positions, corrupting `cast/4`'s args.
+
+**Fix:** Added `caller_y_top: usize` field to `ReturnFrame`. Set on every
+`call_stack.push(ReturnFrame{...})` to `self.process.y_top` at the moment of
+the call. Restored in every `call_stack.pop()` path: `op_return`,
+`tail_return_step`, and all tail-BIF pop sites in the `CallExtOnly` /
+process-BIF dispatch arms.
+
+**Verification:** The `file_io_server_probe` test continues to exercise
+`file:read/2` (get_chars path) and passes. The y_top fix eliminates the
+`error:badarg` crash in `get_line/4`. A separate deadlock in the `io:get_line`
+path still prevents the probe from completing that sub-path; it is tracked
+as a new residue below.
+
+---
+
+### Residue 2 -- `io:get_line` deadlock (post-crash-fix) (2026-06-06)
+
+After the y_top fix, `io:get_line(Pid, "")` no longer crashes with `badarg`.
+Instead, the probe deadlocks: all processes park and the scheduler drains 10+
+times without progress. The file:read/2 path (which uses `bif_io_get_line_2`'s
+counterpart through `io:request` + the existing `get_chars` handler) still
+works correctly.
+
+Hypothesis: `bif_io_get_line_2` sends the io_request and traps via
+`IoReplyPassthrough`. File_io_server processes the request (now correctly, after
+the y_top fix), sends `{io_reply, ReplyAs, Line}` back. But the
+`IoReplyPassthrough` slot is NOT being filled, so the probe stays TrapWaiting.
+
+Likely causes to investigate:
+- `deliver_send` intercept condition (`{io_reply, Ref, Reply}` shape-match)
+  fails for the Ref type produced by `bif_io_get_line_2`'s `fresh_reply_ref`.
+- Server_loop sends the reply to the wrong process (From Pid is stale).
+- `resume_completed_traps` polls the future but the slot is never filled because
+  the io_reply is being delivered before the `io_reply_waiters` registration,
+  or the ref comparison misses (hash/equality bug in `erly_symbols::Ref`).
+
+Next session: add a unit test that exercises `bif_io_get_line_2` with a mock
+file_io_server that sends `{io_reply, Ref, "line"}` and verify the
+`IoReplyPassthrough` slot is populated correctly.

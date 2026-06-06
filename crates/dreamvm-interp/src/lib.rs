@@ -1117,6 +1117,37 @@ pub struct ReturnFrame {
     /// within a `DreamModule::instructions` Vec, so cross-module returns need
     /// an explicit module tag.
     pub return_module: Option<Arc<DreamModule>>,
+    /// Y-register watermark of the *caller* at the moment `Call` was executed.
+    ///
+    /// Restored on `Return` so that the caller's y-frame is exactly as it was
+    /// before the call, regardless of what the callee did to `y_top` via its
+    /// own Allocate / Deallocate / Trim sequence.
+    ///
+    /// ## Why this is necessary
+    ///
+    /// OTP's BEAM stores the continuation pointer (CP) ON the Y-stack between
+    /// frames. `Deallocate N` advances the E-pointer by N+1 words (N Y-slots
+    /// and the CP), which inherently unwinds back to the caller's frame
+    /// boundary. DREAM separates the CP into `call_stack` (a Vec of
+    /// `ReturnFrame`), so `Deallocate N` only moves the `y_top` watermark by
+    /// N. If a tail-recursive call uses `call_last K Label M` where M < the
+    /// callee's `allocate N` count (the "partial deallocation" pattern emitted
+    /// by the Erlang compiler when `trim` precedes `call_last`), the
+    /// re-entered callee's `allocate P` + `deallocate Q; return` sequence
+    /// leaves `y_top` at a level that does not match what the original caller
+    /// set up, corrupting its Y-register reads on return.
+    ///
+    /// Saving `caller_y_top` and restoring it on `Return` mirrors what OTP
+    /// achieves through the CP-on-stack layout: the caller's frame boundary
+    /// is always recovered on return, independent of what the callee did.
+    ///
+    /// ## Sentinel frames
+    ///
+    /// For [`APPLY_FUN_RETURN_SENTINEL`] frames and test-construction frames
+    /// that do not participate in the call/return y_top protocol, this field
+    /// is `0`. The sentinel check in `op_return` / `tail_return_step` returns
+    /// early before the restore, so the value is never used in those paths.
+    pub caller_y_top: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -4633,6 +4664,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
+            caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
         });
         self.ip = entry_ip;
 
@@ -4803,6 +4835,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.call_stack.push(ReturnFrame {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
                 return_module: Some(Arc::clone(&target_module)),
+                caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
             });
             let result = loop {
                 match dispatch_loop::<P>(
@@ -4977,6 +5010,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
+            caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
         });
 
         // Obtain a separate BifTable reference for the recursive dispatch.
@@ -5715,6 +5749,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     "tail_return",
                 );
                 self.process.ip = frame.return_ip;
+                // Mirror op_return: restore the caller's y_top so that the
+                // caller's Y-frame is intact after a tail-BIF return.
+                self.process.y_top = frame.caller_y_top;
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
                 }
@@ -6363,6 +6400,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     "return",
                 );
                 self.process.ip = frame.return_ip;
+                // Restore the caller's Y-stack watermark. In OTP, the CP stored on
+                // the stack between frames ensures E is always rewound to the caller's
+                // frame boundary on Deallocate+return. DREAM separates the CP into
+                // `call_stack`, so `Deallocate N` only moves `y_top` by N -- which is
+                // wrong when the callee's final frame differs in size from what the
+                // tail-call path left (the `call_last K < frame_size` bug). Restoring
+                // `caller_y_top` here gives DREAM the same semantic as OTP's CP unwind.
+                self.process.y_top = frame.caller_y_top;
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
@@ -6524,6 +6569,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: Some(Arc::clone(&self.cur_module)),
+            caller_y_top: self.process.y_top,
         });
         self.process.ip = resolve_label(&self.cur_module, *label)?;
         let _ = arity;
@@ -6812,6 +6858,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // Tail call: pop the caller's frame; resume there.
                         match self.process.call_stack.pop() {
                             Some(frame) => {
+                                self.process.y_top = frame.caller_y_top;
                                 if let Some(cm) = frame.return_module {
                                     self.cur_module = cm;
                                 }
@@ -7542,6 +7589,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     self.process.x_regs[0].clone(),
                                 )));
                             }
+                            self.process.y_top = frame.caller_y_top;
                             self.process.ip = frame.return_ip;
                             if let Some(cm) = frame.return_module {
                                 self.cur_module = cm;
@@ -7568,6 +7616,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }))
                         }
                         Some(frame) => {
+                            self.process.y_top = frame.caller_y_top;
                             self.process.ip = frame.return_ip;
                             if let Some(cm) = frame.return_module {
                                 self.cur_module = cm;
@@ -7721,6 +7770,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.call_stack.push(ReturnFrame {
                             return_ip: self.process.ip + 1,
                             return_module: Some(Arc::clone(&self.cur_module)),
+                            caller_y_top: self.process.y_top,
                         });
                     }
                     self.cur_module = target_mod;
@@ -7784,6 +7834,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
                         return_module: Some(Arc::clone(&self.cur_module)),
+                        caller_y_top: self.process.y_top,
                     });
                 }
                 self.cur_module = target_module;
@@ -8557,6 +8608,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     return_module: Some(Arc::clone(
                                                         &self.cur_module,
                                                     )),
+                                                    caller_y_top: self.process.y_top,
                                                 });
                                                 self.cur_module = Arc::clone(target_mod);
                                                 self.process.ip = entry_ip;
@@ -8648,6 +8700,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             self.process.call_stack.push(ReturnFrame {
                                                 return_ip: self.process.ip + 1,
                                                 return_module: Some(Arc::clone(&self.cur_module)),
+                                                caller_y_top: self.process.y_top,
                                             });
                                             self.cur_module = handler_mod;
                                             self.process.ip = ip;
@@ -8727,6 +8780,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         self.process.call_stack.push(ReturnFrame {
                                             return_ip: self.process.ip + 1,
                                             return_module: Some(Arc::clone(&self.cur_module)),
+                                            caller_y_top: self.process.y_top,
                                         });
                                         self.cur_module = target_mod;
                                         self.process.ip = entry_ip;
@@ -8950,6 +9004,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             .map(|m| m.name.atom().as_str()),
                                         "tail_return_bif",
                                     );
+                                    self.process.y_top = frame.caller_y_top;
                                     self.process.ip = frame.return_ip;
                                     if let Some(cm) = frame.return_module {
                                         self.cur_module = cm;
@@ -8971,6 +9026,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     });
                                 }
                                 Some(frame) => {
+                                    self.process.y_top = frame.caller_y_top;
                                     self.process.ip = frame.return_ip;
                                     if let Some(cm) = frame.return_module {
                                         self.cur_module = cm;
@@ -8998,6 +9054,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     });
                                 }
                                 Some(frame) => {
+                                    self.process.y_top = frame.caller_y_top;
                                     self.process.ip = frame.return_ip;
                                     if let Some(cm) = frame.return_module {
                                         self.cur_module = cm;
@@ -9066,6 +9123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             ));
                                         }
                                         Some(frame) => {
+                                            self.process.y_top = frame.caller_y_top;
                                             self.process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
                                                 self.cur_module = cm;
@@ -9095,6 +9153,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             });
                                         }
                                         Some(frame) => {
+                                            self.process.y_top = frame.caller_y_top;
                                             self.process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
                                                 self.cur_module = cm;
@@ -9124,6 +9183,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             });
                                         }
                                         Some(frame) => {
+                                            self.process.y_top = frame.caller_y_top;
                                             self.process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
                                                 self.cur_module = cm;
@@ -11784,6 +11844,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 self.process.call_stack.push(ReturnFrame {
                                     return_ip: self.process.ip + 1,
                                     return_module: Some(Arc::clone(&self.cur_module)),
+                                    caller_y_top: self.process.y_top,
                                 });
                                 self.cur_module = Arc::clone(target_mod);
                                 self.process.ip = ip;
@@ -11884,6 +11945,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.call_stack.push(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(Arc::clone(&self.cur_module)),
+                caller_y_top: self.process.y_top,
             });
             let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             self.process.ip = entry_ip;
@@ -12069,6 +12131,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             } else {
                                 None
                             },
+                            caller_y_top: self.process.y_top,
                         });
                         if cross_module {
                             self.cur_module = target_mod_arc;
@@ -17024,6 +17087,7 @@ mod tests {
             .map(|_| ReturnFrame {
                 return_ip: 0,
                 return_module: None,
+                caller_y_top: 0, // stacktrace-only -- y_top restore not used here
             })
             .collect();
 
@@ -17090,6 +17154,7 @@ mod tests {
         let call_stack = vec![ReturnFrame {
             return_ip: 0,
             return_module: None,
+            caller_y_top: 0, // stacktrace-only -- y_top restore not used here
         }];
 
         // error(my_reason, [1, 2]) -- the Args list for the top frame.
@@ -17184,6 +17249,7 @@ mod tests {
         let call_stack = vec![ReturnFrame {
             return_ip: 0,
             return_module: None,
+            caller_y_top: 0, // stacktrace-only -- y_top restore not used here
         }];
 
         // The error_info map: an empty map #{} is a valid EEP-54 map term.

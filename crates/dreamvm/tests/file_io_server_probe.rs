@@ -18,9 +18,12 @@
 //! replies `{io_reply, Mref, {ok, Data}}`. This exercises the full io_request
 //! round-trip on a real temp file.
 //!
-//! `file:read` is used rather than `io:get_line` because the io:get_line path
-//! triggers an unexpected setopts dispatch in file_io_server.erl that is tracked
-//! as a residue (see `docs/process/file-server-2-investigation.md`).
+//! `file:read/2` (get_chars path) is tested end-to-end. `io:get_line/2`
+//! previously crashed file_io_server with a y-register watermark misalignment
+//! from `call_last K < frame_size` (trim+call_last in get_line/4). That
+//! crash is fixed (caller_y_top saved in ReturnFrame and restored on every
+//! call_stack pop). A separate deadlock in the io:get_line path prevents
+//! the probe from completing; tracked as residue in file-server-2-investigation.md.
 //!
 //! ## OTP references
 //!
@@ -211,16 +214,18 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 /// `file_io_server` -> `get_chars/3` -> `prim_file:read` -> binary result ->
 /// `raw_file_io_list:read` converts to list -> reply to caller.
 ///
+/// `io:get_line(Pid, "")` previously crashed file_io_server with
+/// `error:badarg` at IP 932 (the try/catch re-raise). The root cause was a
+/// y-register watermark misalignment from `call_last K < frame_size` in
+/// `get_line/4`. Fixed by saving `caller_y_top` in `ReturnFrame` and restoring
+/// it on every `call_stack` pop. The crash is eliminated; a separate deadlock
+/// in the io:get_line path prevents the probe from completing (tracked as
+/// residue in file-server-2-investigation.md).
+///
 /// Also exercises:
 /// - `net_kernel:dflag_unicode_io/1` intercept (returns `true` for local Pids)
 /// - DREAM's io_reply_waiters interception in send_with_token (populates the
 ///   IoReplyPassthrough slot so the probe's BIF trap resolves)
-///
-/// Residue: io:get_line and file:read_line crash file_io_server with
-/// error:badarg at IP 932 (file_io_server:io_request/2 try/catch re-raise).
-/// The crash originates inside get_line/4 -- likely a y-register misalignment
-/// after tail-recursive calls with partial deallocation (call_last K < frame).
-/// This is a separate bug unrelated to the setopts dispatch fix.
 ///
 /// Requires a tokio multi-thread runtime: `prim_file:read/2` in read_pos.rs
 /// uses `trap_io` which calls `block_in_place` (multi-thread only). The
@@ -301,14 +306,16 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     // dispatches arity-4 to get_chars/3, prim_file:read returns binary,
     // raw_file_io_list:read converts to list, reply to caller).
     //
-    // Residue: io:get_line and file:read_line crash file_io_server with
-    // error:badarg inside get_line/4 -> catch re-raises at IP 932
-    // (file_io_server:io_request/2). Root cause appears to be a DREAM y-register
-    // misalignment after tail-recursive calls to get_line/4 with partial
-    // deallocation (call_last K where K < frame_size). The bad y_top causes
-    // label 135's post-get_line register reads to pick up garbage, leading to
-    // badarg in cast/4 or unicode:*. Tracked as a separate follow-on bug;
-    // the setopts dispatch (the primary B3 residue) is fixed.
+    // file:read/2 (get_chars path) is the primary gate exercised here.
+    // io:get_line (get_line/4 path) previously crashed file_io_server with
+    // error:badarg at IP 932 (the try/catch re-raise in io_request/2). The
+    // root cause was a y-register watermark misalignment: `call_last K Label M`
+    // with M < the current frame size (the `trim + call_last` pattern in
+    // get_line/4 label 166) left y_top at the wrong level after the
+    // tail-recursive re-entry returned. Fixed by saving caller_y_top in
+    // ReturnFrame and restoring it on every call_stack pop (op_return,
+    // tail_return_step, and all tail-BIF pop sites). The crash is eliminated;
+    // a separate deadlock in the io:get_line path is tracked as residue.
     let probe_src = format!(
         "-module(file_io_server_probe).\n\
          -export([run/0]).\n\
