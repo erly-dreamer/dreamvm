@@ -12906,6 +12906,46 @@ fn process_info_self_exec_state(
     call_stack: &[ReturnFrame],
     pdict: &[(Term, Term)],
 ) -> Option<Term> {
+    // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
+    // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
+    // OTP source: `erl_bif_info.c:852` pi_args entry for `{dictionary, _}` --
+    // `ERTS_PI_FLAG_KEY_TUPLE2`; `process_info_aux:ERTS_PI_IX_DICTIONARY_LOOKUP`
+    // calls `erts_pd_hash_get(rp, extra)` and returns `am_undefined` when the
+    // key is absent.  The result is then wrapped as `{{dictionary, Key}, Value}`
+    // by the caller (pi_ix2arg + the result cons-cell in the list-form loop).
+    //
+    // For `self()`, pdict is live and readable here; return the real value so
+    // `:dbg`'s `process_info(DbgPid, [{dictionary, node()}])` probe works.
+    if let Repr::Tuple(elems) = &key.0 {
+        if elems.len() == 2 {
+            use erly_symbols::Atom as EAtom;
+            let is_dict_key = matches!(&elems[0].0, Repr::Atom(idx)
+                if idx.atom().as_str() == "dictionary");
+            if is_dict_key {
+                let lookup_key = &elems[1];
+                // Linear scan -- same algorithm as `ProcessImpl::pdict_get`.
+                // OTP `erts_pd_hash_get` uses a hash table; DREAM uses a Vec.
+                // The semantics are identical: `undefined` when absent.
+                let val = pdict
+                    .iter()
+                    .find(|(k, _)| k.cmp_equiv_eq(lookup_key))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| {
+                        Term::atom(
+                            EAtom::from_utf8(b"undefined")
+                                .expect("undefined is a valid ASCII atom"),
+                        )
+                    });
+                // Result is `{{dictionary, LookupKey}, Value}` -- the outer
+                // 2-tuple wraps the 2-tuple key per the ALWAYS_WRAP contract
+                // used in the list-form loop in `bif_process_info_inner`.
+                return Some(Term(Repr::Tuple(vec![key.clone(), val])));
+            }
+        }
+        // Non-dictionary tuple key -- not handled by this intercept.
+        return None;
+    }
+
     let key_name = match &key.0 {
         Repr::Atom(idx) => idx.atom(),
         _ => return None,
@@ -16231,6 +16271,101 @@ mod tests {
             }
             other => panic!("expected {{current_stacktrace, _}}, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // process_info(self(), {dictionary, Key}) -- interp intercept
+    //
+    // Verifies that the interpreter-level self-intercept reads the live pdict
+    // for the `{dictionary, Key}` tuple-key form (ERTS_PI_IX_DICTIONARY_LOOKUP).
+    // This is the path :dbg uses to check its active trace session.
+    // OTP source: erl_bif_info.c:2284 ERTS_PI_IX_DICTIONARY_LOOKUP;
+    //             pi_arg2ix default arm (line 997).
+    // -----------------------------------------------------------------------
+
+    /// `process_info(self(), {dictionary, mykey})` returns
+    /// `{{dictionary, mykey}, myval}` when `mykey` is in the live pdict.
+    #[test]
+    fn process_info_self_dict_tuple_key_returns_pdict_value() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module = process_info_caller_module(&atom_table);
+
+        let dict_atom = Term::atom(
+            erly_symbols::Atom::from_utf8(b"dictionary").expect("dictionary is a valid atom"),
+        );
+        let mykey =
+            Term::atom(erly_symbols::Atom::from_utf8(b"mykey").expect("mykey is a valid atom"));
+        let myval = Term::from(42i64);
+
+        let mut process = make_process();
+        // Seed the pdict with mykey -> 42.
+        process.pdict_put(mykey.clone(), myval.clone());
+        // X[0] = self(), X[1] = {dictionary, mykey}.
+        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[1] = Term(Repr::Tuple(vec![dict_atom, mykey.clone()]));
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // Expect `{{dictionary, mykey}, 42}`.
+        let Repr::Tuple(outer) = &result.0 else {
+            panic!("expected 2-tuple result, got {result:?}");
+        };
+        assert_eq!(outer.len(), 2, "result must be a 2-tuple");
+        // Key: `{dictionary, mykey}`.
+        let Repr::Tuple(key_inner) = &outer[0].0 else {
+            panic!(
+                "result key must be a tuple {{dictionary, Key}}, got {:?}",
+                outer[0]
+            );
+        };
+        assert_eq!(key_inner.len(), 2);
+        assert!(
+            matches!(&key_inner[0].0, Repr::Atom(a) if a.atom().as_str() == "dictionary"),
+            "key[0] must be `dictionary`, got {:?}",
+            key_inner[0]
+        );
+        assert!(
+            matches!(&key_inner[1].0, Repr::Atom(a) if a.atom().as_str() == "mykey"),
+            "key[1] must be `mykey`, got {:?}",
+            key_inner[1]
+        );
+        // Value: 42.
+        assert_eq!(outer[1], Term::from(42i64), "value must be 42");
+    }
+
+    /// `process_info(self(), {dictionary, absent_key})` returns
+    /// `{{dictionary, absent_key}, undefined}` when the key is not in the pdict.
+    #[test]
+    fn process_info_self_dict_tuple_key_absent_returns_undefined() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module = process_info_caller_module(&atom_table);
+
+        let dict_atom = Term::atom(
+            erly_symbols::Atom::from_utf8(b"dictionary").expect("dictionary is a valid atom"),
+        );
+        let absent_key = Term::atom(
+            erly_symbols::Atom::from_utf8(b"absent_key").expect("absent_key is a valid atom"),
+        );
+
+        let mut process = make_process();
+        // pdict is empty -- absent_key is not present.
+        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[1] = Term(Repr::Tuple(vec![dict_atom, absent_key.clone()]));
+        process.ip = 0;
+
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // Expect `{{dictionary, absent_key}, undefined}`.
+        let Repr::Tuple(outer) = &result.0 else {
+            panic!("expected 2-tuple result, got {result:?}");
+        };
+        assert_eq!(outer.len(), 2, "result must be a 2-tuple");
+        assert!(
+            matches!(&outer[1].0, Repr::Atom(a) if a.atom().as_str() == "undefined"),
+            "absent key must return `undefined`, got {:?}",
+            outer[1]
+        );
     }
 
     // -----------------------------------------------------------------------

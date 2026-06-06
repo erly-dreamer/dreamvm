@@ -3827,20 +3827,26 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c:907` `pi_arg2ix` default arm --
         //   `is_tuple_arity(arg, 2) && tpl[1] == am_dictionary` ->
         //   `ERTS_PI_IX_DICTIONARY_LOOKUP`.
+        // `process_info_aux` ERTS_PI_IX_DICTIONARY_LOOKUP (line 2284) calls
+        // `erts_pd_hash_get(rp, extra)` and returns `am_undefined` when the
+        // key is absent from the dictionary.
+        //
         // DREAM's process dictionary lives in `ProcessImpl` (layer 7) and is
-        // not accessible from this layer.  Return `{Key, not_implemented}` so
-        // callers (e.g. `proc_lib:get_label/1` which matches
-        // `{{dictionary, '$process_label'}, Value}`) fall through to their
-        // catch-all / catch branch rather than crashing on badarg.
+        // not accessible from this layer.  For cross-process targets we return
+        // `{{dictionary, Key}, undefined}` -- `undefined` is the OTP-correct
+        // "key not found" value; using it (rather than `not_implemented`) means
+        // `:dbg` and `proc_lib:get_label/1` see a valid absence sentinel and
+        // fall through their match-arm rather than crashing.
+        //
+        // The `self()` case is served by the interpreter intercept
+        // (`process_info_self_exec_state`) BEFORE this BIF body is reached,
+        // so this arm is only reachable for cross-process targets.
         let is_dict_lookup = match &key.0 {
             Repr::Tuple(elems) => is_atom_named(&elems[0], "dictionary"),
             _ => false,
         };
         if is_dict_lookup {
-            Ok(Term(Repr::Tuple(vec![
-                key,
-                cached_atom!("not_implemented"),
-            ])))
+            Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
         } else {
             Err(Exception::badarg_no_interner())
         }
@@ -3864,9 +3870,21 @@ fn bif_process_info(
                     let inner_key = pair.0.clone();
                     // Re-dispatch via a recursive BIF call. Reuse the same
                     // borrow chain by inlining a re-entry: the inner key
-                    // MUST be a single atom (the list-form is one level
-                    // deep; nested lists are badarg per OTP).
-                    if !matches!(inner_key.0, Repr::Atom(_)) {
+                    // MUST be a single atom OR a valid tuple-key form.
+                    // OTP accepts `{dictionary, Key}` 2-tuples in the list form
+                    // (pi_arg2ix default arm, erl_bif_info.c:997-998); anything
+                    // else (integers, nested lists, non-dictionary tuples) is
+                    // badarg.  We validate the tuple-key shape here; the
+                    // recursive dispatch to `bif_process_info_inner` then routes
+                    // it to the KEY_TUPLE2 arm (line ~3691).
+                    let is_valid_key = match &inner_key.0 {
+                        Repr::Atom(_) => true,
+                        Repr::Tuple(elems) if elems.len() == 2 => {
+                            is_atom_named(&elems[0], "dictionary")
+                        }
+                        _ => false,
+                    };
+                    if !is_valid_key {
                         return Err(Exception::badarg_no_interner());
                     }
                     // Build the sub-call's args and dispatch by atom name.
@@ -8999,11 +9017,14 @@ mod tests {
     }
 
     #[test]
-    fn process_info_otp_parity_dict_tuple_key_returns_not_implemented() {
-        // `{dictionary, Key}` -- the ERTS_PI_IX_DICTIONARY_LOOKUP tuple-key form.
-        // DREAM's process dict is in layer 7 (ProcessImpl); return
-        // `{{dictionary, Key}, not_implemented}` so callers do not get badarg.
-        // OTP source: erl_bif_info.c:907 pi_arg2ix default arm.
+    fn process_info_otp_parity_dict_tuple_key_cross_process_returns_undefined() {
+        // `{dictionary, Key}` -- the ERTS_PI_IX_DICTIONARY_LOOKUP tuple-key form,
+        // cross-process target.  OTP `process_info_aux` ERTS_PI_IX_DICTIONARY_LOOKUP
+        // calls `erts_pd_hash_get(rp, extra)` which returns `am_undefined` when the
+        // key is absent.  DREAM's process dict is in layer 7 (ProcessImpl) and is not
+        // reachable from layer 6; the cross-process path returns `undefined` (the
+        // correct OTP absence sentinel, not `not_implemented`).
+        // OTP source: erl_bif_info.c:2284 ERTS_PI_IX_DICTIONARY_LOOKUP.
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
@@ -9019,8 +9040,106 @@ mod tests {
             matches!(&result.0, Repr::Tuple(elems) if elems.len() == 2
                 && matches!(&elems[0].0, Repr::Tuple(inner) if inner.len() == 2
                     && is_atom_named(&inner[0], "dictionary"))
-                && is_atom_named(&elems[1], "not_implemented")),
-            "{{dictionary, Key}} form must return {{{{dictionary, Key}}, not_implemented}}, got: {result:?}"
+                && is_atom_named(&elems[1], "undefined")),
+            "{{dictionary, Key}} cross-process must return {{{{dictionary, Key}}, undefined}}, got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:process_info/2 -- list form with {dictionary, Key} tuple items
+    // -----------------------------------------------------------------------
+
+    /// `process_info(Pid, [{dictionary, Key}])` -- the list-form must accept
+    /// `{dictionary, Key}` 2-tuple items and return
+    /// `[{{dictionary, Key}, undefined}]` when the cross-process pdict is not
+    /// accessible from layer 6.
+    ///
+    /// OTP source: `erl_bif_info.c:1340` -- list-form loop stores `extra` when
+    /// `ERTS_PI_FLAG_KEY_TUPLE2` is set; `erl_bif_info.c:2284`
+    /// `ERTS_PI_IX_DICTIONARY_LOOKUP` returns `am_undefined` for absent keys.
+    /// The list entry is `{{dictionary, Key}, undefined}` (the 2-tuple key is
+    /// rebuilt by `pi_ix2arg`, then wrapped with the value in the list cons).
+    #[test]
+    fn process_info_list_form_dict_tuple_key_cross_process() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        // Build `[{dictionary, mykey}]`.
+        let dict_atom = cached_atom_dyn("dictionary");
+        let mykey = cached_atom_dyn("mykey");
+        let tuple_key = Term(Repr::Tuple(vec![dict_atom, mykey]));
+        let key_list = Term(Repr::Cons(Box::new((tuple_key, Term(Repr::Nil)))));
+
+        let result = bif_process_info_inner(&caller, target, key_list, &mut pt)
+            .expect("[{dictionary, Key}] list form must not raise badarg");
+
+        // Result must be `[{{dictionary, mykey}, undefined}]`.
+        let entry = match result.into_repr() {
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                assert!(
+                    matches!(tail.0, Repr::Nil),
+                    "result list must have exactly one entry"
+                );
+                head
+            }
+            other => panic!("expected a proper list, got {other:?}"),
+        };
+
+        // Entry: `{{dictionary, mykey}, undefined}`.
+        let Repr::Tuple(ref outer) = entry.0 else {
+            panic!("entry must be a 2-tuple, got non-tuple");
+        };
+        assert_eq!(outer.len(), 2, "entry must be a 2-tuple");
+
+        // Key part: `{dictionary, mykey}`.
+        let Repr::Tuple(ref key_inner) = outer[0].0 else {
+            panic!("entry key must be a tuple {{dictionary, Key}}");
+        };
+        assert_eq!(key_inner.len(), 2);
+        assert!(
+            is_atom_named(&key_inner[0], "dictionary"),
+            "key[0] must be `dictionary`, got {:?}",
+            key_inner[0]
+        );
+        assert!(
+            is_atom_named(&key_inner[1], "mykey"),
+            "key[1] must be `mykey`, got {:?}",
+            key_inner[1]
+        );
+
+        // Value part: `undefined` (absent key in cross-process pdict).
+        assert!(
+            is_atom_named(&outer[1], "undefined"),
+            "value must be `undefined` for cross-process absent key, got {:?}",
+            outer[1]
+        );
+    }
+
+    /// Non-dictionary tuple items in the list form raise badarg.
+    /// OTP `pi_arg2ix` returns -1 for any 2-tuple that is not `{dictionary, _}`;
+    /// this drives `goto badarg` in `process_info_bif`.
+    #[test]
+    fn process_info_list_form_non_dict_tuple_item_is_badarg() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        // Build `[{unknown_key, value}]` -- not `{dictionary, _}`, so badarg.
+        let bad_tuple = Term(Repr::Tuple(vec![
+            cached_atom_dyn("unknown_key"),
+            cached_atom_dyn("value"),
+        ]));
+        let bad_list = Term(Repr::Cons(Box::new((bad_tuple, Term(Repr::Nil)))));
+
+        let err = bif_process_info_inner(&caller, target, bad_list, &mut pt)
+            .expect_err("non-dictionary tuple item in list form must raise badarg");
+        assert!(
+            format!("{err:?}").contains("badarg"),
+            "expected badarg, got {err:?}"
         );
     }
 
