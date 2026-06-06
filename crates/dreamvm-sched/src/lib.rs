@@ -44,6 +44,7 @@
 
 pub mod controllers;
 mod environment;
+mod io;
 mod module_registry;
 mod pool;
 pub mod queue;
@@ -57,6 +58,7 @@ pub use controllers::application::{
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use environment::Environment;
+pub use io::SchedulerIo;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue};
@@ -120,10 +122,7 @@ use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_resources::{
-    DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
-    socket_delivery,
-};
+use dreamvm_resources::{DistEvent, DistInboxSender, async_bif, inet_async_inbox, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -371,16 +370,6 @@ pub struct Scheduler {
     /// multi-scheduler sharing (Phase 3 of the god-object decomposition;
     /// see `docs/design/sched-decomposition.md`).
     env: Environment,
-    /// Port ownership registry (post-mortem #4).
-    ///
-    /// Tracks which ports are owned by which process. When a process exits,
-    /// `run_one` calls `port_table.close_ports_for_owner(pid_id, &handle)`
-    /// to clean up any ports it owns (matching OTP `erts_do_exit_process`
-    /// which calls `erts_port_release` for each owned port at process death).
-    ///
-    /// The scheduler holds the authoritative `PortTable`; callers that need
-    /// to open ports should obtain a `&mut PortTable` via `port_table_mut()`.
-    port_table: PortTable,
     /// OTP-service controllers bundled together (Phase 4 of the god-object
     /// decomposition). Holds the `ApplicationController` and any future
     /// controller-shaped state that belongs to OTP services rather than the
@@ -388,56 +377,13 @@ pub struct Scheduler {
     ///
     /// See `docs/design/sched-decomposition.md` Phase 4.
     controllers: ControllerSet,
-    /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
+    /// Per-scheduler I/O glue (Phase 5 of the god-object decomposition).
     ///
-    /// Accumulated by [`Self::apply_dist_events`] when a `DistEvent::MonitorP`
-    /// arrives for a non-existent local pid.  OTP requires an immediate noproc
-    /// reply so the remote `erlang:monitor/2` resolves to
-    /// `{'DOWN', Ref, process, Pid, noproc}` instead of hanging.
-    ///
-    /// The scheduler cannot write to the wire (no socket handle at layer 7);
-    /// the daemon drains this queue once per loop iteration via
-    /// [`Self::take_pending_dist_replies`] and routes each entry through
-    /// `DreamNode::send_monitor_p_exit_noproc`.
-    pending_dist_replies: Vec<NoprocReply>,
-    /// Dist-to-scheduler event inbox -- producer half (task #5 chunk 3).
-    ///
-    /// The dist coordinator clones this sender and pushes [`DistEvent`]s
-    /// onto it without touching the `ProcessTable`. The scheduler drains
-    /// the receiver at slot entry in [`Self::run_one`] via
-    /// [`Self::drain_dist_inbox`]. This is the same pattern as
-    /// [`dreamvm_resources::socket_delivery`].
-    ///
-    /// The sender is exposed via [`Self::dist_inbox_sender`]; callers
-    /// (the daemon, future per-connection routing) clone it to fan out
-    /// events from multiple dist threads to the single scheduler consumer.
-    dist_inbox_tx: DistInboxSender,
-    /// Dist-to-scheduler event inbox -- consumer half (task #5 chunk 3).
-    ///
-    /// Drained at slot entry by [`Self::drain_dist_inbox`], before
-    /// `pool.dequeue`. Never blocks (uses `std::mem::take` under the lock).
-    dist_inbox_rx: DistInboxReceiver,
-    /// Wake signal for the daemon's idle select (task #5 chunk 5).
-    ///
-    /// Callers (specifically the daemon loop) that push events onto the
-    /// dist inbox signal this `Notify` so the idle wait unblocks
-    /// immediately rather than waiting up to 5 s for the safety-net
-    /// timeout to fire. `notify_one` stores a permit, so a push that
-    /// arrives before the awaiter arms still wakes it on the next
-    /// `.notified()` call.
-    ///
-    /// Exposed via [`Self::dist_inbox_notify`]. Lives here (layer 7)
-    /// so `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
-    dist_inbox_notify: Arc<tokio::sync::Notify>,
-    /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
-    ///
-    /// Set by the `dispatch_init` intercept (via `ProcessBifCtx::halt_request`)
-    /// when a BEAM process calls one of the init shutdown functions.
-    /// Drained by `run_one` after each slot; when `Some`, `run_one` returns
-    /// `RunResult::HaltRequested(code)` immediately.
-    ///
-    /// Convention: `>= 0` = exit code; `-1` = reboot requested.
-    pending_halt: Option<i32>,
+    /// Bundles `port_table`, the dist inbox channel pair, the idle-wake
+    /// notify, pending noproc wire replies, and the pending halt code.
+    /// All are per-scheduler at v0.6. See `docs/design/sched-decomposition.md`
+    /// Phase 5 and `crates/dreamvm-sched/src/io.rs`.
+    io: SchedulerIo,
 }
 
 impl Scheduler {
@@ -565,19 +511,12 @@ impl Scheduler {
             EtsRegistry::new(),
         );
 
-        let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
-
         Self {
             pool: Pool::new(),
             table,
             env,
-            port_table: PortTable::new(),
             controllers,
-            dist_inbox_tx,
-            dist_inbox_rx,
-            dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
-            pending_dist_replies: Vec::new(),
-            pending_halt: None,
+            io: SchedulerIo::new(),
         }
     }
 
@@ -684,7 +623,7 @@ impl Scheduler {
     /// `&mut PortTable` here. The scheduler is the sole owner and closes
     /// ports automatically when their owner process exits.
     pub fn port_table_mut(&mut self) -> &mut PortTable {
-        &mut self.port_table
+        &mut self.io.port_table
     }
 
     /// Register a loaded module in the cross-module dispatch table.
@@ -1399,8 +1338,8 @@ impl Scheduler {
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
                 // port_info/1,2 reach the scheduler's PortTable.
-                port_table: Some(&mut self.port_table),
-                halt_request: Some(&mut self.pending_halt),
+                port_table: Some(&mut self.io.port_table),
+                halt_request: Some(&mut self.io.pending_halt),
                 persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {
                     scheduler_count: 1,
@@ -1579,7 +1518,7 @@ impl Scheduler {
         // the loop exits via the existing EPMD-unregister / peer-disconnect
         // path). A future v0.6 chunk can add a teardown drain loop here when
         // `-shutdown_time` semantics are fully implemented.
-        if let Some(code) = self.pending_halt.take() {
+        if let Some(code) = self.io.pending_halt.take() {
             return RunResult::HaltRequested(code);
         }
 
@@ -2442,7 +2381,7 @@ impl Scheduler {
     fn close_owned_ports(&mut self, pid: &ErlPid) {
         let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.port_table.close_ports_for_owner(pid, &handle);
+            self.io.port_table.close_ports_for_owner(pid, &handle);
             // Task #63: release TCP sockets/listeners owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner(&term_pid, &handle);
             dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
@@ -2787,7 +2726,7 @@ impl Scheduler {
     fn drain_dist_inbox(&mut self) {
         // chunk 3 wires the inbox drain at slot entry; scheduler never blocks
         // on the inbox -- drain() is a single lock + std::mem::take.
-        let events = self.dist_inbox_rx.drain();
+        let events = self.io.dist_inbox_rx.drain();
         if !events.is_empty() {
             self.apply_dist_events(events);
         }
@@ -2903,7 +2842,7 @@ impl Scheduler {
                         // `take_pending_dist_replies` and routes it through
                         // `DreamNode::send_monitor_p_exit_noproc` (Q1, chunk 4a).
                         let peer_node = by.inner().node().as_str().to_owned();
-                        self.pending_dist_replies.push(NoprocReply {
+                        self.io.pending_dist_replies.push(NoprocReply {
                             peer_node,
                             watcher: by.into_inner(),
                             to: key,
@@ -3002,7 +2941,7 @@ impl Scheduler {
                     let watcher_erl = by.inner().clone();
                     let Some(name_idx) = self.env.atom_table.by_name(&name) else {
                         // Name not interned: noproc.
-                        self.pending_dist_replies.push(crate::NoprocReply {
+                        self.io.pending_dist_replies.push(crate::NoprocReply {
                             peer_node,
                             watcher: watcher_erl,
                             to: null_pid(),
@@ -3025,7 +2964,7 @@ impl Scheduler {
                                 self.table.pending_wakeups.push(target);
                             } else {
                                 // Name resolved but process gone: noproc.
-                                self.pending_dist_replies.push(crate::NoprocReply {
+                                self.io.pending_dist_replies.push(crate::NoprocReply {
                                     peer_node,
                                     watcher: watcher_erl,
                                     to: target,
@@ -3035,7 +2974,7 @@ impl Scheduler {
                         }
                         None => {
                             // Unregistered name or port target: noproc.
-                            self.pending_dist_replies.push(crate::NoprocReply {
+                            self.io.pending_dist_replies.push(crate::NoprocReply {
                                 peer_node,
                                 watcher: watcher_erl,
                                 to: null_pid(),
@@ -3342,7 +3281,7 @@ impl Scheduler {
         }
 
         // --- Ports (fix: drain_port_messages was never called) ---
-        let port_msgs = self.port_table.drain_port_messages();
+        let port_msgs = self.io.port_table.drain_port_messages();
         for (port, owner_pid, msg) in port_msgs {
             // Skip if the owner has already exited.
             if self.table.get(&owner_pid).is_none() {
@@ -3731,10 +3670,10 @@ impl Scheduler {
             // that create a Scheduler without tokio). We only take the async
             // path when a runtime is already active so we never accidentally
             // block_on from inside another async context (which would panic).
-            if !self.port_table.is_empty()
+            if !self.io.port_table.is_empty()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let notify = Arc::clone(self.port_table.data_notify());
+                let notify = Arc::clone(self.io.port_table.data_notify());
                 handle.block_on(async move {
                     let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
                     tokio::pin!(sleep);
@@ -3773,10 +3712,10 @@ impl Scheduler {
     /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
     /// no notify) still exits the park and re-checks the pool for liveness.
     fn park_for_io(&mut self, max_wait_ms: u64) {
-        if !self.port_table.is_empty()
+        if !self.io.port_table.is_empty()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let notify = Arc::clone(self.port_table.data_notify());
+            let notify = Arc::clone(self.io.port_table.data_notify());
             handle.block_on(async move {
                 let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
                 tokio::pin!(sleep);
@@ -4038,7 +3977,7 @@ impl Scheduler {
     /// Returns an empty `Vec` between iterations (the scheduler accumulates
     /// replies during [`Self::apply_dist_events`]; the daemon drains them all).
     pub fn take_pending_dist_replies(&mut self) -> Vec<NoprocReply> {
-        std::mem::take(&mut self.pending_dist_replies)
+        std::mem::take(&mut self.io.pending_dist_replies)
     }
 
     /// Clone the dist-inbox sender half (task #5 chunk 3).
@@ -4052,7 +3991,7 @@ impl Scheduler {
     /// Multiple clones may push concurrently; the backing `Arc<Mutex<Vec>>`
     /// keeps the inbox consistent.
     pub fn dist_inbox_sender(&self) -> DistInboxSender {
-        self.dist_inbox_tx.clone()
+        self.io.dist_inbox_tx.clone()
     }
 
     /// Return the dist-inbox wake signal (task #5 chunk 5).
@@ -4069,7 +4008,7 @@ impl Scheduler {
     /// Lives in the scheduler (layer 7) rather than `dreamvm-resources`
     /// (layer 5) to keep `dist_inbox.rs` sans-IO per ADR 0002.
     pub fn dist_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.dist_inbox_notify)
+        Arc::clone(&self.io.dist_inbox_notify)
     }
 
     /// Borrow the `AtomTable`.
