@@ -2561,23 +2561,15 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
         // A match context here represents a sub-binary slice produced by binary
-        // pattern matching (e.g. the `T` in `<<$\n, T/binary>>`). OTP BEAM's
-        // byte_size/1 accepts both binaries and sub-binaries uniformly; DREAM
-        // must do the same so that io_lib:collect_line_bin and similar stdlib
-        // functions that call `byte_size` on a freshly-matched tail work.
+        // pattern matching (e.g. the `T` in `<<$\n, T/binary>>`). OTP's
+        // byte_size_1 accepts any bitstring and returns NBYTES(size) =
+        // (size + 7) / 8 -- rounds up, never raises. DREAM mirrors this.
         //
-        // For byte-aligned match contexts, `bits_remaining() / 8` gives the
-        // correct byte count. Non-byte-aligned contexts are bitstrings (not
-        // binaries) and raise badarg per OTP semantics.
-        //
-        // OTP source: erts/emulator/beam/erl_bif_guard.c byte_size_1 --
-        // handles both ErlSubBits and ErlBinary uniformly.
+        // OTP source: erts/emulator/beam/erl_bif_guard.c byte_size_1 +
+        // erts/emulator/beam/global.h NBYTES macro.
         Repr::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
-            if bits % 8 != 0 {
-                return Err(Exception::badarg_no_interner());
-            }
-            Ok(Term::from((bits / 8) as i64))
+            Ok(Term::from(((bits + 7) / 8) as i64))
         }
         _ => Err(Exception::badarg_no_interner()),
     }

@@ -512,18 +512,21 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             let logical_count = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1);
-            // Build: [{thread, {logical, N}}] for each logical CPU.
-            let mut threads = Term(Repr::Nil);
+            // Build one `{core, [{thread, {logical, N}}]}` per logical CPU,
+            // mirroring the flat single-NUMA shape OTP emits when topology
+            // detection cannot distinguish cores from threads. Observer and
+            // scheduler-binding callers parse the per-core thread count from
+            // this; collapsing all threads into core 0 inflates the count.
+            let mut cores = Term(Repr::Nil);
             for i in (0..logical_count).rev() {
                 let logical = tuple(vec![atom("logical"), Term::from(i as i64)]);
                 let thread_entry = tuple(vec![atom("thread"), logical]);
-                threads = Term(Repr::Cons(Box::new((thread_entry, threads))));
+                let single_thread_list =
+                    Term(Repr::Cons(Box::new((thread_entry, Term(Repr::Nil)))));
+                let core_entry = tuple(vec![atom("core"), single_thread_list]);
+                cores = Term(Repr::Cons(Box::new((core_entry, cores))));
             }
-            // Wrap in a single {core, Threads} entry (one virtual core with all threads).
-            let core_entry = tuple(vec![atom("core"), threads]);
-            let core_list = Term(Repr::Cons(Box::new((core_entry, Term(Repr::Nil)))));
-            // Wrap in a single {processor, Cores} entry.
-            let processor = tuple(vec![atom("processor"), core_list]);
+            let processor = tuple(vec![atom("processor"), cores]);
             let topo = Term(Repr::Cons(Box::new((processor, Term(Repr::Nil)))));
             Some(topo)
         }
