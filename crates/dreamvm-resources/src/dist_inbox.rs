@@ -253,6 +253,53 @@ pub enum DistEvent {
         msg: Term,
     },
 
+    /// A remote node requested a spawn on this node (`DOP_SPAWN_REQUEST`, op 29/30).
+    ///
+    /// The local node must spawn the process and reply via `DOP_SPAWN_REPLY`.
+    /// Produced by `collect_dist_events`; consumed by `apply_events_to_table`
+    /// which spawns the process and parks a `DOP_SPAWN_REPLY` in
+    /// `ApplyOutcome::replies`.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c` `DOP_SPAWN_REQUEST` receive path.
+    SpawnRequest {
+        /// Correlation reference to include in the reply.
+        request_id: ErlRef,
+        /// The requesting process pid (receives the reply).
+        from: ErlPid,
+        /// The group leader for the new process.
+        group_leader: ErlPid,
+        /// Module to spawn.
+        module: String,
+        /// Function to spawn.
+        function: String,
+        /// Arity of the function.
+        arity: u32,
+        /// Argument list as a `Term` (already converted from ETF).
+        args: Term,
+        /// Whether a link should be established (from the Opts list).
+        link: bool,
+    },
+
+    /// A spawn reply arrived from a remote node (`DOP_SPAWN_REPLY`, op 31/32).
+    ///
+    /// Delivers `{spawn_reply, Ref, ok, Pid}` or `{spawn_reply, Ref, error,
+    /// Reason}` to the waiting local process. Produced by
+    /// `collect_dist_events`; consumed by `apply_events_to_table`.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c` `DOP_SPAWN_REPLY` receive path.
+    SpawnReply {
+        /// The local process that is waiting for the reply.
+        to: ErlPid,
+        /// The correlation reference from the original spawn request.
+        request_id: ErlRef,
+        /// `true` if the spawn succeeded; `false` on error.
+        ok: bool,
+        /// On success: the new process's pid. On error: not meaningful (zero).
+        pid: ErlPid,
+        /// On error: the error reason atom name. Empty on success.
+        error_reason: String,
+    },
+
     /// A remote node went down.
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,

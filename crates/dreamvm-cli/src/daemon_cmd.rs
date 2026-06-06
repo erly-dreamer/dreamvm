@@ -2441,6 +2441,8 @@ async fn run_until_signal(
         flush_pending_dist_monitors(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
         flush_pending_dist_noproc_replies(node, scheduler).await;
+        flush_pending_dist_spawn_requests(node, scheduler).await;
+        flush_pending_dist_spawn_req_replies(node, scheduler).await;
 
         // 3. Poll every peer once, pushing inbound dist events onto the
         //    scheduler's inbox (task #5 chunk 3b). NodeUp deliveries
@@ -2911,6 +2913,137 @@ async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut
                     peer_node = %reply.peer_node,
                     error = %e,
                     "noproc MONITOR_P_EXIT: transport error, reply dropped"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_spawn_requests` accumulated by
+/// `erts_internal:dist_spawn_request/4` and send each as a `DOP_SPAWN_REQUEST`
+/// to the appropriate remote peer.
+///
+/// The calling process has already blocked on a `receive` waiting for
+/// `{spawn_reply, Ref, ok, Pid}`. This helper fires the wire-level request
+/// that will eventually produce that reply (delivered by the incoming
+/// `DOP_SPAWN_REPLY` handler via `collect_dist_events` / `apply_dist_events`).
+///
+/// If the target peer is not connected, delivers an immediate
+/// `{spawn_reply, Ref, error, noconnection}` to the waiting process.
+///
+/// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_requests();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let result = node
+            .send_spawn_request(
+                &entry.target_node,
+                &entry.from,
+                &entry.group_leader,
+                entry.module.as_str(),
+                entry.function.as_str(),
+                entry.arity,
+                &entry.args,
+                entry.request_ref.clone(),
+            )
+            .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                // Peer not connected: deliver immediate error reply.
+                tracing::trace!(
+                    target: "dreamvm_cli::dist_spawn_request",
+                    target_node = %entry.target_node,
+                    "dist_spawn_request: peer not connected, delivering noconnection reply"
+                );
+                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_spawn_request",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "dist_spawn_request: transport error, delivering noconnection reply"
+                );
+                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
+            }
+        }
+    }
+}
+
+/// Deliver `{spawn_reply, Ref, error, noconnection}` to a process waiting for
+/// a remote spawn reply that will never arrive (peer is not connected).
+fn deliver_noconnection_spawn_reply(
+    to: erly_symbols::Pid,
+    request_ref: erly_symbols::Ref,
+    scheduler: &mut Scheduler,
+) {
+    let atom_table = scheduler.arc_atom_table();
+    let (Ok(spawn_reply_idx), Ok(error_idx), Ok(noconn_idx)) = (
+        atom_table.intern("spawn_reply"),
+        atom_table.intern("error"),
+        atom_table.intern("noconnection"),
+    ) else {
+        return;
+    };
+    use dreamvm_term::{Ref as DreamRef, Repr, Term};
+    let msg = Term(Repr::Tuple(vec![
+        Term(Repr::Atom(spawn_reply_idx)),
+        Term(Repr::Ref(DreamRef::new(request_ref))),
+        Term(Repr::Atom(error_idx)),
+        Term(Repr::Atom(noconn_idx)),
+    ]));
+    if scheduler.process_table_mut().deliver_external(&to, msg) {
+        scheduler.wake_for_signal(to);
+    }
+}
+
+/// Drain `pending_dist_spawn_req_replies` accumulated by the scheduler when
+/// it handled incoming `DistEvent::SpawnRequest` events via the inbox path.
+///
+/// Sends each `DOP_SPAWN_REPLY` back to the remote node that originated the
+/// spawn request. If the peer is no longer connected, the reply is silently
+/// dropped (the remote will synthesise a `noconnection` error on disconnect).
+///
+/// OTP citation: `erts/emulator/beam/dist.c` spawn-reply emit path.
+async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_req_replies();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let res = node
+            .send_spawn_reply(
+                &entry.peer_node,
+                &entry.to,
+                entry.request_id.clone(),
+                entry.result.clone(),
+                &entry.error_reason,
+                entry.link_setup,
+            )
+            .await;
+        match res {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::trace!(
+                    target: "dreamvm_cli::dist_spawn_reply",
+                    peer_node = %entry.peer_node,
+                    "spawn_reply: peer not connected, reply dropped"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_spawn_reply",
+                    peer_node = %entry.peer_node,
+                    error = %e,
+                    "spawn_reply: transport error, reply dropped"
                 );
             }
         }

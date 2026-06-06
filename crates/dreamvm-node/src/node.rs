@@ -1415,6 +1415,104 @@ impl DreamNode {
     /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from the
     /// demonitor BIF path and from `erts_proc_exit_handle_monitor`).
     /// Control tuple: `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
+    /// Send `DOP_SPAWN_REPLY` to the peer owning `to.node()`.
+    ///
+    /// Called by the daemon's `flush_pending_dist_spawn_req_replies` after the
+    /// scheduler parks a `PendingDistSpawnReply` on the process table.
+    ///
+    /// Returns `Ok(true)` when sent, `Ok(false)` when the peer is not connected.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c` spawn-reply send path.
+    pub async fn send_spawn_reply(
+        &mut self,
+        peer_node: &str,
+        to: &ErlPid,
+        request_ref: erly_symbols::Ref,
+        result_pid: Option<ErlPid>,
+        error_reason: &str,
+        link_setup: bool,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        if let Some(peer) = self.pool.get_mut(peer_node) {
+            peer.conn
+                .send_spawn_reply(
+                    to,
+                    request_ref,
+                    result_pid,
+                    error_reason,
+                    link_setup,
+                    local_id.as_ref(),
+                )
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Send `DOP_SPAWN_REQUEST` to the peer owning `target_node`.
+    ///
+    /// Called by the daemon's `flush_pending_dist_spawn_requests` after
+    /// `erts_internal:dist_spawn_request/4` parks a request on
+    /// `ProcessTable::pending_dist_spawn_requests`.
+    ///
+    /// Returns `Ok(true)` when the request was flushed, `Ok(false)` when the
+    /// target node is not connected or `DFLAG_SPAWN` was not negotiated.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_spawn_request(
+        &mut self,
+        target_node: &str,
+        from: &ErlPid,
+        group_leader: &ErlPid,
+        module: &str,
+        function: &str,
+        arity: u32,
+        args: &Term,
+        request_ref: erly_symbols::Ref,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let atom_table = Arc::clone(&self.atom_table);
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_spawn_request(
+                    from,
+                    group_leader,
+                    module,
+                    function,
+                    arity,
+                    args,
+                    request_ref,
+                    local_id.as_ref(),
+                    &atom_table,
+                )
+                .await
+                .map_err(NodeCoordError::Transport)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Send `DOP_DEMONITOR_P` to the peer owning `target_node` and remove the
+    /// local-origin monitor from the connection's `local_monitors` table.
+    ///
+    /// Called by the dist `demonitor/1,2` BIF when the target is a remote pid,
+    /// or by [`exit_local_process`](Self::exit_local_process) when the local
+    /// watcher exits (to clean up stale remote `monitors_in` entries).
+    ///
+    /// Returns `false` if there is no connection to `target_node`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from the
+    /// demonitor BIF path and from `erts_proc_exit_handle_monitor`).
+    /// Control tuple: `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
     pub async fn send_demonitor_p(
         &mut self,
         target_node: &str,

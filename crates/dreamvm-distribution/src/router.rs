@@ -29,9 +29,13 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{ExitReason, ProcessTable, RegName, signal_queue::Signal};
+use dreamvm_process::{
+    ExitReason, ProcessTable, RegName, SpawnIntent, SpawnLimitError, SpawnOpts,
+    signal_queue::Signal,
+};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use erly_erldist::{SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
 
@@ -707,6 +711,90 @@ pub fn collect_dist_events(
             Err(_) => false,
         },
 
+        // -------------------------------------------------------------------
+        // SPAWN_REQUEST (op 29/30) -- a remote node requests a local spawn.
+        //
+        // Convert the ETF arg list to a DREAM Term and push a
+        // DistEvent::SpawnRequest for the scheduler to apply (spawn the
+        // process and send DOP_SPAWN_REPLY back).
+        //
+        // OTP citation: `dist.c:2791-2900`.
+        // -------------------------------------------------------------------
+        DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            arg_list,
+            options,
+            ..
+        } => {
+            // Convert the ETF arg list to a DREAM Term.
+            match etf_to_dream(arg_list, atom_table) {
+                Ok(args_term) => {
+                    let link = options.iter().any(|o| matches!(o, SpawnOption::Link));
+                    inbox.push(DistEvent::SpawnRequest {
+                        request_id: request_id.clone().into(),
+                        from: from.clone().into(),
+                        group_leader: group_leader.clone().into(),
+                        module: module.as_str().to_owned(),
+                        function: function.as_str().to_owned(),
+                        arity: *arity,
+                        args: args_term,
+                        link,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // SPAWN_REPLY (op 31/32) -- the remote node completed a spawn we
+        // requested. Deliver {spawn_reply, Ref, ok, Pid} or
+        // {spawn_reply, Ref, error, Reason} to the waiting caller.
+        //
+        // OTP citation: `dist.c` spawn-reply receive path.
+        // -------------------------------------------------------------------
+        DistMessage::SpawnReply {
+            request_id,
+            to,
+            result,
+            ..
+        } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
+            match result {
+                SpawnResult::Spawned(pid) => {
+                    inbox.push(DistEvent::SpawnReply {
+                        to: normalized_to.into(),
+                        request_id: request_id.clone().into(),
+                        ok: true,
+                        pid: pid.clone().into(),
+                        error_reason: String::new(),
+                    });
+                    true
+                }
+                SpawnResult::Error(reason_atom) => {
+                    // Use a zero pid as the error-case pid (not meaningful).
+                    let to_clone = normalized_to.clone();
+                    inbox.push(DistEvent::SpawnReply {
+                        to: normalized_to.into(),
+                        request_id: request_id.clone().into(),
+                        ok: false,
+                        pid: to_clone.into(),
+                        error_reason: reason_atom.as_str().to_owned(),
+                    });
+                    true
+                }
+                // SpawnResult is #[non_exhaustive]; future variants are unknown.
+                _ => false,
+            }
+        }
+
         // All other variants are skipped (deferred or no-op at this version).
         _ => false,
     }
@@ -1063,6 +1151,204 @@ pub fn apply_events_to_table(
                     outcome.delivered += 1;
                 }
                 // Alias absent or process dead: silent drop (OTP semantics).
+            }
+
+            // SpawnRequest -- a remote node requested a local spawn.
+            //
+            // Spawn the process locally, record the MFA spawn intent, then
+            // park a DOP_SPAWN_REPLY in outcome.replies for the dist layer
+            // to flush back.
+            //
+            // OTP citation: `dist.c case DOP_SPAWN_REQUEST` (~line 2791).
+            DistEvent::SpawnRequest {
+                request_id,
+                from,
+                group_leader: _group_leader,
+                module,
+                function,
+                arity: _arity,
+                args,
+                link,
+            } => {
+                // Intern the module and function atoms into the shared atom table.
+                let module_idx = match atom_table.intern(&module) {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        // Atom table full: reply with system_limit.
+                        let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                            .expect("system_limit is valid");
+                        outcome.replies.push(DistMessage::SpawnReply {
+                            request_id: request_id.into_inner(),
+                            to: from.into_inner(),
+                            flags: SpawnReplyFlags::from_raw(0),
+                            result: SpawnResult::Error(system_limit),
+                            trace_token: None,
+                        });
+                        outcome.delivered += 1;
+                        continue;
+                    }
+                };
+                let func_idx = match atom_table.intern(&function) {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                            .expect("system_limit is valid");
+                        outcome.replies.push(DistMessage::SpawnReply {
+                            request_id: request_id.into_inner(),
+                            to: from.into_inner(),
+                            flags: SpawnReplyFlags::from_raw(0),
+                            result: SpawnResult::Error(system_limit),
+                            trace_token: None,
+                        });
+                        outcome.delivered += 1;
+                        continue;
+                    }
+                };
+
+                let from_inner = from.inner().clone();
+                let child_erl = if link {
+                    match table.try_spawn_link(&from_inner, SpawnOpts::default()) {
+                        Ok(Some(pid)) => pid,
+                        Ok(None) => {
+                            let badarg =
+                                erly_symbols::Atom::from_utf8(b"badarg").expect("badarg is valid");
+                            outcome.replies.push(DistMessage::SpawnReply {
+                                request_id: request_id.into_inner(),
+                                to: from.into_inner(),
+                                flags: SpawnReplyFlags::from_raw(0),
+                                result: SpawnResult::Error(badarg),
+                                trace_token: None,
+                            });
+                            outcome.delivered += 1;
+                            continue;
+                        }
+                        Err(SpawnLimitError) => {
+                            let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                                .expect("system_limit is valid");
+                            outcome.replies.push(DistMessage::SpawnReply {
+                                request_id: request_id.into_inner(),
+                                to: from.into_inner(),
+                                flags: SpawnReplyFlags::from_raw(0),
+                                result: SpawnResult::Error(system_limit),
+                                trace_token: None,
+                            });
+                            outcome.delivered += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    match table.try_spawn(SpawnOpts::default()) {
+                        Ok(pid) => pid,
+                        Err(SpawnLimitError) => {
+                            let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                                .expect("system_limit is valid");
+                            outcome.replies.push(DistMessage::SpawnReply {
+                                request_id: request_id.into_inner(),
+                                to: from.into_inner(),
+                                flags: SpawnReplyFlags::from_raw(0),
+                                result: SpawnResult::Error(system_limit),
+                                trace_token: None,
+                            });
+                            outcome.delivered += 1;
+                            continue;
+                        }
+                    }
+                };
+
+                // Record the MFA spawn intent so the scheduler knows what
+                // to execute when it first runs the new process.
+                let spawn_args = match &args.0 {
+                    Repr::Nil => Vec::new(),
+                    Repr::Cons(_) => {
+                        // Collect the list elements.
+                        let mut cur = &args;
+                        let mut v = Vec::new();
+                        loop {
+                            match &cur.0 {
+                                Repr::Nil => break,
+                                Repr::Cons(pair) => {
+                                    v.push(pair.0.clone());
+                                    cur = &pair.1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        v
+                    }
+                    _ => Vec::new(),
+                };
+                if let Some(proc) = table.get_mut(&child_erl) {
+                    proc.spawn_intent = Some(SpawnIntent::Mfa {
+                        module: module_idx,
+                        function: func_idx,
+                        args: spawn_args,
+                    });
+                }
+                table.pending_wakeups.push(child_erl.clone());
+
+                // Reply: spawn succeeded.
+                // Bit 0 (link_setup) set when a link was established.
+                let flags_raw: u64 = if link { 1 } else { 0 };
+                outcome.replies.push(DistMessage::SpawnReply {
+                    request_id: request_id.into_inner(),
+                    to: from.into_inner(),
+                    flags: SpawnReplyFlags::from_raw(flags_raw),
+                    result: SpawnResult::Spawned(child_erl),
+                    trace_token: None,
+                });
+                outcome.delivered += 1;
+            }
+
+            // SpawnReply -- a remote spawn we requested completed.
+            //
+            // Deliver {spawn_reply, Ref, ok, Pid} or
+            // {spawn_reply, Ref, error, Reason} to the waiting local process.
+            //
+            // OTP: the waiting process receives this message and the preloaded
+            // erlang.erl spawn_opt/5 arm unpacks it.
+            DistEvent::SpawnReply {
+                to,
+                request_id,
+                ok,
+                pid,
+                error_reason,
+            } => {
+                let key = to.into_inner();
+
+                // Build {spawn_reply, Ref, ok|error, Pid|Reason}.
+                let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
+                    atom_table.intern("spawn_reply"),
+                    atom_table.intern("ok"),
+                    atom_table.intern("error"),
+                ) else {
+                    continue; // atom table full -- drop (shouldn't happen)
+                };
+
+                let msg = if ok {
+                    // {spawn_reply, Ref, ok, Pid}
+                    Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(spawn_reply_idx)),
+                        Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                        Term(Repr::Atom(ok_idx)),
+                        Term(Repr::Pid(DreamPid::new(pid.into_inner()))),
+                    ]))
+                } else {
+                    let reason = match atom_table.intern(&error_reason) {
+                        Ok(idx) => Term(Repr::Atom(idx)),
+                        Err(_) => Term(Repr::Atom(error_idx.clone())),
+                    };
+                    // {spawn_reply, Ref, error, Reason}
+                    Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(spawn_reply_idx)),
+                        Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                        Term(Repr::Atom(error_idx)),
+                        reason,
+                    ]))
+                };
+
+                if table.deliver_external(&key, msg) {
+                    outcome.delivered += 1;
+                }
             }
 
             // NodeUp -- deliver {nodeup, Node} to monitor_nodes subscribers.
@@ -1893,15 +2179,17 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // SPAWN_REQUEST (ops 29/30) / SPAWN_REPLY (ops 31/32).
         //
-        // Remote spawn deferred to v0.4 with the full distributed process model.
+        // Handled in the collect_dist_events + apply_events_to_table path.
+        // The legacy route_message path never sees these -- they are consumed
+        // by collect_dist_events before route_message is called.
         // OTP: `dist.c:2791-2900`.
         // -----------------------------------------------------------------------
         DistMessage::SpawnRequest { .. } => RouteOutcome::Skipped {
-            reason: "SPAWN_REQUEST: remote spawn deferred to v0.4",
+            reason: "SPAWN_REQUEST: handled by collect_dist_events + apply_events_to_table",
         },
 
         DistMessage::SpawnReply { .. } => RouteOutcome::Skipped {
-            reason: "SPAWN_REPLY: remote spawn deferred to v0.4",
+            reason: "SPAWN_REPLY: handled by collect_dist_events + apply_events_to_table",
         },
 
         // -----------------------------------------------------------------------

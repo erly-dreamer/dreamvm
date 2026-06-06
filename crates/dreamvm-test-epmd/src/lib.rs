@@ -165,7 +165,9 @@ pub fn epmd_available() -> bool {
 }
 
 /// The OTP-26 mandatory dflag set an erly initiator advertises when dialing
-/// DREAM's acceptor (mirrors `default_dflags(false)` in `dreamvm-distribution`).
+/// DREAM's advertised dist flags (mirrors `default_dflags(false)` in
+/// `dreamvm-distribution`). Kept in sync with that function; see
+/// `dreamvm_distribution::client::default_dflags` for the canonical set.
 pub fn initiator_dflags() -> DFlags {
     DFlags::from_bits(
         DFlag::BigCreation.bits()
@@ -174,7 +176,8 @@ pub fn initiator_dflags() -> DFlags {
             | DFlag::DistHdrAtomCache.bits()
             | DFlag::ExitPayload.bits()
             | DFlag::UnlinkId.bits()
-            | DFlag::SendSender.bits(),
+            | DFlag::SendSender.bits()
+            | DFlag::Spawn.bits(), // task #115: DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY
     )
 }
 

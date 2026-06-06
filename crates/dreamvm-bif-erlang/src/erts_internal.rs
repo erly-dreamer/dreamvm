@@ -112,7 +112,7 @@
 //! | `erts_internal:get_internal_state_blocked/1` | Internal state debug; v0.6-deferred |
 //! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
 //! | `erts_internal:spawn_init/1` | Spawn init; interp-layer |
-//! | `erts_internal:dist_spawn_request/4` | Dist spawn; dist-layer |
+//! | `erts_internal:dist_spawn_request/4` | WIRED (task #115) | `crate::process`; queues `PendingDistSpawnRequest` for daemon to send |
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
 //! | `erts_internal:crasher/6` | OTP internal crash facility |
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |

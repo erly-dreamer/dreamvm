@@ -137,7 +137,7 @@ use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
     socket_delivery,
 };
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -3127,6 +3127,165 @@ impl Scheduler {
                         &self.atom_table,
                     );
                 }
+
+                // SpawnRequest -- a remote node asked us to spawn a local process.
+                //
+                // Spawn the process, record the MFA intent, and park a
+                // PendingDistSpawnReply so the daemon can send the
+                // DOP_SPAWN_REPLY wire frame back to the requester.
+                //
+                // OTP citation: `dist.c case DOP_SPAWN_REQUEST`.
+                DistEvent::SpawnRequest {
+                    request_id,
+                    from,
+                    module,
+                    function,
+                    args,
+                    link,
+                    ..
+                } => {
+                    use dreamvm_process::{
+                        PendingDistSpawnReply, SpawnIntent, SpawnLimitError, SpawnOpts,
+                    };
+
+                    let peer_node = from.inner().node().as_str().to_string();
+                    let from_inner = from.inner().clone();
+
+                    let module_idx = match self.atom_table.intern(&module) {
+                        Ok(idx) => idx,
+                        Err(_) => {
+                            self.table
+                                .pending_dist_spawn_req_replies
+                                .push(PendingDistSpawnReply {
+                                    peer_node,
+                                    to: from_inner,
+                                    request_id: request_id.into_inner(),
+                                    result: None,
+                                    error_reason: "system_limit".to_owned(),
+                                    link_setup: false,
+                                });
+                            continue;
+                        }
+                    };
+                    let func_idx = match self.atom_table.intern(&function) {
+                        Ok(idx) => idx,
+                        Err(_) => {
+                            self.table
+                                .pending_dist_spawn_req_replies
+                                .push(PendingDistSpawnReply {
+                                    peer_node,
+                                    to: from_inner,
+                                    request_id: request_id.into_inner(),
+                                    result: None,
+                                    error_reason: "system_limit".to_owned(),
+                                    link_setup: false,
+                                });
+                            continue;
+                        }
+                    };
+
+                    let child_erl = if link {
+                        match self.table.try_spawn_link(&from_inner, SpawnOpts::default()) {
+                            Ok(Some(pid)) => pid,
+                            _ => {
+                                self.table.pending_dist_spawn_req_replies.push(
+                                    PendingDistSpawnReply {
+                                        peer_node,
+                                        to: from_inner,
+                                        request_id: request_id.into_inner(),
+                                        result: None,
+                                        error_reason: "system_limit".to_owned(),
+                                        link_setup: false,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        match self.table.try_spawn(SpawnOpts::default()) {
+                            Ok(pid) => pid,
+                            Err(SpawnLimitError) => {
+                                self.table.pending_dist_spawn_req_replies.push(
+                                    PendingDistSpawnReply {
+                                        peer_node,
+                                        to: from_inner,
+                                        request_id: request_id.into_inner(),
+                                        result: None,
+                                        error_reason: "system_limit".to_owned(),
+                                        link_setup: false,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    };
+
+                    let spawn_args = collect_list_terms(&args);
+                    if let Some(proc) = self.table.get_mut(&child_erl) {
+                        proc.spawn_intent = Some(SpawnIntent::Mfa {
+                            module: module_idx,
+                            function: func_idx,
+                            args: spawn_args,
+                        });
+                    }
+                    self.table.pending_wakeups.push(child_erl.clone());
+
+                    self.table
+                        .pending_dist_spawn_req_replies
+                        .push(PendingDistSpawnReply {
+                            peer_node,
+                            to: from_inner,
+                            request_id: request_id.into_inner(),
+                            result: Some(child_erl),
+                            error_reason: String::new(),
+                            link_setup: link,
+                        });
+                }
+
+                // SpawnReply -- a remote spawn we requested completed.
+                // Deliver {spawn_reply, Ref, ok|error, Pid|Reason} to the caller.
+                //
+                // OTP: the preloaded erlang.erl spawn_opt/5 arm waits for this.
+                DistEvent::SpawnReply {
+                    to,
+                    request_id,
+                    ok,
+                    pid,
+                    error_reason,
+                } => {
+                    let key = to.into_inner();
+                    let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
+                        self.atom_table.intern("spawn_reply"),
+                        self.atom_table.intern("ok"),
+                        self.atom_table.intern("error"),
+                    ) else {
+                        continue;
+                    };
+
+                    let msg = if ok {
+                        Term(Repr::Tuple(vec![
+                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                            Term(Repr::Atom(ok_idx)),
+                            Term(Repr::Pid(DreamPid::new(pid.into_inner()))),
+                        ]))
+                    } else {
+                        let reason = match self.atom_table.intern(&error_reason) {
+                            Ok(idx) => Term(Repr::Atom(idx)),
+                            Err(_) => Term(Repr::Atom(error_idx.clone())),
+                        };
+                        Term(Repr::Tuple(vec![
+                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                            Term(Repr::Atom(error_idx)),
+                            reason,
+                        ]))
+                    };
+
+                    if self.table.deliver_external(&key, msg) {
+                        self.pool.wake(key);
+                    }
+                }
             }
         }
     }
@@ -4424,6 +4583,26 @@ fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &ErlPid, msg: Term) {
 /// `monitor_nodes` subscriber in `table`.
 ///
 /// Mirrors the deleted `DreamNode::drain_pending_nodeups` (chunk 3b): the
+/// Collect the elements of a proper list `Term` into a `Vec<Term>`.
+///
+/// Used by `apply_dist_events` SpawnRequest arm to extract the arg list
+/// from the `DistEvent::SpawnRequest::args` field.
+fn collect_list_terms(term: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                out.push(pair.0.clone());
+                cur = &pair.1;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 /// node coordinator now pushes `DistEvent::NodeUp` when a peer joins, and
 /// the scheduler delivers subscriber messages at slot entry.
 ///

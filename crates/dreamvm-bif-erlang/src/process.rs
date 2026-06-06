@@ -4623,6 +4623,106 @@ fn bif_erts_internal_group_leader_2(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:dist_spawn_request/4
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:dist_spawn_request(Node, {M, F, A}, Opts, Tag) -> {Ref, MonOpt}
+///  | badarg`.
+///
+/// The low-level dist-spawn entrypoint called by `erlang:spawn_opt/5` (and
+/// transitively by `erlang:spawn/4`, `spawn_link/4`, `spawn_monitor/4`) when
+/// the target `Node` is remote.
+///
+/// DREAM implementation:
+/// - Validates `Node` is an atom, `{M, F, A}` is a 3-tuple of atom/atom/list.
+/// - Generates a fresh correlation reference.
+/// - Queues a `PendingDistSpawnRequest` on the process table for the daemon's
+///   `flush_pending_dist_spawn_requests` to drain and emit as
+///   `DOP_SPAWN_REQUEST`.
+/// - Returns `{Ref, false}` (no monitor option for plain spawn; OTP would return
+///   `{Ref, true}` when `monitor` is in `Opts`).
+///
+/// The calling process then blocks in a `receive` matching `{spawn_reply, Ref,
+/// ok, Pid}` or `{spawn_reply, Ref, error, Reason}` (per the OTP
+/// `erlang:spawn_opt/5` body in preloaded `erlang.erl`).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl` `dist_spawn_request/4`;
+/// the Erlang stub calls the C NIF `erts_internal_dist_spawn_request_4`
+/// in `erl_bif_unique.c`.
+#[bif(
+    module = "erts_internal",
+    name = "dist_spawn_request",
+    arity = 4,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_erts_internal_dist_spawn_request_4(
+    caller: &Pid,
+    node_term: Term,
+    mfa_term: Term,
+    _opts: Term,
+    _tag: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate Node is an atom. Return the atom `badarg` (not an exception) per
+    // OTP `erts_internal:dist_spawn_request` which returns `badarg` atom, not a
+    // throw, so the caller's catch block in erlang.erl can detect it.
+    let node_str = match &node_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_owned(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+
+    // Validate {M, F, A}.
+    let (module_atom, function_atom, args_term) = match &mfa_term.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => {
+            let m = match &elems[0].0 {
+                Repr::Atom(a) => a.atom().clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let f = match &elems[1].0 {
+                Repr::Atom(a) => a.atom().clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            if !is_list_or_nil(&elems[2]) {
+                return Err(Exception::badarg_no_interner());
+            }
+            let arity = collect_list(&elems[2]).len() as u32;
+            (m, f, (elems[2].clone(), arity))
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let (args, arity) = args_term;
+
+    // Mint a fresh correlation reference.
+    let request_ref = fresh_ref();
+
+    // Get the caller's group leader (or use the caller itself as fallback).
+    let caller_erl = caller.inner().clone();
+    let group_leader = table
+        .get(&caller_erl)
+        .and_then(|p| p.group_leader.clone())
+        .unwrap_or_else(|| caller_erl.clone());
+
+    // Queue the pending spawn request.
+    table
+        .pending_dist_spawn_requests
+        .push(dreamvm_process::PendingDistSpawnRequest {
+            target_node: node_str,
+            from: caller_erl,
+            group_leader,
+            module: module_atom,
+            function: function_atom,
+            arity,
+            args,
+            request_ref: request_ref.clone(),
+        });
+
+    // Return {Ref, false}  -- false means no monitor option.
+    let ref_term = Term(Repr::Ref(dreamvm_term::Ref::new(request_ref)));
+    Ok(Term(Repr::Tuple(vec![ref_term, cached_atom!("false")])))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:suspend_process/1 and erlang:resume_process/1
 // ---------------------------------------------------------------------------
 
@@ -5948,6 +6048,19 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: REQUEST_SYSTEM_TASK_COST,
         func: bif_erts_internal_request_system_task_4_shim,
+    },
+    // erts_internal:dist_spawn_request/4 -- remote spawn initiation (task #115).
+    //
+    // Queues a PendingDistSpawnRequest for the daemon to flush as DOP_SPAWN_REQUEST.
+    // The calling process blocks on `receive` for `{spawn_reply, Ref, ok|error, Pid|Reason}`.
+    //
+    // OTP source: `erts/preloaded/src/erts_internal.erl` `dist_spawn_request/4`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "dist_spawn_request",
+        arity: 4,
+        cost: 5,
+        func: bif_erts_internal_dist_spawn_request_4_shim,
     },
 ];
 

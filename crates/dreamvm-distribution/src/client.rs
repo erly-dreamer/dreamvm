@@ -138,7 +138,8 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::DistHdrAtomCache.bits()
         | DFlag::ExitPayload.bits()
         | DFlag::UnlinkId.bits()
-        | DFlag::SendSender.bits();
+        | DFlag::SendSender.bits()
+        | DFlag::Spawn.bits(); // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
     if published {
         bits |= DFlag::Published.bits();
     }
@@ -929,6 +930,106 @@ impl PeerConnection {
         self.dist_links.remove_local(local_pid);
         self.dist_monitors.remove_local(local_pid);
         Ok(())
+    }
+
+    /// Send a `DOP_SPAWN_REPLY` back to a remote node that issued a spawn request.
+    ///
+    /// Called by the daemon after the scheduler processes a `DistEvent::SpawnRequest`
+    /// and parks a `PendingDistSpawnReply`. This sends the wire-level reply.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c` spawn-reply send path.
+    pub async fn send_spawn_reply(
+        &mut self,
+        to: &ErlPid,
+        request_ref: erly_symbols::Ref,
+        result_pid: Option<ErlPid>,
+        error_reason: &str,
+        link_setup: bool,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let to_resolved = match local_id {
+            Some(id) => id.resolve_pid(to.clone()),
+            None => to.clone(),
+        };
+        let flags_raw: u64 = if link_setup { 1 } else { 0 };
+        let result = match result_pid {
+            Some(pid) => erly_erldist::SpawnResult::Spawned(pid),
+            None => {
+                let atom: erly_symbols::Atom = error_reason
+                    .parse()
+                    .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"error").expect("error"));
+                erly_erldist::SpawnResult::Error(atom)
+            }
+        };
+        self.conn
+            .send(DistMessage::SpawnReply {
+                request_id: request_ref,
+                to: to_resolved,
+                flags: erly_erldist::SpawnReplyFlags::from_raw(flags_raw),
+                result,
+                trace_token: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Send a `DOP_SPAWN_REQUEST` to this peer.
+    ///
+    /// Encodes the spawn request for a remote-node spawn via
+    /// `erts_internal:dist_spawn_request/4`. The calling process blocks on
+    /// `receive` waiting for `{spawn_reply, Ref, ok, Pid}` delivered by the
+    /// incoming `DOP_SPAWN_REPLY` handler.
+    ///
+    /// `DFLAG_SPAWN` must be negotiated; returns `Ok(false)` when it is not
+    /// (the caller should deliver an immediate `notsup` reply).
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_spawn_request(
+        &mut self,
+        from: &ErlPid,
+        group_leader: &ErlPid,
+        module: &str,
+        function: &str,
+        arity: u32,
+        args: &Term,
+        request_ref: ErlRef,
+        local_id: Option<&LocalNodeIdentity>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<bool, DistError> {
+        if !self.negotiated_flags.contains(DFlag::Spawn) {
+            return Ok(false);
+        }
+
+        let module_atom: erly_symbols::Atom = module.parse().map_err(|_| {
+            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
+                name: module.to_string(),
+            })
+        })?;
+        let function_atom: erly_symbols::Atom = function.parse().map_err(|_| {
+            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
+                name: function.to_string(),
+            })
+        })?;
+
+        let etf_args = resolve_local(dream_to_etf(args, atom_table)?, local_id);
+        let from_resolved = resolve_local_pid(from.clone(), local_id);
+        let gl_resolved = resolve_local_pid(group_leader.clone(), local_id);
+
+        self.conn
+            .send(DistMessage::SpawnRequest {
+                request_id: request_ref,
+                from: from_resolved,
+                group_leader: gl_resolved,
+                module: module_atom,
+                function: function_atom,
+                arity,
+                arg_list: etf_args,
+                options: Vec::new(),
+                trace_token: None,
+            })
+            .await?;
+        Ok(true)
     }
 }
 

@@ -34,7 +34,7 @@ use dreamvm_distribution::DistServer;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::NodeName;
+use erly_symbols::{NodeName, Ref as ErlRef};
 
 use common::{EpmdGuard, epmd_available, initiator_identity};
 use dreamvm_test_epmd as common;
@@ -142,6 +142,144 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
         "the routed SEND must land in the target mailbox"
     );
 
+    let _ = peer_conn.close().await;
+}
+
+/// DOP_SPAWN_REQUEST -> DOP_SPAWN_REPLY round-trip.
+///
+/// An initiator sends a `DOP_SPAWN_REQUEST` (op 29) addressed to a remote MFA;
+/// the DREAM acceptor routes it via `apply_events_to_table`, spawns a local
+/// process, and emits a `DOP_SPAWN_REPLY` (op 31) back to the initiator.
+/// The initiator collects the reply message, verifying the spawned pid.
+///
+/// Validates task #115: erts_internal:dist_spawn_request/4 wire-level path.
+#[tokio::test]
+async fn spawn_request_round_trip() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping spawn round-trip test");
+        return;
+    }
+    let daemon = match EpmdGuard::start_on_free_port() {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on a free port; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+
+    // A local process that represents the "requesting process" on the initiator
+    // side -- the one that would receive the {spawn_reply, Ref, ok, Pid} message
+    // in the real flow.
+    let requester_pid = proc_table.spawn(SpawnOpts::default());
+
+    // DREAM acceptor.
+    let mut server = DistServer::with_epmd(
+        "dream_spawn_acc@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_spawn@localhost");
+        let peer = NodeName::parse("dream_spawn_acc@localhost").unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator handshake must complete")
+    });
+
+    server
+        .accept_one(&mut listener)
+        .await
+        .expect("acceptor handshake must complete");
+
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // Build the SPAWN_REQUEST: spawn erlang:node/0 with no args.
+    let module_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("static");
+    let function_atom = erly_symbols::Atom::from_utf8(b"node").expect("static");
+    let request_ref = ErlRef::new(
+        erly_symbols::Atom::from_utf8(b"peer_spawn@localhost").expect("static"),
+        0,
+        &[1, 0, 0],
+    )
+    .expect("valid ref");
+
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: request_ref.clone(),
+            from: requester_pid.clone(),
+            group_leader: requester_pid.clone(),
+            module: module_atom,
+            function: function_atom,
+            arity: 0,
+            arg_list: EtfTerm::Nil,
+            options: vec![],
+            trace_token: None,
+        })
+        .await
+        .expect("SPAWN_REQUEST must flush");
+
+    // Poll the acceptor until the SpawnRequest is routed and a SpawnReply is sent.
+    let mut routed = 0usize;
+    for _ in 0..50 {
+        routed += server
+            .poll_all(&mut proc_table)
+            .await
+            .expect("poll_all must not error");
+        if routed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(routed, 1, "the SPAWN_REQUEST must route exactly once");
+
+    // Poll the initiator for the SPAWN_REPLY that should have been sent back.
+    let mut got_spawn_reply = false;
+    for _ in 0..50 {
+        if let Ok(events) = peer_conn.poll_with_timeout(Duration::from_millis(20)).await {
+            for event in events {
+                if let erly_erldist_tokio::DistEvent::Message(msg) = event
+                    && let DistMessage::SpawnReply {
+                        request_id, result, ..
+                    } = *msg
+                    && request_id == request_ref
+                {
+                    match result {
+                        erly_erldist::SpawnResult::Spawned(_) => {
+                            got_spawn_reply = true;
+                        }
+                        _ => panic!("spawn reply must carry a Spawned result"),
+                    }
+                }
+            }
+        }
+        if got_spawn_reply {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        got_spawn_reply,
+        "initiator must receive a DOP_SPAWN_REPLY with a Spawned pid"
+    );
+
+    // The acceptor's process table should now have one extra process (the spawned one).
+    // We cannot assert the exact count since other procs may exist, but spawning
+    // must have incremented the count.
     let _ = peer_conn.close().await;
 }
 
