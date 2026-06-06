@@ -4412,4 +4412,197 @@ mod tests {
             "-config via erl_flags must override --sys-config for overlapping keys"
         );
     }
+
+    // -- configure_vm_flags end-to-end scheduler wiring -----------------------
+    //
+    // These tests pin that configure_vm_flags actually reaches into the
+    // scheduler subsystems, not just that the flags parse. They use inline
+    // erl_flags (the `--` passthrough surface) to supply vm.args-equivalent
+    // tokens without needing a tempfile.
+    //
+    // OTP refs:
+    //   +P -> erlexec.c passes -P N to beam.smp; erl_process.c create_process checks max
+    //   +Q -> erlexec.c passes -Q N; not yet wired (v0.6 target)
+    //   +S -> erlexec.c passes -S N:M; multi-scheduler v0.6 target
+    //   +zdbbl -> erl_init.c erts_dist_buf_busy_limit = new_limit*1024
+    //   +Bd/i/c -> erl_init.c break_requested handler installation
+    //   +W -> erl_init.c erts_port_tab_create_entries warning mode
+    //   +t -> erl_init.c atom_table_size (pre-boot only)
+    //   +A -> erlexec.c async_threads; DREAM maps to tokio workers
+
+    /// `+P N` via inline erl_flags wires through to `ProcessTable::max_processes`.
+    ///
+    /// OTP source: `erts/etc/common/erlexec.c` passes `-P N` to `beam.smp`;
+    /// `erts/emulator/beam/erl_process.c::create_process` checks `erts_max_processes`.
+    #[test]
+    fn configure_vm_flags_plus_p_sets_process_table_limit() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+P".to_string(), "32768".to_string()];
+        let mut sched = test_scheduler();
+
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+        assert_eq!(
+            sched.process_table().max_processes(),
+            32_768,
+            "+P 32768 must wire into ProcessTable::max_processes"
+        );
+    }
+
+    /// `+P` absent leaves the process table at its built-in OTP default.
+    #[test]
+    fn configure_vm_flags_plus_p_absent_leaves_default() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+        let before = sched.process_table().max_processes();
+
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+        assert_eq!(
+            sched.process_table().max_processes(),
+            before,
+            "+P absent must not change the process table limit"
+        );
+    }
+
+    /// `+P` with a value larger than `u32::MAX` is clamped to `u32::MAX`.
+    #[test]
+    fn configure_vm_flags_plus_p_clamps_at_u32_max() {
+        let mut args = bare_daemon_args();
+        // Exceed u32::MAX -- configure_vm_flags clamps before calling set_max_processes.
+        args.erl_flags = vec!["+P".to_string(), "9999999999".to_string()];
+        let mut sched = test_scheduler();
+
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+        assert_eq!(
+            sched.process_table().max_processes(),
+            u32::MAX,
+            "+P value exceeding u32::MAX must be clamped to u32::MAX"
+        );
+    }
+
+    /// `+zdbbl N` (KB) wires through to the scheduler's dist buffer busy limit
+    /// (bytes = N * 1024).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_init.c`
+    /// `erts_dist_buf_busy_limit = new_limit * 1024`.
+    #[test]
+    fn configure_vm_flags_plus_zdbbl_sets_scheduler_limit_in_bytes() {
+        let mut args = bare_daemon_args();
+        // +zdbbl 2048 -> 2048 * 1024 = 2 097 152 bytes.
+        args.erl_flags = vec!["+zdbbl".to_string(), "2048".to_string()];
+        let mut sched = test_scheduler();
+
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+        assert_eq!(
+            sched.dist_buf_busy_limit(),
+            2048 * 1024,
+            "+zdbbl 2048 must store 2048 * 1024 bytes in the scheduler"
+        );
+    }
+
+    /// `+zdbbl` absent leaves the scheduler at the OTP default (1 048 576 bytes).
+    ///
+    /// OTP default: `ERTS_DE_BUSY_LIMIT` in
+    /// `erts/emulator/beam/dist.h` = 1 048 576 bytes (1 024 KB).
+    #[test]
+    fn configure_vm_flags_plus_zdbbl_absent_leaves_otp_default() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+        assert_eq!(
+            sched.dist_buf_busy_limit(),
+            1_048_576,
+            "+zdbbl absent must leave dist_buf_busy_limit at OTP default 1 048 576 bytes"
+        );
+    }
+
+    /// `+Q`, `+S`, `+t`, `+Bd`/`+Bi`/`+Bc`, `+W` are parsed and
+    /// accepted without error; they are stored-only at v0.5 (subsystems not
+    /// yet exposed or multi-scheduler pending). The scheduler must not be
+    /// left in an error state when any of these appear in erl_flags.
+    ///
+    /// OTP refs: `erlexec.c` for -Q/-S/-B/-W; `erl_init.c` for atom_table_size.
+    #[test]
+    fn configure_vm_flags_stored_only_flags_succeed_without_error() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec![
+            "+Q".to_string(), "65536".to_string(),
+            "+S".to_string(), "8".to_string(),
+            "+t".to_string(), "2097152".to_string(),
+            "+Bd".to_string(),
+            "+W".to_string(), "w".to_string(),
+        ];
+        let mut sched = test_scheduler();
+
+        // All of these are parsed-and-stored; none produces a DaemonError.
+        configure_vm_flags(&mut sched, &args)
+            .unwrap_or_else(|e| panic!(
+                "configure_vm_flags must not error on stored-only flags: {}",
+                e.message
+            ));
+
+        // ProcessTable is unaffected (only +P touches it).
+        let default_sched = test_scheduler();
+        assert_eq!(
+            sched.process_table().max_processes(),
+            default_sched.process_table().max_processes(),
+            "stored-only flags must not alter the process table limit"
+        );
+    }
+
+    /// Unknown `+` flags produce a warn-and-continue (not an error) from
+    /// `configure_vm_flags` in normal mode.
+    ///
+    /// OTP: `erlexec.c` emits `fprintf(stderr, ...)` on some unknown flags;
+    /// this is DREAM's equivalent -- warn, don't crash.
+    #[test]
+    fn configure_vm_flags_unknown_plus_flag_warns_not_errors() {
+        let mut args = bare_daemon_args();
+        // +ZZunknown is not a recognised flag; must warn, not error.
+        args.erl_flags = vec!["+ZZunknown".to_string(), "99".to_string()];
+        let mut sched = test_scheduler();
+
+        let result = configure_vm_flags(&mut sched, &args);
+        assert!(
+            result.is_ok(),
+            "unknown +flag in normal mode must warn-and-continue (Ok), not error: {}",
+            result.err().map(|e| e.message).unwrap_or_default()
+        );
+    }
+
+    /// `extract_async_threads` returns the `+A N` value from inline erl_flags.
+    ///
+    /// OTP: `erlexec.c` maps `+A N` to `-async_threads N` before forking beam.smp;
+    /// DREAM maps it to tokio's worker_threads at runtime construction.
+    #[test]
+    fn extract_async_threads_reads_plus_a_from_erl_flags() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["+A".to_string(), "16".to_string()];
+        assert_eq!(
+            extract_async_threads(&args),
+            Some(16),
+            "+A 16 must be extracted from erl_flags"
+        );
+    }
+
+    /// `extract_async_threads` returns `None` when `+A` is absent.
+    #[test]
+    fn extract_async_threads_absent_returns_none() {
+        let args = bare_daemon_args();
+        assert_eq!(
+            extract_async_threads(&args),
+            None,
+            "absent +A must yield None"
+        );
+    }
 }
