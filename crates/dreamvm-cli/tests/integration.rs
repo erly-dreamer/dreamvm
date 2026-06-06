@@ -1295,3 +1295,216 @@ fn daemon_check_rejects_unknown_cookie_mode() {
         .stderr(predicate::str::contains("cookie_mode"));
     let _ = std::fs::remove_file(&toml);
 }
+
+// ---------------------------------------------------------------------------
+// Release-directory auto-discovery (`--release-root` / `DREAM_RELEASE_ROOT`)
+//
+// These tests verify that `dreamvm daemon` discovers `sys.config` + `vm.args`
+// from a standard OTP release layout (mix release / rebar3 release) when
+// `--release-root` is given or when `DREAM_RELEASE_ROOT` is set.
+//
+// OTP reference:
+// - `erts/etc/common/erlexec.c::get_start_erl_data` -- reads
+//   `$RELDIR/start_erl.data` to find the active release version, then sets
+//   the boot script and sys.config paths to `$RELDIR/<vsn>/start` and
+//   `$RELDIR/<vsn>/sys` respectively.
+// - `lib/sasl/src/release_handler.erl` -- creates/manages `releases/RELEASES`.
+// ---------------------------------------------------------------------------
+
+/// Build a minimal OTP-shaped release tree under `base`:
+///
+/// ```text
+/// <base>/
+///   lib/
+///   releases/
+///     start_erl.data    -> "<erts_vsn> <release_vsn>"
+///     <release_vsn>/
+///       sys.config
+///       vm.args
+/// ```
+fn make_release_tree(
+    base: &std::path::Path,
+    erts_vsn: &str,
+    release_vsn: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let releases = base.join("releases");
+    let vsn_dir = releases.join(release_vsn);
+    std::fs::create_dir_all(&vsn_dir).unwrap();
+    std::fs::create_dir_all(base.join("lib")).unwrap();
+    std::fs::write(
+        releases.join("start_erl.data"),
+        format!("{erts_vsn} {release_vsn}\n"),
+    )
+    .unwrap();
+    let sys_config = vsn_dir.join("sys.config");
+    let vm_args = vsn_dir.join("vm.args");
+    std::fs::write(&sys_config, b"[{myapp, [{port, 9090}]}].").unwrap();
+    std::fs::write(&vm_args, b"-name release_node@127.0.0.1\n").unwrap();
+    (sys_config, vm_args)
+}
+
+/// `--release-root` explicit flag: daemon discovers the release layout and
+/// reports the release root + version in its startup output.
+#[test]
+fn daemon_check_release_root_flag_discovers_layout() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "1.0.0");
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        // The daemon announces the release root and version at startup.
+        .stdout(predicate::str::contains("release layout"))
+        .stdout(predicate::str::contains("1.0.0"));
+}
+
+/// `--release-root` with a valid layout: the discovered `vm.args` is used
+/// to set the node name, proving the vm.args content is picked up.
+///
+/// The `vm.args` file in the release tree contains:
+///   `-name release_node@127.0.0.1`
+/// which should appear in the banner as the node identity.
+#[test]
+fn daemon_check_release_root_uses_discovered_vm_args_for_node_name() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "1.0.0");
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        // The vm.args sets the node name; it must appear in the banner.
+        .stdout(predicate::str::contains("release_node@127.0.0.1"));
+}
+
+/// Explicit `--name` still wins over the node name from the release vm.args
+/// (CLI rung beats the vm.args projection, with or without release layout).
+#[test]
+fn daemon_check_explicit_name_wins_over_release_vm_args() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "1.0.0");
+    // vm.args sets `-name release_node@127.0.0.1`, but --name wins.
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+            "--name",
+            "explicit_winner@127.0.0.1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("explicit_winner@127.0.0.1"))
+        .stdout(predicate::str::contains("release_node@127.0.0.1").not());
+}
+
+/// Explicit `--sys-config` overrides the release-discovered sys.config
+/// (discovery is skipped entirely when --sys-config is given).
+#[test]
+fn daemon_check_explicit_sys_config_beats_release_default() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "1.0.0");
+
+    // Write a separate sys.config; the operator explicitly supplies it.
+    let explicit_cfg = {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "dreamvm-release-test-{}.config",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"[{otherapp, [{key, value}]}].").unwrap();
+        p
+    };
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+            "--sys-config",
+            explicit_cfg.to_str().unwrap(),
+        ])
+        .assert()
+        // With an explicit --sys-config the release default is skipped; the
+        // daemon must start cleanly (the explicit config is valid).
+        .success();
+
+    let _ = std::fs::remove_file(&explicit_cfg);
+}
+
+/// Missing `releases/start_erl.data` -> graceful fall-through (no crash).
+/// The daemon starts in config-only mode without error.
+#[test]
+fn daemon_check_release_root_missing_start_erl_data_falls_through() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    // Create the releases/ dir but NOT start_erl.data.
+    std::fs::create_dir_all(tmp.path().join("releases")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+        ])
+        .assert()
+        // No crash; banner still prints; the missing layout is just a warning.
+        .success()
+        .stdout(predicate::str::contains("config OK"));
+}
+
+/// `DREAM_RELEASE_ROOT` env var: daemon discovers the release layout.
+#[test]
+fn daemon_check_dream_release_root_env_var_discovers_layout() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "2.0.0");
+
+    dreamvm_cli()
+        .args(["daemon", "--check"])
+        .env("DREAM_RELEASE_ROOT", tmp.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("release layout"))
+        .stdout(predicate::str::contains("2.0.0"));
+}
+
+/// `--release-root` takes precedence over `DREAM_RELEASE_ROOT` when both
+/// are present (autodetect is not reached when the explicit flag is set).
+///
+/// We verify this by setting DREAM_RELEASE_ROOT to a non-existent path
+/// and `--release-root` to a valid release tree; the daemon must succeed,
+/// not fail on the bad env var.
+#[test]
+fn daemon_check_release_root_flag_beats_env_var() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    make_release_tree(tmp.path(), "15.2", "3.0.0");
+
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--release-root",
+            tmp.path().to_str().unwrap(),
+        ])
+        // Set DREAM_RELEASE_ROOT to something that does NOT exist -- if it
+        // were consulted first, discovery would fail or fall through.
+        .env("DREAM_RELEASE_ROOT", "/nonexistent/release/root")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("3.0.0"));
+}

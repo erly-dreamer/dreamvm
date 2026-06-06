@@ -51,6 +51,9 @@ fn is_otp_shim_invocation() -> bool {
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
+// OTP release-directory auto-discovery (discovers sys.config + vm.args from a
+// standard `mix release` / `rebar3 release` tree via `releases/start_erl.data`).
+pub(crate) mod release_layout;
 
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;

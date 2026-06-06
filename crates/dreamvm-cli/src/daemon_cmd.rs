@@ -86,6 +86,17 @@ pub struct DaemonArgs {
     #[arg(long = "log-level", value_name = "LEVEL")]
     pub log_level: Option<String>,
 
+    /// OTP release root directory. When set, DREAM reads
+    /// `releases/start_erl.data` to find the active release version and
+    /// auto-discovers `releases/<vsn>/sys.config` + `releases/<vsn>/vm.args`
+    /// as defaults (CLI flags `--sys-config` / `--vm-args` still override).
+    /// Absent: DREAM checks `DREAM_RELEASE_ROOT`, then auto-detects by
+    /// walking up from the binary's directory looking for `releases/` + `lib/`
+    /// siblings. If none of these applies, discovery is skipped and the daemon
+    /// falls back to its current config-only behaviour.
+    #[arg(long = "release-root", value_name = "DIR")]
+    pub release_root: Option<PathBuf>,
+
     /// Path to an OTP `vm.args` file (`-args_file` equivalent). Its `-name` /
     /// `-sname` / `-setcookie` entries project into the CLI precedence rung
     /// (explicit `--name`/`--cookie` flags still win).
@@ -193,6 +204,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         name: None,
         cookie: None,
         log_level: None,
+        release_root: None,
         vm_args: None,
         sys_config: Vec::new(),
         boot_app: Vec::new(),
@@ -235,10 +247,17 @@ impl DaemonError {
 }
 
 fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
-    // 1. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
-    //    dreamvm-config; the CLI only fills the override structs and calls
-    //    `resolve` (thin-shell discipline).
-    let config = resolve_config(&args)?;
+    // 1a. Attempt OTP release-layout discovery before resolving config so the
+    //     discovered sys.config + vm.args can participate in the precedence fold.
+    //     Discovery is opportunistic and never fatal: `None` means "no release
+    //     tree found; use config-only mode".
+    let release_layout = resolve_release_layout(&args);
+
+    // 1b. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
+    //     dreamvm-config; the CLI only fills the override structs and calls
+    //     `resolve` (thin-shell discipline). The release layout is passed so the
+    //     discovered vm.args participates in the CliOverrides projection.
+    let config = resolve_config(&args, release_layout.as_ref())?;
 
     // 2. Configure logging from the resolved level. An unrecognised level keeps
     //    the backend default rather than failing startup -- it is
@@ -327,6 +346,30 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     // 3. Banner.
     print_banner(&config);
 
+    // 3b. Announce the release layout (if one was discovered) after the banner
+    //     so operators always see which release root is in use, including during
+    //     `--check` dry-runs. This also ensures the announcement is visible in
+    //     integration tests that use --check.
+    if let Some(layout) = &release_layout {
+        println!(
+            "dreamvm daemon: release layout: root={} vsn={}",
+            layout.release_root.display(),
+            layout.release_vsn
+        );
+        if args.vm_args.is_none() {
+            println!(
+                "dreamvm daemon: vm.args (release default): {}",
+                layout.vm_args.display()
+            );
+        }
+        if args.sys_config.is_empty() {
+            println!(
+                "dreamvm daemon: sys.config (release default): {}",
+                layout.sys_config.display()
+            );
+        }
+    }
+
     // 4. --check: validate-and-exit (no socket bound). The G1 health hook.
     if args.check {
         println!("dreamvm daemon: config OK (--check), not starting");
@@ -341,7 +384,13 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     // must be supplied to the builder, not after construction. We parse only the
     // `+A` flag at this early stage; the full VmFlags application happens later
     // in `configure_vm_flags` once the scheduler is live.
-    let async_threads = extract_async_threads(&args);
+    // Effective vm.args for pre-runtime flag extraction (same precedence rule
+    // as the runtime path: CLI --vm-args wins; fall back to release layout).
+    let pre_effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+    let async_threads = extract_async_threads(&args, pre_effective_vm_args);
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder
         .enable_all()
@@ -380,7 +429,71 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
-    runtime.block_on(run_node(args, config))
+    runtime.block_on(run_node(args, config, release_layout))
+}
+
+/// Resolve the active OTP release root and discover the release layout.
+///
+/// Precedence (highest first):
+/// 1. `--release-root <DIR>` CLI flag.
+/// 2. `DREAM_RELEASE_ROOT` environment variable.
+/// 3. Auto-detect: walk upward from the running binary's directory looking for
+///    a `releases/` + `lib/` sibling pair.
+///
+/// Returns `None` when no release layout is detected (any step fails or the
+/// discovered root does not have a valid `releases/start_erl.data`). The
+/// caller falls back to the existing config-only behaviour without error.
+fn resolve_release_layout(args: &DaemonArgs) -> Option<crate::release_layout::ReleaseLayout> {
+    use crate::release_layout::{autodetect_release_root, discover_release_layout};
+
+    // Step 1: explicit CLI flag.
+    if let Some(root) = &args.release_root {
+        let layout = discover_release_layout(root);
+        if layout.is_none() {
+            tracing::warn!(
+                root = %root.display(),
+                "--release-root was set but no valid OTP release layout was found there \
+                 (missing releases/start_erl.data, sys.config, or vm.args). \
+                 Falling back to config-only mode."
+            );
+        }
+        return layout;
+    }
+
+    // Step 2: environment variable.
+    if let Ok(root_str) = std::env::var("DREAM_RELEASE_ROOT")
+        && !root_str.is_empty()
+    {
+        let root = std::path::PathBuf::from(&root_str);
+        let layout = discover_release_layout(&root);
+        if layout.is_none() {
+            tracing::warn!(
+                root = %root.display(),
+                "DREAM_RELEASE_ROOT is set but no valid OTP release layout was found there. \
+                 Falling back to config-only mode."
+            );
+        }
+        return layout;
+    }
+
+    // Step 3: auto-detect from binary location.
+    let bin_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    if let Some(bin_dir) = bin_dir
+        && let Some(root) = autodetect_release_root(&bin_dir)
+        && let Some(layout) = discover_release_layout(&root)
+    {
+        tracing::info!(
+            root = %root.display(),
+            release_vsn = %layout.release_vsn,
+            "release auto-discovery: found OTP release layout"
+        );
+        return Some(layout);
+    }
+
+    None
 }
 
 /// Build the resolved [`VmConfig`] from the daemon's flags, environment, any
@@ -391,12 +504,31 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
 /// `merge_over`), then environment, then `dream.toml`, then defaults. B2 owns
 /// the fold; this only assembles the override structs.
 ///
+/// Release layout: when an OTP release tree is detected (via `--release-root`,
+/// `DREAM_RELEASE_ROOT`, or auto-detect), the discovered `sys.config` and
+/// `vm.args` are inserted as *defaults* below any explicit CLI flags. The full
+/// precedence for those two sources is therefore:
+///
+///   CLI `--sys-config` / `--vm-args` > release-discovered defaults > nothing
+///
 /// The `+P`/`+e`/`+S`/`+K`/`+stbt` capacity flags from `vm.args` are parsed
 /// here and threaded into `resolve` so `VmConfig::scheduler` reflects the
 /// operator's intent even before the scheduler subsystem is live. The live
 /// wiring (calling `set_max_processes`, `set_max_tables`, etc.) still happens
 /// later in `configure_vm_flags` once the scheduler is constructed.
-fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
+fn resolve_config(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<VmConfig, DaemonError> {
+    // Effective vm.args path: CLI `--vm-args` wins (highest precedence); absent
+    // -> release-discovered vm.args (when a layout was found). This is threaded
+    // into `projected_vm_args` and `collect_vm_args_flags` so the release
+    // vm.args participates in the OTP-flag projection and `+P`/`+e` parsing.
+    let effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
+
     let file = load_dream_toml(args.config.as_deref())?;
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
@@ -424,13 +556,15 @@ fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
     // Two sources, merged in this order (explicit wins): an `--vm-args` file
     // (the `-args_file` mechanism) and any inline `-- -name ...` trailing flags.
-    let from_args = projected_vm_args(args)?;
+    // `effective_vm_args` carries the release-discovered path when no explicit
+    // `--vm-args` was given.
+    let from_args = projected_vm_args(args, effective_vm_args)?;
     let cli = explicit.merge_over(from_args);
 
     // Parse the +P/+e/+S/+K/+stbt capacity flags from vm.args so VmConfig
     // reflects the operator's intent. `collect_vm_args` expands -args_file
     // chains; `parse_vm_flags` pulls the +flags out.
-    let vm_flags = collect_vm_args_flags(args);
+    let vm_flags = collect_vm_args_flags(args, effective_vm_args);
 
     Ok(resolve(&cli, &EnvOverrides::from_env(), &file, &vm_flags))
 }
@@ -438,17 +572,21 @@ fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
 /// any inline `--` erl-flags, returning a parsed [`VmFlags`].
 ///
+/// `vm_args_path` is the effective vm.args path: `args.vm_args` (CLI explicit)
+/// or a release-discovered fallback, computed by the caller. Passing `None`
+/// means no vm.args file (inline erl_flags only).
+///
 /// This is a lightweight parse for config-resolution time (before the
 /// scheduler is built). The same flags are re-parsed later by
 /// `configure_vm_flags` for live wiring; parsing twice is cheap and avoids
 /// threading a `VmFlags` through every intermediate caller.
-fn collect_vm_args_flags(args: &DaemonArgs) -> VmFlags {
+fn collect_vm_args_flags(args: &DaemonArgs, vm_args_path: Option<&Path>) -> VmFlags {
     use dreamvm_config::parse_vm_flags;
     use erly_config::parse_vm_args;
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = &args.vm_args
+    if let Some(path) = vm_args_path
         && let Ok(parsed) = read_vm_args(path)
     {
         collected.extend(parsed.flags);
@@ -490,12 +628,19 @@ fn load_dream_toml(explicit: Option<&Path>) -> Result<DreamToml, DaemonError> {
 /// trailing `-- -name ...` tokens) and project them through B2's
 /// `CliOverrides::from_vm_args`. The inline flags layer over the file (inline
 /// wins) at the same CLI precedence rung.
-fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
+///
+/// `vm_args_path` is the effective vm.args path: `args.vm_args` (CLI explicit)
+/// or a release-discovered fallback, computed by the caller. Passing `None`
+/// means no vm.args file (inline erl_flags only).
+fn projected_vm_args(
+    args: &DaemonArgs,
+    vm_args_path: Option<&Path>,
+) -> Result<CliOverrides, DaemonError> {
     use erly_config::parse_vm_args;
 
     let mut overrides = CliOverrides::default();
 
-    if let Some(path) = &args.vm_args {
+    if let Some(path) = vm_args_path {
         // Use the recursive reader so -args_file chains inside the file are
         // followed (with cycle detection).
         let parsed = read_vm_args(path)?;
@@ -802,7 +947,11 @@ fn print_banner(config: &VmConfig) {
 }
 
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
-async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError> {
+async fn run_node(
+    args: DaemonArgs,
+    config: VmConfig,
+    release_layout: Option<crate::release_layout::ReleaseLayout>,
+) -> Result<u8, DaemonError> {
     // The scheduler is the VM substrate: it owns the ProcessTable the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
     //
@@ -824,9 +973,20 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         config.node.as_deref(),
     );
 
+    // Effective vm.args path: CLI `--vm-args` wins; fall back to the
+    // release-discovered vm.args (when a layout was found). This is the same
+    // precedence rule used in `resolve_config`; computing it once here keeps
+    // all runtime functions (code-path, init-args, vm-flags) in lockstep.
+    let effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+
     // Seed the application-environment table at boot order (B2 consumer path):
     // `.app` env first (rung 1), then `sys.config` (rung 2) overriding it.
-    seed_env_table(&mut scheduler, &args)?;
+    // The release-discovered sys.config (if any) is prepended as a default
+    // below any explicit `--sys-config` flags (CLI flags still override).
+    seed_env_table(&mut scheduler, &args, release_layout.as_ref())?;
 
     // D1b: assemble the runtime code search path from the BEAM-faithful
     // precedence (`-pa` > `-pz` > `ERL_LIBS` > `dream.toml [code] paths`) and
@@ -834,7 +994,7 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // module resolves its `.beam` on disk (the auto-load hook). Without this
     // the daemon could not load a second module on demand -- Phoenix loads
     // hundreds of modules lazily on first call.
-    configure_code_path(&mut scheduler, &args, &config)?;
+    configure_code_path(&mut scheduler, &args, &config, effective_vm_args)?;
 
     // Plumb the parsed command-line flags into the scheduler so the
     // `init:get_argument/1` intercept in dreamvm-interp can answer real
@@ -843,12 +1003,12 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // same `--vm-args` file + inline forward-compat tokens that feed the
     // code-path assembly drive this; reusing the same source keeps the
     // two surfaces in lockstep.
-    configure_init_args(&mut scheduler, &args)?;
+    configure_init_args(&mut scheduler, &args, effective_vm_args)?;
 
     // Parse `+`-prefixed VM-capacity flags from the same vm.args / erl_flags
     // sources and apply them to the scheduler. Unrecognised flags are
     // warn-and-continue (operator typos must not bring down nodes).
-    configure_vm_flags(&mut scheduler, &args)?;
+    configure_vm_flags(&mut scheduler, &args, effective_vm_args)?;
 
     // Task #109: wire the boot mode from VmConfig into the scheduler so the
     // `ModuleNotLoaded` auto-load hook respects Embedded mode (no disk search).
@@ -861,7 +1021,7 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // DREAM on a 256 MiB pod inherits the full OTP defaults (1 048 576
     // processes / atoms) and is OOM-killed silently under load.
     // OTP 26+ applies the same scaling in erl_misc_utils.c.
-    apply_cgroup_advisory_defaults(&mut scheduler, &args)?;
+    apply_cgroup_advisory_defaults(&mut scheduler, &args, effective_vm_args)?;
 
     // Log the HEART_COMMAND value so operators can verify it is set correctly.
     // The heart protocol is not yet implemented; this is read-and-store only
@@ -934,7 +1094,7 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // above) so `init:get_argument/1` answers correctly. This call dispatches
     // the side-effecting MFA entries that OTP's init.erl would execute via its
     // boot-instruction evaluator.
-    run_erl_shim_flags(&mut scheduler, &args)?;
+    run_erl_shim_flags(&mut scheduler, &args, effective_vm_args)?;
 
     // .erlang startup file (#101): OTP reads $HOME/.erlang (then
     // filename:basedir(user_config,"erlang")/.erlang) after boot completes and
@@ -1194,13 +1354,19 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
 /// applied in command-line order, later files override earlier ones per key per
 /// app (last-wins).
 ///
-/// Source order (within rung 2):
+/// Source order (within rung 2), lowest to highest precedence (ETS last-wins):
+/// 0. Release-discovered `sys.config` (lowest -- only when no `--sys-config`
+///    given and a layout was found).
 /// 1. `--sys-config` paths, in the order they appear on the command line.
 /// 2. Any `-config PATH` entries from `--vm-args` / trailing `erl_flags`,
-///    appended after the explicit flags (consistent with how other flag sources
-///    layer in DREAM: explicit `--sys-config` flags are at the "CLI override"
-///    rung, OTP-compat erl_flags are at the "vm.args projection" rung below).
-fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+///    appended after the explicit flags (OTP-faithful: later flags override
+///    earlier ones; `erl_flags -config` wins over `--sys-config` just as
+///    `-config b` wins over `-config a` in OTP's erlexec.c processing).
+fn seed_env_table(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<(), DaemonError> {
     use erly_config::parse_sys_config;
     use erly_config::parse_vm_args;
 
@@ -1219,13 +1385,30 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
     }
 
     // Rung 2: `sys.config` overrides -- all paths in source order.
-    // Collect: explicit --sys-config paths first, then -config entries from
-    // vm.args / erl_flags (OTP-compat sources, lower precedence within the
-    // rung).
-    let mut sys_paths: Vec<PathBuf> = args.sys_config.clone();
+    // Collected lowest-to-highest precedence; ETS last-wins means the last
+    // entry in the list wins for any overlapping key.
+    let mut sys_paths: Vec<PathBuf> = Vec::new();
 
-    // Extract any -config entries from the --vm-args file.
-    if let Some(vm_args_path) = &args.vm_args
+    // Source 0 (lowest precedence): release-discovered sys.config. Inserted
+    // at the front so any explicit --sys-config or erl_flags -config overrides
+    // it. Only applied when `--sys-config` is absent (if the operator explicitly
+    // passes --sys-config, that fully replaces the release default at this rung).
+    if args.sys_config.is_empty()
+        && let Some(layout) = release_layout
+    {
+        sys_paths.push(layout.sys_config.clone());
+    }
+
+    // Source 1: explicit --sys-config paths (override the release default).
+    sys_paths.extend(args.sys_config.iter().cloned());
+
+    // Source 2: -config entries from the effective vm.args file (includes
+    // release-discovered vm.args when no --vm-args flag was given).
+    let effective_vm_args = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
+    if let Some(vm_args_path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(vm_args_path)
     {
         for flag in &parsed.flags {
@@ -1237,7 +1420,8 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
         }
     }
 
-    // Extract any -config entries from the inline trailing erl_flags.
+    // Source 2 continued: -config entries from the inline trailing erl_flags
+    // (appended after vm.args -config; last overall, wins over all other sources).
     if !args.erl_flags.is_empty() {
         let text = erl_flags_to_vm_args_text(&args.erl_flags);
         if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
@@ -1278,16 +1462,19 @@ fn configure_code_path(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     config: &VmConfig,
+    effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
     use erly_config::parse_vm_args;
 
     // -pa / -pz from a --vm-args file and/or inline forward-compat flags
     // (inline appended after the file, preserving each flag's source order).
+    // `effective_vm_args` is `args.vm_args` (CLI) or the release-discovered
+    // vm.args (fallback), computed in `run_node`.
     let mut pa: Vec<PathBuf> = Vec::new();
     let mut pz: Vec<PathBuf> = Vec::new();
 
-    if let Some(path) = &args.vm_args {
+    if let Some(path) = effective_vm_args {
         // read_vm_args follows any nested -args_file directives with cycle
         // detection, so the code-path assembly sees the fully-expanded flag set.
         let parsed = read_vm_args(path)?;
@@ -1359,13 +1546,17 @@ fn configure_code_path(
 /// operator knows auto-restart is disabled for this session.
 ///
 /// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
-fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+fn configure_init_args(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(), DaemonError> {
     use erly_config::parse_vm_args;
 
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
-    if let Some(path) = &args.vm_args {
+    if let Some(path) = effective_vm_args {
         // read_vm_args expands nested -args_file chains so init:get_argument/1
         // sees all flags from the full include tree, not just the top-level file.
         let parsed = read_vm_args(path)?;
@@ -1502,14 +1693,18 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
 /// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
 /// uses. When the feature is off, `-s`/`-run` are logged-and-skipped rather
 /// than silently ignored.
-fn run_erl_shim_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+fn run_erl_shim_flags(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(), DaemonError> {
     use erly_config::parse_vm_args;
 
     // Collect the ordered stream of -s / -run / -eval / -noshell flags from
     // both sources (file first, then inline), preserving inter-flag order.
     let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
 
-    if let Some(path) = &args.vm_args {
+    if let Some(path) = effective_vm_args {
         // Expand -args_file chains so nested includes are processed in order.
         let parsed = read_vm_args(path)?;
         for flag in &parsed.flags {
@@ -1809,6 +2004,7 @@ fn read_erlang_startup_file(_scheduler: &mut Scheduler) {
 fn apply_cgroup_advisory_defaults(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
     use dreamvm_config::{advisory_max_processes, parse_vm_flags, read_memory_limit};
     use erly_config::parse_vm_args;
@@ -1816,7 +2012,7 @@ fn apply_cgroup_advisory_defaults(
     // Check whether an explicit +P or +t was supplied. If so, the operator
     // has already overridden the default; leave the scheduler unchanged.
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
-    if let Some(path) = &args.vm_args
+    if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
     {
         collected_flags.extend(parsed.flags);
@@ -1881,13 +2077,13 @@ fn apply_cgroup_advisory_defaults(
 /// function only extracts the single value needed at runtime-construction time.
 ///
 /// Returns `None` when `+A` is absent (tokio picks its own default).
-fn extract_async_threads(args: &DaemonArgs) -> Option<u32> {
+fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u32> {
     use dreamvm_config::parse_vm_flags;
     use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = &args.vm_args
+    if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
     {
         collected_flags.extend(parsed.flags);
@@ -1926,13 +2122,17 @@ fn extract_async_threads(args: &DaemonArgs) -> Option<u32> {
 /// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | No. Logged; port warning mode not yet wired.               |
-fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+fn configure_vm_flags(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(), DaemonError> {
     use dreamvm_config::{parse_vm_flags, report_unrecognized_vm_flags};
     use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = &args.vm_args {
+    if let Some(path) = effective_vm_args {
         // Expand nested -args_file chains so all +flags from the full tree are
         // visible to parse_vm_flags (same expansion every other vm.args reader
         // uses above).
@@ -4298,6 +4498,7 @@ mod tests {
             name: None,
             cookie: None,
             log_level: None,
+            release_root: None,
             vm_args: None,
             sys_config: Vec::new(),
             boot_app: Vec::new(),
@@ -4336,7 +4537,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args)
+        configure_init_args(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -4379,7 +4580,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args)
+        configure_init_args(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -4408,7 +4609,7 @@ mod tests {
         args.erl_flags = vec!["-progname".to_string(), "my_runner".to_string()];
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args)
+        configure_init_args(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -4477,7 +4678,7 @@ mod tests {
         args.sys_config = vec![cfg_path];
 
         let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args)
+        seed_env_table(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
 
         let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
@@ -4497,7 +4698,7 @@ mod tests {
         args.sys_config = vec![first, second];
 
         let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args)
+        seed_env_table(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
 
         let tick = get_env_via_sched(&mut sched, "kernel", "net_ticktime")
@@ -4525,7 +4726,7 @@ mod tests {
         args.sys_config = vec![a, b, c];
 
         let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args)
+        seed_env_table(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
 
         let x = get_env_via_sched(&mut sched, "appa", "x");
@@ -4567,7 +4768,7 @@ mod tests {
         ];
 
         let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args)
+        seed_env_table(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
 
         let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
@@ -4604,7 +4805,7 @@ mod tests {
         args.sys_config = vec![first, missing.clone(), third];
 
         let mut sched = test_scheduler();
-        let result = seed_env_table(&mut sched, &args);
+        let result = seed_env_table(&mut sched, &args, None);
 
         assert!(
             result.is_err(),
@@ -4644,7 +4845,7 @@ mod tests {
         args.erl_flags = vec!["+P".to_string(), "32768".to_string()];
         let mut sched = test_scheduler();
 
-        configure_vm_flags(&mut sched, &args)
+        configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
@@ -4661,7 +4862,7 @@ mod tests {
         let mut sched = test_scheduler();
         let before = sched.process_table().max_processes();
 
-        configure_vm_flags(&mut sched, &args)
+        configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
@@ -4679,7 +4880,7 @@ mod tests {
         args.erl_flags = vec!["+P".to_string(), "9999999999".to_string()];
         let mut sched = test_scheduler();
 
-        configure_vm_flags(&mut sched, &args)
+        configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
@@ -4701,7 +4902,7 @@ mod tests {
         args.erl_flags = vec!["+zdbbl".to_string(), "2048".to_string()];
         let mut sched = test_scheduler();
 
-        configure_vm_flags(&mut sched, &args)
+        configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
@@ -4720,7 +4921,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_vm_flags(&mut sched, &args)
+        configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
@@ -4753,7 +4954,7 @@ mod tests {
         let mut sched = test_scheduler();
 
         // All of these are parsed-and-stored; none produces a DaemonError.
-        configure_vm_flags(&mut sched, &args).unwrap_or_else(|e| {
+        configure_vm_flags(&mut sched, &args, None).unwrap_or_else(|e| {
             panic!(
                 "configure_vm_flags must not error on stored-only flags: {}",
                 e.message
@@ -4781,7 +4982,7 @@ mod tests {
         args.erl_flags = vec!["+ZZunknown".to_string(), "99".to_string()];
         let mut sched = test_scheduler();
 
-        let result = configure_vm_flags(&mut sched, &args);
+        let result = configure_vm_flags(&mut sched, &args, None);
         assert!(
             result.is_ok(),
             "unknown +flag in normal mode must warn-and-continue (Ok), not error: {}",
@@ -4798,7 +4999,7 @@ mod tests {
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+A".to_string(), "16".to_string()];
         assert_eq!(
-            extract_async_threads(&args),
+            extract_async_threads(&args, None),
             Some(16),
             "+A 16 must be extracted from erl_flags"
         );
@@ -4809,7 +5010,7 @@ mod tests {
     fn extract_async_threads_absent_returns_none() {
         let args = bare_daemon_args();
         assert_eq!(
-            extract_async_threads(&args),
+            extract_async_threads(&args, None),
             None,
             "absent +A must yield None"
         );
