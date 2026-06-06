@@ -3300,4 +3300,79 @@ mod tests {
             "after setopts decentralized_counters=true, info must return true"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // ets:select_count/2
+    //
+    // OTP source: erts/emulator/beam/erl_db.c::ets_select_count_2 (line 4096).
+    // Body-must-be-`true` rule: erl_db_hash.c::select_count_on_match_res
+    // (line 2700) -- objects whose body evaluates to anything other than `true`
+    // are not counted.
+    // -----------------------------------------------------------------------
+
+    /// `select_count/2` returns 0 for an empty table.
+    #[test]
+    fn select_count_empty_table_returns_zero() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sc_empty"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        // Match-all spec with body `true`.
+        let head = tuple(vec![atom("_"), atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let result = reg.select_count(&tid, &owner, &spec).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Int(0)),
+            "empty table must return 0, got {result:?}"
+        );
+    }
+
+    /// `select_count/2` counts all objects when the spec matches everything.
+    #[test]
+    fn select_count_all_objects() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sc_all"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=4 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let head = tuple(vec![atom("_"), atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let result = reg.select_count(&tid, &owner, &spec).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Int(4)),
+            "must count all 4 objects, got {result:?}"
+        );
+    }
+
+    /// `select_count/2` only counts objects whose guard passes.
+    #[test]
+    fn select_count_with_guard_filters() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sc_guard"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=6 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(0)]))
+                .unwrap();
+        }
+        // Spec: [{{'$1', '_'}, [{'>', '$1', 3}], [true]}] -- count keys > 3.
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let guard = tuple(vec![atom(">"), atom("$1"), int(3)]);
+        let body = list_term(vec![atom("true")]);
+        let spec = list_term(vec![tuple(vec![head, list_term(vec![guard]), body])]);
+        let result = reg.select_count(&tid, &owner, &spec).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Int(3)),
+            "keys 4,5,6 must be counted (3 total), got {result:?}"
+        );
+    }
 }
