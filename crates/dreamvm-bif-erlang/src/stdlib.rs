@@ -2911,6 +2911,82 @@ pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:binary_to_float/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:binary_to_float/1` -- parse a binary as a float.
+///
+/// The binary must contain a valid Erlang float representation: an optional
+/// sign, at least one digit, a mandatory decimal point, at least one
+/// fractional digit, and an optional exponent. An integer-without-decimal
+/// like `<<"3">>` is `badarg`. The result is a finite `Repr::Float(f64)`;
+/// `Inf` and `NaN` are rejected.
+///
+/// Raises `error:badarg` on:
+///   - a non-binary argument,
+///   - input that does not match the OTP float grammar,
+///   - a value that does not round-trip to a finite f64.
+///
+/// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` -- copies the
+/// binary to a NUL-terminated buffer and calls `do_charbuf_to_float`, which
+/// runs `sys_chars_to_double` (`erts/emulator/sys/unix/sys_float.c:73`).
+/// `sys_chars_to_double` requires the same grammar validated below.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_float", arity = 1, cost = 1)]
+pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
+    let bytes = match &binary.0 {
+        Repr::Binary(b) => b.as_slice(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // OTP grammar (sys_chars_to_double): [+-]? digit+ . digit+ ([eE][+-]? digit+)?
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return Err(Exception::badarg_no_interner());
+    }
+    if i >= bytes.len() || bytes[i] != b'.' {
+        return Err(Exception::badarg_no_interner());
+    }
+    i += 1;
+    let frac_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == frac_start {
+        return Err(Exception::badarg_no_interner());
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return Err(Exception::badarg_no_interner());
+        }
+    }
+    if i != bytes.len() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let s = std::str::from_utf8(bytes).map_err(|_| Exception::badarg_no_interner())?;
+    let f: f64 = s.parse().map_err(|_| Exception::badarg_no_interner())?;
+    if !f.is_finite() {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(Term::from(f))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:binary_to_integer/{1,2}
 // ---------------------------------------------------------------------------
 
@@ -3005,6 +3081,162 @@ pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, 
     // out -- this matches OTP's range handling
     // (`Sint`-fit integers become smalls, the rest become bignums via
     // `big_norm`).
+    let term = if let Some(v) = small {
+        if sign < 0 {
+            match v.checked_neg() {
+                Some(n) => Term::int(n),
+                None => {
+                    let big = -BigInt::from(v);
+                    Term::bigint_or_int(big)
+                }
+            }
+        } else {
+            Term::int(v)
+        }
+    } else {
+        let mut n = big.expect("either small or big is set on each digit");
+        if sign < 0 {
+            n = -n;
+        }
+        Term::bigint_or_int(n)
+    };
+    Ok(term)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:list_to_integer/{1,2}
+// ---------------------------------------------------------------------------
+
+/// Walk a charlist, collecting ASCII characters into a `String`.
+///
+/// Raises `badarg` on a non-list, improper list, non-small-integer element,
+/// or a codepoint that does not fit in a byte.
+fn charlist_to_string(list: &Term) -> Result<String, Exception> {
+    let mut buf = String::new();
+    let mut cur = list.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                let b = u8::try_from(cp).map_err(|_| Exception::badarg_no_interner())?;
+                buf.push(b as char);
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(buf)
+}
+
+/// `erlang:list_to_integer/1` -- parse a charlist as a decimal integer.
+///
+/// The string must consist of an optional leading `+` or `-` followed by one
+/// or more decimal digits. Whitespace and any other non-digit character is
+/// `badarg`. An empty list is `badarg`. Large values that overflow `i64` are
+/// promoted to `Repr::BigInt`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::list_to_integer/1` delegates
+/// to `erts_internal:list_to_integer/2` (`erts/emulator/beam/big.c:3129`,
+/// `erts_internal_list_to_integer_2`) with `Base = 10`.
+///
+/// ## Examples
+///
+/// ```erlang
+/// list_to_integer("123")  % => 123
+/// list_to_integer("-42")  % => -42
+/// list_to_integer("+7")   % => 7
+/// ```
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_integer", arity = 1, cost = 1)]
+pub fn bif_list_to_integer_1(list: Term) -> Result<Term, Exception> {
+    let buf = charlist_to_string(&list)?;
+    parse_integer_string(&buf, 10)
+}
+
+/// `erlang:list_to_integer/2` -- parse a charlist as an integer in the given
+/// base (`Base` in `2..=36`).
+///
+/// Same sign rules and bigint promotion as the `/1` form. The valid digit set
+/// is `0-9`, `a-z`, `A-Z` up to `Base - 1`; any other character is `badarg`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::list_to_integer/2` delegates
+/// to `erts_internal:list_to_integer/2` (`erts/emulator/beam/big.c:3129`).
+///
+/// ## Examples
+///
+/// ```erlang
+/// list_to_integer("3FF", 16)         % => 1023
+/// list_to_integer("-3ff", 16)        % => -1023
+/// list_to_integer("Base36IsFun", 36) % => 41313437507787071
+/// ```
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_integer", arity = 2, cost = 1)]
+pub fn bif_list_to_integer_2(list: Term, base: Term) -> Result<Term, Exception> {
+    let b = match &base.0 {
+        Repr::Int(n) if (2..=36).contains(n) => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let buf = charlist_to_string(&list)?;
+    parse_integer_string(&buf, b)
+}
+
+/// Shared parser for `list_to_integer/{1,2}`.
+///
+/// Accepts `[+-]? digit+` where the digit set is determined by `base`. Returns
+/// `Repr::Int` for values that fit in `i64`, `Repr::BigInt` otherwise. An
+/// empty digit body or any invalid character raises `badarg`.
+fn parse_integer_string(buf: &str, base: u32) -> Result<Term, Exception> {
+    use num_bigint::BigInt;
+
+    let bytes = buf.as_bytes();
+    if bytes.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+    let (sign, body) = match bytes[0] {
+        b'+' => (1i64, &bytes[1..]),
+        b'-' => (-1i64, &bytes[1..]),
+        _ => (1i64, bytes),
+    };
+    if body.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // i64 fast path with bigint fallback on overflow -- mirrors binary_to_integer_chars.
+    let mut small: Option<i64> = Some(0);
+    let mut big: Option<BigInt> = None;
+    for &c in body {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 10,
+            b'A'..=b'Z' => (c - b'A') as u32 + 10,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        if d >= base {
+            return Err(Exception::badarg_no_interner());
+        }
+        if let Some(v) = small {
+            let next = v
+                .checked_mul(base as i64)
+                .and_then(|m| m.checked_add(d as i64));
+            match next {
+                Some(n) => small = Some(n),
+                None => {
+                    let mut nbig = BigInt::from(v);
+                    nbig *= base;
+                    nbig += d;
+                    small = None;
+                    big = Some(nbig);
+                }
+            }
+        } else if let Some(n) = big.as_mut() {
+            *n *= base;
+            *n += d;
+        }
+    }
+
     let term = if let Some(v) = small {
         if sign < 0 {
             match v.checked_neg() {
@@ -5565,5 +5797,208 @@ mod phase4_iter_tests {
     #[test]
     fn insert_element_non_tuple_second_arg_is_badarg() {
         assert!(bif_insert_element_inner(Term::int(1), Term::int(42), Term::int(0)).is_err());
+    }
+
+    // ---- binary_to_float/1 ----
+
+    #[test]
+    fn binary_to_float_basic_decimal() {
+        // 3.25 -- avoids clippy::approx_constant (3.14 ~= PI).
+        let r = bif_binary_to_float_inner(bin("3.25")).unwrap();
+        match r.into_repr() {
+            Repr::Float(f) => assert!((f - 3.25f64).abs() < 1e-10),
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_to_float_negative() {
+        let r = bif_binary_to_float_inner(bin("-2.5")).unwrap();
+        match r.into_repr() {
+            Repr::Float(f) => assert!((f - (-2.5f64)).abs() < 1e-10),
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_to_float_with_exponent() {
+        let r = bif_binary_to_float_inner(bin("1.0e2")).unwrap();
+        match r.into_repr() {
+            Repr::Float(f) => assert!((f - 100.0f64).abs() < 1e-10),
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_to_float_negative_exponent() {
+        let r = bif_binary_to_float_inner(bin("1.5E-3")).unwrap();
+        match r.into_repr() {
+            Repr::Float(f) => assert!((f - 0.0015f64).abs() < 1e-12),
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_to_float_integer_without_decimal_is_badarg() {
+        // OTP: binary_to_float(<<"3">>) raises badarg -- no decimal point.
+        assert!(bif_binary_to_float_inner(bin("3")).is_err());
+    }
+
+    #[test]
+    fn binary_to_float_non_binary_is_badarg() {
+        assert!(bif_binary_to_float_inner(Term::int(3)).is_err());
+    }
+
+    #[test]
+    fn binary_to_float_empty_is_badarg() {
+        assert!(bif_binary_to_float_inner(bin("")).is_err());
+    }
+
+    #[test]
+    fn binary_to_float_trailing_garbage_is_badarg() {
+        assert!(bif_binary_to_float_inner(bin("3.25xyz")).is_err());
+    }
+
+    #[test]
+    fn binary_to_float_missing_frac_digits_is_badarg() {
+        // "3." has no fractional digits -- badarg per OTP grammar.
+        assert!(bif_binary_to_float_inner(bin("3.")).is_err());
+    }
+
+    // ---- list_to_integer/1 ----
+
+    #[test]
+    fn list_to_integer_1_basic_positive() {
+        let r = bif_list_to_integer_1_inner(
+            list_of_ints(&[b'1' as i64, b'2' as i64, b'3' as i64]),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(123));
+    }
+
+    #[test]
+    fn list_to_integer_1_negative() {
+        let r = bif_list_to_integer_1_inner(
+            list_of_ints(&[b'-' as i64, b'4' as i64, b'2' as i64]),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(-42));
+    }
+
+    #[test]
+    fn list_to_integer_1_explicit_plus() {
+        let r = bif_list_to_integer_1_inner(
+            list_of_ints(&[b'+' as i64, b'7' as i64]),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(7));
+    }
+
+    #[test]
+    fn list_to_integer_1_zero() {
+        let r = bif_list_to_integer_1_inner(list_of_ints(&[b'0' as i64])).unwrap();
+        assert_eq!(r, Term::int(0));
+    }
+
+    #[test]
+    fn list_to_integer_1_empty_is_badarg() {
+        assert!(bif_list_to_integer_1_inner(Term::nil()).is_err());
+    }
+
+    #[test]
+    fn list_to_integer_1_non_digit_is_badarg() {
+        // "12a" -- 'a' is not a decimal digit.
+        let r = bif_list_to_integer_1_inner(
+            list_of_ints(&[b'1' as i64, b'2' as i64, b'a' as i64]),
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_integer_1_non_list_is_badarg() {
+        assert!(bif_list_to_integer_1_inner(Term::int(99)).is_err());
+    }
+
+    #[test]
+    fn list_to_integer_1_sign_only_is_badarg() {
+        // "-" alone has no digits.
+        assert!(bif_list_to_integer_1_inner(list_of_ints(&[b'-' as i64])).is_err());
+    }
+
+    // ---- list_to_integer/2 ----
+
+    #[test]
+    fn list_to_integer_2_hex_uppercase() {
+        // "3FF" base 16 => 1023
+        let r = bif_list_to_integer_2_inner(
+            list_of_ints(&[b'3' as i64, b'F' as i64, b'F' as i64]),
+            Term::int(16),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(1023));
+    }
+
+    #[test]
+    fn list_to_integer_2_hex_lowercase() {
+        // "3ff" base 16 => 1023
+        let r = bif_list_to_integer_2_inner(
+            list_of_ints(&[b'3' as i64, b'f' as i64, b'f' as i64]),
+            Term::int(16),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(1023));
+    }
+
+    #[test]
+    fn list_to_integer_2_negative_hex() {
+        // "-3FF" base 16 => -1023
+        let r = bif_list_to_integer_2_inner(
+            list_of_ints(&[b'-' as i64, b'3' as i64, b'F' as i64, b'F' as i64]),
+            Term::int(16),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(-1023));
+    }
+
+    #[test]
+    fn list_to_integer_2_binary() {
+        // "1010" base 2 => 10
+        let r = bif_list_to_integer_2_inner(
+            list_of_ints(&[b'1' as i64, b'0' as i64, b'1' as i64, b'0' as i64]),
+            Term::int(2),
+        )
+        .unwrap();
+        assert_eq!(r, Term::int(10));
+    }
+
+    #[test]
+    fn list_to_integer_2_base_invalid_digit_is_badarg() {
+        // "102" base 2 -- '2' is not valid in base 2. OTP badarg example.
+        let r = bif_list_to_integer_2_inner(
+            list_of_ints(&[b'1' as i64, b'0' as i64, b'2' as i64]),
+            Term::int(2),
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_integer_2_invalid_base_is_badarg() {
+        // Base 1 is out of range.
+        let r = bif_list_to_integer_2_inner(list_of_ints(&[b'1' as i64]), Term::int(1));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_integer_2_base_37_is_badarg() {
+        let r = bif_list_to_integer_2_inner(list_of_ints(&[b'1' as i64]), Term::int(37));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_integer_2_base36_is_fun() {
+        // "Base36IsFun" base 36 => 41313437507787071 per OTP docs.
+        let digits: Vec<i64> = "Base36IsFun".bytes().map(|b| b as i64).collect();
+        let r = bif_list_to_integer_2_inner(list_of_ints(&digits), Term::int(36)).unwrap();
+        assert_eq!(r, Term::int(41313437507787071i64));
     }
 }
