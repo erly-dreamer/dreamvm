@@ -2137,6 +2137,84 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G3b: gen_statem code_change/4 callback wiring.
+    //
+    // gen_statem uses arity 4 (not 3 like gen_server/gen_event):
+    //   Module:code_change(OldVsn, OldState, OldData, Extra) -> {ok, NewState, NewData}
+    //
+    // gen_statem:system_code_change/4 (gen_statem.erl:3398) uses try...catch
+    // (not `case catch` like gen_server) and expects a 3-tuple return.
+    //
+    // OTP citations:
+    //   gen_statem:system_code_change/4 -- lib/stdlib/src/gen_statem.erl:3398
+    //     try Module:code_change(OldVsn, State, Data, Extra)
+    //     catch Result -> Result end
+    //     -> {ok,NewState,NewData} -> update state_data field
+    //   gen_statem -callback code_change/4 -- lib/stdlib/src/gen_statem.erl:1800
+    //   sys:change_code/4 -- lib/stdlib/src/sys.erl:change_code/4
+    //   sys:do_change_code/5 -- lib/stdlib/src/sys.erl:1073
+    // -----------------------------------------------------------------------
+
+    /// Load the module set needed for gen_statem end-to-end tests.
+    ///
+    /// Extends the gen_server VM (gen, proc_lib, sys, logger, lists, maps)
+    /// with gen_statem.beam and the G3b fixture.
+    fn build_gen_statem_vm() -> Vm {
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_statem").unwrap())
+            .expect("otp/gen_statem.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_statem_cc_test"))
+            .expect("g3_statem_cc_test.beam must load");
+        vm
+    }
+
+    #[test]
+    fn g3b_statem_code_change_fixture_lowers_to_ir() {
+        // Structural sanity: g3_statem_cc_test.beam must parse + lower to IR.
+        // If this fails, the gen_statem code_change tests are moot.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_statem_cc_test"))
+            .expect("g3_statem_cc_test.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g3b_statem_code_change_full_lifecycle() {
+        // G3b DoD: gen_statem code_change/4 callback chain works end-to-end.
+        //
+        // g3_statem_cc_test:run/0 drives:
+        //   1. gen_statem:start_link/3    -> {ok, Pid}  (state=off, data=0)
+        //   2. sys:suspend(Pid)           -> ok
+        //   3. sys:change_code(Pid, g3_statem_cc_test, 1, double) -> ok
+        //      -> gen_statem:system_code_change/4
+        //      -> Module:code_change(1, off, 0, double)
+        //      -> {ok, off, 42}  (data changes 0->42)
+        //   4. sys:resume(Pid)            -> ok
+        //   5. gen_statem:call(get_data)  -> 42
+        //   6. gen_statem:stop(Pid)       -> ok
+        //   returns: pass
+        //
+        // The test pins the arity-4 contract and the 3-tuple return shape
+        // that distinguish gen_statem from gen_server's arity-3 / 2-tuple.
+        let vm = build_gen_statem_vm();
+        let result = vm
+            .run_scheduled("g3_statem_cc_test", "run", &[])
+            .expect("g3_statem_cc_test:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g3_statem_cc_test:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g3_statem_cc_test:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // A.4: receive-after timeout fires through the idle scheduler.
     //
     // `wait_timeout_test:block/0` enters `receive _Any -> got_message after 10

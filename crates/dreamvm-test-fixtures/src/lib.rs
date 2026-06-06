@@ -301,6 +301,16 @@ static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_cha
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// G3 gen_statem code_change/4 fixture.
+// Exercises code_change/4 (arity 4, not 3) via sys:change_code on a gen_statem.
+// OTP: gen_statem:system_code_change/4 (gen_statem.erl:3398) dispatches
+//   try Module:code_change(OldVsn, State, Data, Extra) -> {ok, NewState, NewData}.
+// The 3-tuple return shape distinguishes gen_statem from gen_server's 2-tuple.
+// ---------------------------------------------------------------------------
+
+static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_test.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 process-model fixtures: async unlink protocol, error_handler flag,
 // max_heap_size flag.
 // ---------------------------------------------------------------------------
@@ -493,6 +503,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
         "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
+        // G3 gen_statem code_change/4 fixture.
+        "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
         // C.4 supervisor max_restarts exceeded.
         "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
         "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
@@ -604,6 +616,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g3_cc_exception_test",
         "g3_cc_undef_test",
         "g3_code_change_test",
+        "g3_statem_cc_test",
         "g4_max_restart_driver",
         "g4_max_restart_sup",
         "gc_stress",
