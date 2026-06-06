@@ -359,9 +359,24 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
         ),
         other => panic!("time_warp_mode must be atom, got {other:?}"),
     }
-    // time_correction: false atom
+    // time_correction: boolean atom (true on Linux/macOS where CLOCK_MONOTONIC
+    // supports drift correction, false elsewhere).
+    // OTP default (erl_init.c::set_default_time_adj): 1 (true) on platforms
+    // where erts_check_time_adj_support(1,...) passes; Linux CLOCK_MONOTONIC
+    // qualifies. OTP 29.0.1 confirmed: erlang:system_info(time_correction) = true.
     match &elems[10].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "time_correction must be false"),
+        Repr::Atom(a) => {
+            let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
+                "true"
+            } else {
+                "false"
+            };
+            assert_eq!(
+                a.atom().as_str(),
+                expected,
+                "time_correction must be {expected} on this platform"
+            );
+        }
         other => panic!("time_correction must be atom, got {other:?}"),
     }
 
