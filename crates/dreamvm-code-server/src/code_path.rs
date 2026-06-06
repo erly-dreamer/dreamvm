@@ -401,6 +401,27 @@ impl CodePath {
                 return Some(candidate);
             }
         }
+        // Primary-archive fallback: an escript-packaged app's .app resource
+        // lives at `<archive>/<app>/ebin/<filename>` -- a virtual path inside
+        // the archive zip, not a real filesystem entry. `application:load/1`
+        // calls `where_is_file(AppName ++ ".app")`; without the archive scan
+        // it returns None and the app silently fails to load even though
+        // `read_module_bytes` for the same prefix resolves correctly.
+        //
+        // Surfaced by docs/process/fresh-eyes-v4-findings.md F8.
+        if let Some((archive_path, _)) = &self.primary_archive {
+            for ebin_dir in self.enumerate_archive_ebin_dirs() {
+                let virtual_path = format!("{ebin_dir}/{filename}");
+                if read_entry_from_zip(
+                    self.primary_archive.as_ref().map(|(_, b)| b.as_slice())?,
+                    &virtual_path,
+                )
+                .is_some()
+                {
+                    return Some(archive_path.join(&virtual_path));
+                }
+            }
+        }
         None
     }
 
