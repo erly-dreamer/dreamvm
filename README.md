@@ -9,48 +9,41 @@ node in clusters.
 
 ## Status
 
-**v0.4 -- OTP-behaviour end-to-end + Phoenix-readiness substrate.**
+**v0.5 shipped. v0.6 is the current target: production-grade BEAM replacement.**
 
 ```
 $ dreamvm-cli run factorial.beam factorial:fact/1 20
 2432902008176640000
 
-$ dreamvm-cli run ring.beam ring:run/2 3 300
-100
+$ dreamvm-cli daemon --name n1@127.0.0.1 --cookie mycluster
 ```
 
-v0.4 closes the v0.3 callback-body-only result with the full OTP
-behaviour loop: `gen_server:start_link/3` returns `{ok, Pid}`,
-`gen_server:call/2` and `cast/2` round-trip messages, supervisor
-`one_for_one` restart works after `exit(Pid, kill)`, gen_statem
-state transitions run, and `sys:change_code` -> `Module:code_change/3`
-hot-reload completes end-to-end. The workspace ships at 1379 tests
-passing across all crates.
+v0.5 ships the Phoenix LiveView clustered acceptance gate: a 3-node
+DREAM cluster running Phoenix LiveView with Phoenix.PubSub + Presence
+across nodes over mTLS distribution, hot code reload, and the major
+BEAM strengths intact (`just acceptance` passes 11/0).
 
-v0.4 adds 7 new crates (`dreamvm-types`, `dreamvm-rust-process`,
-`dreamvm-jit-cranelift`, `dreamvm-bif-asn1`, `dreamvm-bif-ssl`,
-`dreamvm-bif-pg`, `dreamvm-bif-inet`) plus 31 new BEAM opcodes,
-real higher-order `lists:*`/`maps:*` BIFs, the BER/TLS/pg-client
-foundation for Phoenix HTTPS + cross-node PubSub, and the Tier 1
-Cranelift JIT (gated behind `--features unsafe-jit`). All
-33 v0.4-shipping scope docs are at `Status: ready` per ADR 0005.
-See `CHANGELOG.md` for the full v0.4.0 entry and
-`docs/design/02-roadmap.md` for the v0.5 arc.
+**v0.6** is the production-grade milestone: full OTP parity with no
+known incompatibilities, comparable-or-better performance vs C BEAM
+on the named workloads, and an empty BEAM-shaped backlog. 1.0 follows
+v0.6 after the API soak per ADR 0007.
 
-Known v0.4 deferrals (each with concrete engineering reasons in the
-relevant scope doc): `application:start/1` end-to-end (needs
-`application_controller`); real `logger` backend (stubs at v0.4);
-pg host-side; distribution inbound acceptor + 3-node cluster
-fixture; `gen_tcp:controlling_process/2` ownership transfer; A4-fixup
-ADR 0009 cleanup. All land at v0.5.
+For what works and what does not, see `docs/known-limitations.md`
+before evaluating DREAM for a production use case.
 
-The v0.5 acceptance target is a 3-node DREAM cluster running Phoenix
-LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, with
-TLS, hot code reload, and the major BEAM strengths intact.
+## Documentation
 
-## Where to start
+`docs/README.md` is the full doc index. Quick links:
 
-Agents and humans picking this up cold should read:
+- `docs/install.md` -- how to install DREAM (cargo, mise plugin, compat-binary).
+- `docs/known-limitations.md` -- what is not yet supported; read before
+  evaluating for production.
+- `docs/beam-compat-matrix.md` -- per-module / per-function coverage table.
+- `docs/deploy-guide.md` -- systemd / Kubernetes operator guide.
+- `docs/dreamvm-cli-help.md` -- full CLI reference.
+- `docs/diagnostic-runbook.md` -- first-look troubleshooting.
+
+## Where to start (agents and contributors)
 
 1. `CLAUDE.md` -- agent entry point: posture, disciplines, common
    pitfalls.
