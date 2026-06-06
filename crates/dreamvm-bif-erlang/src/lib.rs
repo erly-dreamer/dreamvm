@@ -60,6 +60,7 @@ mod phash2;
 pub mod process;
 mod rand_mod;
 mod re;
+mod seq_trace;
 pub(crate) mod stdlib;
 mod term_to_binary;
 pub(crate) mod time_calendar;

@@ -521,6 +521,48 @@ pub struct ProcessFlags {
     /// OTP source: `erts/emulator/beam/erl_process.h::ERTS_STC_FLG_SYSTEM_PROC`;
     /// `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
     pub system_process: bool,
+
+    /// Per-process seq_trace token.
+    ///
+    /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
+    /// queried component in that state. `Some(token)` carries the live token
+    /// state set via `seq_trace/2`. The token is normally propagated through
+    /// send/receive automatically; at v0.6 that propagation is not yet wired
+    /// (the token is per-process state only).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN(c_p)`;
+    /// `erts/emulator/beam/bif.c::seq_trace_2`.
+    pub seq_trace_token: Option<SeqTraceToken>,
+}
+
+/// Per-process seq_trace token state.
+///
+/// OTP stores six component flags + a label + a serial pair. We track them
+/// directly here; consumers go through `seq_trace/2`/`seq_trace_info/1` BIFs
+/// rather than touching the struct.
+///
+/// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN_*` macros,
+/// `bif.c::seq_trace_2` and `seq_trace_info_1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqTraceToken {
+    /// `label` -- arbitrary term stored as serialised bytes-on-heap is heavy;
+    /// at v0.6 we store an integer label (the OTP default shape that
+    /// `seq_trace.erl` constructs is an integer). Setting a non-integer label
+    /// is accepted and stored as 0 with a deferred-shape note.
+    pub label: i64,
+
+    /// `serial` -- `{Previous, Current}` pair maintained by the runtime when
+    /// the token is propagated. At v0.6 we let callers set/read it but the
+    /// runtime does not increment it on send/receive (propagation not wired).
+    pub serial_prev: i64,
+    pub serial_curr: i64,
+
+    pub send: bool,
+    pub recv: bool,
+    pub print: bool,
+    pub timestamp: bool,
+    pub monotonic_timestamp: bool,
+    pub strict_monotonic_timestamp: bool,
 }
 
 impl Default for ProcessFlags {
@@ -545,6 +587,7 @@ impl Default for ProcessFlags {
             gc_requested: false,
             save_calls_depth: None,
             system_process: false,
+            seq_trace_token: None,
         }
     }
 }

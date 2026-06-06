@@ -6033,6 +6033,41 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: 2,
         func: bif_trace_delivered_shim,
     },
+    // --- erlang:seq_trace/2 + seq_trace_print/{1,2} + seq_trace_info/1 ---
+    //
+    // Sequential-trace BIFs. Per-process token storage on
+    // `ProcessFlags::seq_trace_token`; cross-process propagation deferred.
+    //
+    // OTP source: `bif.c::seq_trace_2`, `seq_trace_info_1`,
+    // `seq_trace_print_1`, `seq_trace_print_2`.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "seq_trace",
+        arity: 2,
+        cost: 1,
+        func: crate::seq_trace::bif_seq_trace_2_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "seq_trace_info",
+        arity: 1,
+        cost: 1,
+        func: crate::seq_trace::bif_seq_trace_info_1_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "seq_trace_print",
+        arity: 1,
+        cost: 1,
+        func: crate::seq_trace::bif_seq_trace_print_1_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "seq_trace_print",
+        arity: 2,
+        cost: 1,
+        func: crate::seq_trace::bif_seq_trace_print_2_shim,
+    },
     // --- erlang:alias/{0,1}  (OTP 24+) ---
     //
     // Create a new alias ref for the calling process. Sending a message to
