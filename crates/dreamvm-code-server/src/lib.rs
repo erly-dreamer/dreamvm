@@ -83,5 +83,5 @@ pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, ModuleEntry, ModuleGeneration,
-    RollbackResult,
+    ModuleSnapshot, RollbackResult,
 };

@@ -4298,7 +4298,7 @@ impl Scheduler {
     /// from any thread: `process_snapshot` / `ets_snapshot` are read-only
     /// passes over the in-memory tables.
     pub fn fill_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
-        use dreamvm_logging::crashdump::{EtsTableInfo, ProcessInfo};
+        use dreamvm_logging::crashdump::{EtsTableInfo, ModuleInfo, ProcessInfo};
 
         // Atom count: the atom table carries a len() via Arc.
         dump.atom_count = Some(self.atom_table.len() as u64);
@@ -4311,19 +4311,84 @@ impl Scheduler {
         }];
 
         // Per-process snapshot.
+        //
+        // `spawned_as`, `reductions`, and `stack_heap_words` come from the
+        // layer-6 `ProcessSnapshot` (populated in `ProcessTable::process_snapshot`
+        // from `Process::initial_call`, `Process::reductions`, and the heap lens).
+        //
+        // `current_function` is derived from the scheduler-side task pool: each
+        // process that has an active `Task<P>` carries a `ProcessImpl` with the
+        // live program counter (`ip`) and the current module (`dispatch_module`).
+        // `DreamModule::function_at_ip` maps the ip back to the `FunctionIr`
+        // whose body contains it -- the same lookup used by the stacktrace path.
+        //
+        // OTP: "Current call" in `erl_crash.dump` is written by
+        // `erl_crash_dump.c::print_process_info` via `erts_lookup_function_info`
+        // which walks the code index to map a pc to `{Module, Function, Arity}`.
         dump.processes = self
             .table
             .process_snapshot()
             .into_iter()
-            .map(|s| ProcessInfo {
-                pid: s.pid,
-                registered_name: s.registered_name,
-                state: s.state,
-                spawned_as: None,
-                current_function: None,
-                reductions: None,
-                stack_heap_words: None,
-                message_queue_len: Some(s.message_queue_len),
+            .map(|s| {
+                // Resolve the PID string back to an ErlPid for pool lookup.
+                // The pool is keyed by ErlPid, so we must parse the formatted
+                // "<N.N.N>" back. Fortunately the scheduler stores the process
+                // table which has an iter_pids() -- find the pid whose Display
+                // matches s.pid.  O(n) over process count; acceptable on the
+                // fault path.
+                let current_function = self
+                    .table
+                    .iter_pids()
+                    .find(|pid| format!("{pid}") == s.pid)
+                    .and_then(|pid| self.pool.get_task(&pid))
+                    .and_then(|task| {
+                        // Prefer dispatch_module (the current execution module
+                        // after cross-module calls) over module (the entry
+                        // snapshot). Mirrors what render_process_snapshot does.
+                        let module = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .or(task.interp.module.as_ref())?;
+                        let func = module.function_at_ip(task.interp.ip)?;
+                        Some(format!(
+                            "{}:{}/{}",
+                            module.name.atom().as_str(),
+                            func.name.atom().as_str(),
+                            func.arity
+                        ))
+                    });
+                ProcessInfo {
+                    pid: s.pid,
+                    registered_name: s.registered_name,
+                    state: s.state,
+                    spawned_as: s.spawned_as,
+                    current_function,
+                    reductions: Some(s.reductions),
+                    stack_heap_words: Some(s.stack_heap_words),
+                    message_queue_len: Some(s.message_queue_len),
+                }
+            })
+            .collect();
+
+        // Loaded-module snapshot.
+        //
+        // `CodeServer::module_snapshot` iterates the two-version registry and
+        // returns one entry per registered module. Code size is approximated
+        // from the instruction count (each IR instruction = one machine word).
+        //
+        // OTP: "Loaded Module Information" in `erl_crash.dump` is written by
+        // `print_loaded_modules` in `erl_crash_dump.c`, which walks the code
+        // index emitting `=mod:<name>` sections with "Current size" and "Old
+        // size" byte counts.
+        dump.modules = self
+            .code_server
+            .module_snapshot()
+            .into_iter()
+            .map(|m| ModuleInfo {
+                name: m.name,
+                current_size_bytes: m.current_size_bytes,
+                old_size_bytes: m.old_size_bytes,
             })
             .collect();
 

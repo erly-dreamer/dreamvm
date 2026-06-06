@@ -242,6 +242,36 @@ pub enum CodeServerError {
 }
 
 // ---------------------------------------------------------------------------
+// ModuleSnapshot -- plain-data crashdump snapshot of one module
+// ---------------------------------------------------------------------------
+
+/// A plain-data snapshot of a single loaded module for crashdump capture.
+///
+/// Produced by [`CodeServer::module_snapshot`] and converted to
+/// `dreamvm_logging::crashdump::ModuleInfo` at the capture site.
+/// Kept here at layer 7 (code-server), separate from `dreamvm-logging`
+/// (also layer 7 but no cross-dep between them per the layer DAG rule).
+///
+/// OTP: mirrors the `=mod:<name>` section in an OTP `erl_crash.dump` (written
+/// by `erts/emulator/beam/erl_crash_dump.c::print_loaded_modules`).
+#[derive(Debug, Clone)]
+pub struct ModuleSnapshot {
+    /// Module name atom string.
+    pub name: String,
+    /// Approximate current-generation code size in bytes, if loaded.
+    ///
+    /// Estimated as `instruction_count * size_of::<usize>()` (each IR
+    /// instruction is one machine word on the 64-bit host).  An exact
+    /// byte count would require retaining the raw `.beam` chunk length
+    /// through the loader; this approximation gives operators a meaningful
+    /// relative-size signal.
+    pub current_size_bytes: Option<u64>,
+    /// Approximate old-generation code size in bytes, if an old generation
+    /// is present (awaiting purge).
+    pub old_size_bytes: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
 // CodeServer
 // ---------------------------------------------------------------------------
 
@@ -564,6 +594,45 @@ impl CodeServer {
     /// True if no modules are registered.
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
+    }
+
+    /// Snapshot the loaded module table for crashdump capture.
+    ///
+    /// Returns one [`ModuleSnapshot`] per registered module. Both `curr` and
+    /// `old` generations are included when present (as separate entries so the
+    /// dump mirrors OTP's "Current size" / "Old size" distinction in its
+    /// `=mod:<name>` section).
+    ///
+    /// The instruction count is used to approximate the code size in bytes:
+    /// each IR instruction is 1 word (8 bytes on 64-bit). This is a rough
+    /// upper bound (IR instructions are larger than BEAM's compact format) but
+    /// it gives operators a meaningful relative size signal rather than `null`.
+    ///
+    /// OTP: "Loaded Module Information" in `erl_crash.dump` is written by
+    /// `erl_crash_dump.c::print_loaded_modules` which iterates the code index
+    /// and emits `=mod:<name>` sections with "Current size" and "Old size" in
+    /// bytes.
+    pub fn module_snapshot(&self) -> Vec<ModuleSnapshot> {
+        let mut out = Vec::with_capacity(self.modules.len());
+        for entry in self.modules.values() {
+            let name = entry.name.as_str().to_owned();
+            // Approximate current code size in bytes: each IR instruction is
+            // one machine word (8 bytes on the target 64-bit host).
+            let current_size_bytes = entry
+                .curr
+                .as_ref()
+                .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
+            let old_size_bytes = entry
+                .old
+                .as_ref()
+                .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
+            out.push(ModuleSnapshot {
+                name,
+                current_size_bytes,
+                old_size_bytes,
+            });
+        }
+        out
     }
 
     // -----------------------------------------------------------------------

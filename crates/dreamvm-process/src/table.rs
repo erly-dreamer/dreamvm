@@ -89,6 +89,14 @@ impl std::error::Error for SpawnLimitError {}
 /// Produced by [`ProcessTable::process_snapshot`] and converted to
 /// `dreamvm_logging::crashdump::ProcessInfo` at the L9 capture site.
 /// Kept here at L6 to avoid a dep on `dreamvm-logging` (L7).
+///
+/// Field semantics mirror OTP `erl_crash.dump` "Process Information" per
+/// `erts/emulator/beam/erl_crash_dump.c::print_process_info` (the writer
+/// that emits `=proc:<pid>` sections in OTP's text-format dump). The
+/// `spawned_as` field maps to OTP's "Spawned as" line; `reductions` to
+/// "Reductions"; `stack_heap_words` to "Stack+heap" (the combined word
+/// count of both heap generations, equivalent to OTP's
+/// `ERTS_PROC_AN_PH_MAX_AREA`).
 #[derive(Debug, Clone)]
 pub struct ProcessSnapshot {
     /// The PID formatted as `<N.N.N>`.
@@ -99,6 +107,29 @@ pub struct ProcessSnapshot {
     pub state: String,
     /// Message-queue depth.
     pub message_queue_len: u64,
+    /// Spawn entry point as `"module:function/arity"`, if recorded.
+    ///
+    /// Populated from `Process::initial_call` when present.  Absent for
+    /// the root/init process and for processes spawned directly by the
+    /// scheduler (no MFA record at layer 6).
+    ///
+    /// OTP: "Spawned as" in `erl_crash.dump` (written by
+    /// `print_process_info` in `erl_crash_dump.c`).
+    pub spawned_as: Option<String>,
+    /// Cumulative reductions consumed, snapshotted from `Process::reductions`.
+    ///
+    /// OTP: "Reductions" in `erl_crash.dump`.
+    pub reductions: u64,
+    /// Combined young + old heap word count at snapshot time.
+    ///
+    /// `heap.young_len() + heap.old_len()` in machine words (each `Term`
+    /// is one word). Does not account for the stack (DREAM has no separate
+    /// stack segment; the call stack lives in the interpreter frame, not on
+    /// the heap).
+    ///
+    /// OTP: "Stack+heap" in `erl_crash.dump` which is `erts_proc_an_ph_max_area`
+    /// over both heap areas (young + old).
+    pub stack_heap_words: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1719,11 +1750,31 @@ impl ProcessTable {
                 ProcessStatus::Exiting(_) => "Exiting",
                 ProcessStatus::Exited => "Exited",
             };
+            // Format the initial_call MFA as "module:function/arity" when
+            // present.  The atom().as_str() call resolves an AtomIndex to
+            // its string via the erly_symbols interning table -- always
+            // cheap (no lock, no allocation).
+            //
+            // OTP: "Spawned as" field in `erl_crash.dump`'s per-process
+            // section (`erts/emulator/beam/erl_crash_dump.c::print_process_info`).
+            let spawned_as = proc.initial_call.as_ref().map(|(m, f, a)| {
+                format!("{}:{}/{}", m.atom().as_str(), f.atom().as_str(), a)
+            });
+
+            // young_len() + old_len() are O(1) Vec::len() reads -- safe at
+            // snapshot time even if a GC is in flight (single-threaded at
+            // v0.6; the snapshot always runs from the same thread that owns
+            // the heap).
+            let stack_heap_words = (proc.heap.young_len() + proc.heap.old_len()) as u64;
+
             out.push(ProcessSnapshot {
                 pid: format!("{}", proc.pid.inner()),
                 registered_name,
                 state: state.to_string(),
                 message_queue_len: proc.mailbox.len() as u64,
+                spawned_as,
+                reductions: proc.reductions,
+                stack_heap_words,
             });
         }
         out
