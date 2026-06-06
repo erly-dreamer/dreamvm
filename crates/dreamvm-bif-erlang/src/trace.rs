@@ -2193,12 +2193,17 @@ mod tests {
     }
 
     /// Helper: pop the first message from the tracer's mailbox.
+    ///
+    /// Calls `pop_mailbox_token` immediately after `consume_current` to keep
+    /// the parallel `mailbox_tokens` VecDeque in sync (documented invariant in
+    /// `process.rs`: the two queues must stay the same length at all times).
     fn pop_tracer_msg(
         table: &mut dreamvm_process::ProcessTable,
         tracer: &erly_symbols::Pid,
     ) -> Option<Term> {
         let msg = table.get(tracer)?.mailbox.peek_current().cloned()?;
         table.get_mut(tracer)?.mailbox.consume_current();
+        table.get_mut(tracer)?.pop_mailbox_token();
         Some(msg)
     }
 

@@ -2920,6 +2920,10 @@ async fn drive_scheduler_until_signal(
     // inside `apply_kernel_shutdown_hooks`).  In practice this is
     // near-instantaneous; the poll is a backstop for the tiny window where
     // the async side wakes before the drive thread has written it.
+    //
+    // Use `tokio::time::sleep(...).await` rather than `std::thread::sleep` so
+    // we yield cooperatively back to the tokio runtime instead of blocking the
+    // worker thread for the whole sleep interval.
     let effective_deadline_ms: Option<u64> = {
         let mut published = u64::MAX;
         for _ in 0..100 {
@@ -2927,7 +2931,7 @@ async fn drive_scheduler_until_signal(
             if published != u64::MAX {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         // `u64::MAX` = not yet written (drive thread hasn't hit teardown yet,
         // unlikely given signal ordering, so fall back to CLI value).
