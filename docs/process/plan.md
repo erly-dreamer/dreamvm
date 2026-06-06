@@ -52,27 +52,26 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Next:** `#36` Chain A items 2/3/4 (placeholder + `ac_tab`
-pre-creation removal, `try_intercept_application_controller`
-retirement). Items 1 + 5 + 6 landed this session (helpers + boot-script
-synthesizer + acceptance probe scaffold). `#47` (-shutdown_time
-enforcement) is blocked on `#36`.
-
-**Immediately next:** Items 2/3/4 are tightly coupled and break a
-number of existing AC-related tests (`phase3_otp_boot`,
-`phase4_elixir_boot`, `phase5_phoenix_boot`,
-`phase6_3_liveview_mount`) that read `ctrl.is_running()` directly.
-Each needs swapping to read the AC ETS state (`{application_master,
-AppName} -> MasterPid`). Plan that as a single chunk that retires the
-intercept + rewires the 4 probes + drops the `#[ignore]` on
-`phase3_otp_ac_kernelprocess_boot`.
+**Next:** `#36` Chain A daemon-path seed reordering. With items 2/3/4
+landed (placeholder name + `ac_tab` pre-creation removed, Rust-AC
+intercept retired, 4 cascading probes rewired through `ac_tab` lookup,
+new acceptance probe un-ignored), the in-process probes pass against
+real OTP `application_controller.beam`. The daemon path
+(`daemon_cmd::seed_env_table -> seed_sys_config / seed_app_env`) still
+writes ETS objects directly *before* `run_start_apps` runs the
+synthesized AC kernelProcess, so real AC's `ets:new(ac_tab, ...)` will
+`badarg`. Move those seeds into `BootInstruction::Apply(ets:insert)`
+emitted after the kernelProcess directive.
 
 ## Up next
 
-1. **`#36` Chain A items 2/3/4.** Placeholder + `ac_tab` pre-creation
-   + intercept retirement. The keystone change for the OTP-AC path.
-   Test-rewire scope: 4 probes read `ctrl.is_running` directly; swap
-   each to an AC-ETS read.
+1. **`#36` Chain A daemon seed reordering.** `seed_sys_config` /
+   `seed_app_env` should emit `BootInstruction::Apply(ets:insert)`
+   the daemon prepends after the AC kernelProcess directive. Drops the
+   pre-AC ETS write that collides with real-AC `init/2`. The
+   `dreamvm_application` apply intercept + integration test for the
+   `--start dream_acceptance` daemon path will trip on the conflict
+   the moment a Phoenix fixture is present in CI.
 2. **Per-VM isolation Phase 2.** `dreamvm-resources::socket_delivery::REGISTRY`
    (30+ call sites in inet/ssl/host-runtime; reader tasks spawn
    before slot context exists) + `async_bif::CURRENT_PID` thread-local.
@@ -88,6 +87,32 @@ intercept + rewires the 4 probes + drops the `#[ignore]` on
    hurt the next set of call sites.
 
 ## Last completed
+
+**`#36` Chain A items 2 + 3 + 4 (keystone).** Two commits landed:
+sched dropped the placeholder name registration + the `ensure_ac_tab`
+pre-creation, then the Rust-AC intercept retired
+(`try_intercept_application_controller` +
+`dispatch_application_controller` + `AcQuery`/`AcDispatch`/`AcDispatchOutcome`
+traits + the dispatch-side helpers + `ProcessBifCtx::ac_query` field
+all deleted). The inherent `ApplicationController` methods stay (used
+by sched for node-teardown bookkeeping + cluster-ops
+`change_application_data` / `config_change`). New
+`dreamvm_sched::is_app_running(ets, atoms, caller, app)` helper
+performs the OTP `ets:lookup(ac_tab, {application_master, AppName})`
+the real gen_server tracks via. The 4 cascading probes
+(`phase3_otp_boot`, `phase4_elixir_boot`, `phase5_phoenix_boot`,
+`phase6_3_liveview_mount`) now prepend the
+`kernelProcess(application_controller, start, [PackedKernel])`
+directive and call `is_app_running` instead of the stale
+`ctrl.is_running`. phase4/phase5 wrap their `BootExecutor::run` in a
+`std::thread::scope` with `BEAM_INTERP_STACK_SIZE` (the real-AC boot
+recurses deeper through `apply_fun` + Inspect.Algebra than the
+retired Rust-AC intercept). `phase3_otp_ac_kernelprocess_boot.rs`
+un-ignored, passes against OTP 29.0.1.
+
+Daemon-path seed reordering (the seeds still write ETS directly
+pre-AC; collides with real AC's `ets:new(ac_tab, ...)`) carries
+forward as the next sub-chunk.
 
 **`#36` Chain A items 1 + 5 + 6.** Three chunks landed: (1)
 `load_app_keys_from_bytes` made `pub` with a typed `AppKeysLoadError`,

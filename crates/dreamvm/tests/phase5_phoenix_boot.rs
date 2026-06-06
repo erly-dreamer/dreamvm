@@ -83,10 +83,11 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// tests in `crates/dreamvm-acceptance/tests/cluster.rs` then drive
 /// the live endpoint / PubSub / Presence assertions.
 ///
-/// ADR 0012 note: `application_controller:*` calls route through the Rust-AC
-/// intercept (`ctx.ac_query` / `try_intercept_application_controller`). The
-/// probe runs on the regular gate now that `dreamvm-sched/fixtures/` is
-/// wired up (Chain A, v0.6). Skips cleanly when acceptance fixtures absent.
+/// Chain A #36 keystone: `application_controller:*` calls now route through
+/// the real OTP `application_controller.beam` gen_server (the Rust-AC
+/// intercept is retired). The probe prepends a synthesized
+/// `kernelProcess(application_controller, start, [PackedKernel])` directive
+/// so the real AC owns `ac_tab`. Skips cleanly when acceptance fixtures absent.
 #[test]
 fn phase5_application_ensure_all_started_phoenix() {
     let Some(otp_root) = mise_otp_root() else {

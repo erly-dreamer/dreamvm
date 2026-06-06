@@ -726,13 +726,14 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
 /// Phase 6.0: daemon with `--start dream_acceptance` boots the Phoenix app tree
 /// via `application:ensure_all_started/1` and exits cleanly on SIGTERM.
 ///
-/// The `--start` path uses the Rust-AC intercept (`ctx.ac_query`) which routes
-/// `application_controller:*` calls through `try_intercept_application_controller`
-/// in `dreamvm-interp`. The Rust-AC intercept is still active post-ADR-0012.
-/// Now on the regular gate: `dreamvm-sched/fixtures/` BEAM files are wired up
-/// (Chain A, v0.6). Skips cleanly when acceptance fixtures are absent.
+/// Chain A #36 keystone: the daemon's `--start` path now drives the real
+/// OTP `application_controller.beam` gen_server via the synthesized
+/// `kernelProcess(application_controller, start, [PackedKernel])` directive
+/// (per `kernel/src/application_controller.erl:198`). The Rust-AC intercept
+/// in `dreamvm-interp` is retired; `application_controller:*` calls fall
+/// through to the real OTP gen_server.
 ///
-/// Skipped when the acceptance fixtures (mise OTP 28.3, Elixir 1.19.4-otp-28,
+/// Skipped when the acceptance fixtures (mise OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29,
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
