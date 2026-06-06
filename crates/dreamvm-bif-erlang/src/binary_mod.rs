@@ -720,8 +720,7 @@ pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<Term, Except
         return Ok(Term::binary(Vec::new()));
     }
 
-    let total = parts.iter().map(|b| b.len()).sum::<usize>()
-        + sep.len() * (parts.len() - 1);
+    let total = parts.iter().map(|b| b.len()).sum::<usize>() + sep.len() * (parts.len() - 1);
     let mut out = Vec::with_capacity(total);
     let mut first = true;
     for part in parts {
@@ -1206,8 +1205,7 @@ mod tests {
     /// OTP: `binary:encode_unsigned(256, little) -> <<0, 1>>`.
     #[test]
     fn encode_unsigned_2_little_endian() {
-        let result =
-            bif_binary_encode_unsigned_2_inner(Term::int(256), little_opt()).unwrap();
+        let result = bif_binary_encode_unsigned_2_inner(Term::int(256), little_opt()).unwrap();
         assert_eq!(result, bin(&[0u8, 1u8]));
     }
 
@@ -1228,9 +1226,7 @@ mod tests {
     /// Unknown endianness atom is badarg.
     #[test]
     fn encode_unsigned_2_bad_endianness_is_badarg() {
-        assert!(
-            bif_binary_encode_unsigned_2_inner(Term::int(1), atom_named("middle")).is_err()
-        );
+        assert!(bif_binary_encode_unsigned_2_inner(Term::int(1), atom_named("middle")).is_err());
     }
 
     /// Large value that exceeds i64: encodes correctly via BigInt path.
@@ -1241,7 +1237,9 @@ mod tests {
         use num_bigint::BigInt as NumBigInt;
         let big = NumBigInt::from(1u64) << 64u32;
         let result = bif_binary_encode_unsigned_1_inner(Term::bigint_or_int(big)).unwrap();
-        let expected: Vec<u8> = std::iter::once(1u8).chain(std::iter::repeat(0u8).take(8)).collect();
+        let expected: Vec<u8> = std::iter::once(1u8)
+            .chain(std::iter::repeat(0u8).take(8))
+            .collect();
         assert_eq!(result, bin(&expected));
     }
 
@@ -1281,8 +1279,7 @@ mod tests {
     /// OTP: LSB first.
     #[test]
     fn decode_unsigned_2_little_endian() {
-        let result =
-            bif_binary_decode_unsigned_2_inner(bin(&[0u8, 1u8]), little_opt()).unwrap();
+        let result = bif_binary_decode_unsigned_2_inner(bin(&[0u8, 1u8]), little_opt()).unwrap();
         assert_eq!(result, Term::int(256));
     }
 
@@ -1291,8 +1288,7 @@ mod tests {
     /// OTP docs example 3.
     #[test]
     fn decode_unsigned_1_three_bytes() {
-        let result =
-            bif_binary_decode_unsigned_1_inner(bin(&[169u8, 138u8, 199u8])).unwrap();
+        let result = bif_binary_decode_unsigned_1_inner(bin(&[169u8, 138u8, 199u8])).unwrap();
         assert_eq!(result, Term::int(11_111_111));
     }
 
@@ -1329,10 +1325,8 @@ mod tests {
     #[test]
     fn encode_decode_round_trip_little() {
         for n in [0i64, 1, 256, 65536, i64::MAX] {
-            let encoded =
-                bif_binary_encode_unsigned_2_inner(Term::int(n), little_opt()).unwrap();
-            let decoded =
-                bif_binary_decode_unsigned_2_inner(encoded, little_opt()).unwrap();
+            let encoded = bif_binary_encode_unsigned_2_inner(Term::int(n), little_opt()).unwrap();
+            let decoded = bif_binary_decode_unsigned_2_inner(encoded, little_opt()).unwrap();
             assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
         }
     }

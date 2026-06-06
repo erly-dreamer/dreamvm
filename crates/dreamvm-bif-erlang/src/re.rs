@@ -757,6 +757,489 @@ fn format_capture(m: Option<regex::bytes::Match<'_>>, ty: CaptureType) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// re:replace/{3,4}
+// ---------------------------------------------------------------------------
+
+/// `re:replace(Subject, RE, Replacement) -> iodata()`.
+///
+/// OTP stdlib/src/re.erl line 1286.
+#[dreamvm_bif_macro::bif(module = "re", name = "replace", arity = 3, cost = 10)]
+pub fn bif_re_replace_3(subject: Term, re: Term, replacement: Term) -> Result<Term, Exception> {
+    replace_inner(&subject, &re, &replacement, &Term::nil())
+}
+
+/// `re:replace(Subject, RE, Replacement, Options) -> iodata() | binary() | string()`.
+///
+/// Options:
+/// - `global` -- replace all matches (default: first only).
+/// - `{return, binary | list | iodata}` -- output type (default: `iodata`).
+///
+/// Replacement syntax (OTP stdlib/src/re.erl lines 1494-1521):
+/// - `&` -- whole match.
+/// - `\N` (1-9) -- capture group N.
+/// - `\g{N}` or `\gN` -- capture group N (alternative syntax).
+/// - `\\` -- literal backslash.
+///
+/// OTP stdlib/src/re.erl line 1383.
+#[dreamvm_bif_macro::bif(module = "re", name = "replace", arity = 4, cost = 10)]
+pub fn bif_re_replace_4(
+    subject: Term,
+    re: Term,
+    replacement: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    replace_inner(&subject, &re, &replacement, &options)
+}
+
+/// Return type for `re:replace` and `re:split`.
+#[derive(Debug, Clone, Copy, Default)]
+enum ReturnType {
+    #[default]
+    IoData,
+    Binary,
+    List,
+}
+
+/// Options parsed from `re:replace/4`'s Options list.
+#[derive(Debug, Default)]
+struct ReplaceOptions {
+    global: bool,
+    return_type: ReturnType,
+}
+
+fn parse_replace_options(options: &Term) -> Option<ReplaceOptions> {
+    let mut out = ReplaceOptions::default();
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => return Some(out),
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "global" => out.global = true,
+                        // compile-time options forwarded to on-the-fly compile; ignore here.
+                        "unicode" | "caseless" | "multiline" | "dotall" | "extended"
+                        | "ungreedy" | "anchored" | "no_auto_capture" | "firstline"
+                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp" => {
+                        }
+                        _ => return None,
+                    },
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        if let Repr::Atom(a) = &elems[0].0 {
+                            match a.atom().as_str() {
+                                "return" => match &elems[1].0 {
+                                    Repr::Atom(ra) => match ra.atom().as_str() {
+                                        "binary" => out.return_type = ReturnType::Binary,
+                                        "list" => out.return_type = ReturnType::List,
+                                        "iodata" => out.return_type = ReturnType::IoData,
+                                        _ => return None,
+                                    },
+                                    _ => return None,
+                                },
+                                // Ignored: newline, compile-time tuple opts.
+                                "newline" => {}
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                cur = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Expand an OTP-style replacement template against one set of captures.
+///
+/// OTP replacement grammar (stdlib/src/re.erl `precomp_repl`, lines 1494-1521):
+/// - `&`       -> whole match (group 0).
+/// - `\N`      -> capture group N (1-9 digit shorthand).
+/// - `\gN`     -> capture group N (multi-digit, terminated by non-digit).
+/// - `\g{N}`   -> capture group N (braced form).
+/// - `\\`      -> literal `\`.
+/// - Any other `\X` -> literal `X` (escaped char).
+fn expand_replacement(
+    template: &[u8],
+    subject: &[u8],
+    caps: &regex::bytes::Captures<'_>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(template.len());
+    let mut i = 0;
+    while i < template.len() {
+        match template[i] {
+            b'&' => {
+                if let Some(m) = caps.get(0) {
+                    out.extend_from_slice(m.as_bytes());
+                }
+                i += 1;
+            }
+            b'\\' if i + 1 < template.len() => {
+                i += 1;
+                match template[i] {
+                    b'g' if i + 1 < template.len() && template[i + 1] == b'{' => {
+                        // \g{N} braced form
+                        i += 2; // skip 'g' and '{'
+                        let start = i;
+                        while i < template.len() && template[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if i < template.len() && template[i] == b'}' {
+                            if let Some(n) = std::str::from_utf8(&template[start..i])
+                                .ok()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                && let Some(m) = caps.get(n)
+                            {
+                                out.extend_from_slice(m.as_bytes());
+                            }
+                            i += 1; // skip '}'
+                        } else {
+                            // Malformed -- pass through literally.
+                            out.push(b'\\');
+                            out.push(b'g');
+                            out.push(b'{');
+                            out.extend_from_slice(&template[start..i]);
+                        }
+                    }
+                    b'g' if i + 1 < template.len() && template[i + 1].is_ascii_digit() => {
+                        // \gN multi-digit form
+                        i += 1; // skip 'g'
+                        let start = i;
+                        while i < template.len() && template[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if let Some(n) = std::str::from_utf8(&template[start..i])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            && let Some(m) = caps.get(n)
+                        {
+                            out.extend_from_slice(m.as_bytes());
+                        }
+                    }
+                    d @ b'1'..=b'9' => {
+                        // \N single-digit group reference
+                        let group = (d - b'0') as usize;
+                        if let Some(m) = caps.get(group) {
+                            out.extend_from_slice(m.as_bytes());
+                        }
+                        i += 1;
+                    }
+                    other => {
+                        // \X -> literal X (handles \\ -> \, \& -> &, etc.)
+                        out.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    // subject is unused in this path; suppress unused-variable warning
+    let _ = subject;
+    out
+}
+
+fn apply_return_type(bytes: Vec<u8>, rtype: ReturnType) -> Term {
+    match rtype {
+        ReturnType::Binary | ReturnType::IoData => Term::binary(bytes),
+        ReturnType::List => {
+            // Return as a charlist (list of codepoints).
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .rev()
+                .fold(Term::nil(), |acc, c| {
+                    Term(Repr::Cons(Box::new((Term::int(c as i64), acc))))
+                })
+        }
+    }
+}
+
+fn replace_inner(
+    subject: &Term,
+    re: &Term,
+    replacement: &Term,
+    options: &Term,
+) -> Result<Term, Exception> {
+    let subject_bytes = match term_to_bytes(subject) {
+        Some(b) => b,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let repl_bytes = match term_to_bytes(replacement) {
+        Some(b) => b,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let opts = match parse_replace_options(options) {
+        Some(o) => o,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Helper that performs the actual replacement given a compiled Regex.
+    let do_replace = |regex: &Regex| -> Vec<u8> {
+        if opts.global {
+            // Collect all match spans to avoid borrowing issues.
+            let matches: Vec<regex::bytes::Captures<'_>> =
+                regex.captures_iter(&subject_bytes).collect();
+            if matches.is_empty() {
+                return subject_bytes.clone();
+            }
+            let mut result = Vec::with_capacity(subject_bytes.len());
+            let mut pos = 0usize;
+            for caps in &matches {
+                let full = caps.get(0).unwrap();
+                result.extend_from_slice(&subject_bytes[pos..full.start()]);
+                result.extend_from_slice(&expand_replacement(&repl_bytes, &subject_bytes, caps));
+                pos = full.end();
+                // Advance past empty matches to avoid infinite loops.
+                if full.start() == full.end() && pos < subject_bytes.len() {
+                    result.push(subject_bytes[pos]);
+                    pos += 1;
+                }
+            }
+            result.extend_from_slice(&subject_bytes[pos..]);
+            result
+        } else {
+            match regex.captures(&subject_bytes) {
+                None => subject_bytes.clone(),
+                Some(caps) => {
+                    let full = caps.get(0).unwrap();
+                    let mut result = Vec::with_capacity(subject_bytes.len());
+                    result.extend_from_slice(&subject_bytes[..full.start()]);
+                    result.extend_from_slice(&expand_replacement(
+                        &repl_bytes,
+                        &subject_bytes,
+                        &caps,
+                    ));
+                    result.extend_from_slice(&subject_bytes[full.end()..]);
+                    result
+                }
+            }
+        }
+    };
+
+    let result_bytes: Vec<u8> = if let Some(bytes) = with_regex(re, do_replace) {
+        bytes
+    } else {
+        // Path B: raw pattern.
+        let pattern_str = match term_to_string(re) {
+            Some(s) => s,
+            None => return Err(Exception::badarg_no_interner()),
+        };
+        let regex = match Regex::new(&pattern_str) {
+            Ok(r) => r,
+            Err(_) => return Err(Exception::badarg_no_interner()),
+        };
+        do_replace(&regex)
+    };
+
+    Ok(apply_return_type(result_bytes, opts.return_type))
+}
+
+// ---------------------------------------------------------------------------
+// re:split/{2,3}
+// ---------------------------------------------------------------------------
+
+/// `re:split(Subject, RE) -> [binary()]`.
+///
+/// OTP stdlib/src/re.erl line 914.
+#[dreamvm_bif_macro::bif(module = "re", name = "split", arity = 2, cost = 10)]
+pub fn bif_re_split_2(subject: Term, re: Term) -> Result<Term, Exception> {
+    split_inner(&subject, &re, &Term::nil())
+}
+
+/// `re:split(Subject, RE, Options) -> SplitList`.
+///
+/// Options (OTP stdlib/src/re.erl `process_split_params`, lines 1454-1488):
+/// - `{return, binary | list | iodata}` -- element type (default: `iodata`).
+/// - `{parts, N | infinity}` -- maximum number of parts (default: unlimited).
+/// - `trim` -- strip empty trailing parts (equivalent to `{parts, 0}`).
+///
+/// OTP stdlib/src/re.erl line 1108.
+#[dreamvm_bif_macro::bif(module = "re", name = "split", arity = 3, cost = 10)]
+pub fn bif_re_split_3(subject: Term, re: Term, options: Term) -> Result<Term, Exception> {
+    split_inner(&subject, &re, &options)
+}
+
+/// Parts limit for `re:split`.
+#[derive(Debug, Clone, Copy)]
+enum PartsLimit {
+    /// Unlimited parts.
+    Unlimited,
+    /// At most N parts total (split into at most N-1 separators, final part is remainder).
+    Max(usize),
+}
+
+/// Options parsed from `re:split/3`'s Options list.
+#[derive(Debug)]
+struct SplitOptions {
+    return_type: ReturnType,
+    parts: PartsLimit,
+    trim: bool,
+}
+
+impl Default for SplitOptions {
+    fn default() -> Self {
+        Self {
+            return_type: ReturnType::Binary,
+            parts: PartsLimit::Unlimited,
+            trim: false,
+        }
+    }
+}
+
+fn parse_split_options(options: &Term) -> Option<SplitOptions> {
+    let mut out = SplitOptions::default();
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => return Some(out),
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "trim" => out.trim = true,
+                        // Compile-time options are forwarded to on-the-fly compile; skip.
+                        "unicode" | "caseless" | "multiline" | "dotall" | "extended"
+                        | "ungreedy" | "anchored" | "no_auto_capture" | "firstline"
+                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp" => {
+                        }
+                        _ => return None,
+                    },
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        if let Repr::Atom(a) = &elems[0].0 {
+                            match a.atom().as_str() {
+                                "return" => match &elems[1].0 {
+                                    Repr::Atom(ra) => match ra.atom().as_str() {
+                                        "binary" => out.return_type = ReturnType::Binary,
+                                        "list" => out.return_type = ReturnType::List,
+                                        "iodata" => out.return_type = ReturnType::IoData,
+                                        _ => return None,
+                                    },
+                                    _ => return None,
+                                },
+                                "parts" => match &elems[1].0 {
+                                    Repr::Atom(pa) if pa.atom().as_str() == "infinity" => {
+                                        out.parts = PartsLimit::Unlimited;
+                                    }
+                                    Repr::Int(0) => {
+                                        // {parts, 0} is equivalent to `trim`.
+                                        out.trim = true;
+                                        out.parts = PartsLimit::Unlimited;
+                                    }
+                                    Repr::Int(n) if *n >= 1 => {
+                                        out.parts = PartsLimit::Max(*n as usize);
+                                    }
+                                    _ => return None,
+                                },
+                                "newline" => {}
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                cur = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn bytes_to_term(bytes: &[u8], rtype: ReturnType) -> Term {
+    match rtype {
+        ReturnType::Binary | ReturnType::IoData => Term::binary(bytes.to_vec()),
+        ReturnType::List => String::from_utf8_lossy(bytes)
+            .chars()
+            .rev()
+            .fold(Term::nil(), |acc, c| {
+                Term(Repr::Cons(Box::new((Term::int(c as i64), acc))))
+            }),
+    }
+}
+
+fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
+    let subject_bytes = match term_to_bytes(subject) {
+        Some(b) => b,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let opts = match parse_split_options(options) {
+        Some(o) => o,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+
+    let do_split = |regex: &Regex| -> Vec<Vec<u8>> {
+        // Collect match spans (start, end) using find_iter.
+        // We then slice the subject between them.
+        //
+        // OTP stdlib/src/re.erl do_split logic (lines 1208-1233):
+        // - Walk matches in order.
+        // - Each match defines a separator: the text before it becomes a part.
+        // - If parts limit is reached, append the remainder as the last part.
+        let max_splits = match opts.parts {
+            PartsLimit::Unlimited => usize::MAX,
+            // N parts = N-1 splits; the Nth part is whatever remains.
+            PartsLimit::Max(n) => n.saturating_sub(1),
+        };
+
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut pos = 0usize;
+
+        for (split_count, m) in regex.find_iter(&subject_bytes).enumerate() {
+            if split_count >= max_splits {
+                break;
+            }
+            parts.push(subject_bytes[pos..m.start()].to_vec());
+            pos = m.end();
+            // Avoid infinite loop on zero-length matches.
+            if m.start() == m.end() && pos < subject_bytes.len() {
+                pos += 1;
+            }
+        }
+        // Remainder (or the whole subject if no matches).
+        parts.push(subject_bytes[pos..].to_vec());
+
+        if opts.trim {
+            // Drop trailing empty parts.
+            while parts.last().map(|p| p.is_empty()).unwrap_or(false) {
+                parts.pop();
+            }
+        }
+        parts
+    };
+
+    let parts: Vec<Vec<u8>> = if let Some(p) = with_regex(re, do_split) {
+        p
+    } else {
+        let pattern_str = match term_to_string(re) {
+            Some(s) => s,
+            None => return Err(Exception::badarg_no_interner()),
+        };
+        let regex = match Regex::new(&pattern_str) {
+            Ok(r) => r,
+            Err(_) => return Err(Exception::badarg_no_interner()),
+        };
+        do_split(&regex)
+    };
+
+    let list = parts
+        .into_iter()
+        .map(|chunk| bytes_to_term(&chunk, opts.return_type))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
+    Ok(list)
+}
+
+// ---------------------------------------------------------------------------
 // re:inspect/2 -- introspect compiled regex; needed by Elixir.Regex.
 // ---------------------------------------------------------------------------
 
@@ -1194,5 +1677,173 @@ mod tests {
             }
             _ => panic!("expected 2-tuple, got {:?}", r),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // re:replace/{3,4} tests
+    // -----------------------------------------------------------------------
+
+    /// Helper: extract the binary content from a binary Term.
+    fn bin_content(t: &Term) -> Vec<u8> {
+        match &t.0 {
+            Repr::Binary(b) => b.clone(),
+            _ => panic!("expected binary, got {:?}", t),
+        }
+    }
+
+    // Basic replace: first match only (no `global`).
+    // OTP stdlib/src/re.erl line 1286: replace(Subject, RE, Replacement).
+    #[test]
+    fn replace_basic_first_match_only() {
+        let r = bif_re_replace_3_inner(bin("aabbcc"), bin("b+"), bin("X")).unwrap();
+        assert_eq!(bin_content(&r), b"aaXcc");
+    }
+
+    // Replace with `global` replaces all matches.
+    // OTP stdlib/src/re.erl line 1383: replace(Subject, RE, Replacement, [global]).
+    #[test]
+    fn replace_global_replaces_all_matches() {
+        let opts = list(vec![
+            atom("global"),
+            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
+        ]);
+        let r = bif_re_replace_4_inner(bin("aabbcc"), bin("[bc]"), bin("X"), opts).unwrap();
+        assert_eq!(bin_content(&r), b"aaXXXX");
+    }
+
+    // Replace with backreference `\1` inserts capture group 1.
+    // OTP stdlib/src/re.erl precomp_repl lines 1510-1512: `\\N` -> group N.
+    #[test]
+    fn replace_backreference_group_1() {
+        // Pattern: `([a-z]+)` -- group 1 = the word.
+        // Replacement: `[\1]` -- wraps the word in brackets.
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_replace_4_inner(bin("hello"), bin("([a-z]+)"), bin(r"[\1]"), opts).unwrap();
+        assert_eq!(bin_content(&r), b"[hello]");
+    }
+
+    // Replace with `&` inserts the whole match.
+    // OTP stdlib/src/re.erl precomp_repl line 1513: `$&` -> group 0.
+    #[test]
+    fn replace_ampersand_whole_match() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_replace_4_inner(bin("abcd"), bin("c"), bin("[&]"), opts).unwrap();
+        // OTP docs example: re:replace("abcd","c","[&]",[{return,list}]) -> "ab[c]d"
+        assert_eq!(bin_content(&r), b"ab[c]d");
+    }
+
+    // Escaped `\&` is a literal `&`, not a backreference.
+    // OTP stdlib/src/re.erl precomp_repl line 1502: `\\X` where X < '1' -> literal X.
+    #[test]
+    fn replace_escaped_ampersand_is_literal() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_replace_4_inner(bin("abcd"), bin("c"), bin(r"[\&]"), opts).unwrap();
+        // OTP docs example: re:replace("abcd","c","[\\&]",[{return,list}]) -> "ab[&]d"
+        assert_eq!(bin_content(&r), b"ab[&]d");
+    }
+
+    // No match: subject returned unchanged.
+    #[test]
+    fn replace_no_match_returns_subject_unchanged() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_replace_4_inner(bin("hello"), bin("xyz"), bin("ZZZ"), opts).unwrap();
+        assert_eq!(bin_content(&r), b"hello");
+    }
+
+    // -----------------------------------------------------------------------
+    // re:split/{2,3} tests
+    // -----------------------------------------------------------------------
+
+    /// Collect a list Term into a Vec of byte strings.
+    fn collect_binaries(list_term: &Term) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cur = list_term.clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    match &head.0 {
+                        Repr::Binary(b) => out.push(b.clone()),
+                        _ => panic!("expected binary element, got {:?}", head),
+                    }
+                    cur = tail;
+                }
+                other => panic!("expected list, got {:?}", Term(other)),
+            }
+        }
+        out
+    }
+
+    // Basic split on a pattern.
+    // OTP stdlib/src/re.erl line 914: split(Subject, RE).
+    #[test]
+    fn split_basic_on_whitespace() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_split_3_inner(bin("foo bar baz"), bin(r"\s+"), opts).unwrap();
+        let parts = collect_binaries(&r);
+        assert_eq!(
+            parts,
+            vec![b"foo".to_vec(), b"bar".to_vec(), b"baz".to_vec()]
+        );
+    }
+
+    // Split with {parts, 2} produces at most 2 parts.
+    // OTP stdlib/src/re.erl process_split_params line 1460: {parts, N} -> limit N-1 splits.
+    #[test]
+    fn split_with_parts_limit() {
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
+            Term(Repr::Tuple(vec![atom("parts"), Term::int(2)])),
+        ]);
+        let r = bif_re_split_3_inner(bin("Erlang"), bin("[lg]"), opts).unwrap();
+        let parts = collect_binaries(&r);
+        // OTP docs: re:split("Erlang","[lg]",[{return,list},{parts,2}]) -> ["Er","ang"]
+        // First separator at 'l' (index 2): "Er" | "ang" (remainder). 2 parts total.
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], b"Er");
+        assert_eq!(parts[1], b"ang");
+    }
+
+    // Split with `trim` drops trailing empty strings.
+    // OTP stdlib/src/re.erl process_split_params line 1456: trim -> strip trailing empties.
+    #[test]
+    fn split_trim_removes_trailing_empties() {
+        // "a,,b,," split on "," gives ["a", "", "b", "", ""] without trim.
+        // With trim the trailing empties are dropped: ["a", "", "b"].
+        let opts_trim = list(vec![
+            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
+            atom("trim"),
+        ]);
+        let r = bif_re_split_3_inner(bin("a,,b,,"), bin(","), opts_trim).unwrap();
+        let parts = collect_binaries(&r);
+        assert_eq!(parts, vec![b"a".to_vec(), b"".to_vec(), b"b".to_vec()]);
+    }
+
+    // Split with no matches returns the whole subject as a single part.
+    #[test]
+    fn split_no_match_returns_whole_subject() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom("return"),
+            atom("binary"),
+        ]))]);
+        let r = bif_re_split_3_inner(bin("hello"), bin("xyz"), opts).unwrap();
+        let parts = collect_binaries(&r);
+        assert_eq!(parts, vec![b"hello".to_vec()]);
     }
 }

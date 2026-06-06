@@ -454,24 +454,23 @@ mod tests {
 
         // Inspect the receiver's mailbox_tokens queue.
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
-        assert_eq!(
-            recv_proc.mailbox.len(),
-            1,
-            "receiver must have one message"
-        );
+        assert_eq!(recv_proc.mailbox.len(), 1, "receiver must have one message");
         let token = recv_proc
             .mailbox_tokens
             .front()
             .cloned()
             .flatten()
             .expect("token must be Some");
-        assert_eq!(
-            token.label, 42,
-            "embedded token must carry sender's label"
-        );
+        assert_eq!(token.label, 42, "embedded token must carry sender's label");
         // OTP: serial_prev = old serial_curr (0), serial_curr = 1 (incremented).
-        assert_eq!(token.serial_prev, 0, "serial_prev must be 0 (pre-send value)");
-        assert_eq!(token.serial_curr, 1, "serial_curr must be 1 after first send");
+        assert_eq!(
+            token.serial_prev, 0,
+            "serial_prev must be 0 (pre-send value)"
+        );
+        assert_eq!(
+            token.serial_curr, 1,
+            "serial_curr must be 1 after first send"
+        );
     }
 
     #[test]
@@ -606,12 +605,12 @@ mod tests {
             .cloned()
             .flatten()
             .expect("C has token");
-        assert_eq!(
-            c_tok.label, 99,
-            "token label propagates through the chain"
-        );
+        assert_eq!(c_tok.label, 99, "token label propagates through the chain");
         assert_eq!(c_tok.serial_curr, 2, "C's message has serial=2");
-        assert_eq!(c_tok.serial_prev, 1, "C's message serial_prev=1 (B's pre-send)");
+        assert_eq!(
+            c_tok.serial_prev, 1,
+            "C's message serial_prev=1 (B's pre-send)"
+        );
     }
 
     #[test]
