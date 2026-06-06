@@ -532,9 +532,13 @@ exists, these need wiring):
   OTP `net_kernel`. Used by `net_adm:disconnect_node/1` + cluster
   scripts.
 - **`global` module** auto-loads and runs through interp unchanged.
-  Remaining blockers for full single-node smoke: (a) logger ETS not
-  initialized in isolated harness -- `proc_lib:crash_report` crashes
-  before a real init/1 error can propagate; (b) Chain A AC proper
+  Remaining blockers for full single-node smoke: (a) CLOSED -- logger
+  ETS pre-seeded via `Scheduler::init_otp_logger_ets()` in isolated
+  harnesses; `proc_lib:crash_report` -> `logger_config:get/2` no
+  longer raises `badarg`; two regression tests in
+  `dreamvm-sched/tests/logger_ets_harness.rs` pin the contract
+  (OTP source: `kernel/src/logger_internal.hrl` `?LOGGER_TABLE =
+  logger`, `?PRIMARY_KEY = '$primary_config$'`); (b) Chain A AC proper
   boot needed for auto-start through kernel supervisor. Multi-node
   gaps: `erlang:monitor_node/3` `[allow_passive_connect]` absent,
   and `erlang:system_info(creation)` missing from `system_info_value`
