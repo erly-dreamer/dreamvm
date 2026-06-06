@@ -4822,6 +4822,7 @@ dependencies = [
  "dreamvm-persistent-term",
  "erly-beam-format",
  "sha2",
+ "tempfile",
  "toml 0.8.23",
 ]
 

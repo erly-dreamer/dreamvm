@@ -61,6 +61,14 @@
 //! - `verify-fixtures`    -- verify that every committed `.erl` source matches
 //!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
 //!   Reports mismatches (source edited without re-running gen-fixtures).
+//! - `check-fixture-provenance` -- for every `.beam` in the fixture directories,
+//!   assert a provenance entry exists and the `.erl` source SHA-256 matches the
+//!   recorded hash. Beam-centric complement to `verify-fixtures` (which is
+//!   provenance-centric). Wired into `just gate`.
+//! - `refresh-fixture-provenance` -- recompute the SHA-256 of every `.erl`
+//!   source and update `.provenance.toml` without recompiling any `.beam`.
+//!   OTP toolchain not required. Use after adding a pre-compiled fixture or
+//!   when the OTP toolchain is unavailable.
 //! - `check-bif-duplicates` -- walk the inventory-collected BIFs and the
 //!   static `PROCESS_BIF_REGISTRY`, assert each `(module, name, arity)` triple
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
@@ -111,6 +119,12 @@ fn main() {
         Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
+        Some("check-fixture-provenance") => {
+            exit_on_err(fixtures::cmd_check_fixture_provenance())
+        }
+        Some("refresh-fixture-provenance") => {
+            exit_on_err(fixtures::cmd_refresh_fixture_provenance())
+        }
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-counters-oracle") => exit_on_err(oracle::gen_counters_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
@@ -221,6 +235,14 @@ fn usage() {
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
         "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"
+    );
+    eprintln!(
+        "  check-fixture-provenance  beam-centric provenance check: each .beam must have a \
+         provenance entry and its .erl source hash must match; wired into `just gate`"
+    );
+    eprintln!(
+        "  refresh-fixture-provenance  update .provenance.toml source hashes without \
+         recompiling (no OTP toolchain needed)"
     );
     eprintln!(
         "  install              produce the OTP-compatible DREAM install tree under \

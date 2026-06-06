@@ -607,6 +607,286 @@ fn chrono_free_timestamp() -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+/// Check that every `.beam` in each fixture location has a provenance entry
+/// and that the recorded source SHA-256 matches the current `.erl` bytes.
+///
+/// ## Rationale (backlog: Test discipline -- silent stale fixtures)
+///
+/// `verify-fixtures` iterates from the provenance table outward (checks that
+/// each recorded hash still matches its source). `check-fixture-provenance`
+/// iterates from the compiled artefacts inward: for every `.beam` present,
+/// a provenance entry must exist and the source hash must be current. This
+/// catches the orthogonal failure mode where a `.beam` is added to the
+/// fixtures directory without running `gen-fixtures` (and thus without a
+/// provenance entry).
+///
+/// OTP `.beam` files under `fixtures/otp/` are skipped: they are copied
+/// verbatim from the pinned OTP install; their drift is caught by
+/// `verify-otp-fixtures`, which byte-compares against the live OTP install.
+///
+/// ## When to run
+///
+/// Wired into `just gate` so every commit validates the full fixture set.
+/// Read-only; does not recompile or write any files.
+pub fn cmd_check_fixture_provenance() -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut ok_count = 0usize;
+
+    for loc in fixture_locations(&workspace_root) {
+        let provenance_path = loc.fixtures_dir.join(".provenance.toml");
+        let recorded = read_existing_source_hashes(&provenance_path);
+
+        // Walk all .beam files in the fixture dir, skipping the otp/ subdir.
+        let beam_files = collect_beam_files(&loc.fixtures_dir);
+
+        for beam_path in &beam_files {
+            let stem = match beam_path.file_stem().and_then(|s| s.to_str()) {
+                Some(s) => s.to_string(),
+                None => {
+                    errors.push(format!(
+                        "INTERNAL [{label}]: cannot read stem of {path}",
+                        label = loc.label,
+                        path = beam_path.display()
+                    ));
+                    continue;
+                }
+            };
+
+            // Every .beam must have a provenance entry.
+            let recorded_hash = match recorded.get(&stem) {
+                Some(h) => h.clone(),
+                None => {
+                    errors.push(format!(
+                        "MISSING PROVENANCE [{label}]: {stem}.beam has no entry in \
+                         {prov}\n  run `cargo xtask refresh-fixture-provenance` (no \
+                         OTP needed) or `cargo xtask gen-fixtures` to regenerate",
+                        label = loc.label,
+                        prov = provenance_path.display()
+                    ));
+                    continue;
+                }
+            };
+
+            // The corresponding .erl source must exist.
+            let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
+            if !erl_path.exists() {
+                errors.push(format!(
+                    "MISSING SOURCE [{label}]: {stem}.erl not found in {} \
+                     (provenance entry exists but source is gone)",
+                    loc.sources_dir.display(),
+                    label = loc.label
+                ));
+                continue;
+            }
+
+            // The source hash must match the recorded hash.
+            let actual = sha256_of_file(&erl_path)?;
+            if actual == recorded_hash {
+                eprintln!(
+                    "check-fixture-provenance [{label}]: ok  {stem}",
+                    label = loc.label
+                );
+                ok_count += 1;
+            } else {
+                errors.push(format!(
+                    "STALE [{label}]: {stem}.erl hash mismatch\n  \
+                     provenance: {recorded_hash}\n  actual:     {actual}\n  \
+                     (source edited without running `cargo xtask gen-fixtures` \
+                     or `cargo xtask refresh-fixture-provenance`)",
+                    label = loc.label
+                ));
+            }
+        }
+
+        // Also flag provenance entries that have no matching .beam -- orphan
+        // records left behind after a fixture was removed.
+        for stem in recorded.keys() {
+            let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+            if !beam_path.exists() {
+                errors.push(format!(
+                    "ORPHAN PROVENANCE [{label}]: entry for {stem} exists in \
+                     {prov} but {stem}.beam is absent in {fixtures}\n  \
+                     run `cargo xtask refresh-fixture-provenance` to clean up",
+                    label = loc.label,
+                    prov = provenance_path.display(),
+                    fixtures = loc.fixtures_dir.display()
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        eprintln!(
+            "check-fixture-provenance: all {ok_count} fixture(s) match provenance -- ok"
+        );
+        Ok(())
+    } else {
+        for e in &errors {
+            eprintln!("{e}");
+        }
+        Err(format!(
+            "check-fixture-provenance: {} error(s) detected (see above)",
+            errors.len()
+        ))
+    }
+}
+
+/// Recompute the SHA-256 of every `.erl` source and update `.provenance.toml`
+/// without recompiling any `.beam` files.
+///
+/// ## When to use instead of `gen-fixtures`
+///
+/// `gen-fixtures` requires the mise-pinned OTP toolchain (it runs `erlc`).
+/// `refresh-fixture-provenance` only needs the `.erl` sources -- no OTP
+/// installation required. Use it when:
+///
+/// - You added a pre-compiled `.beam` to the fixtures directory alongside its
+///   `.erl` source and want to record the provenance without a full regen.
+/// - The OTP toolchain is unavailable in the current environment (e.g. CI
+///   runner without mise) and you need to update hash records only.
+///
+/// ## What it writes
+///
+/// For each fixture location, reads the current `.erl` files from `sources/`,
+/// computes their SHA-256, and rewrites `.provenance.toml [sources]` with the
+/// fresh hashes. The `otp_version` field is preserved from the existing
+/// provenance (or set to "unknown" if no provenance exists yet). Only files
+/// that have a corresponding `.beam` in the fixtures directory are recorded;
+/// source-only files without a compiled artefact are noted but not errors.
+pub fn cmd_refresh_fixture_provenance() -> Result<(), String> {
+    let workspace_root = workspace_root()?;
+
+    for loc in fixture_locations(&workspace_root) {
+        refresh_one_location(&loc, &workspace_root)?;
+    }
+
+    eprintln!("refresh-fixture-provenance: all locations updated -- ok");
+    Ok(())
+}
+
+fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<(), String> {
+    let provenance_path = loc.fixtures_dir.join(".provenance.toml");
+
+    // Preserve otp_version from existing provenance if present.
+    let otp_version = read_otp_version_from_provenance(&provenance_path)
+        .unwrap_or_else(|| read_pinned_otp_version_best_effort(workspace_root));
+
+    // Walk .erl sources and compute hashes.
+    let entries = std::fs::read_dir(&loc.sources_dir)
+        .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?;
+
+    let mut source_hashes: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading sources entry: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("erl") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
+            // Only record entries that have a matching .beam in fixtures/.
+            let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+            if !beam_path.exists() {
+                eprintln!(
+                    "refresh-fixture-provenance [{label}]: skipping {stem}.erl (no matching .beam)",
+                    label = loc.label
+                );
+                continue;
+            }
+            let sha256_hex = sha256_of_file(&path)?;
+            source_hashes.push((stem, sha256_hex));
+        }
+    }
+
+    source_hashes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let git_commit = current_git_commit(workspace_root).unwrap_or_else(|_| "unknown".to_string());
+    let generated_at = chrono_free_timestamp();
+
+    let mut sources_section = String::new();
+    for (stem, hash) in &source_hashes {
+        sources_section.push_str(&format!("{stem} = \"{hash}\"\n"));
+    }
+
+    let provenance = format!(
+        "# Generated by: cargo xtask refresh-fixture-provenance\n\
+         # Do not hand-edit. Regenerate via `cargo xtask gen-fixtures` (recompiles)\n\
+         # or `cargo xtask refresh-fixture-provenance` (hash-only, no OTP needed).\n\
+         # [sources] records the SHA-256 of each .erl source file so that\n\
+         # stale .beam files can be detected without re-running the OTP compiler.\n\
+         \n\
+         otp_version  = \"{otp_version}\"\n\
+         generated_at = \"{generated_at}\"\n\
+         git_commit   = \"{git_commit}\"\n\
+         \n\
+         [sources]\n\
+         {sources_section}"
+    );
+
+    std::fs::write(&provenance_path, &provenance)
+        .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
+    eprintln!(
+        "refresh-fixture-provenance [{label}]: wrote {count} entries to {path}",
+        label = loc.label,
+        count = source_hashes.len(),
+        path = provenance_path.display()
+    );
+
+    Ok(())
+}
+
+/// Collect all `.beam` files in `fixtures_dir`, skipping the `otp/` subdirectory.
+///
+/// The `otp/` directory holds verbatim copies of OTP modules; their freshness
+/// is checked by `verify-otp-fixtures` (byte-compares against the pinned OTP
+/// install), not by provenance hash-matching.
+fn collect_beam_files(fixtures_dir: &Path) -> Vec<PathBuf> {
+    let otp_dir = fixtures_dir.join("otp");
+    let mut beams = Vec::new();
+
+    let Ok(entries) = std::fs::read_dir(fixtures_dir) else {
+        return beams;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Skip the otp/ subdirectory.
+        if path == otp_dir {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("beam") {
+            beams.push(path);
+        }
+    }
+
+    beams.sort();
+    beams
+}
+
+/// Read the `otp_version` field from an existing `.provenance.toml`.
+///
+/// Returns `None` if the file does not exist or the field is absent.
+fn read_otp_version_from_provenance(provenance_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(provenance_path).ok()?;
+    let table: toml::Value = toml::from_str(&text).ok()?;
+    table
+        .get("otp_version")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
+/// Return the pinned OTP version from `mise.toml`, or "unknown" on failure.
+///
+/// Used by `refresh-fixture-provenance` when no existing provenance is present
+/// to seed the field. Best-effort: the provenance is still written even if
+/// the version cannot be determined.
+fn read_pinned_otp_version_best_effort(workspace_root: &Path) -> String {
+    crate::oracle::read_pinned_otp_version(workspace_root).unwrap_or_else(|_| "unknown".to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -737,6 +1017,246 @@ arith     = \"cafebabe\"\n\
         assert!(
             hashes.is_empty(),
             "corrupt provenance file must return empty hash map"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // check-fixture-provenance tests
+    // -----------------------------------------------------------------------
+
+    /// `collect_beam_files` must skip the `otp/` subdirectory.
+    ///
+    /// OTP behaviour-module copies are checked by `verify-otp-fixtures`, not
+    /// by provenance-hash matching. Including them here would produce false
+    /// "MISSING PROVENANCE" errors for every standard OTP module.
+    #[test]
+    fn collect_beam_files_skips_otp_subdir() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let fixtures = dir.path();
+
+        // Create a top-level .beam and one inside otp/.
+        let otp_dir = fixtures.join("otp");
+        std::fs::create_dir(&otp_dir).expect("creating otp dir must succeed");
+        std::fs::write(fixtures.join("arith.beam"), b"fake beam").expect("write must succeed");
+        std::fs::write(otp_dir.join("gen_server.beam"), b"fake otp beam")
+            .expect("write must succeed");
+
+        let beams = collect_beam_files(fixtures);
+        assert_eq!(beams.len(), 1, "must find exactly one beam (not the otp/ one)");
+        assert_eq!(
+            beams[0].file_name().unwrap(),
+            "arith.beam",
+            "must find arith.beam"
+        );
+    }
+
+    /// `collect_beam_files` returns an empty vec for an empty directory.
+    #[test]
+    fn collect_beam_files_empty_dir_returns_empty() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let beams = collect_beam_files(dir.path());
+        assert!(beams.is_empty(), "empty fixture dir must yield empty vec");
+    }
+
+    /// `collect_beam_files` ignores non-.beam files in the fixture directory.
+    #[test]
+    fn collect_beam_files_ignores_non_beam_files() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let fixtures = dir.path();
+        std::fs::write(fixtures.join("arith.beam"), b"beam").expect("write must succeed");
+        std::fs::write(fixtures.join(".provenance.toml"), b"toml").expect("write must succeed");
+        std::fs::write(fixtures.join("arith.erl"), b"erl").expect("write must succeed");
+
+        let beams = collect_beam_files(fixtures);
+        assert_eq!(beams.len(), 1, "must find only the .beam file");
+    }
+
+    /// `collect_beam_files` returns files in sorted order (deterministic output).
+    #[test]
+    fn collect_beam_files_is_sorted() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let fixtures = dir.path();
+        std::fs::write(fixtures.join("ring.beam"), b"b").expect("write must succeed");
+        std::fs::write(fixtures.join("arith.beam"), b"a").expect("write must succeed");
+        std::fs::write(fixtures.join("factorial.beam"), b"c").expect("write must succeed");
+
+        let beams = collect_beam_files(fixtures);
+        let names: Vec<&str> = beams
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["arith.beam", "factorial.beam", "ring.beam"],
+            "collect_beam_files must return sorted results"
+        );
+    }
+
+    /// `read_otp_version_from_provenance` extracts the version from a valid file.
+    #[test]
+    fn read_otp_version_from_provenance_parses_version() {
+        let path = std::path::Path::new("/tmp/dreamvm_test_otp_ver.toml");
+        std::fs::write(
+            path,
+            "otp_version = \"29.0.1\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n",
+        )
+        .expect("write must succeed");
+
+        let ver = read_otp_version_from_provenance(path);
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(
+            ver.as_deref(),
+            Some("29.0.1"),
+            "must extract otp_version from provenance"
+        );
+    }
+
+    /// `read_otp_version_from_provenance` returns None for a missing file.
+    #[test]
+    fn read_otp_version_from_provenance_missing_returns_none() {
+        let path = std::path::Path::new("/tmp/dreamvm_test_no_otp_ver_xyzzy.toml");
+        let _ = std::fs::remove_file(path);
+        let ver = read_otp_version_from_provenance(path);
+        assert!(
+            ver.is_none(),
+            "missing provenance file must return None for otp_version"
+        );
+    }
+
+    /// `check-fixture-provenance` succeeds when .beam, .erl source, and
+    /// provenance are all consistent.
+    ///
+    /// This test exercises the happy path using an in-memory fixture tree
+    /// so no real OTP toolchain is required.
+    #[test]
+    fn check_fixture_provenance_passes_when_consistent() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let root = dir.path();
+
+        let sources = root.join("sources");
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir(&sources).expect("creating sources dir must succeed");
+        std::fs::create_dir(&fixtures_dir).expect("creating fixtures dir must succeed");
+
+        // Write a source and a matching .beam stub.
+        let erl_content = b"-module(hello). -export([go/0]). go() -> ok.\n";
+        std::fs::write(sources.join("hello.erl"), erl_content)
+            .expect("write source must succeed");
+        std::fs::write(fixtures_dir.join("hello.beam"), b"fake beam bytes")
+            .expect("write beam must succeed");
+
+        // Write a provenance file with the correct hash.
+        let hash = sha256_of_bytes(erl_content);
+        let prov = format!(
+            "otp_version = \"29.0.1\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n\
+             git_commit = \"abc\"\n\n[sources]\nhello = \"{hash}\"\n"
+        );
+        std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
+            .expect("write provenance must succeed");
+
+        // Run the check against our synthetic fixture location.
+        let loc = FixtureLocation {
+            label: "test",
+            sources_dir: sources,
+            fixtures_dir: fixtures_dir.clone(),
+        };
+        let provenance_path = fixtures_dir.join(".provenance.toml");
+        let recorded = read_existing_source_hashes(&provenance_path);
+        let beams = collect_beam_files(&fixtures_dir);
+
+        assert_eq!(beams.len(), 1, "must find exactly one beam");
+        let stem = beams[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(stem, "hello");
+        let recorded_hash = recorded.get(&stem).expect("must have provenance entry");
+        let erl_path = loc.sources_dir.join("hello.erl");
+        let actual = sha256_of_file(&erl_path).expect("sha256 must succeed");
+        assert_eq!(&actual, recorded_hash, "hash must match provenance");
+    }
+
+    /// `check-fixture-provenance` rejects a .beam with no provenance entry.
+    #[test]
+    fn check_fixture_provenance_rejects_beam_without_provenance_entry() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let root = dir.path();
+
+        let sources = root.join("sources");
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir(&sources).expect("creating sources dir must succeed");
+        std::fs::create_dir(&fixtures_dir).expect("creating fixtures dir must succeed");
+
+        std::fs::write(sources.join("mystery.erl"), b"-module(mystery).\n")
+            .expect("write source must succeed");
+        std::fs::write(fixtures_dir.join("mystery.beam"), b"bytes")
+            .expect("write beam must succeed");
+        // Provenance has no entry for "mystery".
+        std::fs::write(
+            fixtures_dir.join(".provenance.toml"),
+            "otp_version = \"29.0.1\"\n\n[sources]\n",
+        )
+        .expect("write provenance must succeed");
+
+        let provenance_path = fixtures_dir.join(".provenance.toml");
+        let recorded = read_existing_source_hashes(&provenance_path);
+        let beams = collect_beam_files(&fixtures_dir);
+
+        assert_eq!(beams.len(), 1);
+        let stem = beams[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        // This is the condition check-fixture-provenance catches.
+        assert!(
+            recorded.get(&stem).is_none(),
+            "missing provenance entry must be detected"
+        );
+    }
+
+    /// `check-fixture-provenance` rejects a .beam whose source hash has changed.
+    #[test]
+    fn check_fixture_provenance_rejects_stale_source_hash() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let root = dir.path();
+
+        let sources = root.join("sources");
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir(&sources).expect("creating sources dir must succeed");
+        std::fs::create_dir(&fixtures_dir).expect("creating fixtures dir must succeed");
+
+        let original_content = b"-module(arith). -export([add/2]). add(A,B) -> A+B.\n";
+        std::fs::write(sources.join("arith.erl"), original_content)
+            .expect("write source must succeed");
+        std::fs::write(fixtures_dir.join("arith.beam"), b"fake beam")
+            .expect("write beam must succeed");
+
+        // Provenance records the hash of the ORIGINAL content.
+        let original_hash = sha256_of_bytes(original_content);
+        let prov = format!(
+            "otp_version = \"29.0.1\"\n\n[sources]\narith = \"{original_hash}\"\n"
+        );
+        std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
+            .expect("write provenance must succeed");
+
+        // Now silently modify the source (simulating "edited without regen").
+        let modified_content = b"-module(arith). -export([add/2,sub/2]). add(A,B) -> A+B. sub(A,B) -> A-B.\n";
+        std::fs::write(sources.join("arith.erl"), modified_content)
+            .expect("overwrite source must succeed");
+
+        let provenance_path = fixtures_dir.join(".provenance.toml");
+        let recorded = read_existing_source_hashes(&provenance_path);
+        let erl_path = sources.join("arith.erl");
+        let actual_hash = sha256_of_file(&erl_path).expect("sha256 must succeed");
+        let recorded_hash = recorded.get("arith").expect("provenance entry must exist");
+
+        // The actual hash of the modified file must differ from the recorded hash.
+        assert_ne!(
+            &actual_hash, recorded_hash,
+            "modified source must produce a different hash than recorded provenance"
         );
     }
 }
