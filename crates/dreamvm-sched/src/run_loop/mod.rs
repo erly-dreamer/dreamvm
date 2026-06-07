@@ -623,6 +623,37 @@ impl Scheduler {
                     .unwrap_or(0);
                 (tracer, heap_before)
             };
+
+            // OTP: `trace_gc(p, am_gc_minor_start, ...)` fires BEFORE the GC
+            // sweep (erl_trace.c:1439).  DREAM emits `gc_minor_start` here,
+            // before the proc borrow block that runs `gc_minor`, so tracer
+            // processes observe the correct causal ordering: start arrives
+            // before the GC pause, end arrives after.
+            //
+            // `will_gc` is true when GC is guaranteed to run: either the roots
+            // vector is non-empty (they are pushed into young-gen before the
+            // `should_gc` check, making young_len > 0), or `gc_requested` is
+            // set (explicit `erlang:garbage_collect/0` BIF).  If both are false
+            // then `should_gc = false` inside the borrow and no GC runs.
+            let will_gc = {
+                let gc_requested = self
+                    .table
+                    .get(&erl_pid)
+                    .map(|p| p.flags.gc_requested)
+                    .unwrap_or(false);
+                !roots.is_empty() || gc_requested
+            };
+            if will_gc && let Some(tracer_pid) = &gc_tracer {
+                use dreamvm_bif_erlang::trace::emit_gc_event;
+                emit_gc_event(
+                    &mut self.table,
+                    &erl_pid,
+                    tracer_pid,
+                    "gc_minor_start",
+                    heap_before_gc,
+                );
+            }
+
             // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
             // path can read it after the borrow releases.
             let did_gc_cell = std::cell::Cell::new(false);
@@ -795,10 +826,13 @@ impl Scheduler {
                 }
             }
 
-            // Chain B: emit gc_minor_start / gc_minor_end trace events now that
-            // the `proc` borrow is released and we can call `table.send()`.
-            // OTP: `trace_gc(p, am_gc_minor_start, ...)` / `am_gc_minor_end` in
-            // erl_trace.c:1439.  Emitted as a gc_start/gc_end pair.
+            // Chain B: emit gc_minor_end now that the proc borrow is released
+            // and we can call `table.send()`.
+            //
+            // OTP: `trace_gc(p, am_gc_minor_end, ...)` fires AFTER the GC
+            // sweep (erl_trace.c:1439).  `gc_minor_start` was already emitted
+            // BEFORE the proc borrow block above, so tracer processes see the
+            // correct causal ordering: start before the pause, end after.
             if did_gc_cell.get()
                 && let Some(tracer_pid) = &gc_tracer
             {
@@ -808,13 +842,6 @@ impl Scheduler {
                     .get(&erl_pid)
                     .map(|p| p.heap.young_len())
                     .unwrap_or(0);
-                emit_gc_event(
-                    &mut self.table,
-                    &erl_pid,
-                    tracer_pid,
-                    "gc_minor_start",
-                    heap_before_gc,
-                );
                 emit_gc_event(
                     &mut self.table,
                     &erl_pid,

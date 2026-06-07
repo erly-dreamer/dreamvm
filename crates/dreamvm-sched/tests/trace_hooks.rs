@@ -501,6 +501,96 @@ fn gc_trace_event_emitted() {
     }
 }
 
+/// F5 fix: `gc_minor_start` must arrive in the tracer mailbox BEFORE
+/// `gc_minor_end` -- i.e. start is emitted before `gc_minor` runs, end after.
+///
+/// OTP authority: `erl_trace.c:1439` -- `trace_gc(p, am_gc_minor_start, ...)`
+/// precedes the GC call; `am_gc_minor_end` follows it.
+///
+/// Strategy: spawn a raw (never-scheduled) tracer process whose mailbox
+/// accumulates messages without consuming them, enable TRACE_GC on the target,
+/// run `do_gc/0`, then inspect the tracer mailbox directly. The first message
+/// must be `gc_minor_start` and the second `gc_minor_end`.
+#[test]
+fn gc_trace_start_emitted_before_end() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    // Raw process: never scheduled, accumulates messages in its mailbox.
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: do_gc_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Enable TRACE_GC on the target, pointing at our raw tracer.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("target exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_GC;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+
+    // Drive until the target exits. The tracer is never scheduled -- its
+    // mailbox accumulates all gc_minor_start + gc_minor_end messages.
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == target_pid => break,
+            RunResult::Exception(pid, err) if pid == target_pid => {
+                panic!("target raised exception: {err:?}");
+            }
+            _ => {}
+        }
+    }
+
+    // Inspect the raw tracer mailbox.
+    let messages = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .mailbox
+        .peek_all();
+
+    // Must have received at least gc_minor_start + gc_minor_end.
+    assert!(
+        messages.len() >= 2,
+        "expected at least 2 GC trace messages, got {}",
+        messages.len()
+    );
+
+    // Extract the tag atom from a `{trace, Pid, Tag, Info}` tuple.
+    fn tag(msg: &Term) -> String {
+        if let Repr::Tuple(elems) = &msg.0
+            && let Repr::Atom(a) = &elems[2].0
+        {
+            return a.atom().as_str().to_string();
+        }
+        panic!("expected trace tuple, got {msg:?}");
+    }
+
+    // First message must be gc_minor_start, second gc_minor_end.
+    // (Additional pairs may follow if the target triggers GC more than once.)
+    assert_eq!(
+        tag(&messages[0]),
+        "gc_minor_start",
+        "first GC trace event must be gc_minor_start; got '{}'",
+        tag(&messages[0])
+    );
+    assert_eq!(
+        tag(&messages[1]),
+        "gc_minor_end",
+        "second GC trace event must be gc_minor_end; got '{}'",
+        tag(&messages[1])
+    );
+}
+
 // ---------------------------------------------------------------------------
 // return_to trace: TRACE_RETURN_TO
 // ---------------------------------------------------------------------------
