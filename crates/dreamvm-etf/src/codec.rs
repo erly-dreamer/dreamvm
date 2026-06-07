@@ -1,7 +1,7 @@
 //! The `term_to_binary` / `binary_to_term` external-format codec.
 //!
 //! These wrap the [`crate::conv`] conversion with erly-etf's
-//! `encode_with_prefix` / `decode_with_prefix`, producing and consuming the
+//! `encode_with_prefix` / `decode_term`, producing and consuming the
 //! 131-version-prefixed external term format that OTP's
 //! `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2` use.
 //!
