@@ -630,18 +630,20 @@ impl Scheduler {
             // processes observe the correct causal ordering: start arrives
             // before the GC pause, end arrives after.
             //
-            // `will_gc` is true when GC is guaranteed to run: either the roots
-            // vector is non-empty (they are pushed into young-gen before the
-            // `should_gc` check, making young_len > 0), or `gc_requested` is
-            // set (explicit `erlang:garbage_collect/0` BIF).  If both are false
-            // then `should_gc = false` inside the borrow and no GC runs.
+            // `will_gc` is true when GC is guaranteed to run: any of
+            //   1. roots is non-empty (will be pushed into young-gen below),
+            //   2. gc_requested is set (explicit `erlang:garbage_collect/0`),
+            //   3. young-gen already has content from a prior slot.
+            // v8 F1: case (3) was missed by the prior predicate. A `test_heap`
+            // with `live=0` from the OTP compiler produces empty roots; if
+            // young_len > 0 from a previous slot, GC still runs inside the
+            // borrow and would have emitted `gc_minor_end` without a matching
+            // `gc_minor_start` if we only checked (1) and (2).
             let will_gc = {
-                let gc_requested = self
-                    .table
-                    .get(&erl_pid)
-                    .map(|p| p.flags.gc_requested)
-                    .unwrap_or(false);
-                !roots.is_empty() || gc_requested
+                let snap = self.table.get(&erl_pid);
+                let gc_requested = snap.as_ref().map(|p| p.flags.gc_requested).unwrap_or(false);
+                let young_nonempty = snap.map(|p| p.heap.young_len() > 0).unwrap_or(false);
+                !roots.is_empty() || gc_requested || young_nonempty
             };
             if will_gc && let Some(tracer_pid) = &gc_tracer {
                 use dreamvm_bif_erlang::trace::emit_gc_event;
