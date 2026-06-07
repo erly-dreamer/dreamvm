@@ -65,6 +65,11 @@ pub fn lower(
             entry,
         });
 
+        // Record where this function's lowered instructions begin so the
+        // `-nifs([...])` BIF-intercept rewrite below can locate the
+        // `NifStart` marker without re-scanning the whole module.
+        let func_start = instructions.len();
+
         // Lower each instruction in this function body.
         // `lower_instruction` may emit 0, 1, or 2 IR instructions for a
         // single bytecode instruction (e.g. call_last emits Deallocate +
@@ -80,6 +85,41 @@ pub fn lower(
                     label_offsets.insert(Label(*n), i);
                 }
             }
+        }
+
+        // `-nifs([...])` BIF-intercept rewrite.
+        //
+        // A function declared in a `-nifs([...])` attribute starts with the
+        // `nif_start` opcode and its body is the compiler-emitted stub
+        // `erlang:nif_error(undef)`. Cross-module `call_ext` already
+        // intercepts at the BIF level (see `op_call_ext`), but an
+        // intra-module local call (`call`/`call_only`) jumps directly to
+        // the function entry, hits the `NifStart` no-op, and runs the
+        // stub -- raising `undef` for a function DREAM actually provides
+        // natively. Concrete trigger: `prim_tty:init/1` calls local
+        // `tty_create(...)` (line 220 of `lib/kernel/src/prim_tty.erl`);
+        // without this rewrite the shell boot crashes at `proc_lib:
+        // init_fail/3` from `user_drv`'s catch arm.
+        //
+        // Fix: when the function body's first instruction is `NifStart`
+        // and the `(module, function, arity)` triple resolves to a
+        // registered BIF, replace `NifStart` with
+        // `NifStartBifIntercept { bif, arity }`. The dispatcher then
+        // reads the args from x_regs, dispatches the BIF, and
+        // tail-returns -- exactly the shape `call_ext` would have taken
+        // had this been a cross-module call.
+        //
+        // If no native BIF is registered for the MFA, the stub runs and
+        // surfaces `undef` -- matching the C BEAM behaviour for a
+        // `-nifs([...])` function whose NIF failed to load.
+        if let Some(first_idx) = first_body_instruction_index(&instructions, func_start)
+            && matches!(instructions[first_idx], Instruction::NifStart)
+            && let Some(bif_ref) = bif_resolver.resolve_bif(&module.name, &func.name, func.arity)
+        {
+            instructions[first_idx] = Instruction::NifStartBifIntercept {
+                bif: bif_ref,
+                arity: func.arity,
+            };
         }
     }
 
@@ -213,6 +253,34 @@ fn check_label_refs(
         }
     }
     Ok(())
+}
+
+/// Locate the index of the first "real" instruction in a function body,
+/// skipping the [`Instruction::Label`], [`Instruction::Line`], and
+/// [`Instruction::FuncInfo`] prologue that the OTP compiler emits before
+/// the first executable opcode.
+///
+/// `func_start` is the index in `instructions` where the function's lowered
+/// stream begins. Returns `None` when the function has no body instructions
+/// (an empty function never appears in valid `.beam` output but the check is
+/// defensive).
+///
+/// Used by the `-nifs([...])` BIF-intercept rewrite to find the `NifStart`
+/// marker without making assumptions about exactly how much prologue the
+/// compiler chose to emit (some functions have `Line` markers between
+/// `FuncInfo` and the entry label, others do not).
+fn first_body_instruction_index(instructions: &[Instruction], func_start: usize) -> Option<usize> {
+    instructions
+        .iter()
+        .enumerate()
+        .skip(func_start)
+        .find(|(_, ir)| {
+            !matches!(
+                ir,
+                Instruction::Label { .. } | Instruction::Line { .. } | Instruction::FuncInfo { .. }
+            )
+        })
+        .map(|(i, _)| i)
 }
 
 // ---------------------------------------------------------------------------

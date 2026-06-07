@@ -5985,6 +5985,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             | Instruction::NifStart
             | Instruction::OnLoad => self.op_marker(module),
 
+            Instruction::NifStartBifIntercept { bif, arity } => {
+                self.op_nif_start_bif_intercept(*bif, *arity, module)
+            }
+
             Instruction::FuncInfo {
                 module: fi_module,
                 function: fi_function,
@@ -6401,6 +6405,93 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::NifStartBifIntercept`].
+    ///
+    /// Emitted by `dreamvm-ir::lower` at the head of a function declared in
+    /// `-nifs([...])` whose `(module, function, arity)` triple resolves to a
+    /// registered native BIF. Cross-module `call_ext` already intercepts
+    /// these calls at the BIF level (see `op_call_ext`); the rewrite exists
+    /// to catch the **intra-module local-call** path (`call`/`call_only`)
+    /// that jumps straight to the function entry, bypassing the BIF lookup
+    /// in `op_call_ext`.
+    ///
+    /// Concrete trigger: `prim_tty:init/1` calls local `tty_create(...)`
+    /// (line 220 of `lib/kernel/src/prim_tty.erl`). Without this intercept
+    /// the local call ran the stub `erlang:nif_error(undef)` body even
+    /// though `prim_tty:tty_create/1` is a registered DREAM BIF, crashing
+    /// the interactive shell boot at `proc_lib:init_fail/3` from
+    /// `user_drv`'s catch arm.
+    ///
+    /// Runtime shape: read `x_regs[0..arity]` as args, dispatch the BIF,
+    /// write the result to `x_regs[0]`, and tail-return -- the same shape
+    /// `op_call_ext_only` produces for a registered BIF.
+    fn op_nif_start_bif_intercept(
+        &mut self,
+        bif: BifRef,
+        arity: u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let arg_count = arity as usize;
+        let args: Vec<Term> = (0..arg_count)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        // Charge the BIF's declared reduction cost, scaled per policy --
+        // mirrors the `BifTable` dispatch path in `op_call_ext` so a heavy
+        // native NIF replacement paces the scheduler the same way.
+        let bif_cost = self.bif_table.entry_view(bif).map(|v| v.cost).unwrap_or(0);
+        let scaled_cost = bif_cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0);
+        self.process.charge_reductions(scaled_cost);
+        match self.bif_table.dispatch(bif, &args) {
+            Ok(BifReturn::Term(result)) => {
+                self.process.x_regs[0] = result;
+                self.tail_return_step()
+            }
+            Ok(BifReturn::Trap(future)) => {
+                // A `-nifs([...])` body invoked via local call cannot
+                // park the process the way a Trap-returning BIF expects
+                // because there is no `CallExt` follow-on instruction
+                // whose IP can act as the resume point: the function
+                // entry IS the resume point, and re-entering it would
+                // re-dispatch the BIF in a loop. The trap shape is
+                // designed for the `CallExt`/`CallExtOnly` paths where
+                // `ip + 1` is a real post-call instruction.
+                //
+                // None of the currently-registered `-nifs` BIFs trap
+                // (prim_tty's surface is synchronous; prim_file uses
+                // dedicated CallExt-routed BIFs for the async paths).
+                // If a future `-nifs([...])` BIF needs to trap, the
+                // intercept needs a synthetic resume IP -- a follow-up
+                // when that requirement actually surfaces. For now,
+                // failing loud here is safer than silently losing the
+                // future.
+                std::mem::drop(future);
+                Err(InterpError::Exception(dreamvm_error::Exception::error(
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"nif_intercept_trap_unsupported")
+                            .expect("valid ASCII atom"),
+                    ),
+                )))
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                // Similar to `Trap`: an `ApplyFunCall` continuation
+                // expects a `CallExt` outer frame to resume into.
+                // No `-nifs([...])` BIF currently returns this shape;
+                // surface it as a hard fault if it ever does.
+                Err(InterpError::Exception(dreamvm_error::Exception::error(
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"nif_intercept_apply_fun_unsupported")
+                            .expect("valid ASCII atom"),
+                    ),
+                )))
+            }
+            Err(exc) => Err(InterpError::Exception(exc)),
+        }
     }
 
     /// func_info {module, function, arity} -- raise function_clause.

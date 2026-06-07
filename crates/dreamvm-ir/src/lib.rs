@@ -165,15 +165,46 @@ pub enum Instruction {
     },
 
     /// `nif_start/0` -- marker emitted by the OTP compiler at the head of a
-    /// function whose body is a NIF stub (typically `erlang:nif_error(...)`).
-    /// In C BEAM the runtime patches the function entry to dispatch into the
-    /// loaded NIF when one is registered; otherwise control falls through and
-    /// runs the stub body. DREAM does not load NIFs and the modules that emit
-    /// this opcode (e.g. `prim_file`, `prim_tty`) are intercepted at the BIF
-    /// level so their bodies never run -- treating the marker as a no-op
-    /// lets the loader accept these modules without forcing a body-level
-    /// rewrite of the stub. OTP opcode 179.
+    /// function declared in a `-nifs([...])` attribute. The function's body
+    /// is a NIF stub (typically `erlang:nif_error(undef)`); in C BEAM the
+    /// runtime patches the function entry to dispatch the loaded NIF.
+    ///
+    /// Cross-module calls to these functions are intercepted at the BIF
+    /// level via `op_call_ext`, so for `call_ext` the marker is a no-op.
+    /// But an **intra-module local call** (`call`/`call_only`) bypasses
+    /// `op_call_ext` and jumps straight to the function entry: the
+    /// marker then has to do the BIF dispatch itself, otherwise the
+    /// `nif_error(undef)` stub runs. See [`NifStartBifIntercept`] for the
+    /// dispatching variant emitted by the lowerer when a native BIF is
+    /// registered for the function's MFA.
+    ///
+    /// `NifStart` (no operands) is retained for functions whose MFA has
+    /// no native BIF coverage; the stub then runs and surfaces `undef`,
+    /// matching the C BEAM behaviour for a `-nifs([...])` function whose
+    /// NIF failed to load.
+    ///
+    /// OTP opcode 179.
     NifStart,
+
+    /// `nif_start/0` with a resolved native BIF intercept -- emitted by the
+    /// IR lowerer when a function declared in `-nifs([...])` has a native
+    /// DREAM BIF registered for its `(module, function, arity)` triple.
+    ///
+    /// Runtime: reads `x_regs[0..arity]`, dispatches the BIF, writes the
+    /// result into `x_regs[0]`, and tail-returns. Closes the
+    /// intra-module-call gap that the original `NifStart` (no-op) left
+    /// open for callers like `prim_tty:init/1 -> tty_create(...)` --
+    /// without the dispatch, the local call jumped past the marker into
+    /// the stub `erlang:nif_error(undef)` body even though
+    /// `prim_tty:tty_create/1` is a registered DREAM BIF.
+    NifStartBifIntercept {
+        /// The native BIF to dispatch (resolved at IR-lowering time).
+        bif: BifRef,
+        /// The function's arity -- also the number of x-registers to read
+        /// as arguments. Carried because [`BifRef`] is just an index into
+        /// the BIF table and does not know its own arity.
+        arity: u32,
+    },
 
     /// `on_load/0` -- marker emitted by the OTP compiler at the head of a
     /// function declared `-on_load(F/0).`. In C BEAM the loader records

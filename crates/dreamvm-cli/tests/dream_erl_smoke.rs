@@ -27,33 +27,47 @@
 //!
 //! ## Why `#[ignore]`
 //!
-//! As of the Phase 3 wiring session the boot crashes at
-//! `gen_statem:init_it/6 -> proc_lib:init_fail/3`: the latter raises
-//! `undef` while gen_statem is reporting the inner `enotsup` from
-//! `prim_tty:init/1`. `proc_lib:init_fail/3` exists in OTP's
-//! `proc_lib.beam` (verified via `beam_lib:chunks` on the pinned OTP
-//! 29.0.1 install), so the `undef` is a DREAM-side dispatch gap:
+//! The original block -- `proc_lib:init_fail/3` raising `undef` from
+//! `user_drv`'s catch arm -- was a dispatch gap on intra-module local
+//! calls to `-nifs([...])`-declared functions: `prim_tty:init/1` calls
+//! local `tty_create(...)` (line 220 of `lib/kernel/src/prim_tty.erl`),
+//! the `call`/`call_only` opcode jumped past the `nif_start` no-op into
+//! the stub `erlang:nif_error(undef)` body, and that propagated as a
+//! `proc_lib:init_fail/3 undef` because the stub's `nif_error` did not
+//! carry the right MFA up the stacktrace. Cross-module `call_ext`
+//! already intercepted at the BIF level; only the local-call path was
+//! missing.
 //!
-//! - either the autoloader resolves `proc_lib` to an older fixture
-//!   (`crates/dreamvm-test-fixtures/fixtures/otp/proc_lib.beam`),
-//! - or the IR lowering for `proc_lib:init_fail/3` is missing,
-//! - or the dispatch chain falls through before reaching the loaded
-//!   `proc_lib` module's exports.
-//!
-//! Tracking: bisect in a follow-up session by running `dream daemon
-//! --shell --start kernel -- -pa <otp-libs...>` against the pinned OTP
-//! and adding an interp trace at the first `proc_lib:*` resolution.
+//! Fixed by emitting `Instruction::NifStartBifIntercept` at IR-lowering
+//! time when the `-nifs` function's `(M,F,A)` resolves to a registered
+//! BIF (`crates/dreamvm-ir/src/lower.rs` + the matching dispatch arm in
+//! `crates/dreamvm-interp/src/lib.rs`).
 //!
 //! Surgical fix landed in the same commit: `erlang:load_nif/2` now
 //! returns `{error, {reload, prim_tty}}` for the `prim_tty` path so
 //! `prim_tty:load/0`'s case-clause does not crash the user_drv boot at
 //! `crates/dreamvm-interp/src/dispatch/runtime_code_loading.rs::load_nif`.
 //!
+//! ## Why still `#[ignore]`
+//!
+//! After the dispatch fix, `user_drv:init/1` reaches `prim_tty:init/1`
+//! which calls `re:compile(?ANSI_REGEXP, [unicode])` on the OTP-side
+//! ANSI escape regex. DREAM's `re:compile` is backed by Rust's
+//! `regex` crate (RE2-syntax) and OTP's regex is PCRE2 syntax with
+//! `[[\\]()#;?]*` -- a literal-`[`-inside-class form that RE2 rejects
+//! as "unclosed character class". The badmatch propagates out of
+//! `prim_tty:init/1` (NOT as `error:enotsup`, so user_drv's catch arm
+//! does not handle it) and the boot crashes the same way.
+//!
+//! This is a separate gap (`re:compile` PCRE-vs-RE2 syntax coverage)
+//! and out of scope for the proc_lib-dispatch fix.
+//!
 //! ## Drop the `#[ignore]` when
 //!
-//! `proc_lib:init_fail/3` dispatches successfully from a DREAM-running
-//! gen_statem in the interactive-shell boot path. Re-run this test; it
-//! should print `2` within 15 seconds.
+//! `re:compile/2` accepts the OTP ANSI escape regex (`?ANSI_REGEXP` in
+//! `lib/kernel/src/prim_tty.erl` line 146) and `prim_tty:init/1` runs
+//! to completion under DREAM. Re-run this test; it should print `2`
+//! within 15 seconds.
 
 #![cfg(unix)]
 
@@ -137,7 +151,7 @@ fn spawn_dreamvm_cli(
 /// write `1+1.\n` to stdin, and assert `2` appears on the combined
 /// stdout/stderr stream.
 #[test]
-#[ignore = "user_drv:init/1 catch arm: proc_lib:init_fail/3 raises undef; see file docs"]
+#[ignore = "prim_tty:init/1: re:compile/2 rejects OTP ANSI regex (PCRE vs RE2 syntax); see file docs"]
 fn dream_erl_evaluates_one_plus_one() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
