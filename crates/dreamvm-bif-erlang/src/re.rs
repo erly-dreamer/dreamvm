@@ -15,6 +15,11 @@
 //! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`, `ucp`)
 //!   are accepted and silently discarded** because the `regex` crate has
 //!   no equivalent.  A `tracing::warn!` fires once per option encounter.
+//! - **PCRE character-class quirks are translated.** PCRE treats `]` as
+//!   literal when it appears immediately after `[` or `[^`, and treats `[`
+//!   as always literal inside a class. The `regex` crate rejects both
+//!   shapes; `translate_pcre_quirks` escapes them before the engine sees
+//!   the pattern. Needed for OTP's `prim_tty:ANSI_REGEXP`.
 //!
 //! Compiled patterns are stored as a `Repr::Resource` wrapping a
 //! [`CompiledRegex`] (`Arc<Regex>`). OTP's MP shape is a 5-tuple
@@ -360,6 +365,95 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
     out
 }
 
+/// Translate PCRE character-class quirks the Rust `regex` crate rejects.
+///
+/// Rust's `regex` engine is RE2-shaped and follows a stricter character-class
+/// grammar than PCRE2 in two specific places:
+///
+/// 1. `]` immediately after `[` (or `[^`) is **literal** in PCRE -- it does
+///    not close the class. Rust `regex` rejects this; we escape it to `\]`.
+/// 2. `[` inside a character class is **always literal** in PCRE -- there is
+///    no nested-class syntax. Rust `regex` reads `[[` as the start of a
+///    nested set ("character class set operations") and gets confused. We
+///    escape every bare `[` inside a class to `\[`.
+///
+/// Without this translation, OTP's `prim_tty` ANSI_REGEXP (`[[\\]()#;?]*`,
+/// `kernel/src/prim_tty.erl:146`) fails to compile. The two transformations
+/// above are sufficient to handle every PCRE character-class quirk this
+/// pattern exercises.
+///
+/// Other PCRE-only constructs (lookahead, lookbehind, backreferences) are
+/// not handled here -- they still surface as compile errors. Patterns
+/// already in the Rust `regex` syntax (e.g. with `\[` / `\]` already escaped)
+/// pass through unchanged.
+fn translate_pcre_quirks(pat: &str) -> String {
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            // Pass escape sequences through verbatim.
+            out.push(b as char);
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b != b'[' {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        // Entering a character class.
+        out.push('[');
+        i += 1;
+        // Optional negation `^`.
+        if i < bytes.len() && bytes[i] == b'^' {
+            out.push('^');
+            i += 1;
+        }
+        // `]` immediately after `[` / `[^` is literal in PCRE.
+        if i < bytes.len() && bytes[i] == b']' {
+            out.push_str("\\]");
+            i += 1;
+        }
+        // Walk the class body until the real `]` closer.
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'\\' && i + 1 < bytes.len() {
+                out.push(c as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if c == b']' {
+                out.push(']');
+                i += 1;
+                break;
+            }
+            if c == b'[' {
+                // PCRE: `[` is always literal inside a class.
+                out.push_str("\\[");
+                i += 1;
+                continue;
+            }
+            out.push(c as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Build a compiled `Regex` from a raw pattern string, applying the PCRE
+/// quirks translation. Used by `re:run/2`, `re:replace/{3,4}`, and
+/// `re:split/{2,3}` for the Path-B (raw-pattern) shape; `re:compile/{1,2}`
+/// uses the same translator inline so that the resulting MP behaves
+/// identically when it is later passed to those functions as a compiled
+/// resource.
+fn build_regex_translated(pattern_str: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&translate_pcre_quirks(pattern_str))
+}
+
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let pattern_str = match term_to_string(pattern) {
         Some(s) => s,
@@ -371,7 +465,9 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     };
 
     // Pattern rewrites are applied in order: no_auto_capture first (on the
-    // original source), then anchoring prefixes on top.
+    // original source), then anchoring prefixes on top, then PCRE-quirks
+    // translation last (so prefixes inserted above do not introduce new
+    // class-content to translate).
     let mut pat = if flags.no_auto_capture {
         rewrite_no_auto_capture(&pattern_str)
     } else {
@@ -390,6 +486,7 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
         pat = format!("(?m)\\A{pat}");
     }
 
+    let pat = translate_pcre_quirks(&pat);
     let mut builder = regex::bytes::RegexBuilder::new(&pat);
     builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
@@ -540,7 +637,7 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let regex = match Regex::new(&pattern_str) {
+    let regex = match build_regex_translated(&pattern_str) {
         Ok(r) => r,
         Err(_) => return Ok(atom_named("nomatch")),
     };
@@ -1031,7 +1128,7 @@ fn replace_inner(
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
-        let regex = match Regex::new(&pattern_str) {
+        let regex = match build_regex_translated(&pattern_str) {
             Ok(r) => r,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
@@ -1222,7 +1319,7 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
-        let regex = match Regex::new(&pattern_str) {
+        let regex = match build_regex_translated(&pattern_str) {
             Ok(r) => r,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
@@ -1845,5 +1942,105 @@ mod tests {
         let r = bif_re_split_3_inner(bin("hello"), bin("xyz"), opts).unwrap();
         let parts = collect_binaries(&r);
         assert_eq!(parts, vec![b"hello".to_vec()]);
+    }
+
+    // ---- PCRE-quirks translation ---------------------------------------
+
+    /// PCRE: `]` immediately after `[` is literal -- escape so Rust accepts.
+    #[test]
+    fn translate_quirks_close_bracket_first_in_class() {
+        assert_eq!(translate_pcre_quirks("[]a]"), "[\\]a]");
+        assert_eq!(translate_pcre_quirks("[^]a]"), "[^\\]a]");
+    }
+
+    /// PCRE: `[` is always literal inside a class; Rust reads `[[` as a
+    /// nested set. Escape every bare `[` inside a class.
+    #[test]
+    fn translate_quirks_open_bracket_inside_class() {
+        assert_eq!(translate_pcre_quirks("[[abc]"), "[\\[abc]");
+        // Multiple `[` in the same class.
+        assert_eq!(translate_pcre_quirks("[a[b[c]"), "[a\\[b\\[c]");
+    }
+
+    /// Escapes inside a class pass through untouched: `\[` stays `\[`.
+    #[test]
+    fn translate_quirks_preserves_existing_escapes() {
+        assert_eq!(translate_pcre_quirks("[\\[\\]abc]"), "[\\[\\]abc]");
+    }
+
+    /// Patterns with no character classes pass through untouched.
+    #[test]
+    fn translate_quirks_passthrough_no_class() {
+        let pat = "^abc(?:def)*\\d+$";
+        assert_eq!(translate_pcre_quirks(pat), pat);
+    }
+
+    /// `[` outside a class is the *opening* of a class; do not escape it.
+    #[test]
+    fn translate_quirks_outer_open_bracket_untouched() {
+        // `[abc]` is a normal class -- no change.
+        assert_eq!(translate_pcre_quirks("[abc]"), "[abc]");
+        // Followed by a literal `[` in another class.
+        assert_eq!(translate_pcre_quirks("[abc][[x]"), "[abc][\\[x]");
+    }
+
+    /// OTP's ANSI_REGEXP (from `kernel/src/prim_tty.erl`) must compile.
+    /// This is the pattern blocking `dream erl` Phase 3 smoke.
+    #[test]
+    fn compile_otp_ansi_regexp_succeeds() {
+        // ANSI_REGEXP bytes from prim_tty.erl line 146, with CSI bytes
+        // 194,155 spliced into the alternation and BEL (\x07) preserved.
+        let mut pat: Vec<u8> = Vec::new();
+        pat.extend_from_slice(b"^[\x1b");
+        pat.push(194);
+        pat.push(155);
+        pat.extend_from_slice(
+            b"][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d/#&.:=?%@~_]+)*|\
+              [a-zA-Z\\d]+(?:;[-a-zA-Z\\d/#&.:=?%@~_]*)*)?\x07)|\
+              (?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))",
+        );
+        let opts = list(vec![atom("unicode")]);
+        let r = bif_re_compile_2_inner(Term::binary(pat), opts).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected {{ok, MP}}, got {:?}",
+                    r
+                );
+                assert!(matches!(&elems[1].0, Repr::Resource(_)));
+            }
+            _ => panic!("expected {{ok, MP}}, got {:?}", r),
+        }
+    }
+
+    /// ANSI_REGEXP-shape pattern actually matches an ANSI CSI sequence
+    /// when compiled via the translator.
+    #[test]
+    fn run_translated_ansi_regexp_matches_csi_sequence() {
+        // Simplified ANSI CSI: `\e[31m` (red FG). The class `[[\]()#;?]*`
+        // is the PCRE-quirk piece we must translate.
+        let pat = bin("^\x1b\\[[[\\]()#;?]*\\d{1,4}m");
+        let mp_result = bif_re_compile_1_inner(pat).unwrap();
+        let mp = match &mp_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{ok, MP}}, got {:?}", mp_result),
+        };
+        let r = bif_re_run_2_inner(bin("\x1b[31mhello"), mp).unwrap();
+        // {match, [...]} or `match` on success; assert it's not `nomatch`.
+        let is_match = matches!(&r.0, Repr::Tuple(es) if matches!(&es[0].0, Repr::Atom(a) if a.atom().as_str() == "match"))
+            || matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "match");
+        assert!(is_match, "expected match, got {:?}", r);
+    }
+
+    /// Raw-pattern path (`re:run/2` with a binary pattern) also routes
+    /// through the translator.
+    #[test]
+    fn run_raw_pattern_pcre_class_quirks_match() {
+        // Subject contains `[` literal; pattern is the PCRE shape `[[\]]`.
+        let r = bif_re_run_2_inner(bin("a[b"), bin("[[\\]]")).unwrap();
+        let is_match = matches!(&r.0, Repr::Tuple(es) if matches!(&es[0].0, Repr::Atom(a) if a.atom().as_str() == "match"))
+            || matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "match");
+        assert!(is_match, "expected match, got {:?}", r);
     }
 }
