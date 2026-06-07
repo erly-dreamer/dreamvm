@@ -435,9 +435,18 @@ pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
     // satisfy the parser.
     wln!("Taints: ");
     // OTP: `erts_cbprintf(to, to_arg, "Atoms: %d\n", atom_table_size());`
-    if let Some(count) = dump.atom_count {
-        wln!("Atoms: {count}");
-    }
+    // Always emit: erly-crashdump treats this as a mandatory field.  When the
+    // atom count is not known at capture time, emit 0; the reader validates
+    // the integer shape, not the accuracy of the count.
+    wln!("Atoms: {}", dump.atom_count.unwrap_or(0));
+    // OTP: `erts_cbprintf(to, to_arg, "Calling Thread: ");` + the scheduler id
+    // or thread name.  `break.c` writes `scheduler:N` for emulator threads.
+    // erly-crashdump parses this as a mandatory header field
+    // (`parse/header.rs::parse_header`).  DREAM uses a single-threaded
+    // scheduler loop; emit `scheduler:1` as the canonical value.  The
+    // `crashdump_viewer` OTP tool does not require this field, but
+    // erly-crashdump does -- so we emit it unconditionally to satisfy both.
+    wln!("Calling Thread: scheduler:1");
 
     // --- Per-process sections ---
     // OTP: `break.c::print_process_info`, called from `erts_deep_process_dump`.
@@ -897,5 +906,200 @@ mod tests {
         assert!(text.contains("Slogan: minimal"), "{text}");
         let last = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
         assert_eq!(last, "=end", "{text}");
+    }
+
+    // -------------------------------------------------------------------------
+    // erly-crashdump round-trip: emit_text output must parse without error
+    // -------------------------------------------------------------------------
+
+    /// `emit_text` produces OTP text format that `erly_crashdump::from_bytes`
+    /// accepts without errors.
+    ///
+    /// This is the end-to-end round-trip: DREAM emits a text crash dump in the
+    /// format understood by OTP's `crashdump_viewer` and third-party readers
+    /// like `erly-crashdump`. If erly-crashdump rejects the output, operators
+    /// cannot use standard OTP tooling to inspect DREAM crash dumps.
+    ///
+    /// ## What erly-crashdump requires (from its `parse_header` source)
+    ///
+    /// The header parser at `erly-crashdump/src/parse/header.rs` treats the
+    /// following as mandatory (returns `MissingHeaderField` when absent and the
+    /// dump has an `=end` terminator):
+    ///
+    /// - `Slogan:` -- crash reason.
+    /// - `System version:` -- emulator version string.
+    /// - `Atoms: N` -- atom table size; must be a valid u32.
+    /// - `Calling Thread:` -- the scheduler/thread that triggered the dump.
+    ///
+    /// DREAM previously omitted `Calling Thread:` (the comment stated
+    /// crashdump_viewer did not require it -- true for the OTP viewer, but
+    /// not for erly-crashdump). DREAM also conditionally omitted `Atoms:` when
+    /// `atom_count` was `None`. Both gaps are fixed in `emit_text`.
+    #[cfg(test)]
+    mod erly_roundtrip {
+        use super::*;
+
+        fn dump_with_atom_count() -> CrashDump {
+            let mut d = CrashDump::new(
+                "Received SIGUSR1",
+                "2026-06-07T00:00:00Z",
+                "DREAM 0.5.0 [erts-dream] [64-bit]",
+            );
+            d.atom_count = Some(42);
+            d.processes = vec![ProcessInfo {
+                pid: "<0.1.0>".to_string(),
+                registered_name: Some("init".to_string()),
+                state: "Waiting".to_string(),
+                spawned_as: Some("erl_init:start/2".to_string()),
+                current_function: Some("init:loop/1".to_string()),
+                reductions: Some(1000),
+                stack_heap_words: Some(233),
+                message_queue_len: Some(0),
+            }];
+            d.modules = vec![ModuleInfo {
+                name: "init".to_string(),
+                current_size_bytes: Some(4096),
+                old_size_bytes: None,
+            }];
+            d
+        }
+
+        /// The full round-trip: `emit_text` -> `erly_crashdump::from_bytes`.
+        ///
+        /// Verifies that erly-crashdump accepts DREAM's output without
+        /// returning a hard error (`MissingHeaderField`, `SectionShape`,
+        /// etc.), and that the fields that DREAM emits round-trip correctly.
+        #[test]
+        fn emit_text_round_trips_through_erly_crashdump() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
+                panic!(
+                    "erly-crashdump rejected DREAM emit_text output: {e}\n\
+                     ---\n{text}\n---"
+                )
+            });
+
+            // Header fields that DREAM emits must survive the round-trip.
+            assert!(
+                cd.header.slogan.contains("Received SIGUSR1"),
+                "slogan must round-trip; got: {:?}",
+                cd.header.slogan
+            );
+            assert!(
+                cd.header.system_version.contains("DREAM 0.5.0"),
+                "system_version must round-trip; got: {:?}",
+                cd.header.system_version
+            );
+            assert_eq!(
+                cd.header.atom_count, 42,
+                "atom_count must round-trip through Atoms: field"
+            );
+
+            // The dump must parse as complete (=end marker is present).
+            assert!(
+                !cd.is_truncated(),
+                "DREAM emit_text must produce a complete (non-truncated) dump"
+            );
+        }
+
+        /// A minimal dump (no atom_count, no processes, no modules) still
+        /// round-trips through erly-crashdump.
+        ///
+        /// When `atom_count` is `None`, `emit_text` emits `Atoms: 0` so the
+        /// reader is satisfied.
+        #[test]
+        fn emit_text_minimal_round_trips_through_erly_crashdump() {
+            // Minimal: no atom_count set -> emits Atoms: 0.
+            let dump = CrashDump::new(
+                "minimal crash",
+                "2026-06-07T00:00:00Z",
+                "DREAM test [64-bit]",
+            );
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
+                panic!(
+                    "erly-crashdump rejected minimal DREAM emit_text output: {e}\n\
+                     ---\n{text}\n---"
+                )
+            });
+
+            assert!(
+                cd.header.slogan.contains("minimal crash"),
+                "minimal dump slogan must round-trip; got: {:?}",
+                cd.header.slogan
+            );
+            assert_eq!(
+                cd.header.atom_count, 0,
+                "atom_count=None maps to Atoms: 0; got: {}",
+                cd.header.atom_count
+            );
+            assert!(!cd.is_truncated(), "minimal dump must not be truncated");
+        }
+
+        /// The `=proc:<Pid>` section round-trips: erly-crashdump parses the
+        /// process and recovers the fields DREAM emits (state, registered name,
+        /// reductions, heap size, message-queue length).
+        #[test]
+        fn emit_text_proc_section_round_trips() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("emit_text must produce erly-parseable output");
+
+            assert_eq!(
+                cd.processes.processes.len(),
+                1,
+                "one process must appear in the erly parse; got {}",
+                cd.processes.processes.len()
+            );
+            let proc = &cd.processes.processes[0];
+            assert_eq!(
+                proc.registered_name.as_ref().map(|a| a.as_str()),
+                Some("init"),
+                "registered_name must round-trip via erly; got: {:?}",
+                proc.registered_name
+            );
+            assert_eq!(proc.reductions, 1000, "reductions must round-trip");
+            assert_eq!(
+                proc.heap_total_words, 233,
+                "heap_total_words must round-trip"
+            );
+            assert_eq!(
+                proc.message_queue_length, 0,
+                "message_queue_length must round-trip"
+            );
+        }
+
+        /// The `=mod:<name>` section round-trips through erly-crashdump.
+        #[test]
+        fn emit_text_mod_section_round_trips() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("emit_text must produce erly-parseable output");
+
+            assert_eq!(
+                cd.loaded_modules.modules.len(),
+                1,
+                "one module must appear in the erly parse; got {}",
+                cd.loaded_modules.modules.len()
+            );
+            let module = &cd.loaded_modules.modules[0];
+            assert_eq!(
+                module.module.as_str(),
+                "init",
+                "module name must round-trip; got: {:?}",
+                module.module
+            );
+            assert_eq!(
+                module.current_code_size, 4096,
+                "current_code_size must round-trip"
+            );
+        }
     }
 }

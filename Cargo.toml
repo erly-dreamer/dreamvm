@@ -155,6 +155,9 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 # type, so the wire crate names it from the base crate to map a disconnect to a
 # nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
 erly-erldist = { path = "../erly/crates/erly-erldist" }
+# OTP erl_crash.dump text reader: used by dreamvm-logging tests to verify that
+# emit_text produces output that erly-crashdump accepts without errors.
+erly-crashdump = { path = "../erly/crates/erly-crashdump" }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 # v0.5 C5: TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a

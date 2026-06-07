@@ -1598,6 +1598,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "dreamvm-test-harness",
+ "erly-crashdump",
  "erly-etf",
  "erly-symbols",
  "inventory",
@@ -1967,6 +1968,14 @@ version = "0.0.0"
 dependencies = [
  "erly-symbols",
  "rand 0.9.4",
+]
+
+[[package]]
+name = "erly-crashdump"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "erly-symbols",
 ]
 
 [[package]]

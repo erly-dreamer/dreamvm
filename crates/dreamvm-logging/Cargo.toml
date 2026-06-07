@@ -26,6 +26,8 @@ serde_json = { workspace = true }
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 toml = { workspace = true }
+# Round-trip test: verify emit_text output is accepted by the erly-crashdump reader.
+erly-crashdump = { workspace = true }
 
 [lints]
 workspace = true
