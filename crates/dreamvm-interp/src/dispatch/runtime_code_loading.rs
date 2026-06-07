@@ -312,23 +312,48 @@ pub(crate) fn dispatch_code_loading_bif(
         //           {error,{reload,_}} -> ok
         //       end.
         //
-        // DREAM has no NIF runtime. Returning `{error, {load, not_supported}}`
-        // is the correct BEAM signal for a VM that cannot load native code.
-        // Callers that only match `ok | {error, {reload, _}}` (e.g. prim_tty)
-        // will receive a `case_clause` exception -- but the `standard_error`
-        // supervisor_bridge is already intercepted at the `start_link/0` level
-        // (`try_intercept_standard_error`) so that cascade never fires during
-        // a normal DREAM boot.
+        // DREAM has no NIF runtime. The default response is the BEAM-faithful
+        // "cannot load native code" signal `{error, {load, not_supported}}`,
+        // which any caller doing `ok = erlang:load_nif(...)` rejects loudly.
+        //
+        // Special case for `prim_tty`: its `load/0` only matches `ok` and
+        // `{error, {reload, _}}`. Returning `{error, {load, not_supported}}`
+        // therefore raises a `case_clause` deep inside `user_drv:init/1`,
+        // which aborts the interactive-shell boot before `user_drv` can fall
+        // through to OTP's dumb-terminal path. Since DREAM ships native
+        // `prim_tty:*` BIFs (`crates/dreamvm-bif-erlang/src/prim_tty.rs`)
+        // rather than loading `prim_tty_nif.so`, the *semantic* outcome of
+        // `prim_tty:load/0` is "already loaded": exactly the shape
+        // `{error, {reload, _}}` is reserved for. Returning that lets
+        // `prim_tty:load/0` collapse to `ok` and the shell boot continues.
+        //
+        // Detection: the first arg is the NIF library path as a charlist; for
+        // `prim_tty` it is the literal `"prim_tty"` (per its `load/0` body
+        // calling `erlang:load_nif(atom_to_list(?MODULE), #{})`).
         //
         // OTP source: `erts/emulator/beam/erl_nif.c` `load_nif_2`;
         // `lib/kernel/src/prim_tty.erl` `load/0`.
         ("load_nif", 2) => {
-            let not_supported =
-                Term::atom(erly_symbols::Atom::from_utf8(b"not_supported").expect("atom"));
-            let load = Term::atom(erly_symbols::Atom::from_utf8(b"load").expect("atom"));
-            let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom"));
-            let inner = Term(Repr::Tuple(vec![load, not_supported]));
             let _ = ctx;
+            let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom"));
+            let path = charlist_to_string(&args[0]);
+            let inner = if path.as_deref() == Some("prim_tty") {
+                // {error, {reload, prim_tty}} -- prim_tty:load/0's second arm
+                // matches and returns ok, leaving DREAM's native prim_tty
+                // BIFs as the live implementation.
+                let reload = Term::atom(erly_symbols::Atom::from_utf8(b"reload").expect("atom"));
+                let prim_tty =
+                    Term::atom(erly_symbols::Atom::from_utf8(b"prim_tty").expect("atom"));
+                Term(Repr::Tuple(vec![reload, prim_tty]))
+            } else {
+                // {error, {load, not_supported}} -- callers that hard-match
+                // on `ok` reject this loudly, which is the right BEAM signal
+                // for "this VM cannot load native code".
+                let not_supported =
+                    Term::atom(erly_symbols::Atom::from_utf8(b"not_supported").expect("atom"));
+                let load = Term::atom(erly_symbols::Atom::from_utf8(b"load").expect("atom"));
+                Term(Repr::Tuple(vec![load, not_supported]))
+            };
             Some(Ok(Term(Repr::Tuple(vec![error, inner]))))
         }
 
@@ -368,3 +393,32 @@ pub(crate) fn dispatch_code_loading_bif(
 
 // module_info_answer and extract_prepared_code_bytes live in
 // dispatch::runtime_module_info (imported above).
+
+/// Decode a flat charlist `Term` into a Rust `String`.
+///
+/// Returns `None` if the term is not a proper list of small integers in
+/// `0..=0x10FFFF`. Used by the `load_nif/2` intercept to recognise which
+/// NIF library is being requested -- the first arg is a charlist holding
+/// the library basename (e.g. `"prim_tty"`).
+fn charlist_to_string(term: &Term) -> Option<String> {
+    let mut out = String::new();
+    let mut cur = term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Some(out),
+            Repr::Cons(pair) => {
+                let (head, tail) = pair.as_ref();
+                match &head.0 {
+                    Repr::Int(n) => {
+                        let cp = u32::try_from(*n).ok()?;
+                        let ch = char::from_u32(cp)?;
+                        out.push(ch);
+                    }
+                    _ => return None,
+                }
+                cur = tail;
+            }
+            _ => return None,
+        }
+    }
+}
