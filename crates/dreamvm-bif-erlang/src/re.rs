@@ -322,9 +322,11 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
 fn escape_regex_meta(c: char, out: &mut String) {
     // Rust `regex` metacharacters outside a character class.
     // Reference: https://docs.rs/regex/latest/regex/#syntax
+    // Note: `&` and `~` are not regex metacharacters and are intentionally
+    // omitted to avoid unnecessary noise in the generated pattern string.
     match c {
-        '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&'
-        | '~' | '\\' => {
+        '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#'
+        | '\\' => {
             out.push('\\');
             out.push(c);
         }
@@ -1795,6 +1797,17 @@ mod tests {
         // `[[:alpha:]](x)` -- the `(x)` is outside the POSIX class; must become `(?:x)`.
         let out = rewrite_no_auto_capture("[[:alpha:]](x)");
         assert_eq!(out, "[[:alpha:]](?:x)");
+    }
+
+    // F17 fix: `&` and `~` are not regex metacharacters; `escape_regex_meta`
+    // must emit them as-is inside a `\Q...\E` block rather than adding a
+    // spurious backslash.
+    #[test]
+    fn escape_regex_meta_does_not_escape_ampersand_or_tilde() {
+        // A `\Q...\E` span containing `&` and `~` -- neither should be backslash-escaped.
+        let out = rewrite_no_auto_capture(r"\Qfoo&bar~baz\E");
+        // All characters are literals; only regex metachars in the span would be escaped.
+        assert_eq!(out, "foo&bar~baz");
     }
 
     // [a-z\Q[\E] -- literal `[` inside char class via \Q quotation, followed by
