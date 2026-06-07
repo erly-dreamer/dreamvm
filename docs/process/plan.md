@@ -52,68 +52,72 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Interactive Erlang shell -- Phase 2 (lift `-nouser` injection + CLI flag).**
-Phase 1 + 1b landed the `prim_tty` NIF surface (termios + window_size +
-async `read_nif` via tokio AsyncFd) and a 5-phase design doc
-(`docs/design/interactive-erl-shell.md`). Phase 2: introduce an
-interactive-shell CLI flag that suppresses DREAM's `-user dreamvm_user_io`
-injection in `init_get_argument_answer`, so `user_drv:start/0` runs and
-drives `prim_tty:init/1`. After Phase 2 a `dream erl` invocation can
-boot `user_drv`; Phase 3 is the smoke (`1+1.` → `2.`); Phase 4 polish
-(tab completion, history). The path is the load-bearer for `iex`,
-`mix`, `gleam` interactive shells (all wrap `erl` per
-`docs/process/backlog.md` *Compat-binary tree*).
+**Interactive Erlang shell -- Phase 3+ smoke (`dream erl` REPL).** Phases
+1-4 of the design doc all landed: prim_tty NIF surface (Phase 1 + 1b
+async read), terminfo NIFs (Phase 2), boot-flag wiring (`dream erl`
+subcommand, Phase 4 partial). Phase 3 smoke advances layer by layer
+through each substrate gap as it surfaces. Layers cleared this batch:
+**NifStart BIF intercept** (architectural — DREAM was missing intra-
+module BIF intercept for `-nifs([..])`-declared functions; cross-module
+already worked); **PCRE preprocessor** for OTP's ANSI_REGEXP (Rust regex
+crate rejects PCRE class quirks; minimal translator); **terminfo NIF
+surface** via the `terminfo` crate (system terminfo DB); **`os:set_signal/2`**
+with tokio signal-watcher substrate (`dreamvm-resources::os_signal_inbox`
++ scheduler drain); **`init:get_status/0`** intercept. Current blocker:
+shell process exits normally and supervisor restart-loops -- being
+investigated. After Phase 3 green, Phase 5 polish (tab completion +
+history) finishes the path.
 
 ## Up next
 
-1. **prim_tty Phase 1b open question** -- the two pty round-trip tests
-   are `#[ignore]`d due to a current_thread-runtime / AsyncFd readable
-   race. Resolve via multi-thread runtime in tests OR explicit fdtable
-   poll, then un-ignore. See `docs/design/interactive-erl-shell.md`
-   Phase 1b open question.
+1. **Phase 3 shell restart loop** -- under diagnosis on the pool. Root
+   cause likely: stdin EOF on the smoke test triggers shell exit; need
+   real pty or graceful single-shot eval mode.
 
-2. **inets step 4 (HTTP round-trip)** -- two prior agents thrashed
-   with debug-trace eprintlns without converging. Next attempt:
-   disciplined read of OTP `httpc -> request -> connect` flow vs
-   DREAM's gen_tcp:connect/4 implementation BEFORE running the probe.
-   Hypothesis-driven, not trace-driven.
+2. **Phase 1b pty test race open question** -- multi_thread runtime
+   landed for one path; the second still hangs on the dev-container
+   pty's master-to-slave forwarding limit. Documented; un-ignore once
+   the substrate change is sound.
 
-3. **erts_debug remaining surface audit** -- auto-loads but mostly
-   undefs; `flat_size` + `size` landed; remaining surface unaudited.
+3. **`code:atomic_load/1`** -- single-node atomic load BIF. Cluster-meaning
+   doc landed; BIF itself queued.
 
-4. **prim_tty Phase 2-5** -- per the design doc: terminfo crate
-   decision (Phase 2), CLI flag (Phase 4), `dream erl` smoke test
-   (Phase 3), tab-completion + history (Phase 5).
+4. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
+   `timer:cancel` broken.
 
 5. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
-   + `Scheduler::run_one` autoload gate wired per integration tests.
-   Verify with a real `mix release --mode embedded` flow once Chain A
-   AC lands.
+   + `Scheduler::run_one` autoload gate wired. Verify with a real
+   `mix release --mode embedded` flow once Chain A AC lands.
 
 ## Last completed
 
-**Phase 14 -- v0.6 sweep + scheduler decomp + interactive shell groundwork.**
-~50 functional commits across mnesia, rebar3-compile chain, scheduler
-decomposition (lib.rs 8063 → 4022 across Phases 1-5), prim_tty NIF
-surface with async `read_nif`, GC live-register narrowing, plus three
-fresh-eyes rounds (v4/v5/v6). Substrate fixes: HO BIF tail-call frame
-leak; `pending_pdict_writes` drain at all 7 dispatch sites; io_reply
-mailbox dedup; `byte_size/bit_size/binary_to_list` accept MatchContext;
-GC root scan narrowed to BEAM `live` extent. File I/O: `file:copy`
-Pid fallthrough + integer ByteCount; `set_primary_archive` loud errors;
-`io:setopts/getopts` forward to Pid io_servers. BIF surface: `decode_packet`
-http vs http_bin; `external_size` compressed; `system_info` time keys +
-flat `cpu_topology` shape; `lists:keyfind/keysearch/keymember` skip
-non-tuples; `rand` exsplus + normal_s + pdict; `fullsweep_after` spawn-default
-wire. Probes green: mnesia full cycle, compile:forms/2 + compile:file/2,
-file_io_server io:get_line, put_record_test.beam loads (stub for opcode 189).
-prim_tty: 14 NIFs (termios + window_size + read_nif async via tokio AsyncFd),
-ShellState resource with Drop-restore termios; F1/F2/F3 (tty_is_open POLLHUP,
-tty_init OPOST off + TCSANOW) applied. Sched decomposition: 5 phases all
-landed; `Environment`, `ControllerSet`, `SchedulerIo`, `run_loop/*` split.
-Tooling: 4-slot persistent agent pool (dreamvm + erly), `target-dir`
-preserved across reset. Fresh eyes: v4 fully closed; v5 important closed
-(F1/F3/F5); v6 critical + important closed (F1/F2/F3/F6/F11) + 12 nits done.
+**Phase 15 -- interactive shell layer-peel + production surfaces.** Building
+on Phase 14's substrate + sched decomp foundation, this phase advanced
+the dream-erl smoke test through six substrate layers, closed multiple
+big production gaps, and pushed fresh-eyes through v7/v8/v9/v10 with
+nearly all important findings resolved inline. **Phase 3 smoke layers
+cleared:** proc_lib:init_fail/3 undef (root: missing intra-module BIF
+intercept for `-nifs([..])`-declared functions → new `NifStartBifIntercept`
+IR variant + post-lower pass; biggest architectural change); re:compile
+ANSI_REGEXP (PCRE class-quirk translator); prim_tty:init_term/1 enotsup
+(real terminfo NIF surface via `terminfo` crate + tty_init cooked-mode
+fix); prim_tty_sighandler crash (os:set_signal/2 with new
+`dreamvm-resources::os_signal_inbox` + tokio signal watchers + scheduler
+drain to `erl_signal_server`); init:get_status/0 (registered-init shim);
+plus the auxiliary `dream erl` CLI subcommand and interactive-shell
+boot flag. **Other big landings:** **inets step 4 GREEN** (root cause:
+prim_file:open didn't reject Linux directories → S_ISDIR check); **dets
+4→15 ops** (added prim_file:ipread_s32bu_p32bu + binary_to_term trailing-
+bytes fix); **rebar3 cliff #4** (compile:file/2-and-beyond all green
+without new BIFs); **erts_debug surface 2→20** (10 real, 10 honest
+undef); **erl_crash.dump erly-crashdump round-trip** closed; **net_kernel
+abort_pending_connection** returns boolean (was returning `ok` → case_clause
+under real boot); **GC tracer ordering** fix (`gc_minor_start` before
+sweep, with full predicate covering young-gen content from prior slots);
+**HO BIF F1 pdict drain** wired at all 7 dispatch sites; **F4 long_schedule
+out_mfa** (was duplicating in_mfa); **rand** + **fullsweep_after** wiring.
+Fresh eyes: v4-v10 all closed (v10 was 0 critical, 0 important);
+accumulated nits swept.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -139,16 +143,17 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 
 ### Active regressions from the v0.6 sweep
 
-- **Fresh-eyes v5 review complete; important findings resolved.** 15
-  findings (0 critical, 3 important, 12 nit). Important resolved:
-  F1 (pdict drain at all 7 dispatch sites), F3 (byte_size MatchContext
-  rounds up), F5 (cpu_topology shape). 12 nits queued in *Up next*.
-  See `docs/process/fresh-eyes-v5-findings.md`.
+- **Fresh-eyes v4-v10 all closed.** v10 was the clean batch (0
+  critical, 0 important, 7 nits — all 7 swept inline). v9 F1+F2
+  (PCRE \Q\E + POSIX depth) landed; v8 F1 (will_gc young_nonempty)
+  landed; v7 F1+F4+F5+F10 all closed; v6 critical + important closed.
+  Accumulated nit batches addressed cross-version.
 
 - **Agent worktree pool.** The ephemeral-worktree-per-dispatch
   pattern triggered full from-scratch workspace compiles and hit
   /tmp pressure twice. Replaced with a 4-slot persistent pool at
-  `.claude/agent-pool/slot-{1..4}`. See `scripts/agent-pool-init.sh`
+  `.claude/agent-pool/slot-{1..4}` (dreamvm + erly). See
+  `scripts/agent-pool-init.sh`
   and `scripts/agent-pool-reset.sh`. Cargo target dirs persist
   between dispatches; reset to main HEAD before each new agent.
 

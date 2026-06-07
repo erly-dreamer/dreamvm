@@ -257,25 +257,12 @@ Per `docs/stewardship/scope-and-completeness.md`:
   (`escript:foldl/3`, `escript:run/2`, `escript:create/2`) is untested.
   Verify against the compat matrix before unblocking rebar3's startup
   path. See `docs/process/rebar3-empirical-investigation.md`.
-- **`inets` OTP application boot.** rebar3 starts `inets:start(httpc,
-  [{profile, rebar}])` for hex.pm downloads. `inets` is a gen_server
-  pool application; untested in DREAM. Can sidestep with
-  `REBAR_OFFLINE=1` during initial rebar3 testing. Block: Chain A
-  `file_server_2` must land first.
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
   DREAM; would undef on any call.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
-- `kernel:erts_debug` -- auto-loads but mostly undefs; `flat_size`
-  and `size` now landed; remaining surface unaudited.
-- `dets:foldl/traverse scan path` -- core dets ops landed (open, close,
-  insert, lookup, member, info, sync, first/next, delete,
-  delete_all_objects, safe_fixtable). `prim_file:ipread_s32bu_p32bu/3`
-  BIF added. Remaining gap: `foldl/traverse/select/match` use the
-  `{match_init}` scan-read path which produces bad_object from
-  do_trav_bins; freelist-scan read path under investigation.
 - `os_mon` application (`cpu_sup`, `memsup`, `disksup`).
   `:telemetry_poller`'s default `vm_measurements()` calls
   `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without
