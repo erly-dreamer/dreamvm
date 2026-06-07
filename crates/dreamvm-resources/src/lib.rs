@@ -48,6 +48,7 @@ pub mod dist_inbox;
 mod erased;
 mod error;
 pub mod inet_async_inbox;
+pub mod os_signal_inbox;
 mod resource;
 mod resource_ref;
 pub mod socket_delivery;

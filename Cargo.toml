@@ -170,7 +170,7 @@ erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }
 # v0.5 C6: host-side pg scope server adapter (dreamvm-host-runtime).
 erly-pg-host-tokio = { path = "../erly/crates/erly-pg-host-tokio" }
 erly-otp-harness = { path = "../erly/crates/erly-otp-harness" }
-tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs"] }
+tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
 # v0.5 C4: concurrent multi-peer drive loop. `join_all` awaits a dynamic set of
 # borrowed per-peer poll futures concurrently without spawning (no 'static/Send
 # requirement), so a quiet peer's tick-interval read does not stall an active

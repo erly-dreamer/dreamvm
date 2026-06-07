@@ -10,7 +10,7 @@ use dreamvm_interp::{LatencyPolicy, ProcessImpl};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::PortMessage;
 use dreamvm_process::{ExitReason, ProcessStatus};
-use dreamvm_resources::{DistEvent, inet_async_inbox, socket_delivery};
+use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -783,6 +783,49 @@ impl Scheduler {
             let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
             let msg_term = self.port_message_term(&port_term, &msg);
             self.deliver_to_mailbox(&owner_pid, msg_term);
+        }
+
+        // --- OS signals (os:set_signal/2 with handle) ---
+        //
+        // Tokio watcher tasks (spawned by the `os:set_signal/2` BIF) push the
+        // signal atom name into `os_signal_inbox` whenever the OS delivers the
+        // signal. Here we drain the inbox and forward each event as
+        // `{notify, SignalAtom}` to the `erl_signal_server` named process.
+        //
+        // OTP shape: `erts/emulator/sys/unix/sys.c::signal_notify_requested`
+        // sends `{notify, type}` to `erl_signal_server`. `gen_event:handle_event`
+        // then fans the event out to registered handlers (e.g. `prim_tty_sighandler`).
+        //
+        // If `erl_signal_server` is not yet registered (early boot or no kernel
+        // app), the messages are silently dropped -- matching OTP's own guard
+        // in `signal_notify_requested` (`erts_whereis_name_to_id` check).
+        for event in os_signal_inbox::drain() {
+            // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
+            let signal_atom_idx = match self.env.atom_table.by_name(&event.signal_name) {
+                Some(idx) => idx,
+                None => {
+                    let Ok(idx) = self.env.atom_table.intern(&event.signal_name) else {
+                        continue; // atom table full; drop silently
+                    };
+                    idx
+                }
+            };
+            // Resolve `erl_signal_server` by name. The process is registered
+            // during kernel app startup; drop silently if not yet up.
+            let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server") else {
+                continue;
+            };
+            let Some(dreamvm_process::RegName::Pid(server_pid)) =
+                self.table.whereis_name(&server_name_idx)
+            else {
+                continue;
+            };
+            // Deliver `{notify, SignalAtom}` -- matches OTP's `{notify, type}` shape.
+            let msg = Term(Repr::Tuple(vec![
+                self.intern_atom("notify"),
+                Term(Repr::Atom(signal_atom_idx)),
+            ]));
+            self.deliver_to_mailbox(&server_pid, msg);
         }
     }
 
