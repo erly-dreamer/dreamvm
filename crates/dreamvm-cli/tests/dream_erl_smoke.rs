@@ -102,17 +102,20 @@ fn collect_otp_ebin_dirs(otp_root: &std::path::Path) -> Vec<PathBuf> {
     ebins
 }
 
-/// Spawn `dreamvm-cli` with the supplied args and return its `Child` plus a
-/// joined-output reader thread handle. The reader thread continuously drains
-/// the child's stdout into a shared `Vec<u8>` so the test can poll on the
-/// buffer without deadlocking the child on a full pipe.
+type SharedBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+type DrainHandles = [std::thread::JoinHandle<()>; 2];
+
+/// Spawn `dreamvm-cli` with the supplied args and return its `Child`, a
+/// shared output buffer, and join handles for the two drain threads.
+///
+/// The drain threads pump stdout and stderr into `buf` continuously so the
+/// test can poll without blocking the child on a full pipe.  The caller
+/// should `join` the handles after `child.wait()` to ensure the final bytes
+/// are flushed into `buf` before cloning it for error messages.
 fn spawn_dreamvm_cli(
     binary: &std::path::Path,
     args: &[std::ffi::OsString],
-) -> std::io::Result<(
-    std::process::Child,
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-)> {
+) -> std::io::Result<(std::process::Child, SharedBuf, DrainHandles)> {
     let mut child = Command::new(binary)
         .args(args)
         .stdin(Stdio::piped())
@@ -130,10 +133,11 @@ fn spawn_dreamvm_cli(
     let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     // One drain thread per pipe; both feed into the same buffer so the test
     // sees the boot trace from stderr alongside the shell output from stdout.
-    for mut stream in [
+    let handles = [
         Box::new(stdout) as Box<dyn std::io::Read + Send>,
         Box::new(stderr) as Box<dyn std::io::Read + Send>,
-    ] {
+    ]
+    .map(|mut stream| {
         let buf = buf.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
@@ -145,9 +149,9 @@ fn spawn_dreamvm_cli(
                     }
                 }
             }
-        });
-    }
-    Ok((child, buf))
+        })
+    });
+    Ok((child, buf, handles))
 }
 
 /// Smoke test: drive `dream erl` (via `daemon --shell --start kernel`),
@@ -191,7 +195,8 @@ fn dream_erl_evaluates_one_plus_one() {
         args.push(ebin.as_os_str().to_owned());
     }
 
-    let (mut child, buf) = spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
 
     // Give the boot 5 seconds before sending input; it has to ensure_all_started
     // the kernel app, register user_drv, and have the shell process running.
@@ -216,6 +221,11 @@ fn dream_erl_evaluates_one_plus_one() {
 
     let _ = child.kill();
     let _ = child.wait();
+    // Join drain threads so `final_buf` includes the last bytes flushed
+    // after the child's write-end of the pipe was closed.
+    for h in drain_handles {
+        let _ = h.join();
+    }
 
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
@@ -235,7 +245,8 @@ fn dream_erl_prints_dream_banner_on_boot() {
     assert!(bin.is_file(), "binary missing: {}", bin.display());
 
     let args: Vec<std::ffi::OsString> = vec!["erl".into()];
-    let (mut child, buf) = spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_banner = false;
@@ -253,6 +264,11 @@ fn dream_erl_prints_dream_banner_on_boot() {
 
     let _ = child.kill();
     let _ = child.wait();
+    // Join drain threads so `final_buf` includes the last bytes flushed
+    // after the child's write-end of the pipe was closed.
+    for h in drain_handles {
+        let _ = h.join();
+    }
 
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
