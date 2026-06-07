@@ -394,22 +394,28 @@ fn map_get_atom(m: &SortedMap, key: &str) -> Option<String> {
 ///
 /// DREAM mirrors the OTP semantics: `poll(fd, POLLHUP, 0)` via rustix
 /// and returns `false` only when the kernel reports the hang-up bit.
-/// `Fd` selects which of the resource's fds to test (0 -> fd_in, else
-/// fd_out) per the OTP convention. v6 F1 fix: previously this ignored
-/// the fd argument and always returned `true`, which would cause
-/// prim_tty.erl to loop forever on a hung-up tty.
+///
+/// `Fd` is an atom (`stdin` | `stdout` | `stderr`) mirroring OTP's
+/// `tty_get_fd` (prim_tty_nif.c:228-239) which maps the atom to a raw
+/// fd via `atom_stdin -> fileno(stdin)` etc.  `stdin` maps to `fd_in`;
+/// `stdout` and `stderr` map to `fd_out`. Any other value is `badarg`.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    let fd_select = match &fd.0 {
-        Repr::Int(0) => 0,
-        Repr::Int(_) => 1,
+    // Resolve atom fd name to fd_in (stdin) vs fd_out (stdout/stderr),
+    // matching OTP's `tty_get_fd` atom dispatch (prim_tty_nif.c:228-239).
+    let use_fd_in = match &fd.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "stdin" => true,
+            "stdout" | "stderr" => false,
+            _ => return Err(badarg()),
+        },
         _ => return Err(badarg()),
     };
 
     with_state(&tty, |state| {
-        let borrowed = if fd_select == 0 {
+        let borrowed = if use_fd_in {
             state.fd_in()
         } else {
             state.fd_out()
@@ -1039,13 +1045,56 @@ mod tests {
         assert_eq!(b.atom().as_str(), "not_supported");
     }
 
+    /// F1 fix: `tty_is_open/2` second argument is an atom (`stdin` | `stdout` |
+    /// `stderr`), not an integer.  OTP's `tty_get_fd` (prim_tty_nif.c:228-239)
+    /// resolves the atom to a raw fd; passing an integer is always `badarg`.
     #[test]
-    fn tty_is_open_returns_true_for_live_resource() {
+    fn tty_is_open_stdout_atom_returns_true_for_live_resource() {
         let tty =
             unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
                 .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty, Term(Repr::Int(0))).expect("BIF return");
+        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdout")).expect("BIF return");
         assert_eq!(r, atom_true());
+    }
+
+    #[test]
+    fn tty_is_open_stdin_atom_returns_true_for_live_resource() {
+        let tty =
+            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
+                .clone();
+        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdin")).expect("BIF return");
+        assert_eq!(r, atom_true());
+    }
+
+    #[test]
+    fn tty_is_open_stderr_atom_returns_true_for_live_resource() {
+        let tty =
+            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
+                .clone();
+        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stderr")).expect("BIF return");
+        assert_eq!(r, atom_true());
+    }
+
+    #[test]
+    fn tty_is_open_integer_fd_returns_badarg() {
+        // Before the F1 fix, `Repr::Int(0)` was accepted; now it is `badarg`
+        // because OTP always passes an atom here.
+        let tty =
+            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
+                .clone();
+        let r = bif_prim_tty_tty_is_open_inner(tty.clone(), Term(Repr::Int(0)));
+        assert!(r.is_err(), "integer fd must be badarg, got {r:?}");
+        let r2 = bif_prim_tty_tty_is_open_inner(tty, Term(Repr::Int(1)));
+        assert!(r2.is_err(), "integer fd must be badarg, got {r2:?}");
+    }
+
+    #[test]
+    fn tty_is_open_unknown_atom_returns_badarg() {
+        let tty =
+            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
+                .clone();
+        let r = bif_prim_tty_tty_is_open_inner(tty, atom("notatty"));
+        assert!(r.is_err(), "unknown atom must be badarg, got {r:?}");
     }
 
     /// PTY-based test: window_size against a real pseudoterminal whose
