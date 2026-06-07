@@ -316,22 +316,59 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
 /// OTP stdlib re docs ("disables the use of numbered capturing parentheses
 /// in the pattern") -- only unnamed groups are demoted; named captures are
 /// preserved.
+/// Regex metacharacters that must be backslash-escaped when emitting a
+/// literal character inside a `\Q...\E` quotation block for the Rust
+/// `regex` crate (which does not support `\Q...\E` natively).
+fn escape_regex_meta(c: char, out: &mut String) {
+    // Rust `regex` metacharacters outside a character class.
+    // Reference: https://docs.rs/regex/latest/regex/#syntax
+    match c {
+        '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&'
+        | '~' | '\\' => {
+            out.push('\\');
+            out.push(c);
+        }
+        _ => out.push(c),
+    }
+}
+
 fn rewrite_no_auto_capture(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
+    // F2: track nesting depth instead of a bool so that POSIX classes
+    // like `[[:alpha:]]` (which have a nested `[`) do not exit the outer
+    // class on the inner `]`.
+    let mut class_depth: usize = 0;
 
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
-                // Escape: pass through the backslash and the next char verbatim.
-                out.push(ch);
-                if let Some(next) = chars.next() {
-                    out.push(next);
+                // F1: detect `\Q...\E` quotation blocks.
+                // Everything between `\Q` and `\E` is literal in PCRE2;
+                // the Rust `regex` crate does not support `\Q...\E`, so we
+                // emit each character individually with metacharacter escaping.
+                if chars.peek() == Some(&'Q') {
+                    chars.next(); // consume 'Q'
+                    loop {
+                        match chars.next() {
+                            None => break, // unterminated \Q...\E -- stop at EOL
+                            Some('\\') if chars.peek() == Some(&'E') => {
+                                chars.next(); // consume 'E'
+                                break;
+                            }
+                            Some(c) => escape_regex_meta(c, &mut out),
+                        }
+                    }
+                } else {
+                    // Regular escape: pass through the backslash and the next char verbatim.
+                    out.push(ch);
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
                 }
             }
-            '[' if !in_class => {
-                in_class = true;
+            '[' if class_depth == 0 => {
+                class_depth = 1;
                 out.push(ch);
                 // Handle `[^` and `[]` (bracket as first char) so they don't
                 // confuse the `]` detection.
@@ -342,11 +379,17 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
                     out.push(chars.next().unwrap());
                 }
             }
-            ']' if in_class => {
-                in_class = false;
+            '[' if class_depth > 0 => {
+                // F2: nested `[` inside a class (e.g. POSIX `[[:alpha:]]`) --
+                // increment depth so the matching `]` does not exit the outer class.
+                class_depth += 1;
                 out.push(ch);
             }
-            '(' if !in_class => {
+            ']' if class_depth > 0 => {
+                class_depth -= 1;
+                out.push(ch);
+            }
+            '(' if class_depth == 0 => {
                 // Peek at the next character to decide if this is already a
                 // special group form `(?...`.
                 if chars.peek() == Some(&'?') {
@@ -1671,6 +1714,101 @@ mod tests {
         // Actually: \( matches `(`, [(] matches `(`, \) matches `)` => matches `(()`.
         assert!(matches(mp.clone(), "(()"));
         assert!(!matches(mp, "abc"));
+    }
+
+    // -----------------------------------------------------------------------
+    // F1 -- \Q...\E quotation block handling (rewrite_no_auto_capture)
+    // OTP: PCRE2 pcre2pattern(3) "Quoted substrings" section.
+    // -----------------------------------------------------------------------
+
+    // \Qabc\E: plain literal span -- no metacharacters, passes through as-is.
+    #[test]
+    fn rewrite_no_auto_capture_q_e_plain_literal() {
+        // \Qabc\E should emit `abc` verbatim (no regex meta involved).
+        let out = rewrite_no_auto_capture(r"\Qabc\E");
+        assert_eq!(out, "abc");
+    }
+
+    // \Q(foo)\E: parens inside the quotation must not be rewritten to `(?:`.
+    // Before the fix, the `(` after `\Q` fell through to the group-rewrite arm.
+    #[test]
+    fn rewrite_no_auto_capture_q_e_parens_not_rewritten() {
+        let out = rewrite_no_auto_capture(r"\Q(foo)\E");
+        // `(` and `)` are metacharacters -> escaped as `\(` and `\)`.
+        assert_eq!(out, r"\(foo\)");
+    }
+
+    // \Q[\E: bracket inside quotation must be escaped so the Rust `regex`
+    // crate does not treat it as the start of a character class.
+    #[test]
+    fn rewrite_no_auto_capture_q_e_bracket_escaped() {
+        let out = rewrite_no_auto_capture(r"\Q[\E");
+        assert_eq!(out, r"\[");
+    }
+
+    // Unterminated \Q (no \E) -- consume to end of pattern without panic.
+    #[test]
+    fn rewrite_no_auto_capture_q_unterminated_survives() {
+        // `\Qabc` with no closing `\E` should emit `abc` and not panic.
+        let out = rewrite_no_auto_capture(r"\Qabc");
+        assert_eq!(out, "abc");
+    }
+
+    // \Q...\E followed by a capturing group: the group after \E is still rewritten.
+    #[test]
+    fn rewrite_no_auto_capture_q_e_then_group() {
+        // `\Qabc\E(x)` -- `abc` is literal, `(x)` is a capturing group and should
+        // be demoted to `(?:x)` by no_auto_capture.
+        let out = rewrite_no_auto_capture(r"\Qabc\E(x)");
+        assert_eq!(out, r"abc(?:x)");
+    }
+
+    // Integration: compile \Q(foo)\E with no_auto_capture -- must not error.
+    // Before the fix this produced a broken pattern that regex::bytes::Regex would reject.
+    #[test]
+    fn no_auto_capture_q_e_compiles_without_error() {
+        // A raw compile (not compile_with_opts which panics on error) so we can
+        // inspect the result shape.
+        let result =
+            bif_re_compile_2_inner(bin(r"\Q(foo)\E"), list(vec![atom("no_auto_capture")])).unwrap();
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected ok tuple, got {:?}",
+                    result
+                );
+            }
+            _ => panic!("expected 2-tuple, got {:?}", result),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // F2 -- POSIX / nested character class depth tracking (rewrite_no_auto_capture)
+    // OTP: PCRE2 supports `[[:alpha:]]` and nested classes.
+    // -----------------------------------------------------------------------
+
+    // Depth-tracking at the rewrite level: verify `rewrite_no_auto_capture` for
+    // a pattern with a POSIX class plus a capturing group emits `(?:` for the group.
+    #[test]
+    fn rewrite_no_auto_capture_posix_class_depth() {
+        // `[[:alpha:]](x)` -- the `(x)` is outside the POSIX class; must become `(?:x)`.
+        let out = rewrite_no_auto_capture("[[:alpha:]](x)");
+        assert_eq!(out, "[[:alpha:]](?:x)");
+    }
+
+    // [a-z\Q[\E] -- literal `[` inside char class via \Q quotation, followed by
+    // closing `]`.  The \Q[\E span inside a class should still emit `\[` and not
+    // advance the depth counter (we are already inside the class; `[` in a
+    // quotation span is just a literal).
+    #[test]
+    fn no_auto_capture_q_e_bracket_inside_class_compiles() {
+        // Pattern: `[a-z\Q[\E]` -- a class containing `a-z` and a literal `[`.
+        // After rewrite the `\Q[\E` becomes `\[`, so the class is `[a-z\[]`.
+        let mp = compile_with_opts(r"[a-z\Q[\E]", vec![atom("no_auto_capture")]);
+        assert!(matches(mp.clone(), "a"));
+        assert!(matches(mp.clone(), "["));
+        assert!(!matches(mp, "1"));
     }
 
     // ungreedy: quantifiers match as few characters as possible.
