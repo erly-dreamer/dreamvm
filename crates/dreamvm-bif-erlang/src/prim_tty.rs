@@ -1657,9 +1657,15 @@ mod tests {
             );
 
             // After the dropped future the fd must still work. The writer
-            // thread will deliver bytes after a short sleep -- just await
-            // the second future and let the reactor wake us.
-            let result = read_nif_via_async_fd(slave.as_fd(), 1024).await;
+            // thread will deliver bytes after a short sleep -- guard with a
+            // generous timeout so a delayed OS scheduler does not hang the
+            // test silently on a loaded CI runner.
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_nif_via_async_fd(slave.as_fd(), 1024),
+            )
+            .await
+            .expect("second read_nif timed out waiting for writer thread (2 s)");
             let Repr::Tuple(elems) = &result.0 else {
                 panic!("expected tuple, got {result:?}")
             };
