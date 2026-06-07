@@ -181,13 +181,10 @@ impl ShellState {
     /// as a raw int and convert via `rustix::stdio`, which returns safe
     /// borrows for the three standard fds without requiring `unsafe`
     /// (this crate `forbid(unsafe_code)`s). Phase 1 only ever opens
-    /// stdin/stdout/stderr in `tty_create`; any non-standard fd routes
-    /// defensively to stdin.
+    /// stdin in `tty_create`; non-standard fds are not yet supported and
+    /// are defensively treated as stdin.
     fn fd_in(&self) -> BorrowedFd<'static> {
-        match self.fd_in {
-            0 => rustix::stdio::stdin(),
-            _ => rustix::stdio::stdin(),
-        }
+        rustix::stdio::stdin()
     }
 
     fn fd_out(&self) -> BorrowedFd<'static> {
@@ -1119,6 +1116,9 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
                 if slot >= params.len() {
                     return Err(badarg());
                 }
+                if n < i32::MIN as i64 || n > i32::MAX as i64 {
+                    return Err(badarg());
+                }
                 params[slot] = Parameter::Number(n as i32);
                 slot += 1;
                 cursor = tail;
@@ -1333,6 +1333,38 @@ mod tests {
             panic!()
         };
         assert_eq!(bytes.as_slice(), clear);
+    }
+
+    /// F3 fix: `tputs_nif` rejects i64 parameters outside i32 range with
+    /// `badarg` rather than silently truncating. Verified against both
+    /// boundary extremes (i32::MAX + 1 and i32::MIN - 1).
+    #[test]
+    fn tputs_nif_oversized_param_returns_badarg() {
+        let cap = b"\x1b[%p1%dH";
+        let cap_with_nul = Term(Repr::Cons(Box::new((
+            Term(Repr::Binary(cap.to_vec())),
+            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
+        ))));
+
+        // i32::MAX + 1 should be rejected
+        let params_too_large = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(i32::MAX as i64 + 1)),
+            Term(Repr::Nil),
+        ))));
+        assert!(
+            bif_prim_tty_tputs_nif_inner(cap_with_nul.clone(), params_too_large).is_err(),
+            "i64 > i32::MAX must return badarg"
+        );
+
+        // i32::MIN - 1 should be rejected
+        let params_too_small = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(i32::MIN as i64 - 1)),
+            Term(Repr::Nil),
+        ))));
+        assert!(
+            bif_prim_tty_tputs_nif_inner(cap_with_nul, params_too_small).is_err(),
+            "i64 < i32::MIN must return badarg"
+        );
     }
 
     /// `tinfo_nif/0` returns a map with the three OTP-spec keys
