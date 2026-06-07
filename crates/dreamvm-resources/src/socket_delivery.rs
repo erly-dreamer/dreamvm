@@ -325,6 +325,15 @@ impl SocketDeliveryRegistry {
         }
     }
 
+    /// Return the number of currently registered sockets.
+    pub fn registration_count(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("socket registry poisoned")
+            .sockets
+            .len()
+    }
+
     /// Remove a socket from the registry (on close / owner exit).
     pub fn deregister(&self, id: u64) {
         let mut reg = self.inner.lock().expect("socket registry poisoned");
@@ -504,6 +513,14 @@ pub fn active_mode(id: u64) -> Option<ActiveMode> {
 #[cfg(not(loom))]
 pub fn set_owner(id: u64, owner: Pid) -> bool {
     current_or_fallback().set_owner(id, owner)
+}
+
+/// Return the number of registered sockets on the current registry.
+///
+/// See [`SocketDeliveryRegistry::registration_count`].
+#[cfg(not(loom))]
+pub fn registration_count() -> usize {
+    current_or_fallback().registration_count()
 }
 
 /// Remove a socket from the registry (on close / owner exit).

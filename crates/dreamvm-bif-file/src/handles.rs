@@ -139,6 +139,18 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
 
     match file_result {
         Ok(file) => {
+            // OTP rejects opening a directory without write intent: on Linux
+            // `open(dir, O_RDONLY)` succeeds and returns a dirfd, but
+            // subsequent `read` calls return EISDIR.  Erlang's `file:open`
+            // must return `{error, eisdir}` in that case, matching the
+            // behaviour of OTP's `prim_file_nif.c` / `unix_prim_file.c`
+            // which checks `S_ISDIR` on the opened fd and returns EISDIR.
+            //
+            // Detect the directory case via `metadata` on the std::fs::File
+            // (which calls `fstat` -- no TOCTOU race).
+            if !write_flag && !append_flag && file.metadata().is_ok_and(|m| m.is_dir()) {
+                return Ok(error_posix_term(PosixError::Eisdir));
+            }
             let handle = PrimFileHandle::new(file);
             let resource = Term(Repr::Resource(handle.into_resource_ref()));
             Ok(ok_file_descriptor(resource))

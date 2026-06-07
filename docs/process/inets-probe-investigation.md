@@ -468,7 +468,8 @@ first real gap so we can measure it precisely.
 | `erlang:alias/0,1` dispatch | FIXED: intercepted in `dispatch_runtime_bif` |
 | `gen_tcp:connect/4` native BIF | FIXED: added alongside connect/3 (httpc_handler uses 4-arg form) |
 | `public_key:cacerts_get()` / `pubkey_os_cacerts` | BLOCKED: `failed_load_cacerts, enoent`; separate from httpc HTTP round-trip (only needed for HTTPS). Probe bypasses via explicit `{ssl, [{verify, verify_none}]}` option. |
-| `httpc:handle_request/9` round-trip | IN-PROGRESS: connect/4 fix landed; scheduler slot budget may limit probe in debug mode |
+| `prim_file:open/2` directory check | FIXED: DREAM incorrectly opened dirs in read-only mode; added `fstat().is_dir()` check returning `{error, eisdir}` (matching OTP). |
+| `httpc:request/4` full round-trip | GREEN -- 403 Forbidden response received and parsed. `inets_boot_httpd_httpc_roundtrip` passes in 4.55s. |
 
 ---
 
@@ -641,6 +642,74 @@ determined by reading alone; direct instrumentation is needed.
 
 ---
 
+## Session 4 findings (2026-06-07) -- ROOT CAUSE FOUND AND FIXED
+
+Systematic instrumentation via `DREAMVM_TRACE_SOCKET_DELIVERY=1` traced:
+
+### Step 1: socket delivery IS working
+
+Both sockets (id=1 for pid=50, id=2 for pid=51) ARE registered and the reader
+tasks DO push data. Three chunks arrive at pid=50's socket:
+
+| Chunk | Bytes | Preview |
+|-------|-------|---------|
+| 1 | 191 | `HTTP/1.1 200 OK\r\nDate: ...` |
+| 2 | 140 | `HTTP/1.1 500 Internal Server Error\r\n...` |
+| 3 | 428 | `<HTML> <HEAD> <TITLE>Internal Server Error...` |
+
+The 200 OK + 500 ISE combination is the bug signature: httpd sends TWO responses.
+
+### Step 2: root cause -- `prim_file:open/2` accepts directories
+
+When httpd's `mod_get` tries to serve `GET /` against document_root `/tmp/`:
+
+```
+Path = mod_alias:path(...) = "/tmp/"
+file:open("/tmp/", [raw, binary])  →  SHOULD return {error, eisdir}
+                                   →  DREAM returned {ok, Fd}   ← BUG
+```
+
+On Linux, `open(dir, O_RDONLY)` succeeds and returns a directory fd. DREAM's
+`prim_file:open/2` (`handles.rs::open`) used `OpenOptions::open()` which
+follows the same Linux semantics: the open succeeds. OTP's `prim_file_nif.c`
+checks `S_ISDIR` on the opened fd and returns `EISDIR`; DREAM did not.
+
+### Step 3: the 200+500 sequence
+
+1. `mod_get:do` calls `file:open("/tmp/", ...)` → `{ok, Fd}` (directory fd)
+2. `get_modification_date("/tmp/")` → `file:read_file_info` → `{ok, FileInfo{size=4096}}`
+3. `send_header(ModData, 200, [{content_length, "4096"}, ...])` → **200 OK sent**
+4. `send_body(SocketType, Socket, Fd)` → `file:read(Fd, ChunkSize)` → crashes
+   (no matching pattern for `{error, eisdir}` in `send_body`)
+5. Exception propagates to `traverse_modules` catch
+6. `send_status(ModData, 500, none)` → **500 ISE sent** (140+428 bytes)
+
+### Step 4: httpc_handler stall
+
+httpc_handler parses the 200 OK headers. `Content-Length: 4096` (directory
+size). It expects 4096 body bytes. The "body" it receives is the 500 ISE
+response (140+428 = 568 bytes). `whole_body(568_bytes, 4096)` returns
+a continuation; httpc_handler re-arms `{active, once}` and waits for the
+remaining ~3528 bytes that will never come (the keep-alive connection stays
+open for 150 seconds).
+
+### Fix
+
+`crates/dreamvm-bif-file/src/handles.rs::open`: after a successful
+`OpenOptions::open()` in read-only mode (no write/append), call
+`file.metadata().is_ok_and(|m| m.is_dir())`. If true, return
+`{error, eisdir}`. This matches OTP's `prim_file_nif.c` behaviour
+(`S_ISDIR` check on the opened fd).
+
+Result: `file:open("/tmp/", [raw, binary])` now returns `{error, eisdir}`.
+`httpd_file:handle_error(eisdir, ...)` returns a 403 status.
+`send_status(ModData, 403, ...)` sends the correct 403 Forbidden response.
+httpc_handler receives the complete 403 response (128+189 bytes) and
+delivers `{ok, {{HTTP/1.1, 403, Forbidden}, Headers, Body}}` to pid=2.
+The probe completes successfully in 4.55 seconds.
+
+---
+
 ## Order of attack (revised)
 
 1. **DONE -- `file_server_2`** landed. Chain A green.
@@ -651,10 +720,11 @@ determined by reading alone; direct instrumentation is needed.
 
 4. **DONE -- `gen_tcp:connect/4`** native BIF added. httpc_handler can connect.
 
-5. **OPEN -- `{active, once}` delivery in inets context.** Socket reader tasks
-   are spawned but never deliver. Isolation confirmed: simple probes work,
-   full inets boot does not. Root cause: unknown -- requires direct
-   instrumentation of `socket_delivery_registry` at drain time.
+5. **DONE -- `prim_file:open/2` directory check.** DREAM incorrectly opened
+   directories in read-only mode. Fixed: check `fstat().is_dir()` and return
+   `{error, eisdir}`. Full inets probe passes: `httpc:request/4` delivers
+   a 403 Forbidden response in 4.55 seconds. Acceptance gate: `#[ignore]`
+   removed from `inets_boot_httpd_httpc_roundtrip`.
 
 6. **Deferred -- `pubkey_os_cacerts` cacerts loading.** Required for HTTPS
    but not for the HTTP probe. Debug `load_from_file` failure separately.

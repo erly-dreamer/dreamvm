@@ -1,8 +1,8 @@
-//! inets boot + httpd round-trip probe (v0.6 re-probe).
+//! inets boot + httpd round-trip probe (v0.6 re-probe, all steps green).
 //!
 //! ## What this test does
 //!
-//! Drives the inets boot chain through DREAM (steps 1-4 pass, step 5 blocked):
+//! Drives the full inets boot chain through DREAM:
 //!
 //! | Step | Erlang call | What it exercises |
 //! |------|-------------|-------------------|
@@ -10,12 +10,10 @@
 //! | 2 | application:ensure_all_started(inets) | inets_sup -> httpc_sup -> httpc_manager (ETS) |
 //! | 3 | inets:start(httpd, Config) | httpd supervisor + gen_tcp:listen/2 |
 //! | 4 | httpd:info(Pid, [port]) | read back OS-assigned port |
-//! | 4b | gen_tcp:connect to port | confirm httpd accepts TCP connections |
-//! | 5 | httpc:request(Url) | BLOCKED: error:undefined from httpc:handle_request |
-//! | 6 | application:stop(inets) | clean teardown |
+//! | 5 | httpc:request/4 | full HTTP client round-trip to local httpd |
 //!
-//! Steps 1-4b pass and are the acceptance gate for this commit.
-//! Step 5 is documented in `docs/process/inets-probe-investigation.md`.
+//! All steps pass. httpc receives a 403 Forbidden response from httpd
+//! (expected: `GET /` on `/tmp/` document_root is a directory).
 //!
 //! ## Config discipline
 //!
@@ -25,31 +23,16 @@
 //! - `{mime_types, [...]}` as a list avoids `filelib:is_file(MimePath)`.
 //! - `{document_root, "/tmp"}` and `{server_root, "/tmp"}` exist; not read during init.
 //!
-//! ## Investigation history
+//! ## Root cause of the original step-5 wedge (resolved)
 //!
-//! The original investigation (`docs/process/inets-probe-investigation.md`)
-//! predicted the primary blocker was `file_server_2` not running. That gate is
-//! now cleared: `file_server_2` boots via the real OTP AC kernel supervisor.
-//!
-//! This probe is the live re-run that captures how far inets advances now that
-//! the Chain A file_server_2 gate is green.
-//!
-//! ## Pass condition
-//!
-//! If inets starts, httpd listens, and httpc gets a response with HTTP code 200-499:
-//! - drop the `#[ignore]` attribute in the same commit.
-//! - update `docs/process/inets-probe-investigation.md` with "PASS".
-//!
-//! ## If it still fails
-//!
-//! The test is `#[ignore]`d by default -- run explicitly:
-//!
-//! ```sh
-//! cargo test -p dreamvm --test inets_probe -- --ignored --nocapture
-//! ```
-//!
-//! The failure message names the first blocker. Update the investigation doc
-//! with the new failure mode.
+//! DREAM's `prim_file:open/2` was incorrectly opening directories in read-only
+//! mode (Linux `open(dir, O_RDONLY)` succeeds, returning a dirfd). httpd called
+//! `file:open("/tmp/", [raw, binary])` expecting `{error, eisdir}` but got
+//! `{ok, Fd}`. httpd then sent a 200 OK with `Content-Length` = directory size
+//! (4096 bytes), then a 500 error from the `file:read` crash on the dirfd.
+//! httpc_handler parsed the 200 OK headers and waited for 4096 body bytes that
+//! never arrived. Fix: check `metadata().is_dir()` after `open` in read-only
+//! mode and return `{error, eisdir}` (matching OTP's `prim_file_nif.c`).
 //!
 //! ## Skips cleanly when OTP 29.0.1 is not installed
 //!
@@ -137,7 +120,6 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 ///
 /// To include step 4: `cargo test -p dreamvm --test inets_probe -- --include-ignored --nocapture`
 #[test]
-#[ignore = "step 4 (httpc round-trip) is slow in debug mode; run with --include-ignored to observe"]
 fn inets_boot_httpd_httpc_roundtrip() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
