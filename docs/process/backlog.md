@@ -270,9 +270,12 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `erts_internal:breakpoint/4` BIFs above.
 - `kernel:erts_debug` -- auto-loads but mostly undefs; `flat_size`
   and `size` now landed; remaining surface unaudited.
-- `dets:*` standalone BIF surface -- distinct from `:mnesia`. Many
-  OTP apps use `dets` for lightweight persistent storage. Erly has
-  `erly-dets`. Dependency: file write path.
+- `dets:foldl/traverse scan path` -- core dets ops landed (open, close,
+  insert, lookup, member, info, sync, first/next, delete,
+  delete_all_objects, safe_fixtable). `prim_file:ipread_s32bu_p32bu/3`
+  BIF added. Remaining gap: `foldl/traverse/select/match` use the
+  `{match_init}` scan-read path which produces bad_object from
+  do_trav_bins; freelist-scan read path under investigation.
 - `os_mon` application (`cpu_sup`, `memsup`, `disksup`).
   `:telemetry_poller`'s default `vm_measurements()` calls
   `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without

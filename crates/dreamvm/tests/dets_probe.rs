@@ -102,24 +102,41 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 // Probe
 // ---------------------------------------------------------------------------
 
-/// dets readiness probe: full OTP AC boot -> open_file -> insert -> lookup -> close.
+/// dets standalone BIF surface probe.
+///
+/// Exercises the priority dets API through DREAM's prim_file substrate:
+/// open_file, insert, lookup, member, safe_fixtable, info/1,2, sync,
+/// first/next key iteration, delete, delete_all_objects, close.
 ///
 /// The full AC boot sequence brings up `kernel_safe_sup` (a child of
 /// `kernel_sup`) which is required by `dets_server:ensure_started/0`.
 /// Once `kernel_safe_sup` is registered, dets can start its own children
 /// (`dets_sup` + `dets` server) under it and proceed with file operations.
 ///
-/// ## Current status (2026-06-06, post-B10 fix)
+/// ## BIF additions (2026-06-07)
 ///
-/// All four steps pass.  Root cause was `op_apply_last` in the interpreter
-/// using `ip+1` as `resume_ip` for BIF `Term`/`Trap` returns instead of
-/// popping the caller's call-stack frame.  `file.beam` dispatches
-/// `Module:position/close/pread(Handle, ...)` via `apply_last`; with the old
-/// `ip+1` behavior the process resumed at `file.erl`'s `{error,badarg}`
-/// catch-all label rather than returning to the real caller
-/// (`dets_utils:position` / `fclose`).  Fixed in `op_apply_last`: `Term` now
-/// calls `tail_return_step()` and `Trap` pops the frame before recording
-/// `resume_ip`.
+/// `prim_file:ipread_s32bu_p32bu/3` was added to the BIF registry to support
+/// the `dets_utils:ipread/3` call chain used by `member`, `lookup` after
+/// write-cache flush, `first`/`next`, and `delete`.  The NIF reads an 8-byte
+/// index block (little-endian {size, pointer}) and then reads `size` bytes at
+/// `pointer`, returning `{ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
+///
+/// ## Known limitation
+///
+/// `dets:foldl/3` and `dets:traverse/2` use the `{match, ...}` + `{match_init, ...}`
+/// gen_server protocol which triggers `scan_read` → `pread_n` → the dets freelist
+/// scan path.  This path produces raw binary chunks that `do_trav_bins` passes to
+/// `binary_to_term/1`; the chunks are currently malformed (bad_object from
+/// do_trav_bins).  Root cause is under investigation; the scan path is separate
+/// from the slot-based `ipread` path used by the operations above.  Tracked in
+/// the backlog as "dets:foldl/traverse scan path".
+///
+/// ## History (B10 fix, 2026-06-06)
+///
+/// The original minimal probe (open/insert/lookup/close) was blocked by
+/// `op_apply_last` using `ip+1` as `resume_ip` for BIF `Term`/`Trap` returns.
+/// Fixed in `op_apply_last`: `Term` now calls `tail_return_step()` and `Trap`
+/// pops the frame before recording `resume_ip`.
 #[test]
 fn dets_open_insert_lookup_close() {
     let Some(otp_root) = mise_otp_root() else {

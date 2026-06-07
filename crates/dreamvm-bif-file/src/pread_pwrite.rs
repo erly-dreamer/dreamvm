@@ -338,6 +338,158 @@ fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:ipread_s32bu_p32bu/3
+// ---------------------------------------------------------------------------
+
+/// `prim_file:ipread_s32bu_p32bu(Fd, Offset, MaxSize) ->
+///     {ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
+///
+/// Indexed positioned read: reads an 8-byte index block at `Offset` that
+/// encodes `{Size :: u32be, Pointer :: u32be}`, then reads `Size` bytes at
+/// `Pointer`.  Returns:
+/// - `{ok, {Size, Pointer, <<Size:32, ...>>}}` on success.
+/// - `eof` when the index block is too short (< 8 bytes), or when
+///   `Size > MaxSize`, or when the payload read returns 0 bytes.
+/// - `{error, Reason}` on I/O error.
+///
+/// This is the NIF `ipread_s32bu_p32bu_nif` from
+/// `erts/emulator/nifs/common/prim_file_nif.c:914`.  OTP's
+/// `prim_file.erl:ipread_s32bu_p32bu/3` calls `get_fd_data` to extract the
+/// raw NIF resource and passes it to the NIF.  DREAM intercepts at the
+/// `prim_file:ipread_s32bu_p32bu/3` level (accepting the full fd term) so the
+/// `get_fd_data` extraction in `prim_file.erl` never runs.
+///
+/// The `MaxSize` argument is `(1 bsl 31) - 1` when the caller passes
+/// `infinity`; `prim_file.erl` does this substitution before calling the NIF.
+/// DREAM's BIF intercept fires before `prim_file.erl` runs, so we must handle
+/// the `infinity` atom ourselves.
+///
+/// Used by `dets_utils:ipread/3` on every slot lookup / member / foldl / traverse.
+pub(crate) fn ipread_s32bu_p32bu3(
+    fd_term: &Term,
+    offset_term: &Term,
+    max_size_term: &Term,
+) -> Result<BifReturn, Exception> {
+    let pointer_offset: u64 = match &offset_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as u64,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // `infinity` is substituted by prim_file.erl before calling the NIF, but
+    // DREAM intercepts before prim_file.erl runs, so handle it here.
+    let max_payload_size: u64 = match &max_size_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as u64,
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => (1u64 << 31) - 1,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let handle = crate::handles::extract_handle(fd_term)?;
+    let file = clone_file(handle)?;
+
+    trap_io(async move {
+        tokio::task::spawn_blocking(move || {
+            blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size)
+        })
+        .await
+        .unwrap_or_else(|_| error_term(atom_closed()))
+    })
+}
+
+/// Execute the ipread: read the 8-byte index block, then the payload.
+///
+/// Index block layout (OTP `prim_file_nif.c:935`):
+///   bytes[0..4] -> payload_size  (big-endian u32)
+///   bytes[4..8] -> payload_offset (big-endian u32)
+///
+/// Returns `{ok, {Size, Pointer, Data}}` | `eof` | `{error, Reason}`.
+fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_size: u64) -> Term {
+    use rustix::io::{Errno, pread};
+    use std::os::unix::io::AsFd;
+
+    // Step 1: read the 8-byte index block.
+    let mut index_block = [0u8; 8];
+    let mut bytes_read = 0usize;
+    while bytes_read < 8 {
+        match pread(
+            file.as_fd(),
+            &mut index_block[bytes_read..],
+            pointer_offset + bytes_read as u64,
+        ) {
+            Ok(0) => break,
+            Ok(n) => bytes_read += n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return error_term(errno_to_atom(e)),
+        }
+    }
+    if bytes_read < 8 {
+        // Short read: at or near EOF of the index block.  OTP returns `eof`.
+        return atom_eof();
+    }
+
+    let payload_size = u32::from_be_bytes(index_block[0..4].try_into().expect("4 bytes")) as u64;
+    let payload_offset = u32::from_be_bytes(index_block[4..8].try_into().expect("4 bytes")) as u64;
+
+    if payload_size > max_payload_size {
+        return atom_eof();
+    }
+
+    // Step 2: read `payload_size` bytes at `payload_offset`.
+    if payload_size == 0 {
+        // Zero-size payload (empty slot: <<0:32, 0:32>>).
+        // OTP NIF: `enif_alloc_binary(0, ...)` then `efile_preadv` returns 0 bytes,
+        // so it returns `{ok, {0, payload_offset, eof}}`.
+        // `dets_utils:ipread` maps `{ok, {0, 0, eof}}` -> `[]` (empty slot).
+        return ok_ipread_tuple_eof(payload_size, payload_offset);
+    }
+
+    let mut payload = vec![0u8; payload_size as usize];
+    let mut written = 0usize;
+    while written < payload.len() {
+        match pread(
+            file.as_fd(),
+            &mut payload[written..],
+            payload_offset + written as u64,
+        ) {
+            Ok(0) => break, // eof mid-payload
+            Ok(n) => written += n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return error_term(errno_to_atom(e)),
+        }
+    }
+
+    if written == 0 {
+        // Payload offset is at or past EOF: return `{ok, {Size, Offset, eof}}`.
+        return ok_ipread_tuple_eof(payload_size, payload_offset);
+    }
+
+    payload.truncate(written);
+    ok_ipread_tuple(payload_size, payload_offset, payload)
+}
+
+/// Build `{ok, {Size, Pointer, Data}}`.
+fn ok_ipread_tuple(size: u64, pointer: u64, data: Vec<u8>) -> Term {
+    Term(Repr::Tuple(vec![
+        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
+        Term(Repr::Tuple(vec![
+            Term::from(size as i64),
+            Term::from(pointer as i64),
+            Term(Repr::Binary(data)),
+        ])),
+    ]))
+}
+
+/// Build `{ok, {Size, Pointer, eof}}` (zero-byte payload read at valid offset).
+fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
+    Term(Repr::Tuple(vec![
+        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
+        Term(Repr::Tuple(vec![
+            Term::from(size as i64),
+            Term::from(pointer as i64),
+            atom_eof(),
+        ])),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
@@ -597,6 +749,130 @@ mod tests {
             pwrite3(&fd, &offset, &data).is_err(),
             "negative offset must be badarg"
         );
+    }
+
+    #[test]
+    fn ipread_s32bu_p32bu_slot_with_data() {
+        // Write a synthetic DETS-style slot + bucket to a temp file and verify
+        // that ipread_s32bu_p32bu reads the bucket correctly.
+        //
+        // Slot (8 bytes at offset 0):  <<21:32, 8:32>>  (BinsSize=21, NewPos=8)
+        // Bucket (21 bytes at offset 8):
+        //   <<21:32, 0x12345678:32, 0:32, ...>>  (ACTIVE marker + padding)
+        let _guard = rt().enter();
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+
+        // Build synthetic slot + bucket bytes.
+        // Slot: payload_size=21 at payload_offset=8.
+        // Bucket: 21 bytes starting with <<21:32, 0x12345678:32, ...>>.
+        let payload: Vec<u8> = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&21u32.to_be_bytes()); // BinSize = 21 (4 bytes)
+            v.extend_from_slice(&0x12345678u32.to_be_bytes()); // ?ACTIVE (4 bytes)
+            v.extend_from_slice(&0u32.to_be_bytes()); // size field (4 bytes)
+            v.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05]); // 9 bytes of object data
+            assert_eq!(v.len(), 21, "payload must be exactly 21 bytes");
+            v
+        };
+
+        // Slot entry: <<payload_size:32, payload_offset:32>> = <<21:32, 8:32>>.
+        let slot: Vec<u8> = {
+            let mut v = Vec::with_capacity(8);
+            v.extend_from_slice(&21u32.to_be_bytes()); // payload_size
+            v.extend_from_slice(&8u32.to_be_bytes()); // payload_offset (right after slot)
+            v
+        };
+
+        // Write slot then payload.
+        let mut file_bytes = slot;
+        file_bytes.extend_from_slice(&payload);
+        std::fs::write(tmp.path(), &file_bytes).expect("write test file");
+
+        let (fd, _tmp2) = open_temp_fd();
+        // Re-open the temp file we just wrote.
+        let fd_term = {
+            let modes = Term(Repr::Cons(Box::new((
+                Term::atom(Atom::from_utf8(b"read").expect("atom")),
+                Term(Repr::Cons(Box::new((
+                    Term::atom(Atom::from_utf8(b"binary").expect("atom")),
+                    Term(Repr::Nil),
+                )))),
+            ))));
+            let res = crate::handles::open(tmp.path(), &modes).expect("open ok");
+            if let Repr::Tuple(ref elems) = res.0 {
+                elems[1].clone()
+            } else {
+                panic!("bad open result")
+            }
+        };
+        let _ = fd; // suppress warning
+
+        // ipread at offset 0, max_size infinity atom.
+        let offset_term = Term::from(0i64);
+        let max_term = Term::atom(Atom::from_utf8(b"infinity").expect("atom"));
+        let result =
+            unwrap_bif(ipread_s32bu_p32bu3(&fd_term, &offset_term, &max_term).expect("ipread ok"));
+
+        // Expected: {ok, {21, 8, <<...21 bytes...>>}}.
+        let Repr::Tuple(outer) = &result.0 else {
+            panic!("expected outer tuple")
+        };
+        assert_eq!(outer.len(), 2);
+        assert_eq!(term_tag(&outer[0]), "ok");
+        let Repr::Tuple(inner) = &outer[1].0 else {
+            panic!("expected inner tuple")
+        };
+        assert_eq!(inner.len(), 3);
+        // size = 21
+        assert!(matches!(&inner[0].0, Repr::Int(21)));
+        // pointer = 8
+        assert!(matches!(&inner[1].0, Repr::Int(8)));
+        // data = 21 bytes
+        let Repr::Binary(data) = &inner[2].0 else {
+            panic!("expected binary data")
+        };
+        assert_eq!(data.len(), 21);
+        assert_eq!(&data[0..4], &21u32.to_be_bytes());
+        assert_eq!(&data[4..8], &0x12345678u32.to_be_bytes());
+    }
+
+    #[test]
+    fn ipread_s32bu_p32bu_empty_slot_returns_eof_tuple() {
+        // Slot with <<0:32, 0:32>> -> should return {ok, {0, 0, eof}}.
+        let _guard = rt().enter();
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        std::fs::write(tmp.path(), [0u8; 8]).expect("write empty slot");
+
+        let modes = Term(Repr::Cons(Box::new((
+            Term::atom(Atom::from_utf8(b"read").expect("atom")),
+            Term(Repr::Nil),
+        ))));
+        let res = crate::handles::open(tmp.path(), &modes).expect("open ok");
+        let fd_term = if let Repr::Tuple(ref elems) = res.0 {
+            elems[1].clone()
+        } else {
+            panic!("bad open result")
+        };
+
+        let offset_term = Term::from(0i64);
+        let max_term = Term::from(2147483647i64); // (1 bsl 31) - 1
+        let result =
+            unwrap_bif(ipread_s32bu_p32bu3(&fd_term, &offset_term, &max_term).expect("ipread ok"));
+
+        // Empty slot: payload_size=0, payload_offset=0, payload read returns 0 bytes.
+        // Rust implementation: returns {ok, {0, 0, eof}} (size==0 forces eof path).
+        let Repr::Tuple(outer) = &result.0 else {
+            panic!("expected outer tuple")
+        };
+        assert_eq!(outer.len(), 2);
+        assert_eq!(term_tag(&outer[0]), "ok");
+        let Repr::Tuple(inner) = &outer[1].0 else {
+            panic!("expected inner tuple")
+        };
+        assert_eq!(inner.len(), 3);
+        assert!(matches!(&inner[0].0, Repr::Int(0)));
+        assert!(matches!(&inner[1].0, Repr::Int(0)));
+        assert_eq!(term_tag(&inner[2]), "eof");
     }
 
     #[test]

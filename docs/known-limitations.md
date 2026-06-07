@@ -88,13 +88,20 @@ counters until this lands. The underlying blocker is the
 `apply_fun` trap+resume substrate.
 Backlog: "telemetry is no-op" in the compat matrix summary.
 
-**MISSING: `dets:*`.**
-The `dets` module is not implemented. Applications that use `dets`
-for lightweight persistent storage will fail.
-Workaround: use ETS for in-memory storage; `ets:tab2file/2` for
-limited persistence (see `ets:tab2file` note below). For
-mnesia-backed storage, see the mnesia entry.
-Backlog: "`dets:*` standalone BIF surface" in Stdlib BIFs.
+**PARTIAL: `dets:foldl/3`, `dets:traverse/2`, `dets:select/*`, `dets:match/*`.**
+Core dets operations work: `open_file`, `close`, `insert`, `lookup`, `member`,
+`info/1,2`, `sync`, `first`, `next`, `delete`, `delete_all_objects`,
+`safe_fixtable`.  The `prim_file:ipread_s32bu_p32bu/3` BIF was added to
+support the `dets_utils:ipread/3` slot-lookup path.
+
+The `dets:foldl/3`, `dets:traverse/2`, `dets:select/*`, and `dets:match/*`
+operations use the dets scan path (`{match, ...}` + `{match_init, ...}`
+gen_server protocol, `scan_read` via `pread_n`), which produces raw binary
+chunks that `do_trav_bins` feeds to `binary_to_term/1`.  The chunks are
+currently malformed (bad_object from do_trav_bins); the freelist-scan read path
+is under investigation.  Applications that rely on dets table scanning will fail.
+Workaround: use `first`/`next`/`lookup` iteration instead of `foldl`/`traverse`.
+Backlog: "dets:foldl/traverse scan path" in Stdlib BIFs.
 
 **MISSING: `:mnesia`.**
 Not implemented. Trigger for implementation: any application using

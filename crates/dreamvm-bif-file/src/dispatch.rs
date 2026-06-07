@@ -14,7 +14,8 @@ use crate::ops::{
     bif_erl_prim_loader_read_file_1_shim, bif_file_native_name_encoding_0_shim,
     bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim,
     bif_prim_file_del_dir_1_shim, bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim,
-    bif_prim_file_list_dir_1_shim, bif_prim_file_make_dir_1_shim, bif_prim_file_make_link_2_shim,
+    bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_list_dir_1_shim,
+    bif_prim_file_make_dir_1_shim, bif_prim_file_make_link_2_shim,
     bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim, bif_prim_file_position_2_shim,
     bif_prim_file_pread_2_shim, bif_prim_file_pread_3_shim, bif_prim_file_pwrite_2_shim,
     bif_prim_file_pwrite_3_shim, bif_prim_file_read_2_shim, bif_prim_file_read_file_1_shim,
@@ -210,6 +211,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // -----------------------------------------------------------------------
     // prim_file -- positioned / streaming I/O (v0.6 Chain F on-demand)
     // -----------------------------------------------------------------------
+    BifEntry {
+        module: "prim_file",
+        function: "ipread_s32bu_p32bu",
+        arity: 3,
+        cost: 10,
+        func: bif_prim_file_ipread_s32bu_p32bu_3_shim,
+    },
     BifEntry {
         module: "prim_file",
         function: "read",

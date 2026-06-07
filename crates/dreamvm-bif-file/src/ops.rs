@@ -661,6 +661,28 @@ pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:ipread_s32bu_p32bu/3
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:ipread_s32bu_p32bu/3`.
+///
+/// `prim_file:ipread_s32bu_p32bu(Fd, Offset, MaxSize) ->
+///     {ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
+///
+/// Indexed positioned read used by `dets_utils:ipread/3` on every slot
+/// lookup / member / foldl / traverse operation.  Reads an 8-byte index
+/// block at `Offset` then reads the data block it points to.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:461` wraps
+/// `prim_file_nif.c:ipread_s32bu_p32bu_nif`.
+pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::pread_pwrite::ipread_s32bu_p32bu3(&args[0], &args[1], &args[2])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:pread/3
 // ---------------------------------------------------------------------------
 
