@@ -2045,6 +2045,34 @@ fn dispatch_init<P: SchedulingPolicy>(
         // OTP source: `erts/preloaded/src/init.erl:1861-1878`,
         //             `lib/kernel/src/kernel.erl:233` (`init(on_load)`).
         ("run_on_load_handlers", 0) => Some(Ok(ok_atom())),
+        // init:get_status() -> {InternalStatus, ProvidedStatus}
+        //
+        // OTP: `erts/preloaded/src/init.erl:448-452`. Sends `get_status` to
+        // the `init` process; the handler at line 820 replies `{init, Status}`
+        // where Status is the `#state.status` field -- `{starting, starting}`
+        // at boot start, `{started, started}` after the kernel supervisor is
+        // up, and `{stopping, _}` during shutdown.
+        //
+        // DREAM has no `init` process, so falling through to `init.beam` would
+        // execute `init ! {self(), get_status}` -- a send to an unregistered
+        // name, which raises `badarg`. The intercept returns `{started, started}`
+        // to indicate that the system is fully running. DREAM reaches this call
+        // after the kernel application has started, so `started` is correct.
+        //
+        // Callers: `group_history:init_running/0` (called from
+        // `group_history:history_status/0`, called from `group_history:load/0`,
+        // which fires when the shell group process starts). `init_running/0`
+        // returns `false` only when the status is `{stopping, _}`; any other
+        // value (including `{started, started}`) produces `true`, which allows
+        // history loading to proceed.
+        //
+        // OTP source: `erts/preloaded/src/init.erl:448-452`, `820-821`.
+        //             `lib/kernel/src/group_history.erl:202-207`.
+        ("get_status", 0) => {
+            let started =
+                Term::atom(erly_symbols::Atom::from_utf8(b"started").expect("started atom"));
+            Some(Ok(Term(Repr::Tuple(vec![started.clone(), started]))))
+        }
         _ => None,
     }
 }
