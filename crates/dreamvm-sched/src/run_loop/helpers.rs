@@ -309,21 +309,22 @@ pub(super) fn build_long_schedule_msg(
     ]))
 }
 
-/// Deliver a system monitor message to `mon_pid` and flip it Waiting ->
-/// Runnable so it picks up the message at its next slot.
+/// Queue a system monitor message to `mon_pid`'s mailbox.
 ///
-/// This is the "external delivery" contract (`ProcessTable::deliver_external`):
-/// push the message and enqueue a wakeup. The scheduler's wakeup drain then
-/// transitions the monitor process before the next `pool.dequeue`.
+/// Uses `table.send` (not `deliver_external`): the message is appended
+/// to the mailbox but the process status is NOT changed here.  The
+/// caller is responsible for enqueuing a wakeup so the monitor process
+/// runs at its next slot.  Both current callers follow this pattern
+/// immediately after calling this function.
 ///
-/// Called from within `run_one` after the GC and long_schedule checks, at a
-/// point where `self.table` is exclusively owned (no other borrow of the
-/// table is live). Using `table.send` here (not `deliver_external`) because
-/// the scheduler will handle the wakeup via `pending_wakeups` on the next
-/// slot boundary.
+/// **Caller contract**: every call site must follow this with a wakeup
+/// enqueue (e.g., push to `pending_wakeups`) or use
+/// `table.deliver_external` instead.  A future caller that omits the
+/// wake step will silently leave the monitor process blocked even
+/// though it has mail -- the `send`-without-status-flip pattern does
+/// not self-document its precondition.
 pub(super) fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &ErlPid, msg: Term) {
-    // `send` appends to mailbox without changing status; the outer caller
-    // is responsible for waking the monitor process if needed.
+    // Enqueue message only; caller must trigger the wakeup separately.
     table.send(mon_pid, msg);
 }
 

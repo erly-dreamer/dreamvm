@@ -19,9 +19,11 @@
 //! - `write_nif/2`         -- iovec write to the TTY fd
 //! - `read_nif/3`          -- async read via `BifReturn::Trap(future)`
 //!   backed by `tokio::io::unix::AsyncFd`. Awaits stdin readability,
-//!   then performs one non-blocking read and returns `{ok, Binary}`,
-//!   `{ok, <<>>}` on EAGAIN/EINTR (matches the OTP NIF), or
-//!   `{error, closed}` on EOF.
+//!   then performs one non-blocking read and returns `{ok, Binary}` on
+//!   data, `{ok, <<>>}` on `EINTR` (OTP-compatible bounce through Erlang),
+//!   re-arms the reactor on `EAGAIN` (avoids round-trip; matches OTP's
+//!   fall-through to zero-byte result but without the Erlang bounce), or
+//!   `{error, closed}` on EOF/EIO.
 //! - `sizeof_wchar/0`      -- returns 4 (Unix glibc/musl)
 //! - `isprint/1`           -- POSIX printability test (libc-equivalent via
 //!   Rust's `char::is_alphanumeric` family)
@@ -763,7 +765,12 @@ async fn read_nif_via_async_fd(fd: BorrowedFd<'_>, n_req: usize) -> Term {
                 guard.clear_ready();
             }
             Err(rustix::io::Errno::INTR) => {
-                // Same as OTP: treat EINTR as a zero-byte read.
+                // EINTR: signal interrupted the read. Return `{ok, <<>>}`
+                // so the Erlang reader loop re-arms the select and retries.
+                // OTP does the same (falls through to `res = 0` path then
+                // returns `{ok, <<>>}`). Unlike EAGAIN (which we handle by
+                // re-arming and re-awaiting here to save a round-trip),
+                // EINTR bounces back through Erlang.
                 return ok_tuple(Term(Repr::Binary(Vec::new())));
             }
             // Linux pty slave returns EIO when the master is closed
