@@ -126,7 +126,7 @@
 //! | `erts_internal:trace_pattern/3` | WIRED -- `crate::trace::bif_erts_internal_trace_pattern_3` (Chain B) |
 //! | `erts_internal:dist_ctrl_put_data/2` | BYPASS | Pure Erlang in OTP (`erts_internal.erl:687`): iolist-to-binary trampoline that restarts `erlang:dist_ctrl_put_data/2`; runs as bytecode; no NIF needed. `erlang:dist_ctrl_put_data/2` is already a `badarg` honest-error stub in `crate::dist_ctrl`. |
 //! | `erts_internal:new_connection/1` | WIRED (task #118) -- v0.6 stub: returns `{1, dist_handle_placeholder}` for any remote node; local node raises badarg |
-//! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 noop stub: returns `ok` |
+//! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 stub: returns `true` (OTP spec is `boolean()`; `net_kernel.erl:1885` has a strict two-clause case on the result) |
 //! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
@@ -1700,14 +1700,20 @@ pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
 /// (the window where the connection raced to `up` while the abort arrived).
 ///
 /// DREAM v0.6 stub: the full implementation requires the dist connection state
-/// machine.  This stub returns `ok` unconditionally, which is a safe no-op:
-/// `net_kernel` discards the return value at most call sites.  The one call
-/// site that pattern-matches on `false` (`pending_nodedown` re-accept path)
-/// will fall through to the default branch, which is acceptable behaviour
-/// for a non-distributed stub node.
+/// machine.  This stub returns `true` unconditionally.  The OTP spec is
+/// `boolean()`, not `ok`, and `net_kernel.erl:1885` has a strict two-clause
+/// `case` that matches only `false` and `true` -- returning `ok` would raise
+/// `{case_clause, ok}` and crash `net_kernel`.
+///
+/// `true` means "abort succeeded; connection was still pending".  This is the
+/// correct semantic for a stub node: there is no real dist state machine, so
+/// no connection can have raced to the `up` state.  Callers that receive `true`
+/// proceed to clean up the pending entry and notify waiters, which is safe.
+/// Callers that discard the return value are unaffected.
 ///
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_abort_pending_connection_2`;
-/// `erts/preloaded/src/erts_internal.erl:734` (spec).
+/// `erts/preloaded/src/erts_internal.erl:734` (spec);
+/// `lib/kernel/src/net_kernel.erl:1885` (the strict `case` caller).
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "abort_pending_connection",
@@ -1718,7 +1724,9 @@ pub fn bif_erts_internal_abort_pending_connection(
     _node: Term,
     _conn_id: Term,
 ) -> Result<Term, Exception> {
-    Ok(ok())
+    // Return true: no dist state machine means no race to `up`; abort always
+    // succeeds (the connection was unconditionally pending from DREAM's view).
+    Ok(atom_true())
 }
 
 // ---------------------------------------------------------------------------
@@ -3413,21 +3421,45 @@ mod tests {
         assert!(bif_erts_internal_new_connection_inner(int(42)).is_err());
     }
 
-    /// abort_pending_connection is a noop returning ok.
+    /// abort_pending_connection returns `true` (the "abort succeeded" boolean).
     ///
-    /// The v0.6 stub does not have a dist state machine to cancel; it returns
-    /// `ok` unconditionally.  `net_kernel` discards the return value at most
-    /// call sites, and the one branch that matches on `false` safely falls
-    /// through to the default arm.
+    /// OTP spec: `boolean()`.  `net_kernel.erl:1885` has a strict two-clause
+    /// `case` on the result matching only `false` and `true`; returning `ok`
+    /// would crash net_kernel with `{case_clause, ok}`.  The v0.6 stub returns
+    /// `true` (abort always succeeds -- no dist state machine means no race to
+    /// the `up` state).
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:734` (spec);
+    /// `lib/kernel/src/net_kernel.erl:1885` (the strict case caller).
     #[test]
-    fn abort_pending_connection_returns_ok() {
+    fn abort_pending_connection_returns_true() {
         let node = atom_named("other_node@host");
         let conn_id = int(1);
         let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
         assert_eq!(
             r,
-            atom_named("ok"),
-            "abort_pending_connection must return ok"
+            atom_named("true"),
+            "abort_pending_connection must return true (boolean per OTP spec)"
+        );
+    }
+
+    /// abort_pending_connection returns `true` for any node / conn_id pair.
+    ///
+    /// The stub ignores both arguments; correctness depends on the return type,
+    /// not the arguments.
+    #[test]
+    fn abort_pending_connection_any_args_returns_true() {
+        // Non-atom conn_id (tuple shaped like real OTP output from new_connection)
+        let node = atom_named("far_node@rack42");
+        let conn_id = Term(Repr::Tuple(vec![
+            int(7),
+            atom_named("dist_handle_placeholder"),
+        ]));
+        let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
+        assert_eq!(
+            r,
+            atom_named("true"),
+            "abort_pending_connection must return true for any args"
         );
     }
 
