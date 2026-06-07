@@ -7,6 +7,10 @@
 %%   info/1,2                                (metadata query)
 %%   sync                                    (explicit flush)
 %%   first / next                            (key iteration)
+%%   foldl                                   (scan path)
+%%   select                                  (match-spec scan)
+%%   match                                   (pattern-based scan)
+%%   traverse                                (fun-driven scan)
 %%   delete/2                                (key delete)
 %%   delete_all_objects/1                    (table clear)
 %%
@@ -14,11 +18,6 @@
 %% (dets.erl, dets_v9.erl, dets_utils.erl) on top of DREAM's prim_file
 %% substrate.  No Rust dets BIFs exist; this probe verifies end-to-end
 %% correctness through the full call chain.
-%%
-%% Note: dets:foldl/3 and dets:traverse/2 use the dets scan path (match_init
-%% protocol + scan_read) which requires the file's freelist allocation map.
-%% These are deferred to a follow-on investigation; the operations above cover
-%% the majority of OTP application dets usage.
 %%
 %% Requires the full OTP AC boot (kernel_safe_sup must be registered)
 %% before any dets call; see the Rust harness in dets_probe.rs.
@@ -72,16 +71,36 @@ run() ->
     Keys = collect_keys(my_dets),
     true = lists:sort(Keys) =:= [a, b, c],
 
-    %% ----- Step 9: delete/2 -----
+    %% ----- Step 9: foldl (scan path) -----
+    %% Accumulate all objects; result must contain exactly {a,1}, {b,2}, {c,3}.
+    Folded = dets:foldl(fun(Obj, Acc) -> [Obj | Acc] end, [], my_dets),
+    [{a,1},{b,2},{c,3}] = lists:sort(Folded),
+
+    %% ----- Step 10: select (match-spec scan) -----
+    %% Select all objects using '$_' (returns full objects).
+    Selected = dets:select(my_dets, [{'_',[],['$_']}]),
+    [{a,1},{b,2},{c,3}] = lists:sort(Selected),
+
+    %% ----- Step 11: match_object (pattern scan) -----
+    %% Match all objects -- returns same set as foldl/select.
+    Matched = dets:match_object(my_dets, '_'),
+    [{a,1},{b,2},{c,3}] = lists:sort(Matched),
+
+    %% ----- Step 12: traverse -----
+    %% Traverse collecting all objects; must yield same set.
+    Traversed = dets:traverse(my_dets, fun(Obj) -> {continue, Obj} end),
+    [{a,1},{b,2},{c,3}] = lists:sort(Traversed),
+
+    %% ----- Step 13: delete/2 -----
     ok = dets:delete(my_dets, b),
     [] = dets:lookup(my_dets, b),
     2  = dets:info(my_dets, size),
 
-    %% ----- Step 10: delete_all_objects -----
+    %% ----- Step 14: delete_all_objects -----
     ok = dets:delete_all_objects(my_dets),
     0  = dets:info(my_dets, size),
 
-    %% ----- Step 11: close -----
+    %% ----- Step 15: close -----
     ok = dets:close(my_dets),
 
     ok.

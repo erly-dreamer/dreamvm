@@ -19,7 +19,7 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
-use erly_etf::{decode_with_prefix, encode_with_prefix};
+use erly_etf::{decode_term, encode_with_prefix};
 
 use crate::conv::{dream_to_etf_unindexed, etf_to_dream_unindexed};
 use crate::error::EtfError;
@@ -549,17 +549,45 @@ pub fn term_to_binary(term: &Term) -> Result<Vec<u8>, EtfError> {
     Ok(encode_with_prefix(&etf))
 }
 
-/// Decode 131-prefixed external-format bytes into a DREAM term.
+/// Decode one 131-prefixed ETF term from `bytes`, allowing trailing bytes.
 ///
-/// The building block for `erlang:binary_to_term/1,2`. Malformed or truncated
-/// bytes (including a missing or wrong version prefix) surface as
-/// [`EtfError::Decode`]; `binary_to_term` maps that to `badarg`, matching OTP.
+/// OTP's `binary_to_term/1,2` silently ignores any bytes that follow the
+/// successfully-decoded term.  This matters for callers like `dets_v9`'s
+/// `do_trav_bins`, which passes sub-binaries that may contain padding or
+/// subsequent bucket data after the encoded object.  `decode_with_prefix`
+/// (erly-etf's strict form) rejects such payloads with `TrailingBytes`;
+/// this helper mirrors OTP by discarding the remainder.
+///
+/// A missing or wrong version byte is still a hard error (no silent
+/// correction), matching OTP's behaviour for structurally invalid input.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_1` ->
-/// `dec_term`; a bad version byte or truncated buffer yields `badarg`.
-pub fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
-    let etf = decode_with_prefix(bytes)?;
+/// `dec_term`; `dec_term` stops at the end of one term and returns the rest
+/// to the caller, which simply ignores it.
+fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
+    const VERSION_BYTE: u8 = 131;
+    if bytes.is_empty() {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    if bytes[0] != VERSION_BYTE {
+        return Err(EtfError::Decode(erly_etf::DecodeError::BadVersionByte(
+            bytes[0],
+        )));
+    }
+    let (etf, _trailing) = decode_term(&bytes[1..]).map_err(EtfError::Decode)?;
     etf_to_dream_unindexed(&etf)
+}
+
+/// Decode 131-prefixed external-format bytes into a DREAM term.
+///
+/// Trailing bytes after the first complete term are silently ignored, matching
+/// OTP's `binary_to_term/1` semantics.  A missing version prefix or truncated
+/// term is still a hard error (`badarg`).
+///
+/// OTP source: `erts/emulator/beam/external.c` `binary_to_term_1` ->
+/// `dec_term`; OTP ignores the remaining bytes after a successful decode.
+pub fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
+    decode_one_term_from_prefix(bytes)
 }
 
 /// Decode 131-prefixed ETF bytes into a DREAM term, with optional limits and
@@ -628,9 +656,9 @@ pub fn binary_to_term_with_opts(
         prescan_atoms_safe(payload, atom_table)?;
     }
 
-    // Full decode.
-    let etf = decode_with_prefix(bytes)?;
-    etf_to_dream_unindexed(&etf)
+    // Full decode. Trailing bytes are silently ignored (OTP semantics -- see
+    // `decode_one_term_from_prefix`).
+    decode_one_term_from_prefix(bytes)
 }
 
 /// Heuristic depth check: count the maximum nesting depth in the raw ETF
@@ -786,6 +814,26 @@ mod tests {
         assert!(binary_to_term(&[130, 97, 1]).is_err());
         // Truncated SMALL_INTEGER_EXT (version + tag, missing the byte).
         assert!(binary_to_term(&[131, 97]).is_err());
+    }
+
+    /// OTP's binary_to_term/1 ignores trailing bytes after a valid term.
+    ///
+    /// dets_v9:scan_skip passes sub-binaries that contain padding or subsequent
+    /// bucket data after the encoded object; binary_to_term must decode only
+    /// the first term and silently discard the rest.
+    #[test]
+    fn trailing_bytes_are_ignored() {
+        // Encode {a, 1} -> 8 ETF bytes after the version prefix.
+        let term = Term(Repr::Tuple(vec![atom("a"), Term::from(1i64)]));
+        let mut bytes = term_to_binary(&term).unwrap();
+        // Append 20 bytes of zeros (simulating dets bucket padding).
+        bytes.extend_from_slice(&[0u8; 20]);
+        // Must decode to the same term; trailing zeros must not cause an error.
+        assert_eq!(
+            binary_to_term(&bytes).unwrap(),
+            term,
+            "trailing bytes must be silently ignored (OTP parity)"
+        );
     }
 
     #[test]
