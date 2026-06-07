@@ -350,10 +350,11 @@ now resolved. Items marked **[CONFIRMED]** were verified by the live probe.
 | 2 | `open_port` `use_stdio` option: `badarg` | compile, shell (dep fetch) | Trivial (2 lines in dreamvm-port/ops.rs) | v0.5 #1 |
 | 3 | `file:consult` / `file_io_server` (Chain A `file_server_2`) | init_config, beam_lib | Medium for file:consult (wired); Large for file_io_server (Up Next #2) | **[CLOSED: file:consult wired as Rust BIF]** |
 | 4 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) | **[CLOSED: both green after keyfind + io:setopts/getopts fixes -- see cliff-3 investigation]** |
-| 5 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #4 | Unblocked (compile:forms now green) |
-| 6 | io_server Phases B-D (`io:get_line`, interactive REPL) | shell | Plan Now item | v0.5 #5 |
-| 7 | inets/httpc application boot (dep fetching in online mode) | compile --deps | Unknown; use `REBAR_OFFLINE=1` to skip | v0.5 #6 |
-| 8 | `zip:create` compressed mode (zlib gap: `safeInflate`, deflate dict) | release | Medium (backlog BL-STDLIB-12) | v0.5 #7 |
+| 5 | `beam_lib:chunks/2` raw-file-read, `.app` write+consult, DAG `term_to_binary` compressed | compile (incremental, app file gen) | Trivial (all BIFs already wired) | **[CLOSED: all green -- see cliff-4 investigation]** |
+| 6 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #4 | Unblocked (compile:forms now green) |
+| 7 | io_server Phases B-D (`io:get_line`, interactive REPL) | shell | Plan Now item | v0.5 #5 |
+| 8 | inets/httpc application boot (dep fetching in online mode) | compile --deps | Unknown; use `REBAR_OFFLINE=1` to skip | v0.5 #6 |
+| 9 | `zip:create` compressed mode (zlib gap: `safeInflate`, deflate dict) | release | Medium (backlog BL-STDLIB-12) | v0.5 #7 |
 
 ### New priority #1: `erl_prim_loader:set_primary_archive/4`
 
