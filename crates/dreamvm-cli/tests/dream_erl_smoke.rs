@@ -50,24 +50,27 @@
 //!
 //! ## Why still `#[ignore]`
 //!
-//! After the dispatch fix, `user_drv:init/1` reaches `prim_tty:init/1`
-//! which calls `re:compile(?ANSI_REGEXP, [unicode])` on the OTP-side
-//! ANSI escape regex. DREAM's `re:compile` is backed by Rust's
-//! `regex` crate (RE2-syntax) and OTP's regex is PCRE2 syntax with
-//! `[[\\]()#;?]*` -- a literal-`[`-inside-class form that RE2 rejects
-//! as "unclosed character class". The badmatch propagates out of
-//! `prim_tty:init/1` (NOT as `error:enotsup`, so user_drv's catch arm
-//! does not handle it) and the boot crashes the same way.
+//! After the PCRE class-quirks translation in `re:compile` and the
+//! Phase 2 terminfo NIF surface (`setupterm_nif`, `tigetnum_nif`,
+//! `tigetflag_nif`, `tigetstr_nif`, `tputs_nif`, `tinfo_nif`) landed,
+//! `user_drv:init/1` clears `prim_tty:init/1` and proceeds to register
+//! its signal handler via `gen_event:add_handler(erl_signal_server,
+//! prim_tty_sighandler, ...)`. The handler's `init/1` calls
+//! `os:set_signal/2` which DREAM does not yet provide as a BIF, so the
+//! `gen_event:server_add_handler/4` path raises `undef` and `user_drv`
+//! terminates with `{badmatch, {'EXIT', {undef, [{os, set_signal, 2,
+//! ...}, ...]}}}`. The supervisor then bails on `nouser` and boot
+//! aborts.
 //!
-//! This is a separate gap (`re:compile` PCRE-vs-RE2 syntax coverage)
-//! and out of scope for the proc_lib-dispatch fix.
+//! This is the next gap on the interactive-shell path: wire
+//! `os:set_signal/2` (and the companion `os:signal/0`) through the
+//! `dreamvm-signal-substrate` so `prim_tty_sighandler:init/1` succeeds.
 //!
 //! ## Drop the `#[ignore]` when
 //!
-//! `re:compile/2` accepts the OTP ANSI escape regex (`?ANSI_REGEXP` in
-//! `lib/kernel/src/prim_tty.erl` line 146) and `prim_tty:init/1` runs
-//! to completion under DREAM. Re-run this test; it should print `2`
-//! within 15 seconds.
+//! `os:set_signal/2` is registered as a BIF and the signal-substrate
+//! wiring routes SIGWINCH / SIGCONT into the registered handler.
+//! Re-run this test; it should print `2` within 15 seconds.
 
 #![cfg(unix)]
 

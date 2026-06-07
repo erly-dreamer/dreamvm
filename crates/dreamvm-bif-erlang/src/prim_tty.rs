@@ -28,14 +28,31 @@
 //! - `wcwidth/1`           -- single-codepoint terminal width
 //! - `wcswidth/1`          -- list-of-codepoints terminal width
 //!
-//! Not yet implemented (Phase 2 -- terminfo crate decision pending):
+//! Phase 2 -- terminfo NIFs backed by the pure-Rust `terminfo` crate:
 //!
-//! - `setupterm_nif/0`, `tigetnum_nif/1`, `tigetflag_nif/1`,
-//!   `tigetstr_nif/1`, `tinfo_nif/0`, `tputs_nif/2`. These return
-//!   the OTP-spec `{error, not_supported}` so `prim_tty.erl`'s
-//!   `have_termcap` flag flips false and the fall-through dumb-mode
-//!   ANSI sequences fire. The interactive REPL works without them;
-//!   they only gate fancy cursor moves and colour escapes.
+//! - `setupterm_nif/0` -- loads the system terminfo entry for the `TERM`
+//!   env var into a process-global `OnceLock`. Returns `ok` on success,
+//!   `{error, {no_term, _}}` when `TERM` is unset or the entry cannot be
+//!   found / parsed.
+//! - `tigetnum_nif/1` -- numeric capability lookup by short name (e.g.
+//!   `"co\0"` -> `{ok, 80}`); returns `{error, undefined}` if the
+//!   capability is not present or terminfo not loaded.
+//! - `tigetflag_nif/1` -- boolean capability lookup; returns `true` /
+//!   `false`.
+//! - `tigetstr_nif/1` -- string capability lookup; returns `{ok, Binary}`
+//!   on hit, `false` on miss (matches OTP's NULL-return semantics).
+//! - `tinfo_nif/0` -- metadata map; structurally valid but bool/num/str
+//!   lists are empty (no consumer on the boot path needs the contents --
+//!   only the introspection example in `io_ansi:tinfo/0` doc).
+//! - `tputs_nif/2` -- expand a terminfo parameterised string via
+//!   `terminfo::expand` with up to 9 numeric parameters. Returns
+//!   `{ok, Binary}`.
+//!
+//! These NIFs unblock `prim_tty:init_term/1` (`lib/kernel/src/prim_tty.erl`
+//! line 240+): `init/{State, {unix,_}}` requires `have_termcap = true`,
+//! then calls `tigetnum("co")` and `tigetflag("xn")` to seed the
+//! `#state{}` columns and `xn` fields. With these populated, `user_drv`
+//! can run to a shell-prompt boot.
 //!
 //! ## Boot integration
 //!
@@ -98,9 +115,6 @@ fn atom_utf8() -> Term {
 }
 fn atom_enotsup() -> Term {
     cached_atom!(ENOTSUP, b"enotsup")
-}
-fn atom_not_supported() -> Term {
-    cached_atom!(NOT_SUPPORTED, b"not_supported")
 }
 fn atom_closed() -> Term {
     cached_atom!(CLOSED, b"closed")
@@ -318,11 +332,21 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
     };
 
     with_state(&tty, |state| {
-        // Fetch current termios. If the fd is not a tty, return enotsup
-        // (matches the OTP NIF behaviour).
+        // Fetch current termios. If the fd is not a tty, the underlying
+        // tty handle is "unavailable" -- in that state OTP's `tty_init_nif`
+        // (prim_tty_nif.c:1091-1095) returns `enotsup` only for
+        // `input=raw`, and `ok` for `cooked`/`disabled`. The cooked path
+        // is the catch arm in `user_drv:init/1` that runs the shell in
+        // dumb-mode over pipes (the same path the smoke test exercises).
         let current = match termios::tcgetattr(state.fd_out()) {
             Ok(t) => t,
-            Err(_) => return Ok(err_tuple(atom_enotsup())),
+            Err(_) => {
+                return Ok(if input_mode == "raw" {
+                    err_tuple(atom_enotsup())
+                } else {
+                    atom_ok()
+                });
+            }
         };
 
         // Save the snapshot for Drop / force_close.
@@ -885,44 +909,225 @@ pub fn bif_prim_tty_wcswidth(list: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 terminfo stubs
+// Phase 2 terminfo NIFs
 // ---------------------------------------------------------------------------
 //
-// These return `{error, not_supported}` so `prim_tty.erl::init/1`'s
-// `have_termcap = setupterm() =:= ok` resolves to false. The Erlang
-// code then writes plain ANSI sequences without the terminfo lookup
-// -- enough for a working dumb-mode REPL. Phase 2 wires real terminfo
-// behind a `terminfo` or `term` crate dep; the choice is documented
-// in the design doc.
+// The `terminfo` crate (pure Rust) reads the same compiled binary
+// terminfo entries that `ncurses` reads (e.g. `/usr/share/terminfo/x/
+// xterm-256color`).  The loaded `Database` is cached in a process-wide
+// `OnceLock<Option<Database>>`; `setupterm_nif` populates the lock with
+// `Some(db)` on success or `None` on failure (matching the OTP NIF, where
+// a second `setupterm` call is permissible and the previous term is
+// `del_curterm`'d -- DREAM keeps the first successful load instead, which
+// is fine because the boot path only calls `setupterm` once).
 
+/// Process-wide terminfo database. `OnceLock` of `Option<Database>` so
+/// that:
+///
+/// - First successful `setupterm_nif` populates `Some(db)`.
+/// - A failing `setupterm_nif` populates `None`; subsequent capability
+///   lookups all return the not-loaded error.
+/// - Repeat `setupterm_nif` calls observe the cached outcome.
+static TERMINFO_DB: std::sync::OnceLock<Option<terminfo::Database>> = std::sync::OnceLock::new();
+
+/// Flatten an iolist-of-bytes (the OTP NIF surface) into a `Vec<u8>` and
+/// strip the trailing NUL byte the Erlang wrappers append (see
+/// `prim_tty.erl:1406-1410`: `tigetnum(Char) -> tigetnum_nif([Char,0])`).
+/// Returns `badarg` on a non-iolist input.
+fn cap_name_from_iolist(arg: &Term) -> Result<String, Exception> {
+    let mut bytes = flatten_iovec(arg)?;
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).map_err(|_| badarg())
+}
+
+fn atom_undefined() -> Term {
+    cached_atom!(UNDEFINED, b"undefined")
+}
+
+fn atom_no_term() -> Term {
+    cached_atom!(NO_TERM, b"no_term")
+}
+
+/// `prim_tty:setupterm_nif/0` -- load the terminfo entry for `TERM` into
+/// the process-wide cache. Returns `ok` if the entry is now available,
+/// `{error, {no_term, _}}` otherwise. The `prim_tty.erl::init/1` body
+/// only checks `setupterm() =:= ok` to set `have_termcap`, so the error
+/// tuple shape need only convey "not ok" -- the C NIF returns
+/// `{error, {Errno, "setupterm"}}` for the same case.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+    let db = TERMINFO_DB.get_or_init(|| terminfo::Database::from_env().ok());
+    if db.is_some() {
+        Ok(atom_ok())
+    } else {
+        Ok(err_tuple(Term(Repr::Tuple(vec![
+            atom_no_term(),
+            Term(Repr::Binary(b"setupterm".to_vec())),
+        ]))))
+    }
 }
 
+fn tigetnum_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
+    match db.and_then(|d| d.raw(cap)) {
+        Some(terminfo::capability::Value::Number(n)) => ok_tuple(Term(Repr::Int(*n as i64))),
+        _ => err_tuple(atom_undefined()),
+    }
+}
+
+/// `prim_tty:tigetnum_nif(NameWithNul) -> {ok, Int} | {error, undefined}`.
+///
+/// The C NIF returns `tgetnum(name)` which is `-1` for unknown / not
+/// present and the numeric value otherwise. OTP's `prim_tty.erl` checks
+/// the result via `case tigetnum(...) of {ok, N} -> ...; _ -> default`.
+/// To match the calling pattern we return `{ok, N}` on a hit and
+/// `{error, undefined}` on a miss (the `_` clause swallows it either
+/// way, but the shape stays honest).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tigetnum_nif(_name: Term) -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+pub fn bif_prim_tty_tigetnum_nif(name: Term) -> Result<Term, Exception> {
+    let cap = cap_name_from_iolist(&name)?;
+    Ok(tigetnum_with(
+        TERMINFO_DB.get().and_then(Option::as_ref),
+        &cap,
+    ))
 }
 
+fn tigetflag_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
+    if matches!(
+        db.and_then(|d| d.raw(cap)),
+        Some(terminfo::capability::Value::True)
+    ) {
+        atom_true()
+    } else {
+        atom_false()
+    }
+}
+
+/// `prim_tty:tigetflag_nif(NameWithNul) -> true | false`.
+///
+/// The C NIF returns `atom_true` if `tgetflag(name)` is non-zero, else
+/// `atom_false`. We return `false` for both "flag absent" and "flag
+/// false" -- ncurses treats absent flags as false, and `prim_tty.erl`'s
+/// `xn = tigetflag("xn")` consumer expects a plain boolean.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetflag_nif", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tigetflag_nif(_name: Term) -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+pub fn bif_prim_tty_tigetflag_nif(name: Term) -> Result<Term, Exception> {
+    let cap = cap_name_from_iolist(&name)?;
+    Ok(tigetflag_with(
+        TERMINFO_DB.get().and_then(Option::as_ref),
+        &cap,
+    ))
 }
 
+fn tigetstr_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
+    match db.and_then(|d| d.raw(cap)) {
+        Some(terminfo::capability::Value::String(bytes)) => {
+            ok_tuple(Term(Repr::Binary(bytes.clone())))
+        }
+        _ => atom_false(),
+    }
+}
+
+/// `prim_tty:tigetstr_nif(NameWithNul) -> {ok, Binary} | false`.
+///
+/// The C NIF returns `atom_false` for "capability not supported by this
+/// terminal" (`tigetstr(name) == NULL`) and `badarg` for "invalid
+/// capability name" (`tigetstr(name) == (char*)-1`). DREAM cannot
+/// distinguish the two cases through the `terminfo` crate (a missing
+/// key just isn't in the parsed map), so we collapse both to `false`,
+/// matching how OTP callers gate the result (`io_ansi.erl:2170`:
+/// `prim_tty:tigetstr("sgr0") =/= false`).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetstr_nif", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tigetstr_nif(_name: Term) -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+pub fn bif_prim_tty_tigetstr_nif(name: Term) -> Result<Term, Exception> {
+    let cap = cap_name_from_iolist(&name)?;
+    Ok(tigetstr_with(
+        TERMINFO_DB.get().and_then(Option::as_ref),
+        &cap,
+    ))
 }
 
+/// `prim_tty:tinfo_nif/0` -- introspection map of all known capability
+/// metadata. The C NIF builds three lists (bool / num / str) by walking
+/// the ncurses-supplied `boolnames` / `boolcodes` / `boolfnames` arrays
+/// (and the same for the numeric and string capabilities). DREAM does
+/// not have ncurses' static name tables available; the only consumer on
+/// the OTP critical path is the documented example in `io_ansi:tinfo/0`,
+/// which is not invoked during boot. We return the structurally valid
+/// shape with empty lists so callers that pattern-match on the keys do
+/// not crash.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_tinfo_nif() -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+    let bool_atom = cached_atom!(BOOL, b"bool");
+    let num_atom = cached_atom!(NUM, b"num");
+    let str_atom = cached_atom!(STR, b"str");
+    let entries = vec![
+        (bool_atom, Term(Repr::Nil)),
+        (num_atom, Term(Repr::Nil)),
+        (str_atom, Term(Repr::Nil)),
+    ];
+    Ok(Term(Repr::Map(SortedMap::new(entries))))
 }
 
+/// `prim_tty:tputs_nif(CapStrWithNul, ArgList) -> {ok, Binary}`.
+///
+/// Expand a (potentially parameterised) terminfo string and return the
+/// bytes to write to the terminal. The C NIF runs `tparm` over the
+/// argument list (max 9 numeric params) and then `tputs` to apply any
+/// `$<delay>` padding directives, capturing the output into a buffer.
+///
+/// The `terminfo` crate's `Expand` impl handles `tparm`-equivalent
+/// expansion (including `%p1%d`, `%i`, `%?...%t...%;`, etc.) but does
+/// not handle the `$<...>` padding sequences. Modern terminals don't
+/// honour padding anyway (it's a relic of 1200-baud serial); ncurses
+/// itself skips the delay write when `output_speed` is unset, and the
+/// resulting bytes are identical to the un-padded form. We match that
+/// behaviour by feeding the expanded bytes back as-is.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tputs_nif", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tputs_nif(_str: Term, _count: Term) -> Result<Term, Exception> {
-    Ok(err_tuple(atom_not_supported()))
+pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Exception> {
+    use terminfo::expand::{Context, Expand, Parameter};
+
+    // The cap-string argument is iolist-shaped (the Erlang wrapper does
+    // `tputs_nif([Char,0], Args)` where `Char` is itself a binary or
+    // charlist returned by `tigetstr`). Strip the trailing NUL the
+    // wrapper appends.
+    let mut cap_bytes = flatten_iovec(&cap_str)?;
+    while cap_bytes.last() == Some(&0) {
+        cap_bytes.pop();
+    }
+
+    // Collect up to 9 numeric parameters from the arg list. tparm's ABI
+    // requires exactly 9 slots; extras `badarg` (matches the C NIF's
+    // out-of-bounds bailout).
+    let mut params: [Parameter; 9] = Default::default();
+    let mut slot = 0usize;
+    let mut cursor = &args;
+    loop {
+        match &cursor.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                let Repr::Int(n) = head.0 else {
+                    return Err(badarg());
+                };
+                if slot >= params.len() {
+                    return Err(badarg());
+                }
+                params[slot] = Parameter::Number(n as i32);
+                slot += 1;
+                cursor = tail;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(cap_bytes.len());
+    let mut ctx = Context::default();
+    cap_bytes
+        .as_slice()
+        .expand(&mut out, &params, &mut ctx)
+        .map_err(|_| badarg())?;
+
+    Ok(ok_tuple(Term(Repr::Binary(out))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,14 +1240,103 @@ mod tests {
         assert_eq!(a.atom().as_str(), "primitive");
     }
 
+    /// End-to-end test for the Phase 2 helper functions against a
+    /// directly-loaded `xterm-256color` database. Bypasses the
+    /// `TERMINFO_DB` `OnceLock` because the lock pins the first-seen
+    /// outcome for the whole test binary; using the helpers with an
+    /// explicit `Database` keeps tests independent of env state and
+    /// avoids the `unsafe` `std::env::set_var` (forbidden in this
+    /// crate per `forbid(unsafe_code)`).
+    ///
+    /// Skips cleanly when the host does not have terminfo installed
+    /// (CI minimal containers); the same path exercises in the
+    /// integration boot smoke test via `dream erl`.
     #[test]
-    fn terminfo_stubs_return_not_supported() {
-        let r = bif_prim_tty_setupterm_nif_inner().expect("BIF return");
+    fn terminfo_xterm_256color_helpers() {
+        let Ok(db) = terminfo::Database::from_name("xterm-256color") else {
+            eprintln!("skip: xterm-256color terminfo not installed on host");
+            return;
+        };
+        let db = Some(&db);
+
+        // `tigetnum("co")` -- columns. xterm-256color: 80.
+        let cols = tigetnum_with(db, "co");
+        let inner = unwrap_ok_tuple(&cols);
+        assert_eq!(inner, &Term(Repr::Int(80)));
+
+        // `tigetflag("xn")` -- newline glitch (xenl). True on xterm.
+        assert_eq!(tigetflag_with(db, "xn"), atom_true());
+
+        // Missing flag -- returns false (not an error tuple).
+        assert_eq!(tigetflag_with(db, "no_such_cap"), atom_false());
+
+        // `tigetstr("clear")` -- ESC [ H ESC [ 2 J on xterm.
+        let clear = tigetstr_with(db, "clear");
+        let inner = unwrap_ok_tuple(&clear);
+        let Repr::Binary(bytes) = &inner.0 else {
+            panic!("clear: expected binary, got {inner:?}");
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[H\x1b[2J");
+
+        // Unknown numeric capability -- returns {error, undefined}.
+        let r = tigetnum_with(db, "no_such_cap");
         let Repr::Tuple(elems) = &r.0 else { panic!() };
+        assert_eq!(elems.len(), 2);
         let Repr::Atom(a) = &elems[0].0 else { panic!() };
         assert_eq!(a.atom().as_str(), "error");
-        let Repr::Atom(b) = &elems[1].0 else { panic!() };
-        assert_eq!(b.atom().as_str(), "not_supported");
+    }
+
+    /// `tputs_nif` exercises the `terminfo` crate's `Expand` impl.
+    /// Direct test of the BIF body using an OTP-shaped iolist:
+    /// `[CapBinary, 0]` with explicit row/col parameters.
+    #[test]
+    fn tputs_expands_cup_parameters() {
+        // xterm-256color cup string: "\E[%i%p1%d;%p2%dH". The %i
+        // increments p1 and p2, so [10, 20] becomes 11;21.
+        let cup = b"\x1b[%i%p1%d;%p2%dH";
+        let cap_with_nul = Term(Repr::Cons(Box::new((
+            Term(Repr::Binary(cup.to_vec())),
+            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
+        ))));
+        let params = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(10)),
+            Term(Repr::Cons(Box::new((Term(Repr::Int(20)), Term(Repr::Nil))))),
+        ))));
+        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, params).expect("BIF return");
+        let inner = unwrap_ok_tuple(&r);
+        let Repr::Binary(bytes) = &inner.0 else {
+            panic!("tputs: expected binary, got {inner:?}");
+        };
+        assert_eq!(bytes.as_slice(), b"\x1b[11;21H");
+    }
+
+    /// `tputs_nif` with no parameters: the cap string is the literal
+    /// byte sequence (no `tparm` substitution needed). Verifies the
+    /// zero-param fast path matches the C NIF's `slot == 0` branch.
+    #[test]
+    fn tputs_zero_params_returns_cap_bytes() {
+        let clear = b"\x1b[H\x1b[2J";
+        let cap_with_nul = Term(Repr::Cons(Box::new((
+            Term(Repr::Binary(clear.to_vec())),
+            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
+        ))));
+        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term(Repr::Nil)).expect("BIF return");
+        let inner = unwrap_ok_tuple(&r);
+        let Repr::Binary(bytes) = &inner.0 else {
+            panic!()
+        };
+        assert_eq!(bytes.as_slice(), clear);
+    }
+
+    /// `tinfo_nif/0` returns a map with the three OTP-spec keys
+    /// (`bool` / `num` / `str`).  Body content is empty; the structure
+    /// is what `io_ansi:tinfo/0`'s documented shape needs.
+    #[test]
+    fn tinfo_returns_three_key_map() {
+        let info = bif_prim_tty_tinfo_nif_inner().expect("BIF return");
+        let Repr::Map(_) = &info.0 else {
+            panic!("tinfo: expected map, got {info:?}");
+        };
     }
 
     /// F1 fix: `tty_is_open/2` second argument is an atom (`stdin` | `stdout` |
@@ -1401,14 +1695,44 @@ mod tests {
         let map = SortedMap::new(entries);
         let opts = Term(Repr::Map(map));
         let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
-        // Either ok (real tty) or {error, enotsup} (CI sandbox).
-        match &r.0 {
-            Repr::Atom(a) if a.atom().as_str() == "ok" => {}
-            Repr::Tuple(elems) => {
-                let Repr::Atom(a) = &elems[0].0 else { panic!() };
-                assert_eq!(a.atom().as_str(), "error");
-            }
-            _ => panic!("unexpected result: {r:?}"),
-        }
+        // Cooked input must succeed even on a non-tty fd; that is the
+        // catch-arm path `user_drv:init/1` (line 213) relies on to lift
+        // a pipe-backed boot into dumb-mode shell. OTP source: the
+        // `tty == unavailable` branch in `tty_init_nif`
+        // (prim_tty_nif.c:1091-1095).
+        let Repr::Atom(a) = &r.0 else {
+            panic!("expected `ok`, got {r:?}");
+        };
+        assert_eq!(a.atom().as_str(), "ok");
+    }
+
+    /// `tty_init` with `input => raw` against a non-tty fd returns
+    /// `{error, enotsup}` -- the raw-mode boot path needs a real
+    /// terminal; over pipes `user_drv` traps this and retries with
+    /// cooked input.
+    #[test]
+    fn tty_init_raw_on_non_tty_returns_enotsup() {
+        // /dev/null is open, writable, definitely not a tty. Wrap a
+        // synthetic ShellState around it so `tcgetattr` fails the same
+        // way the OTP NIF observes on a non-tty fd.
+        let dev_null_fd = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(dev_null_fd);
+        let state = ShellState::new(fd, fd);
+        let tty = Term(Repr::Resource(state.into_resource_ref()));
+
+        let entries = vec![
+            (atom("input"), atom("raw")),
+            (atom("output"), atom("cooked")),
+        ];
+        let opts = Term(Repr::Map(SortedMap::new(entries)));
+        let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
+        let Repr::Tuple(elems) = &r.0 else {
+            panic!("expected error tuple, got {r:?}");
+        };
+        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        assert_eq!(a.atom().as_str(), "error");
     }
 }

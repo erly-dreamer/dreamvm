@@ -242,6 +242,14 @@ socket2 = { version = "0.5", features = ["all"] }
 # enables the sendfile and related fs syscall surface.
 # OTP reference: prim_file.erl:434 prim_inet:sendfile/4.
 rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event"] }
+# Pure-Rust terminfo database reader: parses the compiled binary terminfo
+# files installed in /etc/terminfo or /usr/share/terminfo (the same files
+# ncurses reads). Used by dreamvm-bif-erlang's prim_tty surface (Phase 2)
+# to back the `setupterm_nif` / `tigetnum_nif` / `tigetflag_nif` /
+# `tigetstr_nif` / `tinfo_nif` / `tputs_nif` NIFs without a C dep. Chosen
+# over `term` (less coverage of the named-capability lookup surface) and
+# `ncurses-sys` (C linker dep) per the design doc Phase 2 decision.
+terminfo = "0.9"
 # v0.4 C1: Cranelift JIT backend.
 # cranelift-jit requires rust-version 1.92; the workspace toolchain pin stays
 # at 1.85 for the non-JIT crates but CI/dev environments run >= 1.92 in practice.

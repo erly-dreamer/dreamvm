@@ -335,9 +335,13 @@ Phase 2 connects the wiring.)
 
 ### Phase 2: terminfo NIFs + boot-flow lift
 
-- Pull in a terminfo crate (`terminfo = "0.8"` or
-  `term = "0.7"`; decide in the phase) and implement the five
-  terminfo NIFs.
+- Pull in a terminfo crate. **Decision: `terminfo = "0.9"`** (pure
+  Rust; reads the same compiled binary entries `/usr/share/terminfo/
+  x/xterm-256color` that ncurses reads). Picked over `term` (less
+  coverage of named-capability lookup) and `ncurses-sys` (C link
+  dep). Implement the six terminfo NIFs (`setupterm_nif`,
+  `tigetnum_nif`, `tigetflag_nif`, `tigetstr_nif`, `tinfo_nif`,
+  `tputs_nif`) via a process-wide `OnceLock<Option<Database>>`.
 - Modify `init_get_argument_answer` in `crates/dreamvm-interp/src/lib.rs`
   to NOT inject `-user dreamvm_user_io` when an "interactive shell"
   signal is on. The signal is a process-startup flag set by
@@ -392,11 +396,12 @@ Also adds a `just smoke-shell` recipe.
 
 ## Open questions
 
-1. **Terminfo crate choice.** `terminfo` (pure Rust) vs `term` (pure
-   Rust, smaller surface) vs binding directly to `ncurses-sys`.
-   Pure-Rust is preferred for portability and avoiding the ncurses
-   build dep, but neither pure-Rust crate is a 1:1 OTP-NIF match.
-   Defer to Phase 2 where the actual surface decisions matter.
+1. **Terminfo crate choice.** Resolved: `terminfo = "0.9"`. `db.raw(name)`
+   covers the OTP NIF's short-cap-name surface (`tigetnum("co")`,
+   `tigetflag("xn")`, `tigetstr("clear")`); the `Expand` trait covers
+   `tparm`-equivalent expansion for `tputs_nif`. `tinfo_nif/0` returns
+   structurally-valid empty lists because no boot-path consumer parses
+   its contents (only the documented `io_ansi:tinfo/0` example).
 
 2. **Should `tty_create/1` accept anything other than `stdout`?**
    OTP's NIF accepts any open output fd plus the atoms `stdin /
