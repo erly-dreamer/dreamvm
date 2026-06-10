@@ -109,7 +109,10 @@ These are additive conveniences; the canonical definitions remain in
 | List | `[a, b]` | `[a, b]` | `[a, b]` |
 | Tuple | `{a, b}` | `{a, b}` | `{a, b}` |
 | Binary (UTF-8 printable, <=32 bytes) | `<<"hello">>` | `<<"hello">>` | `<<"hello">>` |
-| Binary (non-UTF-8 or >32 bytes) | `<<1, 2, 3>>` | `<<1, 2, 3>>` | `<<1, 2, 3>>` |
+| Binary (non-UTF-8 or non-printable, <=32 bytes) | `<<1, 2, 3>>` | `<<1, 2, 3>>` | `<<1, 2, 3>>` |
+| Binary (UTF-8 printable, >32 bytes) | `<<"...">>` (string form) | `<<"...">>` (string form) | `<<"...">>` (string form) |
+| Binary (UTF-8 non-printable, >32 bytes) | `<<...>> (N bytes)` | `<<...>> (N bytes)` | `<<...>> (N bytes)` |
+| Binary (non-UTF-8, >32 bytes) | `<<...>> (N bytes)` | `<<...>> (N bytes)` | `<<...>> (N bytes)` |
 | BitBinary | `<<N bits>>` | `<<N bits>>` | `<<N bits>>` |
 | Float (e.g. 1.5) | `1.5` (Rust `{:?}`) | `1.5` | `1.5` |
 | SmallInteger / Integer | `42` | `42` | `42` |
@@ -119,6 +122,7 @@ These are additive conveniences; the canonical definitions remain in
 | Export (`fun M:F/A`) | `fun m:f/0` | `fun m:f/0` | `fun m:f/0` |
 | NewFun (`#Fun<M.old_index.old_uniq>`) | `#Fun<m.3.7>` | `#Fun<m.3.7>` | `#Fun<m.3.7>` |
 | AtomCacheRef | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` |
+| NativeRecord | `records:create(m, n, [{f, v}], #{is_exported => true})` | `records:create(:m, :n, [{:f, v}], #{is_exported => true})` | `records:create(m, n, [{f, v}], #{is_exported => true})` |
 
 Notes:
 
@@ -154,6 +158,22 @@ Notes:
   Both paths produce the same output as the OTP shell (`io:format("~w", [N])`).
   The previous hex fallback (`0x...`) for large integers is removed; tool output
   now matches OTP shell output for all integer sizes.
+- **NativeRecord rendering is a diagnostic shape**, not parseable source. All
+  three dialects emit `records:create(Module, Name, [{Field, Value}, ...],
+  #{is_exported => Bool})`. The wrapper text (`records:create`, the option-map
+  open `#{`, the literal `true`/`false`) is fixed Erlang-shaped; the nested
+  atoms and field values render dialect-aware (e.g. `:foo` in Elixir, `foo` in
+  Erlang and Gleam). NativeRecord is an OTP 29 wire-level shape; tools that
+  want canonical source-form text for a native record should reconstruct it
+  from the module's record definition, not from this rendering.
+- **Binary rendering** has a size and printability split. Binaries up to 32
+  bytes that are valid UTF-8 with only printable / `\n` / `\t` content render
+  as `<<"...">>` (string form, with `"` and `\` escaped); all other up-to-32-
+  byte binaries render as a byte list `<<b1, b2, b3>>`. For binaries larger
+  than 32 bytes the byte-list form is dropped: printable UTF-8 still renders
+  as `<<"...">>` so long readable strings stay readable, while non-printable
+  UTF-8 and non-UTF-8 collapse to `<<...>> (N bytes)` to keep diagnostic
+  output bounded. All three dialects share this behaviour at v0.1.
 - **Float rendering uses Rust `{:?}`**, which matches OTP for most values
   (e.g. `1.5`) but diverges for some edge cases (e.g. OTP prints `1.0e10`
   while Rust `{:?}` prints `10000000000.0`). This is an intentional v0.1

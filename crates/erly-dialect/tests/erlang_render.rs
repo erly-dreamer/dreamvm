@@ -6,7 +6,7 @@
 //! deferred to v0.2 (see docs/crates/erly-dialect.md, ADR 0021).
 
 use erly_dialect::Dialect;
-use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term};
+use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn erl() -> Dialect {
@@ -618,5 +618,43 @@ fn erlang_function_long_elixir_module_renders_without_error() {
     assert!(
         rendered.contains("LongPart00"),
         "expected module parts in output, got: {rendered}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NativeRecord rendering -- OTP 29 wire-level shape, diagnostic display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_term_native_record_exported() {
+    // `records:create(Module, Name, [{Field, Value}, ...], #{is_exported => Bool})`
+    // in Erlang dialect: atoms are bare (no `:` prefix), the option-map uses
+    // `#{` (Erlang map syntax), the literal is `true`.
+    let nr = NativeRecord {
+        module: Atom::known("user_mod"),
+        name: Atom::known("point"),
+        is_exported: true,
+        fields: vec![
+            (Atom::known("x"), Term::SmallInteger(1)),
+            (Atom::known("y"), Term::SmallInteger(2)),
+        ],
+    };
+    assert_eq!(
+        erl().term(&Term::NativeRecord(nr)).to_string(),
+        "records:create(user_mod, point, [{x, 1}, {y, 2}], #{is_exported => true})"
+    );
+}
+
+#[test]
+fn erlang_term_native_record_not_exported() {
+    let nr = NativeRecord {
+        module: Atom::known("user_mod"),
+        name: Atom::known("point"),
+        is_exported: false,
+        fields: vec![(Atom::known("x"), Term::Atom(Atom::known("undefined")))],
+    };
+    assert_eq!(
+        erl().term(&Term::NativeRecord(nr)).to_string(),
+        "records:create(user_mod, point, [{x, undefined}], #{is_exported => false})"
     );
 }

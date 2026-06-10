@@ -6,7 +6,7 @@
 //! `mod/sub.function/arity`.
 
 use erly_dialect::Dialect;
-use erly_etf::{BitBinary, Term};
+use erly_etf::{BitBinary, NativeRecord, Term};
 use erly_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn gleam() -> Dialect {
@@ -293,4 +293,41 @@ fn gleam_term_bit_binary() {
     // Erlang; no dialect-specific shape in v0.1).
     let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
     assert_eq!(gleam().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");
+}
+
+// ---------------------------------------------------------------------------
+// NativeRecord rendering -- OTP 29 wire-level shape, diagnostic display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_term_native_record_exported() {
+    // Gleam falls back to Erlang-form atoms (bare, no `:` prefix); the
+    // `records:create(...)` wrapper text is dialect-independent.
+    let nr = NativeRecord {
+        module: Atom::known("user_mod"),
+        name: Atom::known("point"),
+        is_exported: true,
+        fields: vec![
+            (Atom::known("x"), Term::SmallInteger(1)),
+            (Atom::known("y"), Term::SmallInteger(2)),
+        ],
+    };
+    assert_eq!(
+        gleam().term(&Term::NativeRecord(nr)).to_string(),
+        "records:create(user_mod, point, [{x, 1}, {y, 2}], #{is_exported => true})"
+    );
+}
+
+#[test]
+fn gleam_term_native_record_not_exported() {
+    let nr = NativeRecord {
+        module: Atom::known("user_mod"),
+        name: Atom::known("point"),
+        is_exported: false,
+        fields: vec![(Atom::known("x"), Term::Atom(Atom::known("undefined")))],
+    };
+    assert_eq!(
+        gleam().term(&Term::NativeRecord(nr)).to_string(),
+        "records:create(user_mod, point, [{x, undefined}], #{is_exported => false})"
+    );
 }

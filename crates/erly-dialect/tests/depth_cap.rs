@@ -4,7 +4,7 @@
 //! tree. Sub-terms at depth >= the cap are rendered as `...`.
 
 use erly_dialect::{Dialect, MAX_TERM_DEPTH};
-use erly_etf::Term;
+use erly_etf::{NativeRecord, Term};
 use erly_symbols::Atom;
 
 /// Build a nested tuple `{a, {a, {a, ...}}}` of `depth` levels.
@@ -101,5 +101,28 @@ fn depth_cap_applies_to_improper_list_tail() {
     assert!(
         rendered.contains("head"),
         "expected head element to remain visible: {rendered}"
+    );
+}
+
+#[test]
+fn depth_cap_applies_to_native_record_field_values() {
+    // NativeRecord field values recurse via fmt_term at depth+1, just like a
+    // map value does. A field value nested MAX_TERM_DEPTH levels deep must be
+    // truncated to `...`. The record wrapper text stays visible.
+    let deep_value = nested_tuple(MAX_TERM_DEPTH);
+    let nr = NativeRecord {
+        module: Atom::known("user_mod"),
+        name: Atom::known("point"),
+        is_exported: true,
+        fields: vec![(Atom::known("x"), deep_value)],
+    };
+    let rendered = Dialect::Erlang.term(&Term::NativeRecord(nr)).to_string();
+    assert!(
+        rendered.contains("..."),
+        "expected truncation in native record field value: {rendered}"
+    );
+    assert!(
+        rendered.contains("records:create"),
+        "expected wrapper text to remain visible: {rendered}"
     );
 }
