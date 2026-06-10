@@ -595,6 +595,24 @@ mod tests {
         ));
     }
 
+    /// A reply shape that is neither `pong` nor `{error, _}` must surface
+    /// as `UnexpectedReply` carrying the original term -- never collapse
+    /// silently to `Ok(())` or to `PeerError`. Mirrors the install-anchor
+    /// unexpected-reply test; covers the `_ => {}` fallback in
+    /// `decode_ping_anchor`.
+    #[test]
+    fn decode_ping_anchor_unexpected() {
+        let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_ping_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erly_companion:ping_anchor",
+                ..
+            }
+        ));
+    }
+
     // --- update_anchor ---
 
     #[test]
@@ -610,6 +628,22 @@ mod tests {
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    /// A reply shape that is neither `ok` nor `{error, _}` must surface as
+    /// `UnexpectedReply` carrying the original term. Covers the `_ => {}`
+    /// fallback in `decode_update_anchor`.
+    #[test]
+    fn decode_update_anchor_unexpected() {
+        let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_update_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erly_companion:update_anchor",
+                ..
+            }
         ));
     }
 
@@ -819,6 +853,22 @@ mod tests {
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    /// A reply shape that is neither `ok` nor `{error, _}` must surface as
+    /// `UnexpectedReply` carrying the original term. Covers the `_ => {}`
+    /// fallback in `decode_dismiss_anchor`.
+    #[test]
+    fn decode_dismiss_anchor_unexpected() {
+        let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_dismiss_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erly_companion:dismiss_anchor",
+                ..
+            }
         ));
     }
 

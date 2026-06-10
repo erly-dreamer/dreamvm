@@ -18,9 +18,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use erly_erldist::DistMessage;
+use erly_erldist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply};
+use erly_otp_harness::mock::{
+    MockAdapter, MockError, MockWaker, atom_term, charlist, mock_rpc, ok_reply,
+};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction, CompanionError, OrphanState};
@@ -625,5 +627,105 @@ fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
         count_sent(&sent),
         3,
         "cleanup_now must short-circuit on too-short timeout"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AnchorError::SpawnNotNegotiated routing
+// ---------------------------------------------------------------------------
+
+/// `From<SpawnNotNegotiated> for AnchorError<E>` routes onto the
+/// `SpawnNotNegotiated` variant. No `Anchor` method currently uses an
+/// erpc path (every call goes through `Rpc::call`, which is infallible
+/// w.r.t. spawn-negotiation), so the variant is only reachable via the
+/// `From` impl that the public-error surface exposes for future erpc
+/// adoption. Exercising the conversion pins the variant routing.
+#[test]
+fn spawn_not_negotiated_converts_into_anchor_error() {
+    let err: AnchorError<std::io::Error> = erly_rpc::SpawnNotNegotiated.into();
+    assert!(
+        matches!(err, AnchorError::SpawnNotNegotiated(_)),
+        "expected SpawnNotNegotiated variant"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Adapter-poll-error DisconnectFired routing
+// ---------------------------------------------------------------------------
+
+/// Test adapter wrapping a `MockAdapter`: the first N polls delegate to
+/// the inner adapter; the (N+1)th poll returns `Err(MockError)`. Sends
+/// always delegate to the inner adapter.
+///
+/// Models a transport that successfully delivers the pre-install RPCs
+/// (system_info, version) and the install_anchor request, then fails
+/// on the next read attempt (socket reset, TLS decode failure, ...).
+/// `drive_install_pending` at `anchor.rs::drive_install_pending` should
+/// observe the `adapter.poll()` Err arm and surface
+/// `OrphanedInstall { last_known_state: DisconnectFired }`.
+struct PollErrAfter {
+    inner: MockAdapter,
+    polls_until_err: u32,
+}
+
+impl Adapter for PollErrAfter {
+    type Error = MockError;
+    type Waker = MockWaker;
+
+    fn waker(&self) -> MockWaker {
+        self.inner.waker()
+    }
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
+        self.inner.send(msg)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+        if self.polls_until_err == 0 {
+            return Err(MockError("simulated adapter poll failure"));
+        }
+        self.polls_until_err -= 1;
+        self.inner.poll(timeout)
+    }
+}
+
+/// Sibling to `mid_install_disconnect_surfaces_orphaned_install_disconnect_fired`:
+/// drives the adapter to return `Err` from `poll()` during the
+/// install_anchor reply wait. `drive_install_pending`'s
+/// `match adapter.poll(...) { Err(_e) => ... }` arm must surface
+/// `OrphanedInstall { last_known_state: DisconnectFired }` -- the peer
+/// is presumed to have accepted the install RPC before the channel
+/// died.
+#[test]
+fn mid_install_adapter_poll_error_surfaces_orphaned_install_disconnect_fired() {
+    // Inner mock supplies replies for the first two RPCs (system_info,
+    // version) so install reaches the install_anchor step. The third
+    // reply is omitted; before drive_install_pending can read it, the
+    // wrapping adapter returns Err from poll().
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+    ];
+    let (inner, _sent) = MockAdapter::new(replies);
+    // Two polls succeed (one per pre-install RPC reply); the third poll
+    // -- the first one inside drive_install_pending -- returns Err.
+    let mut adapter = PollErrAfter {
+        inner,
+        polls_until_err: 2,
+    };
+    let mut rpc = mock_rpc();
+
+    let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+    assert!(
+        matches!(
+            result,
+            Err(AnchorError::OrphanedInstall {
+                last_known_state: OrphanState::DisconnectFired,
+                ..
+            })
+        ),
+        "expected OrphanedInstall::DisconnectFired from adapter poll-error mid-install, \
+         got {:?}",
+        result.as_ref().err()
     );
 }

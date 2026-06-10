@@ -66,9 +66,10 @@ pub fn args_version() -> Term {
 /// Build the `args` term for `code:load_binary/3`.
 ///
 /// `code:load_binary(Module, Filename, Binary)` where Module is the atom
-/// `erly_companion`, Filename is a charlist `"erly_companion.beam"` (OTP
-/// `code:load_binary/3` expects `file:filename()` = `string()`, not a binary),
-/// and Binary is the raw `.beam` bytes.
+/// `erly_companion`, Filename is a charlist `"erly_companion.beam"` (OTP's
+/// `code:load_binary/3` guard is `is_list(File) orelse is_atom(File)` at
+/// `kernel/src/code.erl:668`; we pass the charlist form), and Binary is
+/// the raw `.beam` bytes.
 pub fn args_load_binary(bytes: &'static [u8]) -> Term {
     let module = atom("erly_companion");
     let filename = charlist("erly_companion.beam");
@@ -272,6 +273,55 @@ mod tests {
                 assert!(matches!(*tail, Term::Nil));
             }
             other => panic!("expected list, got {other:?}"),
+        }
+    }
+
+    /// `args_dismiss_anchor` wire shape: a proper one-element list whose
+    /// sole element is the anchor pid. Mirrors `args_install_anchor_shape`
+    /// so the wire-shape coverage is symmetric across the encoders.
+    #[test]
+    fn args_dismiss_anchor_shape() {
+        let pid = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
+        let args = args_dismiss_anchor(&pid);
+        match args {
+            Term::List { elements, tail } => {
+                assert_eq!(elements.len(), 1);
+                assert!(matches!(&elements[0], Term::Pid(p) if p == &pid));
+                assert!(matches!(*tail, Term::Nil));
+            }
+            other => panic!("expected one-element list, got {other:?}"),
+        }
+    }
+
+    /// `args_cleanup_anchor` rejects an `action_count` that does not fit
+    /// `i32`. The wire width the companion expects for the second arg of
+    /// `cleanup_anchor/2` is `i32`; a silent truncation here would either
+    /// underflow or wrap to a tiny value, collapsing the scaled reply
+    /// timeout. The guard is the documentation.
+    #[test]
+    fn args_cleanup_anchor_rejects_action_count_overflow() {
+        let pid = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
+        let too_big = (i32::MAX as usize) + 1;
+        let err = args_cleanup_anchor(&pid, too_big).unwrap_err();
+        assert_eq!(err.action_count, too_big);
+    }
+
+    /// `AnchorError::ActionCountOverflow` is reachable via the `From`
+    /// impl on `ActionCountOverflow` (the `?` propagation path in
+    /// `Anchor::cleanup_now`). Exercising the conversion directly pins
+    /// the variant routing without spinning up a full lifecycle.
+    #[test]
+    fn action_count_overflow_converts_into_anchor_error() {
+        use crate::error::{ActionCountOverflow, AnchorError};
+        let overflow = ActionCountOverflow {
+            action_count: usize::MAX,
+        };
+        let err: AnchorError<std::io::Error> = overflow.into();
+        match err {
+            AnchorError::ActionCountOverflow(inner) => {
+                assert_eq!(inner.action_count, usize::MAX);
+            }
+            other => panic!("expected AnchorError::ActionCountOverflow, got {other:?}"),
         }
     }
 }

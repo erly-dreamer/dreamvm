@@ -351,6 +351,67 @@ fn drop_without_cleanup_now_sends_no_extra_rpc() {
     );
 }
 
+/// `Anchor::install` with `actions = vec![]` (zero registered actions)
+/// succeeds and the on-wire `Actions` argument to
+/// `erly_companion:install_anchor/2` is `Term::Nil` -- the proper-list
+/// encoding for an empty list. The peer-side anchor is then a pure
+/// disconnect monitor with no actions to run; this is the "I only want
+/// the dist-channel monitoring" shape and must work end-to-end.
+#[test]
+fn install_with_zero_actions_sends_nil_actions_arg() {
+    let pid = make_pid();
+    let replies = vec![
+        // companion already loaded path: system_info -> version -> install
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+    ];
+    let (adapter, sent) = build_with_replies(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
+    let anchor = Anchor::install(&mut rpc, &mut adapter, local_node, vec![], TIMEOUT)
+        .expect("install with zero actions");
+
+    assert_eq!(anchor.anchor_pid(), &pid);
+
+    // Inspect the install_anchor envelope (index 2 in companion-already-loaded
+    // path): args term should be a 2-list [NodeAtom, Actions], with Actions
+    // being Term::Nil for the empty action list.
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 3, "expected 3 install envelopes");
+    let DistMessage::RegSend { message, .. } = &messages[2] else {
+        panic!("expected RegSend for install_anchor");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("expected request tuple");
+    };
+    // request: {call, Module, Function, Args, GroupLeader} (or similar)
+    // Find Args -- it's the proper list of [NodeAtom, ActionsList].
+    let args = request
+        .iter()
+        .find_map(|t| match t {
+            Term::List { elements, tail }
+                if elements.len() == 2
+                    && matches!(**tail, Term::Nil)
+                    && matches!(&elements[0], Term::Atom(_))
+                    && matches!(&elements[1], Term::Nil) =>
+            {
+                Some(elements.clone())
+            }
+            _ => None,
+        })
+        .expect("install_anchor args list [NodeAtom, Nil-actions]");
+    assert!(
+        matches!(args[1], Term::Nil),
+        "Actions arg must be Term::Nil"
+    );
+}
+
 /// A failing adapter surfaces as `AnchorError::Adapter`.
 #[test]
 fn failing_adapter_surfaces_as_adapter_error() {

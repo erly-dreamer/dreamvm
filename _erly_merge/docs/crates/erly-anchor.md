@@ -956,9 +956,11 @@ scope.
 Blocking adapter, `!Send` (the underlying `DistConnection`
 is `!Send`); `!Sync` (one consumer per anchor handle).
 Matches the rest of the phase-9.5 live family.
-`std`-only plus `erly-symbols`, `erly-erldist`,
-`erly-erldist-blocking`, `erly-rpc`, `erly-etf` (for
-`TermDescription`), and `thiserror`.
+`std`-only plus `erly-symbols`, `erly-etf` (for `Term`
+and `TermDescription`), `erly-erldist`,
+`erly-erldist-blocking`, `erly-rpc`, `erly-rpc-blocking`,
+`erly-companion-beams` (bundled `.beam` matrix), and
+`thiserror`.
 
 ## Open questions
 
