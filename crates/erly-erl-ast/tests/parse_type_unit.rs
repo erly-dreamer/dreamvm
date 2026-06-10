@@ -1533,6 +1533,52 @@ fn type_op_rem_sign_follows_dividend() {
     );
 }
 
+/// `div` by zero in a compile-time integer operation surfaces
+/// `IntegerOverflow { context: "type_op_div_by_zero" }`. The compile-time
+/// fold treats the malformed expression as a parse-time failure rather
+/// than panicking on `NumBig` division.
+#[test]
+fn type_integer_div_by_zero_surfaces_integer_overflow() {
+    let left = integer_type(1, 42);
+    let right = integer_type(1, 0);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("div"),
+        left,
+        right,
+    ]);
+    let err = parse_type_expr(term).unwrap_err();
+    match err {
+        ParseError::IntegerOverflow { context } => {
+            assert_eq!(context, "type_op_div_by_zero");
+        }
+        other => panic!("expected IntegerOverflow(div_by_zero), got {other:?}"),
+    }
+}
+
+/// `rem` by zero in a compile-time integer operation surfaces
+/// `IntegerOverflow { context: "type_op_rem_by_zero" }`.
+#[test]
+fn type_integer_rem_by_zero_surfaces_integer_overflow() {
+    let left = integer_type(1, 42);
+    let right = integer_type(1, 0);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("rem"),
+        left,
+        right,
+    ]);
+    let err = parse_type_expr(term).unwrap_err();
+    match err {
+        ParseError::IntegerOverflow { context } => {
+            assert_eq!(context, "type_op_rem_by_zero");
+        }
+        other => panic!("expected IntegerOverflow(rem_by_zero), got {other:?}"),
+    }
+}
+
 /// Non-integer operand (a type variable) still errors with UnknownTypeTag.
 #[test]
 fn type_op_binary_non_integer_operand_errors() {
