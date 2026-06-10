@@ -13,7 +13,7 @@ use erly_etf::Term;
 /// the atom `badrpc`; `None` in all other cases.
 ///
 /// Reference: `lib/kernel/src/rpc.erl` `execute_call/3` (lines 306-323) and
-/// `rpcify_exception/1` (lines 550-563). These are the two sites that produce
+/// `rpcify_exception/1` (lines 540-563). These are the two sites that produce
 /// `{badrpc, Reason}` on the callee side; every `rpc:call` result can carry
 /// this envelope.
 ///

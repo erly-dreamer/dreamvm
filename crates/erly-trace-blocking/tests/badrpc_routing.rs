@@ -2,7 +2,7 @@
 //!
 //! OTP's `rpc:call/4` wraps remote crashes and nodedown failures in a
 //! `{badrpc, Reason}` envelope (`rpc.erl::execute_call/3` lines 306-323,
-//! `rpcify_exception/1` lines 550-563).  Each RPC in the trace setup
+//! `rpcify_exception/1` lines 540-563).  Each RPC in the trace setup
 //! sequence must detect the envelope and surface `BadRpc { call: "<name>" }`
 //! identifying the true failure site before forwarding the reply anywhere.
 

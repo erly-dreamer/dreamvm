@@ -74,7 +74,7 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
     /// this shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 550-563). Detected ahead of any
+    /// `rpcify_exception/1` lines 540-563). Detected ahead of any
     /// success-shape matching by every `decode_*` reply function so that
     /// a `{badrpc, _}` envelope surfaces as `BadRpc` rather than being
     /// fabricated into a success or swallowed as `UnexpectedReply`.

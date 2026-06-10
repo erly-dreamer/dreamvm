@@ -43,8 +43,8 @@ References:
   - `get/1` spec: lines 192-196 (raises `badarg` when key absent)
   - `get/2` spec: lines 211-216 (returns Default when key absent)
   - `info/0` spec: lines 229-234 (returns `#{count, memory}` map)
-  - `key() :: term()` type alias: line 144
-  - `value() :: term()` type alias: line 146
+  - `key() :: term()` type alias: line 145
+  - `value() :: term()` type alias: line 147
 
 ## Scope
 
@@ -187,7 +187,7 @@ cannot fail.
 ### Deferred (with engineering reason)
 
 - **Typed key parsing.** Keys in `get/0` are `term()` (per `key() :: term()`
-  line 144); safe typed dispatch (e.g. routing on module-atom keys) requires
+  line 145); safe typed dispatch (e.g. routing on module-atom keys) requires
   the consumer to pattern-match the opaque `Term`. A typed key enum is not
   safe without knowing the consumer's key space. *Engineering reason:* the
   key space is open; a typed enum would either be incomplete or require a

@@ -35,7 +35,7 @@ pub enum TraceTokioClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 550-563).
+    /// `rpcify_exception/1` lines 540-563).
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.

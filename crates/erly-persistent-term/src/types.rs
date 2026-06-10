@@ -3,8 +3,9 @@
 //! - [`PersistentTermInfo`] -- the map returned by `persistent_term:info/0`.
 //!
 //! Key-value pairs from `get/0` and `get/2` are returned as raw `Term` values
-//! because both Key and Value are `term()` per the OTP type definition
-//! (`persistent_term.erl` lines 173-176). No typed wrapper is safe here.
+//! because both Key and Value are `term()` per the OTP type aliases
+//! (`persistent_term.erl::key/0` line 145, `value/0` line 147; surfaced by
+//! the `get/0` spec at lines 173-176). No typed wrapper is safe here.
 
 // ---------------------------------------------------------------------------
 // PersistentTermInfo

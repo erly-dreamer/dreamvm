@@ -57,7 +57,7 @@ pub enum AnchorTokioClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
     /// this shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 550-563). Detected before any
+    /// `rpcify_exception/1` lines 540-563). Detected before any
     /// success-shape matching so that a `{badrpc, _}` envelope surfaces as
     /// `BadRpc` rather than being fabricated into a success or swallowed as
     /// `UnexpectedReply`.

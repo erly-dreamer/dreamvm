@@ -34,7 +34,7 @@ pub enum PgClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 550-563).
+    /// `rpcify_exception/1` lines 540-563).
     ///
     /// For `which_groups`, the `{badrpc, {'EXIT', {badarg, _}}}` shape also
     /// surfaces here (unknown scope: `pg.erl` lines 411-413 has no

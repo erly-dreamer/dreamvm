@@ -260,7 +260,7 @@ fn sample_valid_flow_returns_msacc_data() {
 //
 // OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
 // (rpc.erl::execute_call/3 lines 306-323 and rpcify_exception/1 lines
-// 550-563). Without first-check detection, a {badrpc, nodedown} tuple would
+// 540-563). Without first-check detection, a {badrpc, nodedown} tuple would
 // decode as UnexpectedReply -- discarding the typed reason.
 // ---------------------------------------------------------------------------
 

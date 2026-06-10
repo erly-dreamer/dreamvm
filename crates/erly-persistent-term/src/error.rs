@@ -27,7 +27,7 @@ pub enum PersistentTermError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
     /// full reason term so consumers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     ///

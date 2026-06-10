@@ -18,7 +18,7 @@ use crate::error::{ActionFailure, AnchorError, CompanionError};
 ///
 /// OTP's `rpc:call/4` wraps remote crashes and `nodedown` failures in
 /// this envelope (`rpc.erl::execute_call/3` lines 306-323 and
-/// `rpcify_exception/1` lines 550-563). Without this guard the envelope
+/// `rpcify_exception/1` lines 540-563). Without this guard the envelope
 /// would either decode as `Ok(_)` via fabrication or be swallowed as
 /// `UnexpectedReply` -- both discard the typed source.
 fn check_badrpc<E: std::error::Error + 'static>(

@@ -49,7 +49,7 @@ pub fn encode_get_all_call() -> RpcEnvelope {
 /// `{badrpc, {'EXIT', {badarg, Stacktrace}}}`. The decoder maps that
 /// specific shape to `Ok(None)`.
 ///
-/// Key is an arbitrary `term()` per `key() :: term()` (line 144).
+/// Key is an arbitrary `term()` per `key() :: term()` (line 145).
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
