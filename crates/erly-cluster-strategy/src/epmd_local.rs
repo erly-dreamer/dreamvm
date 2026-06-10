@@ -313,6 +313,49 @@ mod tests {
     }
 
     #[test]
+    fn epmd_port_mismatch_maps_to_io() {
+        // EpmdPortMismatch is a daemon-side cross-check failure but lands
+        // in `map_epmd_error`'s catch-all (it is neither `Decode` nor
+        // `RegistrationRejected`), so it surfaces as `Io`. Locks the
+        // classification in case a future refactor moves it.
+        let source = EpmdBlockingError::EpmdPortMismatch {
+            got: 9999,
+            expected: 4369,
+        };
+        match map_epmd_error("box", source) {
+            DiscoveryError::Io { context, source } => {
+                assert!(context.contains("EPMD NAMES_REQ"));
+                assert!(context.contains("box"));
+                let typed = source
+                    .downcast_ref::<EpmdBlockingError>()
+                    .expect("source preserves typed EpmdBlockingError");
+                assert!(matches!(
+                    typed,
+                    EpmdBlockingError::EpmdPortMismatch {
+                        got: 9999,
+                        expected: 4369,
+                    }
+                ));
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poll_surfaces_configuration_error_before_epmd_call() {
+        // `poll()` runs `validate_config()` before opening any TCP
+        // connection; an invalid host short-circuits with `Configuration`
+        // and never touches EPMD (so no listener fixture is needed).
+        let mut s = EpmdLocalStrategy::new("");
+        match s.poll() {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("EPMD host"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn default_poll_interval_is_five_seconds() {
         let s = EpmdLocalStrategy::new("box");
         assert_eq!(s.poll_interval(), DEFAULT_POLL_INTERVAL);

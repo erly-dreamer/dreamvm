@@ -306,4 +306,24 @@ mod tests {
         let s = fresh().with_poll_interval(Duration::from_secs(60));
         assert_eq!(s.poll_interval(), Duration::from_secs(60));
     }
+
+    #[test]
+    fn poll_surfaces_configuration_error_before_resolver_call() {
+        // `poll()` runs `validate_config()` before invoking the system
+        // resolver; an invalid prefix short-circuits with `Configuration`
+        // and never issues a DNS query.
+        let mut s = DnsStrategy::new(
+            DnsQuery::AHost {
+                hostname: "test.invalid".into(),
+            },
+            "app@bad",
+            "",
+        );
+        match s.poll() {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("app@bad"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
+    }
 }
