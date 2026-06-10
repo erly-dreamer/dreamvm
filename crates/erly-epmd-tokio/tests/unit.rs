@@ -214,7 +214,9 @@ async fn port_please_connect_refused() {
 
 #[tokio::test]
 async fn port_please_empty_name_encode_error() {
-    let addr = spawn_epmd_emitter(vec![]);
+    // Encode runs synchronously before any connect attempt, so no harness
+    // and no live listener are needed; the address is never dialled.
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("parse");
     let client = EpmdClient::new(addr);
     let err = client.port_please("").await.expect_err("empty name");
     assert!(
@@ -473,9 +475,9 @@ async fn register_rejected() {
 
 #[tokio::test]
 async fn register_empty_name_encode_error() {
-    // Use a port that will accept connections so we get past connect.
-    let port = spawn_register_harness(vec![]);
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    // Encode runs synchronously before any connect attempt, so no harness
+    // and no live listener are needed; the address is never dialled.
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
     let client = EpmdClient::new(addr);
 
     let req = RegisterRequest::new(String::new(), 7777);
