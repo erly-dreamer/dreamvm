@@ -36,8 +36,9 @@ layer 4); this crate owns the connection-driving wrapper:
   RPC round trip, and decodes the reply via the sibling's decoder.
 - `SupervisorClientError` -- the blocking error type, with eleven variants
   covering both codec-side failures (re-surfaced via
-  `From<SupervisorError>`) and blocking-only failures (`Connect`, `Adapter`,
-  `BadRpc`, `RpcTimeout`, `NodeDown`, `ChildMutationFailed`,
+  `From<SupervisorError>`: `BadRpc`, `UnexpectedReply`, `DecodeChild`,
+  `MissingCountKey`, `MalformedCountValue`, `ChildMutationFailed`) and
+  blocking-only failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
   `ZeroCreation`).
 - **Async sibling.** Out of scope here; a `erly-supervisor-tokio` crate
   will provide the async surface when a long-running server consumer needs
@@ -96,8 +97,8 @@ What this crate adds on top of the codec:
 - The `SupervisorClient` type and its `connect` constructor.
 - The blocking methods that drive each BIF round trip through an
   `Adapter`.
-- The four blocking-only `SupervisorClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+- The five blocking-only `SupervisorClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<SupervisorError>` so codec errors flatten naturally into the
   blocking error during `?` propagation.
 
@@ -258,10 +259,11 @@ the rest of the phase-9.5 blocking family.
   phase-9.5 blocking family. v0.1 keeps the connection-owning shape for
   symmetry.
 - **Error wrapping over flattening.** `SupervisorClientError` has its own
-  variants (`UnexpectedReply`, `DecodeChild`, `MissingCountKey`,
-  `RpcEncode`) that mirror the codec's `SupervisorError` rather than
-  carrying a `Codec(SupervisorError)` wrapper. `From<SupervisorError>`
-  flattens at the boundary so call sites use `?` naturally.
+  variants (`BadRpc`, `UnexpectedReply`, `DecodeChild`, `MissingCountKey`,
+  `MalformedCountValue`, `ChildMutationFailed`) that mirror the codec's
+  `SupervisorError` rather than carrying a `Codec(SupervisorError)`
+  wrapper. `From<SupervisorError>` flattens at the boundary so call sites
+  use `?` naturally.
 - **realotp test uses `kernel_sup`, not a custom supervisor.** Starting
   a custom supervisor would require either a callback module file or a
   complex inline eval expression. `kernel_sup` is always present and
