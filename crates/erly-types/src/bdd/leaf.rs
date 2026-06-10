@@ -747,7 +747,9 @@ fn frisch_arrows_empty(
     // is UB; even at 24 we are at 16M subsets. Beyond the cap we give up
     // enumeration and conservatively report non-empty (preserving outer
     // soundness while admitting precision loss in the rare arrow-heavy
-    // case).
+    // case). At the cap, the two `Vec<Type>` work tables together allocate
+    // ~256 MB (2 * 2^24 * 8 bytes); real OTP-generated function-heavy
+    // lines rarely approach `live_n == 24`.
     const FRISCH_LIVE_N_CAP: u32 = 24;
     if live_n as u32 > FRISCH_LIVE_N_CAP {
         return false;

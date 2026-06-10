@@ -405,19 +405,22 @@ impl TypeCtx {
         self.intersection(vec![pl, not_empty])
     }
 
-    /// The raw recursive list-*tail* atom `mu X. term | Cons(head, X)`: a
-    /// value is either a terminator drawn from `term` or another cons cell
-    /// of `head` whose tail recurses. This is the inner fixpoint behind
-    /// the improper-list family.
+    /// The raw constructor for `mu X. term | Cons(head, X)`, exposed
+    /// publicly for oracle round-tripping and tooling that reconstructs
+    /// the exact atom it observed. A value is either a terminator drawn
+    /// from `term` or another cons cell of `head` whose tail recurses;
+    /// this is the inner fixpoint behind the improper-list family.
     ///
-    /// It is only meaningful as a cons tail (a bare `term` value reached
-    /// here is the spine terminator), so consumers building Erlang
-    /// improper-list types should reach for [`Self::improper_list`],
+    /// # When to use
+    ///
+    /// Most consumers want [`Self::improper_list`],
     /// [`Self::maybe_improper_list`], or
-    /// [`Self::nonempty_maybe_improper_list`], which wrap it in an outer
-    /// cons (or the empty list) so the result always has proper list
-    /// shape. The raw atom is exposed for oracle round-tripping and other
-    /// tooling that must reconstruct the exact atom it observed.
+    /// [`Self::nonempty_maybe_improper_list`]; reach for
+    /// `improper_list_tail` only when you need the raw atom (oracle
+    /// round-trip, atom-equality test). The wrappers add the outer cons
+    /// (or empty list) that gives the result proper list shape; a bare
+    /// `term` value reached through `improper_list_tail` is the spine
+    /// terminator, not a list.
     pub fn improper_list_tail(&self, head: Type, term: Type) -> Type {
         self.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)))
     }
@@ -546,6 +549,13 @@ impl TypeCtx {
     ///
     /// `ctx.union(vec![])` is `none()`. Pre-reduces under the ctx's
     /// [`WideningParams`] when convergence knobs are non-zero.
+    ///
+    /// When `WideningParams` convergence knobs are non-zero, the result
+    /// may be a strict superset of `set-union(types)`. For example, a
+    /// union of more than `union_atom_set_max` distinct atom literals
+    /// collapses to `atom()`, and tuple unions over
+    /// `union_tuple_arity_max` arities collapse to `tuple_any()`. See
+    /// the crate-level `Widening` section for details.
     pub fn union(&self, types: Vec<Type>) -> Type {
         let widened = crate::widening::widen_union_inputs(self, types);
         let none = self.none();

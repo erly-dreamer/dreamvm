@@ -190,8 +190,9 @@ pub fn substitute_in_module_opaques(
 The opaque view takes `Option<&ModuleRef>`: `Some(m)` sees module `m`'s
 own opaques transparently (D-OPAQUE-VIEW), `None` is the fully-nominal
 outside view. `pretty::render` (re-exported as `render`) reconstructs a
-human-readable type from a BDD in Erlang-canonical form; dialect-aware
-rendering is `erly-dialect`'s job, not this crate's.
+human-readable type from a BDD in lattice-canonical form (dialyzer-style
+debug rendering); dialect-aware rendering targeting typespec-legal
+syntax is `erly-dialect`'s job.
 
 `AtomKind::ImproperList` carries an `ImproperListAtom` newtype (not a raw
 `(Type, Type)` pair). `ImproperListAtom` has `pub fn head(&self) -> Type`
