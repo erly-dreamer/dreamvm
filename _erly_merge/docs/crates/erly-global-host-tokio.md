@@ -36,6 +36,8 @@ registry operations -- no node lock is acquired.
 
 ## Surface
 
+- `pub use erly_global_host_core::GlobalHostError as CoreError;` -- re-export of the substrate-generic error enum so consumers can name variants without a direct `erly-global-host-core` dep.
+- `pub type GlobalHostError = CoreError<NodeError>;` -- concrete error alias projecting `CoreError` over the tokio NodeError.
 - `GlobalHost::new() -> Self` -- OTP-default duplicate-name behavior.
 - `GlobalHost::new_allowing_multi_name() -> Self` -- opt into
   `global_multi_name_action = allow`.
