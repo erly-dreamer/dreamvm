@@ -321,6 +321,35 @@ fn rejects_raw_action_with_non_list_body() {
     ));
 }
 
+/// `Pattern::Raw(Term::Nil)` is an empty match spec `[]`; it passes
+/// structural validation (it is a proper-list-or-nil shape) but matches
+/// nothing -- a silent no-op.  Validation must reject it so consumers
+/// get an explicit error instead of a session that traces nothing.
+#[test]
+fn rejects_raw_action_with_empty_match_spec_list() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: Atom::known("m"),
+            function: Atom::known("f"),
+            arity: 1,
+            action: PatternAction::Raw(Term::Nil),
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let err = encode_recipe_envelopes(&recipe).unwrap_err();
+    assert!(
+        matches!(err, erly_trace_blocking::TraceClientError::InvalidRecipe(_)),
+        "expected InvalidRecipe for empty match-spec list, got {err:?}"
+    );
+}
+
 #[test]
 fn rejects_mfa_arity_above_otp_limit() {
     // OTP caps function arity at 255 (erl_term.h line 403: "arity and number

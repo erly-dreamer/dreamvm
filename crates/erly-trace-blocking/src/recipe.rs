@@ -534,9 +534,10 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
             )])]))
         }
         PatternAction::Raw(term) => {
-            if !is_proper_list_or_nil_or_atom(term) {
+            if !is_valid_match_spec_arg(term) {
                 return Err(TraceClientError::InvalidRecipe(
-                    "Pattern::Raw must be a proper list of match-spec tuples or an atom shorthand",
+                    "Pattern::Raw must be a non-empty proper list of match-spec tuples \
+                     or an atom shorthand (c, x, cx); empty list [] matches nothing",
                 ));
             }
             Ok(term.clone())
@@ -554,9 +555,16 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
     ])])
 }
 
-fn is_proper_list_or_nil_or_atom(t: &Term) -> bool {
+/// Return `true` if `t` is a valid `Pattern::Raw` argument: either an atom
+/// shorthand (`c`, `x`, `cx`) or a non-empty proper list of match-spec
+/// clauses.
+///
+/// `Term::Nil` (the empty list `[]`) is explicitly rejected: an empty match
+/// spec matches nothing and silently traces nothing, which is almost never
+/// the caller's intent.
+fn is_valid_match_spec_arg(t: &Term) -> bool {
     match t {
-        Term::Nil => true,
+        Term::Nil => false,
         Term::Atom(_) => true,
         Term::List { tail, .. } => matches!(tail.as_ref(), Term::Nil),
         _ => false,
