@@ -112,6 +112,22 @@ pub enum SupervisorHostError<E> {
     #[error("auto_shutdown triggered: a significant child terminated")]
     AutoShutdownTriggered,
 
+    /// A restart was queued for a child whose start closure is no longer in the
+    /// bridge's starter map.
+    ///
+    /// This is an invariant violation: the bridge inserts a starter entry on
+    /// every successful `start_child` / `start_dynamic_child` call and removes
+    /// entries only during `reconcile_starters` (after a child is removed from
+    /// core). If the invariant holds, `drain_pending_starts` always finds a
+    /// starter for every pending restart; if the entry is absent the state
+    /// machine cannot safely continue, so the supervisor surfaces this error
+    /// instead of panicking.
+    #[error("missing start closure for child '{child_id}' during restart")]
+    MissingStarter {
+        /// The child id whose starter was expected but not found.
+        child_id: Atom,
+    },
+
     /// The supervisor's own mailbox died (the supervisor pid received a
     /// non-trapped exit signal, or its subscription was otherwise torn down).
     ///

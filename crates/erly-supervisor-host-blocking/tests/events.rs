@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeDownCause,
-    NodeError, NodeEvent, NodeMode, PeerDirection,
+    GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
+    NodeDownCause, NodeError, NodeEvent, NodeMode, PeerDirection,
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
@@ -744,4 +744,131 @@ fn handle_node_event_other_variants_are_silently_ignored() {
     );
 
     node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// drive_pending: MailboxError::Killed intercept
+// ---------------------------------------------------------------------------
+
+/// A `MailboxError::Killed` arriving during `drive_pending` (while a
+/// termination is in flight) surfaces `SupervisorHostError::SupervisorTerminated`
+/// with the kill reason and leaves surviving children in `which_children`.
+///
+/// The test kills the supervisor's own pid BEFORE calling `terminate_child` so
+/// that when `drive_pending` calls `recv` it gets `Err(MailboxError::Killed)`
+/// immediately. The child uses a trapping mailbox so the shutdown signal is
+/// ignored (child stays alive) -- this ensures the pending-termination is
+/// still active when the supervisor's mailbox goes down.
+///
+/// Pre-fix: the drive loop panicked on `unwrap()` instead of propagating a
+/// typed error; this exercises `drain_in_flight_on_death` + the
+/// `SupervisorTerminated` return path.
+#[test]
+fn drive_pending_mailbox_killed_surfaces_supervisor_terminated() {
+    let mut node = test_node();
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    // Start a trapping child: it survives the `shutdown` signal the supervisor
+    // sends on `terminate_child`, ensuring the pending-termination is still
+    // set when the supervisor's own mailbox is killed.
+    let trapping_start_fn: StartFn<Node> = Arc::new(|node: &mut Node| {
+        let pid = node.local_pid();
+        let options = MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: true,
+        };
+        let _mb = node
+            .subscribe_with_options(pid.clone(), options)
+            .expect("subscribe");
+        Ok(StartOutcome::Started(pid))
+    });
+    let spec = ChildSpec {
+        id: Atom::known("trapper"),
+        start_fn: trapping_start_fn,
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+        significant: false,
+    };
+    sup.start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
+    sup.take_events();
+
+    // Kill the supervisor's own pid so its mailbox slot is torn down. The
+    // next `recv` call in `drive_pending` will return `Err(Killed)`.
+    let sup_pid = sup.self_pid().clone();
+    node.exit(sup_pid, Term::Atom(Atom::known("kill"))).unwrap();
+
+    // `terminate_child` sends the shutdown signal to the child (which traps
+    // it), records the pending termination, then calls `drive_pending`. The
+    // first `recv` call returns `Err(MailboxError::Killed { reason: "killed" })`
+    // because the supervisor's mailbox is already dead.
+    let result = sup.terminate_child(&mut node, &Atom::known("trapper"));
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SupervisorTerminated {
+                reason: Term::Atom(ref a)
+            }) if a.as_str() == "killed"
+        ),
+        "Killed mailbox must surface SupervisorTerminated; got {result:?}"
+    );
+
+    // The child entry must remain in which_children after SupervisorTerminated
+    // so the consumer can inspect and clean up. The drain synthetically cleared
+    // the pid (queued restart discarded), so we check by id rather than pid.
+    let which = sup.which_children();
+    assert!(
+        which.iter().any(|c| c.id == Atom::known("trapper")),
+        "child entry must remain in which_children after SupervisorTerminated; got {which:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// start_dynamic_child: Ignored path
+// ---------------------------------------------------------------------------
+
+/// When the start closure returns `StartOutcome::Ignored`, `start_dynamic_child`
+/// returns `Ok(None)` and no child entry is recorded.
+///
+/// Mirrors OTP `supervisor.erl:1079-1080`: for `simple_one_for_one` + `{ok, undefined}`
+/// the entry is discarded (not tracked). Pre-fix: the Ignored arm existed but
+/// was not tested.
+#[test]
+fn start_dynamic_child_ignored_returns_none() {
+    let mut node = test_node();
+    let ignored_start_fn: StartFn<Node> = Arc::new(|_node: &mut Node| Ok(StartOutcome::Ignored));
+    let shared = ChildSpec {
+        id: Atom::known("dyn"),
+        start_fn: ignored_start_fn,
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+        significant: false,
+    };
+    let mut sup = SupervisorHost::with_substrate_dynamic(&mut node, 5, 60, shared)
+        .expect("Node spawn is infallible");
+
+    let result = sup.start_dynamic_child(&mut node);
+    assert!(
+        matches!(result, Ok(None)),
+        "Ignored start outcome must produce Ok(None); got {result:?}"
+    );
+
+    // No child entry must have been recorded.
+    assert_eq!(
+        sup.which_children().len(),
+        0,
+        "Ignored dynamic child must not appear in which_children"
+    );
+
+    // No ChildStarted event must have been emitted for an ignored start.
+    let events = sup.take_events();
+    assert!(
+        events.is_empty(),
+        "Ignored dynamic start must not produce supervisor events; got {events:?}"
+    );
 }

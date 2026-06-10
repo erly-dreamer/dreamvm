@@ -39,7 +39,7 @@
 //!     id: atom("my_worker"),
 //!     start_fn: Arc::new(|node| {
 //!         let (pid, _mb) = node.spawn_local_named(atom("my_worker"), opts)?;
-//!         Ok(pid)
+//!         Ok(StartOutcome::Started(pid))
 //!     }),
 //!     restart_type: RestartType::Permanent,
 //!     shutdown: Shutdown::Timeout(5_000),
@@ -351,6 +351,14 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
                     .core
                     .register_started_child(substrate, core_spec, pid.clone())
                 {
+                    // Best-effort cleanup: terminate the just-spawned pid so it
+                    // does not linger as an orphan. `terminate_local` returns
+                    // `()` for the shipped `erly-node-blocking` Node (infallible
+                    // path), so the primary error `e` is always surfaced cleanly.
+                    // For a foreign substrate whose `terminate_local` is fallible,
+                    // any cleanup failure is silently absorbed here; the primary
+                    // error takes precedence and the orphan risk is documented in
+                    // the `start_child` doc comment above.
                     substrate.terminate_local(&pid);
                     return Err(e);
                 }
@@ -384,8 +392,6 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// this supervisor was constructed via
     /// [`with_substrate`](Self::with_substrate) (not `with_substrate_dynamic`),
     /// because no shared spec is stored.
-    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
-    /// supervisor.
     ///
     /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
     /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --
@@ -465,9 +471,12 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
             // The closure has its own error path; we wrap into ChildStartFailed
             // inside invoke_starter so the event the core emits carries the
             // typed source consistently.
-            let outcome = starter
-                .map(|s| invoke_starter::<S>(&s, substrate, &id))
-                .unwrap_or_else(|| panic!("no starter for restart of child '{id}'"));
+            let outcome = match starter {
+                Some(s) => invoke_starter::<S>(&s, substrate, &id),
+                None => {
+                    return Err(SupervisorHostError::MissingStarter { child_id: id });
+                }
+            };
             self.core.apply_start_outcome(substrate, idx, outcome)?;
         }
         self.reconcile_starters();

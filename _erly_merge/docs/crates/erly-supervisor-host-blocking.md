@@ -22,13 +22,14 @@ behaviour, design notes, and event surface.
 `erly_supervisor_host_core::SupervisorHost<S::Mailbox>` and adds:
 
 - A user-facing **`ChildSpec<S>`** that bundles the metadata-only core spec
-  with a sync `StartFn<S>` closure (`Arc<dyn Fn(&mut S) -> Result<Pid, _>>`).
+  with a sync `StartFn<S>` closure
+  (`Arc<dyn Fn(&mut S) -> Result<StartOutcome, _> + Send + Sync + 'static>`).
 - A **`SupervisorHost<S>`** wrapper that stores each child's `start_fn` in a
   `HashMap` keyed by spec id (plus a `dynamic_spec` slot holding the shared
   `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
   construction via `with_substrate_dynamic`). After every core operation
   that may queue starts, the wrapper drains `next_pending_start`, invokes
-  the right closure, and feeds the result back via `apply_start_result`,
+  the right closure, and feeds the result back via `apply_start_outcome`,
   then reconciles the starters map against `core.which_children()` so
   entries left by removed children (Temporary exits, group-restart temp
   drops, terminate_child completion) do not leak.
@@ -43,7 +44,8 @@ instead.
 ## Runtime stance
 
 Blocking bridge. Pairs with `erly-node-blocking` or any blocking
-`NodeSubstrate`. User start handlers are sync `FnMut`.
+`NodeSubstrate`. User start handlers are sync `Fn` (multi-threaded access
+via `Arc` requires the closure to be re-callable without `&mut self`).
 
 ## Scope
 
@@ -52,7 +54,7 @@ Blocking bridge. Pairs with `erly-node-blocking` or any blocking
 #### `ChildSpec<S: NodeSubstrate>` -- the user-facing spec
 
 - `id: Atom`
-- `start_fn: StartFn<S>` -- `Arc<dyn Fn(&mut S) -> Result<Pid, _> + Send + Sync + 'static>`.
+- `start_fn: StartFn<S>` -- `Arc<dyn Fn(&mut S) -> Result<StartOutcome, _> + Send + Sync + 'static>`.
   `Arc` rather than `Box` so the supervisor can clone the arc before invoking
   it (releasing the borrow on the starters map first). The closure is passed
   `&mut S` so it can spawn on whatever substrate hosts the supervisor.
@@ -84,9 +86,12 @@ Blocking bridge. Pairs with `erly-node-blocking` or any blocking
 - `set_auto_shutdown(AutoShutdown) -> Result<(), _>` -- OTP 24+
   `auto_shutdown` flag. Rejects `AnySignificant` / `AllSignificant` on
   `SimpleOneForOne` (`supervisor.erl:2080-2083`).
-- `start_child(&mut S, ChildSpec<S>) -> Result<Pid, _>` -- validates,
-  invokes the start closure, registers the pid with the core, drains pending
-  starts. Rejected for `SimpleOneForOne`.
+- `start_child(&mut S, ChildSpec<S>) -> Result<Option<Pid>, SubErr<S>>` --
+  validates, invokes the start closure, registers the pid with the core,
+  drains pending starts. Returns `Ok(Some(pid))` on a normal start and
+  `Ok(None)` when the starter returns `StartOutcome::Ignored` (the child
+  returned `{ok, undefined}`; the spec is retained for non-temporary
+  children). Rejected for `SimpleOneForOne`.
 - `start_dynamic_child(&mut S) -> Result<Option<Pid>, _>` -- spawns a fresh
   dynamic child instance under a `SimpleOneForOne` supervisor using the shared
   spec stashed at `with_substrate_dynamic` time. Takes NO spec arg: OTP
@@ -148,7 +153,7 @@ Blocking bridge. Pairs with `erly-node-blocking` or any blocking
 #### Re-exports from `erly-supervisor-host-core`
 
 `AutoShutdown`, `ChildCounts`, `ChildStatus`, `ChildType`, `Modules`,
-`PendingAwait`, `RestartStrategy`, `RestartType`, `Shutdown`,
+`PendingAwait`, `RestartStrategy`, `RestartType`, `Shutdown`, `StartOutcome`,
 `SupervisorEvent`, `SupervisorHostError`, `WhichChild`.
 
 ### Idle precondition on mutating ops
@@ -181,7 +186,7 @@ sup.start_child(&mut node, ChildSpec {
     id: atom("my_worker"),
     start_fn: Arc::new(|node| {
         let (pid, _mb) = node.spawn_local_named(atom("my_worker"), opts)?;
-        Ok(pid)
+        Ok(StartOutcome::Started(pid))
     }),
     restart_type: RestartType::Permanent,
     shutdown: Shutdown::Timeout(5_000),
@@ -312,6 +317,19 @@ supervisor.
 - Intensity exceeded produces `MaxRestartIntensityReached` before the
   `Err(MaxRestartIntensityExceeded)` (both from `handle_mailbox_event` and
   `drive_retries`).
+- `handle_node_event_peer_connected_returns_ok`: `PeerConnected` routes to
+  `SubstrateEvent::NodeUp` without error.
+- `handle_node_event_peer_disconnected_returns_ok`: `PeerDisconnected` routes
+  to `SubstrateEvent::NodeDown` without error.
+- `handle_node_event_other_variants_are_silently_ignored`: non-peer
+  `NodeEvent` variants return `Ok(())` with no supervisor events emitted.
+- `drive_pending_mailbox_killed_surfaces_supervisor_terminated`:
+  `MailboxError::Killed` during `drive_pending` surfaces
+  `SupervisorHostError::SupervisorTerminated` with the kill reason; the
+  surviving child remains in `which_children`.
+- `start_dynamic_child_ignored_returns_none`: when the start closure returns
+  `StartOutcome::Ignored`, `start_dynamic_child` returns `Ok(None)` and no
+  child entry is recorded.
 
 Substrate-generic state-machine coverage lives in
 `erly-supervisor-host-core/tests/cross_substrate.rs` (foreign `StubSubstrate`,
