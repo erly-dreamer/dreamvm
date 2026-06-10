@@ -1,10 +1,12 @@
 //! Unit tests for the tokio `GlobalHost` bridge.
 //!
-//! These mirror the blocking sibling's surface tests, exercising the same
-//! semantics over `erly-node-tokio` (via `Node::substrate().await`). The
-//! cross-substrate behavioural coverage lives in `erly-global-host-core` (it
-//! runs over `StubSubstrate`); the registry behaviour over `erly-node-tokio`
-//! is covered here.
+//! These are a subset of the blocking sibling's surface tests, exercising
+//! the same semantics over `erly-node-tokio` (via `Node::substrate().await`).
+//! Five blocking-side scenarios are deferred here; see
+//! `docs/crates/erly-global-host-tokio.md` ("Test strategy") for the list
+//! and rationale. The cross-substrate behavioural coverage lives in
+//! `erly-global-host-core` (it runs over `StubSubstrate`); the registry
+//! behaviour over `erly-node-tokio` is covered here.
 //!
 //! Coverage:
 //! - `register_name` + `whereis_name` round-trip (live local pid, atom name).
@@ -330,6 +332,11 @@ async fn integer_name_round_trips() {
 }
 
 #[test]
-fn default_constructor_works() {
-    let _host = GlobalHost::default();
+fn default_yields_empty_host() {
+    // `Default for GlobalHost` matches `GlobalHost::new()`: an empty
+    // registry with multi-name disabled. Guards against a future
+    // `derive(Default)` slip-up that would skip the `new()` invariants.
+    let host = GlobalHost::default();
+    assert_eq!(host.registered_count(), 0);
+    assert!(host.registered_names().is_empty());
 }
