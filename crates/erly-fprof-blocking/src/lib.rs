@@ -64,9 +64,9 @@ mod error;
 mod procs;
 mod wire;
 
-pub use client::FprofClient;
+pub use client::{FPROF_RPC_TIMEOUT, FprofClient};
 pub use erly_erldist_blocking::Adapter;
-pub use error::FprofClientError;
+pub use error::{FprofClientError, FprofServerIdentity};
 pub use procs::FprofProcs;
 
 // Re-export erly-fprof public types so consumers get the full typed

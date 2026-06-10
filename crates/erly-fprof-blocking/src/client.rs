@@ -10,7 +10,7 @@ use erly_rpc::{Rpc, is_badrpc};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName};
 
-use crate::error::FprofClientError;
+use crate::error::{FprofClientError, FprofServerIdentity};
 use crate::procs::FprofProcs;
 use crate::wire::{
     RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
@@ -396,9 +396,14 @@ impl<A: Adapter> FprofClient<A> {
 /// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
 /// match so remote crashes are not conflated with legitimate reply shapes.
 /// The documented `{error, Reason}` contract leg becomes `OperationFailed`.
-/// The `{'EXIT', Pid, Reason}` leg becomes `ServerDown` -- it is a plain
+/// The `{'EXIT', _, Reason}` leg becomes `ServerDown` -- it is a plain
 /// return value from `fprof:just_call/2` (`fprof.erl` lines 1547-1574),
 /// not an Erlang exception, so `rpc:call/4` passes it through unwrapped.
+/// Slot 1 of the EXIT tuple is either a concrete pid (server died mid-call)
+/// or the atom literal `fprof_server` (server never registered, lines
+/// 1547-1548 use the `?FPROF_SERVER` macro which expands to that atom);
+/// both arms surface as `ServerDown` with the identity captured in
+/// [`FprofServerIdentity`].
 /// Only genuinely unexpected terms are `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
@@ -418,7 +423,15 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
             }
             [Term::Atom(tag), Term::Pid(pid), reason] if tag.as_str() == "EXIT" => {
                 Err(FprofClientError::ServerDown {
-                    server_pid: Box::new(pid.clone()),
+                    server: FprofServerIdentity::pid(pid.clone()),
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            [Term::Atom(tag), Term::Atom(server_atom), reason]
+                if tag.as_str() == "EXIT" && server_atom.as_str() == "fprof_server" =>
+            {
+                Err(FprofClientError::ServerDown {
+                    server: FprofServerIdentity::NotRegistered,
                     reason: Box::new(reason.clone()),
                 })
             }
@@ -522,25 +535,58 @@ mod tests {
         Pid::new(Atom::known("testnode@localhost"), 42, 0, 1)
     }
 
-    /// `{'EXIT', Pid, noproc}` -- the plain return value from
-    /// `fprof:just_call/2` when the server is not registered
-    /// (`fprof.erl` line 1547-1548) -- must surface as `ServerDown`,
-    /// not `UnexpectedReply`.
+    /// `{'EXIT', Pid, Reason}` -- live pid in slot 1 (`fprof.erl`
+    /// lines 1572-1574, server died mid-call) -- surfaces as
+    /// `ServerDown` with [`FprofServerIdentity::Pid`].
     #[test]
-    fn exit_tuple_surfaces_as_server_down_not_unexpected_reply() {
+    fn exit_tuple_with_pid_surfaces_as_server_down_pid_identity() {
         let pid = test_pid();
         let reply = Term::Tuple(vec![
             Term::Atom(Atom::known("EXIT")),
             Term::Pid(pid.clone()),
-            Term::Atom(Atom::known("noproc")),
+            Term::Atom(Atom::known("normal")),
         ]);
         let err =
             expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from EXIT tuple");
         match err {
-            FprofClientError::ServerDown { server_pid, reason } => {
-                assert_eq!(
-                    *server_pid, pid,
-                    "server_pid should match the pid in the tuple"
+            FprofClientError::ServerDown { server, reason } => {
+                match server {
+                    FprofServerIdentity::Pid(boxed) => {
+                        assert_eq!(*boxed, pid, "pid should match slot 1 of the tuple");
+                    }
+                    FprofServerIdentity::NotRegistered => {
+                        panic!("expected Pid identity, got NotRegistered")
+                    }
+                }
+                assert!(
+                    matches!(*reason, Term::Atom(ref a) if a.as_str() == "normal"),
+                    "reason should be normal, got {reason:?}"
+                );
+            }
+            other => panic!("expected ServerDown, got {other:?}"),
+        }
+    }
+
+    /// `{'EXIT', fprof_server, noproc}` -- the atom literal `?FPROF_SERVER`
+    /// in slot 1 (`fprof.erl` lines 1547-1548, server never registered) --
+    /// must surface as `ServerDown` with [`FprofServerIdentity::NotRegistered`],
+    /// not `UnexpectedReply`. The crate previously matched only the pid
+    /// arm, silently sending the atom case to `UnexpectedReply` and
+    /// erasing the documented "not registered" semantics.
+    #[test]
+    fn exit_tuple_with_fprof_server_atom_surfaces_as_server_down_not_registered() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("fprof_server")),
+            Term::Atom(Atom::known("noproc")),
+        ]);
+        let err =
+            expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from EXIT atom tuple");
+        match err {
+            FprofClientError::ServerDown { server, reason } => {
+                assert!(
+                    matches!(server, FprofServerIdentity::NotRegistered),
+                    "expected NotRegistered identity, got {server:?}"
                 );
                 assert!(
                     matches!(*reason, Term::Atom(ref a) if a.as_str() == "noproc"),
@@ -566,6 +612,26 @@ mod tests {
         assert!(
             matches!(err, FprofClientError::ServerDown { .. }),
             "expected ServerDown, got {err:?}"
+        );
+    }
+
+    /// `{'EXIT', some_other_atom, _}` -- an unrecognised atom in slot 1
+    /// (not `fprof_server`) does NOT match the NotRegistered arm and
+    /// surfaces as `UnexpectedReply`. Guards against the atom arm
+    /// catching arbitrary `{'EXIT', atom, _}` tuples that did not come
+    /// from `fprof:just_call/2`.
+    #[test]
+    fn exit_tuple_with_unrelated_atom_surfaces_as_unexpected_reply() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("some_other_server")),
+            Term::Atom(Atom::known("noproc")),
+        ]);
+        let err = expect_ok(reply, "fprof:trace/1 start")
+            .expect_err("expected Err from unrelated atom EXIT tuple");
+        assert!(
+            matches!(err, FprofClientError::UnexpectedReply { .. }),
+            "expected UnexpectedReply for non-fprof_server atom, got {err:?}"
         );
     }
 

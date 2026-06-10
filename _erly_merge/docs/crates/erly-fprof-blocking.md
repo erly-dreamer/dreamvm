@@ -172,12 +172,19 @@ impl<A: Adapter> FprofClient<A> {
 
 // ----- error type ----------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FprofServerIdentity {
+    Pid(Box<Pid>),    // {'EXIT', Pid, Reason}: server died mid-call
+    NotRegistered,    // {'EXIT', fprof_server, noproc}: server never registered
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FprofClientError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
     BadRpc { call: &'static str, reason: Box<Term> },
     OperationFailed { call: &'static str, reason: Box<Term> },
+    ServerDown { server: FprofServerIdentity, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode(FprofError),          // reserved for callers using erly-fprof decode
     InvalidFilename(&'static str),
