@@ -162,12 +162,10 @@ pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
             let mut result = String::with_capacity(elements.len());
             for elem in elements {
                 let raw: u32 = match elem {
-                    Term::SmallInteger(n) => {
-                        u32::try_from(n as i64).map_err(|_| ParseError::CodepointOutOfRange)?
-                    }
-                    Term::Integer(n) if n >= 0 => {
-                        u32::try_from(n).map_err(|_| ParseError::CodepointOutOfRange)?
-                    }
+                    // SmallInteger is u8 (0..=255); always fits u32.
+                    Term::SmallInteger(n) => u32::from(n),
+                    // Integer is i32; the >= 0 guard makes the u32 cast lossless.
+                    Term::Integer(n) if n >= 0 => n as u32,
                     other => {
                         return Err(ParseError::ExpectedString {
                             got: describe(&other),

@@ -98,9 +98,6 @@ pub enum ParseError {
         /// Where the overflow was detected.
         context: &'static str,
     },
-    /// An integer value used as a string codepoint exceeded `u32`
-    /// range.
-    CodepointOutOfRange,
     /// An integer value in a string's codepoint list is not a valid
     /// Unicode scalar (e.g., a surrogate or a value above
     /// `0x10FFFF`). Erlang permits arbitrary non-negative integers in
@@ -251,9 +248,6 @@ impl fmt::Display for ParseError {
             }
             ParseError::IntegerOverflow { context } => {
                 write!(f, "integer overflow ({context})")
-            }
-            ParseError::CodepointOutOfRange => {
-                f.write_str("string codepoint value exceeds u32 range")
             }
             ParseError::InvalidCodepoint { value } => {
                 write!(f, "invalid Unicode codepoint 0x{value:x} in string")

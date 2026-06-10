@@ -375,8 +375,6 @@ binaries) so error messages do not embed an entire decoded term.
   computation in a type expression could not be represented: negating
   `i64::MIN`, or a `div`/`rem` by zero in a compile-time binary
   integer operation (`context` names which).
-- `CodepointOutOfRange` -- an integer value used as a string
-  codepoint exceeded `u32` range.
 - `InvalidCodepoint { value: u32 }` -- an integer value in a
   string's codepoint list is not a valid Unicode scalar (e.g. a
   UTF-16 surrogate or a value above `0x10FFFF`). Erlang permits

@@ -330,8 +330,7 @@ fn parse_marker_warning_display() {
 }
 
 // ---------------------------------------------------------------------------
-// New error variants: ExpectedFloat, IntegerOverflow, CodepointOutOfRange,
-// InvalidCodepoint
+// New error variants: ExpectedFloat, IntegerOverflow, InvalidCodepoint
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -367,16 +366,6 @@ fn integer_overflow_display() {
     assert!(
         msg.contains("overflow"),
         "Display should mention 'overflow': {msg}"
-    );
-}
-
-#[test]
-fn codepoint_out_of_range_display() {
-    let e = ParseError::CodepointOutOfRange;
-    let msg = e.to_string();
-    assert!(
-        msg.contains("codepoint"),
-        "Display should mention 'codepoint': {msg}"
     );
 }
 
