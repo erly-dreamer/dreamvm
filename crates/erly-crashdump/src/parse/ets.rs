@@ -79,7 +79,11 @@ fn parse_ets_body<'a>(
             "Objects" => size = val.trim_end().parse().unwrap_or(0),
             "Words" => {
                 let words: u64 = val.trim_end().parse().unwrap_or(0);
-                memory_bytes = words * 8;
+                // Multiply by the BEAM word size (8 bytes on all supported
+                // platforms). Overflow is physically impossible for any real
+                // table (u64::MAX / 8 = ~2 EB), so saturate rather than wrap
+                // silently on a corrupted dump.
+                memory_bytes = words.saturating_mul(8);
             }
             "Protection" => protection = val.trim_end(),
             "Table" => table_id = Some(val.trim_end().to_string()),

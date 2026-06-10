@@ -234,14 +234,15 @@ pub struct ProcessSummary<'a> {
 }
 
 /// OTP encodes links and monitors in the same `Link list` field.
-/// `{to,<pid>,#Ref<...>}` becomes `MonitorTarget::Pid`; `{to_atom,name,...}`
-/// becomes `MonitorTarget::Name` (pid unavailable without the live node's
-/// name table). `{from,...}` entries are the inverse direction and are
-/// not captured here.
-pub enum MonitorTarget {
-    Pid(erly_symbols::Pid),
-    Name(erly_symbols::Atom),
-}
+/// `{to,<pid>,#Ref<...>}` becomes `MonitorTarget::Pid`; the nested-tuple
+/// form `{to,{Name,Node},#Ref<...>}` (emitted when `ERTS_ML_FLG_NAME` is
+/// set, defined in `erl_monitor_link.h:503`) becomes `MonitorTarget::Name`.
+/// `{from,...}` entries are the inverse direction and are not captured here.
+///
+/// Defined once in `erly-symbols` per ADR 0004; re-exported here for
+/// consumers of this crate.
+pub use erly_symbols::MonitorTarget;
+// variants: Pid(erly_symbols::Pid), Name(erly_symbols::Atom)
 
 pub struct ProcessEntry<'a> {
     pub pid: erly_symbols::Pid,
@@ -264,8 +265,6 @@ pub struct ProcessEntry<'a> {
     /// Program counter, verbatim from the `Program counter:` line
     /// (e.g. `"0x... (mod:fun/arity + offset)"`).
     pub program_counter: Option<String>,
-    /// Continuation pointer, verbatim from the `CP:` line.
-    pub cp: Option<String>,
     /// Pid of the process that spawned this one, verbatim from the
     /// `Spawned by:` line. Carried as a string because OTP emits
     /// non-pid sentinels here for system processes (e.g. `"<>"`).
@@ -290,9 +289,28 @@ pub struct PortEntry<'a> {
     pub port: erly_symbols::Port,
     pub state: PortState,
     pub connected_pid: Option<erly_symbols::Pid>,
-    /// Driver or "spawn_driver" string verbatim.
+    /// Driver name or "spawn_driver" string verbatim.
     pub driver: &'a str,
+    /// Pids linked to this port.
     pub links: Vec<erly_symbols::Pid>,
+    /// Hex-formatted task flag bitmask, verbatim from the `Task Flags:` line.
+    pub task_flags: Option<&'a str>,
+    /// Scheduler slot the port is assigned to (from `Slot:`).
+    pub slot: Option<u64>,
+    /// Monitor pids (space-separated; same shape as `links`).
+    pub monitors: Vec<erly_symbols::Pid>,
+    /// Suspended pids (space-separated).
+    pub suspended: Vec<erly_symbols::Pid>,
+    /// Registered name if the port has one (from `Registered as:`).
+    pub registered_name: Option<erly_symbols::Atom>,
+    /// Bytes received from the port (from `Input:`).
+    pub input_bytes: Option<u64>,
+    /// Bytes sent to the port (from `Output:`).
+    pub output_bytes: Option<u64>,
+    /// Queued bytes pending send (from `Queue:`).
+    pub queue_bytes: Option<u64>,
+    /// Port-specific data verbatim (from `Port Data:`).
+    pub port_data: Option<&'a str>,
 }
 
 pub struct EtsTableSummary<'a> {
@@ -433,7 +451,10 @@ impl AtomHints {
 
 pub enum ProcessState {
     Running,
-    Runnable,
+    /// Process is ready to run but not yet executing. OTP's internal name
+    /// for this state is `am_runnable`; the crash dumper writes it as
+    /// `"Scheduled"` (per `erl_process_dump.c::dump_process_state`).
+    Scheduled,
     Waiting,
     Suspended,
     Garbing,
@@ -444,8 +465,12 @@ pub enum ProcessState {
 
 /// `PortState` is a struct carrying a bitfield of `PortFlag` values.
 pub struct PortState {
-    /// The set of flags active on the port.
-    pub flags: Vec<PortFlag>,
+    /// The set of well-known flags present on this port.
+    pub flags: std::collections::BTreeSet<PortFlag>,
+    /// Verbatim original value when OTP emits the no-flags `0x0` sentinel
+    /// or any unrecognised bit token. `None` when every token was a
+    /// well-known flag name.
+    pub raw: Option<String>,
 }
 
 /// Individual flag bits extracted from the emulator's port-state bitmask.

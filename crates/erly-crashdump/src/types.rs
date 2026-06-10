@@ -643,8 +643,9 @@ pub struct ProcessSummary<'a> {
 /// OTP encodes monitors in the same `Link list` field as links.
 /// `{to,<pid>,#Ref<...>}` entries become `Pid`; `{to,{name,node},#Ref<...>}`
 /// entries become `Name` (the pid is unavailable without querying the live
-/// node's name table). The nested-tuple form is emitted by OTP break.c:220
-/// when `ERTS_ML_FLG_NAME` is set on the monitor.
+/// node's name table). The flag `ERTS_ML_FLG_NAME` (defined at
+/// `erts/emulator/beam/erl_monitor_link.h:503`) controls which shape OTP
+/// emits; the nested-tuple form is printed at `break.c:220`.
 ///
 /// Defined once in `erly-symbols` per ADR 0004; re-exported here for
 /// consumers of this crate.

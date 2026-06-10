@@ -47,7 +47,7 @@ use std::str::FromStr;
 ///
 /// Checks that the input starts with the mandatory `=erl_crash_dump:`
 /// section tag that the emitter writes unconditionally
-/// (`erts/emulator/beam/erl_init.c`). The check is byte-level and
+/// (`erts/emulator/beam/erl_crash_dump.c:566`). The check is byte-level and
 /// never allocates; it inspects only the first 16 bytes.
 ///
 /// False positives are bugs. False negatives on edge inputs (e.g. a

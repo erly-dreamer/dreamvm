@@ -350,3 +350,170 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
         atom_hints,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // AtomHints -------------------------------------------------------------
+
+    /// No false negatives: every atom we insert must be found.
+    #[test]
+    fn atom_hints_no_false_negatives() {
+        let atoms = ["foo", "bar", "baz", "erlang", "init", "my_server"];
+        let body_text: String = atoms
+            .iter()
+            .map(|a| format!("A{:x}:{a}\n", a.len()))
+            .collect();
+        let body = body_text.as_bytes();
+
+        let mut hints = AtomHints::new();
+        hints.scan_section(0, body);
+
+        for atom in &atoms {
+            let h = AtomHints::hash(atom);
+            let fake_section = SectionRef {
+                tag: "proc_heap",
+                id: None,
+                body_offset: 0,
+                body_len: body.len(),
+            };
+            assert!(
+                hints.may_contain(&fake_section, h),
+                "false negative for atom {atom:?}"
+            );
+        }
+    }
+
+    /// A section with no atom tokens has no filter entry; `may_contain`
+    /// returns `true` (false-positive bias, not false-negative) for any hash.
+    #[test]
+    fn atom_hints_empty_section_always_positive() {
+        let mut hints = AtomHints::new();
+        hints.scan_section(0, b"I42\nN\n");
+
+        let fake_section = SectionRef {
+            tag: "proc_heap",
+            id: None,
+            body_offset: 0,
+            body_len: 6,
+        };
+        // No filter stored -> may_contain must return true for all hashes.
+        for h in 0u8..=255 {
+            assert!(
+                hints.may_contain(&fake_section, h),
+                "should be positive at hash {h}"
+            );
+        }
+    }
+
+    /// An atom that was NOT inserted should not be a false negative
+    /// (but may be a false positive -- we don't assert absence here).
+    #[test]
+    fn atom_hints_inserted_atom_survives_round_trip() {
+        let mut hints = AtomHints::new();
+        hints.scan_section(100, b"A3:gen\n");
+        let h = AtomHints::hash("gen");
+        let s = SectionRef {
+            tag: "proc_heap",
+            id: None,
+            body_offset: 100,
+            body_len: 7,
+        };
+        assert!(hints.may_contain(&s, h));
+    }
+
+    // build_index -----------------------------------------------------------
+
+    /// Minimal happy path: two sections are indexed with correct byte ranges.
+    #[test]
+    fn build_index_two_sections() {
+        let src = b"=erl_crash_dump:0.5\nThu Sep 25 14:23:11 2025\n=atoms\nfoo\nbar\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, found_end, _hints) = build_index(src, text);
+
+        // `=end` was not present.
+        assert!(!found_end);
+
+        // Two sections: "erl_crash_dump" and "atoms".
+        assert_eq!(index.sections.len(), 2);
+        assert_eq!(index.sections[0].tag, "erl_crash_dump");
+        assert_eq!(index.sections[1].tag, "atoms");
+
+        // Section bodies must lie within source bounds.
+        for s in &index.sections {
+            assert!(s.body_offset + s.body_len <= src.len());
+        }
+
+        // Body offsets must be non-overlapping and in source order.
+        let s0 = &index.sections[0];
+        let s1 = &index.sections[1];
+        assert!(s0.body_offset + s0.body_len <= s1.body_offset);
+    }
+
+    /// Single-section dump: body runs to EOF.
+    #[test]
+    fn build_index_single_section() {
+        let src = b"=memory\ntotal: 1024\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, found_end, _hints) = build_index(src, text);
+
+        assert!(!found_end);
+        assert_eq!(index.sections.len(), 1);
+        assert_eq!(index.sections[0].tag, "memory");
+        assert_eq!(
+            index.sections[0].body_len,
+            src.len() - index.sections[0].body_offset
+        );
+    }
+
+    /// Empty input: no sections, no end marker.
+    #[test]
+    fn build_index_empty_input() {
+        let src = b"";
+        let text = "";
+        let (index, found_end, _hints) = build_index(src, text);
+        assert!(!found_end);
+        assert!(index.sections.is_empty());
+    }
+
+    /// `=end` marker is detected; it is NOT added to the section list.
+    #[test]
+    fn build_index_end_marker_detected() {
+        let src = b"=atoms\nfoo\n=end\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, found_end, _hints) = build_index(src, text);
+        assert!(found_end);
+        assert_eq!(
+            index.sections.len(),
+            1,
+            "=end must not appear in the section list"
+        );
+    }
+
+    /// Section with a colon id: tag and id are parsed correctly.
+    #[test]
+    fn build_index_section_with_id() {
+        let src = b"=proc:<0.42.0>\nState: Running\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, _found_end, _hints) = build_index(src, text);
+        assert_eq!(index.sections.len(), 1);
+        assert_eq!(index.sections[0].tag, "proc");
+        assert_eq!(index.sections[0].id, Some("<0.42.0>"));
+    }
+
+    /// Secondary tag index agrees with the primary sections list.
+    #[test]
+    fn build_index_secondary_tag_index_consistent() {
+        let src = b"=proc:<0.1.0>\nState: Running\n=proc:<0.2.0>\nState: Waiting\n=atoms\nfoo\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, _found_end, _hints) = build_index(src, text);
+
+        let by_tag_proc = index.sections_by_tag("proc");
+        let primary_proc: Vec<_> = index.sections.iter().filter(|s| s.tag == "proc").collect();
+        assert_eq!(by_tag_proc.len(), primary_proc.len());
+        for (bt, pr) in by_tag_proc.iter().zip(primary_proc.iter()) {
+            assert_eq!(bt.body_offset, pr.body_offset);
+        }
+    }
+}
