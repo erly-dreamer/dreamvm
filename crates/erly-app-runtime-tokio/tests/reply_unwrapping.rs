@@ -108,6 +108,51 @@ async fn get_all_key_ok_returns_some_app_keys() {
     assert_eq!(keys.vsn.as_deref(), Some("1.0.0"));
 }
 
+/// `get_key` with `undefined` returns `None`.
+#[tokio::test]
+async fn get_key_undefined_returns_none() {
+    use erly_app_runtime_tokio::ApplicationKey;
+    let live = build_live(vec![atom_term("undefined")]);
+    let result = live
+        .get_key(Atom::known("no_such_app"), ApplicationKey::Vsn)
+        .await
+        .expect("get_key");
+    assert!(result.is_none());
+}
+
+/// `get_key` with `{ok, Value}` returns `Some(value)` decoded per key.
+#[tokio::test]
+async fn get_key_ok_returns_some_value() {
+    use erly_app_runtime_tokio::{ApplicationKey, ApplicationKeyValue};
+    let reply = ok_reply(charlist("1.0.0"));
+    let live = build_live(vec![reply]);
+    let result = live
+        .get_key(Atom::known("kernel"), ApplicationKey::Vsn)
+        .await
+        .expect("get_key");
+    let value = result.expect("should be Some");
+    match value {
+        ApplicationKeyValue::String(s) => assert_eq!(s, "1.0.0"),
+        other => panic!("expected ApplicationKeyValue::String, got {other:?}"),
+    }
+}
+
+/// `get_key` `{badrpc, Reason}` surfaces as `BadRpc`.
+#[tokio::test]
+async fn get_key_badrpc_surfaces_bad_rpc() {
+    use erly_app_runtime_tokio::ApplicationKey;
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let live = build_live(vec![reply]);
+    let err = live
+        .get_key(Atom::known("kernel"), ApplicationKey::Vsn)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
 /// `get_application` with `undefined` returns `None`.
 #[tokio::test]
 async fn get_application_undefined_returns_none() {
