@@ -254,16 +254,37 @@ pub enum ExitPriority {
     Max,
 }
 
+pub enum Asynchronous {
+    /// Plain `asynchronous` atom.
+    Bare,
+    /// `{asynchronous, ReplyTag}` tuple (`Opt :: {asynchronous,
+    /// term()}` per `erlang.erl:6361`). The eventual `{ReplyTag,
+    /// State}` reply lands in the *calling* process's mailbox
+    /// (rex when driven via `rpc:call/4`).
+    WithReplyTag(Term),
+}
+
 pub struct SuspendOpts {
-    /// Send the suspend signal asynchronously (`asynchronous` atom in
-    /// OTP option list; `erlang.erl:6367`). Default `false`.
-    pub asynchronous: bool,
-    /// Do not suspend if the target is already suspending another
-    /// process (`unless_suspending`; `erlang.erl:6378`).
+    /// Asynchronous-suspend selector (`asynchronous` atom or
+    /// `{asynchronous, term()}` tuple; `erlang.erl:6367-6378`).
+    /// `None` is the synchronous form (caller blocks until
+    /// `Suspendee` has suspended).
+    pub asynchronous: Option<Asynchronous>,
+    /// Do not increment the suspend count if the calling process is
+    /// already suspending the target (`unless_suspending`;
+    /// `erlang.erl:6378`). Causes the BIF to return `false`.
     pub unless_suspending: bool,
     /// Do not actually suspend, only test applicability
     /// (`no_suspending`; `erlang.erl:6383`). Default `false`.
     pub no_suspending: bool,
+}
+
+pub enum SuspendResult {
+    /// `true` -- the suspend count on `Suspendee` was incremented.
+    Suspended,
+    /// `false` -- no change to the suspend count (only reachable
+    /// with `unless_suspending` set; `erlang.erl:6334-6336`).
+    AlreadySuspending,
 }
 ```
 
@@ -278,7 +299,7 @@ pub fn suspend(rpc: &mut Rpc, pid: Pid)
     -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
 
 pub fn suspend_opts(rpc: &mut Rpc, pid: Pid, opts: SuspendOpts)
-    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+    -> Result<(PendingId, DistMessage, ReplyParser<SuspendResult>), MutateError>;
 
 pub fn resume(rpc: &mut Rpc, pid: Pid)
     -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
@@ -297,12 +318,15 @@ added in OTP 28; `erlang.erl:2647`, `-doc #{since => <<"OTP
 functions because `exit_opts` is OTP-28+ and callers operating
 against older peers need to know which form to use.
 
-`suspend` wraps `erlang:suspend_process/1`. `suspend_opts`
-wraps `erlang:suspend_process/2` with the `asynchronous`,
-`unless_suspending`, and `no_suspending` option atoms
-(`erlang.erl:6367-6390`). Reply: `true` on success; error
-surfaced as `MutateError::NoSuchProcess` when OTP raises
-`badarg`.
+`suspend` wraps `erlang:suspend_process/1` whose spec is `'true'`
+(`erlang.erl:6386`). `suspend_opts` wraps
+`erlang:suspend_process/2` (spec `boolean()`; `erlang.erl:6361`)
+with the `asynchronous` / `{asynchronous, term()}`,
+`unless_suspending`, and `no_suspending` option forms
+(`erlang.erl:6367-6390`). Reply: `SuspendResult::Suspended`
+(`true`) or `SuspendResult::AlreadySuspending` (`false`, only
+reachable with `unless_suspending`). `NoSuchProcess` surfaces
+when OTP raises `badarg`.
 
 `resume` wraps `erlang:resume_process/1`. Reply: `true`.
 
@@ -516,7 +540,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
         -> Result<(), SessionError<A::Error>>;
     pub fn suspend_opts(&mut self, pid: Pid, opts: SuspendOpts,
                         timeout: Duration)
-        -> Result<(), SessionError<A::Error>>;
+        -> Result<SuspendResult, SessionError<A::Error>>;
     pub fn resume(&mut self, pid: Pid, timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
 

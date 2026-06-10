@@ -17,7 +17,15 @@
 //!   if the remote rex/spawn fails. No typed error from OTP on this verb.
 //! - `suspend_process/1`: returns `true` on success; raises `badarg` if
 //!   the pid is invalid.
-//! - `suspend_process/2`: same.
+//! - `suspend_process/2`: returns `boolean()` (`erlang.erl:6361`,
+//!   `-spec suspend_process(Suspendee, OptList) -> boolean()`). `false`
+//!   surfaces when `unless_suspending` is set and the caller already
+//!   suspends the target (or a request is in transit when combined with
+//!   `asynchronous`). Raises `badarg` for invalid pid / arguments. Note:
+//!   when the option list carries `{asynchronous, ReplyTag}`, the
+//!   `{ReplyTag, State}` reply is delivered to the calling process'
+//!   mailbox (rex when called via RPC), not to this crate's caller; we
+//!   still encode the option form for callers driving the BIF directly.
 //! - `resume_process/1`: returns `true`.
 
 use erly_etf::Term;
@@ -79,14 +87,42 @@ impl ExitOpts {
 // SuspendOpts (erlang:suspend_process/2)
 // ---------------------------------------------------------------------------
 
+/// Asynchrony selector for `SuspendOpts`.
+///
+/// OTP's spec is `Opt :: unless_suspending | asynchronous |
+/// {asynchronous, term()}`. The two `asynchronous` forms are mutually
+/// exclusive on the wire (a single option-list element), so they share
+/// one slot here.
+///
+/// With `{asynchronous, ReplyTag}` the BIF still returns `boolean()`
+/// synchronously; the eventual `{ReplyTag, State}` reply (`State ::
+/// exited | suspended | not_suspended`) is delivered to the *calling*
+/// process's mailbox -- which, when called via `rpc:call/4`, is rex
+/// (`rpc.erl::execute_call/3`), not this crate's caller. The async-tag
+/// reply is therefore only useful when driving `suspend_process/2`
+/// directly (not via this crate's RPC path); we model the wire shape
+/// because OTP accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asynchronous {
+    /// Plain `asynchronous` atom.
+    Bare,
+    /// `{asynchronous, ReplyTag}` tuple. `ReplyTag` is any OTP term.
+    WithReplyTag(Term),
+}
+
 /// Options for `erlang:suspend_process/2`.
 ///
-/// Reference: `erlang.erl:6367-6390`.
+/// Reference: `erlang.erl:6367-6390` (option list), `erlang.erl:6361`
+/// (spec: `boolean()` return).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SuspendOpts {
-    /// If `true`, perform an asynchronous suspend.
-    pub asynchronous: bool,
-    /// If `true`, succeed even if the process is already being suspended.
+    /// Asynchronous-suspend selector. `None` is the synchronous form
+    /// (caller blocks until `Suspendee` has suspended).
+    pub asynchronous: Option<Asynchronous>,
+    /// If `true`, succeed only if the calling process is not already
+    /// suspending the target (or, combined with `asynchronous`, only if
+    /// no suspend request is already in transit). On collision the BIF
+    /// returns `false` instead of incrementing the suspend count.
     pub unless_suspending: bool,
     /// If `true`, do not suspend -- just observe whether it would succeed.
     pub no_suspending: bool,
@@ -95,8 +131,17 @@ pub struct SuspendOpts {
 impl SuspendOpts {
     fn to_term(&self) -> Term {
         let mut elements = Vec::new();
-        if self.asynchronous {
-            elements.push(Term::Atom(Atom::known("asynchronous")));
+        match &self.asynchronous {
+            None => {}
+            Some(Asynchronous::Bare) => {
+                elements.push(Term::Atom(Atom::known("asynchronous")));
+            }
+            Some(Asynchronous::WithReplyTag(tag)) => {
+                elements.push(Term::Tuple(vec![
+                    Term::Atom(Atom::known("asynchronous")),
+                    tag.clone(),
+                ]));
+            }
         }
         if self.unless_suspending {
             elements.push(Term::Atom(Atom::known("unless_suspending")));
@@ -113,6 +158,23 @@ impl SuspendOpts {
             }
         }
     }
+}
+
+/// Outcome of `erlang:suspend_process/2`.
+///
+/// Per `erlang.erl:6361` the BIF returns `boolean()`. `true` means
+/// the suspend count was incremented; `false` means the request was
+/// not applied because `unless_suspending` was set and the caller was
+/// already suspending the target (or, when combined with
+/// `asynchronous`, a suspend request was already in transit). See
+/// `erlang.erl:6334-6336`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendResult {
+    /// `true` -- the suspend count on `Suspendee` was incremented.
+    Suspended,
+    /// `false` -- no change to the suspend count (only reachable when
+    /// `unless_suspending` is in the option list).
+    AlreadySuspending,
 }
 
 // ---------------------------------------------------------------------------
@@ -158,23 +220,50 @@ fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> 
 }
 
 // ---------------------------------------------------------------------------
-// suspend_process reply -- `true | badarg`
+// suspend_process reply parsers
 // ---------------------------------------------------------------------------
 
-fn parse_suspend_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
+/// Parser for `suspend_process/1`, whose spec is `true` (`erlang.erl:6386`).
+///
+/// `false` is impossible here -- `/1` does not accept `unless_suspending`.
+/// `badarg` arrives wrapped by rex as `{badrpc, {'EXIT', {badarg, ...}}}`;
+/// the raw atom at the top level is not produced by OTP via rpc:call but
+/// we accept it defensively and surface as `NoSuchProcess`.
+fn parse_suspend1_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
     if let Some(reason) = is_badrpc(&t) {
         return Err(ReplyParseError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    // The happy path is `true`. The badarg case arrives as a `{badrpc, {'EXIT',
-    // {badarg, ...}}}` envelope on an rpc:call (the BIF raises a badarg
-    // exception which rex wraps). We surface it as NoSuchProcess.
-    // A raw `badarg` atom at the top level is not expected on the wire
-    // (OTP's rex wraps it), but guard defensively.
     match &t {
         Term::Atom(a) if a.as_str() == "true" => Ok(()),
+        Term::Atom(a) if a.as_str() == "badarg" => Err(ReplyParseError::NoSuchProcess { call }),
+        other => Err(ReplyParseError::UnexpectedShape {
+            context: call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Parser for `suspend_process/2`, whose spec is `boolean()`
+/// (`erlang.erl:6361`).
+///
+/// `true` -> `SuspendResult::Suspended` (count incremented).
+/// `false` -> `SuspendResult::AlreadySuspending` (only with
+/// `unless_suspending`; see `erlang.erl:6334-6336`).
+/// `badarg` is surfaced as `NoSuchProcess` (rex wraps the BIF's badarg
+/// exception in a `{badrpc, ...}` envelope, caught above).
+fn parse_suspend2_reply(t: Term, call: &'static str) -> Result<SuspendResult, ReplyParseError> {
+    if let Some(reason) = is_badrpc(&t) {
+        return Err(ReplyParseError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &t {
+        Term::Atom(a) if a.as_str() == "true" => Ok(SuspendResult::Suspended),
+        Term::Atom(a) if a.as_str() == "false" => Ok(SuspendResult::AlreadySuspending),
         Term::Atom(a) if a.as_str() == "badarg" => Err(ReplyParseError::NoSuchProcess { call }),
         other => Err(ReplyParseError::UnexpectedShape {
             context: call,
@@ -243,26 +332,29 @@ pub fn suspend(
             tail: Box::new(Term::Nil),
         },
     );
-    let parser = ReplyParser::new(|t| parse_suspend_reply(t, "erlang:suspend_process/1"));
+    let parser = ReplyParser::new(|t| parse_suspend1_reply(t, "erlang:suspend_process/1"));
     Ok((id, msg, parser))
 }
 
 /// Build a request for `erlang:suspend_process/2`.
 ///
-/// Suspends `pid` with options from [`SuspendOpts`].
-/// Reference: `erts/preloaded/src/erlang.erl:6367-6390`.
+/// Suspends `pid` with options from [`SuspendOpts`]. Returns
+/// [`SuspendResult`] so callers can distinguish the `unless_suspending`
+/// no-op (`false`) from a successful increment (`true`).
+/// Reference: `erts/preloaded/src/erlang.erl:6361` (spec),
+/// `:6367-6390` (option semantics).
 pub fn suspend_opts(
     rpc: &mut Rpc,
     pid: Pid,
     opts: SuspendOpts,
-) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
+) -> Result<(PendingId, DistMessage, ReplyParser<SuspendResult>), MutateError> {
     let opts_term = opts.to_term();
     let (id, msg) = rpc.call(
         erlang_atom(),
         Atom::known("suspend_process"),
         list2(Term::Pid(pid), opts_term),
     );
-    let parser = ReplyParser::new(|t| parse_suspend_reply(t, "erlang:suspend_process/2"));
+    let parser = ReplyParser::new(|t| parse_suspend2_reply(t, "erlang:suspend_process/2"));
     Ok((id, msg, parser))
 }
 
@@ -412,6 +504,99 @@ mod tests {
             ),
             "got: {err:?}"
         );
+    }
+
+    // --- suspend_process/2 ---
+
+    #[test]
+    fn suspend_opts_true_reply_is_suspended() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let opts = SuspendOpts {
+            unless_suspending: true,
+            ..SuspendOpts::default()
+        };
+        let (_id, _msg, parser) = suspend_opts(&mut rpc, pid, opts).unwrap();
+        let res = parser.parse(atom_t("true")).unwrap();
+        assert_eq!(res, SuspendResult::Suspended);
+    }
+
+    #[test]
+    fn suspend_opts_false_reply_is_already_suspending() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        // OTP returns `false` from suspend_process/2 when `unless_suspending`
+        // is set and the caller already suspends the target (erlang.erl
+        // :6334-6336). Verify we surface the boolean rather than rejecting it
+        // as an unexpected shape.
+        let opts = SuspendOpts {
+            unless_suspending: true,
+            ..SuspendOpts::default()
+        };
+        let (_id, _msg, parser) = suspend_opts(&mut rpc, pid, opts).unwrap();
+        let res = parser.parse(atom_t("false")).unwrap();
+        assert_eq!(res, SuspendResult::AlreadySuspending);
+    }
+
+    #[test]
+    fn suspend_opts_encodes_bare_asynchronous() {
+        // Plain `asynchronous` atom in the option list (no reply tag).
+        let opts = SuspendOpts {
+            asynchronous: Some(Asynchronous::Bare),
+            ..SuspendOpts::default()
+        };
+        let t = opts.to_term();
+        match t {
+            Term::List { elements, .. } => {
+                assert_eq!(elements.len(), 1);
+                assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "asynchronous"));
+            }
+            other => panic!("expected list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suspend_opts_encodes_asynchronous_with_reply_tag() {
+        // `{asynchronous, ReplyTag}` form per OTP spec
+        // `Opt :: ... | {asynchronous, term()}` (erlang.erl:6361).
+        let tag = atom_t("my_reply_tag");
+        let opts = SuspendOpts {
+            asynchronous: Some(Asynchronous::WithReplyTag(tag.clone())),
+            ..SuspendOpts::default()
+        };
+        let t = opts.to_term();
+        match t {
+            Term::List { elements, .. } => {
+                assert_eq!(elements.len(), 1);
+                match &elements[0] {
+                    Term::Tuple(parts) => {
+                        assert_eq!(parts.len(), 2);
+                        assert!(matches!(&parts[0], Term::Atom(a) if a.as_str() == "asynchronous"));
+                        assert_eq!(parts[1], tag);
+                    }
+                    other => panic!("expected tuple, got {other:?}"),
+                }
+            }
+            other => panic!("expected list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suspend_opts_async_and_unless_suspending_encode_together() {
+        let opts = SuspendOpts {
+            asynchronous: Some(Asynchronous::Bare),
+            unless_suspending: true,
+            no_suspending: false,
+        };
+        let t = opts.to_term();
+        match t {
+            Term::List { elements, .. } => {
+                assert_eq!(elements.len(), 2);
+                assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "asynchronous"));
+                assert!(matches!(&elements[1], Term::Atom(a) if a.as_str() == "unless_suspending"));
+            }
+            other => panic!("expected list, got {other:?}"),
+        }
     }
 
     // --- resume_process/1 ---

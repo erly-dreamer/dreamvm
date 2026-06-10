@@ -239,12 +239,16 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
     }
 
     /// Call `erlang:suspend_process/2`.
+    ///
+    /// Returns [`process::SuspendResult`] so callers can distinguish the
+    /// `unless_suspending` no-op (`false`) from a successful increment
+    /// (`true`); see `erts/preloaded/src/erlang.erl:6361`.
     pub fn suspend_opts(
         &mut self,
         pid: erly_symbols::Pid,
         opts: process::SuspendOpts,
         timeout: Duration,
-    ) -> Result<(), SessionError<A::Error>> {
+    ) -> Result<process::SuspendResult, SessionError<A::Error>> {
         let (id, msg, parser) =
             process::suspend_opts(self.rpc, pid, opts).map_err(SessionError::Mutate)?;
         self.drive(id, msg, parser, timeout)
