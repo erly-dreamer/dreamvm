@@ -221,10 +221,14 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileI
         Access::ReadWrite
     };
     let mtime = system_time_to_posix(meta.modified().ok())
-        .map(|s| FileTime::Posix { seconds: s })
+        .map(|s| FileTime::Posix {
+            seconds: clamp_to_otp_filetime(s),
+        })
         .unwrap_or(FileTime::Posix { seconds: 0 });
     let atime = system_time_to_posix(meta.accessed().ok())
-        .map(|s| FileTime::Posix { seconds: s })
+        .map(|s| FileTime::Posix {
+            seconds: clamp_to_otp_filetime(s),
+        })
         .unwrap_or(FileTime::Posix { seconds: 0 });
 
     // ctime (last status-change): Unix-specific via MetadataExt::ctime().
@@ -233,7 +237,7 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileI
     let ctime = {
         use std::os::unix::fs::MetadataExt;
         FileTime::Posix {
-            seconds: meta.ctime(),
+            seconds: clamp_to_otp_filetime(meta.ctime()),
         }
     };
     #[cfg(not(unix))]
@@ -324,5 +328,79 @@ fn system_time_to_posix(t: Option<std::time::SystemTime>) -> Option<i64> {
             // Pre-epoch: duration before UNIX_EPOCH.
             Some(-(e.duration().as_secs() as i64))
         }
+    }
+}
+
+/// The smallest POSIX-second value OTP's `prim_file` NIF emits, corresponding
+/// to `{{1902,1,1},{0,0,0}}` UTC. Below this, calendar-tuple conversion
+/// loses round-trippability and OTP clamps unconditionally.
+///
+/// Reference: `erts/emulator/nifs/common/prim_file_nif.h` line 100
+/// (`EFILE_MIN_FILETIME`).
+const EFILE_MIN_FILETIME: i64 = -2_145_916_800;
+
+/// The largest POSIX-second value OTP's `prim_file` NIF emits, corresponding
+/// to `{{9999,12,31},{23,59,59}}` UTC.
+///
+/// Reference: `erts/emulator/nifs/common/prim_file_nif.h` line 105
+/// (`EFILE_MAX_FILETIME`).
+const EFILE_MAX_FILETIME: i64 = 253_402_300_799;
+
+/// Clamp a POSIX-second value to the inclusive range OTP's `prim_file` NIF
+/// guarantees in `#file_info{}` replies.
+///
+/// `prim_file_nif.c` (`build_file_info`, lines 996-1017) wraps every
+/// `a_time` / `m_time` / `c_time` field in
+/// `MIN(EFILE_MAX_FILETIME, MAX(EFILE_MIN_FILETIME, ...))` before passing
+/// the value to `enif_make_int64`, so that the client-side calendar-tuple
+/// conversion in `file.erl` is always defined. Without this clamp, a
+/// filesystem that exposes a wildly out-of-range mtime (corrupt inode,
+/// far-future timestamp) would surface a value the OTP client cannot
+/// translate into a `{{Y,M,D},{H,Mi,S}}` tuple.
+fn clamp_to_otp_filetime(seconds: i64) -> i64 {
+    seconds.clamp(EFILE_MIN_FILETIME, EFILE_MAX_FILETIME)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_to_otp_filetime_upper_bound() {
+        assert_eq!(clamp_to_otp_filetime(i64::MAX), EFILE_MAX_FILETIME);
+        assert_eq!(
+            clamp_to_otp_filetime(EFILE_MAX_FILETIME + 1),
+            EFILE_MAX_FILETIME
+        );
+    }
+
+    #[test]
+    fn clamp_to_otp_filetime_lower_bound() {
+        assert_eq!(clamp_to_otp_filetime(i64::MIN), EFILE_MIN_FILETIME);
+        assert_eq!(
+            clamp_to_otp_filetime(EFILE_MIN_FILETIME - 1),
+            EFILE_MIN_FILETIME
+        );
+    }
+
+    #[test]
+    fn clamp_to_otp_filetime_in_range_unchanged() {
+        // A normal "now-ish" timestamp passes through.
+        assert_eq!(clamp_to_otp_filetime(1_700_000_000), 1_700_000_000);
+        // The epoch itself passes through.
+        assert_eq!(clamp_to_otp_filetime(0), 0);
+        // The bounds themselves are in range.
+        assert_eq!(
+            clamp_to_otp_filetime(EFILE_MIN_FILETIME),
+            EFILE_MIN_FILETIME
+        );
+        assert_eq!(
+            clamp_to_otp_filetime(EFILE_MAX_FILETIME),
+            EFILE_MAX_FILETIME
+        );
     }
 }
