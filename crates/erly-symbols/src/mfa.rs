@@ -104,7 +104,7 @@ impl std::error::Error for MfaParseError {
 ///
 /// Both `module` and `function` are Erlang-source atoms: bare (`lists`) or
 /// single-quoted (`'hello world'`), using the same escape rules as
-/// [`push_atom_name`].
+/// [`crate::push_atom_name`] / [`write_atom_name`].
 impl FromStr for Mfa {
     type Err = MfaParseError;
 
