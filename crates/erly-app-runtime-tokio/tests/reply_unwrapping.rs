@@ -157,6 +157,70 @@ async fn which_applications_entry_list_returns_typed() {
     assert_eq!(result[0].name.as_str(), "kernel");
 }
 
+/// `which_applications_with_timeout(Millis)` reply flows through the
+/// async drive loop.
+#[tokio::test]
+async fn which_applications_with_timeout_millis_entry_list_returns_typed() {
+    use erly_app_runtime_tokio::AppTimeout;
+    let entry = Term::Tuple(vec![
+        atom_term("kernel"),
+        charlist("ERTS  CXC 138 10"),
+        charlist("9.0"),
+    ]);
+    let reply = proper_list(vec![entry]);
+    let live = build_live(vec![reply]);
+    let result = live
+        .which_applications_with_timeout(AppTimeout::Millis(5000))
+        .await
+        .expect("which_applications_with_timeout(Millis)");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].name.as_str(), "kernel");
+}
+
+/// `which_applications_with_timeout(Infinity)` reply flows through the
+/// async drive loop.
+#[tokio::test]
+async fn which_applications_with_timeout_infinity_empty_reply_returns_empty_vec() {
+    use erly_app_runtime_tokio::AppTimeout;
+    let live = build_live(vec![Term::Nil]);
+    let result = live
+        .which_applications_with_timeout(AppTimeout::Infinity)
+        .await
+        .expect("which_applications_with_timeout(Infinity)");
+    assert!(result.is_empty());
+}
+
+/// `get_all_env` reply flows through the async drive loop and returns a
+/// proper list of `{Key, Value}` pairs as `Vec<(Atom, Term)>`.
+#[tokio::test]
+async fn get_all_env_entry_list_returns_pairs() {
+    let kv_list = proper_list(vec![
+        Term::Tuple(vec![atom_term("included_applications"), Term::Nil]),
+        Term::Tuple(vec![atom_term("error_logger"), atom_term("tty")]),
+    ]);
+    let live = build_live(vec![kv_list]);
+    let result = live
+        .get_all_env(Atom::known("kernel"))
+        .await
+        .expect("get_all_env");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].0.as_str(), "included_applications");
+    assert!(matches!(result[0].1, Term::Nil));
+    assert_eq!(result[1].0.as_str(), "error_logger");
+    assert_eq!(result[1].1, atom_term("tty"));
+}
+
+/// `get_all_env` with empty proplist returns empty pairs vec.
+#[tokio::test]
+async fn get_all_env_empty_reply_returns_empty_pairs() {
+    let live = build_live(vec![Term::Nil]);
+    let result = live
+        .get_all_env(Atom::known("no_such_app"))
+        .await
+        .expect("get_all_env");
+    assert!(result.is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Live-only failure paths
 // ---------------------------------------------------------------------------
