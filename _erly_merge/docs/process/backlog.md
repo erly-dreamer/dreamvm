@@ -71,6 +71,22 @@ removed entirely; git log carries the history.
     supervisor-host-blocking event dispatch) wants to inject a
     structured event the wire-decode path produces but `Node::send`
     does not.
+  - *`ZeroCreation` per-crate unit-test sweep across the 17
+    `-blocking` capability clients.* The shared
+    `erly-rpc-blocking::BlockingClient::connect` reorder moved the
+    `LocalCaller::try_from` check ahead of the network round-trip,
+    so the `ZeroCreation` arm is now reachable from any standalone
+    unit test without a real peer. `port-info-blocking` got the
+    test as part of the audit-followup; siblings (`pg-blocking`,
+    `supervisor-blocking`, `app-runtime-blocking`,
+    `code-blocking`, `cprof-blocking`, `eprof-blocking`,
+    `file-blocking`, `fprof-blocking`, `global-blocking`,
+    `instrument-blocking`, `msacc-blocking`, `net-kernel-blocking`,
+    `persistent-term-blocking`, `process-info-blocking`,
+    `system-info-blocking`, `sys-blocking`) carry the variant +
+    trait impl but no test. Mechanical: lift the port-info test
+    pattern. Trigger: opportunistic touch, or a future audit
+    flagging the gap on another sibling.
 
 - **`erly-otp-harness` `MockAdapter` modes 5, 7, 8 (design-blocked).**
   Layering rationale recorded in `docs/by-design.md`:

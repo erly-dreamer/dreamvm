@@ -2105,3 +2105,49 @@ receiving `normal` reason.
 This is per-exit-signal, not per-link. The flag does NOT model
 `link/2 {priority, low}` or similar link-establishment options;
 those are a separate (currently unmodeled) OTP feature.
+
+## Why does `erly-cluster-{blocking,tokio}` alias `erly_net_kernel::NodeName` as `KernelNodeName`?
+
+The cluster client surfaces two distinct types that both want to
+be called `NodeName`:
+
+- `erly_symbols::NodeName` -- the canonical workspace identity
+  type, a validated `name@host` string. Returned by `nodes()`,
+  `nodes_filtered()`, and accepted by `connect(&peer:
+  &NodeName)`.
+- `erly_net_kernel::NodeName` -- a sentinel enum
+  (`Named(Atom) | Ignored`) that models the wire shape of
+  `net_kernel:nodename/0`: a node may be running but have
+  distribution explicitly disabled, in which case OTP returns the
+  atom `ignored` rather than a name. Returned only by
+  `peer_node_name()`.
+
+A consumer using both methods needs both types in scope. The
+sibling `-net-kernel-{blocking,tokio}` crates re-export
+`erly_net_kernel::NodeName` as the unqualified `NodeName` because
+they only surface one of the two -- the kernel sentinel. The
+cluster crates touch both, so the unqualified slot has to be
+chosen.
+
+The cluster crates give the unqualified `NodeName` slot to
+`erly_symbols::NodeName` (the canonical identity) and re-export
+`erly_net_kernel::NodeName` as `KernelNodeName`. Rationale:
+
+- The identity type is fundamental across the workspace; an
+  unqualified `NodeName` matching it follows the principle of
+  least surprise for anyone reading cluster-client code.
+- The `Named|Ignored` sentinel is specific to a single
+  net_kernel BIF and is rarely the type that flows through user
+  code -- naming it explicitly at the touch site is the smaller
+  cost.
+- The divergence from the `-net-kernel-*` convention is local:
+  the cluster crates are broader and have to disambiguate, the
+  net-kernel crates do not. The cost is one clearly-named
+  re-export per cluster crate; the benefit is that the canonical
+  identity type does not need to be qualified at every use.
+
+`Term` (the other dual-typed surface, from
+`globally_registered_names` and `whereis_globally`) is re-exported
+from `erly-etf` at the cluster crate root by the same logic --
+the consumer should not have to add `erly-etf` as a direct dep
+just to name the return type.

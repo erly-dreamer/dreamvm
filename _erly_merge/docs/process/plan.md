@@ -81,51 +81,68 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**External audit-triage round (2026-06-10).** Processed an
-external automated-audit batch of 43 per-crate findings files
-in `~/audits/erly/findings/`, plus a follow-on cross-cutting
-sweep based on items surfaced during triage:
+**External audit-triage round (2026-06-10, second pass).**
+Processed a fresh external automated-audit batch of 23 per-crate
+findings files in `~/audits/erly/findings/`, plus follow-on
+cross-cutting sweeps and one latent-bug fix surfaced during
+review:
 
-- **Per-crate audit fixes (43 files closed).** Mix of doc-drift
-  (scope-doc enum-block sync, ADR-citation refresh, signature
-  corrections, count-drift), real OTP-fidelity bugs
-  (`erly-fprof-{blocking,tokio}` atom-EXIT identity widening,
-  `erly-childspec` BigInt charlist codepoints, `erly-file-host-core`
-  BigInt codepoints + EFILE_MIN/MAX time clamping,
-  `erly-cluster-mutate` exit/3 OTP-28 version + max_heap_size map
-  + flag-encoding bignum, `erly-erldist` atom_cache decode
-  performance + handshake fail-loud), typed-error preservation
-  (`erly-erldist-blocking` cookie validation,
-  `erly-cluster-mutate` codec error wrapping), test-gap fills
-  (badrpc symmetry, antipattern sweeps), and a high-leverage
-  workspace-wide `with_adapter` doc/`#[doc(hidden)]` sweep (15
-  sibling crates).
-- **Substrate API additions.** `Node::exit_self(self_pid, reason)`
-  added to both `erly-node-blocking` and `erly-node-tokio`,
-  modeling OTP `exit/2` BIF self-suicide semantics
-  (`bif.c:1748-1763` + `erl_proc_sig_queue.c:4758-4763`).
-  `dispatch_exit_to_local` widened with `force_kill_on_normal: bool`.
-  `docs/by-design.md` carries the consumer-facing rationale for
-  the two-method shape. `#[doc(hidden)] Node::_test_inject_mailbox_event`
-  added on `erly-node-tokio` so genserver-tokio tests can drive
-  structured `MailboxEvent::GenCall` (the wire-decode path
-  bypassed by local `Node::send`).
-- **Antipattern sweeps.** `BindFailed` on `erly-node-blocking`
-  widened from `io: io::Error` to `source: Box<dyn Error>` to
-  stop stringifying TLS/EPMD typed errors;
-  `erly-instrument-blocking::integer_term` gained BigInt fallback
-  to match the cluster-mutate / `*_term`-helpers discipline; 11
-  stale `rizer-*` references in fixtures and oracle comments
-  swept to `erly-*`.
-- **Flake fixes.** `erly-cluster-strategy` scripted-emitter
-  half-closes on write then holds-open until client closes
-  (loopback ordering race under cgroup-pids pressure);
-  `erly-erldist-tls-tokio` test bind-with-retry helper resolves
-  the `free_port` TOCTOU AddrInUse.
+- **Per-crate audit fixes (23 files closed).** Doc-drift sweeps
+  (count-rot dropped, scope-doc enum-block sync, ADR + OTP
+  citation refresh including a workspace-wide
+  `rpcify_exception/1 lines 540-563` correction across 25
+  sites), real fixes (`erly-erl-term` `?UNICODE` validation on
+  raw chars in `lex_string` / `lex_char` / `lex_quoted_atom` +
+  `/utf8` segment value guard before `u32` cast;
+  `erly-trace-blocking` `dbg:stop_clear` migration to `dbg:stop`,
+  `Pattern::Raw(Nil)` rejection, `integer_term` widened to `u8`
+  to eliminate the `debug_assert` silent-truncation path;
+  `erly-symbols` OTP-compatible `\NNN` octal escape emission,
+  `ParseIntError` source preserved across Pid/Port/Mfa `FromStr`,
+  `FromStr for Ref` paired with the existing `Display`,
+  `Mfa::Display` written directly to the `Formatter` via
+  `write_atom_name`; `erly-erldist-tokio` typed `Resolve` variant
+  for DNS failure (no more 127.0.0.1 fabrication), tick-interval
+  validation (rejects net_ticktime / tick_intensity combos that
+  yield `Duration::ZERO`), `accept_with_timeout` actually awaits
+  on the semaphore permit; `erly-crashdump` cache consistency on
+  `parse_persistent_terms` / `parse_literals` + ParseWarning
+  surfaced from lazy decode paths; `erly-net-kernel`
+  proptest-shrink-past-cap fixed with `BigInt` fallback).
+- **Workspace-wide sweeps.** `close() -> ShutdownResult` swept
+  across 14 sibling `-tokio` capability clients (was discarded
+  via `let _`); `NodeDown` variants plumbed `ClosedReason`
+  through 16 sibling `-tokio` capability clients (was discarded
+  via `{ label, .. }`).
+- **Latent bug, post-audit.** `erly-rpc::SpawnReply::Spawned`
+  unconditionally `remove()`d the pending entry, then re-inserted
+  only on `AwaitingSpawn` match -- a duplicate or late `Spawned`
+  against an entry already advanced to `AwaitingExecute` would
+  destroy the entry and orphan the pending. Switched to a
+  three-arm `match` (advance / put-back / drop). Test added.
+- **Shared blocking connect reorder.** Moved
+  `LocalCaller::try_from` ahead of `erly_erldist_blocking::connect`
+  in `BlockingClient::connect`, so the `ZeroCreation` typed error
+  fires before any EPMD lookup / TCP attempt. Earlier the check
+  ran only after a successful handshake, which made the
+  `ZeroCreation` arm unreachable from any standalone unit test.
+  Now reachable across the 17 `-blocking` capability sites that
+  share the connect path (test added for port-info-blocking;
+  rest are sibling-similar).
+- **Cluster API self-containment.** `erly-cluster-{tokio,blocking}`
+  re-export `erly_etf::Term` and `erly_symbols::NodeName` at the
+  crate root and alias `erly_net_kernel::NodeName` to
+  `KernelNodeName` to resolve the type-name collision -- the
+  canonical identity type wins the unqualified name; the
+  net-kernel `Named|Ignored` sentinel takes the disambiguated
+  alias.
+- **Test infrastructure.** `Rpc::debug_pending_variant`
+  (`#[doc(hidden)]`) added for state-transition pinning; oracle
+  field-level slice per entity added (crashdump); `with-distribution`
+  fixture reclassified as constructed-input (not oracle-differential).
 - **Audit hygiene.** All declines stanzaed in
   `~/audits/erly/false-positives.md` (hard vs soft with
-  `Unlock:` lines). `needs-guidance.md` now empty (forward-only;
-  three prior items resolved).
+  `Unlock:` lines on the soft ones). Findings directory empty.
 
 ## Recent discoveries
 
