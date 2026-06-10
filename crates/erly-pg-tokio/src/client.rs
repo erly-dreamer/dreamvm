@@ -9,7 +9,7 @@ use erly_pg::{
     parse_get_local_members_reply, parse_get_members_reply, parse_which_groups_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::PgClientError;
@@ -79,8 +79,12 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     }
 
     /// Graceful shutdown of the async driver task.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    ///
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     // ----- which_groups -----
