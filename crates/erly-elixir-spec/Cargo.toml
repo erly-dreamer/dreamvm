@@ -24,5 +24,3 @@ erly-beam-format = { path = "../erly-beam-format" }
 erly-elixir-dbgi = { path = "../erly-elixir-dbgi" }
 erly-erl-ast = { path = "../erly-erl-ast" }
 erly-symbols = { path = "../erly-symbols" }
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
