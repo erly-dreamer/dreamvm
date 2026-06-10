@@ -992,9 +992,11 @@ fn extract_analyze_reply(reply: Term) -> Result<bool, EprofClientError> {
 ///
 /// The remote blocks for `duration`; the deadline must include it on top
 /// of the base envelope budget, otherwise any window above 5s would always
-/// trip `RpcTimeout`.
+/// trip `RpcTimeout`. Saturates at `Duration::MAX` rather than panicking
+/// on overflow: a pathological caller passing a near-`Duration::MAX`
+/// window still gets a sensible deadline back instead of a panic.
 pub fn sample_sleep_timeout(duration: Duration) -> Duration {
-    DEFAULT_RPC_TIMEOUT + duration
+    DEFAULT_RPC_TIMEOUT.saturating_add(duration)
 }
 
 /// Convert a `Duration` to milliseconds, rounding up so any non-zero
@@ -1087,6 +1089,19 @@ mod tests {
         assert_eq!(sanitize_for_path("a:b"), "a_b");
         // Whitespace is replaced with `_`.
         assert_eq!(sanitize_for_path("a b\tc"), "a_b_c");
+    }
+
+    /// `sample_sleep_timeout` saturates instead of panicking on overflow.
+    ///
+    /// `DEFAULT_RPC_TIMEOUT + Duration::MAX` would overflow with the
+    /// previous `+` form; `saturating_add` clamps the result to
+    /// `Duration::MAX` so a pathological caller still gets a deadline
+    /// back.
+    #[test]
+    fn sample_sleep_timeout_saturates_on_overflow() {
+        use std::time::Duration;
+        let result = sample_sleep_timeout(Duration::MAX);
+        assert_eq!(result, Duration::MAX);
     }
 
     /// The log path for the canonical mock peer is stable and human-readable.

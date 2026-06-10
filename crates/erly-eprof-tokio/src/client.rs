@@ -190,8 +190,13 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Equivalent to dropping the client; surfaced explicitly so callers
-    /// can `await` the clean exit.
+    /// Sends `DriverCmd::Shutdown` and awaits the driver task's exit
+    /// before returning; on success the task has finished. Distinct
+    /// from drop: dropping the client closes the mpsc command channel
+    /// and returns immediately, and the task exits asynchronously when
+    /// it next observes the closed channel. Both paths eventually stop
+    /// the task; only `close` guarantees task completion before the
+    /// call returns.
     pub async fn close(self) {
         let _ = self.0.shutdown().await;
     }
@@ -900,6 +905,7 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
                         && matches!(&inner[0], Term::Atom(a) if a.as_str() == "set_process_trace_failed")
                         && matches!(&inner[1], Term::Pid(_))) =>
         {
+            // Safe: we matched the exact shape above.
             let failed_pid = match &elems[1] {
                 Term::Tuple(inner) => match &inner[1] {
                     Term::Pid(p) => p.clone(),
