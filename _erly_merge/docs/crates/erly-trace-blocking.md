@@ -103,8 +103,10 @@ impl TraceClient {
 
 impl<A: Adapter> TraceClient<A> {
     /// Build a `TraceClient` from caller-supplied parts.
-    /// Test-only entry point; production code calls `connect`.
-    /// `#[doc(hidden)]`.
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses `connect`; useful for multi-family wrappers.
+    /// Also the entry point tests use with `MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Node-bound construction lives on the host crate per ADR 0025:

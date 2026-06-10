@@ -108,8 +108,10 @@ impl InstrumentClient<DistConnection> {
 }
 
 impl<A: Adapter> InstrumentClient<A> {
-    /// Test-only entry point: build a client from caller-supplied parts.
-    #[doc(hidden)]
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses connect; useful for multi-family wrappers.
+    /// Also the entry point tests use with MockAdapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     /// Snapshot `instrument:allocations/0,1` per `opts`.

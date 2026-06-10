@@ -147,8 +147,9 @@ impl EprofClient<DistConnection> {
 
 impl<A: Adapter> EprofClient<A> {
     // ADR-0024 constructor for sharing an existing adapter across
-    // multiple BIF families. Bypasses connect; useful for multi-family
-    // wrappers. #[doc(hidden)]; not intended for production callers.
+    // multiple BIF families or wiring a non-default transport (TLS,
+    // bespoke). Bypasses connect; useful for multi-family wrappers.
+    // Also the entry point tests use with MockAdapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Sugar: start gen_server, log, start_profiling, sleep,

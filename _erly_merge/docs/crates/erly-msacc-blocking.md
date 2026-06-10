@@ -113,10 +113,10 @@ impl MsaccClient<DistConnection> {
 }
 
 impl<A: Adapter> MsaccClient<A> {
-    /// Build a client from caller-supplied parts. Test-only
-    /// entry point for `MockAdapter`-backed unit tests;
-    /// production code calls `connect`.
-    #[doc(hidden)]
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses `connect`; useful for multi-family wrappers.
+    /// Also the entry point tests use with `MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     /// The per-call RPC timeout. Default: 5s. For `sample(duration)`

@@ -111,8 +111,10 @@ impl FprofClient<DistConnection> {
 }
 
 impl<A: Adapter> FprofClient<A> {
-    /// Test-only constructor; production code uses connect().
-    #[doc(hidden)]
+    // ADR-0024 constructor for sharing an existing adapter across
+    // multiple BIF families or wiring a non-default transport (TLS,
+    // bespoke). Bypasses connect; useful for multi-family wrappers.
+    // Also the entry point tests use with MockAdapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Per-client RPC timeout (default 5 s). Applies to every BIF method.
@@ -277,7 +279,7 @@ constructor was used.
   `profile`, `profile_file`.
 - `sample` sugar: `trace_start(filename, procs)` + sleep +
   `trace_stop` + `profile_file`.
-- `connect`, `with_adapter` (doc(hidden)), `peer`, `close`.
+- `connect`, `with_adapter` (ADR-0024), `peer`, `close`.
 - Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
   `FprofProfile`, `GcKind` (from `erly-fprof`); `Adapter`, `DFlags`,
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;

@@ -59,7 +59,6 @@ impl<A: Adapter> ProcessInfoClient<A> {
     /// (standalone construction with EPMD lookup + handshake) or
     /// `erly_node_blocking::Node::start_process_info_blocking` (the
     /// Node-bound entry point per ADR 0025).
-    #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
