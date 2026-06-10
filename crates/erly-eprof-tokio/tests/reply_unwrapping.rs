@@ -19,11 +19,13 @@
 //! - NodeDown (failing adapter).
 //! - `peer()` roundtrip.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use erly_eprof_tokio::{
     EprofMode, EprofPattern, EprofScope, EprofTokioClient, EprofTokioClientError,
 };
+use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
@@ -44,6 +46,58 @@ fn build_live(replies: Vec<Term>) -> EprofTokioClient<MockAsyncAdapter> {
 fn build_failing_live() -> EprofTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
     EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Like `build_live` but returns the shared `sent` log so cleanup-invariant
+/// tests can inspect which RPCs were issued.
+fn build_live_with_sent(
+    replies: Vec<Term>,
+) -> (
+    EprofTokioClient<MockAsyncAdapter>,
+    Arc<Mutex<Vec<DistMessage>>>,
+) {
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let client = EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (client, sent)
+}
+
+/// Extract the `(module, function)` pair from a `RegSend` RPC envelope.
+///
+/// Mirrors the `extract_call_target` helper in
+/// `erly-eprof-blocking/tests/lifecycle.rs`. Panics if the message is not the
+/// expected `{Sender, GroupLeader, {call, M, F, Args, User}}` shape sent to
+/// the `rex` registered name.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+/// `true` iff any recorded RPC matches `(module, function)`.
+fn sent_log_contains(sent: &Arc<Mutex<Vec<DistMessage>>>, module: &str, function: &str) -> bool {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .any(|m| extract_call_target(m) == (module.to_string(), function.to_string()))
 }
 
 /// Build an `{ok, Pid}` start reply (fresh gen_server start).
@@ -809,5 +863,245 @@ async fn analyze_procs_with_timeout_short_deadline_times_out() {
     assert!(
         matches!(err, EprofTokioClientError::RpcTimeout { .. }),
         "expected RpcTimeout from analyze_procs_with_timeout, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// analyze_procs reply paths
+// ---------------------------------------------------------------------------
+
+/// `analyze_procs` returns `{badrpc, _}` -> `BadRpc { call: "eprof:analyze/2", .. }`.
+///
+/// Sibling of `analyze_badrpc_surfaces_as_badrpc`. `analyze_procs` shares the
+/// same `extract_analyze_reply` decoder as `analyze`, so the badrpc surface
+/// must be identical; the call label is the same `"eprof:analyze/2"`.
+#[tokio::test]
+async fn analyze_procs_badrpc_surfaces_typed_error() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live.analyze_procs().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for analyze_procs, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample cleanup invariants
+// ---------------------------------------------------------------------------
+//
+// Per the doc on `EprofTokioClient::sample` (client.rs around lines 523-553):
+// after `eprof:start/0` succeeds, any subsequent failure inside
+// `sample_after_eprof_start` is followed by an unconditional `eprof:stop/0`
+// so the gen_server does not leak. These tests pin that invariant.
+
+/// `sample` log failure still issues `eprof:stop/0`.
+///
+/// `eprof:log/1` returns `{error, enoent}` -> `FileRead(Posix)`. The doc says
+/// "`eprof:stop/0` is attempted after any post-step-1 failure so the
+/// gen_server does not leak. The first failure is returned; cleanup errors
+/// are dropped." The surfaced error is the log failure, not a cleanup error.
+#[tokio::test]
+async fn sample_log_failure_still_calls_stop() {
+    let replies = vec![
+        ok_pid_reply(),                                             // step 1: eprof:start
+        Term::Tuple(vec![atom_term("error"), atom_term("enoent")]), // step 2: eprof:log -> {error, enoent}
+        atom_term("stopped"),                                       // step 9: eprof:stop (cleanup)
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+    use erly_file::FileError;
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::FileRead(FileError::Posix { .. })
+        ),
+        "expected FileRead(Posix) (log failure), got {err:?}"
+    );
+    assert!(
+        sent_log_contains(&sent, "eprof", "stop"),
+        "expected sample to issue eprof:stop after log failure; sent calls were {:?}",
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(extract_call_target)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `sample` start_profiling failure still issues `eprof:stop/0`.
+///
+/// `eprof:start_profiling/2` returns `{badrpc, _}` -> `BadRpc`. Unlike a sleep
+/// failure (which has stop_profiling cleanup wrapped around it),
+/// `start_profiling_inner` returns early via `?` -- so `stop_profiling` is NOT
+/// attempted (no tracing was successfully enabled). What IS attempted is the
+/// step 9 `eprof:stop/0` cleanup, owned by `sample` itself.
+#[tokio::test]
+async fn sample_start_profiling_failure_still_calls_stop() {
+    let replies = vec![
+        ok_pid_reply(),                // step 1: eprof:start
+        atom_term("ok"),               // step 2: eprof:log
+        badrpc(atom_term("nodedown")), // step 3: eprof:start_profiling -> badrpc
+        atom_term("stopped"),          // step 9: eprof:stop (cleanup)
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:start_profiling/2",
+                ..
+            }
+        ),
+        "expected BadRpc for start_profiling, got {err:?}"
+    );
+    let recorded: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(extract_call_target)
+        .collect();
+    assert!(
+        recorded.iter().any(|(m, f)| m == "eprof" && f == "stop"),
+        "expected sample to issue eprof:stop after start_profiling failure; \
+         sent calls were {recorded:?}"
+    );
+    // stop_profiling is NOT attempted on this path: start_profiling_inner
+    // failed before tracing was enabled, so there is nothing to undo. The
+    // step 5 cleanup-`stop_profiling` only fires after step 3 (start
+    // profiling) succeeds.
+    assert!(
+        !recorded
+            .iter()
+            .any(|(m, f)| m == "eprof" && f == "stop_profiling"),
+        "expected NO stop_profiling call on start_profiling failure; \
+         sent calls were {recorded:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// close()
+// ---------------------------------------------------------------------------
+
+/// `close()` awaits the driver task and returns `ShutdownResult { clean: true }`.
+///
+/// Confirms the shutdown signal reaches the driver task and the task exits
+/// cleanly. If the shutdown signal were suppressed, the awaited task handle
+/// would block forever and the per-test wall-clock timeout would fire.
+#[tokio::test]
+async fn close_shuts_down_driver() {
+    let live = build_live(vec![]);
+    let result = live.close().await;
+    assert!(
+        result.clean,
+        "expected clean shutdown, got {result:?} (driver panicked or shutdown signal suppressed)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// _with_timeout badrpc surfaces
+// ---------------------------------------------------------------------------
+//
+// The `_with_timeout` variants share the same `extract_*` decoders as their
+// fixed-deadline siblings; the `is_badrpc` ordering invariant must hold on
+// the timeout path too. Property-test surface here -- each is one line of
+// decoder code (`extract_*_reply(reply)?`) that future refactors could skip.
+
+/// `stop_profiling_with_timeout` returns `{badrpc, _}` -> typed `BadRpc`.
+#[tokio::test]
+async fn stop_profiling_with_timeout_badrpc_surfaces_typed_error() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live
+        .stop_profiling_with_timeout(Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "expected BadRpc for stop_profiling_with_timeout, got {err:?}"
+    );
+}
+
+/// `analyze_with_timeout` returns `{badrpc, _}` -> typed `BadRpc`.
+#[tokio::test]
+async fn analyze_with_timeout_badrpc_surfaces_typed_error() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live
+        .analyze_with_timeout(Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for analyze_with_timeout, got {err:?}"
+    );
+}
+
+/// `analyze_procs_with_timeout` returns `{badrpc, _}` -> typed `BadRpc`.
+#[tokio::test]
+async fn analyze_procs_with_timeout_badrpc_surfaces_typed_error() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live
+        .analyze_procs_with_timeout(Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for analyze_procs_with_timeout, got {err:?}"
+    );
+}
+
+/// `analyze_with_timeout` returns `nothing_to_analyze` -> typed
+/// `NothingToAnalyze`.
+///
+/// Mirrors `analyze_nothing_to_analyze_returns_typed_error` for the
+/// `_with_timeout` variant. Skipped for `analyze_procs_with_timeout`: same
+/// `extract_analyze_reply` decoder, would be per-variant test bingo.
+#[tokio::test]
+async fn analyze_with_timeout_nothing_to_analyze_returns_error() {
+    let live = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live
+        .analyze_with_timeout(Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::NothingToAnalyze),
+        "expected NothingToAnalyze for analyze_with_timeout, got {err:?}"
     );
 }
