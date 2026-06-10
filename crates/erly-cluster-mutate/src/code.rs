@@ -38,14 +38,12 @@ pub use erly_code::SoftPurgeResult;
 // Reply-parse error mapping
 // ---------------------------------------------------------------------------
 
-fn map_code_error(_e: erly_code::CodeError) -> ReplyParseError {
-    // Map the erly-code error to our local error type. We can't carry the
-    // typed CodeError directly without adding it as a variant; instead map
-    // to the closest shape. For decode errors the `context` string is enough.
-    ReplyParseError::UnexpectedShape {
-        context: "code codec error",
-        got: erly_etf::TermDescription::OtherShape,
-    }
+fn map_code_error(e: erly_code::CodeError) -> ReplyParseError {
+    // Preserve the typed source per ADR 0017 / CLAUDE.md "stringifying a
+    // typed error" pitfall. Consumers can downcast through `source()` or
+    // pattern-match on `ReplyParseError::CodeCodec(inner)` to recover the
+    // full codec-side diagnostic (`call`, `got`, etc.).
+    ReplyParseError::CodeCodec(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -145,5 +143,24 @@ mod tests {
         let result = parser.parse(atom_t("false")).unwrap();
         // `false` = blocked by a process running old code
         assert_eq!(result, SoftPurgeResult::BlockedByProcess);
+    }
+
+    #[test]
+    fn map_code_error_preserves_typed_source() {
+        // A delegated codec error should surface as the typed
+        // `CodeCodec(inner)` variant, with the source chain intact so
+        // consumers can recover the codec-side diagnostic context.
+        let inner = erly_code::CodeError::UnexpectedReply {
+            call: "code:purge",
+            got: erly_etf::TermDescription::Atom("weird".to_owned()),
+        };
+        let mapped = map_code_error(inner);
+        match mapped {
+            ReplyParseError::CodeCodec(erly_code::CodeError::UnexpectedReply { call, ref got }) => {
+                assert_eq!(call, "code:purge");
+                assert!(matches!(got, erly_etf::TermDescription::Atom(s) if s == "weird"));
+            }
+            other => panic!("expected CodeCodec(UnexpectedReply), got {other:?}"),
+        }
     }
 }

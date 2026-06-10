@@ -67,16 +67,12 @@ impl From<Atom> for SupervisorRef {
 // Error mapping
 // ---------------------------------------------------------------------------
 
-fn map_sup_error(_e: erly_supervisor::SupervisorError) -> ReplyParseError {
-    // Map the erly-supervisor error to our local shape. Typed source preserved
-    // via the `UnexpectedShape` fallback for now; the variant payload gives
-    // enough context for diagnostics. A typed `Supervisor(SupervisorError)`
-    // variant would preserve the source chain but adds a dependency type to
-    // the public surface -- kept simple at v0.1.
-    ReplyParseError::UnexpectedShape {
-        context: "supervisor codec error",
-        got: erly_etf::TermDescription::OtherShape,
-    }
+fn map_sup_error(e: erly_supervisor::SupervisorError) -> ReplyParseError {
+    // Preserve the typed source per ADR 0017 / CLAUDE.md "stringifying a
+    // typed error" pitfall. Consumers can downcast through `source()` or
+    // pattern-match on `ReplyParseError::SupervisorCodec(inner)` to recover
+    // the codec-side variant payload (`DecodeChild`, `MissingCountKey`, etc.).
+    ReplyParseError::SupervisorCodec(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -210,5 +206,40 @@ mod tests {
             result,
             StartChildResult::Started { child: Some(_) }
         ));
+    }
+
+    #[test]
+    fn restart_child_ok_reply() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let (_id, _msg, parser) = restart_child(&mut rpc, sup_ref(), atom_t("worker1")).unwrap();
+        // OTP `restart_child/2` returns `{ok, Pid}` or `{ok, Pid, Info}`.
+        let reply = Term::Tuple(vec![atom_t("ok"), Term::Pid(pid)]);
+        let result = parser.parse(reply).unwrap();
+        // Just verifying it decodes; exact variant shape is owned by
+        // erly-supervisor::RestartChildOk.
+        let _ = result;
+    }
+
+    #[test]
+    fn map_sup_error_preserves_typed_source() {
+        // Verify the typed `SupervisorCodec(inner)` variant carries the
+        // codec source so consumers can downcast / pattern-match on the
+        // full erly-supervisor diagnostic.
+        let inner = erly_supervisor::SupervisorError::DecodeChild {
+            call: "supervisor:which_children",
+            got: erly_etf::TermDescription::Integer(7),
+        };
+        let mapped = map_sup_error(inner);
+        match mapped {
+            ReplyParseError::SupervisorCodec(erly_supervisor::SupervisorError::DecodeChild {
+                call,
+                ref got,
+            }) => {
+                assert_eq!(call, "supervisor:which_children");
+                assert!(matches!(got, erly_etf::TermDescription::Integer(7)));
+            }
+            other => panic!("expected SupervisorCodec(DecodeChild), got {other:?}"),
+        }
     }
 }

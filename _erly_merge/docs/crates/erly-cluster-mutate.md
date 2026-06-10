@@ -628,8 +628,22 @@ pub enum ReplyParseError {
     AlreadyRegistered { name: Atom },
     BadArg { call: &'static str, reason: TermDescription },
     BadRpc { call: &'static str, reason: Box<Term> },
+    /// Typed source from the delegated `erly-code` codec (purge,
+    /// soft_purge); preserves the codec's diagnostic context per
+    /// ADR 0017 / CLAUDE.md "stringifying a typed error" pitfall.
+    CodeCodec(erly_code::CodeError),
+    /// Typed source from the delegated `erly-supervisor` codec;
+    /// preserves the codec's diagnostic context.
+    SupervisorCodec(erly_supervisor::SupervisorError),
 }
 ```
+
+`ReplyParseError` and `SessionError` are `Debug` only (not
+`Clone` / `PartialEq`): the two delegated-codec variants carry
+typed sources from `erly-code` and `erly-supervisor` which are
+`Debug`-only by design (thiserror-derived error enums per ADR
+0017). Consumers needing structural compare on this crate's
+errors do so on a per-variant projection.
 
 `TermDescription` is `pub use erly_etf::TermDescription` (the
 canonical type per the CLAUDE.md pitfall; no local copy).

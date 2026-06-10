@@ -63,8 +63,12 @@ impl std::error::Error for MutateError {
 /// Errors returned when decoding an OTP reply term.
 ///
 /// Every variant carries enough context for the caller to produce useful
-/// diagnostics without embedding full term dumps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// diagnostics without embedding full term dumps. Not `Clone` / `PartialEq`
+/// because the delegated codec variants (`CodeCodec`, `SupervisorCodec`)
+/// carry typed sources from `erly-code` and `erly-supervisor` which are
+/// `Debug`-only (typed-source preservation per ADR 0017 and CLAUDE.md's
+/// "stringifying a typed error" pitfall).
+#[derive(Debug)]
 pub enum ReplyParseError {
     /// The reply had a shape we did not expect.
     UnexpectedShape {
@@ -115,6 +119,18 @@ pub enum ReplyParseError {
         /// The raw reason term from the `{badrpc, Reason}` envelope.
         reason: Box<erly_etf::Term>,
     },
+    /// The delegated `erly-code` codec returned a decode error.
+    ///
+    /// The typed source preserves the codec's full diagnostic context
+    /// (`call`, `got`, `key`, etc.) and chains via `source()` so consumers
+    /// can downcast / pattern-match on `erly_code::CodeError`.
+    CodeCodec(erly_code::CodeError),
+    /// The delegated `erly-supervisor` codec returned a decode error.
+    ///
+    /// The typed source preserves the codec's full diagnostic context and
+    /// chains via `source()` so consumers can downcast / pattern-match on
+    /// `erly_supervisor::SupervisorError`.
+    SupervisorCodec(erly_supervisor::SupervisorError),
 }
 
 impl fmt::Display for ReplyParseError {
@@ -144,6 +160,8 @@ impl fmt::Display for ReplyParseError {
             Self::BadRpc { call, reason } => {
                 write!(f, "{call} returned {{badrpc, {reason:?}}}")
             }
+            Self::CodeCodec(e) => write!(f, "code codec error: {e}"),
+            Self::SupervisorCodec(e) => write!(f, "supervisor codec error: {e}"),
         }
     }
 }
@@ -152,6 +170,8 @@ impl std::error::Error for ReplyParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::BadAtomConstruction { source } => Some(source),
+            Self::CodeCodec(e) => Some(e),
+            Self::SupervisorCodec(e) => Some(e),
             _ => None,
         }
     }
@@ -162,7 +182,10 @@ impl std::error::Error for ReplyParseError {
 // ---------------------------------------------------------------------------
 
 /// Errors returned by [`crate::MutateSession`] drive methods.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `Clone` / `PartialEq`: the `BadReply` variant transitively carries
+/// the typed codec sources from `ReplyParseError::{CodeCodec, SupervisorCodec}`.
+#[derive(Debug)]
 pub enum SessionError<E> {
     /// An error building the mutation request.
     Mutate(MutateError),
