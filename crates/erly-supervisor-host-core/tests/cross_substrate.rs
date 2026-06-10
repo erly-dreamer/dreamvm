@@ -125,7 +125,7 @@ fn drain_pending_downs(sup: &mut Sup, starters: &Starters, stub: &mut StubSubstr
             stub,
             SubstrateEvent::MonitorDown {
                 ref_: await_info.mon_ref,
-                target: Term::Pid(await_info.pid),
+                target: erly_node_substrate::MonitorDownTarget::Pid(await_info.pid),
                 reason: atom_term("killed"),
             },
         )
@@ -242,7 +242,7 @@ fn terminate_child_escalation_over_foreign_substrate() {
         &mut stub,
         SubstrateEvent::MonitorDown {
             ref_: await_info.mon_ref,
-            target: Term::Pid(await_info.pid),
+            target: erly_node_substrate::MonitorDownTarget::Pid(await_info.pid),
             reason: atom_term("killed"),
         },
     )
@@ -327,7 +327,7 @@ fn buffered_sibling_down_does_not_strand_group_restart() {
         &mut stub,
         SubstrateEvent::MonitorDown {
             ref_: ref_b.clone(),
-            target: Term::Pid(pid_b),
+            target: erly_node_substrate::MonitorDownTarget::Pid(pid_b),
             reason: atom_term("killed"),
         },
     )
@@ -339,7 +339,7 @@ fn buffered_sibling_down_does_not_strand_group_restart() {
         &mut stub,
         SubstrateEvent::MonitorDown {
             ref_: awaited_c.mon_ref,
-            target: Term::Pid(awaited_c.pid),
+            target: erly_node_substrate::MonitorDownTarget::Pid(awaited_c.pid),
             reason: atom_term("killed"),
         },
     )
@@ -463,7 +463,7 @@ fn terminate_permanent_child_retains_spec_as_not_running() {
         &mut stub,
         SubstrateEvent::MonitorDown {
             ref_: await_info.mon_ref,
-            target: Term::Pid(await_info.pid),
+            target: erly_node_substrate::MonitorDownTarget::Pid(await_info.pid),
             reason: atom_term("killed"),
         },
     )

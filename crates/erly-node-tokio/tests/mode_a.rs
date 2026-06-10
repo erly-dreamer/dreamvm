@@ -475,8 +475,8 @@ async fn monitor_down_name_target_is_name_node_tuple() {
     match ev {
         MailboxEvent::MonitorDown { target, .. } => {
             assert!(
-                matches!(target, Term::Pid(_)),
-                "MonitorTarget::Pid must produce Term::Pid, got {target:?}"
+                matches!(target, erly_node_substrate::MonitorDownTarget::Pid(_)),
+                "MonitorTarget::Pid must produce MonitorDownTarget::Pid, got {target:?}"
             );
         }
         other => panic!("expected MonitorDown, got {other:?}"),

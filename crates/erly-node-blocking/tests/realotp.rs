@@ -889,13 +889,10 @@ fn monitor_named_remote_delivers_down_with_name_node_tuple() {
                             if ref_ != &monitor_ref {
                                 continue;
                             }
-                            let expected_target = Term::Tuple(vec![
-                                Term::Atom(Atom::known(sentinel)),
-                                Term::Atom(
-                                    Atom::from_utf8(fixture_peer.as_str().as_bytes())
-                                        .expect("node name is valid UTF-8"),
-                                ),
-                            ]);
+                            let expected_target = erly_node_substrate::MonitorDownTarget::Name {
+                                name: Atom::known(sentinel),
+                                node: fixture_peer.clone(),
+                            };
                             if target != &expected_target {
                                 node.shutdown().ok();
                                 return Err(format!(

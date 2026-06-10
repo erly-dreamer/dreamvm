@@ -56,7 +56,7 @@ fn local_pid(sub: &mut StubSubstrate) -> Pid {
 fn monitor_down_event(ref_: Ref, pid: Pid) -> SubstrateEvent {
     SubstrateEvent::MonitorDown {
         ref_,
-        target: Term::Pid(pid),
+        target: erly_node_substrate::MonitorDownTarget::Pid(pid),
         reason: Term::Atom(Atom::known("normal")),
     }
 }

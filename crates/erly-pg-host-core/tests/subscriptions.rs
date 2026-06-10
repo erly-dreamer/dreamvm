@@ -334,7 +334,7 @@ fn monitor_down_notifies_subscribers() {
         &mut sub,
         erly_node_substrate::SubstrateEvent::MonitorDown {
             ref_: mon_ref,
-            target: Term::Pid(member.clone()),
+            target: erly_node_substrate::MonitorDownTarget::Pid(member.clone()),
             reason: Term::Atom(Atom::known("crash")),
         },
     )

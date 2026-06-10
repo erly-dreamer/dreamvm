@@ -112,6 +112,29 @@ impl GenCallEnvelope {
     }
 }
 
+/// Render a [`MonitorTarget`] as a [`MonitorDownTarget`] for a `'DOWN'`
+/// message's `Object` field, parameterized by the node the monitored entity
+/// lives on.
+///
+/// `MonitorTarget` is local-only (its `Name` variant is always a local-node
+/// registered name -- see `erly_symbols::MonitorTarget`); a fired monitor's
+/// DOWN `Object`, by contrast, can name the monitored entity's node. The
+/// `node` argument carries that information: the local node sysname for an
+/// inbound or outbound-local-name monitor, the peer's node name for an
+/// outbound named-remote monitor.
+pub fn monitor_target_to_down_target(
+    target: &MonitorTarget,
+    node: &NodeName,
+) -> crate::event::MonitorDownTarget {
+    match target {
+        MonitorTarget::Pid(pid) => crate::event::MonitorDownTarget::Pid(pid.clone()),
+        MonitorTarget::Name(name) => crate::event::MonitorDownTarget::Name {
+            name: name.clone(),
+            node: node.clone(),
+        },
+    }
+}
+
 /// Render a [`MonitorTarget`] as the `Object` term carried in a `'DOWN'`
 /// message, parameterized by the node the monitored entity lives on.
 ///

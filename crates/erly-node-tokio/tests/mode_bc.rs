@@ -298,7 +298,7 @@ async fn mode_b_fires_noconnection_down_on_peer_disconnect() {
             assert_eq!(ref_, mref, "DOWN ref must match the monitor ref");
             assert_eq!(
                 target,
-                erly_etf::Term::Pid(remote_pid),
+                erly_node_substrate::MonitorDownTarget::Pid(remote_pid),
                 "DOWN object must be the monitored pid"
             );
             assert!(
@@ -365,13 +365,13 @@ async fn mode_b_fires_named_remote_down_with_name_node_tuple_on_disconnect() {
             reason,
         } => {
             assert_eq!(ref_, mref, "DOWN ref must match the monitor ref");
-            let expected = erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(target_name),
-                erly_etf::Term::Atom(atom(client_name)),
-            ]);
+            let expected = erly_node_substrate::MonitorDownTarget::Name {
+                name: target_name,
+                node: NodeName::parse(client_name).expect("valid client node"),
+            };
             assert_eq!(
                 target, expected,
-                "DOWN object must be the {{Name, ClientNode}} 2-tuple, not the local node"
+                "DOWN object must be the {{Name, ClientNode}} pair, not the local node"
             );
             assert!(
                 matches!(&reason, erly_etf::Term::Atom(a) if a.as_str() == "noconnection"),
@@ -951,7 +951,7 @@ async fn mode_b_outbound_monitor_p_sends_monitor_to_peer() {
             assert_eq!(*ref_, mref, "DOWN ref must match");
             assert_eq!(
                 *target,
-                erly_etf::Term::Pid(monitored_b.clone()),
+                erly_node_substrate::MonitorDownTarget::Pid(monitored_b.clone()),
                 "DOWN target must be the monitored pid"
             );
             assert!(
@@ -1167,13 +1167,13 @@ async fn mode_b_local_name_monitor_down_on_local_exit() {
             reason,
         } => {
             assert_eq!(*ref_, mref, "DOWN ref must match");
-            let expected_target = erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(foo_name.clone()),
-                erly_etf::Term::Atom(atom(node.name().as_str())),
-            ]);
+            let expected_target = erly_node_substrate::MonitorDownTarget::Name {
+                name: foo_name.clone(),
+                node: node.name().clone(),
+            };
             assert_eq!(
                 *target, expected_target,
-                "DOWN target must be {{foo, local_node}}; got {target:?}"
+                "DOWN target must be {{foo, local_node}} pair; got {target:?}"
             );
             assert!(
                 matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "normal"),

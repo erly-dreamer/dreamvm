@@ -122,16 +122,16 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
         } => {
             // Surface as the canonical OTP shape
             // `{'DOWN', MonitorRef, Type, Object, Reason}` per
-            // `erlang.erl:4546-4560`. `target` is already the `Object`
-            // term built at the node layer (`Pid` for pid monitors,
-            // `{Name, Node}` for named monitors). Type is always
-            // `process` at v0.1 (port / time_offset monitors are not
+            // `erlang.erl:4546-4560`. `target` is the typed `MonitorDownTarget`
+            // (`Pid` for pid monitors, `Name { name, node }` for named
+            // monitors); `to_term()` renders it to the wire `Object`. Type is
+            // always `process` at v0.1 (port / time_offset monitors are not
             // yet wired through).
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::known("DOWN")),
                 Term::Reference(ref_),
                 Term::Atom(Atom::known("process")),
-                target,
+                target.to_term(),
                 reason,
             ]);
             Dispatch::Info(msg)

@@ -36,7 +36,7 @@ mod substrate;
 mod system;
 mod value_types;
 
-pub use event::SubstrateEvent;
+pub use event::{MonitorDownTarget, SubstrateEvent, try_from_down_object};
 pub use events::{NodeDownCause, PeerDirection, node_down_reason_term};
 pub use options::SpawnOptions;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
@@ -46,5 +46,6 @@ pub use system::{
     classify_system_message, try_decode_system_message,
 };
 pub use value_types::{
-    GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_term, try_strip_gen_cast,
+    GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_down_target,
+    monitor_target_to_term, try_strip_gen_cast,
 };

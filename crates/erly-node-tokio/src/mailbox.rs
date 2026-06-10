@@ -72,25 +72,25 @@ pub enum MailboxEvent {
     /// (via `Node::exit`) or when a remote monitor fires. At v0.1 (Mode A)
     /// only local-pid monitors produce `MonitorDown` events.
     ///
-    /// `target` is the `Object` term as it appears in the canonical OTP
+    /// `target` is the monitored `Object` as it appears in the canonical OTP
     /// `{'DOWN', Ref, Type, Object, Reason}` message per
     /// `erlang.erl:4546-4560`:
     ///
-    /// - `Term::Pid(...)` when monitoring a process by pid (the pid carries
-    ///   its node).
-    /// - `Term::Tuple([Atom(name), Atom(node)])` when monitoring a process
-    ///   by registered name (the node is the node where the registered
-    ///   name was looked up).
+    /// - `MonitorDownTarget::Pid(pid)` when monitoring a process by pid
+    ///   (the pid carries its node).
+    /// - `MonitorDownTarget::Name { name, node }` when monitoring a process
+    ///   by registered name; the node is the node where the registered
+    ///   name was looked up.
     ///
-    /// Pre-built at the node layer so consumers can embed `target` directly
-    /// in their `'DOWN'` tuple without needing to know which kind of target
-    /// it was.
+    /// Pre-typed at the node layer so consumers can pattern-match the
+    /// two shapes without re-decoding the wire tuple, and re-rendering to
+    /// the `Term` for inclusion in the `'DOWN'` 5-tuple stays one
+    /// `to_term()` call away.
     MonitorDown {
         /// The monitor reference returned by `Node::monitor`.
         ref_: erly_symbols::Ref,
-        /// The monitored `Object` term, ready to drop into the `'DOWN'`
-        /// 5-tuple.
-        target: Term,
+        /// The monitored `Object`.
+        target: erly_node_substrate::MonitorDownTarget,
         /// The exit reason.
         reason: Term,
     },

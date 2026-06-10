@@ -73,7 +73,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use erly_etf::Term;
 use erly_node_blocking::{
     MailboxError, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
 };
@@ -627,7 +626,7 @@ impl SupervisorHost<Node> {
         while let Some(info) = self.core.pending_await() {
             let down = SubstrateEvent::MonitorDown {
                 ref_: info.mon_ref,
-                target: Term::Pid(info.pid),
+                target: erly_node_substrate::MonitorDownTarget::Pid(info.pid),
                 reason: killed_term(),
             };
             let _ = self.core.handle_event(node, down);

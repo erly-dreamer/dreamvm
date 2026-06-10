@@ -167,8 +167,9 @@ pub enum MailboxEvent {
     MonitorDown {
         /// The monitor reference.
         ref_: Ref,
-        /// The monitored object (pid or name tuple).
-        target: Term,
+        /// The monitored object (pid for a pid-target monitor; `{Name, Node}`
+        /// for a name-target monitor) per `erl_proc_sig_queue.c:4946-4960`.
+        target: erly_node_substrate::MonitorDownTarget,
         /// The down reason.
         reason: Term,
     },

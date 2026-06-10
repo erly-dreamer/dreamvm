@@ -2955,10 +2955,10 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
     let got = mailbox.try_recv().expect("try_recv should not error");
     match &got {
         Some(MailboxEvent::MonitorDown { reason, target, .. }) => {
-            let expected_target = Term::Tuple(vec![
-                Term::Atom(target_name.clone()),
-                Term::Atom(Atom::from_utf8(peer_node.as_str().as_bytes()).expect("valid atom")),
-            ]);
+            let expected_target = erly_node_substrate::MonitorDownTarget::Name {
+                name: target_name.clone(),
+                node: peer_node.clone(),
+            };
             assert_eq!(
                 target, &expected_target,
                 "MonitorDown target must be `{{Name, Node}}`; got {target:?}"

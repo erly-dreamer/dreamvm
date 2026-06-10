@@ -13,7 +13,9 @@ use erly_erldist::{
     DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::{BigInt, Sign, Term};
-use erly_node_substrate::{SendTarget, monitor_target_to_term};
+#[cfg(test)]
+use erly_node_substrate::monitor_target_to_term;
+use erly_node_substrate::{SendTarget, monitor_target_to_down_target};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -1556,12 +1558,12 @@ impl NodeCore {
         // `monitor_named`); otherwise the name lives on this node, so the
         // object uses the local node sysname.
         let node = target_node.unwrap_or(&self.name);
-        let target_term = monitor_target_to_term(&target, node);
+        let target = monitor_target_to_down_target(&target, node);
         self.mailbox_manager.enqueue(
             from,
             crate::mailbox::MailboxEvent::MonitorDown {
                 ref_,
-                target: target_term,
+                target,
                 reason,
             },
         );
@@ -1922,10 +1924,10 @@ mod tests {
                 assert_eq!(ref_, mref);
                 assert_eq!(
                     target,
-                    Term::Tuple(vec![
-                        Term::Atom(name),
-                        Term::Atom(Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom")),
-                    ]),
+                    erly_node_substrate::MonitorDownTarget::Name {
+                        name,
+                        node: NodeName::parse("peer@127.0.0.1").expect("valid node name"),
+                    },
                     "named-remote DOWN object must be {{Name, peer}}, not {{Name, local}}"
                 );
                 assert!(

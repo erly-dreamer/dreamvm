@@ -161,9 +161,16 @@ fn temporary_spec(id: &str) -> ChildSpec<Node> {
 
 /// Synthetic monitor-down event delivered to the supervisor mailbox.
 fn monitor_down_event(ref_: Ref, reason: Term) -> MailboxEvent {
+    // Target is irrelevant for these tests -- the supervisor matches on
+    // `ref_` -- but the typed enum requires a value; build a placeholder pid.
     MailboxEvent::MonitorDown {
         ref_,
-        target: Term::Nil,
+        target: erly_node_substrate::MonitorDownTarget::Pid(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("placeholder@host"),
+            0,
+            0,
+            1,
+        )),
         reason,
     }
 }

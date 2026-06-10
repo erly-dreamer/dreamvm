@@ -59,8 +59,8 @@ use crate::send_target::{LinkTarget, SendTarget};
 use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnResponse};
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 use erly_node_substrate::{
-    SystemMessageEnvelope, classify_system_message, monitor_target_to_term,
-    try_decode_system_message,
+    MonitorDownTarget, SystemMessageEnvelope, classify_system_message,
+    monitor_target_to_down_target, try_decode_system_message,
 };
 
 /// Listener abstraction holding a plaintext or TLS dist listener.
@@ -1179,11 +1179,11 @@ impl NodeCore {
                     self.monitor_registry
                         .add_name_targeted(ref_.clone(), from, name, resolved);
                 } else if self.mailbox_manager.is_subscribed(&from) {
-                    let target_term =
-                        monitor_target_to_term(&MonitorTarget::Name(name), &self.name);
+                    let target =
+                        monitor_target_to_down_target(&MonitorTarget::Name(name), &self.name);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
-                        target: target_term,
+                        target,
                         reason: Term::Atom(
                             Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8"),
                         ),
@@ -2546,10 +2546,10 @@ impl NodeCore {
                 // target, the Object in the DOWN message is `{Name, Node}`
                 // where Node is the peer that sent us this dist message.
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from, from_peer);
+                    let target = monitor_target_to_down_target(&from, from_peer);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
-                        target: target_term,
+                        target,
                         reason,
                     };
                     self.push_to_mailbox(&to, event, from_peer);
@@ -2563,10 +2563,10 @@ impl NodeCore {
                 reason,
             } => {
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from, from_peer);
+                    let target = monitor_target_to_down_target(&from, from_peer);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
-                        target: target_term,
+                        target,
                         reason,
                     };
                     self.push_to_mailbox(&to, event, from_peer);
@@ -3729,11 +3729,11 @@ impl NodeCore {
                         // `{Name, Node}`, not the resolved pid (OTP
                         // `erl_bif_info.c:1810-1814` and erlang.erl monitor/2
                         // docs); for a pid-target monitor it is the pid.
-                        // `monitor_target_to_term` handles both.
-                        let target_term = monitor_target_to_term(&entry.target, &self.name);
+                        // `monitor_target_to_down_target` handles both.
+                        let target = monitor_target_to_down_target(&entry.target, &self.name);
                         let event = MailboxEvent::MonitorDown {
                             ref_: ref_.clone(),
-                            target: target_term,
+                            target,
                             reason: reason.clone(),
                         };
                         let _ = self.mailbox_manager.enqueue(&entry.from, event, None);
@@ -3864,7 +3864,7 @@ impl NodeCore {
                         continue;
                     }
                     let from = entry.from.clone();
-                    let to_term = Term::Pid(to_pid.clone());
+                    let target = MonitorDownTarget::Pid(to_pid.clone());
                     let _ = entry; // end borrow before remove
                     if self.monitor_registry.remove(&ref_).is_some()
                         && self.is_local_pid(&from)
@@ -3872,7 +3872,7 @@ impl NodeCore {
                     {
                         let event = MailboxEvent::MonitorDown {
                             ref_: ref_.clone(),
-                            target: to_term,
+                            target,
                             reason: down_term.clone(),
                         };
                         let _ = self.mailbox_manager.enqueue(&from, event, None);
@@ -3888,13 +3888,10 @@ impl NodeCore {
                         && target_node == peer
                     {
                         let from = entry.from.clone();
-                        let to_term = Term::Tuple(vec![
-                            Term::Atom(name.clone()),
-                            Term::Atom(
-                                Atom::from_utf8(target_node.as_str().as_bytes())
-                                    .expect("node name is valid UTF-8"),
-                            ),
-                        ]);
+                        let target = MonitorDownTarget::Name {
+                            name: name.clone(),
+                            node: target_node.clone(),
+                        };
                         let _ = entry;
                         if self.monitor_registry.remove(&ref_).is_some()
                             && self.is_local_pid(&from)
@@ -3902,7 +3899,7 @@ impl NodeCore {
                         {
                             let event = MailboxEvent::MonitorDown {
                                 ref_: ref_.clone(),
-                                target: to_term,
+                                target,
                                 reason: down_term.clone(),
                             };
                             let _ = self.mailbox_manager.enqueue(&from, event, None);

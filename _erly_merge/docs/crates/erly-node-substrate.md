@@ -160,7 +160,10 @@ API in `docs/crates/erly-node-blocking.md`):
 
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
-  `Exit { from, reason }`, `MonitorDown { ref_, target, reason }`,
+  `Exit { from, reason }`,
+  `MonitorDown { ref_, target: MonitorDownTarget, reason }` (the typed
+  `Object` -- `Pid` or `{Name, Node}` -- per
+  `erl_proc_sig_queue.c:4946-4960`),
   `GenCall { envelope }`, `Cast { msg }` (pre-stripped `'$gen_cast'`
   envelope, symmetric with `GenCall`), `SysCall { from_pid, tag, message }`,
   `SpawnRequest { request }` (inbound `SPAWN_REQUEST`, answered by
@@ -270,10 +273,11 @@ API in `docs/crates/erly-node-blocking.md`):
   node and the stub. Contract test: `crates/erly-node-tokio/tests/substrate.rs`.
 
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
-  `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
-  here as the canonical home and re-exported by `erly-node-blocking` so a
-  single definition serves the trait and every implementor without an
-  identity fork (ADR 0004; Resolved question 1). Plus `SpawnOptions`
+  `SendTarget`, `LinkTarget`, `MonitorDownTarget` (typed `'DOWN'` Object;
+  see below), `GenCallEnvelope` / `GenCallTag` -- lifted here as the
+  canonical home and re-exported by `erly-node-blocking` so a single
+  definition serves the trait and every implementor without an identity
+  fork (ADR 0004; Resolved question 1). Plus `SpawnOptions`
   (substrate-neutral spawn options; `trap_exit` is the universal OTP
   concept a substrate maps to its native mailbox options), `SubstrateEvent`
   (the driver-fed inbound event above), `SystemMessage` (the decoded
@@ -307,6 +311,23 @@ API in `docs/crates/erly-node-blocking.md`):
     payload. Lives here alongside the other value-type helpers so the
     encoding is substrate-neutral and importable without a dep on the
     blocking node crate.
+  - `monitor_target_to_down_target(target: &MonitorTarget, node: &NodeName)
+    -> MonitorDownTarget` -- companion of `monitor_target_to_term` for
+    the typed-event path. `MonitorTarget` is local-only (its `Name`
+    variant carries no node); a fired monitor's `Object` needs the
+    monitored entity's node, which this helper threads in.
+  - `MonitorDownTarget` -- the typed `Object` of a `'DOWN'` signal:
+    `Pid(Pid)` for a pid-target monitor, `Name { name, node }` for a
+    name-target monitor per `erl_proc_sig_queue.c:4946-4960` and
+    `erlang.erl:4546-4560`. Replaces the prior raw `Term` shape on
+    `SubstrateEvent::MonitorDown.target` so consumers pattern-match the
+    two cases without re-decoding the wire tuple. `to_term()` renders
+    back to the wire `Term` for inclusion in the canonical
+    `{'DOWN', MonitorRef, process, Object, Reason}` 5-tuple.
+  - `try_from_down_object(object: &Term) -> Option<MonitorDownTarget>`
+    -- decode the wire `Object` to the typed enum; returns `None` for
+    any malformed shape (fail-loud per the project's decoder discipline,
+    rather than fabricating a typed value from a wrong wire shape).
 
 ### Out of scope
 
@@ -402,11 +423,12 @@ adapter" shape does not apply here.
   (register / unregister / whereis), gen_call reply
   (`reply_gen_call`), spawn-request reply (`reply_spawn_request`),
   and node-state queries (`is_process_alive`, `is_local_pid`). Value
-  types in scope -- `SendTarget`, `LinkTarget`, `GenCallEnvelope`,
-  `GenCallTag`, `SpawnOptions`, `SubstrateEvent`, `SystemMessage`
-  (and the `DebugCmd` / `LogCmd` / `LogToFileCmd` / `StatsCmd` payload
-  enums), `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` --
-  are lifted here and re-exported by the Node crates (ADR 0004; no
+  types in scope -- `SendTarget`, `LinkTarget`, `MonitorDownTarget`
+  (typed `'DOWN'` Object), `GenCallEnvelope`, `GenCallTag`,
+  `SpawnOptions`, `SubstrateEvent`, `SystemMessage` (and the
+  `DebugCmd` / `LogCmd` / `LogToFileCmd` / `StatsCmd` payload enums),
+  `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` -- are
+  lifted here and re-exported by the Node crates (ADR 0004; no
   identity fork).
 - **All three `NodeSubstrate` implementations pass the conformance
   battery.** `erly-node-substrate-conformance::run_all` (driven via

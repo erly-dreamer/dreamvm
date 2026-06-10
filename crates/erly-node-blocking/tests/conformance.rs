@@ -22,7 +22,6 @@
 
 use std::time::Duration;
 
-use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, Mailbox, MailboxError, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy,
     Node, NodeConfig, NodeMode,
@@ -68,22 +67,17 @@ impl ConformanceSubject for BlockingSubject {
     }
 }
 
-/// Classify the `target` term of a `MailboxEvent::MonitorDown` into the
-/// identity-free [`DownTarget`] shape: `Term::Pid` -> `DownTarget::Pid`
-/// (identity stripped); `Term::Tuple([Atom(Name), Atom(Node)])` ->
-/// `DownTarget::Name { name }` (the atom is stable across substrates, so
-/// it is preserved); anything else -> `DownTarget::Pid` (best-effort
-/// fallback that loses information rather than panicking, since the
-/// battery's assertion will then surface the mismatch).
-fn classify_down_target(target: &Term) -> DownTarget {
-    if let Term::Tuple(elems) = target
-        && elems.len() == 2
-        && let Term::Atom(name) = &elems[0]
-        && matches!(elems[1], Term::Atom(_))
-    {
-        return DownTarget::Name { name: name.clone() };
+/// Classify the typed `target` of a `MailboxEvent::MonitorDown` into the
+/// identity-free [`DownTarget`] shape: `Pid` -> `DownTarget::Pid` (identity
+/// stripped); `Name { name, .. }` -> `DownTarget::Name { name }` (the atom
+/// is stable across substrates, so it is preserved).
+fn classify_down_target(target: &erly_node_substrate::MonitorDownTarget) -> DownTarget {
+    match target {
+        erly_node_substrate::MonitorDownTarget::Pid(_) => DownTarget::Pid,
+        erly_node_substrate::MonitorDownTarget::Name { name, .. } => {
+            DownTarget::Name { name: name.clone() }
+        }
     }
-    DownTarget::Pid
 }
 
 fn node() -> Node {

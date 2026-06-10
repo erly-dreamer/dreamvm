@@ -90,7 +90,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
 use erly_node_tokio::{
     AsyncMailbox, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
@@ -516,7 +515,7 @@ impl SupervisorHost {
         while let Some(info) = self.pending_await() {
             let down = SubstrateEvent::MonitorDown {
                 ref_: info.mon_ref,
-                target: Term::Pid(info.pid),
+                target: erly_node_substrate::MonitorDownTarget::Pid(info.pid),
                 reason: killed_term(),
             };
             let mut sub = node.substrate().await;

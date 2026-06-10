@@ -185,7 +185,8 @@ fn classify_exit_synthesizes_exit_tuple() {
 #[test]
 fn classify_monitor_down_synthesizes_down_tuple() {
     let ref_ = Ref::new(Atom::known("mon@host"), 1, &[1, 0, 0]).expect("valid ref");
-    let target = Term::Pid(Pid::new(Atom::known("target@host"), 3, 0, 1));
+    let target_pid = Pid::new(Atom::known("target@host"), 3, 0, 1);
+    let target = erly_node_substrate::MonitorDownTarget::Pid(target_pid.clone());
     let reason = Term::Atom(Atom::known("noproc"));
     let event = SubstrateEvent::MonitorDown {
         ref_: ref_.clone(),
@@ -200,7 +201,7 @@ fn classify_monitor_down_synthesizes_down_tuple() {
                 assert_eq!(els[0], Term::Atom(Atom::known("DOWN")));
                 assert_eq!(els[1], Term::Reference(ref_));
                 assert_eq!(els[2], Term::Atom(Atom::known("process")));
-                assert_eq!(els[3], target);
+                assert_eq!(els[3], Term::Pid(target_pid));
                 assert_eq!(els[4], reason);
             }
             _ => panic!("expected Tuple for DOWN info message"),

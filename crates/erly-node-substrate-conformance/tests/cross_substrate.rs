@@ -290,7 +290,12 @@ fn exit_event_observed_on_real_node() {
 fn monitor_down_event_observed_on_stub() {
     let mut stub = StubSubstrate::new("stub@127.0.0.1");
     let ref_ = Ref::new(Atom::known("stub@127.0.0.1"), 1, &[7, 0, 0]).expect("valid ref");
-    let target = Term::Pid(Pid::new(Atom::known("other@127.0.0.1"), 3, 0, 1));
+    let target = erly_node_substrate::MonitorDownTarget::Pid(Pid::new(
+        Atom::known("other@127.0.0.1"),
+        3,
+        0,
+        1,
+    ));
     let reason = Term::Atom(Atom::known("noproc"));
     let observations = drive_event(
         &mut stub,
@@ -333,7 +338,12 @@ fn monitor_down_event_observed_on_real_node() {
     };
     let mut node = Node::start_no_epmd(config).expect("node starts");
     let ref_ = Ref::new(Atom::known("mon_node@127.0.0.1"), 1, &[7, 0, 0]).expect("valid ref");
-    let target = Term::Pid(Pid::new(Atom::known("other@127.0.0.1"), 3, 0, 1));
+    let target = erly_node_substrate::MonitorDownTarget::Pid(Pid::new(
+        Atom::known("other@127.0.0.1"),
+        3,
+        0,
+        1,
+    ));
     let reason = Term::Atom(Atom::known("noproc"));
     let observations = drive_event(
         &mut node,

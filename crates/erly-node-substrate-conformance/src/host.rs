@@ -26,8 +26,8 @@ pub enum EchoObservation {
     MonitorDown {
         /// The monitor ref.
         ref_: Ref,
-        /// The monitored target (pid or `{name, node}` tuple as a term).
-        target: Term,
+        /// The monitored target (pid or `{name, node}` pair).
+        target: erly_node_substrate::MonitorDownTarget,
         /// The DOWN reason.
         reason: Term,
     },
