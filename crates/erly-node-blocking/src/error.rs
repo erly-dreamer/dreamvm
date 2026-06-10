@@ -8,13 +8,20 @@ use crate::conn::PeerConnError;
 #[derive(Debug, Error)]
 pub enum NodeError {
     /// TCP listener bind failed.
-    #[error("bind failed on {addr}: {io}")]
+    #[error("bind failed on {addr}: {source}")]
     BindFailed {
         /// Address that was attempted.
         addr: std::net::SocketAddr,
-        /// Underlying I/O error.
+        /// The underlying bind error. Preserved as a typed, downcastable
+        /// source (plaintext `std::io::Error` from the TCP path,
+        /// `TlsBindError` from the TLS `TlsListener::bind` path, or
+        /// `EpmdBlockingError` from the EPMD-registration path) rather
+        /// than stringified, so consumers can downcast to distinguish
+        /// `AddrInUse` / TLS-config-invalid / EPMD-down. Boxed because
+        /// the bind path is heterogeneous over plaintext / TLS / EPMD;
+        /// mirrors `ConnectFailed`'s boxed source.
         #[source]
-        io: std::io::Error,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
     /// A `NodeConfig` field violated an invariant.
@@ -108,7 +115,7 @@ pub enum NodeError {
         /// rather than stringified, so a consumer can distinguish
         /// peer-not-registered / auth-failed / timeout / version-too-old.
         /// Boxed because the connect path is heterogeneous over the two
-        /// transports; mirrors `BindFailed`'s boxed source.
+        /// transports; symmetric with `BindFailed`'s boxed source.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },

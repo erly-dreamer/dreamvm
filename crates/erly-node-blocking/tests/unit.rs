@@ -3417,6 +3417,64 @@ fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
 }
 
 // ---------------------------------------------------------------------------
+// NodeError::BindFailed source chain (typed-inner preservation)
+// ---------------------------------------------------------------------------
+
+/// `NodeError::BindFailed` carries `Box<dyn Error + Send + Sync + 'static>`
+/// rather than a stringified `io::Error`. The TLS / EPMD bind paths feed
+/// typed inner errors (`TlsBindError`, `EpmdBlockingError`) through this
+/// box; consumers must be able to downcast to recover the original typed
+/// error, not just read a flattened display string.
+///
+/// Asserts:
+/// 1. `Error::source()` returns the boxed inner.
+/// 2. The boxed inner downcasts back to its original concrete type
+///    (round-trips the typed identity).
+/// 3. The `BindFailed` display still carries the inner error's message.
+#[test]
+fn bind_failed_preserves_typed_source_via_downcast() {
+    use erly_epmd_blocking::EpmdBlockingError;
+    use erly_node_blocking::NodeError;
+    use std::error::Error as StdError;
+
+    let inner = EpmdBlockingError::Write {
+        source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "epmd write failed"),
+    };
+    let inner_display = inner.to_string();
+
+    let err = NodeError::BindFailed {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        source: Box::new(inner),
+    };
+
+    // `Error::source()` must return a typed source (not None).
+    let source = err.source().expect("BindFailed must have a typed source");
+    assert_eq!(
+        source.to_string(),
+        inner_display,
+        "source chain should preserve the inner EpmdBlockingError display"
+    );
+
+    // The boxed inner must downcast back to its original concrete type.
+    // This is the load-bearing assertion: a stringified inner would fail
+    // here even though the display matches.
+    let downcast = source
+        .downcast_ref::<EpmdBlockingError>()
+        .expect("inner must downcast back to EpmdBlockingError, not a stringified io::Error");
+    assert!(
+        matches!(downcast, EpmdBlockingError::Write { .. }),
+        "downcast must preserve the original variant; got: {downcast:?}"
+    );
+
+    // Display must include the inner message.
+    let display = err.to_string();
+    assert!(
+        display.contains(&inner_display),
+        "BindFailed display must include the inner error message; got: {display}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // DistEvent::Closed routed through route_dist_event (not silently dropped)
 // ---------------------------------------------------------------------------
 

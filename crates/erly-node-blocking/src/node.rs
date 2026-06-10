@@ -348,7 +348,7 @@ impl Node {
                 TlsListener::bind(config.bind, identity, config.cookie.clone(), tls_opts).map_err(
                     |e| NodeError::BindFailed {
                         addr: config.bind,
-                        io: std::io::Error::other(e.to_string()),
+                        source: Box::new(e),
                     },
                 )?;
             let actual_port = listener.local_addr().port();
@@ -359,7 +359,7 @@ impl Node {
             let epmd_reg = erly_epmd_blocking::register(&req, &config.epmd).map_err(|e| {
                 NodeError::BindFailed {
                     addr: config.bind,
-                    io: std::io::Error::other(e.to_string()),
+                    source: Box::new(e),
                 }
             })?;
             Self::from_parts(config, NodeListener::Tls(listener, Some(epmd_reg)))
@@ -396,7 +396,7 @@ impl Node {
                 TlsListener::bind(config.bind, identity, config.cookie.clone(), tls_opts).map_err(
                     |e| NodeError::BindFailed {
                         addr: config.bind,
-                        io: std::io::Error::other(e.to_string()),
+                        source: Box::new(e),
                     },
                 )?;
             // No EPMD registration in the test path.
@@ -4083,7 +4083,10 @@ impl Drop for PendingOutboundGuard<'_> {
 
 fn map_bind_error(e: DistBlockingError) -> NodeError {
     match e {
-        DistBlockingError::Bind { addr, source } => NodeError::BindFailed { addr, io: source },
+        DistBlockingError::Bind { addr, source } => NodeError::BindFailed {
+            addr,
+            source: Box::new(source),
+        },
         other => NodeError::HandshakeFailed { source: other },
     }
 }

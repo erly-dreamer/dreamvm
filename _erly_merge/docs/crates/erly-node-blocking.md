@@ -1035,7 +1035,7 @@ pub enum NetKernelQueryKind {
 }
 
 pub enum NodeError {
-    BindFailed { addr: SocketAddr, io: std::io::Error },
+    BindFailed { addr: SocketAddr, source: Box<dyn Error + Send + Sync + 'static> },
     InvalidConfig { reason: String },
     UnknownPid { pid: Pid },
     PidNotLocal { pid: Pid },
