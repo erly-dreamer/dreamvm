@@ -7,15 +7,14 @@ publish.workspace = true
 description = "Blocking-runtime bridge for erly-global-host-core: re-exports GlobalHost / GlobalHostError for consumers pairing the substrate-generic local global registry with erly-node-blocking."
 
 # Layer 8: depends on erly-global-host-core (layer 8, same-layer DAG per
-# ADR 0009) + erly-node-blocking (layer 7) in tests. All registry logic lives
+# ADR 0009) + erly-node-blocking (layer 7). All registry logic lives
 # in erly-global-host-core (substrate-generic, sans-io); this crate is a thin
-# convenience re-export. Surface declared in
+# convenience re-export and provides a `GlobalHostError` type alias
+# specialised to the blocking node's substrate error. Surface declared in
 # `docs/crates/erly-global-host-blocking.md`.
 
 [dependencies]
 erly-global-host-core = { path = "../erly-global-host-core" }
-
-[dev-dependencies]
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-etf = { path = "../erly-etf" }

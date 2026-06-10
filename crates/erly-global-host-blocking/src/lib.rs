@@ -42,4 +42,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use erly_global_host_core::{GlobalHost, GlobalHostError};
+pub use erly_global_host_core::GlobalHost;
+pub use erly_global_host_core::GlobalHostError as CoreError;
+
+/// `GlobalHostError` specialised to the blocking node's substrate error,
+/// mirroring the tokio sibling's concrete alias so consumers can pattern-
+/// match without naming the substrate error type explicitly.
+pub type GlobalHostError = CoreError<erly_node_blocking::NodeError>;
