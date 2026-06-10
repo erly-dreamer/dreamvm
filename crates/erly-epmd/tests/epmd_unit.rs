@@ -5,8 +5,9 @@
 //! construct byte buffers that match the daemon's emission shapes and assert
 //! structural equality on the parsed values.
 //!
-//! TODO: round-trip property tests (tests/roundtrip.rs) are deferred per the
-//! phase-3 item-3 scope. The oracle test (ADR 0008) is phase-3 item-4.
+//! Round-trip property tests live in `tests/proptest_round_trip.rs`
+//! (512 cases per response type). The OTP-daemon oracle (ADR 0008) lives in
+//! `tests/epmd_oracle.rs`.
 
 use erly_epmd::{
     EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
