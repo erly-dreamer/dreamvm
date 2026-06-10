@@ -56,12 +56,10 @@ References:
 
 - `~/github/erlang/otp/lib/runtime_tools/src/msacc.erl`:
   - `available/0` (line 147): availability probe.
-  - `start/0`, `stop/0`, `reset/0` (lines 161-181):
-    primitives wrapping `erlang:system_flag(microstate_accounting,
-    _)`.
-  - `start/1` (line 188): the `stop, reset, start, sleep,
-    stop` window. Returns `true`. **Blocks remotely for
-    `Tmo` milliseconds.**
+  - `start/1` (lines 188-204): the `stop, reset, start, sleep,
+    stop` window. Wraps `erlang:system_flag(microstate_accounting,
+    _)` with a timeout. Returns `true`. **Blocks remotely
+    for `Tmo` milliseconds.**
   - `stats/0` (line 306): collects the current
     accounting data and tags it `'$type' => msacc_data`.
   - `stats/2` (line 337): pure analysis transformation;

@@ -319,6 +319,27 @@ fn sample_start_badrpc_timeout_surfaces_bad_rpc() {
 }
 
 #[test]
+fn sample_stats_badrpc_surfaces_bad_rpc() {
+    // start/1 succeeds (returns true), then stats/0 returns a badrpc envelope.
+    // Verifies that the badrpc check on the stats leg of sample() fires before
+    // attempting shape-level decoding of the list reply.
+    let start_reply = atom_term("true");
+    let stats_reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![start_reply, stats_reply]);
+    let err = live.sample(Duration::from_millis(1)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccClientError::BadRpc {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected BadRpc on stats leg of sample, got {err:?}"
+    );
+}
+
+#[test]
 fn stats_badrpc_exit_badarg_surfaces_bad_rpc() {
     // msacc:stats/0 crashes with {badarg, [...]} when microstate accounting
     // was disabled at boot (msacc.erl:314-318); rpc:call/4 wraps the EXIT

@@ -189,4 +189,53 @@ mod tests {
         let err = MsaccClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
     }
+
+    // Variant-shape tests: verify error wrapping preserves the typed source
+    // chain (CLAUDE.md pitfall "Stringifying a typed error...").  These
+    // exercise the From impl and BlockingError::from_* constructors for
+    // variants that are hard to trigger through the mock network path.
+
+    #[test]
+    fn spawn_not_negotiated_display_and_source_chain() {
+        use erly_rpc::SpawnNotNegotiated;
+        let err = MsaccClientError::from(SpawnNotNegotiated);
+        // Display mentions the key context.
+        assert!(err.to_string().contains("DFLAG_SPAWN"), "display: {}", err);
+        // Source chain points at the typed inner error.
+        use std::error::Error as _;
+        let src = err
+            .source()
+            .expect("SpawnNotNegotiated should have a source");
+        assert!(src.to_string().contains("DFLAG_SPAWN"), "source: {src}");
+    }
+
+    #[test]
+    fn zero_creation_display_and_source_chain() {
+        use erly_rpc::ZeroCreation;
+        let err = MsaccClientError::ZeroCreation(ZeroCreation);
+        // Display mentions the key context.
+        assert!(err.to_string().contains("zero"), "display: {}", err);
+        // ZeroCreation is wrapped directly (no #[source]), so thiserror does
+        // not expose it via source(). The variant delegates Display to the
+        // inner type, which is the preservation guarantee here.
+        assert!(
+            matches!(err, MsaccClientError::ZeroCreation(_)),
+            "wrong variant"
+        );
+    }
+
+    #[test]
+    fn connect_display_and_source_chain() {
+        use erly_erldist_blocking::DistBlockingError;
+        use std::error::Error as _;
+        // Use the Closed variant -- it is the simplest to construct.
+        let inner = DistBlockingError::Closed;
+        let err = MsaccClientError::Connect(inner);
+        // Display mentions "connect".
+        let msg = err.to_string();
+        assert!(msg.contains("connect"), "display: {msg}");
+        // source() returns the typed DistBlockingError.
+        let src = err.source().expect("Connect should have a source");
+        assert!(src.to_string().contains("closed"), "source: {src}");
+    }
 }
