@@ -222,6 +222,11 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
     /// before the error is returned. If the stop call itself also fails,
     /// the first error is returned.
+    // erly-no-badrpc-check: the leading match dispatches on Result<Term, _>
+    // (transport error vs raw reply Term). The badrpc check on the success
+    // path lives in `extract_count` (called immediately after) and in
+    // `sample_after_start`; no term-level match on `start_reply` happens
+    // here.
     pub async fn sample(
         &self,
         scope: &CprofScope,
