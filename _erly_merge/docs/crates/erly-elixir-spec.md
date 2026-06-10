@@ -192,7 +192,7 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
   type, user type, callback, macrocallback, error paths) against
   hand-constructed `ElixirDbgi` values.
 - **Cross-language differential oracle**
-  (`tests/cross_language_oracle.rs`, 6 tests): ADR 0008 oracle asserting
+  (`tests/cross_language_oracle.rs`, 5 tests): ADR 0008 oracle asserting
   structural equality of Elixir `@spec` and equivalent Erlang `-spec`
   parses -- the strongest validation that the reuse premise holds.
 

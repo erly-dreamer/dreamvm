@@ -25,14 +25,7 @@
 //!
 //! [`parse`] fails loud: an unparseable form returns a typed
 //! [`ElixirSpecError`]. No `any()`/`nil` fabrication occurs; that is the
-//! the "infallible-by-design" brittleness the resilience discipline rejects.
-//!
-//! # Deferred
-//!
-//! - `TypeDecl::params` is populated by walking `{var,...}` occurrences
-//!   in the definition body in first-appearance order; declaration order
-//!   is not preserved because `erly-elixir-dbgi` does not retain the
-//!   type-variable list from the absform.
+//! "infallible-by-design" brittleness the resilience discipline rejects.
 //!
 //! Layer 3 per ADR 0001. Sans-io per ADR 0002. See
 //! `docs/crates/erly-elixir-spec.md` for the full scope, performance
