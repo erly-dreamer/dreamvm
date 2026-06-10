@@ -40,7 +40,7 @@ pub enum CodeClientError {
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
     /// `erly_code::CodeError::BadRpc` and lifted top-level so consumers
-    /// can write uniform retry logic across the `-live` family.
+    /// can write uniform retry logic across the `-blocking` family.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.

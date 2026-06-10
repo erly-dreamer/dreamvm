@@ -183,7 +183,7 @@ impl<A: Adapter> CodeClient<A> {
     /// non-empty in practice -- preloaded modules alone produce dozens of
     /// entries. Order is unspecified.
     ///
-    /// Reference: `lib/kernel/src/code.erl` `code:module_status/1` (bulk form).
+    /// Reference: `lib/kernel/src/code.erl` `code:module_status/0` (bulk form).
     pub fn module_status_all(&mut self) -> Result<Vec<(Atom, ModuleStatus)>, CodeClientError> {
         let reply = self.0.run_rpc(encode_module_status_all_call())?;
         parse_module_status_all_reply(reply).map_err(Into::into)
@@ -194,9 +194,9 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:get_path/0`.
     ///
     /// Returns the code server's current load path -- an ordered list of
-    /// filesystem directories searched for `.beam` files. The list is
-    /// always non-empty (the live BEAM has at least `kernel` and `stdlib`
-    /// paths).
+    /// filesystem directories searched for `.beam` files. Empty in
+    /// principle (the wire allows it); in practice the live BEAM has at
+    /// least `kernel` and `stdlib` paths.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:get_path/0`.
     pub fn get_path(&mut self) -> Result<Vec<String>, CodeClientError> {

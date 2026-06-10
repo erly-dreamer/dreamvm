@@ -16,7 +16,9 @@ A tool builder calls `CodeClient::connect` and gets typed code-server
 information back without hand-assembling RPC envelopes or per-reply term
 decoding. The eight methods cover all eight BIFs in `erly-code`:
 
-Read-only:
+Read-only (remote-state semantics -- these BIFs do not mutate the
+peer's code server; the receiver is `&mut self` because the underlying
+blocking client mutates connection state):
 - `all_loaded()` -- list all loaded modules with source locations.
 - `which(module)` -- locate a module's object code.
 - `module_status(module)` -- check module / on-disk file consistency.
