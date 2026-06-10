@@ -637,17 +637,24 @@ fn error_closed_before_reply() {
     );
 }
 
-/// EOF mid-reply via read-to-EOF: harness sends a too-short reply then
-/// closes. `read_to_eof` returns the partial bytes; the decoder rejects.
-/// This exercises the `Decode` path, not `Closed::MidReply`.
+/// EOF inside the 4-byte EPMD port header: harness sends 3 bytes then closes.
+/// `names()` reads the header via `read_exact_n` and surfaces
+/// `Closed { MidReply }` before the body decode is reached. Mirrors OTP's
+/// `erl_epmd.erl:660-671` behaviour where the header is fetched first and
+/// failures there are independent of the body.
 #[test]
-fn error_eof_mid_reply_decodes_partial_then_fails() {
+fn error_eof_mid_header_on_names() {
     let (addr, _handle) = spawn_epmd_emitter(vec![0x00, 0x00, 0x11]);
     let opts = opts_for(addr);
-    let err = names("127.0.0.1", &opts).expect_err("should get truncated");
+    let err = names("127.0.0.1", &opts).expect_err("should get truncated header");
     assert!(
-        matches!(err, EpmdBlockingError::Decode { .. }),
-        "expected Decode, got: {err}"
+        matches!(
+            err,
+            EpmdBlockingError::Closed {
+                stage: CloseStage::MidReply
+            }
+        ),
+        "expected Closed(MidReply), got: {err}"
     );
 }
 
@@ -1175,6 +1182,72 @@ fn names_epmd_port_mismatch_returns_error() {
         }
         other => panic!("expected EpmdPortMismatch, got: {other}"),
     }
+}
+
+/// On a port mismatch, `names()` must close the socket without reading the
+/// body. This mirrors OTP's `erl_epmd.erl:660-671` shape: read 4 bytes, cross-
+/// check `EpmdPort`, close immediately on mismatch.
+///
+/// The harness writes only the 4-byte header (with a wrong port), then
+/// loops reading from the client until EOF. If the client correctly stops
+/// after the header it will drop the stream and the harness sees EOF
+/// promptly; if it incorrectly tried to read more it would block (and the
+/// test would hang on join).
+#[test]
+fn names_epmd_port_mismatch_closes_without_reading_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    // A port the client cannot possibly have connected to.
+    let wrong_port: u32 = 4369;
+    assert_ne!(
+        addr.port(),
+        wrong_port as u16,
+        "test fixture: random port should not be {wrong_port}"
+    );
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        // Drain the NAMES_REQ frame (2-byte len + payload).
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read req len");
+        let n = u16::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; n];
+        stream.read_exact(&mut payload).expect("read req payload");
+
+        // Write only the 4-byte mismatched port header. NO body.
+        stream
+            .write_all(&wrong_port.to_be_bytes())
+            .expect("write header");
+
+        // Now read from the client. A correct client closes the socket
+        // immediately after seeing the mismatched header, giving us EOF.
+        // If the client incorrectly tries to read more body, the harness's
+        // read will see no data ever and the test will hang.
+        let mut sink = [0u8; 16];
+        match stream.read(&mut sink) {
+            Ok(0) => 0usize,      // client closed promptly: good
+            Ok(k) => k,           // client somehow sent more: report it
+            Err(_) => usize::MAX, // unexpected
+        }
+    });
+
+    let opts = opts_for(addr);
+    let err = names("127.0.0.1", &opts).expect_err("mismatched epmd_port should be rejected");
+    match err {
+        EpmdBlockingError::EpmdPortMismatch { got, expected } => {
+            assert_eq!(got, wrong_port);
+            assert_eq!(expected, addr.port());
+        }
+        other => panic!("expected EpmdPortMismatch, got: {other}"),
+    }
+
+    // The harness's read of the client side must have returned EOF (0
+    // bytes) -- i.e. the client closed before reading any body.
+    let post_header_bytes = handle.join().expect("harness joined");
+    assert_eq!(
+        post_header_bytes, 0,
+        "client should close socket without sending more bytes; harness saw {post_header_bytes}"
+    );
 }
 
 /// A NAMES_RESP whose port header exactly matches the connected port is accepted.

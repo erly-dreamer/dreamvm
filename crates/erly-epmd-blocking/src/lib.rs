@@ -899,19 +899,36 @@ pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, Epmd
     let frame = encode_names();
     write_all(&mut stream, &frame)?;
 
-    let reply = read_to_eof(&mut stream)?;
-    let resp =
-        decode_names_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })?;
-    // Cross-check the EPMD port embedded in the response header against the
-    // port we actually connected to. OTP performs this check in erl_epmd.erl:664-671
-    // (get_epmd_port() comparison) and returns {error, address} on mismatch.
-    if resp.epmd_port != u32::from(options.port) {
+    // Read only the 4-byte EPMD port header first and cross-check it against
+    // the port we actually connected to. OTP does the same in
+    // erl_epmd.erl:660-671 (get_epmd_port() comparison) and closes the socket
+    // immediately on mismatch, never reading the body. Matching that shape
+    // avoids draining a potentially large body from a wrong-instance reply.
+    let header = read_exact_n(&mut stream, 4)?;
+    let epmd_port = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if epmd_port != u32::from(options.port) {
+        // Drop the stream: closes the socket without reading the body.
+        drop(stream);
         return Err(EpmdBlockingError::EpmdPortMismatch {
-            got: resp.epmd_port,
+            got: epmd_port,
             expected: options.port,
         });
     }
-    Ok(resp)
+
+    // Header matches; drain the body and hand the full buffer to the decoder.
+    let body = match read_to_eof(&mut stream) {
+        Ok(body) => body,
+        // An empty NAMES_RESP body (zero registered nodes) is legal: the
+        // daemon closes immediately after the 4-byte header. read_to_eof
+        // returns Closed { BeforeReply } in that case; treat as empty body.
+        Err(EpmdBlockingError::Closed {
+            stage: CloseStage::BeforeReply,
+        }) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut reply = header;
+    reply.extend_from_slice(&body);
+    decode_names_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
 }
 
 /// Send a `KILL_REQ` to the EPMD daemon at `host`.
