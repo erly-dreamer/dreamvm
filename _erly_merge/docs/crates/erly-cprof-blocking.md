@@ -76,10 +76,13 @@ Tool builders reach for this crate when they need:
 
 ## Scope
 
-A single connection type with nine BIF wrappers (four `start/*`
-arities via `CprofScope`, three `analyse/*` arities, one `stop/0`,
-one `restart/0`), a `CprofScope` enum, one `sample` sugar method,
-and a typed error.
+A single connection type with six BIF wrapper methods covering
+nine OTP BIF arities (`start` collapses four `start/*` arities
+into one method via `CprofScope`; `analyse`, `analyse_limit`, and
+`analyse_module` cover the three `analyse/*` arities; `stop` and
+`restart` map onto the single-arity BIFs `stop/0` and `restart/0`),
+a `CprofScope` enum, one `sample` sugar method, and a typed
+error.
 
 ### Crate-wide shape
 
@@ -207,6 +210,7 @@ pub enum CprofClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
+    ZeroCreation(erly_rpc::ZeroCreation),
 }
 ```
 
