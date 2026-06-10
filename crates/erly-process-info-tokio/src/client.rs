@@ -8,7 +8,7 @@ use erly_process_info::{
     encode_processes_call, parse_process_info_reply, parse_processes_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::ProcessInfoTokioClientError;
@@ -78,8 +78,14 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     }
 
     /// Graceful shutdown of the async driver task.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    ///
+    /// Sends a shutdown command to the driver, awaits its exit, and returns a
+    /// [`ShutdownResult`]. Inspect `result.clean` to detect driver-task panics:
+    /// `true` means the driver exited normally; `false` means the underlying
+    /// tokio task panicked (e.g. a bug in the adapter or drive loop). Callers
+    /// who do not care about panics can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     /// Query `erlang:process_info(Pid)` -- the default 17-item set.

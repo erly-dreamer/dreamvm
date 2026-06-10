@@ -71,10 +71,12 @@ pub enum ProcessInfoTokioClientError {
     },
 
     /// Dist channel closed before the reply arrived.
-    #[error("dist channel went down before {call} completed")]
+    #[error("dist channel went down before {call} completed: {reason:?}")]
     NodeDown {
         /// The remote call we were waiting for.
         call: &'static str,
+        /// The resolved OTP nodedown reason.
+        reason: erly_rpc_tokio::ClosedReason,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -103,7 +105,10 @@ where
     fn from(e: DriveError<E>) -> Self {
         match e {
             DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
-            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::NodeDown { label, reason } => Self::NodeDown {
+                call: label,
+                reason,
+            },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
         }
@@ -150,6 +155,7 @@ mod tests {
     fn node_down_displays_call_name() {
         let err = ProcessInfoTokioClientError::NodeDown {
             call: "erlang:processes",
+            reason: ClosedReason::ConnectionClosed,
         };
         assert!(err.to_string().contains("erlang:processes"));
     }

@@ -113,8 +113,10 @@ async fn list_processes_badrpc_surfaces_bad_rpc() {
 /// `NodeDown` variant displays the call name.
 #[tokio::test]
 async fn node_down_error_displays_call_name() {
+    use erly_process_info_tokio::ClosedReason;
     let err = ProcessInfoTokioClientError::NodeDown {
         call: "erlang:processes",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

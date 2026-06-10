@@ -152,7 +152,8 @@ live-client consumers do not need a second dep to name these types.
 - `info`, `info_items`, `list_processes` work end-to-end through the
   async drive loop using `MockAsyncAdapter`.
 - `adapter_send_error_surfaces_as_node_down` confirms that a failing
-  adapter surfaces as `NodeDown` in the async tier (drain-waker path).
+  adapter surfaces as `NodeDown` in the async tier; the underlying
+  drain-waker mechanism is tested in `erly-rpc-tokio`.
 - `BadRpc` detection: `list_processes_badrpc_surfaces_bad_rpc` confirms
   `{badrpc, Reason}` surfaces as `ProcessInfoTokioClientError::BadRpc`.
 - `From<ProcessInfoError>` lifts each codec variant into the matching
