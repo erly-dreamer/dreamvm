@@ -190,6 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn connect_displays_inner_error() {
+        let err = InstrumentClientError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+
+    #[test]
+    fn zero_creation_displays_call_name() {
+        use erly_rpc_blocking::BlockingError;
+        let err = InstrumentClientError::from_zero_creation(erly_rpc::ZeroCreation);
+        let msg = err.to_string();
+        assert!(msg.contains("zero creation"), "{msg}");
+    }
+
+    #[test]
+    fn spawn_not_negotiated_displays_call_name() {
+        let err = InstrumentClientError::SpawnNotNegotiated(SpawnNotNegotiated);
+        let msg = err.to_string();
+        assert!(msg.contains("rpc encode failed"), "{msg}");
+    }
+
+    #[test]
     fn adapter_error_wraps_box() {
         #[derive(Debug)]
         struct MockErr;
