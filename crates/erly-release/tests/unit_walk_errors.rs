@@ -45,6 +45,18 @@ fn minimal_rel_source() -> Vec<u8> {
 // ReleaseError::Gzip
 // ---------------------------------------------------------------------------
 
+/// The non-gzip pass-through path returns `Cow::Borrowed` -- no allocation,
+/// no copy of the caller's bytes.
+#[test]
+fn test_decompress_if_gzip_non_gzip_returns_borrowed() {
+    let bytes: &[u8] = b"this is a plain tar archive, no gzip magic here";
+    let result = decompress_if_gzip(bytes).expect("non-gzip pass-through must succeed");
+    assert!(
+        matches!(result, std::borrow::Cow::Borrowed(_)),
+        "non-gzip input must return Cow::Borrowed (no allocation), got Owned"
+    );
+}
+
 #[test]
 fn test_gzip_invalid_bytes() {
     // Bytes that start with gzip magic but are not valid gzip.

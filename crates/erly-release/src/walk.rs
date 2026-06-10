@@ -49,6 +49,7 @@
 //!
 //! Path traversal (`..` segments or absolute paths) is always rejected.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -63,10 +64,12 @@ use crate::types::{ApplicationDir, Release};
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Decompress gzip bytes into a `Vec<u8>`.
+/// Decompress gzip bytes, or return the input borrowed if it is not gzipped.
 ///
 /// Auto-detects the gzip magic bytes (`\x1f\x8b`) and decompresses if needed.
-/// Returns the input unchanged if it is not gzip-compressed.
+/// The non-gzip path returns `Cow::Borrowed(bytes)` and allocates nothing;
+/// the gzip path returns `Cow::Owned(decompressed)`.  Callers that need an
+/// owned `Vec<u8>` can call `.into_owned()` on the result.
 ///
 /// # Two-step pattern
 ///
@@ -74,16 +77,16 @@ use crate::types::{ApplicationDir, Release};
 /// let decompressed = decompress_if_gzip(raw_bytes)?;
 /// let release = from_tarball_bytes(&decompressed)?;
 /// ```
-pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Vec<u8>, ReleaseError> {
+pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ReleaseError> {
     if bytes.starts_with(b"\x1f\x8b") {
         let mut decoder = GzDecoder::new(bytes);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
             .map_err(|e| ReleaseError::Gzip { source: e })?;
-        Ok(out)
+        Ok(Cow::Owned(out))
     } else {
-        Ok(bytes.to_vec())
+        Ok(Cow::Borrowed(bytes))
     }
 }
 
