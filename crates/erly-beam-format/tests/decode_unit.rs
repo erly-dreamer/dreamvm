@@ -767,6 +767,46 @@ fn parse_compile_info_decodes_etf() {
 }
 
 #[test]
+fn parse_documentation_decodes_etf() {
+    // Docs chunk holds an ETF-encoded EEP 48 docs_v1 record. Build a
+    // minimal but structurally faithful term and assert it round-trips.
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    let docs_v1 = Term::Atom(Atom::from_utf8(b"docs_v1").unwrap());
+    let anno = Term::Tuple(vec![
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Atom(Atom::from_utf8(b"undefined").unwrap()),
+    ]);
+    let beam_lang = Term::Atom(Atom::from_utf8(b"erlang").unwrap());
+    let format = Term::Binary(b"text/markdown".to_vec());
+    let module_doc = Term::Atom(Atom::from_utf8(b"none").unwrap());
+    let metadata = Term::Map(vec![]);
+    let docs = Term::Nil;
+    let docs_term = Term::Tuple(vec![
+        docs_v1, anno, beam_lang, format, module_doc, metadata, docs,
+    ]);
+    let docs_blob = build_etf_blob(&docs_term);
+
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Docs", &docs_blob),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed
+        .documentation()
+        .expect("Docs chunk should be present");
+    let decoded = result.expect("ETF decode should succeed");
+    assert_eq!(decoded, docs_term, "decoded Docs term should round-trip");
+}
+
+#[test]
 fn parse_documentation_absent() {
     // No Docs chunk: documentation() returns None.
     let beam_bytes = minimal_valid_beam();
