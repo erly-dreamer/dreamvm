@@ -105,7 +105,7 @@ impl ExtractCtx {
         self.analyse_with_env(node, &HashMap::new());
     }
 
-    fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &HashMap<&'a str, &'a Cerl>) {
+    fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
         match node {
             // let <Var> = Rhs in Body -- extend the environment and recurse.
             Cerl::Let(CLet {
@@ -114,14 +114,14 @@ impl ExtractCtx {
                 let mut new_env = env.clone();
                 // vars is a list of c_var nodes; arg is the bound value.
                 // Only handle the single-var case (the common form for let
-                // inside supervisor init/1).
+                // inside supervisor init/1). The variable name can be a
+                // user-visible atom (e.g. `ChildSpecs`) or a compiler-
+                // generated numeric id (e.g. `_2` -- `VarName::Integer(2)`);
+                // both are bindable.
                 if vars.len() == 1
-                    && let Cerl::Var(CVar {
-                        name: VarName::Atom(var_name),
-                        ..
-                    }) = &vars[0]
+                    && let Cerl::Var(CVar { name, .. }) = &vars[0]
                 {
-                    new_env.insert(var_name.as_str(), arg.as_ref());
+                    new_env.insert(name, arg.as_ref());
                 }
                 self.analyse_with_env(body, &new_env);
             }
@@ -175,7 +175,7 @@ impl ExtractCtx {
                             return;
                         }
                         self.found_sup_shape = true;
-                        self.extract_child_list(child_list_node);
+                        self.extract_child_list(child_list_node, env);
                     }
                     _ => {
                         // Not a supervisor shape (e.g. gen_server {ok, State}).
@@ -241,7 +241,7 @@ impl ExtractCtx {
     ///   literal siblings, mark Partial for any non-literal element, continue.
     /// - Anything else: the list is entirely non-literal (helper call, variable).
     ///   Mark Partial and keep the already-extracted specs from other branches.
-    fn extract_child_list(&mut self, node: &Cerl) {
+    fn extract_child_list<'a>(&mut self, node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
         match node {
             // A c_literal carrying the full child list -- all elements were
             // literal, so the compiler folded them to a single Term::List.
@@ -252,7 +252,7 @@ impl ExtractCtx {
             // extracting literal siblings; non-literal elements mark Partial but
             // do NOT discard the siblings that are extractable.
             Cerl::Cons(_) => {
-                self.extract_cons_spine(node);
+                self.extract_cons_spine(node, env);
             }
             // A non-literal non-list node: helper call, unresolved variable, etc.
             _ => {
@@ -271,12 +271,16 @@ impl ExtractCtx {
     ///
     /// Sibling elements continue to be processed regardless -- a single dynamic
     /// element does not suppress the literal neighbours.
-    fn extract_cons_spine(&mut self, mut node: &Cerl) {
+    fn extract_cons_spine<'a>(&mut self, mut node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
         loop {
             match node {
                 Cerl::Cons(cons) => {
-                    // Try to extract one spec from the head element.
-                    match self.extract_one_spec_from_cerl(&cons.hd) {
+                    // The compiler SSA-names any non-literal compound (a Cerl::Map,
+                    // a Cerl::Tuple, etc.) via a `c_let` wrapper, so the head is
+                    // typically a `Cerl::Var` pointing into the let-binding env.
+                    // Resolve the head through env before classifying it.
+                    let hd = resolve(env, &cons.hd);
+                    match self.extract_one_spec_from_cerl(hd, env) {
                         Some(spec) => self.specs.push(spec),
                         None => {
                             self.mark_partial(
@@ -284,7 +288,10 @@ impl ExtractCtx {
                             );
                         }
                     }
-                    node = &cons.tl;
+                    // Resolve the tail too: an SSA'd cons-spine tail also goes
+                    // through a let-binding (rare but possible when the tail
+                    // itself is a compound value).
+                    node = resolve(env, &cons.tl);
                 }
                 // Proper list ends with a literal nil.
                 Cerl::Literal(CLiteral { val: Term::Nil, .. }) => break,
@@ -293,7 +300,7 @@ impl ExtractCtx {
                     val: Term::List { .. },
                     ..
                 }) => {
-                    self.extract_child_list(node);
+                    self.extract_child_list(node, env);
                     break;
                 }
                 // Improper or non-nil tail: mark partial and stop.
@@ -317,15 +324,23 @@ impl ExtractCtx {
     ///   each element that is a literal yields `Known`, else `Unknown`.
     ///
     /// Returns `None` for any other shape (variable, call, unrecognised node).
-    fn extract_one_spec_from_cerl(&self, node: &Cerl) -> Option<ChildSpec> {
+    fn extract_one_spec_from_cerl<'a>(
+        &self,
+        node: &'a Cerl,
+        env: &HashMap<&'a VarName, &'a Cerl>,
+    ) -> Option<ChildSpec> {
+        // Belt-and-suspenders: resolve the incoming node through env so the
+        // function is correct for any caller, including a constructed-Cerl
+        // unit test that passes a `Cerl::Var` directly.
+        let node = resolve(env, node);
         match node {
             // Fully-literal: delegate to the existing term-level extractor.
             Cerl::Literal(CLiteral { val, .. }) => self.extract_one_child(val).ok(),
             // Partially-literal map: extract per-pair, Unknown for non-literal values.
-            Cerl::Map(CMap { es, .. }) => Some(self.extract_partial_map_cerl(es)),
+            Cerl::Map(CMap { es, .. }) => Some(self.extract_partial_map_cerl(es, env)),
             // Partially-literal 6-tuple: extract per-element.
             Cerl::Tuple(CTuple { es, .. }) if es.len() == 6 => {
-                Some(self.extract_partial_tuple_cerl(es))
+                Some(self.extract_partial_tuple_cerl(es, env))
             }
             // Variable, call, or other non-spec node.
             _ => None,
@@ -338,19 +353,28 @@ impl ExtractCtx {
     /// for field extraction; otherwise the field is `Resolved::Unknown`.
     /// Missing optional keys still get OTP defaults (same as the fully-literal
     /// map path).
-    fn extract_partial_map_cerl(&self, pairs: &[Cerl]) -> ChildSpec {
-        // Build a key->Option<&Term> map from the cerl pairs.
+    fn extract_partial_map_cerl<'a>(
+        &self,
+        pairs: &'a [Cerl],
+        env: &HashMap<&'a VarName, &'a Cerl>,
+    ) -> ChildSpec {
+        // Build a key->Option<&Term> map from the cerl pairs. Keys and values
+        // each get env-resolved: a `Cerl::Var` bound to a literal atom key
+        // (or literal value) yields Known; a Var bound to a non-literal (a
+        // call, an unresolved Var) yields Unknown for that field.
         let mut map: std::collections::HashMap<&str, Option<&Term>> =
             std::collections::HashMap::new();
         for pair in pairs {
             if let Cerl::MapPair(CMapPair { key, val, .. }) = pair {
-                // Key must be a literal atom.
+                // Key must be a literal atom (possibly via env).
+                let key_node = resolve(env, key.as_ref());
                 if let Cerl::Literal(CLiteral {
                     val: Term::Atom(key_atom),
                     ..
-                }) = key.as_ref()
+                }) = key_node
                 {
-                    let val_term = match val.as_ref() {
+                    let val_node = resolve(env, val.as_ref());
+                    let val_term = match val_node {
                         Cerl::Literal(CLiteral { val: t, .. }) => Some(t),
                         _ => None,
                     };
@@ -426,13 +450,20 @@ impl ExtractCtx {
     /// Fields are positional: `{Id, Start, Restart, Shutdown, Type, Modules}`.
     /// Each element that is a `Cerl::Literal` contributes `Known(value)`;
     /// a non-literal element contributes `Unknown`.
-    fn extract_partial_tuple_cerl(&self, es: &[Cerl]) -> ChildSpec {
-        fn term_of(node: &Cerl) -> Option<&Term> {
-            match node {
+    fn extract_partial_tuple_cerl<'a>(
+        &self,
+        es: &'a [Cerl],
+        env: &HashMap<&'a VarName, &'a Cerl>,
+    ) -> ChildSpec {
+        // Each element gets env-resolved first; a `Cerl::Var` bound to a
+        // literal in the let-chain becomes Known, a Var bound to a Call
+        // (or unresolved) stays Unknown.
+        let term_of = |node: &'a Cerl| -> Option<&'a Term> {
+            match resolve(env, node) {
                 Cerl::Literal(CLiteral { val, .. }) => Some(val),
                 _ => None,
             }
-        }
+        };
 
         let id = match term_of(&es[0]) {
             Some(t) => Resolved::Known(t.clone()),
@@ -750,21 +781,19 @@ fn count_term_list_spine(term: &Term) -> Option<usize> {
 /// Resolve a `c_var` through the let-binding environment.
 ///
 /// Returns the bound cerl node if the variable has a binding; returns the
-/// node itself otherwise (including for non-Var nodes).
-fn resolve<'a>(env: &HashMap<&str, &'a Cerl>, node: &'a Cerl) -> &'a Cerl {
-    match node {
-        Cerl::Var(CVar {
-            name: VarName::Atom(var_name),
-            ..
-        }) => {
-            if let Some(&bound) = env.get(var_name.as_str()) {
-                bound
-            } else {
-                node
-            }
-        }
-        _ => node,
+/// node itself otherwise (including for non-Var nodes). Keying on
+/// `&VarName` covers both user-visible atom names (`ChildSpecs`,
+/// `SupFlags`) and compiler-generated numeric ids (`_2` arrives as
+/// `VarName::Integer(2)`); the OTP compiler SSA-names any non-literal
+/// compound expression via a `c_let` wrapper using a numeric id, so the
+/// integer-named case is the common one in supervisor `init/1` bodies.
+fn resolve<'a>(env: &HashMap<&VarName, &'a Cerl>, node: &'a Cerl) -> &'a Cerl {
+    if let Cerl::Var(CVar { name, .. }) = node
+        && let Some(&bound) = env.get(name)
+    {
+        return bound;
     }
+    node
 }
 
 /// True when the clause body is a `primop 'match_fail'(...)`.
@@ -914,5 +943,157 @@ mod tests {
             digits: vec![0xff; 9],
         });
         assert_eq!(extract_shutdown(&bi), Resolved::Unknown);
+    }
+
+    // -----------------------------------------------------------------------
+    // Env-threading regression test
+    // -----------------------------------------------------------------------
+    //
+    // The OTP compiler SSA-names any non-literal compound expression in
+    // `init/1`'s child list via a `c_let` wrapper, so the cons-spine head is
+    // typically a `Cerl::Var`. Without env-resolving the head before
+    // matching, the partial-extraction arms in `extract_one_spec_from_cerl`
+    // (`Cerl::Map`, `Cerl::Tuple(6)`) are unreachable. This test builds the
+    // SSA-shape directly and asserts the partial-map path returns Some.
+
+    fn lit_atom(s: &str) -> Cerl {
+        Cerl::Literal(CLiteral {
+            anno: Vec::new(),
+            val: Term::Atom(Atom::known(s)),
+        })
+    }
+
+    fn lit_term(t: Term) -> Cerl {
+        Cerl::Literal(CLiteral {
+            anno: Vec::new(),
+            val: t,
+        })
+    }
+
+    fn map_pair(key: Cerl, val: Cerl) -> Cerl {
+        Cerl::MapPair(CMapPair {
+            anno: Vec::new(),
+            op: Box::new(lit_atom("assoc")),
+            key: Box::new(key),
+            val: Box::new(val),
+        })
+    }
+
+    fn ssa_var(name: &str) -> Cerl {
+        Cerl::Var(CVar {
+            anno: Vec::new(),
+            name: VarName::Atom(Atom::known(name)),
+        })
+    }
+
+    #[test]
+    fn extract_one_spec_resolves_var_to_partial_map() {
+        // Build the compiler's SSA shape: a `Cerl::Var` bound (via env) to a
+        // `Cerl::Map` whose `shutdown` value is non-literal (another Var,
+        // unresolved). Expected: Some(ChildSpec) with `shutdown = Unknown`,
+        // other fields Known from their literal pairs.
+        let map_node = Cerl::Map(CMap {
+            anno: Vec::new(),
+            arg: Box::new(lit_term(Term::Map(Vec::new()))),
+            es: vec![
+                map_pair(lit_atom("id"), lit_atom("my_worker")),
+                map_pair(
+                    lit_atom("start"),
+                    lit_term(Term::Tuple(vec![
+                        Term::Atom(Atom::known("my_worker")),
+                        Term::Atom(Atom::known("start_link")),
+                        Term::Nil,
+                    ])),
+                ),
+                // Non-literal value: an unresolved variable. Must yield
+                // `shutdown = Unknown`, NOT cause the whole extraction to
+                // bail out.
+                map_pair(lit_atom("shutdown"), ssa_var("DynShutdown")),
+            ],
+            is_pat: false,
+        });
+
+        let spec_map_name = VarName::Atom(Atom::known("SpecMap"));
+        let head = Cerl::Var(CVar {
+            anno: Vec::new(),
+            name: spec_map_name.clone(),
+        });
+        let mut env: HashMap<&VarName, &Cerl> = HashMap::new();
+        env.insert(&spec_map_name, &map_node);
+
+        let ctx = ExtractCtx::default();
+        let spec = ctx
+            .extract_one_spec_from_cerl(&head, &env)
+            .expect("env-resolve should reach Cerl::Map arm and yield Some");
+
+        assert_eq!(
+            spec.id,
+            Resolved::Known(Term::Atom(Atom::known("my_worker")))
+        );
+        assert!(matches!(spec.start, Resolved::Known(_)));
+        assert_eq!(spec.shutdown, Resolved::Unknown);
+    }
+
+    #[test]
+    fn extract_one_spec_resolves_var_to_partial_tuple() {
+        // Same shape but for the 6-tuple form. `Id` element is a Var bound
+        // (via env) to a literal atom; `Shutdown` is an unresolved Var.
+        let id_term = lit_atom("worker_x");
+        let tuple_node = Cerl::Tuple(CTuple {
+            anno: Vec::new(),
+            es: vec![
+                ssa_var("Id"),
+                lit_term(Term::Tuple(vec![
+                    Term::Atom(Atom::known("my_worker")),
+                    Term::Atom(Atom::known("start_link")),
+                    Term::Nil,
+                ])),
+                lit_atom("permanent"),
+                ssa_var("DynShutdown"),
+                lit_atom("worker"),
+                lit_term(Term::List {
+                    elements: vec![Term::Atom(Atom::known("my_worker"))],
+                    tail: Box::new(Term::Nil),
+                }),
+            ],
+        });
+
+        let spec_tuple_name = VarName::Atom(Atom::known("SpecTuple"));
+        let id_name = VarName::Atom(Atom::known("Id"));
+        let head = Cerl::Var(CVar {
+            anno: Vec::new(),
+            name: spec_tuple_name.clone(),
+        });
+        let mut env: HashMap<&VarName, &Cerl> = HashMap::new();
+        env.insert(&spec_tuple_name, &tuple_node);
+        env.insert(&id_name, &id_term);
+
+        let ctx = ExtractCtx::default();
+        let spec = ctx
+            .extract_one_spec_from_cerl(&head, &env)
+            .expect("env-resolve should reach Cerl::Tuple(6) arm and yield Some");
+
+        // Id resolved through nested env.
+        assert_eq!(
+            spec.id,
+            Resolved::Known(Term::Atom(Atom::known("worker_x")))
+        );
+        // Shutdown unresolved.
+        assert_eq!(spec.shutdown, Resolved::Unknown);
+        // Other literals come through.
+        assert_eq!(spec.restart, Resolved::Known(RestartType::Permanent));
+        assert_eq!(spec.child_type, Resolved::Known(ChildType::Worker));
+    }
+
+    #[test]
+    fn extract_one_spec_var_with_empty_env_returns_none() {
+        // Without an env binding, the head Var is unresolvable -- the function
+        // returns None and the caller marks Partial. This is the
+        // pre-env-threading behaviour; it must still hold for unresolvable
+        // vars.
+        let head = ssa_var("Unbound");
+        let env: HashMap<&VarName, &Cerl> = HashMap::new();
+        let ctx = ExtractCtx::default();
+        assert!(ctx.extract_one_spec_from_cerl(&head, &env).is_none());
     }
 }

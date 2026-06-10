@@ -356,6 +356,86 @@ fn sup_seq_body_worker_a_fields() {
 }
 
 // ---------------------------------------------------------------------------
+// sup_partial_map_cerl: partial-Cerl Map arm (head resolved via let-env)
+// ---------------------------------------------------------------------------
+//
+// A non-literal value (the `Shutdown` parameter) forces the spec map into a
+// `Cerl::Map` node; the OTP compiler SSA-names the map via a `c_let`
+// wrapper, so the cons-spine head is a `Cerl::Var` bound to the
+// `Cerl::Map`. The extractor must env-resolve the head before matching to
+// reach the partial-Cerl::Map arm and produce a ChildSpec with the literal
+// fields Known and `shutdown=Unknown`.
+
+#[test]
+fn sup_partial_map_cerl_finds_one_partial_child() {
+    let Some(module) = load_module("sup_partial_map_cerl") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        1,
+        "expected 1 partial child from the Cerl::Map arm, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    // The spec itself resolves; completeness stays Complete (the child list
+    // is fully reachable; only one of its fields is Unknown).
+    let child = &specs.children[0];
+    assert_eq!(
+        child.id,
+        Resolved::Known(Term::Atom(Atom::known("my_worker")))
+    );
+    assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+    // Shutdown is the dynamic parameter -> Unknown.
+    assert_eq!(child.shutdown, Resolved::Unknown);
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        child.modules,
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sup_partial_tuple_cerl: partial-Cerl Tuple(6) arm with element env-resolve
+// ---------------------------------------------------------------------------
+//
+// The `Id` parameter forces the 6-tuple into a `Cerl::Tuple` node. The
+// cons-spine head is the tuple itself (not always SSA'd via a separate
+// let), and the first element is a `Cerl::Var` (`Id`) that must be
+// env-resolved at the element level inside `extract_partial_tuple_cerl`.
+
+#[test]
+fn sup_partial_tuple_cerl_finds_one_partial_child() {
+    let Some(module) = load_module("sup_partial_tuple_cerl") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        1,
+        "expected 1 partial child from the Cerl::Tuple(6) arm, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    let child = &specs.children[0];
+    // Id is the dynamic parameter -> Unknown.
+    assert_eq!(child.id, Resolved::Unknown);
+    // Literal positional fields come through Known.
+    assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        child.modules,
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Coverage gate: every supervisor fixture loads and extracts without panic
 // ---------------------------------------------------------------------------
 
@@ -369,6 +449,8 @@ fn all_supervisor_fixtures_load_without_panic() {
         "sup_supervisor_child",
         "sup_mixed_literal_dynamic",
         "sup_seq_body",
+        "sup_partial_map_cerl",
+        "sup_partial_tuple_cerl",
     ] {
         let Some(module) = load_module(name) else {
             continue;
