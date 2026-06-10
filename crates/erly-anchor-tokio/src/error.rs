@@ -203,6 +203,16 @@ impl From<SpawnNotNegotiated> for AnchorTokioClientError {
 ///
 /// Used inside the async client methods which call blocking codec/decoding
 /// helpers and need to project their errors into the tokio error space.
+///
+/// `AnchorError::Rpc(_)`, `AnchorError::Timeout`, and `AnchorError::Adapter(_)`
+/// are not produced by the shared decoders (`erly_anchor::_decoding::*`), which
+/// are pure term parsers; those variants only arise in the blocking
+/// `Anchor`'s `drive_pending` (see `erly_anchor::anchor::drive_pending`). The
+/// tokio client never calls `drive_pending` -- it uses
+/// `AsyncClient::run_rpc_with_timeout` and the [`DriveError`] -> tokio-error
+/// path -- so those arms are unreachable here. They are folded into the
+/// catch-all `unreachable!` rather than enumerated to keep the match focused
+/// on what the decoders actually emit.
 pub(crate) fn from_blocking<E>(e: AnchorError<E>) -> AnchorTokioClientError
 where
     E: StdError + Send + Sync + 'static,
@@ -210,12 +220,6 @@ where
     match e {
         AnchorError::Companion(c) => AnchorTokioClientError::Companion(c),
         AnchorError::BadRpc { call, reason } => AnchorTokioClientError::BadRpc { call, reason },
-        AnchorError::Rpc(status) => AnchorTokioClientError::NodeDown {
-            call: "rpc",
-            status: Box::new(status),
-        },
-        AnchorError::Timeout { call } => AnchorTokioClientError::RpcTimeout { call },
-        AnchorError::Adapter(e) => AnchorTokioClientError::Adapter(Box::new(e)),
         AnchorError::SpawnNotNegotiated(e) => AnchorTokioClientError::SpawnNotNegotiated(e),
         AnchorError::UnexpectedReply { context, term } => {
             AnchorTokioClientError::UnexpectedReply { context, term }
@@ -233,6 +237,17 @@ where
             provided,
             minimum,
         },
+        // The decoders in `erly_anchor::_decoding::*` are pure term parsers and
+        // never produce these variants; they only arise in blocking-only
+        // drive paths the tokio client does not exercise. If one ever reaches
+        // here, the shared decoder's contract has changed and the projection
+        // needs to be revisited.
+        AnchorError::Rpc(_) | AnchorError::Timeout { .. } | AnchorError::Adapter(_) => {
+            unreachable!(
+                "blocking-only AnchorError variant surfaced from a shared \
+                 decoder; tokio client never calls drive_pending"
+            )
+        }
     }
 }
 

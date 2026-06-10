@@ -256,14 +256,14 @@ async fn install_node_down_pre_install_surfaces_error() {
         .await
         .expect_err("expected error");
 
-    // Failing adapter -> Adapter error from DriveError, which converts to
-    // AnchorTokioClientError::Adapter.
+    // `failing()` adapter -> every `send` returns `MockAsyncError`. The async
+    // drive loop converts adapter send errors to `Closed` and drains pending
+    // wakers with `Status::Unknown`, surfacing as `NodeDown` (not `Adapter`).
+    // The lifecycle test `install_adapter_error_surfaces_as_node_down_not_adapter`
+    // documents this unification in the async tier.
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Adapter(_) | AnchorTokioClientError::NodeDown { .. }
-        ),
-        "expected Adapter or NodeDown error, got {err:?}"
+        matches!(err, AnchorTokioClientError::NodeDown { .. }),
+        "expected NodeDown (drive loop converts adapter send errors to Closed), got {err:?}"
     );
 }
 

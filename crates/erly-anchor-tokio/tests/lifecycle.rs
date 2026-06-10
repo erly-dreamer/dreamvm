@@ -136,6 +136,60 @@ async fn install_sends_five_rpcs_when_companion_not_loaded() {
     assert_eq!(mfs[4], ("erly_companion".into(), "install_anchor".into()));
 }
 
+/// Post-load re-probe still returns `{badrpc, undef}`: surfaces as
+/// `CompanionVsnMismatch { peer_vsn: 0 }`.
+///
+/// Scenario: the initial version probe says "not loaded", the bundled
+/// companion .beam is sent via `code:load_binary` (which succeeds), but the
+/// follow-up version probe ALSO comes back as `{badrpc, {'EXIT', {undef, _}}}`.
+/// The async client treats the second `NotLoaded` outcome as a version
+/// mismatch with `peer_vsn == 0` (rather than retrying the load) -- mirrors
+/// the blocking sibling's behaviour.
+#[tokio::test]
+async fn install_post_load_reprobe_undef_surfaces_vsn_mismatch_zero() {
+    let pid = make_pid();
+    let replies = vec![
+        charlist("27"),                                                      // otp_release
+        badrpc_undef(), // initial version probe
+        Term::Tuple(vec![atom_term("module"), atom_term("erly_companion")]), // load_binary
+        badrpc_undef(), // post-load re-probe
+        // install_anchor reply is intentionally absent: the re-probe should
+        // short-circuit before install_anchor is sent.
+        ok_reply(Term::Pid(pid)),
+    ];
+    let (mut client, sent) = build_with_replies(replies);
+    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
+
+    let err = client
+        .install(local_node, vec![], TIMEOUT)
+        .await
+        .expect_err("expected CompanionVsnMismatch");
+
+    assert!(
+        matches!(
+            err,
+            AnchorTokioClientError::Companion(
+                erly_anchor_tokio::CompanionError::CompanionVsnMismatch { peer_vsn: 0, .. }
+            )
+        ),
+        "expected CompanionVsnMismatch {{ peer_vsn: 0 }}, got {err:?}"
+    );
+
+    // Only 4 RPCs: system_info + version probe + load_binary + re-probe.
+    // install_anchor must NOT have been sent.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        4,
+        "install_anchor should not be sent when re-probe still says undef"
+    );
+    let mfs: Vec<_> = messages.iter().map(extract_call_mf).collect();
+    assert_eq!(mfs[0], ("erlang".into(), "system_info".into()));
+    assert_eq!(mfs[1], ("erly_companion".into(), "version".into()));
+    assert_eq!(mfs[2], ("code".into(), "load_binary".into()));
+    assert_eq!(mfs[3], ("erly_companion".into(), "version".into()));
+}
+
 /// "companion already loaded" branch: install skips load_binary (3 RPCs).
 #[tokio::test]
 async fn install_skips_load_when_companion_already_loaded() {
