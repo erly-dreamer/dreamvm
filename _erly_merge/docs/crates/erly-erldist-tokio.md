@@ -312,13 +312,16 @@ nothing to cover here that isn't already covered there.
 
 ## Performance budget
 
-- Connect latency dominated by TCP + handshake; <100ms on
-  loopback typical.
-- Per-`send` latency: tokio-write-vectored + small framing
-  overhead.
-- Per-`poll` event throughput: limited by codec decode speed,
-  not by the async layer.
-- Idle: zero CPU (parked at `tcp_stream.readable().await`).
+- Workload: async TCP + dist handshake for connection setup;
+  steady-state send/poll message throughput per connected peer.
+- Budget: connect latency dominated by TCP round-trips and handshake
+  (not by this adapter); the async layer adds negligible overhead
+  over the raw socket. Idle: zero CPU (parked at the read future).
+- Benchmarks: deferred per ADR 0015. No benchmark has been earned
+  yet: the crate ships as a foundational async I/O wrapper with no
+  performance-sensitive consumer workloads identified. Trigger:
+  a consumer reports that handshake latency or post-handshake
+  message throughput is a measurable bottleneck in a real workload.
 
 ## Runtime stance
 
