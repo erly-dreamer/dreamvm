@@ -15,7 +15,7 @@
 // `get_state` is the most complex: it returns a four-key map when started,
 // or `#{started => no}` when distribution is off. Both paths are covered.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
     AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
     parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
@@ -76,29 +76,35 @@ fn arb_net_ticktime() -> impl Strategy<Value = NetTicktime> {
     ]
 }
 
+/// Encode a non-negative `u64` as the narrowest ETF integer term that
+/// holds it. Proptest's shrinker can produce values above the generator's
+/// declared upper bound, so this must cover the full `u64` range -- not
+/// just the generator's nominal `i32::MAX` ceiling.
+fn u64_to_term(n: u64) -> Term {
+    if n <= 255 {
+        Term::SmallInteger(n as u8)
+    } else if n <= i32::MAX as u64 {
+        Term::Integer(n as i32)
+    } else {
+        let mut digits = n.to_le_bytes().to_vec();
+        while digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        })
+    }
+}
+
 /// Build the Term OTP emits for `get_net_ticktime/0`.
 fn build_net_ticktime_term(tt: &NetTicktime) -> Term {
     match tt {
-        NetTicktime::Seconds(n) => {
-            if *n <= 255 {
-                Term::SmallInteger(*n as u8)
-            } else if *n <= i32::MAX as u64 {
-                Term::Integer(*n as i32)
-            } else {
-                unreachable!("generator caps at u32::MAX which fits in Integer");
-            }
-        }
-        NetTicktime::ChangingTo(n) => {
-            let seconds = if *n <= 255 {
-                Term::SmallInteger(*n as u8)
-            } else if *n <= i32::MAX as u64 {
-                Term::Integer(*n as i32)
-            } else {
-                unreachable!("generator caps at u32::MAX");
-            };
-            let tag = Term::Atom(Atom::from_utf8(b"ongoing_change_to").expect("atom"));
-            Term::Tuple(vec![tag, seconds])
-        }
+        NetTicktime::Seconds(n) => u64_to_term(*n),
+        NetTicktime::ChangingTo(n) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"ongoing_change_to").expect("atom")),
+            u64_to_term(*n),
+        ]),
         NetTicktime::Ignored => Term::Atom(Atom::from_utf8(b"ignored").expect("atom")),
     }
 }
