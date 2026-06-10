@@ -2054,3 +2054,54 @@ internal `Mutex<Inner<A>>`) the pattern differs because the cluster
 codec returns triples that don't fit `AsyncClient`'s `RpcEnvelope`
 shape; the four capability-tokio crates are the home of the mpsc
 pattern.
+
+## Why does `Node` have both `exit` and `exit_self`?
+
+`Node::exit(to, reason)` models the regular OTP exit-signal-send
+path: the substrate sends an exit signal to the target. A non-
+trapping receiver with `reason == normal` silently ignores the
+signal (`erts/emulator/beam/erl_proc_sig_queue.c:4758-4763`).
+This is the default semantics for every exit signal arising from
+`exit/2` between distinct processes, `exit/1`'s implicit-self
+case, link-broken propagation, monitor-down translation, etc.
+
+`Node::exit_self(self_pid, reason)` models OTP's `exit/2` BIF
+self-suicide edge case: a process calling
+`exit(self(), Reason)` while NOT trapping exits. Per the
+"very old and *very strange* behaviour" comment in OTP at
+`bif.c:1748-1763`:
+
+```c
+int exit2_suicide = (exit2
+                     && c_p->common.id == id
+                     && (reason == am_kill
+                         || !(c_p->flags & F_TRAP_EXIT)));
+erts_proc_sig_send_exit(&c_p->common, c_p->common.id, id,
+                        reason, NIL, exit2_suicide, prio);
+```
+
+When the `exit2_suicide` clause fires, OTP sets the per-signal
+`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag
+(`erl_proc_sig_queue.c:1808-1810`), and the receiver's normal-
+ignore arm checks it: `if reason == normal && !(flags &
+NORMAL_KILLS) -> ignore`. The flag means the caller is
+*explicitly* asking to die with reason `normal`, so the receiver
+honours that.
+
+erly mirrors this distinction at the substrate seam:
+- `Node::exit` -> internal `dispatch_exit_to_local(..,
+  force_kill_on_normal: false)`. The non-trapping normal arm
+  ignores.
+- `Node::exit_self` -> internal `dispatch_exit_to_local(..,
+  force_kill_on_normal: true)`. The non-trapping normal arm
+  terminates.
+
+The trap-exit arm runs BEFORE the normal-ignore arm in both OTP
+and erly, so a trapping process always receives `{'EXIT', From,
+normal}` regardless of which entry point was used. The
+`exit_self` distinction matters only for non-trapping local pids
+receiving `normal` reason.
+
+This is per-exit-signal, not per-link. The flag does NOT model
+`link/2 {priority, low}` or similar link-establishment options;
+those are a separate (currently unmodeled) OTP feature.
