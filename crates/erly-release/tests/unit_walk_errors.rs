@@ -68,6 +68,47 @@ fn test_gzip_invalid_bytes() {
     );
 }
 
+/// A gzip stream truncated mid-body surfaces as `Gzip` carrying an
+/// `io::Error` with kind `UnexpectedEof` -- callers can distinguish
+/// "truncated download" from "malformed header" by inspecting the kind.
+#[test]
+fn test_gzip_truncated_stream_yields_unexpected_eof() {
+    // Valid-looking gzip header (magic + deflate method + no flags +
+    // zero mtime + zero xfl + unknown os) followed by two body bytes
+    // that are not a complete deflate stream.
+    let truncated = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x01\x02";
+    let err = decompress_if_gzip(truncated).unwrap_err();
+    let source = match &err {
+        ReleaseError::Gzip { source } => source,
+        other => panic!("expected Gzip, got {other}"),
+    };
+    assert_eq!(
+        source.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "truncated gzip stream must surface as UnexpectedEof; got {:?}",
+        source.kind()
+    );
+}
+
+/// Just the gzip magic bytes with no header bytes following also surfaces
+/// as `Gzip` / `UnexpectedEof`.  `flate2` returns `UnexpectedEof` while
+/// still reading the fixed-size gzip header (method, flags, mtime, xfl, os).
+#[test]
+fn test_gzip_empty_after_magic() {
+    let magic_only = b"\x1f\x8b";
+    let err = decompress_if_gzip(magic_only).unwrap_err();
+    let source = match &err {
+        ReleaseError::Gzip { source } => source,
+        other => panic!("expected Gzip, got {other}"),
+    };
+    assert_eq!(
+        source.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "magic-only input must surface as UnexpectedEof; got {:?}",
+        source.kind()
+    );
+}
+
 /// The `Gzip` variant preserves the typed `io::Error` source so consumers
 /// can inspect the kind without string-matching.
 #[test]

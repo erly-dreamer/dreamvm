@@ -212,10 +212,15 @@ entry point for BEAM-chunk analysis; `BeamError` is its error type.
 
 ```text
 pub enum ReleaseError {
-    /// Gzip header / decode failed.
-    Gzip { detail: String },
-    /// Tar archive walking failed.
-    Tar { detail: String },
+    /// Gzip header / decode failed. The typed io::Error source is
+    /// preserved so callers can inspect the kind (e.g. UnexpectedEof
+    /// for a truncated stream vs InvalidData for a malformed header)
+    /// without string-matching the message.
+    Gzip { source: io::Error },
+    /// Tar archive walking failed. The typed io::Error source is
+    /// preserved (the tar crate wraps its internal TarError into an
+    /// io::Error before returning, keeping the kind intact).
+    Tar { source: io::Error },
     /// The tarball did not contain `releases/<Vsn>/<Name>.rel`,
     /// or contained more than one such file.
     RelFileMissing,
@@ -257,10 +262,14 @@ pub enum ReleaseError {
 }
 ```
 
-`Gzip` and `Tar` errors carry the underlying library's message
-in a `String` rather than re-wrapping the foreign error type;
-callers that want to pattern-match get the role + path from
-sibling variants, and the message is for human diagnosis.
+`Gzip` and `Tar` preserve the typed `io::Error` source rather
+than stringifying it.  Callers inspecting the source chain (via
+`std::error::Error::source` or `#[source]` from `thiserror`) can
+downcast to `io::Error` and read `kind()` to distinguish
+truncated streams (`UnexpectedEof`) from malformed headers
+(`InvalidData`) without string-matching the formatted message.
+This matches the resilience discipline (typed source preserved
+across error wrapping; never collapsed to a `String`).
 
 `PathTraversal` is the one security-adjacent check the trust
 model justifies: even though we never write to disk, a
