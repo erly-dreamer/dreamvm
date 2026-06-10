@@ -112,7 +112,7 @@ No conversion to `SystemTime` is attempted (calendar-to-unix-epoch
 conversion requires a timezone, which we do not assume; posix-to-SystemTime
 is a one-liner for callers who want it).
 
-`FileInfo` fields (14 total, mirroring `#file_info{}`):
+`FileInfo` fields (13, mirroring the 13 data fields in OTP's `#file_info{}` record -- the `file_info` tag atom is wire-format only):
 - `size: u64` -- file size in bytes.
 - `file_type: FileType` -- see `FileType` enum.
 - `access: Access` -- see `Access` enum.
@@ -169,25 +169,35 @@ set is not expected to grow.
 - `WrongFieldType { field, call, got }` -- a `file_info` field has the
   wrong type or value for its position.
 - `UnexpectedErrorReason { call, got }` -- `{error, X}` where X is
-  neither an atom nor a documented tuple shape (the catch-all bucket
-  for genuinely unclassified reasons; carries `TermDescription` for
-  diagnosis). Atom reasons -- including `badarg`, `system_limit`,
-  `terminated`, and the full posix set -- always route through
-  `Posix` (typed posix variants for the documented set,
-  `PosixError::Other(atom)` for the long tail).
+  not a recognised atom and not a documented tuple shape (the
+  catch-all bucket for genuinely unclassified reasons; carries
+  `TermDescription` for diagnosis). Atom routing: `badarg` ->
+  `BadArg`; `terminated` -> `Terminated`; `system_limit` ->
+  `SystemLimit`; posix atoms (the full `posix()` set from
+  `file.erl:315-333`) -> `Posix` (typed `PosixError` variants for
+  the documented set, `PosixError::Other(atom)` for atoms outside
+  that set). This variant fires for non-atom reasons (e.g. an
+  unexpected tuple) or atoms outside all of the above recognised
+  sets.
 - `NoTranslation { call, filename }` -- `list_dir/1`'s documented
   filename-encoding-mismatch failure mode (`kernel/src/file.erl:1041`).
   Carries the original `unicode:latin1_binary()` bytes verbatim.
 
-All variants carry `TermDescription` (from `erly-etf`) for diagnostics.
+Six variants carry `TermDescription` (from `erly-etf`) for diagnostics
+where the decoder couldn't match an expected shape (`UnexpectedReply`,
+`ExpectedBinary`, `InvalidFilename`, `MalformedFileInfo`,
+`WrongFieldType`, `UnexpectedErrorReason`); the remaining variants carry
+typed data (`PosixError`, `Term`, `usize`, `&[u8]`) appropriate to their
+case, or are tagged with the call name only.
 The live error type `FileClientError` wraps `FileError` via `#[from]`.
 
 **`PosixError` enum**
 
-Covers the full `posix()` type from `kernel/src/file.erl:315-333`.
-All atoms in the spec have typed variants. Unknown atoms surface as
-`PosixError::Other(String)` for forward-compatibility; they are never
-silently mapped to a known variant.
+`PosixError` provides typed variants for every error reason atom in
+OTP's current `file:posix()` typespec (`kernel/src/file.erl:315-333`).
+Atoms outside that set (e.g., a future OTP addition not yet represented)
+surface as `PosixError::Other(String)` so the consumer still sees the
+raw reason; they are never silently mapped to a known variant.
 
 ### Behavioural guarantees
 
@@ -379,7 +389,22 @@ typed-error paths for all three parse functions. Covers:
 **Inline error tests** (`src/error.rs`, 8 tests): per-`FileError`-
 variant `Display` and `From` impl coverage.
 
-Real-OTP integration test lives in `erly-file-blocking`.
+**Realotp integration tests** (`tests/realotp.rs`): drive all three
+BIFs against a real BEAM node where one is available (self-skip via
+`OtpNodeSpec` when no BEAM is present). These tests confirm the
+encoder/decoder pipeline against actual OTP wire replies, covering the
+gap that synthetic unit tests cannot.
+
+**Round-trip property tests are not the discipline here.** The encoders
+produce `RpcEnvelope` (a request to send); the decoders consume `Term`
+(a reply received). These operate on different protocol layers --
+request vs reply -- and are not a symmetric encode/decode pair. The
+ADR-0017 / ADR-0029 codec / `-blocking` split is the canonical shape
+for this crate family; round-trip properties test the wrong invariant.
+
+**Differential oracle against OTP** is deferred per ADR 0008. See the
+Deferred section above for the documented trigger and the interim
+coverage story.
 
 ## Runtime stance
 
