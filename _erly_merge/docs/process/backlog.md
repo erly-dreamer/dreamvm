@@ -149,28 +149,6 @@ removed entirely; git log carries the history.
 
 ## Known bugs (latent)
 
-- **erly-fprof `trace_call` undefined-CP catch-all skips ACC unwind.**
-  Surfaced in the 2026-06-10 third-pass audit and verified against
-  OTP `~/github/erlang/otp/lib/tools/src/fprof.erl`. The catch-all
-  branch in `analysis.rs::trace_call` (around line 586-593) only
-  invokes `call_push`, which charges OWN for the displaced top.
-  OTP's path calls `trace_return_to_int(... undefined, TS, Stack)`
-  first, which (1) charges OWN on the top, (2) recursively walks
-  the WHOLE stack from rear to front charging `#clocks.acc` for
-  each frame not already charged, and (3) prepends an explicit
-  `{undefined, TS}` marker frame -- then `trace_call_push` runs on
-  that augmented stack. The erly translation misses steps 2 and 3.
-  The inline self-flag "the unwind already happened implicitly" is
-  WRONG -- ACC charges happen NOW, not later. Per-MFA ACC totals
-  drift from OTP whenever a trace contains an undefined-CP catch-all
-  path. Behavioural impact depends on how often this branch fires
-  in real fprof captures. Design pass needed: either a new
-  `StackEntry::Undefined` variant or repurposing an existing one,
-  plus a helper mirroring `trace_return_to_int(undefined)`'s ACC
-  sweep. Detail in `~/audits/erly/needs-guidance.md` (erly-fprof
-  F-0005). The misleading self-flag stays in code until the real
-  fix lands -- removing it without the fix would obscure the gap.
-
 - **realotp tests: cross-binary EPMD port contention residual.** Within
   a single test binary, `FIXTURE_START_LOCK` serialises and the
   `SHARED_EPMD` OnceLock collapses N spawns to 1. Cross-binary spawn

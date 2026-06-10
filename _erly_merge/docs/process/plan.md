@@ -172,9 +172,20 @@ the prior round (refresh commit replaced):
   cover-tokio scope doc reconciled.
 
 - **Audit-side hygiene.** 31 decline stanzas appended to
-  `~/audits/erly/false-positives.md` (765 total, +30 net);
-  4 needs-guidance entries open for design-call items.
-  All 21 findings files deleted; directory empty.
+  `~/audits/erly/false-positives.md` (765 total, +30 net).
+  All 21 findings files deleted; directory empty. All four
+  needs-guidance items subsequently resolved in the same
+  session: `CompanionError::CompanionNotLoaded` typed variant
+  added (drops the `peer_vsn: 0` fabrication);
+  `MockAsyncAdapter::panic_after_n_replies(n)` consolidates
+  the rpc-tokio one-off and unblocks the anchor-tokio
+  DriverGone test; pg-host-core v0 oracle differential
+  deferred-with-trigger to the workspace multi-toolchain
+  backlog item (state-machine coverage already in place);
+  fprof `trace_call` undefined-CP catch-all now does the
+  rear-to-front ACC unwind via the existing `unwind_to(None)`
+  helper (OTP discards the stack on this branch -- no marker
+  frame, per the agent's re-read of `fprof.erl:2790-2802`).
 
 - **Posture surfaced.** Two prior auditor citations of OTP
   source were verified WRONG before adjusting design: the
