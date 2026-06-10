@@ -31,8 +31,8 @@ dashboards, post-mortem profilers, or per-MFA aggregations want
 the parsed fprof event stream directly rather than driving fprof
 through a subprocess and parsing its text analysis. The
 aggregation step (replicating `fprof:analyse/1`'s `(cnt, acc,
-own)` callgraph computation) is a separate concern and out of
-scope for v0.1; see *Out of scope*.
+own)` callgraph computation) ships alongside the event-stream
+surface as `FprofAnalysis` / `MfaTiming` -- see *Public API*.
 
 References:
 `~/github/erlang/otp/lib/tools/src/fprof.erl` (`trace_handler/4`
@@ -85,23 +85,25 @@ pub fn parse(bytes: &[u8])
     -> Result<Vec<FprofEvent>, FprofError>;
 
 /// Streaming iterator over fprof trace bytes with byte-level resync
-/// (ADR 0020).  Yields `StreamItem<FprofEvent>`:
+/// (ADR 0020).  Yields `StreamItem<FprofEvent, FprofError>`:
 /// - `Event(ev)`: a decoded fprof event.
-/// - `Error(e)`: a well-framed Op==0 body that failed ETF decode.
-///   The iterator continues from the next frame.
+/// - `Error(e)`: structural decode failure -- a well-framed Op==0
+///   body that failed ETF decode, OR a recognised tag whose
+///   tuple shape / field types did not match. The iterator continues
+///   from the next frame.
 /// - `Corruption { bytes_skipped, cause }`: framing was lost; the
 ///   scanner found the next candidate frame header.  Treat the gap
 ///   as a timing discontinuity.
 ///
-/// Per-frame fprof projection failures for unrecognised shapes surface
-/// as `FprofEvent::Unknown` rather than `StreamItem::Error`, consistent
-/// with fprof's forward-compatibility design.
+/// Unknown TAG atoms (forward-compat hatch for OTP additions) surface
+/// as `FprofEvent::Unknown` inside `StreamItem::Event`. Structural
+/// failures on known shapes go to `StreamItem::Error`.
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_>;
 
 pub struct EventStream<'a> { /* private */ }
 
 impl<'a> Iterator for EventStream<'a> {
-    type Item = StreamItem<FprofEvent>;
+    type Item = StreamItem<FprofEvent, FprofError>;
     fn next(&mut self) -> Option<Self::Item>;
 }
 
