@@ -269,6 +269,19 @@ from a dedicated task.
 - **Blocking I/O.** Use `erly-erldist-tls-blocking`.
 
 #### Deferred
+- **File-based TLS config helpers crate-wide `#[allow(dead_code,
+  unused_imports)]`.** The public surface includes `load_ca_store`,
+  `load_cert_chain`, `load_private_key`, the `parse_*_from_bytes`
+  family, and `tls_config_*_from_pem_files` constructors. None has an
+  in-tree consumer yet: `erly-node-tokio` builds TLS connections via the
+  `TlsConfig` shapes constructed from in-memory bytes; the file-based
+  loaders await the Node-tier "load TLS material from filesystem at
+  startup" path. The crate-level allow at `src/lib.rs:25` covers this
+  set; removing it requires either wiring the helpers up to a real
+  consumer (operator-tool style: read PEM files at boot) or moving the
+  helpers behind a feature gate. Trigger to flip: a `erly-node-tokio`
+  consumer or a node-management tool reads TLS material from disk via
+  these helpers in production code.
 - **TLS 1.2 fallback knob.** Default supports TLS 1.2 only (matching OTP
   `inet_tls_dist` default); TLS 1.3 is an explicit opt-in. Fine-grained
   version negotiation knobs deferred until a consumer needs them.

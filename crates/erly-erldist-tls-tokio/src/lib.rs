@@ -16,11 +16,13 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-// TODO (Wave 6): the file-based TLS config helpers (load_ca_store /
-// load_cert_chain / load_private_key / parse_*_from_bytes /
-// tls_config_*_from_pem_files) and a couple of re-exports are reserved
-// for the future Node-tier (erly-node-tokio) buildout; allow dead-code
-// at the crate level until consumers exist.
+// File-based TLS config helpers (`load_ca_store`, `load_cert_chain`,
+// `load_private_key`, `parse_*_from_bytes`, `tls_config_*_from_pem_files`)
+// are part of the public surface for the eventual `erly-node-tokio` TLS
+// consumer. No in-tree consumer exists yet, hence the crate-level
+// allow. The eligibility for removing this allow is documented in the
+// scope doc's Deferred section (`docs/crates/erly-erldist-tls-tokio.md`,
+// "File-based TLS config helpers" entry).
 #![allow(dead_code, unused_imports)]
 
 mod config;
