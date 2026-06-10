@@ -343,7 +343,7 @@ pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
     for elem in elements {
         match elem {
             Term::Nil | Term::List { .. } => {
-                let path = decode_charlist_path(elem, call)?;
+                let path = decode_charlist_path(elem, call, "path_entry")?;
                 paths.push(path);
             }
             other => {
@@ -491,7 +491,7 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
             got: describe_term(&Term::Atom(other)),
         }),
         Term::List { .. } | Term::Nil => {
-            let path = decode_charlist_path(term, call)?;
+            let path = decode_charlist_path(term, call, "loaded")?;
             Ok(ModuleSource::File(path))
         }
         other => Err(CodeError::WrongValueType {
@@ -503,7 +503,17 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
 }
 
 /// Decode an OTP charlist (list of codepoint integers) to a Rust `String`.
-fn decode_charlist_path(term: Term, call: &'static str) -> Result<String, CodeError> {
+///
+/// `key` labels the field for `WrongValueType` errors so the caller's context
+/// is preserved: `parse_all_loaded_reply` and `parse_which_reply` pass
+/// `"loaded"` (the path comes from the `{Module, Loaded}` pair); the path-list
+/// caller `parse_get_path_reply` passes `"path_entry"` (each element is a
+/// directory on the code path, not a "loaded" field).
+fn decode_charlist_path(
+    term: Term,
+    call: &'static str,
+    key: &'static str,
+) -> Result<String, CodeError> {
     let elements = match term {
         Term::Nil => return Ok(String::new()),
         Term::List { elements, tail } if matches!(*tail, Term::Nil) => elements,
@@ -511,7 +521,7 @@ fn decode_charlist_path(term: Term, call: &'static str) -> Result<String, CodeEr
             // Improper charlist: the tail is not Nil.  Report as WrongValueType
             // using the element count so the error is as informative as possible.
             return Err(CodeError::WrongValueType {
-                key: "loaded",
+                key,
                 call,
                 got: erly_etf::TermDescription::List {
                     length: elements.len(),
@@ -520,7 +530,7 @@ fn decode_charlist_path(term: Term, call: &'static str) -> Result<String, CodeEr
         }
         other => {
             return Err(CodeError::WrongValueType {
-                key: "loaded",
+                key,
                 call,
                 got: describe_term(&other),
             });
@@ -533,14 +543,14 @@ fn decode_charlist_path(term: Term, call: &'static str) -> Result<String, CodeEr
             Term::Integer(n) if *n >= 0 => *n as u32,
             other => {
                 return Err(CodeError::WrongValueType {
-                    key: "loaded",
+                    key,
                     call,
                     got: describe_term(other),
                 });
             }
         };
         let ch = char::from_u32(code).ok_or(CodeError::WrongValueType {
-            key: "loaded",
+            key,
             call,
             got: erly_etf::TermDescription::OtherShape,
         })?;
@@ -936,6 +946,26 @@ mod tests {
         let result = parse_get_path_reply(proper_list(vec![small_int(42)]));
         assert!(
             matches!(result, Err(CodeError::WrongElementType { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A non-codepoint element inside a path's charlist surfaces
+    /// `WrongValueType` keyed on `"path_entry"` -- distinct from the
+    /// `"loaded"` key the `which` / `all_loaded` decoders use, so callers
+    /// inspecting the error can tell which branch of the codec produced it.
+    #[test]
+    fn get_path_non_codepoint_in_charlist_reports_path_entry_key() {
+        let improper = proper_list(vec![proper_list(vec![atom_term("not_a_codepoint")])]);
+        let result = parse_get_path_reply(improper);
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::WrongValueType {
+                    key: "path_entry",
+                    ..
+                })
+            ),
             "{result:?}"
         );
     }
