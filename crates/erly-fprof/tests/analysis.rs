@@ -967,3 +967,90 @@ fn gc_end_with_non_gc_stack_top_returns_inconsistent_trace_error() {
          got: {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// trace_call multi-level catch-all with CP=undefined unwinds ACC rear-to-front.
+// (fprof.erl:2676-2696, CP=undefined branch at 2680-2685)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_call_multilevel_catchall_with_cp_undefined_unwinds_acc() {
+    // OTP's catch-all for a multi-level stack with CP=undefined runs
+    //   OldStack = trace_return_to_int(Table, Pid, undefined, TS, Stack)
+    //   put(Pid, trace_call_push(Table, Pid, Func, TS, OldStack))
+    // trace_return_to_int with target=undefined:
+    //   1. OWN-charges the current stack top (fprof.erl:2794).
+    //   2. Walks the stack rear-to-front via trace_return_to_2, charging
+    //      ACC for every frame once (Charged set, fprof.erl:2822-2828).
+    //   3. Returns `[]` -- the {[], []} base case in trace_return_to_1 at
+    //      fprof.erl:2815 hands back an EMPTY new stack; the entire prior
+    //      call stack is discarded.
+    // Func is then pushed on the empty stack.
+    //
+    // The pre-fix path called `call_push` directly, skipping the
+    // rear-to-front ACC sweep AND leaving the original frames on the stack.
+    // The frames then accumulated ACC at the next ReturnTo / Exit instead,
+    // off by exactly (next_unwind_ts - catchall_ts) per frame.
+    //
+    // Setup: build foo -> bar -> baz as a 3-level stack, then fire
+    // Call(qux, cp=None) which hits the multi-level catch-all (cp_in_stack
+    // is false, cp is None).  Verify each frame's ACC matches the OTP
+    // sweep (delta from frame_ts to catchall_ts), not the larger drift
+    // value from waiting until the final unwind at T=40.
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+    let baz = mfa("m", "baz", 0);
+    let qux = mfa("m", "qux", 0);
+    let events = vec![
+        // T=0: empty stack, push foo.
+        call(foo.clone(), None, 0),
+        // T=10: push bar atop foo.  bar's CP=foo matches stack top: normal push.
+        call(bar.clone(), Some(foo.clone()), 10),
+        // T=20: push baz atop bar.  baz's CP=bar matches stack top: normal push.
+        call(baz.clone(), Some(bar.clone()), 20),
+        // T=30: call qux with CP=undefined on the 3-level stack.
+        //   Multi-level (>1), CP is None, CP not in stack: catch-all
+        //   CP=undefined branch fires.  OTP unwinds ACC for foo/bar/baz
+        //   (rear-to-front), discards the stack, then pushes qux.
+        call(qux.clone(), None, 30),
+        // T=40: return to nowhere.  Unwinds qux only -- foo/bar/baz have
+        //   already been charged at T=30 in the OTP-faithful path.
+        return_to(None, 40),
+    ];
+
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+
+    let foo_t = analysis.mfa(&foo).expect("foo");
+    let bar_t = analysis.mfa(&bar).expect("bar");
+    let baz_t = analysis.mfa(&baz).expect("baz");
+    let qux_t = analysis.mfa(&qux).expect("qux");
+
+    // CNT: each function called exactly once.
+    assert_eq!(foo_t.cnt, 1, "foo cnt");
+    assert_eq!(bar_t.cnt, 1, "bar cnt");
+    assert_eq!(baz_t.cnt, 1, "baz cnt");
+    assert_eq!(qux_t.cnt, 1, "qux cnt");
+
+    // OWN: each frame ran for 10us before the next event displaced it.
+    // foo: T=0..10 (10us before bar pushed).
+    // bar: T=10..20 (10us before baz pushed).
+    // baz: T=20..30 (10us before qux catch-all OWN-charged it).
+    // qux: T=30..40 (10us before final return).
+    assert_eq!(foo_t.own, 10, "foo own");
+    assert_eq!(bar_t.own, 10, "bar own");
+    assert_eq!(baz_t.own, 10, "baz own");
+    assert_eq!(qux_t.own, 10, "qux own");
+
+    // ACC: per the OTP rear-to-front sweep at T=30, each frame is charged
+    // (T=30 - frame_ts) ONCE.  Critically, ACC must NOT pick up the extra
+    // 10us between T=30 and T=40 -- that delta is the drift this test pins.
+    //   foo: 30 - 0  = 30  (pre-fix: 40 -- off by +10)
+    //   bar: 30 - 10 = 20  (pre-fix: 30 -- off by +10)
+    //   baz: 30 - 20 = 10  (pre-fix: 20 -- off by +10)
+    //   qux: 40 - 30 = 10  (qux is charged at the final ReturnTo, unaffected)
+    assert_eq!(foo_t.acc, 30, "foo acc (catch-all unwind at T=30)");
+    assert_eq!(bar_t.acc, 20, "bar acc (catch-all unwind at T=30)");
+    assert_eq!(baz_t.acc, 10, "baz acc (catch-all unwind at T=30)");
+    assert_eq!(qux_t.acc, 10, "qux acc (final ReturnTo unwind at T=40)");
+}

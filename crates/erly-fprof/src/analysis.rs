@@ -584,12 +584,35 @@ impl AnalysisState {
                         self.call_shove(pid, cp_entry.clone(), ts, &mut s);
                         self.call_push(pid, new_entry, ts, &mut s);
                     } else {
-                        // CP undefined in weird state: unwind then push
-                        // (fprof.erl:2685-2686 -- undefined CP means "whole
-                        // call stack is invalid", so return_to undefined
-                        // before pushing).  In our totals-only model the
-                        // unwind already happened implicitly; just push.
-                        self.call_push(pid, new_entry, ts, &mut s);
+                        // CP undefined in this weird multi-level state
+                        // (fprof.erl:2680-2685 -- "Assume that CP is unknown
+                        // because it is the stack bottom for the process,
+                        // and that the whole call stack is invalid. Waste
+                        // it.").  OTP runs
+                        //   OldStack = trace_return_to_int(... undefined, TS, Stack)
+                        // which (a) OWN-charges the current top, (b) walks
+                        // rear-to-front through every frame charging ACC
+                        // once each via the Charged set, and (c) returns
+                        // the empty stack `[]` (the {[], []} base case in
+                        // trace_return_to_1 at fprof.erl:2815-2816 -- target
+                        // `undefined` does NOT prepend an `[[{undefined,TS}]
+                        // | Stack]` marker; that branch fires at
+                        // fprof.erl:2796-2797 only for a non-undefined
+                        // target that was not located).  Func is then
+                        // pushed on the empty stack.
+                        //
+                        // The pre-fix path called `call_push` directly,
+                        // skipping both the rear-to-front ACC sweep and the
+                        // stack discard.  Every frame on the original stack
+                        // lost its ACC credit at this event; they were also
+                        // left in place, so their ACC was later misattributed
+                        // when the next ReturnTo / Exit unwound them at a
+                        // later timestamp.  The drift per frame equals the
+                        // delta between the catch-all event and the next
+                        // event that would have unwound the frame.
+                        self.clock_own(ts, &s);
+                        let mut old_stack = self.unwind_to(ts, s, None);
+                        self.call_push(pid, new_entry, ts, &mut old_stack);
                     }
                 }
             }
