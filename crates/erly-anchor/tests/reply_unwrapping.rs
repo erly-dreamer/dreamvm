@@ -107,6 +107,55 @@ fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
     );
 }
 
+/// Post-load re-probe still returns `{badrpc, undef}`: surfaces as
+/// `CompanionNotLoaded`.
+///
+/// Scenario: the initial version probe returns `{badrpc, {'EXIT',
+/// {undef, _}}}` (companion not loaded), the bundled companion .beam is
+/// sent via `code:load_binary/3` and the peer reports
+/// `{module, erly_companion}`, but the follow-up version probe ALSO
+/// returns the `undef` shape. The blocking install path treats the second
+/// `NotLoaded` outcome as a typed `CompanionNotLoaded` error -- distinct
+/// from `CompanionVsnMismatch`, which fires only when the peer reports a
+/// concrete (wrong) version integer. `install_anchor` must NOT be sent.
+#[test]
+fn post_load_reprobe_undef_surfaces_companion_not_loaded() {
+    let replies = vec![
+        // system_info -> OTP 27
+        charlist("27"),
+        // initial version probe -> not loaded
+        badrpc_undef(),
+        // load_binary -> {module, erly_companion}
+        Term::Tuple(vec![atom_term("module"), atom_term("erly_companion")]),
+        // post-load version probe -> still not loaded
+        badrpc_undef(),
+    ];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+
+    assert!(
+        matches!(
+            result,
+            Err(AnchorError::Companion(
+                CompanionError::CompanionNotLoaded { our_vsn }
+            )) if our_vsn == COMPANION_PROTOCOL_VSN
+        ),
+        "expected CompanionNotLoaded"
+    );
+
+    // 4 RPCs sent: system_info + version probe + load_binary + re-probe.
+    // install_anchor must NOT have been sent because the re-probe
+    // short-circuits the install.
+    assert_eq!(
+        count_sent(&sent),
+        4,
+        "install_anchor must NOT be sent when post-load re-probe still says undef"
+    );
+}
+
 /// F-0006 (probe-first): when the FIRST `erly_companion:version/0`
 /// probe returns a too-low integer, `Anchor::install` must NOT send the
 /// `code:load_binary/3` RPC. This pins the "wrong-version peer's

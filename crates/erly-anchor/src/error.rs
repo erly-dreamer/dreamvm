@@ -250,6 +250,26 @@ pub enum CompanionError {
         our_vsn: u32,
     },
 
+    /// The peer attempted to load the companion module but the module
+    /// is not present afterwards -- either the load failed silently or
+    /// a concurrent code-purge raced it. Distinct from
+    /// [`CompanionError::CompanionVsnMismatch`], which fires only when
+    /// the peer reports a concrete version that differs from ours.
+    ///
+    /// Surfaces from the post-load re-probe arm of `Anchor::install`:
+    /// the initial `erly_companion:version/0` probe returned
+    /// `{badrpc, {'EXIT', {undef, _}}}` (module not loaded), the
+    /// bundled `.beam` was sent via `code:load_binary/3` and the load
+    /// reply reported `{module, erly_companion}`, but the follow-up
+    /// version probe STILL returned the `undef` shape. No concrete
+    /// `peer_vsn` is fabricated -- the condition is "no version
+    /// reported," not "wrong version reported."
+    #[error("companion not loaded after load attempt; we need vsn {our_vsn}")]
+    CompanionNotLoaded {
+        /// The version this build expects (`COMPANION_PROTOCOL_VSN`).
+        our_vsn: u32,
+    },
+
     /// A `CleanupAction` shape passed the Rust-side type check but
     /// failed the companion's validation (`{error, {bad_action, Action}}`).
     /// The offending action term is preserved verbatim so consumers can

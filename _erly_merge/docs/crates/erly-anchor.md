@@ -349,6 +349,13 @@ pub enum CompanionError {
     /// `code:purge(erly_companion)` on the peer, or update
     /// the peer to a newer erly build.
     CompanionVsnMismatch { peer_vsn: u32, our_vsn: u32 },
+    /// The peer attempted to load the companion module but the
+    /// module is not present afterwards -- either the load
+    /// failed silently or a concurrent code-purge raced it.
+    /// Distinct from `CompanionVsnMismatch`, which fires only
+    /// when the peer reports a concrete version that differs
+    /// from ours.
+    CompanionNotLoaded { our_vsn: u32 },
     /// A `CleanupAction` shape passed the Rust-side type
     /// check but failed the companion's validation
     /// (e.g. a malformed `Apply` body).
@@ -498,7 +505,12 @@ in *Behavioural guarantees* below.
      `.beam` for the peer's OTP major via `code:load_binary/3`,
      then re-probes `version/0`. A re-probe below
      `MIN_COMPANION_VERSION` still surfaces
-     `CompanionVsnMismatch` (now the binary IS loaded).
+     `CompanionVsnMismatch` (now the binary IS loaded). A
+     re-probe that still returns the `undef` shape surfaces
+     `CompanionNotLoaded` instead -- the load reply reported
+     success but the module is not on the peer's code path
+     (silent rejection or a concurrent code-purge race), so we
+     do not fabricate a `peer_vsn`.
    Subsequent `update` / `ping` / `cleanup_now` calls trust
    the install-time check.
 6. **`cleanup_now` and `dismiss` both consume the anchor;
@@ -543,6 +555,12 @@ leave no peer-side anchor state. Clean errors, no orphan.
 - **Companion version below the minimum.** Surfaces as
   `CompanionError::CompanionVsnMismatch { peer_vsn, our_vsn }`.
   No `install_anchor` RPC was issued.
+- **Companion module not present after the post-load re-probe.**
+  Surfaces as `CompanionError::CompanionNotLoaded { our_vsn }`.
+  `code:load_binary/3` reported `{module, erly_companion}` but
+  the follow-up `version/0` probe still returned the `undef`
+  shape; either the load was silently rejected or a concurrent
+  code-purge raced it. No `install_anchor` RPC was issued.
 - **`install_anchor` RPC fails before the companion's
   function body runs.** Encode error, peer rejected the call
   (e.g. `badrpc`), adapter transport error before the

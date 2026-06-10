@@ -101,9 +101,11 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///      existing companion untouched).
     ///    - `{badrpc, {'EXIT', {undef, _}}}` (companion not loaded):
     ///      load the bundled `.beam` via `code:load_binary/3` and
-    ///      re-probe `version/0`. If still wrong,
-    ///      [`CompanionError::CompanionVsnMismatch`] surfaces (now the
-    ///      binary IS loaded).
+    ///      re-probe `version/0`. If the re-probe returns a wrong
+    ///      integer, [`CompanionError::CompanionVsnMismatch`] surfaces
+    ///      (now the binary IS loaded); if the re-probe still returns
+    ///      the `undef` shape, [`CompanionError::CompanionNotLoaded`]
+    ///      surfaces.
     /// 4. Call `erly_companion:install_anchor/2`; return handle.
     ///
     /// If step 4's reply fails mid-flight (adapter closed, timeout),
@@ -197,16 +199,16 @@ impl<'a, A: Adapter> Anchor<'a, A> {
                         ));
                     }
                     ProbeOutcome::NotLoaded => {
-                        // Load succeeded but version probe still says undef --
-                        // surface as CompanionVsnMismatch { peer_vsn = 0 } so
-                        // the consumer sees a typed companion error rather
-                        // than a raw BadRpc on a freshly-loaded module.
-                        return Err(AnchorError::Companion(
-                            CompanionError::CompanionVsnMismatch {
-                                peer_vsn: 0,
-                                our_vsn: MIN_COMPANION_VERSION,
-                            },
-                        ));
+                        // Post-load re-probe still reports `undef`: the load
+                        // succeeded (load_binary returned `{module, _}`) but
+                        // the version probe cannot reach the module. Either
+                        // the load was silently rejected or a concurrent
+                        // code-purge raced it. Surface the typed
+                        // `CompanionNotLoaded` variant rather than fabricating
+                        // a `peer_vsn` we never saw.
+                        return Err(AnchorError::Companion(CompanionError::CompanionNotLoaded {
+                            our_vsn: MIN_COMPANION_VERSION,
+                        }));
                     }
                 }
             }

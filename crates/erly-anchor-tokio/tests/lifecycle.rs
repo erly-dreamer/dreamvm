@@ -137,16 +137,17 @@ async fn install_sends_five_rpcs_when_companion_not_loaded() {
 }
 
 /// Post-load re-probe still returns `{badrpc, undef}`: surfaces as
-/// `CompanionVsnMismatch { peer_vsn: 0 }`.
+/// `CompanionNotLoaded`.
 ///
 /// Scenario: the initial version probe says "not loaded", the bundled
 /// companion .beam is sent via `code:load_binary` (which succeeds), but the
 /// follow-up version probe ALSO comes back as `{badrpc, {'EXIT', {undef, _}}}`.
-/// The async client treats the second `NotLoaded` outcome as a version
-/// mismatch with `peer_vsn == 0` (rather than retrying the load) -- mirrors
-/// the blocking sibling's behaviour.
+/// The async client treats the second `NotLoaded` outcome as a typed
+/// `CompanionNotLoaded` error -- distinct from `CompanionVsnMismatch`, which
+/// fires only when the peer reports a concrete (wrong) version integer.
+/// Mirrors the blocking sibling's behaviour.
 #[tokio::test]
-async fn install_post_load_reprobe_undef_surfaces_vsn_mismatch_zero() {
+async fn install_post_load_reprobe_undef_surfaces_companion_not_loaded() {
     let pid = make_pid();
     let replies = vec![
         charlist("27"),                                                      // otp_release
@@ -163,16 +164,16 @@ async fn install_post_load_reprobe_undef_surfaces_vsn_mismatch_zero() {
     let err = client
         .install(local_node, vec![], TIMEOUT)
         .await
-        .expect_err("expected CompanionVsnMismatch");
+        .expect_err("expected CompanionNotLoaded");
 
     assert!(
         matches!(
             err,
             AnchorTokioClientError::Companion(
-                erly_anchor_tokio::CompanionError::CompanionVsnMismatch { peer_vsn: 0, .. }
+                erly_anchor_tokio::CompanionError::CompanionNotLoaded { .. }
             )
         ),
-        "expected CompanionVsnMismatch {{ peer_vsn: 0 }}, got {err:?}"
+        "expected CompanionNotLoaded, got {err:?}"
     );
 
     // Only 4 RPCs: system_info + version probe + load_binary + re-probe.

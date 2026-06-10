@@ -182,6 +182,9 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///      [`CompanionError::CompanionVsnMismatch`] WITHOUT loading.
     ///    - `{badrpc, {'EXIT', {undef, _}}}` (companion not loaded): load the
     ///      bundled `.beam` via `code:load_binary/3` and re-probe `version/0`.
+    ///      A wrong-integer re-probe surfaces
+    ///      [`CompanionError::CompanionVsnMismatch`]; an `undef`-shape
+    ///      re-probe surfaces [`CompanionError::CompanionNotLoaded`].
     /// 4. Call `erly_companion:install_anchor/2`; store the returned pid.
     ///
     /// If step 4's reply fails mid-flight (adapter closed, timeout), returns
@@ -249,9 +252,15 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
                         ));
                     }
                     ProbeOutcome::NotLoaded => {
+                        // Post-load re-probe still reports `undef`: the load
+                        // succeeded (load_binary returned `{module, _}`) but
+                        // the version probe cannot reach the module. Either
+                        // the load was silently rejected or a concurrent
+                        // code-purge raced it. Surface the typed
+                        // `CompanionNotLoaded` variant rather than fabricating
+                        // a `peer_vsn` we never saw.
                         return Err(AnchorTokioClientError::Companion(
-                            CompanionError::CompanionVsnMismatch {
-                                peer_vsn: 0,
+                            CompanionError::CompanionNotLoaded {
                                 our_vsn: MIN_COMPANION_VERSION,
                             },
                         ));
