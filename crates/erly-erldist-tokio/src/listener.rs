@@ -112,22 +112,59 @@ impl DistListener {
 
     /// Accept the next incoming connection, waiting at most `timeout`.
     ///
-    /// Returns `Ok(None)` if `timeout` elapses before a connection arrives.
+    /// Unlike [`accept_handshake`](Self::accept_handshake) (which fails
+    /// immediately when all handshake permits are in use), this method waits
+    /// up to `timeout` for both a permit to become available AND a TCP
+    /// connection to arrive. Returns `Ok(None)` if the deadline elapses
+    /// before either is ready.
+    ///
+    /// This is the right entry point for drivers that want bounded blocking
+    /// on a quiet listener without polling in a tight loop.
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<Option<DistConnection>, DistTokioError> {
-        match time::timeout(timeout, self.accept_handshake()).await {
-            Ok(result) => result?.complete().await.map(Some),
-            Err(_elapsed) => Ok(None),
-        }
+        // acquire_owned waits until a permit is available; the outer timeout
+        // covers the full wait (permit + TCP accept). This is the key
+        // difference from accept_handshake, which uses try_acquire_owned and
+        // returns TooManyPendingHandshakes immediately when permits are
+        // exhausted.
+        let handshake = match time::timeout(timeout, self.accept_with_permit()).await {
+            Ok(result) => result?,
+            Err(_elapsed) => return Ok(None),
+        };
+        handshake.complete().await.map(Some)
+    }
+
+    /// Inner helper for `accept_with_timeout`: acquires a permit via the
+    /// blocking semaphore, then accepts the next TCP connection.
+    async fn accept_with_permit(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
+        let permit = Arc::clone(&self.handshake_permits)
+            .acquire_owned()
+            .await
+            .expect("DistListener: semaphore closed unexpectedly");
+        let (stream, _peer_addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(DistTokioError::Accept)?;
+        Ok(AcceptedDistHandshake {
+            stream,
+            local: self.local.clone(),
+            cookie: self.cookie.clone(),
+            options: self.options.clone(),
+            accept_predicate: Arc::clone(&self.accept_predicate),
+            _permit: permit,
+        })
     }
 
     /// Accept the next TCP connection and return a pending handshake object.
     ///
-    /// The returned object owns a handshake permit. Consumers such as
-    /// `erly-node-tokio` can spawn [`AcceptedDistHandshake::complete`] in a
-    /// task and immediately return to accepting sockets.
+    /// The returned object owns a handshake permit. Returns
+    /// [`DistTokioError::TooManyPendingHandshakes`] immediately when all
+    /// permits are in use (fail-fast). Consumers such as `erly-node-tokio`
+    /// that want bounded blocking should use
+    /// [`accept_with_timeout`](Self::accept_with_timeout) instead.
     pub async fn accept_handshake(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
         let permit = Arc::clone(&self.handshake_permits)
             .try_acquire_owned()
@@ -319,19 +356,50 @@ impl DistListenerNoEpmd {
         self.accept_handshake().await?.complete().await
     }
 
-    /// Accept the next incoming connection, waiting at most `timeout` for the
-    /// TCP accept. The handshake itself uses `AcceptOptions::handshake_timeout`.
+    /// Accept the next incoming connection, waiting at most `timeout`.
+    ///
+    /// Unlike [`accept_handshake`](Self::accept_handshake) (which fails
+    /// immediately when all handshake permits are in use), this method waits
+    /// up to `timeout` for both a permit to become available AND a TCP
+    /// connection to arrive. Returns `Ok(None)` if the deadline elapses
+    /// before either is ready.
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<Option<DistConnection>, DistTokioError> {
-        match time::timeout(timeout, self.accept_handshake()).await {
-            Ok(result) => result?.complete().await.map(Some),
-            Err(_elapsed) => Ok(None),
-        }
+        let handshake = match time::timeout(timeout, self.accept_with_permit()).await {
+            Ok(result) => result?,
+            Err(_elapsed) => return Ok(None),
+        };
+        handshake.complete().await.map(Some)
+    }
+
+    /// Inner helper for `accept_with_timeout`: acquires a permit via the
+    /// blocking semaphore, then accepts the next TCP connection.
+    async fn accept_with_permit(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
+        let permit = Arc::clone(&self.handshake_permits)
+            .acquire_owned()
+            .await
+            .expect("DistListenerNoEpmd: semaphore closed unexpectedly");
+        let (stream, _peer_addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(DistTokioError::Accept)?;
+        Ok(AcceptedDistHandshake {
+            stream,
+            local: self.local.clone(),
+            cookie: self.cookie.clone(),
+            options: self.options.clone(),
+            accept_predicate: Arc::clone(&self.accept_predicate),
+            _permit: permit,
+        })
     }
 
     /// Accept the next TCP connection and return a pending handshake object.
+    ///
+    /// Returns [`DistTokioError::TooManyPendingHandshakes`] immediately when
+    /// all permits are in use (fail-fast).
     pub async fn accept_handshake(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {
         let permit = Arc::clone(&self.handshake_permits)
             .try_acquire_owned()

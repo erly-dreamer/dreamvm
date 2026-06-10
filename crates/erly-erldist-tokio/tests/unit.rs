@@ -804,3 +804,93 @@ async fn accept_options_validate_rejects_zero_tick_interval() {
         "expected InvalidConfig for zero tick interval, got: {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0006: accept_with_timeout actually waits for a permit
+//
+// accept_handshake uses try_acquire_owned: fails immediately when all permits
+// are in use (fail-fast semantics; erly-node-tokio relies on this). The old
+// accept_with_timeout wrapped accept_handshake, so a permit shortage also
+// returned TooManyPendingHandshakes immediately rather than waiting up to the
+// timeout.
+//
+// After the fix, accept_with_timeout acquires the permit via acquire_owned
+// (blocking) inside the timeout. When all permits are held and no new one
+// becomes available within the deadline, it returns Ok(None).
+//
+// Test structure:
+// 1. Bind with max_simultaneous_handshakes=1 (one permit total).
+// 2. Connect a TCP client; call accept_handshake() to consume the permit
+//    (the returned AcceptedDistHandshake holds the permit alive).
+// 3. Call accept_with_timeout(100ms) -- must wait, not return TooManyPendingHandshakes.
+// 4. No new connection arrives and the permit is still held; after 100ms
+//    the call returns Ok(None).
+//
+// tokio::time::pause() + advance() drive the 100ms without real wall-clock wait.
+//
+// Fail-when-reverted: if accept_with_timeout is changed back to wrap
+// accept_handshake() (which uses try_acquire_owned), it returns
+// Err(TooManyPendingHandshakes) immediately instead of Ok(None) after the
+// timeout. The assertion `result == Ok(None)` fires because the result is Err.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn accept_with_timeout_waits_for_permit_not_immediate_error() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let opts = AcceptOptions {
+        max_simultaneous_handshakes: 1,
+        ..Default::default()
+    };
+
+    let mut listener =
+        bind_without_epmd(&local, COOKIE, "127.0.0.1:0".parse().expect("addr"), opts)
+            .await
+            .expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Connect a TCP client and consume the single permit via accept_handshake().
+    // We must accept the TCP connection first (accept_handshake blocks on the
+    // TCP accept), so connect the client before calling accept_handshake.
+    let _client_stream = TcpStream::connect(listen_addr).await.expect("connect");
+
+    // accept_handshake() acquires the sole permit and the TCP accept succeeds.
+    let _held_handshake = listener
+        .accept_handshake()
+        .await
+        .expect("first accept_handshake must succeed");
+    // _held_handshake now holds the only permit. Do NOT call .complete() so
+    // the permit stays consumed.
+
+    // accept_with_timeout must now WAIT (blocking acquire_owned), not return
+    // TooManyPendingHandshakes immediately. After 100ms with no new permit
+    // available it returns Ok(None).
+    let timeout = Duration::from_millis(100);
+    let wait_fut = listener.accept_with_timeout(timeout);
+    tokio::pin!(wait_fut);
+
+    // Poll once: the future should be pending (waiting for a permit).
+    let polled = tokio::select! {
+        result = &mut wait_fut => Some(result),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        polled.is_none(),
+        "accept_with_timeout must be pending while all permits are held, \
+         not resolve immediately; got: {polled:?}"
+    );
+
+    // Advance time past the 100ms deadline. The timeout fires, permit is still
+    // held, so the future resolves to Ok(None).
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let result = wait_fut.await;
+    assert!(
+        matches!(result, Ok(None)),
+        "accept_with_timeout must return Ok(None) after timeout with no permit \
+         available; got: {result:?}"
+    );
+}

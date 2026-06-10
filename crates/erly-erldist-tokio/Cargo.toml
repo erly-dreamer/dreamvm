@@ -25,4 +25,4 @@ erly-etf = { path = "../erly-etf" }
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-rpc = { path = "../erly-rpc" }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
