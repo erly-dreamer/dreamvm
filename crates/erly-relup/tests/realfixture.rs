@@ -117,6 +117,11 @@ fn test_all_fixtures_parse_and_print() {
                 entry.description
             );
             assert_eq!(
+                rt.descr, orig.descr,
+                "round-trip mismatch: upgrades[{i}].descr for {:?}",
+                entry.description
+            );
+            assert_eq!(
                 rt.instructions, orig.instructions,
                 "round-trip mismatch: upgrades[{i}].instructions for {:?}",
                 entry.description
@@ -131,6 +136,11 @@ fn test_all_fixtures_parse_and_print() {
             assert_eq!(
                 rt.from_or_to, orig.from_or_to,
                 "round-trip mismatch: downgrades[{i}].from_or_to for {:?}",
+                entry.description
+            );
+            assert_eq!(
+                rt.descr, orig.descr,
+                "round-trip mismatch: downgrades[{i}].descr for {:?}",
                 entry.description
             );
             assert_eq!(

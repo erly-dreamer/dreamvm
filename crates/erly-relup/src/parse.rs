@@ -534,9 +534,10 @@ fn parse_code_change_mode(term: &Term) -> Result<CodeChangeMode, RelupError> {
             field: "mode",
             detail: format!(
                 "code_change mode atom must be `up` or `down`; got {other:?}. \
-                 Note: OTP's release_handler treats non-`up` atoms as `down` at runtime \
-                 (release_handler_1.erl:419-423), but erly rejects them at parse time \
-                 to surface typos in hand-crafted relups."
+                 OTP's systools rejects non-`up`/`down` modes at build time via \
+                 `systools_rc:check_mode/1` (lib/sasl/src/systools_rc.erl lines 908-910); \
+                 erly rejects them here at parse time to surface the same class \
+                 of typos in hand-crafted relups."
             ),
         }),
     }
