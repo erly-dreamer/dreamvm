@@ -170,7 +170,7 @@ fn adapter_error_surfaces_on_send_failure() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverClientError::Adapter(_)),
+        matches!(err, CoverClientError::Adapter { .. }),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -319,8 +319,11 @@ fn not_covered_direct_exit_badarg_skipped_in_survey() {
 }
 
 #[test]
-fn not_covered_error_tuple_skipped_in_survey() {
-    // {error, _} also maps to NotCovered and is skipped in the best-effort survey.
+fn error_tuple_reply_on_get_coverage_is_unexpected_reply() {
+    // `code:get_coverage/2` never produces `{error, Reason}`. The NIF raises
+    // `badarg`, which surfaces as `{badrpc, {'EXIT', {badarg, _}}}` over
+    // `rpc:call`. An `{error, _}` shape is therefore `UnexpectedReply`, not
+    // `NotCovered`.
     let pid = make_pid();
     let mut replies = complete_native_begin_after_anchor(&pid, vec![atom_term("mymod")]);
     replies.push(Term::Tuple(vec![
@@ -341,13 +344,10 @@ fn not_covered_error_tuple_skipped_in_survey() {
     };
 
     let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
-    let snap = session
-        .snapshot(TIMEOUT)
-        .expect("snapshot should succeed (NotCovered is skipped)");
+    let err = session.snapshot(TIMEOUT).unwrap_err();
     assert!(
-        snap.modules.is_empty(),
-        "expected empty modules after NotCovered skip, got {:?}",
-        snap.modules
+        matches!(err, CoverClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for {{error, _}}, got {err:?}"
     );
 }
 
@@ -464,7 +464,9 @@ fn cluster_error_variant_is_constructible() {
     // The Cluster variant is only produced by the ClusterCoverSession fan-out
     // path; we verify it is constructible and Display-serialises correctly
     // without needing a full cluster setup.
-    let err = CoverClientError::Cluster("peer node down".to_owned());
+    let err = CoverClientError::Cluster {
+        source: Box::from("peer node down"),
+    };
     let s = err.to_string();
     assert!(s.contains("cluster session error"), "{s}");
     assert!(s.contains("peer node down"), "{s}");

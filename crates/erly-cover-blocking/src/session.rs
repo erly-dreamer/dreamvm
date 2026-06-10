@@ -11,7 +11,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 use crate::error::CoverClientError;
 use crate::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
-    fp_uncover_fire_and_forget,
+    fp_uncover_cleanup, fp_uncover_fire_and_forget,
 };
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
@@ -28,9 +28,9 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })
 }
 
 fn drive_pending<A: Adapter>(
@@ -49,7 +49,9 @@ fn drive_pending<A: Adapter>(
             context,
             term: TermDescription::OtherShape,
         },
-        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter(e.to_string()),
+        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
+            source: Box::new(e),
+        },
     })
 }
 
@@ -57,12 +59,16 @@ fn drive_pending<A: Adapter>(
 ///
 /// Called when `AnchorPolicy::RequireAnchor` is in effect and the anchor
 /// install fails because the companion library is absent.
-pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverClientError {
+pub(crate) fn anchor_err_to_cover<E: std::error::Error + Send + Sync + 'static>(
+    e: AnchorError<E>,
+) -> CoverClientError {
     match e {
         AnchorError::Companion(_) => CoverClientError::AnchorRequired {
             reason: "companion library not available or incompatible; anchor install failed",
         },
-        AnchorError::Adapter(inner) => CoverClientError::Adapter(inner.to_string()),
+        AnchorError::Adapter(inner) => CoverClientError::Adapter {
+            source: Box::new(inner),
+        },
         AnchorError::SpawnNotNegotiated(s) => CoverClientError::SpawnNotNegotiated(s),
         AnchorError::Rpc(_) => CoverClientError::AnchorRequired {
             reason: "anchor RPC did not complete (badrpc or node-not-connected)",
@@ -416,13 +422,13 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             CoverPath::FormPatch => {
                 match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
                     Ok(states) => states,
-                    Err((partial_states, instrument_err)) => {
+                    Err((partial_items, instrument_err)) => {
                         // Some modules were instrumented before the failure.
                         // Best-effort uncover so we don't leak counter arrays on
                         // the peer. The reply is ignored; errors here are secondary
                         // to the original instrument_err.
-                        if !partial_states.is_empty() {
-                            let _ = fp_uncover_all(rpc, adapter, &partial_states, timeout);
+                        if !partial_items.is_empty() {
+                            let _ = fp_uncover_cleanup(rpc, adapter, &partial_items, timeout);
                         }
                         return Err(instrument_err);
                     }

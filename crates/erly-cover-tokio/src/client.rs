@@ -393,14 +393,13 @@ fn blocking_to_tokio_err(e: erly_cover_blocking::CoverClientError) -> CoverTokio
             CoverTokioClientError::UnexpectedReply { context, term }
         }
         BE::NotCovered { module } => CoverTokioClientError::NotCovered { module },
-        BE::ResetFailed { reason } => CoverTokioClientError::ResetFailed { reason },
         BE::SpawnNotNegotiated(s) => CoverTokioClientError::SpawnNotNegotiated(s),
         BE::FormPatchDeferred { reason } => CoverTokioClientError::FormPatchDeferred { reason },
         // These blocking-only variants should not arise from native-path parse helpers,
         // but map defensively rather than silently discarding.
-        BE::Adapter(msg) => CoverTokioClientError::UnexpectedReply {
+        BE::Adapter { source } => CoverTokioClientError::UnexpectedReply {
             context: "adapter (unexpected in tokio path)",
-            term: erly_etf::TermDescription::Atom(msg),
+            term: erly_etf::TermDescription::Atom(source.to_string()),
         },
         BE::InstrumentationFailed { .. } => CoverTokioClientError::FormPatchDeferred {
             reason: "instrumentation-failed in tokio path (unexpected)",
@@ -414,9 +413,9 @@ fn blocking_to_tokio_err(e: erly_cover_blocking::CoverClientError) -> CoverTokio
         BE::AlreadyCovered { .. } => CoverTokioClientError::FormPatchDeferred {
             reason: "already-covered in tokio path (unexpected)",
         },
-        BE::Cluster(msg) => CoverTokioClientError::UnexpectedReply {
+        BE::Cluster { source } => CoverTokioClientError::UnexpectedReply {
             context: "cluster (unexpected in single-peer tokio path)",
-            term: erly_etf::TermDescription::Atom(msg),
+            term: erly_etf::TermDescription::Atom(source.to_string()),
         },
         BE::ActionCountOverflow(_) => CoverTokioClientError::FormPatchDeferred {
             reason: "action-count-overflow in tokio path (unexpected)",

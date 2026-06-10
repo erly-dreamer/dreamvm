@@ -60,8 +60,16 @@ pub enum CoverClientError {
     },
 
     /// Adapter-level transport failure.
-    #[error("adapter error: {0}")]
-    Adapter(String),
+    ///
+    /// The typed source is boxed and preserved so consumers can downcast or
+    /// walk the source chain. Previously stringified; widened to keep the
+    /// chain intact.
+    #[error("adapter error: {source}")]
+    Adapter {
+        /// The typed adapter error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 
     /// The registered action count for an anchor `cleanup_anchor` RPC
     /// overflows `i32`, the wire width the companion expects.
@@ -84,10 +92,17 @@ pub enum CoverClientError {
     },
 
     /// Per-peer cluster-session error surfaced from the fan-out layer.
-    /// Carries a human-readable description; the raw `SessionError` is not
-    /// kept because `SessionError<E>` only implements `Error` when `E: Error`.
-    #[error("cluster session error: {0}")]
-    Cluster(String),
+    ///
+    /// The typed source is boxed so consumers can downcast or walk the source
+    /// chain. The boxing sidesteps the `SessionError<E>: Error only when
+    /// E: Error` bound; the concrete `E` is captured at the call site where
+    /// it is known to satisfy `Error + Send + Sync`.
+    #[error("cluster session error: {source}")]
+    Cluster {
+        /// The typed cluster error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 
     /// Form-patch path: module already instrumented by another cover-server
     /// session on the peer. Honour multi-tenancy.
@@ -112,14 +127,5 @@ pub enum CoverClientError {
     FormPatchDeferred {
         /// Static description of why form-patch was needed but not available.
         reason: &'static str,
-    },
-
-    /// `code:reset_coverage/1` returned `{error, Reason}`. Distinct from
-    /// [`CoverClientError::CoverNotAvailable`], which covers the
-    /// `coverage_support() = false` path only.
-    #[error("reset_coverage failed: {reason}")]
-    ResetFailed {
-        /// Human-readable reason from the peer-side error term.
-        reason: String,
     },
 }

@@ -308,7 +308,11 @@ async fn reset_ok_reply_succeeds() {
 }
 
 #[tokio::test]
-async fn reset_error_reply_surfaces_reset_failed() {
+async fn reset_unexpected_reply_surfaces_unexpected_reply() {
+    // `code:reset_coverage/1` never produces `{error, Reason}` -- it returns
+    // `ok` or raises `badarg` (surfaced as `{badrpc, {'EXIT', {badarg, _}}}`).
+    // An `{error, _}` shape is therefore `UnexpectedReply`, not a dedicated
+    // `ResetFailed` variant (which no longer exists).
     let error_reply = error_tuple(atom_term("not_supported"));
     let replies = vec![
         atom_term("true"),
@@ -321,8 +325,8 @@ async fn reset_error_reply_surfaces_reset_failed() {
     client.begin(config).await.unwrap();
     let err = client.reset().await.unwrap_err();
     assert!(
-        matches!(err, CoverTokioClientError::ResetFailed { .. }),
-        "expected ResetFailed, got {err:?}"
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
     );
 }
 

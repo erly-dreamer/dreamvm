@@ -22,6 +22,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 use crate::error::CoverClientError;
 use crate::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
+    fp_uncover_cleanup,
 };
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
@@ -39,9 +40,9 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })
 }
 
 fn drive_pending<A: Adapter>(
@@ -60,7 +61,9 @@ fn drive_pending<A: Adapter>(
             context,
             term: TermDescription::OtherShape,
         },
-        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter(e.to_string()),
+        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
+            source: Box::new(e),
+        },
     })
 }
 
@@ -180,9 +183,9 @@ where
         }
 
         if cover_state.is_empty() {
-            return Err(CoverClientError::Cluster(
-                "no peers initialized for cluster cover session".to_owned(),
-            ));
+            return Err(CoverClientError::Cluster {
+                source: Box::from("no peers initialized for cluster cover session"),
+            });
         }
 
         Ok(ClusterCoverSession {
@@ -433,9 +436,9 @@ fn begin_peer<A: Adapter>(
         CoverPath::FormPatch => {
             match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
                 Ok(states) => states,
-                Err((partial_states, instrument_err)) => {
-                    if !partial_states.is_empty() {
-                        let _ = fp_uncover_all(rpc, adapter, &partial_states, timeout);
+                Err((partial_items, instrument_err)) => {
+                    if !partial_items.is_empty() {
+                        let _ = fp_uncover_cleanup(rpc, adapter, &partial_items, timeout);
                     }
                     return Err(instrument_err);
                 }
@@ -713,5 +716,143 @@ impl std::fmt::Display for ArcError {
 impl std::error::Error for ArcError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use erly_dist_pool_blocking::{FanOutError, FanOutResult};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, NodeName};
+
+    use super::*;
+    use crate::types::ModuleFilter;
+
+    fn a(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("fits OTP cap")
+    }
+
+    fn node(s: &str) -> NodeName {
+        NodeName::parse(s).expect("valid node name")
+    }
+
+    // ---- apply_module_filter ----
+
+    #[test]
+    fn apply_module_filter_all_excludes_stdlib() {
+        let loaded = vec![a("kernel"), a("my_app"), a("cover_server")];
+        let result = apply_module_filter(&ModuleFilter::All, &loaded);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert!(!names.contains(&"kernel"), "kernel must be excluded by All");
+        assert!(!names.contains(&"cover_server"), "cover_ prefix excluded");
+        assert!(names.contains(&"my_app"));
+    }
+
+    #[test]
+    fn apply_module_filter_include_returns_named_set() {
+        let loaded = vec![a("kernel"), a("my_app"), a("other")];
+        let filter = ModuleFilter::Include(vec![a("my_app")]);
+        let result = apply_module_filter(&filter, &loaded);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].as_str(), "my_app");
+    }
+
+    #[test]
+    fn apply_module_filter_exclude_drops_named_modules() {
+        let loaded = vec![a("a"), a("b"), a("c")];
+        let filter = ModuleFilter::Exclude(vec![a("b")]);
+        let result = apply_module_filter(&filter, &loaded);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert_eq!(result.len(), 2);
+        assert!(names.contains(&"a"));
+        assert!(names.contains(&"c"));
+        assert!(!names.contains(&"b"));
+    }
+
+    // ---- parse_loaded_atoms ----
+
+    #[test]
+    fn parse_loaded_atoms_proper_list_of_atoms() {
+        let reply = Term::List {
+            elements: vec![
+                Term::Atom(a("mod_a")),
+                Term::Atom(a("mod_b")),
+                Term::Atom(a("mod_c")),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let result = parse_loaded_atoms(reply).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].as_str(), "mod_a");
+        assert_eq!(result[2].as_str(), "mod_c");
+    }
+
+    #[test]
+    fn parse_loaded_atoms_nil_gives_empty_vec() {
+        let result = parse_loaded_atoms(Term::Nil).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn parse_loaded_atoms_non_atom_element_is_unexpected_reply() {
+        let reply = Term::List {
+            elements: vec![Term::SmallInteger(42)],
+            tail: Box::new(Term::Nil),
+        };
+        assert!(matches!(
+            parse_loaded_atoms(reply),
+            Err(CoverClientError::UnexpectedReply { .. })
+        ));
+    }
+
+    // ---- fan_to_fleet ----
+
+    #[test]
+    fn fan_to_fleet_success_lands_in_successes() {
+        let fan: FanOutResult<Result<u32, CoverClientError>, FanOutError> = FanOutResult {
+            successes: vec![(node("peer@host"), Ok(42u32))],
+            failures: vec![],
+            skipped: vec![],
+        };
+        let fleet = fan_to_fleet(fan);
+        assert_eq!(fleet.successes.len(), 1);
+        assert_eq!(fleet.failures.len(), 0);
+        assert_eq!(fleet.skipped.len(), 0);
+        assert_eq!(fleet.successes[0].1, 42u32);
+    }
+
+    #[test]
+    fn fan_to_fleet_inner_err_becomes_failure() {
+        let cover_err = CoverClientError::UnexpectedReply {
+            context: "test",
+            term: erly_etf::TermDescription::OtherShape,
+        };
+        let fan: FanOutResult<Result<u32, CoverClientError>, FanOutError> = FanOutResult {
+            successes: vec![(node("peer@host"), Err(cover_err))],
+            failures: vec![],
+            skipped: vec![],
+        };
+        let fleet = fan_to_fleet(fan);
+        assert_eq!(fleet.successes.len(), 0);
+        assert_eq!(fleet.failures.len(), 1);
+    }
+
+    #[test]
+    fn fan_to_fleet_timeout_failure_is_fleet_timeout() {
+        let fan: FanOutResult<Result<u32, CoverClientError>, FanOutError> = FanOutResult {
+            successes: vec![],
+            failures: vec![(node("peer@host"), FanOutError::Timeout)],
+            skipped: vec![],
+        };
+        let fleet = fan_to_fleet(fan);
+        assert_eq!(fleet.failures.len(), 1);
+        assert!(matches!(
+            fleet.failures[0].1,
+            erly_cluster_fanout::FleetError::Timeout
+        ));
     }
 }

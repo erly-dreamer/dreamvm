@@ -77,6 +77,22 @@ pub(crate) struct SiteInfo {
     pub generated: bool,
 }
 
+/// Slim cleanup item returned by `fp_instrument_modules` on partial failure.
+///
+/// `fp_uncover_all` (called for normal end/reset paths) needs the full
+/// `FormPatchModuleState`. On a partial-instrumentation error path, only
+/// the module atom and the original `.beam` bytes are required to call
+/// `cover_uncover` -- the source, num_sites, and site_table are not needed.
+/// Carrying this slim type instead of cloning the full state avoids deep-
+/// copying every already-instrumented `Vec<u8>` beam binary on every failure.
+#[derive(Debug)]
+pub(crate) struct FormPatchCleanupItem {
+    /// Module atom.
+    pub module: Atom,
+    /// Original `.beam` bytes needed by `cover_uncover`.
+    pub original_beam: Vec<u8>,
+}
+
 /// Everything retained for one instrumented module on the form-patch path.
 #[derive(Debug, Clone)]
 pub(crate) struct FormPatchModuleState {
@@ -118,7 +134,9 @@ pub(crate) fn drive_pending<A: erly_erldist::Adapter>(
             context,
             term: TermDescription::OtherShape,
         },
-        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter(e.to_string()),
+        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
+            source: Box::new(e),
+        },
     })
 }
 
@@ -610,9 +628,9 @@ pub(crate) fn rpc_get_object_code<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("code"), a("get_object_code"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
     if let Some(reason) = is_badrpc(&reply) {
         return Err(CoverClientError::UnexpectedReply {
@@ -660,9 +678,9 @@ pub(crate) fn rpc_cover_instrument<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_instrument"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -718,9 +736,9 @@ pub(crate) fn rpc_cover_read<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_read"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -829,9 +847,9 @@ pub(crate) fn rpc_cover_uncover<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_uncover"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -875,9 +893,9 @@ pub(crate) fn rpc_check_not_instrumented<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("persistent_term"), a("get"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
     if let Some(reason) = is_badrpc(&reply) {
         return Err(CoverClientError::UnexpectedReply {
@@ -928,9 +946,9 @@ pub(crate) fn rpc_elixir_debug_info<A: erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("elixir_erl"), a("debug_info"), args);
-    adapter
-        .send(msg)
-        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
     // Handle {badrpc, Reason} before pattern-matching the success shape.
     // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
@@ -1124,37 +1142,52 @@ fn dbgi_is_elixir(beam_bytes: &[u8]) -> bool {
 ///
 /// Returns one `FormPatchModuleState` per successfully instrumented module.
 ///
-/// On error, returns `Err((partial_states, err))` where `partial_states`
-/// contains states for modules that were fully instrumented on the peer before
-/// the failure. The caller is responsible for uncovering those modules to avoid
-/// leaking instrumentation state on the remote node.
+/// On error, returns `Err((cleanup_items, err))` where `cleanup_items`
+/// contains slim `FormPatchCleanupItem` values for modules that were fully
+/// instrumented on the peer before the failure. The caller is responsible for
+/// calling `fp_uncover_cleanup` on those items to avoid leaking instrumentation
+/// state on the remote node. The slim type avoids deep-cloning every
+/// already-instrumented `Vec<u8>` beam binary on each failure path.
 pub(crate) fn fp_instrument_modules<A: erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     modules: &[Atom],
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverClientError)> {
-    let mut states = Vec::with_capacity(modules.len());
+) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchCleanupItem>, CoverClientError)> {
+    let mut states: Vec<FormPatchModuleState> = Vec::with_capacity(modules.len());
+
+    // Project accumulated states to slim cleanup items for error paths.
+    // This avoids deep-cloning every source String + site_table Vec<SiteInfo>
+    // just to call cover_uncover on failure; only module + original_beam are needed.
+    let cleanup_so_far = |states: &[FormPatchModuleState]| -> Vec<FormPatchCleanupItem> {
+        states
+            .iter()
+            .map(|s| FormPatchCleanupItem {
+                module: s.module.clone(),
+                original_beam: s.original_beam.clone(),
+            })
+            .collect()
+    };
 
     for module in modules {
         // Step 0: refuse to race another session's instrumentation of this
         // module (behavioural guarantee 3). Begin-path only; reset re-instruments.
         rpc_check_not_instrumented(rpc, adapter, module, timeout)
-            .map_err(|e| (states.clone(), e))?;
+            .map_err(|e| (cleanup_so_far(&states), e))?;
 
         // Step 1: get original .beam bytes.
-        let original_beam =
-            rpc_get_object_code(rpc, adapter, module, timeout).map_err(|e| (states.clone(), e))?;
+        let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)
+            .map_err(|e| (cleanup_so_far(&states), e))?;
 
         // Steps 2-5: parse, rewrite, print.
         // Route to the Elixir path when the Dbgi chunk uses the elixir_erl backend.
         let state = if dbgi_is_elixir(&original_beam) {
             instrument_module_elixir(rpc, adapter, module.clone(), original_beam, mode, timeout)
-                .map_err(|e| (states.clone(), e))?
+                .map_err(|e| (cleanup_so_far(&states), e))?
         } else {
             instrument_module(module.clone(), original_beam, mode)
-                .map_err(|e| (states.clone(), e))?
+                .map_err(|e| (cleanup_so_far(&states), e))?
         };
 
         // Step 6: companion compile + load. The module is now live on the peer;
@@ -1173,7 +1206,7 @@ pub(crate) fn fp_instrument_modules<A: erly_erldist::Adapter>(
             state.num_sites,
             timeout,
         )
-        .map_err(|e| (states.clone(), e))?;
+        .map_err(|e| (cleanup_so_far(&states), e))?;
 
         states.push(state);
     }
@@ -1243,6 +1276,32 @@ pub(crate) fn fp_uncover_all<A: erly_erldist::Adapter>(
     let mut first_err: Option<CoverClientError> = None;
     for state in states {
         let r = rpc_cover_uncover(rpc, adapter, &state.module, &state.original_beam, timeout);
+        if let Err(e) = r
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+/// Uncover modules from a partial-failure cleanup item list (best-effort).
+///
+/// Called by `fp_instrument_modules` error-handling callers. Uses the slim
+/// `FormPatchCleanupItem` type so the caller does not need to clone the full
+/// `FormPatchModuleState` just to send `cover_uncover` on failure.
+pub(crate) fn fp_uncover_cleanup<A: erly_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    items: &[FormPatchCleanupItem],
+    timeout: Duration,
+) -> Result<(), CoverClientError> {
+    let mut first_err: Option<CoverClientError> = None;
+    for item in items {
+        let r = rpc_cover_uncover(rpc, adapter, &item.module, &item.original_beam, timeout);
         if let Err(e) = r
             && first_err.is_none()
         {

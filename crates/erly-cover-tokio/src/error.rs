@@ -84,17 +84,6 @@ pub enum CoverTokioClientError {
         module: Atom,
     },
 
-    /// `code:reset_coverage/1` returned `{error, Reason}`. Distinct from
-    /// [`CoverNotAvailable`], which covers the `coverage_support() = false`
-    /// path only.
-    ///
-    /// [`CoverNotAvailable`]: CoverTokioClientError::CoverNotAvailable
-    #[error("reset_coverage failed: {reason}")]
-    ResetFailed {
-        /// Human-readable reason from the peer-side error term.
-        reason: String,
-    },
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -207,14 +196,6 @@ mod tests {
             module: Atom::known("my_mod"),
         };
         assert!(err.to_string().contains("my_mod"));
-    }
-
-    #[test]
-    fn reset_failed_displays_reason() {
-        let err = CoverTokioClientError::ResetFailed {
-            reason: "some_reason".to_owned(),
-        };
-        assert!(err.to_string().contains("some_reason"));
     }
 
     #[test]

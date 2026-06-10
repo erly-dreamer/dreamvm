@@ -228,9 +228,10 @@ pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
 ///   3-level nested 2-tuple. This is the shape we see in practice from the
 ///   cluster cover survey (`ClusterCoverSession::survey`).
 /// - **Direct-call path (e.g. some direct-MFA callers):** `{'EXIT', {badarg, _}}`
-///   or `{error, _}` can also appear. These are preserved for completeness.
+///   can also appear when the caller drives the BIF directly without going
+///   through `rpc:call`.
 ///
-/// All of these map to `CoverClientError::NotCovered`; the survey caller skips
+/// Both shapes map to `CoverClientError::NotCovered`; the survey caller skips
 /// such modules rather than aborting the whole snapshot.
 ///
 /// A `{badrpc, _}` that does NOT contain a badarg EXIT (e.g. `{badrpc,
@@ -273,12 +274,13 @@ pub fn parse_get_coverage(
             });
         }
 
-        // Direct-call path: {'EXIT', _} or {error, _}.
-        // These can arise when calling get_coverage/2 directly (not via
-        // rpc:call), e.g. from test helpers or direct-MFA callers.
+        // Direct-call path: {'EXIT', {badarg, _}}.
+        // `code:get_coverage/2` raises `badarg` when the module was not
+        // instrumented. On a direct-call path (not via rpc:call) this
+        // surfaces as `{'EXIT', {badarg, _}}`. Map it to NotCovered so
+        // the survey caller can skip the module rather than aborting.
         let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
-        let is_error = matches!(&elems[0], Term::Atom(a) if a.as_str() == "error");
-        if is_exit || is_error {
+        if is_exit {
             return Err(CoverClientError::NotCovered { module });
         }
     }
@@ -475,9 +477,15 @@ fn decode_atom(t: &Term) -> Result<Atom, CoverClientError> {
     }
 }
 
+/// Decode an arity or line integer from a coverage reply term.
+///
+/// Accepts non-negative integer terms that fit in `u32`. Values that exceed
+/// `u32::MAX` surface as `UnexpectedReply` rather than truncating silently;
+/// OTP arities and source-line numbers are always well within `u32::MAX`, so
+/// an out-of-range value signals a malformed reply.
 fn decode_arity(t: &Term) -> Result<u32, CoverClientError> {
     term_to_u64(t)
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 arity/line integer",
             term: erly_etf::describe_term(t),
@@ -547,21 +555,14 @@ pub fn args_reset_coverage(module: &Atom) -> Term {
 
 /// Parse the reply from `code:reset_coverage/1`.
 ///
-/// OTP returns `ok` on success, `{error, Reason}` on failure.
+/// `code:reset_coverage/1` (OTP 27+) returns the atom `ok` on success. On
+/// error (e.g. module not loaded with coverage enabled) the NIF raises
+/// `badarg`, which surfaces over `rpc:call` as
+/// `{badrpc, {'EXIT', {badarg, _}}}` -- never as `{error, Reason}`. Any
+/// non-`ok` shape is therefore `UnexpectedReply`.
 pub fn parse_reset_coverage(reply: Term) -> Result<(), CoverClientError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        Term::Tuple(elems) if elems.len() == 2 => {
-            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "error") {
-                let reason = format!("{:?}", erly_etf::describe_term(&elems[1]));
-                Err(CoverClientError::ResetFailed { reason })
-            } else {
-                Err(CoverClientError::UnexpectedReply {
-                    context: "code:reset_coverage/1",
-                    term: erly_etf::describe_term(&reply),
-                })
-            }
-        }
         _ => Err(CoverClientError::UnexpectedReply {
             context: "code:reset_coverage/1",
             term: erly_etf::describe_term(&reply),
@@ -649,18 +650,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_coverage_error() {
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("error")),
-            Term::Atom(Atom::known("not_supported")),
-        ]);
-        assert!(matches!(
-            parse_reset_coverage(reply),
-            Err(CoverClientError::ResetFailed { .. })
-        ));
-    }
-
-    #[test]
     fn get_coverage_badrpc_exit_badarg_is_not_covered() {
         // Over rpc:call (rex path): {badrpc, {'EXIT', {badarg, []}}}
         // This is the real shape we see from ClusterCoverSession::survey when
@@ -718,30 +707,6 @@ mod tests {
         let reply = Term::Tuple(vec![
             Term::Atom(Atom::known("EXIT")),
             Term::Tuple(vec![Term::Atom(Atom::known("badarg")), Term::Nil]),
-        ]);
-        let mut snap = CoverageSnapshot {
-            modules: Vec::new(),
-            mode: CoverageMode::Function,
-            path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
-        };
-        assert!(matches!(
-            parse_get_coverage(
-                CoverageMode::Function,
-                Atom::known("mymod"),
-                reply,
-                &mut snap
-            ),
-            Err(CoverClientError::NotCovered { .. })
-        ));
-    }
-
-    #[test]
-    fn get_coverage_error_tuple_reply_is_not_covered() {
-        // {error, _} -- module not supported / not instrumented.
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("error")),
-            Term::Atom(Atom::known("not_supported")),
         ]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
