@@ -21,8 +21,8 @@
 //! - `NodeUp` auto-discover when enabled.
 
 use erly_etf::Term;
-use erly_node_substrate::SubstrateEvent;
-use erly_node_substrate_conformance::StubSubstrate;
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_pg_host_core::{GroupDelta, PeerMessage, PeerVersion, PgHost, decode_peer_message};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -559,5 +559,368 @@ fn nodeup_event_ignored_when_not_enabled() {
     assert!(
         !has_send,
         "NodeUp before enable_peer_broadcast must not trigger discover"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v0 peer-protocol state-machine paths (OTP 23-28 legacy)
+//
+// The v0 wire forms (`sync` / `join` / `leave`) live alongside v1
+// (`local_data` / `update`) inside the state machine. Negotiated per peer
+// from the version field in the inbound `discover`, the host must:
+//   - reply to a v0 peer's discover with `{sync, Self, Proplist}`
+//     (`pg.erl::translate_local_data` legacy clause), NOT the v1
+//     `{local_data, Self, 0, Map}`,
+//   - broadcast a join to a v0 peer as `{join, Self, Group, Pids}` and a
+//     leave as `{leave, Self, Pids, [Groups]}` (`pg.erl::translate_update`
+//     legacy clause), NOT a v1 `{update, ...}`,
+//   - accept an inbound v0 `{sync, Peer, Proplist}` and register the
+//     snapshot exactly as it would a v1 `local_data` (`pg.erl::translate_message`
+//     legacy clause normalises both into the same downstream shape).
+// ---------------------------------------------------------------------------
+
+/// Peel `{'$gen_cast', Inner}` off `term`, returning `Inner` or `term` if
+/// the envelope is absent. Mirrors the encoder's wrap of the discover reply
+/// (`encode_local_data` wraps for both v0 and v1).
+fn peel_gen_cast(term: &Term) -> &Term {
+    if let Term::Tuple(elems) = term
+        && elems.len() == 2
+        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "$gen_cast")
+    {
+        return &elems[1];
+    }
+    term
+}
+
+/// The tag atom at position 0 of an outer tuple, or `None` for non-tuples
+/// / empty tuples / non-atom first element.
+fn tuple_tag(term: &Term) -> Option<&str> {
+    match term {
+        Term::Tuple(elems) => match elems.first() {
+            Some(Term::Atom(a)) => Some(a.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[test]
+fn v0_peer_discover_triggers_sync_reply_not_local_data() {
+    // OTP `pg.erl::translate_local_data` (legacy clause): a v1 node replying
+    // to a v0 peer's discover returns `{'$plain_message', {sync, self(),
+    // maps:to_list(LocalState)}}`, which `data_publisher` then sends. The v0
+    // peer would not recognise the v1 `{local_data, Self, 0, Map}` shape, so
+    // the state machine MUST emit the legacy 3-tuple.
+    //
+    // We feed a v0 discover and assert the recorded outbound reply is
+    // `{'$gen_cast', {sync, Self, [{Group, [Pid]}]}}`, NOT the v1
+    // `{local_data, Self, 0, #{Group => [Pid]}}`.
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).unwrap();
+    let self_pid = pg.self_pid().clone();
+
+    // Seed a local member so the snapshot is non-trivial. join_many requires a
+    // local pid; spawn one and use it as the group member.
+    let local_member = sub
+        .spawn_local(SpawnOptions { trap_exit: false })
+        .unwrap()
+        .0;
+    pg.join_many(&mut sub, group("g"), vec![local_member.clone()])
+        .unwrap();
+
+    let ops_before = sub.ops().len();
+
+    // Inbound v0 discover: `{discover, Peer, 0}`.
+    let peer = peer_pid("v0peer@h", 100);
+    pg.handle_peer_message(
+        &mut sub,
+        &Term::Tuple(vec![
+            Term::Atom(Atom::known("discover")),
+            Term::Pid(peer.clone()),
+            Term::SmallInteger(0),
+        ]),
+    )
+    .unwrap();
+
+    // Collect only the sends that came from this discover.
+    let new_ops: Vec<_> = sub.ops().into_iter().skip(ops_before).collect();
+    let new_payloads: Vec<Term> = new_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            StubSubstrateOp::Send { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+
+    // The first send is the discover reply (the second is our own discover
+    // back to the new peer; see data_publisher.erl::handle_info({discover,...})
+    // mutual-discovery).
+    let reply = new_payloads
+        .iter()
+        .map(peel_gen_cast)
+        .find(|t| matches!(tuple_tag(t), Some("sync") | Some("local_data")))
+        .expect("expected discover reply (sync or local_data) in outbound sends");
+
+    // Must be the legacy 3-tuple, NOT v1's 4-tuple.
+    match reply {
+        Term::Tuple(elems) => {
+            assert_eq!(
+                tuple_tag(reply),
+                Some("sync"),
+                "v0 peer must get sync reply, got tag {:?}: {reply:?}",
+                tuple_tag(reply)
+            );
+            assert_eq!(elems.len(), 3, "{{sync, Self, Proplist}} is a 3-tuple");
+            assert!(
+                matches!(&elems[1], Term::Pid(p) if p == &self_pid),
+                "sync carries Self pid"
+            );
+            // Proplist body: `[{Group, [Member]}]`.
+            match &elems[2] {
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    assert_eq!(elements.len(), 1, "one group in snapshot");
+                    match &elements[0] {
+                        Term::Tuple(t) if t.len() == 2 => {
+                            assert_eq!(&t[0], &group("g"));
+                            // `[Member]`
+                            match &t[1] {
+                                Term::List {
+                                    elements: pids,
+                                    tail: t2,
+                                } if matches!(**t2, Term::Nil) => {
+                                    assert_eq!(pids.len(), 1);
+                                    assert!(matches!(&pids[0], Term::Pid(p) if p == &local_member));
+                                }
+                                other => panic!("expected pid list, got {other:?}"),
+                            }
+                        }
+                        other => panic!("expected {{Group, Pids}} tuple, got {other:?}"),
+                    }
+                }
+                other => panic!("expected proplist body, got {other:?}"),
+            }
+        }
+        other => panic!("expected tuple, got {other:?}"),
+    }
+
+    // Guard against regression: no v1 `local_data` 4-tuple should appear.
+    let v1_replies = new_payloads
+        .iter()
+        .map(peel_gen_cast)
+        .filter(|t| matches!(tuple_tag(t), Some("local_data")))
+        .count();
+    assert_eq!(
+        v1_replies, 0,
+        "v0 peer must not receive v1 local_data shape"
+    );
+}
+
+#[test]
+fn v0_peer_broadcast_update_splits_into_legacy_join_and_leave() {
+    // OTP `pg.erl::translate_update` (legacy clause): a v1 update bound for a
+    // v0 peer is split into a list of `{leave, Self, Remove, Groups}` followed
+    // by `{join, Self, Group, Add}` plain messages (leaves precede joins; one
+    // leave per shared-remove-set, one join per group). Our `encode_update`
+    // implements the same split.
+    //
+    // We establish a v0 peer (via v0 discover), then issue both a local join
+    // and a local leave that share a single group. The recorded outbound
+    // sends to that peer MUST be the legacy 4-tuples, NOT a single v1
+    // `{update, Self, [...]}`.
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).unwrap();
+    let self_pid = pg.self_pid().clone();
+
+    // Establish a v0 peer.
+    let peer = peer_pid("v0peer@h", 200);
+    pg.handle_peer_message(
+        &mut sub,
+        &Term::Tuple(vec![
+            Term::Atom(Atom::known("discover")),
+            Term::Pid(peer.clone()),
+            Term::SmallInteger(0),
+        ]),
+    )
+    .unwrap();
+
+    // Drain the recorded sends (sync reply + our discover-back) so we only
+    // observe the broadcast sends below.
+    let ops_after_discover = sub.ops().len();
+
+    // Local join, then local leave, of two distinct pids in the same group.
+    let m1 = sub
+        .spawn_local(SpawnOptions { trap_exit: false })
+        .unwrap()
+        .0;
+    let m2 = sub
+        .spawn_local(SpawnOptions { trap_exit: false })
+        .unwrap()
+        .0;
+    pg.join(&mut sub, group("g"), m1.clone()).unwrap();
+    pg.join(&mut sub, group("g"), m2.clone()).unwrap();
+    pg.leave(&mut sub, &group("g"), &m1).unwrap();
+
+    // Inspect only sends issued by the broadcasts.
+    let broadcast_payloads: Vec<Term> = sub
+        .ops()
+        .into_iter()
+        .skip(ops_after_discover)
+        .filter_map(|op| match op {
+            StubSubstrateOp::Send { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+
+    // No `update` (v1) tuples should appear -- the broadcast is v0.
+    let v1_updates = broadcast_payloads
+        .iter()
+        .filter(|t| tuple_tag(t) == Some("update"))
+        .count();
+    assert_eq!(
+        v1_updates, 0,
+        "v0 peer must not receive v1 update broadcasts, got {broadcast_payloads:?}"
+    );
+
+    // We expect at least one `{join, Self, g, [m1]}` (from the first join),
+    // one `{join, Self, g, [m2]}` (from the second), and one
+    // `{leave, Self, [m1], [g]}` (from the leave).
+    let joins: Vec<&Term> = broadcast_payloads
+        .iter()
+        .filter(|t| tuple_tag(t) == Some("join"))
+        .collect();
+    let leaves: Vec<&Term> = broadcast_payloads
+        .iter()
+        .filter(|t| tuple_tag(t) == Some("leave"))
+        .collect();
+    assert_eq!(joins.len(), 2, "two joins, got {joins:?}");
+    assert_eq!(leaves.len(), 1, "one leave, got {leaves:?}");
+
+    // Verify the join shape: `{join, Self, g, [Pid]}` (4-tuple per OTP
+    // `translate_update` line 577).
+    for j in &joins {
+        match j {
+            Term::Tuple(elems) => {
+                assert_eq!(elems.len(), 4, "join is a 4-tuple");
+                assert!(matches!(&elems[1], Term::Pid(p) if p == &self_pid));
+                assert_eq!(&elems[2], &group("g"));
+                // `[Pid]` -- single-element list.
+                assert!(
+                    matches!(&elems[3], Term::List { elements, tail } if elements.len() == 1 && matches!(**tail, Term::Nil)),
+                    "join carries [Pid] list, got {:?}",
+                    &elems[3]
+                );
+            }
+            other => panic!("expected join tuple, got {other:?}"),
+        }
+    }
+
+    // Verify the leave shape: `{leave, Self, [Pid], [Group]}` (4-tuple per OTP
+    // `translate_update` line 571; Remove is a pid list, Groups is a group list).
+    let leave = leaves[0];
+    match leave {
+        Term::Tuple(elems) => {
+            assert_eq!(elems.len(), 4, "leave is a 4-tuple");
+            assert!(matches!(&elems[1], Term::Pid(p) if p == &self_pid));
+            // Remove = `[m1]`
+            match &elems[2] {
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    assert_eq!(elements.len(), 1);
+                    assert!(matches!(&elements[0], Term::Pid(p) if p == &m1));
+                }
+                other => panic!("expected pid list, got {other:?}"),
+            }
+            // Groups = `[g]`
+            match &elems[3] {
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    assert_eq!(elements, &vec![group("g")]);
+                }
+                other => panic!("expected group list, got {other:?}"),
+            }
+        }
+        other => panic!("expected leave tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn v0_sync_inbound_registers_peer_snapshot() {
+    // OTP `pg.erl::translate_message` (legacy `{sync, Peer, Sync}` clause):
+    // normalises to `{local_data, Peer, 0, maps:from_list(Sync), GlobalView}`,
+    // which `data_publisher` then handles via its v1 local_data path. The
+    // host's `decode_peer_message` mirrors this -- a `{sync, ...}` term
+    // decodes to `PeerMessage::LocalData { version: V0, ... }` -- and
+    // `handle_peer_message` dispatches to `on_local_data`, registering the
+    // peer with its snapshotted memberships.
+    //
+    // We feed an inbound `{sync, Peer, Proplist}` and assert the peer is
+    // registered, its members appear in `get_members`, and the peer is
+    // tracked with v0 version (verified via subsequent broadcast shape).
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).unwrap();
+
+    let peer = peer_pid("v0peer@h", 300);
+    let m1 = remote_member("v0peer@h", 301);
+    let m2 = remote_member("v0peer@h", 302);
+
+    // Inbound `{sync, Peer, [{g, [m1, m2]}]}`. Unlike v1's discover-then-
+    // local_data pair, OTP's legacy peer announces itself via a single sync
+    // tuple (the v0 `sync` carries both peer identity and snapshot). Our
+    // `on_local_data` registers an unknown peer up-front (host.rs:
+    // `if !self.peers.contains_key(&peer) { register_peer(...) }`).
+    let sync_term = Term::Tuple(vec![
+        Term::Atom(Atom::known("sync")),
+        Term::Pid(peer.clone()),
+        Term::List {
+            elements: vec![Term::Tuple(vec![
+                group("g"),
+                Term::List {
+                    elements: vec![Term::Pid(m1.clone()), Term::Pid(m2.clone())],
+                    tail: Box::new(Term::Nil),
+                },
+            ])],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let handled = pg.handle_peer_message(&mut sub, &sync_term).unwrap();
+    assert!(
+        handled,
+        "sync term must be recognised as a protocol message"
+    );
+
+    // The peer is now in the peer table, and its members are visible in the
+    // overlay.
+    assert_eq!(pg.peers(), vec![peer.clone()], "v0 peer must be registered");
+    assert_eq!(
+        members_sorted(pg.get_members(&group("g"))),
+        members_sorted(vec![m1.clone(), m2.clone()]),
+    );
+    // The group surfaces in which_groups (overlay view).
+    assert!(pg.which_groups().contains(&group("g")));
+
+    // Verify the peer was registered as V0 (not V1): any subsequent broadcast
+    // bound for it must use the legacy `{join, ...}` shape, never `{update, ...}`.
+    let ops_before_join = sub.ops().len();
+    let local_member = sub
+        .spawn_local(SpawnOptions { trap_exit: false })
+        .unwrap()
+        .0;
+    pg.join(&mut sub, group("g"), local_member.clone()).unwrap();
+    let after_join: Vec<Term> = sub
+        .ops()
+        .into_iter()
+        .skip(ops_before_join)
+        .filter_map(|op| match op {
+            StubSubstrateOp::Send { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let has_v0_join = after_join.iter().any(|t| tuple_tag(t) == Some("join"));
+    let has_v1_update = after_join.iter().any(|t| tuple_tag(t) == Some("update"));
+    assert!(
+        has_v0_join,
+        "broadcast to v0-registered peer must include legacy join, got {after_join:?}"
+    );
+    assert!(
+        !has_v1_update,
+        "broadcast to v0-registered peer must not emit v1 update, got {after_join:?}"
     );
 }
