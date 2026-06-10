@@ -431,13 +431,16 @@ on which constructor was used.
      tuple the worker's `exit(Reply)` produced. Matches an
      `AwaitingExecute` (or `AwaitingSpawn` when `{reply,
      error_only}` skipped the spawn-reply success path) pending
-     by `request_id`; the parser destructures `reason`,
-     verifies the embedded `result_ref` matches the entry's
-     stored `result_ref`, and resolves to `Ready` with the
-     typed `ErpcReply` term (`Return(_)`, `Throw(_)`,
-     `Exit(_)`, `Error(_)`, or `Error4(_, Stack)`). A
-     `noconnection` reason (the underlying dist channel broke
-     between spawn and reply) surfaces as `ErpcReply::Down(_)`.
+     by `request_id`; `handle_monitor_exit` first verifies the
+     embedded `result_ref` matches the entry's stored
+     `result_ref` (ignoring the event when it does not, so a
+     stale or unrelated MonitorPExit cannot resolve the
+     pending), then `ErpcReply::parse` destructures `reason`
+     into a typed `ErpcReply` term (`Return(_)`, `Throw(_)`,
+     `Exit(_)`, `Error(_)`, or `Error4(_, Stack)`) and the
+     entry resolves to `Ready`. A `noconnection` reason (the
+     underlying dist channel broke between spawn and reply)
+     surfaces as `ErpcReply::Down(_)`.
      OTP-23+ peers can emit either op 21 (plain
      `MONITOR_P_EXIT` with the reason in the control tuple) or
      op 28 (`PAYLOAD_MONITOR_P_EXIT` with the reason in a

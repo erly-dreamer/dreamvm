@@ -1818,6 +1818,15 @@ fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
     let matched = r.on_event(&event);
     assert_eq!(matched, None, "SpawnReply::Spawned must not resolve yet");
     assert_eq!(r.poll(id), Status::Pending, "still pending after Spawned");
+
+    // The pending must have transitioned AwaitingSpawn -> AwaitingExecute.
+    // Without this assertion, a regression that skipped the state advance
+    // would also pass (poll() returns Pending for both states).
+    assert_eq!(
+        r.debug_pending_variant(id),
+        Some("AwaitingExecute"),
+        "Spawned must advance the pending to AwaitingExecute"
+    );
 }
 
 #[test]

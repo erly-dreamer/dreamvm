@@ -1508,6 +1508,25 @@ impl Rpc {
         }
     }
 
+    /// Test-only inspection of the pending-entry variant.
+    ///
+    /// Returns the variant name ("AwaitingReply", "AwaitingSpawn",
+    /// "AwaitingExecute", "ServerCallAwaiting", "Ready") so tests can
+    /// pin internal state transitions that no other public observable
+    /// distinguishes -- for example the `AwaitingSpawn` -> `AwaitingExecute`
+    /// advance after a `SpawnReply::Spawned`. Not part of the public API
+    /// surface; the `#[doc(hidden)]` keeps it off the docs.rs page.
+    #[doc(hidden)]
+    pub fn debug_pending_variant(&self, id: PendingId) -> Option<&'static str> {
+        self.pending.get(&id).map(|entry| match entry {
+            PendingEntry::Awaiting => "Awaiting",
+            PendingEntry::ServerCallAwaiting { .. } => "ServerCallAwaiting",
+            PendingEntry::AwaitingSpawn { .. } => "AwaitingSpawn",
+            PendingEntry::AwaitingExecute { .. } => "AwaitingExecute",
+            PendingEntry::Ready { .. } => "Ready",
+        })
+    }
+
     /// Scan `ServerCallAwaiting` pendings for one whose `reply_wrapper` matches.
     ///
     /// Runs a linear scan over the pending map. `server_call` is rare and
