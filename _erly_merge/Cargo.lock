@@ -1213,6 +1213,7 @@ name = "erly-epmd-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-epmd",
+ "nix",
  "thiserror",
  "tokio",
 ]

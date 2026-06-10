@@ -12,6 +12,7 @@
 //!
 //! Reference: `lib/kernel/src/erl_epmd.erl`.
 
+use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -55,11 +56,12 @@ async fn read_exact_n(
     n: usize,
     reply_timeout: Duration,
 ) -> Result<Vec<u8>, EpmdTokioError> {
-    timeout(reply_timeout, read_exact_n_inner(stream, n))
-        .await
-        .unwrap_or(Err(EpmdTokioError::Timeout {
+    match timeout(reply_timeout, read_exact_n_inner(stream, n)).await {
+        Err(_elapsed) => Err(EpmdTokioError::Timeout {
             stage: TimeoutStage::Read,
-        }))
+        }),
+        Ok(inner) => inner,
+    }
 }
 
 async fn read_exact_n_inner(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>, EpmdTokioError> {
@@ -77,6 +79,18 @@ async fn read_exact_n_inner(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>,
                 });
             }
             Ok(k) => total += k,
+            // Peer reset surfaces as ConnectionReset on async reads; mirror
+            // the blocking sibling's mapping to Closed { stage } so consumers
+            // see the same typed shape regardless of substrate.
+            Err(source) if source.kind() == io::ErrorKind::ConnectionReset => {
+                return Err(EpmdTokioError::Closed {
+                    stage: if total == 0 {
+                        CloseStage::BeforeReply
+                    } else {
+                        CloseStage::MidReply
+                    },
+                });
+            }
             Err(source) => return Err(EpmdTokioError::Read(source)),
         }
     }
@@ -91,11 +105,12 @@ async fn read_to_eof(
     stream: &mut TcpStream,
     reply_timeout: Duration,
 ) -> Result<Vec<u8>, EpmdTokioError> {
-    timeout(reply_timeout, read_to_eof_inner(stream))
-        .await
-        .unwrap_or(Err(EpmdTokioError::Timeout {
+    match timeout(reply_timeout, read_to_eof_inner(stream)).await {
+        Err(_elapsed) => Err(EpmdTokioError::Timeout {
             stage: TimeoutStage::Read,
-        }))
+        }),
+        Ok(inner) => inner,
+    }
 }
 
 async fn read_to_eof_inner(stream: &mut TcpStream) -> Result<Vec<u8>, EpmdTokioError> {
@@ -112,6 +127,18 @@ async fn read_to_eof_inner(stream: &mut TcpStream) -> Result<Vec<u8>, EpmdTokioE
                 return Ok(buf);
             }
             Ok(k) => buf.extend_from_slice(&tmp[..k]),
+            // Peer reset is EOF for an unframed read-to-EOF body: any bytes
+            // accumulated so far are the complete reply. With no bytes yet,
+            // the reset is observed as a clean close before any reply, so
+            // surface Closed { BeforeReply }. Mirrors the blocking sibling.
+            Err(source) if source.kind() == io::ErrorKind::ConnectionReset => {
+                if buf.is_empty() {
+                    return Err(EpmdTokioError::Closed {
+                        stage: CloseStage::BeforeReply,
+                    });
+                }
+                return Ok(buf);
+            }
             Err(source) => return Err(EpmdTokioError::Read(source)),
         }
     }
@@ -305,16 +332,40 @@ impl EpmdClient {
 
         let mut stream = self.connect().await?;
         write_all(&mut stream, &frame).await?;
-        let reply = read_to_eof(&mut stream, self.reply_timeout).await?;
-        let resp = decode_names_response(&reply).map_err(EpmdTokioError::Decode)?;
 
-        if resp.epmd_port != u32::from(self.port) {
+        // Read only the 4-byte EPMD port header first and cross-check it
+        // against the port we actually connected to. OTP does the same in
+        // erl_epmd.erl (do_get_names + names_loop): the get_epmd_port() value
+        // is compared and the socket is closed immediately on mismatch,
+        // never reading the body. Matching that shape avoids draining a
+        // potentially large body from a wrong-instance reply.
+        let header = read_exact_n(&mut stream, 4, self.reply_timeout).await?;
+        let epmd_port = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        if epmd_port != u32::from(self.port) {
+            // Drop the stream: closes the socket without reading the body.
+            drop(stream);
             return Err(EpmdTokioError::EpmdPortMismatch {
-                got: resp.epmd_port,
+                got: epmd_port,
                 expected: self.port,
             });
         }
-        Ok(resp)
+
+        // Header matches; drain the body and hand the full buffer to the
+        // decoder.
+        let body = match read_to_eof(&mut stream, self.reply_timeout).await {
+            Ok(body) => body,
+            // An empty NAMES_RESP body (zero registered nodes) is legal: the
+            // daemon closes immediately after the 4-byte header. read_to_eof
+            // returns Closed { BeforeReply } in that case; treat as empty
+            // body.
+            Err(EpmdTokioError::Closed {
+                stage: CloseStage::BeforeReply,
+            }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut reply = header;
+        reply.extend_from_slice(&body);
+        decode_names_response(&reply).map_err(EpmdTokioError::Decode)
     }
 
     // -----------------------------------------------------------------------
@@ -375,7 +426,7 @@ impl EpmdClient {
         // and the remainder share this budget so the total block cannot exceed
         // the configured reply deadline regardless of how the daemon
         // fragments the reply.
-        let reply = timeout(self.reply_timeout, async {
+        let reply = match timeout(self.reply_timeout, async {
             // Peek at the first byte to determine which variant to expect:
             // ALIVE2_X_RESP (tag 118) or ALIVE2_RESP (tag 121).
             let tag_byte = read_exact_n_inner(&mut stream, 1).await?;
@@ -411,9 +462,12 @@ impl EpmdClient {
             Ok(reply)
         })
         .await
-        .unwrap_or(Err(EpmdTokioError::Timeout {
-            stage: TimeoutStage::Read,
-        }))?;
+        {
+            Err(_elapsed) => Err(EpmdTokioError::Timeout {
+                stage: TimeoutStage::Read,
+            }),
+            Ok(inner) => inner,
+        }?;
 
         let resp = decode_register_response(&reply).map_err(EpmdTokioError::Decode)?;
         finish_register(stream, resp, request)
@@ -424,21 +478,16 @@ impl EpmdClient {
     // -----------------------------------------------------------------------
 
     async fn connect(&self) -> Result<TcpStream, EpmdTokioError> {
-        timeout(self.reply_timeout, TcpStream::connect(self.addr))
-            .await
-            .unwrap_or(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
-            .map_err(|source| {
-                if source.kind() == std::io::ErrorKind::TimedOut {
-                    EpmdTokioError::Timeout {
-                        stage: TimeoutStage::Connect,
-                    }
-                } else {
-                    EpmdTokioError::Connect {
-                        addr: self.addr,
-                        source,
-                    }
-                }
-            })
+        match timeout(self.reply_timeout, TcpStream::connect(self.addr)).await {
+            Err(_elapsed) => Err(EpmdTokioError::Timeout {
+                stage: TimeoutStage::Connect,
+            }),
+            Ok(Err(source)) => Err(EpmdTokioError::Connect {
+                addr: self.addr,
+                source,
+            }),
+            Ok(Ok(stream)) => Ok(stream),
+        }
     }
 }
 

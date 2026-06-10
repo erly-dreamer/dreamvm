@@ -342,15 +342,24 @@ async fn names_connection_closed_before_reply() {
 }
 
 #[tokio::test]
-async fn names_decode_error() {
-    // The NAMES_RESP requires a 4-byte port header. Send fewer than 4 bytes
-    // to force the decoder to fail before it can parse the header.
+async fn names_truncated_header_is_mid_reply() {
+    // The NAMES_RESP starts with a 4-byte port header. Send fewer than 4
+    // bytes so the header-first read surfaces Closed(MidReply) -- mirrors
+    // the blocking sibling which reads the 4-byte header up front before
+    // touching the body. (Pre-refactor the path read-to-EOF the full reply
+    // and surfaced Decode via the codec's Truncated; post-refactor
+    // truncated header bytes never reach the decoder.)
     let addr = spawn_epmd_emitter(vec![0xFF, 0xDE, 0xAD]);
     let client = EpmdClient::new(addr);
     let err = client.names().await.expect_err("should fail");
     assert!(
-        matches!(err, EpmdTokioError::Decode(_)),
-        "expected Decode, got: {err}"
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::MidReply
+            }
+        ),
+        "expected Closed(MidReply), got: {err}"
     );
 }
 
@@ -650,6 +659,174 @@ async fn register_reply_close_after_tag_is_mid_reply() {
         ),
         "expected Closed(MidReply) when tag arrives then connection closes, got: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ConnectionReset is mapped to typed Closed (sibling-drift parity with
+// erly-epmd-blocking)
+// ---------------------------------------------------------------------------
+
+/// Force a TCP RST on drop by setting SO_LINGER to {on=1, linger=0}. This
+/// uses `nix::sys::socket::setsockopt` because `std::net::TcpStream::
+/// set_linger` is still behind the unstable `tcp_linger` feature.
+fn force_rst_on_drop(stream: &std::net::TcpStream) {
+    use nix::sys::socket::sockopt::Linger;
+    use std::os::unix::io::AsFd;
+    let linger = nix::libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    nix::sys::socket::setsockopt(&stream.as_fd(), Linger, &linger).expect("setsockopt SO_LINGER");
+}
+
+/// SO_LINGER with a zero timeout makes `drop` send an RST instead of FIN.
+/// The async client must observe ECONNRESET on the read side and surface it
+/// as the typed `Closed { stage }` rather than a raw `Read(io::Error)`.
+/// Mirrors the blocking sibling's reset-as-close mapping.
+///
+/// The harness drains the request frame first so the RST lands while the
+/// client is reading, not while it is still connecting -- a connect-time
+/// RST surfaces as `Connect { source }` which is a different (correct,
+/// well-tested) code path.
+#[tokio::test]
+async fn port_please_reset_before_reply_is_closed() {
+    let addr = spawn_epmd_harness(|mut stream| {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .ok();
+        // Drain the PORT_PLEASE request frame so the client has already
+        // sent its bytes (i.e. it is now in `read_to_eof`) when we RST.
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
+        }
+        force_rst_on_drop(&stream);
+        // Drop: kernel sends RST because SO_LINGER timeout is 0.
+        drop(stream);
+    });
+
+    let client = EpmdClient::new(addr);
+    let err = client
+        .port_please("x")
+        .await
+        .expect_err("reset should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::BeforeReply
+            }
+        ),
+        "expected Closed(BeforeReply) on RST, got: {err}"
+    );
+}
+
+/// Same as above but the peer writes one reply byte before issuing RST. The
+/// client has already accumulated bytes when ECONNRESET fires; `read_exact_n`
+/// must surface `Closed { MidReply }` (kill expects 2 bytes).
+///
+/// Some kernels deliver the data byte cleanly then surface ECONNRESET on the
+/// next read attempt; others coalesce data+RST and drop the byte, surfacing
+/// ECONNRESET immediately. Either is valid; the assertion permits both, as
+/// the load-bearing property is "typed Closed, not raw Read(io::Error)".
+#[tokio::test]
+async fn kill_reset_mid_reply_is_closed() {
+    let addr = spawn_epmd_harness(|mut stream| {
+        // Drain the request frame first so we send our partial reply
+        // strictly after the request bytes have arrived.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .ok();
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
+        }
+        // Send one of two expected reply bytes, then RST.
+        stream.write_all(b"O").ok();
+        force_rst_on_drop(&stream);
+        drop(stream);
+    });
+
+    let client = EpmdClient::new(addr);
+    let err = client.kill().await.expect_err("reset should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::MidReply
+            } | EpmdTokioError::Closed {
+                stage: CloseStage::BeforeReply
+            }
+        ),
+        "expected typed Closed on RST mid-reply, got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// names: header-first cross-check never reads the body on mismatch
+// ---------------------------------------------------------------------------
+
+/// When the 4-byte NAMES_RESP header advertises a port that does not match
+/// the connected port, the client must surface `EpmdPortMismatch` without
+/// draining the body. The harness writes the header then holds the socket
+/// open (no body, no FIN) for far longer than the client's reply deadline.
+/// With the header-first cross-check, the client returns immediately on
+/// mismatch and the test completes in well under the deadline. Without
+/// the cross-check, `read_to_eof` would wait for EOF and surface
+/// `Timeout { Read }` instead.
+#[tokio::test]
+async fn names_mismatch_never_reads_body() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_addr = listener.local_addr().expect("local_addr");
+    // Choose a header port value that cannot match the OS-assigned port.
+    let bogus_header_port: u32 = 4369;
+    assert_ne!(
+        u32::from(server_addr.port()),
+        bogus_header_port,
+        "OS-assigned port collided with bogus header"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        // Drain the NAMES_REQ frame so we can prove the request reached us.
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
+        }
+        // Write only the 4-byte header; never write a body. Hold the
+        // socket open until the test signals teardown, so the body-read
+        // path would block on EOF rather than receiving FIN. With the
+        // header-first cross-check in place, the client never reaches a
+        // body read; it sees the mismatch and drops the socket.
+        stream.write_all(&bogus_header_port.to_be_bytes()).ok();
+        let _ = rx.recv();
+        drop(stream);
+    });
+
+    // Tight reply deadline: with the fix the client returns EpmdPortMismatch
+    // long before this; without the fix read_to_eof times out and surfaces
+    // Timeout { Read }.
+    let client = EpmdClient::with_reply_timeout(server_addr, Duration::from_millis(300));
+    let err = client.names().await.expect_err("mismatch should fail");
+    // Release the harness thread.
+    let _ = tx.send(());
+    match err {
+        EpmdTokioError::EpmdPortMismatch { got, expected } => {
+            assert_eq!(got, bogus_header_port);
+            assert_eq!(expected, server_addr.port());
+        }
+        other => panic!("expected EpmdPortMismatch, got: {other}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

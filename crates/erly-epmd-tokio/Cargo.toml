@@ -14,3 +14,9 @@ description = "Tokio async adapter for the erly-epmd EPMD client."
 erly-epmd = { path = "../erly-epmd" }
 tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "macros"] }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# Used to drive `SO_LINGER` for the ECONNRESET parity tests. `std::net::
+# TcpStream::set_linger` is gated behind the unstable `tcp_linger` feature
+# (rust-lang/rust#88494), so we set the sockopt directly via nix.
+nix = { workspace = true, features = ["socket"] }
