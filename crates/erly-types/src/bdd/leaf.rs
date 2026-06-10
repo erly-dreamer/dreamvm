@@ -1287,8 +1287,14 @@ fn check_bitstring_kind(line: &Line) -> bool {
         let mut acc = bits[0];
         for (u, b) in &bits[1..] {
             match bitstring_intersection(acc.0, acc.1, *u, *b) {
-                Some(merged) => acc = merged,
-                None => return true,
+                BitstringInter::NonEmpty(uu, bb) => acc = (uu, bb),
+                BitstringInter::Empty => return true,
+                // LCM overflowed u32: intersection is non-empty (the GCD
+                // base-alignment check passed) but we cannot represent it
+                // as a (u32, u32) progression. Be conservative: do not
+                // claim emptiness here, and skip the negative-subset
+                // check (which needs a concrete acc to be sound).
+                BitstringInter::Unknown => return false,
             }
         }
         for n in &line.negative {
@@ -1302,42 +1308,71 @@ fn check_bitstring_kind(line: &Line) -> bool {
     false
 }
 
+/// Result of intersecting two bitstring progressions.
+///
+/// `Unknown` means the intersection is non-empty but the resulting LCM
+/// exceeds `u32::MAX`, so the (unit, base) representation cannot hold
+/// it. Callers must treat `Unknown` as "not provably empty" (the
+/// conservative bias of the lattice) rather than collapse it to
+/// `Empty` -- that would be unsound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BitstringInter {
+    Empty,
+    NonEmpty(u32, u32),
+    Unknown,
+}
+
 /// Intersection of `<<_:b1, _:_*u1>>` and `<<_:b2, _:_*u2>>`.
 ///
 /// Bitstrings describe the set of bit-lengths `{b + k*u | k >= 0}`. Their
 /// intersection is non-empty iff the two arithmetic progressions share a
 /// common element; when non-empty it is another `(unit, base)` progression
 /// with `unit' = lcm(u1, u2)` and `base'` the smallest common element.
-/// Returns `None` when empty.
-fn bitstring_intersection(u1: u32, b1: u32, u2: u32, b2: u32) -> Option<(u32, u32)> {
+///
+/// Returns `Empty` when the two progressions provably share no element
+/// (the GCD-base-alignment check fails), `NonEmpty(u, b)` with a concrete
+/// witness when the result fits the `(u32, u32)` shape, and `Unknown`
+/// when the intersection is non-empty but `lcm` exceeds `u32::MAX` so the
+/// witness cannot be represented. The lattice's emptiness checks must
+/// treat `Unknown` as "not provably empty"; collapsing it to `Empty` is
+/// unsound (the integer-valued intersection still exists beyond u32
+/// range).
+fn bitstring_intersection(u1: u32, b1: u32, u2: u32, b2: u32) -> BitstringInter {
     if u1 == 0 && u2 == 0 {
-        return if b1 == b2 { Some((0, b1)) } else { None };
+        return if b1 == b2 {
+            BitstringInter::NonEmpty(0, b1)
+        } else {
+            BitstringInter::Empty
+        };
     }
     if u1 == 0 {
         return if b1 >= b2 && (b1 - b2).is_multiple_of(u2.max(1)) {
-            Some((0, b1))
+            BitstringInter::NonEmpty(0, b1)
         } else {
-            None
+            BitstringInter::Empty
         };
     }
     if u2 == 0 {
         return if b2 >= b1 && (b2 - b1).is_multiple_of(u1.max(1)) {
-            Some((0, b2))
+            BitstringInter::NonEmpty(0, b2)
         } else {
-            None
+            BitstringInter::Empty
         };
     }
     let g = gcd(u1, u2);
     let diff = (b1 as i64) - (b2 as i64);
     if !(diff.unsigned_abs() as u32).is_multiple_of(g) {
-        return None;
+        return BitstringInter::Empty;
     }
     // Solve via extended Euclidean / CRT in O(log(u1+u2)). We want the
     // smallest `bs >= max(b1, b2)` with `bs = b1 (mod u1)` and
     // `bs = b2 (mod u2)`.
     let lcm_u64 = (u1 as u64 / g as u64) * u2 as u64;
     if lcm_u64 > u32::MAX as u64 {
-        return None;
+        // The GCD check above already certified the progressions share
+        // a common element; we just cannot encode the resulting unit in
+        // u32. Conservative non-empty.
+        return BitstringInter::Unknown;
     }
     let lcm = lcm_u64 as u32;
     let m = (u2 / g) as i64;
@@ -1361,9 +1396,11 @@ fn bitstring_intersection(u1: u32, b1: u32, u2: u32, b2: u32) -> Option<(u32, u3
         bs += bump * lcm_i;
     }
     if bs < 0 || bs > u32::MAX as i128 {
-        return None;
+        // Smallest common offset itself doesn't fit u32. The
+        // intersection still exists at higher integer values.
+        return BitstringInter::Unknown;
     }
-    Some((lcm, bs as u32))
+    BitstringInter::NonEmpty(lcm, bs as u32)
 }
 
 /// Extended Euclidean algorithm. Returns `(x, y)` such that
@@ -1785,21 +1822,47 @@ mod tests {
 
     #[test]
     fn bitstring_unit_only_intersection() {
-        assert!(bitstring_intersection(8, 0, 16, 0).is_some());
-        assert!(bitstring_intersection(8, 1, 8, 0).is_none());
+        assert!(matches!(
+            bitstring_intersection(8, 0, 16, 0),
+            BitstringInter::NonEmpty(_, _)
+        ));
+        assert_eq!(bitstring_intersection(8, 1, 8, 0), BitstringInter::Empty);
     }
 
     #[test]
     fn bitstring_gcd_handles_offsets() {
-        assert!(bitstring_intersection(4, 3, 6, 7).is_some());
+        assert!(matches!(
+            bitstring_intersection(4, 3, 6, 7),
+            BitstringInter::NonEmpty(_, _)
+        ));
     }
 
     #[test]
     fn bitstring_crt_smallest_common_offset() {
-        assert_eq!(bitstring_intersection(4, 3, 6, 7), Some((12, 7)));
-        assert_eq!(bitstring_intersection(15, 0, 21, 0), Some((105, 0)));
+        assert_eq!(
+            bitstring_intersection(4, 3, 6, 7),
+            BitstringInter::NonEmpty(12, 7)
+        );
+        assert_eq!(
+            bitstring_intersection(15, 0, 21, 0),
+            BitstringInter::NonEmpty(105, 0)
+        );
         // 6k + 1 = 10j has no integer solution (odd RHS, even LHS).
-        assert_eq!(bitstring_intersection(6, 1, 10, 0), None);
+        assert_eq!(bitstring_intersection(6, 1, 10, 0), BitstringInter::Empty);
+    }
+
+    #[test]
+    fn bitstring_lcm_overflow_is_unknown_not_empty() {
+        // Coprime primes whose product exceeds u32::MAX:
+        // 65537 * 65539 = 4_295_098_243 > 2^32 = 4_294_967_296.
+        // Both progressions contain 0, so the intersection contains 0
+        // (non-empty). The LCM (== product, since coprime) overflows
+        // u32 so the witness is unrepresentable -- `Unknown`, never
+        // `Empty`.
+        assert_eq!(
+            bitstring_intersection(65537, 0, 65539, 0),
+            BitstringInter::Unknown
+        );
     }
 
     #[test]

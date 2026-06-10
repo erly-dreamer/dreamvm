@@ -206,6 +206,28 @@ fn binary_is_subtype_of_bitstring() {
     assert!(!ops::is_subtype(&ctx, ctx.bitstring_any(), ctx.binary()));
 }
 
+#[test]
+fn bitstring_intersection_lcm_overflow_stays_non_empty() {
+    // Two coprime u32 units (both prime) whose product exceeds u32::MAX:
+    //   65537 * 65539 = 4_295_098_243 > 2^32 = 4_294_967_296.
+    // Each progression contains 0 (base=0, both units divide 0), so the
+    // intersection contains 0 -- non-empty. A previous implementation
+    // returned `None` (treated as empty) once the LCM no longer fit in
+    // u32; the lattice must NOT claim the intersection is empty in that
+    // case.
+    let ctx = TypeCtx::new();
+    let a = ctx.bitstring(65537, 0);
+    let b = ctx.bitstring(65539, 0);
+    let inter = ops::inf(&ctx, a, b);
+    assert!(
+        !ops::is_empty(&ctx, inter),
+        "bitstring intersection with coprime units whose LCM overflows \
+         u32 must remain non-empty (the integer-valued intersection \
+         exists); the lattice's conservative bias forbids collapsing it \
+         to empty"
+    );
+}
+
 // --- Tuple ----------------------------------------------------------------
 
 #[test]
