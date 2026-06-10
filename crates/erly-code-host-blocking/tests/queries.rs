@@ -205,7 +205,7 @@ fn handle_mailbox_event_get_object_code_dispatches() {
 /// protocol: `code:is_loaded/1` is a direct ETS lookup
 /// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
 /// and `{is_loaded, Mod}` has no `handle_call/3` clause, so it falls to the
-/// catch-all that logs and returns `{noreply, S}` (`code_server.erl:383-385`).
+/// catch-all that logs and returns `{noreply, S}` (`code_server.erl:373-375`).
 /// The host stays faithful: `is_loaded` over code_call falls through to the
 /// no-reply path. The direct `CodeHost::is_loaded` API remains the way to
 /// query loaded status.
@@ -238,7 +238,7 @@ fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
 /// Unrecognised `{code_call, Pid, Req}` messages produce no outbound send.
 ///
 /// OTP's `code_server` returns `{noreply, S}` for unrecognised calls
-/// (`code_server.erl:383-385`). The host must not reply to the caller.
+/// (`code_server.erl:373-375`). The host must not reply to the caller.
 #[test]
 fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
     let mut node = test_node();

@@ -185,7 +185,13 @@ async fn handle_mailbox_event_get_object_code_dispatches() {
         CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
     };
 
-    let caller_pid = node.local_pid().await;
+    let (caller_pid, mut caller_mailbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
     let request = Term::Tuple(vec![
         Term::Atom(Atom::known("get_object_code")),
         Term::Atom(Atom::known("mymod")),
@@ -198,6 +204,41 @@ async fn handle_mailbox_event_get_object_code_dispatches() {
     let event = MailboxEvent::Message(msg);
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(result.is_ok(), "dispatch should not error: {result:?}");
+
+    // The host replies via {code_server, {Mod, Binary, Filename}} on the
+    // caller's mailbox. Verify the reply landed (and that the body matches
+    // the seeded module entry).
+    let received = caller_mailbox
+        .try_recv()
+        .expect("mailbox channel open")
+        .expect("expected a {code_server, _} reply for get_object_code");
+    let MailboxEvent::Message(term) = received else {
+        panic!("expected MailboxEvent::Message, got {received:?}");
+    };
+    let Term::Tuple(outer) = &term else {
+        panic!("expected outer Tuple, got {term:?}");
+    };
+    assert_eq!(outer.len(), 2, "reply envelope is {{code_server, Reply}}");
+    assert_eq!(outer[0], Term::Atom(Atom::known("code_server")));
+    let Term::Tuple(inner) = &outer[1] else {
+        panic!(
+            "expected inner Tuple {{Mod, Binary, Filename}}, got {:?}",
+            outer[1]
+        );
+    };
+    assert_eq!(inner.len(), 3, "inner reply is {{Mod, Binary, Filename}}");
+    assert_eq!(inner[0], Term::Atom(Atom::known("mymod")));
+    assert!(
+        matches!(inner[1], Term::Binary(_)),
+        "binary slot is a Binary"
+    );
+    // Filename slot: a charlist (List of SmallIntegers) or Nil when the
+    // seeded source path is empty -- see path_to_charlist in host-core.
+    assert!(
+        matches!(inner[2], Term::List { .. } | Term::Nil),
+        "filename slot is a charlist (List) or Nil, got {:?}",
+        inner[2]
+    );
 }
 
 #[tokio::test]

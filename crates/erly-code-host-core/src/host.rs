@@ -38,14 +38,14 @@ use crate::module_table::ModuleEntry;
 ///
 /// Unrecognised request shapes produce **no reply**, matching OTP's
 /// `code_server:handle_call/3` catch-all (`{noreply, S}` at
-/// `code_server.erl:383-385`).
+/// `code_server.erl:373-375`).
 ///
 /// `code:is_loaded/1` is NOT served over the `{code_call, ...}` protocol or
 /// over `gen_server:call`. In OTP, `code:is_loaded/1` is a direct ETS lookup
 /// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
 /// bypassing `gen_server` entirely. An inbound `{code_call, _, {is_loaded, M}}`
 /// or `{'$gen_call', _, {is_loaded, M}}` hits the catch-all
-/// (`code_server.erl:383-385`) and returns `{noreply, S}` with no reply. The
+/// (`code_server.erl:373-375`) and returns `{noreply, S}` with no reply. The
 /// host stays faithful: `is_loaded` over code_call or gen_call falls through
 /// to the no-reply path. Consumers query loaded status via the direct
 /// [`CodeHost::is_loaded`] method.
@@ -77,7 +77,8 @@ use crate::module_table::ModuleEntry;
 ///
 /// `code_server:call/1` in `code_server.erl:162-171` uses
 /// `{code_call, Pid, Req}`. The host registers the `code_server` name per
-/// `code_server.erl:226-229`. Layer 8 per `crates/xtask/src/main.rs::layer_map`.
+/// `code_server.erl:92` (`register(?MODULE, self())` inside `init/3`).
+/// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
 pub struct CodeHost<M> {
     pid: Pid,
     mailbox: M,
@@ -153,7 +154,7 @@ impl<M> CodeHost<M> {
     /// - [`SubstrateEvent::Message`] -- decoded as `{code_call, Pid, Req}` if
     ///   the shape matches; on a recognised `Req`, sends
     ///   `{code_server, Reply}` to the caller. Unrecognised requests produce
-    ///   no reply (`code_server.erl:383-385` catch-all). Non-matching
+    ///   no reply (`code_server.erl:373-375` catch-all). Non-matching
     ///   `Message` terms are silently ignored.
     /// - [`SubstrateEvent::GenCall`] -- dispatches the request; on a
     ///   recognised request, replies via `substrate.reply_gen_call`.
@@ -182,7 +183,7 @@ impl<M> CodeHost<M> {
                         .reply_gen_call(&envelope, reply)
                         .map_err(CodeHostError::Substrate)?;
                 }
-                // Unrecognised gen_call requests: no reply (code_server.erl:383-385).
+                // Unrecognised gen_call requests: no reply (code_server.erl:373-375).
                 Ok(None)
             }
             _ => {
@@ -221,7 +222,7 @@ impl<M> CodeHost<M> {
         let request = elements[2].clone();
         let Some(reply) = self.dispatch_request(&request) else {
             // Unrecognised request: OTP's code_server returns {noreply, S}
-            // (handle_call(Other,_From,S) at code_server.erl:383-385).
+            // (handle_call(Other,_From,S) at code_server.erl:373-375).
             // No reply is sent; the caller receives nothing.
             return Ok(None);
         };
@@ -243,7 +244,7 @@ impl<M> CodeHost<M> {
     ///
     /// Returns `Some(reply)` for recognised requests; `None` for unrecognised
     /// ones. OTP's `code_server:handle_call/3` returns `{noreply, S}` (no
-    /// reply) for unrecognised calls (`code_server.erl:383-385`), so callers
+    /// reply) for unrecognised calls (`code_server.erl:373-375`), so callers
     /// must not send when `None` is returned.
     ///
     /// Only `get_object_code` is served here. `code:is_loaded/1` is NOT a
@@ -277,7 +278,7 @@ impl<M> CodeHost<M> {
     /// Returns `{Module, Binary, Filename}` if the module is in the table,
     /// or `error` if not.
     ///
-    /// Reference: `code_server.erl:358-363` (handle_call clause).
+    /// Reference: `code_server.erl:358-362` (handle_call clause).
     pub fn get_object_code(&self, module: &Atom) -> Term {
         match self.table.get(module) {
             Some(entry) => {

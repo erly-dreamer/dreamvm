@@ -55,7 +55,11 @@ use erly_node_substrate::SubstrateEvent;
 /// (via the existing `From<MailboxEvent>` impl in `erly-node-blocking`) and
 /// dispatches it to [`CodeHost::handle_event`].
 ///
-/// Non-code_call, non-gen_call events are silently ignored by the host.
+/// Only `Message({code_call, ...})` and `GenCall` events drive any work.
+/// All other [`SubstrateEvent`] variants -- `Exit`, `MonitorDown`,
+/// `SysCall`, `SpawnRequest`, `NodeUp`, `NodeDown`, and any future
+/// variants -- are silently ignored by the host. Notably this includes
+/// `Message(_)` payloads that are not a `{code_call, _, _}` tuple.
 ///
 /// # Errors
 ///
