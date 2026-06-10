@@ -112,25 +112,20 @@ pub async fn connect(
             use std::net::ToSocketAddrs;
             (peer.host(), peer_port)
                 .to_socket_addrs()
-                .map_err(|e| DistTokioError::Connect {
-                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+                .map_err(|e| DistTokioError::Resolve {
+                    host: peer.host().to_owned(),
+                    port: peer_port,
                     source: e,
                 })?
                 .next()
-                .ok_or_else(|| DistTokioError::Connect {
-                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+                .ok_or_else(|| DistTokioError::Resolve {
+                    host: peer.host().to_owned(),
+                    port: peer_port,
                     source: std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
                         format!("no address found for {}:{}", peer.host(), peer_port),
                     ),
                 })
-        })
-        .map_err(|_| DistTokioError::Connect {
-            addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
-            source: std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                format!("could not resolve {}:{}", peer.host(), peer_port),
-            ),
         })?;
 
     let stream = time::timeout(options.connect_timeout, TcpStream::connect(peer_addr))

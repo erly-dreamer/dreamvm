@@ -26,6 +26,22 @@ pub enum DistTokioError {
         name: String,
     },
 
+    /// DNS resolution of the peer hostname failed.
+    ///
+    /// Distinct from [`Self::Connect`] which carries a resolved `SocketAddr`.
+    /// Emitted when `ToSocketAddrs` returns an error or an empty iterator
+    /// before a TCP connection attempt is made.
+    #[error("DNS resolution of {host}:{port} failed: {source}")]
+    Resolve {
+        /// The hostname that was queried.
+        host: String,
+        /// The port that was appended to the hostname for resolution.
+        port: u16,
+        /// The underlying I/O error from `ToSocketAddrs`.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// TCP connect to the peer failed.
     #[error("TCP connect to {addr} failed: {source}")]
     Connect {

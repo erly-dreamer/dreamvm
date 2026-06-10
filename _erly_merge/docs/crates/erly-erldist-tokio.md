@@ -190,6 +190,7 @@ pub enum DistTokioError {
     EpmdLookup(erly_epmd_tokio::EpmdTokioError),
     EpmdRegister(erly_epmd_tokio::EpmdTokioError),
     PeerNotRegistered { name: String },
+    Resolve { host: String, port: u16, source: io::Error },
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept(io::Error),

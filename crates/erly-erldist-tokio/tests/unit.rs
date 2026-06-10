@@ -629,3 +629,105 @@ async fn poll_with_timeout_still_services_overdue_ticks() {
          > tick_interval; ticks_sent before={ticks_before}, after={ticks_after}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0004: DNS resolution failure surfaces as typed Resolve variant
+//
+// When the peer hostname cannot be resolved, connect() must return
+// DistTokioError::Resolve (carrying the host string and port) rather than
+// fabricating a 127.0.0.1:port SocketAddr and returning DistTokioError::Connect
+// with a value the user never tried to connect to.
+//
+// The test runs a minimal mock EPMD that replies to a port_please with a
+// successful PORT2_RESP, so the failure happens at DNS resolution -- not at
+// EPMD lookup. The peer node name uses "does-not-exist.invalid" per RFC 6761,
+// which is guaranteed to fail DNS resolution on any conforming resolver.
+//
+// Fail-when-reverted: if the DNS-failure path is changed back to produce
+// DistTokioError::Connect, the match arm panics because the variant is Connect,
+// not Resolve.
+// ---------------------------------------------------------------------------
+
+/// Build a minimal EPMD PORT2_RESP for a given port.
+///
+/// Wire layout (from erly-epmd decode.rs):
+/// [tag=119][result=0][port:u16][nodetype:u8][protocol:u8]
+/// [highvsn:u16][lowvsn:u16][nlen:u16][name bytes][elen:u16][extra bytes]
+fn build_port2_resp(port: u16, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let nlen = name_bytes.len() as u16;
+    let mut resp = Vec::new();
+    resp.push(119u8); // TAG_PORT2_RESP
+    resp.push(0u8); // result = 0 (found)
+    resp.extend_from_slice(&port.to_be_bytes());
+    resp.push(77u8); // nodetype: Normal
+    resp.push(0u8); // protocol: TcpIpv4
+    resp.extend_from_slice(&6u16.to_be_bytes()); // highvsn
+    resp.extend_from_slice(&6u16.to_be_bytes()); // lowvsn
+    resp.extend_from_slice(&nlen.to_be_bytes());
+    resp.extend_from_slice(name_bytes);
+    resp.extend_from_slice(&0u16.to_be_bytes()); // elen = 0
+    resp
+}
+
+#[tokio::test]
+async fn dns_failure_surfaces_as_resolve_variant() {
+    // Spin up a mock EPMD: accept the port_please request and reply with a
+    // PORT2_RESP pointing to a port that will never be used (DNS fails first).
+    let mock_epmd = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock epmd");
+    let mock_epmd_addr: SocketAddr = mock_epmd.local_addr().expect("local_addr");
+
+    tokio::spawn(async move {
+        // Accept one connection: the port_please from EpmdClient.
+        let (mut stream, _) = mock_epmd.accept().await.expect("mock epmd accept");
+
+        // Read the port_please request (variable length; read all we can in one shot).
+        let mut req_buf = vec![0u8; 64];
+        let n = stream.read(&mut req_buf).await.unwrap_or(0);
+        assert!(n > 0, "mock epmd: expected port_please request, got EOF");
+
+        // Reply: port 9999 for node "peer" (the port is never reached; DNS
+        // resolution fails before the TCP connect).
+        let resp = build_port2_resp(9999, "peer");
+        stream.write_all(&resp).await.expect("write PORT2_RESP");
+        // Close the connection (read-to-eof on the client side).
+    });
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("local@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    // does-not-exist.invalid is guaranteed unresolvable per RFC 6761.
+    let peer = NodeName::parse("peer@does-not-exist.invalid").expect("valid node name");
+    let opts = ConnectOptions {
+        epmd_address: mock_epmd_addr,
+        connect_timeout: Duration::from_secs(5),
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let err = erly_erldist_tokio::connect(&local, &peer, COOKIE, &opts)
+        .await
+        .expect_err("unresolvable hostname must fail");
+
+    match err {
+        DistTokioError::Resolve { ref host, port, .. } => {
+            assert_eq!(
+                host, "does-not-exist.invalid",
+                "Resolve must carry the hostname, not a fabricated IP; got host={host:?}"
+            );
+            assert_eq!(
+                port, 9999,
+                "Resolve must carry the peer port from EPMD; got port={port}"
+            );
+        }
+        other => panic!(
+            "expected DistTokioError::Resolve for unresolvable hostname, \
+             got: {other:?}"
+        ),
+    }
+}
