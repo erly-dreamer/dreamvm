@@ -19,6 +19,13 @@
 //! - `sample` happy flow: start(count) + sleep(ok) + analyse + stop(count).
 //! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
 //! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
+//! - `sample` stop fails after successful analyse -> stop error discarded,
+//!   analyse Ok returned.
+//! - `sample` analyse fails -> stop cleanup still attempted before the
+//!   analyse error is returned.
+//! - `start` returns `BigInt` within 8 bytes -> `Ok(count)`.
+//! - `start` returns over-wide `BigInt` (> 8 bytes) -> `UnexpectedReply`.
+//! - `analyse_limit` and `analyse_module` `{badrpc, _}` -> `BadRpc`.
 //! - Decode error does not invalidate the connection.
 
 use std::sync::Arc;
@@ -27,7 +34,7 @@ use std::time::Duration;
 
 use erly_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
 use erly_erldist::DistMessage;
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
@@ -354,6 +361,177 @@ fn analyse_badrpc_surfaces_typed_error() {
             }
         ),
         "expected BadRpc for cprof:analyse/0, got {err:?}"
+    );
+}
+
+#[test]
+fn analyse_limit_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {undef, _}}} injected as the reply to
+    // cprof:analyse/1. Must surface as BadRpc, not Decode/UnexpectedReply.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.analyse_limit(1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:analyse/1",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:analyse/1, got {err:?}"
+    );
+}
+
+#[test]
+fn analyse_module_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to cprof:analyse/2.
+    // Must surface as BadRpc with the matching call label.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let m = Atom::known("lists");
+    let err = live.analyse_module(&m, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:analyse/2, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// extract_count BigInt paths
+// ---------------------------------------------------------------------------
+
+/// Build a positive `BigInt` term carrying `value` in little-endian
+/// base-256 digits. The minimum width is taken so the wire shape matches
+/// what OTP would emit for the same magnitude.
+fn bigint_u64_le(value: u64) -> Term {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = value;
+    while v != 0 {
+        digits.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}
+
+#[test]
+fn extract_count_bigint_within_8_bytes_decodes() {
+    // A count above i32::MAX that still fits in 8 bytes. Production-shaped
+    // -- OTP would surface this as a BigInt because it overflows the
+    // INTEGER_EXT signed-32 range, not because it overflows u64.
+    let count: u64 = 5_000_000_000;
+    let (mut live, _sent) = build_live(vec![bigint_u64_le(count)]);
+    let result = live.start(&CprofScope::All);
+    assert!(
+        matches!(result, Ok(c) if c == count),
+        "expected Ok({count}), got {result:?}"
+    );
+}
+
+#[test]
+fn extract_count_bigint_overflow_returns_unexpected_reply() {
+    // 9 bytes of little-endian digits -> magnitude exceeds u64. The
+    // bigint_to_u64 helper rejects this and extract_count maps the
+    // failure onto UnexpectedReply (the typed source is preserved in
+    // the boxed term).
+    let too_wide = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
+    });
+    let (mut live, _sent) = build_live(vec![too_wide]);
+    let err = live.start(&CprofScope::All).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for over-wide BigInt, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample() cleanup paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sample_stop_failure_after_successful_analyse_is_discarded() {
+    // Happy start+sleep+analyse, then stop returns an unexpected shape.
+    // sample() must return the analyse Ok result; the stop error is
+    // silently discarded so a successful measurement is not masked by a
+    // best-effort cleanup hiccup.
+    let replies = vec![
+        Term::SmallInteger(1),     // start count
+        atom_term("ok"),           // timer:sleep
+        valid_analyse_reply_all(), // analyse result
+        atom_term("nope"),         // stop -- bad shape, discarded
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+    assert!(
+        result.is_ok(),
+        "expected Ok despite stop failure, got {result:?}"
+    );
+    assert_eq!(result.unwrap().total_call_count(), 3);
+    // All four RPCs reach the wire: start, sleep, analyse, stop.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        4,
+        "start/sleep/analyse/stop should all have been sent"
+    );
+}
+
+#[test]
+fn sample_stop_cleanup_after_analyse_failure() {
+    // start ok, sleep ok, analyse returns a malformed tuple (Decode error).
+    // sample() must still attempt cprof:stop so breakpoints are removed
+    // on the remote, then return the analyse Decode error.
+    let bad_analyse = Term::Tuple(vec![Term::SmallInteger(0), atom_term("notalist")]);
+    let replies = vec![
+        Term::SmallInteger(1), // start count
+        atom_term("ok"),       // timer:sleep
+        bad_analyse,           // analyse -> Decode
+        Term::SmallInteger(0), // stop count (cleanup)
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::Decode {
+                call: "cprof:analyse/0",
+                ..
+            }
+        ),
+        "expected Decode for analyse leg, got {err:?}"
+    );
+    // All four RPCs reach the wire: start, sleep, analyse, stop. The stop
+    // cleanup is the load-bearing observable -- without it breakpoints
+    // would persist on the remote BEAM after sample() returned.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        4,
+        "stop cleanup must be attempted after analyse failure"
     );
 }
 
