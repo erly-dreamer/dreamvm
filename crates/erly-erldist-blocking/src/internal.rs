@@ -29,11 +29,28 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
     }
 }
 
-/// Return `true` for OS-level timeout errors (`TimedOut` or `WouldBlock`).
+/// Return `true` for OS-level errors that signal "the read or write reached
+/// its deadline without completing" in a deadline-bounded blocking context.
 ///
-/// `pub` so sibling adapter crates (`erly-erldist-tls-blocking`, ...) can
-/// reuse the canonical timeout-classification logic rather than copying it
-/// per-crate.
+/// `TimedOut` is the canonical syscall-level signal (`SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` expiry on Linux); `WouldBlock` is the equivalent on
+/// platforms that surface `EAGAIN` for a timed-out blocking syscall (BSDs,
+/// some libcs) and is the signal a stream in non-blocking mode emits when
+/// no I/O is available -- but only when the caller has installed an
+/// explicit deadline does that semantic collapse to "timeout."
+///
+/// # Contract
+///
+/// Call this **only** on errors from a `TcpStream` with a configured
+/// `set_read_timeout` / `set_write_timeout` (the deadline-bounded
+/// blocking shape this adapter uses everywhere). On a stream in
+/// non-blocking mode without a configured deadline, `WouldBlock`
+/// means "retry, no I/O available yet," not "timeout"; the caller must
+/// not collapse the two.
+///
+/// `pub` so sibling adapter crates (`erly-erldist-tls-blocking`, ...)
+/// can reuse the same classification rather than copying it per-crate.
+/// Sibling crates inherit this contract.
 pub fn is_timeout_error(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -164,6 +181,38 @@ pub(crate) fn compute_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     }
     h.update(challenge.to_string().as_bytes());
     h.finalize().into()
+}
+
+#[cfg(test)]
+mod is_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn is_timeout_error_recognises_timed_out() {
+        let e = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(is_timeout_error(&e));
+    }
+
+    #[test]
+    fn is_timeout_error_recognises_would_block() {
+        // In a deadline-bounded blocking context this is the equivalent
+        // signal on platforms that surface EAGAIN for blocking syscalls.
+        let e = io::Error::from(io::ErrorKind::WouldBlock);
+        assert!(is_timeout_error(&e));
+    }
+
+    #[test]
+    fn is_timeout_error_rejects_other_kinds() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Interrupted,
+        ] {
+            let e = io::Error::from(kind);
+            assert!(!is_timeout_error(&e), "unexpected timeout for {kind:?}");
+        }
+    }
 }
 
 #[cfg(test)]

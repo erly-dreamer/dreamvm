@@ -122,7 +122,7 @@ impl DistListener {
         let (stream, peer_addr) = loop {
             match self.listener.accept() {
                 Ok(pair) => break pair,
-                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if is_timeout_error(&e) => {
                     if Instant::now() >= deadline {
                         self.listener.set_nonblocking(false).ok();
                         return Err(DistBlockingError::Timeout {
@@ -635,7 +635,7 @@ impl DistListenerNoEpmd {
         let (stream, peer_addr) = loop {
             match self.listener.accept() {
                 Ok(pair) => break pair,
-                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if is_timeout_error(&e) => {
                     if Instant::now() >= deadline {
                         self.listener.set_nonblocking(false).ok();
                         return Err(DistBlockingError::Timeout {
