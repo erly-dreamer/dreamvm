@@ -2297,3 +2297,270 @@ where
         thread::sleep(sleep_between);
     }
 }
+
+#[cfg(test)]
+mod polling_helper_tests {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    use super::{PollStep, poll_until, retry_until_threshold, try_with_retry};
+
+    // -----------------------------------------------------------------------
+    // poll_until
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn poll_until_returns_found_immediately() {
+        let result: Result<u32, String> =
+            poll_until(|| PollStep::Found(42), Duration::from_secs(1));
+        assert_eq!(result, Ok(42));
+    }
+
+    #[test]
+    fn poll_until_returns_found_after_not_yet() {
+        let calls = Cell::new(0);
+        let result: Result<&str, String> = poll_until(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n < 2 {
+                    PollStep::NotYet
+                } else {
+                    PollStep::Found("ready")
+                }
+            },
+            Duration::from_secs(1),
+        );
+        assert_eq!(result, Ok("ready"));
+        assert!(calls.get() >= 3, "probe should run at least 3 times");
+    }
+
+    #[test]
+    fn poll_until_returns_fatal_immediately() {
+        let result: Result<u32, String> = poll_until(
+            || PollStep::Fatal("nope".to_string()),
+            Duration::from_secs(1),
+        );
+        assert_eq!(result, Err("nope".to_string()));
+    }
+
+    #[test]
+    fn poll_until_returns_err_on_deadline_exhaustion() {
+        // Tight 1ms budget; probe always says NotYet.
+        let started = Instant::now();
+        let result: Result<u32, String> = poll_until(|| PollStep::NotYet, Duration::from_millis(1));
+        let err = result.expect_err("should hit deadline");
+        assert!(
+            err.contains("exceeded budget"),
+            "error message should mention budget: {err}"
+        );
+        // Bound elapsed at one cadence tick + slack so the assertion does not
+        // race a heavily loaded scheduler.
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "deadline should bound wall time"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // try_with_retry
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn try_with_retry_succeeds_on_first_attempt() {
+        let calls = Cell::new(0);
+        let result: Result<&str, &str> = try_with_retry(
+            3,
+            Duration::from_millis(1),
+            |_| true,
+            || {
+                calls.set(calls.get() + 1);
+                Ok("ok")
+            },
+        );
+        assert_eq!(result, Ok("ok"));
+        assert_eq!(calls.get(), 1, "should not retry on success");
+    }
+
+    #[test]
+    fn try_with_retry_retries_classified_transient_then_succeeds() {
+        let calls = Cell::new(0);
+        let result: Result<u32, &str> = try_with_retry(
+            5,
+            Duration::from_millis(1),
+            |e| *e == "transient",
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n < 2 { Err("transient") } else { Ok(99) }
+            },
+        );
+        assert_eq!(result, Ok(99));
+        assert_eq!(calls.get(), 3, "two transients then one success");
+    }
+
+    #[test]
+    fn try_with_retry_short_circuits_on_non_retryable() {
+        let calls = Cell::new(0);
+        let result: Result<u32, &str> = try_with_retry(
+            5,
+            Duration::from_millis(1),
+            |e| *e == "transient",
+            || {
+                calls.set(calls.get() + 1);
+                Err("fatal")
+            },
+        );
+        assert_eq!(result, Err("fatal"));
+        assert_eq!(calls.get(), 1, "fatal classifier=false stops immediately");
+    }
+
+    #[test]
+    fn try_with_retry_returns_final_err_after_attempts_exhausted() {
+        let calls = Cell::new(0);
+        let result: Result<u32, &str> = try_with_retry(
+            3,
+            Duration::from_millis(1),
+            |_| true,
+            || {
+                calls.set(calls.get() + 1);
+                Err("transient")
+            },
+        );
+        assert_eq!(result, Err("transient"));
+        assert_eq!(calls.get(), 3, "exhausts the configured 3 attempts");
+    }
+
+    // -----------------------------------------------------------------------
+    // retry_until_threshold
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn retry_until_threshold_returns_when_predicate_true() {
+        let calls = Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result: u32 = retry_until_threshold(
+            deadline,
+            Duration::from_millis(1),
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                n
+            },
+            |r| *r >= 2,
+        );
+        assert_eq!(result, 2, "returns first value satisfying predicate");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn retry_until_threshold_returns_last_value_on_deadline() {
+        let calls = Cell::new(0);
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let result: u32 = retry_until_threshold(
+            deadline,
+            Duration::from_millis(1),
+            || {
+                calls.set(calls.get() + 1);
+                7
+            },
+            |_| false,
+        );
+        // Predicate never matches; the deadline check uses the last
+        // produced value as the return.
+        assert_eq!(result, 7);
+        assert!(calls.get() >= 1, "op runs at least once");
+    }
+}
+
+#[cfg(test)]
+mod node_spec_builder_tests {
+    use super::OtpNodeSpec;
+    use crate::otp_tls::OtpTlsConfig;
+
+    #[test]
+    fn with_tls_auto_chains_skip_application_readiness() {
+        // Documented load-bearing semantics: a TLS-only peer rejects the
+        // plaintext dist probe used by `wait_for_applications`, so the
+        // `with_tls` builder must auto-set `skip_application_readiness`.
+        let spec = OtpNodeSpec::new("tls_node");
+        assert!(!spec.skip_application_readiness, "default should be false");
+        let spec = spec.with_tls(OtpTlsConfig::default());
+        assert!(
+            spec.skip_application_readiness,
+            "with_tls must auto-chain skip_application_readiness"
+        );
+        assert!(spec.tls.is_some(), "with_tls populates the tls field");
+    }
+
+    #[test]
+    fn fluent_chaining_accumulates_into_self() {
+        // The builder returns `Self` by value; chained calls accumulate
+        // edits without resetting earlier state. Verify against two
+        // independent fields (cookie + readiness flag).
+        let spec = OtpNodeSpec::new("chained")
+            .cookie("custom_cookie")
+            .skip_application_readiness();
+        assert_eq!(spec.cookie, "custom_cookie");
+        assert!(spec.skip_application_readiness);
+        assert_eq!(spec.short_name, "chained");
+    }
+}
+
+#[cfg(test)]
+mod cluster_spec_builder_tests {
+    use super::OtpNodeSpec;
+    use crate::cluster::{MAX_CLUSTER_SIZE, OtpClusterSpec};
+
+    // -----------------------------------------------------------------------
+    // Panic guards
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[should_panic(expected = "size must be >= 1")]
+    fn new_panics_on_zero() {
+        let _ = OtpClusterSpec::new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds MAX_CLUSTER_SIZE")]
+    fn new_panics_above_max() {
+        let _ = OtpClusterSpec::new(MAX_CLUSTER_SIZE + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one node required")]
+    fn from_specs_panics_on_empty() {
+        let _ = OtpClusterSpec::from_specs(Vec::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds MAX_CLUSTER_SIZE")]
+    fn from_specs_panics_above_max() {
+        let specs: Vec<OtpNodeSpec> = (0..=MAX_CLUSTER_SIZE)
+            .map(|i| OtpNodeSpec::new(format!("n{i}")))
+            .collect();
+        let _ = OtpClusterSpec::from_specs(specs);
+    }
+
+    // -----------------------------------------------------------------------
+    // short_name_prefix
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn short_name_prefix_overwrites_per_spec_names() {
+        // Build a heterogeneous cluster with bespoke short names, then call
+        // short_name_prefix to confirm it rewrites every entry to
+        // `{prefix}{i}`. Documents that for bespoke names, the supplied
+        // specs should NOT be followed by a short_name_prefix call.
+        let specs = vec![
+            OtpNodeSpec::new("alpha"),
+            OtpNodeSpec::new("beta"),
+            OtpNodeSpec::new("gamma"),
+        ];
+        let cluster = OtpClusterSpec::from_specs(specs).short_name_prefix("node_");
+        assert_eq!(cluster.node_specs[0].short_name, "node_0");
+        assert_eq!(cluster.node_specs[1].short_name, "node_1");
+        assert_eq!(cluster.node_specs[2].short_name, "node_2");
+    }
+}

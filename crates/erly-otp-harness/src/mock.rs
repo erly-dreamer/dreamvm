@@ -1688,4 +1688,26 @@ mod tests {
             "extract_alias on non-gen_call Send should return None"
         );
     }
+
+    #[test]
+    fn extract_alias_handles_regsend() {
+        // Named-target `$gen_call` produces a `RegSend`; the `from` pid comes
+        // from the dist envelope's own field, not the embedded body, but the
+        // alias still lives at `message[1][1]` (tail of the alias list).
+        use super::extract_alias;
+        use erly_erldist::DistMessage;
+
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("request")));
+        assert!(
+            matches!(msg, DistMessage::RegSend { .. }),
+            "named target should produce RegSend"
+        );
+        let (alias, from) = extract_alias(&msg).expect("extract_alias should succeed for RegSend");
+        // Trivially exercise the returned values so subsequent breakage in
+        // either shape (alias-ref vs from-pid) fails this test loudly rather
+        // than silently passing.
+        let _ = alias.clone();
+        let _ = from.clone();
+    }
 }

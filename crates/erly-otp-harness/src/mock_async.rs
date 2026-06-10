@@ -492,6 +492,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_negotiated_flags_overrides_default() {
+        use erly_erldist::{DFlag, DFlags};
+        // Default DFlags do NOT include `Published` (the hidden-by-default
+        // pitfall recorded in CLAUDE.md). Force it on and verify the
+        // override propagates through `negotiated_flags()`.
+        let custom = DFlags::default().set(DFlag::Published);
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let adapter = adapter.with_negotiated_flags(custom);
+        assert_eq!(
+            adapter.negotiated_flags(),
+            custom,
+            "with_negotiated_flags should override the default"
+        );
+    }
+
+    #[tokio::test]
     async fn replies_then_drop_delivers_then_closes() {
         let reply = Term::Atom(atom("ok_reply"));
         let (mut adapter, sent) = MockAsyncAdapter::replies_then_drop(vec![reply]);
