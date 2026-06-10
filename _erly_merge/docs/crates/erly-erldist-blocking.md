@@ -518,7 +518,14 @@ The tick deadline tracking owns two timestamps:
   `now - last_write_at >= tick_interval` and no other writes
   are pending, send a tick frame and bump.
 - `last_read_at: Instant` -- bumped on every successful
-  decoded inbound event (or tick). If
+  non-zero socket read (regardless of whether the bytes
+  completed a frame). Mirrors OTP's `send_tick`
+  (`dist_util.erl ~1195`) which resets the tick counter when
+  the OS-level byte counter advances at all (`RDiff > 0`); a
+  peer dripping a large message over a high-latency link keeps
+  the OS byte counter moving even though no frame decodes
+  yet. `last_event_at` tracks decoded-event activity
+  separately for application-layer liveness. If
   `now - last_read_at > net_ticktime` (default 60 s), the
   peer is considered dead. The adapter surfaces this in two
   shapes for either consumer style: it queues a
@@ -768,12 +775,15 @@ pub enum DistBlockingError {
     Timeout { stage: TimeoutStage },
     ClosedDuringHandshake { reason: erly_erldist::CloseReason },
     AuthFailed { stage: erly_erldist::AuthStage },
+    CookieNotLatin1 { codepoint: u32 },
     PeerVersionTooOld { peer_supports: Option<u16> },
     MissingMandatoryFlags { missing: erly_erldist::DFlags },
+    EncodeOnSend { source: erly_erldist::DistError },
     DecodeAfterHandshake { source: erly_erldist::DistError },
     WriteBufferFull { pending_bytes: usize },
     PeerNotResponding,
     InvalidTickConfig { reason: &'static str },
+    Closed,
     TooManyPendingHandshakes { limit: u32 },
     HealthCheckMismatch,
     AcceptRefused {
@@ -781,10 +791,48 @@ pub enum DistBlockingError {
         decision: AcceptDecision,
         status_write_error: Option<io::Error>,
     },
-    Closed,
+    PeerStatusNok,
+    PeerStatusNotAllowed,
+    ConnectionAliveDeclined,
+    HandshakeFrameTooLarge { len: usize, max: usize },
+    PeerAbortedAlive,
+    BadAliveReply { got: Vec<u8> },
+    UnknownPeerStatus { status: Vec<u8> },
+    WaitPendingRejected { source: io::Error },
+    HandshakeFrameMalformed { frame: &'static str, reason: &'static str },
     PeerOutsideLocalSubnet { peer: IpAddr },
 }
 ```
+
+`CookieNotLatin1` separates the bad-cookie path
+(`gen_digest/2` returns `{error, bad_cookie}` when a codepoint
+exceeds U+00FF) from the digest-mismatch path
+(`recv_challenge_reply_failed`). Validation runs once at
+handshake entry; `compute_digest` then trusts a validated cookie
+and is infallible w.r.t. encoding.
+
+`HandshakeFrameMalformed` surfaces from
+`run_manual_acceptor_handshake_inner` when the send_name body
+is truncated, declares an out-of-range name length, or carries
+non-UTF-8 in the peer-name slot. Mirrors OTP's
+`dist_util.erl:773-794` `?shutdown({name, Data})` rather than
+fabricating an `unknown@unknown` peer identity.
+
+`HandshakeFrameTooLarge` also surfaces from the local frame
+encoders (`encode_status_frame`, `build_send_challenge_frame`)
+when an outbound body would exceed the wire's `u16` length
+prefix. In-tree callers stay well under the cap; the check
+hardens the adapter boundary against future direct callers.
+
+`PeerStatusNok`, `PeerStatusNotAllowed`, `ConnectionAliveDeclined`,
+`PeerAbortedAlive`, `BadAliveReply`, and `UnknownPeerStatus`
+surface the typed `DistError` variants for handshake-status
+rejections so callers can match them without digging through
+`CloseReason`. `WaitPendingRejected` carries the resolver
+closure's error from the up_pending path. `EncodeOnSend` wraps a
+`DistError` surfaced by `Connection::send` (encoded frame
+exceeds `u32::MAX` bytes, or the message requires a
+non-negotiated capability flag).
 
 `TimeoutStage` extends the EPMD adapter's three-variant enum
 with handshake plus probe stages: `Connect`, `Write`, `Read`,
@@ -1156,23 +1204,7 @@ removed rather than kept for history.
    `handshake.rs` calls `Connection::establish` directly
    (`src/handshake.rs:1186`); the in-memory TCP loopback pair
    was removed.
-4. **`HealthCheckMismatch` reachability.** *Resolved (ref
-   matching added).* `health_check` now matches each inbound
-   reply against the probe's own alias (canonical `ALIAS_SEND`
-   to our alias, or the legacy `Send`-to-pid `{[alias|Mref],
-   Reply}` shape); a message that is not our reply is ignored
-   and the probe keeps waiting, so unrelated traffic can no
-   longer read as success (the prior accept-any behaviour let a
-   crashed-worker `badrpc` reply masquerade as health). A reply
-   to our alias counts as alive regardless of its payload (a
-   liveness probe measures "connection + rex responding," not
-   "erlang:node/0 succeeded"). `HealthCheckMismatch` is now
-   reached only via the defensive `BadFrame` arm, which `poll`
-   intercepts and converts to `Closed` first -- so it remains
-   effectively unreachable, retained defensively rather than as
-   a live signal. A direct real-OTP `health_check` round-trip
-   assertion lives in `tests/realotp.rs`.
-5. **Post-handshake `DistBlockingError` variant consolidation.**
+4. **Post-handshake `DistBlockingError` variant consolidation.**
    The post-handshake error shapes (`PeerNotResponding`, `Read`,
    `Write`, `DecodeAfterHandshake`) each carry a typed source and
    return outside the closure-driven path, so the per-shape
@@ -1185,14 +1217,14 @@ removed rather than kept for history.
    bare `NodeDown`; the async path threads the real
    `ClosedReason`. Revisit the blocking side if a consumer needs
    to branch on the reason inside a blocking `-live` call.
-6. **Acceptor-side real-OTP integration test.** The
+5. **Acceptor-side real-OTP integration test.** The
    `tests/realotp.rs` acceptor half (OTP node initiates
    `net_kernel:connect_node/1` against our `DistListener`) is
    not yet scripted; when added it will self-skip via inline
    toolchain checks (project discipline: no `#[ignore]`-gating).
    Trigger: add when scheduling the integration test run or
    when the multi-OTP CI matrix lands.
-7. **realotp test migration to `OtpFixture`.** The integration
+6. **realotp test migration to `OtpFixture`.** The integration
    tests predate `OtpFixture` and use a hand-rolled erl spawn +
    `thread::sleep(500ms)` readiness probe. `erly-erldist-blocking`
    sits below `erly-otp-harness` in the layer DAG, so the harness
