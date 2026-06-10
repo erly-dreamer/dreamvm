@@ -331,6 +331,83 @@ fn hex_escape_dfff_plus_one_accepted() {
 }
 
 // ---------------------------------------------------------------------------
+// Raw ?UNICODE check: OTP rejects 0xFFFE and 0xFFFF even as raw characters
+// (not escapes). OTP erl_scan.erl:464-468 (?UNICODE macro).
+// U+FFFE = UTF-8 EF BF BE; U+FFFF = UTF-8 EF BF BF.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raw_fffe_in_string_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    // Build: "  <U+FFFE>  ".  (the double-quote characters are ASCII)
+    let mut input = Vec::new();
+    input.push(b'"');
+    input.extend_from_slice(&[0xEF, 0xBF, 0xBE]); // U+FFFE in UTF-8
+    input.push(b'"');
+    input.push(b'.');
+    let err = parse_term(&input).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::IllegalCharacter { codepoint: 0xFFFE }
+        ),
+        "expected IllegalCharacter(0xFFFE) for raw U+FFFE in string, got {err:?}"
+    );
+}
+
+#[test]
+fn raw_ffff_in_string_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let mut input = Vec::new();
+    input.push(b'"');
+    input.extend_from_slice(&[0xEF, 0xBF, 0xBF]); // U+FFFF in UTF-8
+    input.push(b'"');
+    input.push(b'.');
+    let err = parse_term(&input).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::IllegalCharacter { codepoint: 0xFFFF }
+        ),
+        "expected IllegalCharacter(0xFFFF) for raw U+FFFF in string, got {err:?}"
+    );
+}
+
+#[test]
+fn raw_fffe_in_char_literal_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let mut input = Vec::new();
+    input.push(b'$');
+    input.extend_from_slice(&[0xEF, 0xBF, 0xBE]); // U+FFFE in UTF-8
+    input.push(b'.');
+    let err = parse_term(&input).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::IllegalCharacter { codepoint: 0xFFFE }
+        ),
+        "expected IllegalCharacter(0xFFFE) for raw U+FFFE in char literal, got {err:?}"
+    );
+}
+
+#[test]
+fn raw_ffff_in_char_literal_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let mut input = Vec::new();
+    input.push(b'$');
+    input.extend_from_slice(&[0xEF, 0xBF, 0xBF]); // U+FFFF in UTF-8
+    input.push(b'.');
+    let err = parse_term(&input).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::IllegalCharacter { codepoint: 0xFFFF }
+        ),
+        "expected IllegalCharacter(0xFFFF) for raw U+FFFF in char literal, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Control character escapes: \^X
 // ---------------------------------------------------------------------------
 

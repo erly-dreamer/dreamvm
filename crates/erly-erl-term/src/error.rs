@@ -8,13 +8,15 @@ use thiserror::Error;
 
 /// A parse failure with source position.
 ///
-/// `line` and `col` are 1-indexed byte offsets from the start of the input.
-/// They point to the offending token or character.
+/// `line` and `col` are 1-indexed character columns from the start of the
+/// input. They point to the offending token or character. `col` counts
+/// Unicode characters, not bytes, matching OTP's `erl_scan` column
+/// semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     /// 1-indexed line number.
     pub line: u32,
-    /// 1-indexed column (byte offset within the line).
+    /// 1-indexed character column within the line.
     pub col: u32,
     /// The specific failure mode.
     pub kind: ParseErrorKind,
@@ -120,4 +122,15 @@ pub enum ParseErrorKind {
     /// without intervening white space".
     #[error("adjacent string literals without intervening white space")]
     AdjacentStringLiterals,
+
+    /// A raw character in a string, atom, or char literal that is not a
+    /// valid Unicode scalar value.
+    ///
+    /// Mirrors OTP's `?UNICODE(C)` macro (`erl_scan.erl:464-468`): rejects
+    /// surrogates (`0xD800..=0xDFFF`), non-characters (`0xFFFE`, `0xFFFF`),
+    /// and values above `0x10FFFF`. Rust's `char` already excludes
+    /// surrogates and >0x10FFFF, so in practice only `0xFFFE` and `0xFFFF`
+    /// reach this variant.
+    #[error("illegal character: codepoint U+{codepoint:04X} is not a valid Unicode scalar value")]
+    IllegalCharacter { codepoint: u32 },
 }

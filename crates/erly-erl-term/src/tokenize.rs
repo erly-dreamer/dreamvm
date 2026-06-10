@@ -6,7 +6,7 @@
 //! `,`, `|`, `.`), and the `fun` keyword (for export-form detection).
 //! Comments (`%...` to EOL) are stripped during tokenisation.
 //!
-//! Position tracking: `line` and `col` are 1-indexed byte offsets.
+//! Position tracking: `line` and `col` are 1-indexed character columns.
 //! Newlines (`\n`, `\r\n`, `\r`) advance `line` and reset `col` to 1.
 //!
 //! Reference: `lib/stdlib/src/erl_scan.erl` in the OTP source tree.
@@ -98,6 +98,21 @@ pub fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
 
     let mut lex = Lexer::new(text);
     lex.run()
+}
+
+// ---------------------------------------------------------------------------
+// Unicode scalar value check
+// ---------------------------------------------------------------------------
+
+/// Mirrors OTP's `?UNICODE(C)` macro from `erl_scan.erl:464-468`:
+/// reject surrogates (`0xD800..=0xDFFF`), non-characters
+/// (`0xFFFE`, `0xFFFF`), and values above `0x10FFFF`.
+///
+/// Rust's `char` type already excludes surrogates and values >0x10FFFF at
+/// the type level, so for raw `char` inputs the only practical gap is
+/// 0xFFFE and 0xFFFF.
+fn is_unicode_scalar(val: u32) -> bool {
+    (val < 0xD800) || (val > 0xDFFF && val < 0xFFFE) || (val > 0xFFFF && val <= 0x10FFFF)
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +503,10 @@ impl Lexer {
                     encode_codepoint(byte, &mut s);
                 }
                 Some(c) => {
+                    let cp = c as u32;
+                    if !is_unicode_scalar(cp) {
+                        return Err(self.err(ParseErrorKind::IllegalCharacter { codepoint: cp }));
+                    }
                     encode_char_utf8(c, &mut s);
                 }
             }
@@ -538,7 +557,11 @@ impl Lexer {
                     codepoints.push(cp);
                 }
                 Some(c) => {
-                    codepoints.push(c as u32);
+                    let cp = c as u32;
+                    if !is_unicode_scalar(cp) {
+                        return Err(self.err(ParseErrorKind::IllegalCharacter { codepoint: cp }));
+                    }
+                    codepoints.push(cp);
                 }
             }
         }
@@ -573,7 +596,17 @@ impl Lexer {
                 })?;
                 Ok(TokenKind::CharLit(cp))
             }
-            Some(c) => Ok(TokenKind::CharLit(c as u32)),
+            Some(c) => {
+                let cp = c as u32;
+                if !is_unicode_scalar(cp) {
+                    return Err(self.err_at(
+                        start_line,
+                        start_col,
+                        ParseErrorKind::IllegalCharacter { codepoint: cp },
+                    ));
+                }
+                Ok(TokenKind::CharLit(cp))
+            }
         }
     }
 
@@ -690,10 +723,7 @@ impl Lexer {
                                 // erl_scan.erl:1782-1786 (scan_hex_end): reject
                                 // surrogates (0xD800-0xDFFF), non-characters
                                 // (0xFFFE, 0xFFFF), and values above 0x10FFFF.
-                                let is_unicode = (val < 0xD800)
-                                    || (val > 0xDFFF && val < 0xFFFE)
-                                    || (val > 0xFFFF && val <= 0x10FFFF);
-                                if is_unicode {
+                                if is_unicode_scalar(val) {
                                     Ok(val)
                                 } else {
                                     Err(self.err_at(
