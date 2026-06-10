@@ -220,9 +220,12 @@ pub enum CprofClientError {
 ### Behavioural guarantees
 
 1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
-   The remote BIF breakpoints are removed regardless of whether the
-   start reply arrived. `stop` is attempted in all post-start failure
-   branches:
+   Once a `start` request reaches the remote (i.e. the send succeeds),
+   any subsequent failure attempts a best-effort `stop` to clear the
+   breakpoints the remote may have installed. Failures *before* the
+   send completes (encoding, `Adapter`) short-circuit without a stop
+   attempt because no breakpoints could have been installed. The
+   post-start failure branches:
    - *Transport failure on start reply (`NodeDown` / `RpcTimeout`):*
      the start message may have reached the remote and installed
      breakpoints before the failure. A best-effort `stop` is attempted
