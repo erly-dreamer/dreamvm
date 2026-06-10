@@ -239,3 +239,30 @@ fn binary_float_explicit_bad_size_rejected() {
         "expected BadBinarySegment for <<1:24/float>>, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0004: /utf8 segment -- value must be in 0..=0x10FFFF before u32 cast
+// OTP erts/emulator/beam/erl_bits.c::erts_bs_put_utf8 raises badarg for
+// out-of-range values.  `value as u32` would silently truncate 2^32 -> 0.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_utf8_2pow32_rejected() {
+    // <<4294967296/utf8>> -- 2^32 is out of Unicode range; must be an error,
+    // not <<0>> (which `value as u32` truncation would produce).
+    let err = parse_term(b"<<4294967296/utf8>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<4294967296/utf8>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_utf8_negative_one_rejected() {
+    // <<-1/utf8>> -- negative values are not valid Unicode codepoints.
+    let err = parse_term(b"<<-1/utf8>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<-1/utf8>>, got {err:?}"
+    );
+}

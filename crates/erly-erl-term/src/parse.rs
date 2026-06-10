@@ -4,8 +4,9 @@
 //! - [`parse_terms`]: zero or more period-terminated terms.
 //! - [`parse_term`]: exactly one period-terminated term.
 //!
-//! Each top-level term must be followed by `.` (period) and then whitespace
-//! or EOF. The parser rejects trailing content for `parse_term`.
+//! Each top-level term is terminated by `.` (period). Whitespace between
+//! consecutive terms is allowed but not required. The parser rejects
+//! trailing content for `parse_term`.
 //!
 //! Reference grammar: `lib/stdlib/src/erl_parse.yrl` term/atomic productions.
 
@@ -838,7 +839,14 @@ impl<'a> Parser<'a> {
                         }
                         TokenKind::Atom(s) if s == "utf8" => {
                             // UTF-8 encode the integer value as a Unicode codepoint.
-                            if let Some(c) = char::from_u32(value as u32) {
+                            // Bound value to the Unicode scalar range BEFORE casting
+                            // to u32; `value as u32` silently truncates values like
+                            // 2^32 to 0, defeating the char::from_u32 guard below.
+                            // OTP raises badarg for out-of-range values
+                            // (erts/emulator/beam/erl_bits.c::erts_bs_put_utf8).
+                            let in_range = (0..=0x10FFFF_i128).contains(&value);
+                            let scalar = in_range.then(|| char::from_u32(value as u32)).flatten();
+                            if let Some(c) = scalar {
                                 let mut buf = [0u8; 4];
                                 let encoded = c.encode_utf8(&mut buf);
                                 out.extend_from_slice(encoded.as_bytes());
