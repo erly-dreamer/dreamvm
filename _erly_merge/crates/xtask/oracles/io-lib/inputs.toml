@@ -437,3 +437,79 @@ description = "write: big integer"
 kind = "write"
 format = "-"
 args_source = "123456789012345678901234567890"
+
+# ---------------------------------------------------------------------------
+# t (unicode) modifier
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "tc: unicode codepoint not masked"
+kind = "format"
+format = "~tc"
+args_source = "[9786]"
+
+[[input]]
+description = "c: latin1 masked (same codepoint)"
+kind = "format"
+format = "~c"
+args_source = "[9786]"
+
+[[input]]
+description = "ts: utf-8 binary decoded"
+kind = "format"
+format = "~ts"
+args_source = "[<<226,152,186>>]"
+
+[[input]]
+description = "tp: ascii charlist renders as string (same as p)"
+kind = "format"
+format = "~tp"
+args_source = "[\"hello\"]"
+
+# ---------------------------------------------------------------------------
+# * (star) precision modifier
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "star precision: ~.*f"
+kind = "format"
+format = "~.*f"
+args_source = "[3, 3.14159]"
+
+[[input]]
+description = "star precision: ~.*e"
+kind = "format"
+format = "~.*e"
+args_source = "[3, 2.75]"
+
+[[input]]
+description = "star precision: ~.*g"
+kind = "format"
+format = "~.*g"
+args_source = "[3, 12345.678]"
+
+# ---------------------------------------------------------------------------
+# Literal pad char
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "literal pad char: ~5..0s"
+kind = "format"
+format = "[~5..0s]"
+args_source = "[\"ab\"]"
+
+# ---------------------------------------------------------------------------
+# Bit binary (partial binary) via ~w and ~p
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "bit binary: ~w renders <<N:Size>>"
+kind = "format"
+format = "~w"
+args_source = "[<<1:4>>]"
+
+[[input]]
+description = "bit binary: ~p renders <<N:Size>>"
+kind = "format"
+format = "~p"
+args_source = "[<<1:4>>]"

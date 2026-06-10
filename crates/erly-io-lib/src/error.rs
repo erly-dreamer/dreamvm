@@ -58,6 +58,23 @@ pub enum IoLibError {
         value: i64,
         expected: &'static str,
     },
+
+    /// A digit-run field value or `*`-supplied integer overflowed `i32`. OTP
+    /// uses arbitrary-precision integers for field widths; we surface an error
+    /// rather than silently wrapping or truncating.
+    #[error("field value {value} overflows i32 in control sequence `~{control}`")]
+    FieldValueOverflow { control: char, value: i64 },
+
+    /// The pad character argument (from `~*.*X` or a literal byte) is outside
+    /// the u8 range (0..=255). OTP's latin1 pad-char handling only accepts
+    /// single-byte values.
+    #[error("pad character value {value} is out of range (expected 0..=255)")]
+    PadCharOutOfRange { value: i64 },
+
+    /// `flatten_chardata` recursion exceeded the hard cap. Deeply nested
+    /// iolist arguments are rejected to prevent stack overflows.
+    #[error("chardata list nesting depth {depth} exceeded the hard cap of {cap}")]
+    ChardataDepthExceeded { depth: usize, cap: usize },
 }
 
 impl IoLibError {

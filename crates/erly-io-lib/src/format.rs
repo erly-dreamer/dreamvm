@@ -123,7 +123,9 @@ fn collect_cseq(
         if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
             let arg = take_arg(args, arg_idx, '.')?;
-            pad = int_arg(arg, '.')? as u8 as char;
+            let pv = int_arg(arg, '.')?;
+            let pb = u8::try_from(pv).map_err(|_| IoLibError::PadCharOutOfRange { value: pv })?;
+            pad = pb as char;
         } else {
             let ch = next_char(fmt, i);
             pad = ch;
@@ -191,16 +193,30 @@ fn field_value(
     if i < bytes.len() && bytes[i] == b'*' {
         let arg = take_arg(args, arg_idx, '*')?;
         let v = int_arg(arg, '*')?;
-        return Ok((Some(v as i32), i + 1));
+        let v32 = i32::try_from(v).map_err(|_| IoLibError::FieldValueOverflow {
+            control: '*',
+            value: v,
+        })?;
+        return Ok((Some(v32), i + 1));
     }
     if i < bytes.len() && bytes[i].is_ascii_digit() {
         let mut j = i;
         let mut v: i64 = 0;
         while j < bytes.len() && bytes[j].is_ascii_digit() {
-            v = 10 * v + i64::from(bytes[j] - b'0');
+            v = v
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(i64::from(bytes[j] - b'0')))
+                .ok_or(IoLibError::FieldValueOverflow {
+                    control: '?',
+                    value: i64::MAX,
+                })?;
             j += 1;
         }
-        return Ok((Some(v as i32), j));
+        let v32 = i32::try_from(v).map_err(|_| IoLibError::FieldValueOverflow {
+            control: '?',
+            value: v,
+        })?;
+        return Ok((Some(v32), j));
     }
     Ok((None, i))
 }
@@ -247,7 +263,11 @@ fn render_control(
         'W' => {
             let arg = take_arg(args, arg_idx, 'W')?;
             let depth_arg = take_arg(args, arg_idx, 'W')?;
-            let depth = int_arg(depth_arg, 'W')? as i32;
+            let dv = int_arg(depth_arg, 'W')?;
+            let depth = i32::try_from(dv).map_err(|_| IoLibError::FieldValueOverflow {
+                control: 'W',
+                value: dv,
+            })?;
             let s = write::write_limited(arg, depth);
             out.push_str(&term_field(&s, spec));
         }
@@ -259,7 +279,11 @@ fn render_control(
         'P' => {
             let arg = take_arg(args, arg_idx, 'P')?;
             let depth_arg = take_arg(args, arg_idx, 'P')?;
-            let depth = int_arg(depth_arg, 'P')? as i32;
+            let dv = int_arg(depth_arg, 'P')?;
+            let depth = i32::try_from(dv).map_err(|_| IoLibError::FieldValueOverflow {
+                control: 'P',
+                value: dv,
+            })?;
             let s = write::print_single_line(arg, depth, spec.strings);
             out.push_str(&term_field(&s, spec));
         }
@@ -425,8 +449,10 @@ fn render_radix(n: i64, base: u32, lowercase: bool) -> String {
 fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError> {
     match arg {
         Term::Atom(a) => Ok(a.as_str().to_string()),
-        // A character list (deep-char-list per OTP). Reuse the string decoder.
-        Term::List { .. } | Term::Nil | Term::Binary(_) => string_arg(arg).map_err(|e| match e {
+        // A character list (deep-char-list per OTP). OTP's `control_small`
+        // accepts atoms or `io_lib:deep_char_list`-conformant lists (integers).
+        // Binaries are rejected via the catch-all `badarg` in `control_small`.
+        Term::List { .. } | Term::Nil => string_arg(arg).map_err(|e| match e {
             IoLibError::WrongArgumentType { got, .. } => IoLibError::WrongArgumentType {
                 control,
                 expected: "an atom or character-list prefix",
@@ -664,45 +690,62 @@ fn string_arg(arg: &Term) -> Result<String, IoLibError> {
                 Err(_) => Ok(bytes.iter().map(|&b| b as char).collect()),
             }
         }
-        Term::List { .. } => charlist_to_string(arg)
-            .ok_or_else(|| IoLibError::wrong_type('s', "a string (chardata)", arg)),
+        Term::List { .. } => charlist_to_string(arg),
         _ => Err(IoLibError::wrong_type('s', "a string (chardata)", arg)),
     }
 }
 
+/// Maximum recursion depth for `flatten_chardata`. Deeply-nested iolists are
+/// rejected with `ChardataDepthExceeded` rather than risking a stack overflow.
+/// 256 layers covers any realistic chardata term; OTP itself does not document
+/// a depth limit but deeply nested iolists are unusual in practice.
+const MAX_CHARDATA_DEPTH: usize = 256;
+
 /// Flatten an Erlang chardata list to a String. Elements are codepoint
 /// integers, nested char lists, or binaries (iolist).
-fn charlist_to_string(term: &Term) -> Option<String> {
+fn charlist_to_string(term: &Term) -> Result<String, IoLibError> {
     let mut out = String::new();
     flatten_chardata(term, &mut out)?;
-    Some(out)
+    Ok(out)
 }
 
-fn flatten_chardata(term: &Term, out: &mut String) -> Option<()> {
+fn flatten_chardata(term: &Term, out: &mut String) -> Result<(), IoLibError> {
+    flatten_chardata_at_depth(term, out, 0)
+}
+
+fn flatten_chardata_at_depth(
+    term: &Term,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), IoLibError> {
+    if depth > MAX_CHARDATA_DEPTH {
+        return Err(IoLibError::ChardataDepthExceeded {
+            depth,
+            cap: MAX_CHARDATA_DEPTH,
+        });
+    }
     match term {
-        Term::Nil => Some(()),
-        Term::SmallInteger(v) => {
-            out.push(char::from_u32(u32::from(*v))?);
-            Some(())
-        }
-        Term::Integer(v) if *v >= 0 => {
-            out.push(char::from_u32(*v as u32)?);
-            Some(())
-        }
+        Term::Nil => Ok(()),
+        Term::SmallInteger(v) => char::from_u32(u32::from(*v))
+            .map(|ch| out.push(ch))
+            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
+        Term::Integer(v) if *v >= 0 => char::from_u32(*v as u32)
+            .map(|ch| out.push(ch))
+            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
         Term::Binary(bytes) => {
             match std::str::from_utf8(bytes) {
                 Ok(s) => out.push_str(s),
                 Err(_) => out.extend(bytes.iter().map(|&b| b as char)),
             }
-            Some(())
+            Ok(())
         }
         Term::List { elements, tail } => {
             for el in elements {
-                flatten_chardata(el, out)?;
+                flatten_chardata_at_depth(el, out, depth + 1)?;
             }
-            flatten_chardata(tail, out)
+            flatten_chardata_at_depth(tail, out, depth + 1)
         }
-        _ => None,
+        _ => Err(IoLibError::wrong_type('s', "a string (chardata)", term)),
     }
 }
 

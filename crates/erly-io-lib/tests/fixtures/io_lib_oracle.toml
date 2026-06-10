@@ -462,3 +462,73 @@ kind = "write"
 format = "-"
 output_hex = "313233343536373839303132333435363738393031323334353637383930"
 args_etf_hex = "836E0D00D20A3F4EEEE073C3F60FE98E01"
+
+[[entry]]
+description = "tc: unicode codepoint not masked"
+kind = "format"
+format = "~tc"
+output_hex = "E298BA"
+args_etf_hex = "836C00000001620000263A6A"
+
+[[entry]]
+description = "c: latin1 masked (same codepoint)"
+kind = "format"
+format = "~c"
+output_hex = "3A"
+args_etf_hex = "836C00000001620000263A6A"
+
+[[entry]]
+description = "ts: utf-8 binary decoded"
+kind = "format"
+format = "~ts"
+output_hex = "E298BA"
+args_etf_hex = "836C000000016D00000003E298BA6A"
+
+[[entry]]
+description = "tp: ascii charlist renders as string (same as p)"
+kind = "format"
+format = "~tp"
+output_hex = "2268656C6C6F22"
+args_etf_hex = "836C000000016B000568656C6C6F6A"
+
+[[entry]]
+description = "star precision: ~.*f"
+kind = "format"
+format = "~.*f"
+output_hex = "332E313432"
+args_etf_hex = "836C00000002610346400921F9F01B866E6A"
+
+[[entry]]
+description = "star precision: ~.*e"
+kind = "format"
+format = "~.*e"
+output_hex = "322E3735652B30"
+args_etf_hex = "836C0000000261034640060000000000006A"
+
+[[entry]]
+description = "star precision: ~.*g"
+kind = "format"
+format = "~.*g"
+output_hex = "312E3233652B34"
+args_etf_hex = "836C0000000261034640C81CD6C8B439586A"
+
+[[entry]]
+description = "literal pad char: ~5..0s"
+kind = "format"
+format = "[~5..0s]"
+output_hex = "5B30303061625D"
+args_etf_hex = "836C000000016B000261626A"
+
+[[entry]]
+description = "bit binary: ~w renders <<N:Size>>"
+kind = "format"
+format = "~w"
+output_hex = "3C3C313A343E3E"
+args_etf_hex = "836C000000014D0000000104106A"
+
+[[entry]]
+description = "bit binary: ~p renders <<N:Size>>"
+kind = "format"
+format = "~p"
+output_hex = "3C3C313A343E3E"
+args_etf_hex = "836C000000014D0000000104106A"

@@ -50,6 +50,13 @@ A single sans-io crate exposing:
 - A typed `IoLibError` for malformed format strings, argument
   count/type mismatches, and unsupported directives.
 
+`~w` and `~p` render every `Term` variant: integers, floats,
+atoms (quoted per `erl_scan` rules), tuples, lists (proper and
+improper), maps, binaries, bit-strings (`NativeRecord`, `BitBinary`,
+`Pid`, `Port`, `Reference`, `NewFun`, `Export`, `AtomCacheRef` all
+render structurally). See `write.rs::write_term` for the full
+dispatch.
+
 ### Control sequences (full set from io_lib_format.erl)
 
 `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`, plus
@@ -59,6 +66,14 @@ modifiers, the `~*` argument-supplied numeric modifier, and the
 
 `~p`/`~P` are depth-limited pretty-printing (printable-list and
 printable-binary detection); `~w`/`~W` are the non-pretty form.
+
+The `t` modifier affects `~c` (no latin1 byte-masking: codepoints
+> 255 are rendered as the full Unicode character) and `~s` (a UTF-8
+binary argument is decoded as UTF-8 rather than latin1 bytes). Both
+behaviors are oracle-covered. The `t` modifier on `~p`/`~tp` only
+changes printability detection when a `chars_limit` (`T`) is set;
+since `chars_limit` is out of scope here, `~tp` behaves identically
+to `~p` in this crate's output.
 
 ### Pretty-print (`~p`/`~P`) layout
 
@@ -123,15 +138,21 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (10 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (15 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
-format strings, argument count/type mismatches, and unsupported
-directives.
+format strings, argument count/type mismatches, unsupported
+directives, `BadPrecision` variants (`~e`/`~f`/`~g`/`~b`),
+`BadModifierArgument` (`~*` with non-integer), rejected `Binary`
+prefix for `~x`/`~X`, `FieldValueOverflow` on out-of-range field
+widths, and `ChardataDepthExceeded` on deeply nested iolist args.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` and feeds each captured scenario
-through the pure renderers, asserting byte-for-byte equality with the
-OTP-produced reference output. Runs by default (committed fixture;
-no toolchain needed at test time). Regenerate with
-`cargo xtask gen-io-lib-oracle`.
+`tests/fixtures/io_lib_oracle.toml` (74 entries) and feeds each
+captured scenario through the pure renderers, asserting byte-for-byte
+equality with the OTP-produced reference output. Runs by default
+(committed fixture; no toolchain needed at test time). Oracle coverage
+includes the `t` modifier (`~tc` unicode codepoint, `~ts` UTF-8
+binary decode), `*` precision (`~.*f`, `~.*e`, `~.*g`), literal pad
+char (`~5..0s`), and bit-binary rendering via `~w`/`~p`. Regenerate
+with `cargo xtask gen-io-lib-oracle`.

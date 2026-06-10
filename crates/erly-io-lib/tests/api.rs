@@ -178,3 +178,124 @@ fn p_with_l_modifier_disables_strings() {
     let cl = list(vec![si(104), si(105)]);
     assert_eq!(format("~lp", &[cl]).unwrap(), "[104,105]");
 }
+
+#[test]
+fn bad_precision_paths() {
+    // ~e requires precision >= 2.
+    assert!(
+        matches!(
+            format("~.1e", &[f(1.0)]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                control: 'e',
+                value: 1,
+                expected: ">= 2",
+            })
+        ),
+        "~.1e should be BadPrecision"
+    );
+    // ~f requires precision >= 1.
+    assert!(
+        matches!(
+            format("~.0f", &[f(1.0)]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                control: 'f',
+                value: 0,
+                ..
+            })
+        ),
+        "~.0f should be BadPrecision"
+    );
+    // ~g requires precision >= 1.
+    assert!(
+        matches!(
+            format("~.0g", &[f(1.0)]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                control: 'g',
+                value: 0,
+                ..
+            })
+        ),
+        "~.0g should be BadPrecision"
+    );
+    // ~b radix must be in 2..=36; radix 1 is out of range.
+    assert!(
+        matches!(
+            format("~.1b", &[i(42)]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                control: 'b',
+                value: 1,
+                ..
+            })
+        ),
+        "~.1b should be BadPrecision"
+    );
+}
+
+#[test]
+fn bad_modifier_argument_path() {
+    // ~*s expects an integer as the width arg; supplying an atom triggers
+    // BadModifierArgument.
+    assert!(
+        matches!(
+            format("~*s", &[atom("not_an_int"), atom("hello")]),
+            Err(erly_io_lib::IoLibError::BadModifierArgument { .. })
+        ),
+        "~*s with atom width should be BadModifierArgument"
+    );
+}
+
+#[test]
+fn binary_rejected_as_prefix_arg() {
+    // OTP's control_small only accepts atoms and deep_char_list for ~x/~X
+    // prefix; binaries are rejected as badarg. Mirror that.
+    let bin = Term::Binary(b"0x".to_vec());
+    assert!(
+        matches!(
+            format("~.16x", &[i(255), bin.clone()]),
+            Err(erly_io_lib::IoLibError::WrongArgumentType { control: 'x', .. })
+        ),
+        "~x with Binary prefix should be WrongArgumentType"
+    );
+    assert!(
+        matches!(
+            format("~.16X", &[i(255), bin]),
+            Err(erly_io_lib::IoLibError::WrongArgumentType { control: 'X', .. })
+        ),
+        "~X with Binary prefix should be WrongArgumentType"
+    );
+}
+
+#[test]
+fn field_value_overflow_paths() {
+    // A digit-run value that overflows i32 should surface FieldValueOverflow.
+    // i32::MAX = 2147483647; use a value one digit longer.
+    assert!(
+        matches!(
+            format("~21474836470w", &[i(1)]),
+            Err(erly_io_lib::IoLibError::FieldValueOverflow { .. })
+        ),
+        "field width overflowing i32 should be FieldValueOverflow"
+    );
+}
+
+#[test]
+fn chardata_depth_exceeded() {
+    // Build a list nested 300 levels deep -- exceeds MAX_CHARDATA_DEPTH (256).
+    let mut nested: Term = Term::List {
+        elements: vec![Term::SmallInteger(b'a')],
+        tail: Box::new(Term::Nil),
+    };
+    for _ in 0..300 {
+        nested = Term::List {
+            elements: vec![nested],
+            tail: Box::new(Term::Nil),
+        };
+    }
+    assert!(
+        matches!(
+            format("~s", &[nested]),
+            Err(erly_io_lib::IoLibError::ChardataDepthExceeded { .. })
+        ),
+        "deeply nested chardata should be ChardataDepthExceeded"
+    );
+}
