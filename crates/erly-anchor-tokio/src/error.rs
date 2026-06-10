@@ -21,6 +21,7 @@ use erly_rpc_tokio::DriveError;
 // Re-export so consumers see the full anchor error vocabulary from one crate.
 pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
 pub use erly_etf::TermDescription;
+pub use erly_rpc::Status;
 
 // ---------------------------------------------------------------------------
 // AnchorTokioClientError
@@ -129,10 +130,23 @@ pub enum AnchorTokioClientError {
     /// `Status::Unknown` before the driver exits, so transport-level errors
     /// surface here rather than as `Adapter` (unlike the blocking sibling,
     /// which surfaces them as `Adapter`).
-    #[error("dist channel went down before {call} completed")]
+    ///
+    /// `status` carries the [`erly_rpc::Status`] at the point the channel
+    /// closed: `Status::Pending` means the call was cancelled mid-flight;
+    /// `Status::Unknown` means the channel closed before the reply state
+    /// was recorded. Consumers can distinguish the two for recovery logic.
+    ///
+    /// Boxed to prevent the `Status::Ready(Term)` payload from inflating
+    /// the overall enum size; in practice only `Pending` and `Unknown`
+    /// appear here (a `Ready` status would have been consumed as a
+    /// successful reply and not surfaced as an error).
+    #[error("dist channel went down before {call} completed (rpc status: {status:?})")]
     NodeDown {
         /// The companion function whose reply we were waiting for.
         call: &'static str,
+        /// The `erly_rpc::Status` at the point the channel was observed
+        /// closed. Boxed to keep the variant size even.
+        status: Box<Status>,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -161,7 +175,13 @@ where
     fn from(e: DriveError<E>) -> Self {
         match e {
             DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
-            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            // Transport-level nodedown: the async driver drained all pending
+            // wakers with Status::Unknown before the driver exited, so the
+            // rpc::Status at the point of closure is Unknown.
+            DriveError::NodeDown { label, .. } => Self::NodeDown {
+                call: label,
+                status: Box::new(Status::Unknown),
+            },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
         }
@@ -190,8 +210,9 @@ where
     match e {
         AnchorError::Companion(c) => AnchorTokioClientError::Companion(c),
         AnchorError::BadRpc { call, reason } => AnchorTokioClientError::BadRpc { call, reason },
-        AnchorError::Rpc(_) => AnchorTokioClientError::NodeDown {
-            call: "rpc (status unknown)",
+        AnchorError::Rpc(status) => AnchorTokioClientError::NodeDown {
+            call: "rpc",
+            status: Box::new(status),
         },
         AnchorError::Timeout { call } => AnchorTokioClientError::RpcTimeout { call },
         AnchorError::Adapter(e) => AnchorTokioClientError::Adapter(Box::new(e)),
@@ -259,8 +280,19 @@ mod tests {
     fn node_down_displays_call() {
         let err = AnchorTokioClientError::NodeDown {
             call: "erly_companion:ping_anchor",
+            status: Box::new(Status::Unknown),
         };
         assert!(err.to_string().contains("erly_companion:ping_anchor"));
+    }
+
+    #[test]
+    fn node_down_displays_status() {
+        let err = AnchorTokioClientError::NodeDown {
+            call: "erly_companion:ping_anchor",
+            status: Box::new(Status::Pending),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("Pending"), "{msg}");
     }
 
     #[test]
@@ -296,15 +328,19 @@ mod tests {
     }
 
     #[test]
-    fn from_drive_error_node_down_maps_to_node_down() {
+    fn from_drive_error_node_down_maps_to_node_down_unknown() {
         let err: AnchorTokioClientError = DriveError::<MockAsyncError>::NodeDown {
             label: "test",
             reason: ClosedReason::ConnectionClosed,
         }
         .into();
+        // status is Box<Status>, so we dereference inside the pattern
         assert!(
-            matches!(err, AnchorTokioClientError::NodeDown { .. }),
-            "expected NodeDown, got {err:?}"
+            matches!(
+                err,
+                AnchorTokioClientError::NodeDown { ref status, .. } if **status == Status::Unknown
+            ),
+            "expected NodeDown(Unknown), got {err:?}"
         );
     }
 

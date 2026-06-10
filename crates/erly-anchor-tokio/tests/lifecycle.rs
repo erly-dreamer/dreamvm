@@ -300,8 +300,60 @@ async fn dismiss_after_install() {
 }
 
 // ---------------------------------------------------------------------------
+// Lifecycle-before-install panic
+// ---------------------------------------------------------------------------
+
+/// Calling `ping` before `install` panics with the documented precondition
+/// message. All lifecycle methods (`ping`, `update`, `cleanup_now`, `dismiss`)
+/// go through the same `require_anchor_pid` helper, so this test covers the
+/// shared path.
+#[tokio::test]
+#[should_panic(expected = "AsyncAnchorClient::ping called before install")]
+async fn ping_before_install_panics() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let mut client: AsyncAnchorClient<MockAsyncAdapter> =
+        AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    // Should panic: no install called yet.
+    client.ping(TIMEOUT).await.ok();
+}
+
+// ---------------------------------------------------------------------------
 // Orphan semantics
 // ---------------------------------------------------------------------------
+
+/// Adapter errors in the async path surface as `NodeDown`, NOT as `Adapter`.
+///
+/// The `AsyncClient` drive loop converts adapter send/poll errors to
+/// `Closed` events internally; pending callers wake with
+/// `CallOutcome::Closed(reason)`, which maps to `NodeDown`. There is no
+/// separate `Adapter` path from `run_rpc_with_timeout` -- adapter failures
+/// and "the dist channel went down" are unified in the async driver.
+///
+/// As a result, an adapter error on the very first install RPC
+/// (`system_info(otp_release)`, step 1) surfaces as `NodeDown`, NOT as
+/// `Adapter`. This is correct semantics: the channel is gone; there is
+/// nothing to orphan (step 1 is pre-install-anchor).
+#[tokio::test]
+async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
+    // failing() mode: every send returns an adapter error immediately.
+    // The drive loop converts this to Closed -> NodeDown.
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
+
+    let err = client
+        .install(local_node, vec![], TIMEOUT)
+        .await
+        .expect_err("expected error");
+
+    // In the async tier, adapter errors ARE NodeDown -- the drive loop
+    // unifies them. This is documented in error.rs AnchorTokioClientError::Adapter
+    // and in the install() mid-install-zone comment in client.rs.
+    assert!(
+        matches!(err, AnchorTokioClientError::NodeDown { .. }),
+        "adapter failure (via drive loop Closed path) should surface as NodeDown, got {err:?}"
+    );
+}
 
 /// Mid-install NodeDown surfaces as `OrphanedInstall { DisconnectFired }`.
 ///

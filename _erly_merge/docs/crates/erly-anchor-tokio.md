@@ -62,7 +62,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// Peer-side anchor pid. `None` before `install`; `Some` after.
     pub fn anchor_pid(&self) -> Option<&Pid>;
 
-    pub async fn close(self);
+    pub async fn close(self) -> ShutdownResult;
 
     /// Install companion + spawn peer-side anchor process.
     pub async fn install(
@@ -112,7 +112,7 @@ pub enum AnchorTokioClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     // Tokio-specific additions:
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, status: erly_rpc::Status },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone { call: &'static str },
 }
@@ -158,9 +158,31 @@ carve-out applies honestly: this crate threads codec bytes through the
   as `erly-anchor`; deferred until a consumer profile surfaces.
 - **Batched install / update.** Same as `erly-anchor`.
 
+## Performance budget
+
+- **Cold path.** `install` is one round-trip for `system_info(otp_release)`,
+  one round-trip for the version probe, and one round-trip for
+  `install_anchor`. Each awaits a `run_rpc_with_timeout` on the
+  `AsyncClient` drive loop; latency is dominated by the dist round-trip
+  (sub-millisecond on loopback, tens of milliseconds on a typical LAN).
+  Crate-local work -- encode + decode + future setup -- is microseconds.
+- **Warm path.** `update`, `ping`, `cleanup_now`, `dismiss` are each
+  one `run_rpc_with_timeout` await. Per-call crate-local overhead is
+  microseconds. No steady-state polling; the drive loop idles between calls.
+- **"Don't be embarrassing".** The crate adds no work beyond what the
+  underlying `AsyncClient` and RPC encoding demand. p99 install
+  round-trip should be under 100ms on loopback with a healthy peer;
+  any crate-local overhead above that is a regression.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger: first
+  consumer reports unacceptable install/update latency, OR another
+  `-tokio` capability crate gains a real bench harness we can mirror
+  (e.g. `erly-rpc-tokio`). The async drive-loop adds scheduling
+  overhead absent in the blocking sibling; a benchmark is the right
+  tool to quantify it once a realistic workload exists.
+
 ## Test strategy
 
-- **Lifecycle tests** (`tests/lifecycle.rs`, 13 `#[tokio::test]`):
+- **Lifecycle tests** (`tests/lifecycle.rs`, 15 tests):
   drive-loop sequential calls, drop-no-envelope, error-variant paths,
   orphan semantics, via `MockAsyncAdapter`.
 - **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`, 12
@@ -169,7 +191,7 @@ carve-out applies honestly: this crate threads codec bytes through the
   `#[tokio::test(flavor = "multi_thread")]`): disconnect fires cleanup,
   explicit cleanup_now, dismiss keeps state. Self-skipping via
   `OtpFixture::start` returning `None`.
-- **Inline error tests** (`src/error.rs`, 12 `#[test]`): per-variant
+- **Inline error tests** (`src/error.rs`, 13 `#[test]`): per-variant
   `Display` and `From` impl coverage for `AnchorTokioClientError`.
 
 ## Definition of done for v0.1
@@ -181,7 +203,8 @@ carve-out applies honestly: this crate threads codec bytes through the
   tokio-specific additions (`RpcTimeout`, `NodeDown`, `ZeroCreation`,
   `DriverGone`).
 - Mid-install orphan semantics: `NodeDown` -> `DisconnectFired`;
-  `RpcTimeout` -> `Unknown`. Tested by mock-adapter scripts.
+  `RpcTimeout` -> `Unknown`; `Adapter` -> `DisconnectFired`. Tested
+  by mock-adapter scripts.
 - Mock-adapter unit / lifecycle tests (`tests/lifecycle.rs`,
   `tests/reply_unwrapping.rs`) via
   `erly_otp_harness::mock_async::MockAsyncAdapter`: one test per

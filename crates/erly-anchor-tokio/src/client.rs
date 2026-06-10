@@ -32,8 +32,8 @@ use erly_anchor::{
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::decoding::{
@@ -155,10 +155,13 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Equivalent to dropping the client; surfaced explicitly so callers
-    /// can `await` the clean exit.
-    pub async fn close(self) {
-        let _ = self.inner.shutdown().await;
+    /// Sends a shutdown command to the driver, awaits its exit, and returns a
+    /// [`ShutdownResult`]. Inspect `result.clean` to detect driver-task panics:
+    /// `true` means the driver exited normally; `false` means the underlying
+    /// tokio task panicked (e.g. a bug in the adapter or drive loop). Callers
+    /// who do not care about panics can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.inner.shutdown().await
     }
 
     // -------------------------------------------------------------------------
@@ -287,6 +290,16 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
                     last_known_state: OrphanState::Unknown,
                 });
             }
+            // NOTE: `AnchorTokioClientError::Adapter` is NOT produced by
+            // `run_rpc_with_timeout` in the async path. The `AsyncClient`
+            // drive loop converts adapter send/poll errors to `Closed` events,
+            // which wake pending callers with `CallOutcome::Closed(reason)` --
+            // surfacing here as `NodeDown`. So adapter failures mid-install
+            // are already covered by the `NodeDown` arm above, exactly as
+            // they are in the blocking sibling (which maps `Adapter` errors
+            // from the manual poll loop to `OrphanedInstall { DisconnectFired }`
+            // at `anchor.rs` lines 442-446 and 457-460). No explicit `Adapter`
+            // arm is needed here; the semantics are equivalent.
             Err(e) => return Err(e),
         };
 
@@ -416,20 +429,14 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
             Ok(term) => term,
             Err(e) => return Err(e),
         };
-        match decode_version(reply) {
-            Ok(peer_vsn) => Ok(ProbeOutcome::Loaded { peer_vsn }),
-            Err(AnchorTokioClientError::BadRpc { reason, .. }) => {
-                if is_badrpc_undef(&reason) {
-                    Ok(ProbeOutcome::NotLoaded)
-                } else {
-                    Err(AnchorTokioClientError::BadRpc {
-                        call: "erly_companion:version",
-                        reason,
-                    })
-                }
-            }
-            Err(other) => Err(other),
+        // Check the `{badrpc, {'EXIT', {undef, _}}}` shape BEFORE calling
+        // `decode_version`, so the outer-envelope detection uses the canonical
+        // `erly_rpc::is_badrpc` helper (composed inside `is_badrpc_undef`)
+        // rather than re-extracting `reason` from the `BadRpc` variant.
+        if is_badrpc_undef(&reply) {
+            return Ok(ProbeOutcome::NotLoaded);
         }
+        decode_version(reply).map(|peer_vsn| ProbeOutcome::Loaded { peer_vsn })
     }
 }
 
@@ -461,7 +468,13 @@ fn proper_list(elems: Vec<Term>) -> Term {
 }
 
 fn node_name_atom(node: &NodeName) -> Term {
-    Term::Atom(Atom::from_utf8(node.as_str().as_bytes()).expect("node name fits OTP atom cap"))
+    // NodeName::parse enforces the 255-codepoint OTP atom cap
+    // (NodeName::TooLong error), so this conversion cannot fail on a
+    // value that passed parse. The panic here is an invariant check,
+    // not a fallible runtime condition.
+    Term::Atom(Atom::from_utf8(node.as_str().as_bytes()).expect(
+        "NodeName invariant: fits OTP atom cap (255 codepoints); enforced at NodeName::parse",
+    ))
 }
 
 fn charlist(s: &str) -> Term {
@@ -603,9 +616,21 @@ fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
     (min, max)
 }
 
-/// `true` when `reason` matches `{'EXIT', {undef, _}}` -- the inner shape
-/// that OTP's `rpc:call/4` produces for a call to an undefined module.
-fn is_badrpc_undef(reason: &Term) -> bool {
+/// `true` when `reply` is `{badrpc, {'EXIT', {undef, _}}}` -- the shape
+/// that OTP's `rpc:call/4` produces for a call to an undefined module
+/// (`code_server` raises `undef`, `rpc.erl::rpcify_exception/1` wraps
+/// it in `{'EXIT', {undef, _}}`, and the outer `{badrpc, _}` envelope
+/// comes from `execute_call/3`).
+///
+/// Composes with [`erly_rpc::is_badrpc`] for the outer envelope check so
+/// the outer-unwrap logic is not duplicated here.
+fn is_badrpc_undef(reply: &Term) -> bool {
+    // Unwrap the outer {badrpc, Reason} envelope via the canonical helper.
+    let Some(reason) = is_badrpc(reply) else {
+        return false;
+    };
+    // Check the inner {'EXIT', {undef, _}} shape. No upstream helper for
+    // this specific inner shape; inspection is in-crate.
     let Term::Tuple(outer) = reason else {
         return false;
     };
