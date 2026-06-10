@@ -34,7 +34,7 @@
 //! `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`,
 //! `math`, `orddict`, `ordsets`, `os`, `proc_lib`, `proplists`, `queue`,
 //! `rand`, `re`, `sets`, `string`, `supervisor`, `sys`, `timer`,
-//! `unicode`. The `erlang` module is preloaded (erts ebin); its ~343
+//! `unicode`. The `erlang` module is preloaded (erts ebin); its 346
 //! `-spec`-declared BIFs are included. BIFs with no `-spec` in
 //! `erlang.beam` resolve to `None`. Elixir / Gleam stdlib coverage
 //! follows as the multi-language analysis story matures (see

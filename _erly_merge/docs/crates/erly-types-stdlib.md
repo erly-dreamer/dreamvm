@@ -3,7 +3,8 @@
 - **Tier:** 3 (depends on `erly-types` + `erly-symbols`)
 - **Phase:** 10 (analysis tier)
 - **Status:** ready (v0.1) -- 38-module stdlib + kernel + `erlang` corpus,
-  ~1.5k signature builders; completeness is gate-enforced
+  ~1.8k signature builders (1821 against the OTP 29 pin); completeness
+  is gate-enforced
   (`check-types-stdlib-coverage`) and drift-gated (`check-types-stdlib`),
   both in `just preflight`. See "Coverage status" below.
 - **Depends on:** `erly-types` (tier 2, the lattice + `TypeCtx`),
@@ -244,10 +245,11 @@ end to end through the pipeline (`.beam` -> abstract code -> `erly-spec`
 `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`,
 `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proc_lib`,
 `proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `sys`,
-`timer`, `unicode` (~1.5k+ signature builders). The `erlang` module is
-preloaded (not in any application ebin); its `.beam` is resolved from the
-erts ebin via `code:lib_dir(erts)/ebin/erlang.beam`. Its 343
-`-spec`-declared BIFs are included. The corpus is **complete within its
+`timer`, `unicode` (1821 signature builders against the OTP 29 pin).
+The `erlang` module is preloaded (not in any application ebin); its
+`.beam` is resolved from the erts ebin via
+`code:lib_dir(erts)/ebin/erlang.beam`. Its 346 `-spec`-declared BIFs
+are included. The corpus is **complete within its
 declared domain** (the documented stdlib/kernel/erlang surface) and
 gate-enforced as such: see "Completeness" below.
 
