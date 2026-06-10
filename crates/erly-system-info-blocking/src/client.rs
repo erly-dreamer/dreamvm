@@ -271,13 +271,18 @@ impl<A: Adapter> SystemInfoClient<A> {
                     got: erly_system_info::TermDescription::Integer(n as i64),
                 })
             }
-            other => Err(SystemInfoClientError::DecodeKey {
+            _other => Err(SystemInfoClientError::DecodeKey {
                 call: "erlang:system_info",
                 key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
-                // Preserve the received variant as a debug string in Atom so
-                // the caller sees what shape actually arrived instead of the
-                // unhelpful OtherShape.
-                got: erly_system_info::TermDescription::Atom(format!("{other:?}")),
+                // OTP's `system_info(schedulers_online)` always returns an
+                // integer; any non-`UnsignedInteger` shape is structurally
+                // unexpected. We surface `OtherShape` rather than fabricate
+                // a typed TermDescription from the SystemInfoValue debug repr
+                // (which would lie about an atom shape via
+                // `TermDescription::Atom`). A future audit can widen
+                // TermDescription with a `Diagnostic(String)` variant if
+                // richer information is needed at this boundary.
+                got: erly_system_info::TermDescription::OtherShape,
             }),
         }
     }
