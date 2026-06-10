@@ -14,8 +14,8 @@ notes.
 
 **Dependencies:** `erly-pg-host-core` (the host machinery), `erly-node-blocking`
 (concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeEvent`, `NodeDownCause`,
-`NodeError`), `erly-node-substrate` (`SubstrateEvent`), `erly-etf` + `erly-symbols`
-(the `nodedown_reason` term lowering in `handle_node_event`).
+`NodeError`, `node_down_reason_term` for the `nodedown_reason` term lowering
+in `handle_node_event`), `erly-node-substrate` (`SubstrateEvent`).
 
 ## What this crate is
 
