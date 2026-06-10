@@ -391,6 +391,29 @@ fn monitors_process_by_name() {
 }
 
 #[test]
+fn monitors_direct_port_decoded() {
+    // {port, Port} -- the direct-port companion to monitors_process_by_pid.
+    // OTP emits this when `erlang:monitor(port, PortRef)` is called with
+    // an internal port reference; the `is_internal_port(target)` branch
+    // at `bif.c::monitor` (around line 891) takes the port path and
+    // collect_one_origin_monitor stores the port id in `entity.term`.
+    let port = synthetic_port();
+    let entry = Term::Tuple(vec![atom_term("port"), Term::Port(port.clone())]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let info = query_one(Item::Monitors, reply).unwrap();
+    let monitors = info.monitors.unwrap();
+    assert_eq!(monitors.len(), 1);
+    assert!(matches!(
+        &monitors[0],
+        erly_process_info::MonitorTarget::Port(p) if p == &port
+    ));
+}
+
+#[test]
 fn monitors_port_by_name_decoded() {
     // {port, {RegName, Node}} -- per `erlang.erl:8420-8422` the inner union
     // covers `pid() | port() | {RegName, Node}` for both `process` and
@@ -671,12 +694,22 @@ fn memory_decoded() {
 
 #[test]
 fn garbage_collection_decoded() {
+    // OTP unconditionally emits `max_heap_size` inside the GC proplist
+    // (`erl_bif_info.c:2072-2091`); the decoder captures the map as a
+    // raw `Term`, so the test pins shape preservation rather than the
+    // map's internal schema (that is exercised separately under
+    // `Item::MaxHeapSize`).
+    let max_heap_map = Term::Map(vec![
+        (atom_term("size"), Term::SmallInteger(0)),
+        (atom_term("kill"), atom_term("true")),
+    ]);
     let entries = Term::List {
         elements: vec![
             Term::Tuple(vec![atom_term("minor_gcs"), Term::SmallInteger(3)]),
             Term::Tuple(vec![atom_term("fullsweep_after"), Term::Integer(65535)]),
             Term::Tuple(vec![atom_term("min_heap_size"), Term::SmallInteger(233)]),
             Term::Tuple(vec![atom_term("min_bin_vheap_size"), Term::Integer(46368)]),
+            Term::Tuple(vec![atom_term("max_heap_size"), max_heap_map.clone()]),
         ],
         tail: Box::new(Term::Nil),
     };
@@ -687,6 +720,7 @@ fn garbage_collection_decoded() {
     assert_eq!(gc.fullsweep_after, Some(65535));
     assert_eq!(gc.min_heap_size, Some(233));
     assert_eq!(gc.min_bin_vheap_size, Some(46368));
+    assert_eq!(gc.max_heap_size.as_ref(), Some(&max_heap_map));
 }
 
 #[test]
