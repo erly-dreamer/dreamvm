@@ -25,7 +25,7 @@ mod message;
 mod observer;
 
 pub use async_adapter::{AsyncAdapter, LocalAsyncAdapter};
-pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats};
+pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats, SeenBitset};
 pub use connection::{Adapter, AdapterWaker, Connection, DistEvent, FRAGMENT_SIZE, NodeDownReason};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};

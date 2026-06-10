@@ -30,6 +30,53 @@ const HASH_MOD: usize = 2039;
 /// Matches `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` at `external.h:120`.
 pub const MAX_ENTRIES_PER_MSG: usize = 255;
 
+/// Number of `u64` words needed to cover every cache slot with one bit each.
+const SEEN_WORDS: usize = CACHE_SIZE / 64;
+
+/// Per-message bitset tracking which cache slots have been marked new in the
+/// current inbound distribution header.
+///
+/// One bit per cache slot (`CACHE_SIZE` = 2048 bits = 32 `u64`s = 256 bytes).
+/// Used by [`AtomCache::install_inbound`] to surface
+/// [`AtomCacheError::DuplicateNewEntry`] when the header marks the same slot
+/// new twice. Stack-allocated; no per-message heap traffic.
+pub struct SeenBitset {
+    words: [u64; SEEN_WORDS],
+}
+
+impl SeenBitset {
+    /// Create an empty bitset.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            words: [0; SEEN_WORDS],
+        }
+    }
+
+    /// Set bit `idx` and return whether it was already set.
+    ///
+    /// Returns `true` if the slot had been observed earlier in this message
+    /// (the duplicate-new-entry case).
+    ///
+    /// `idx` is bounded to `CACHE_SIZE` by the decoder's `cix < CACHE_SIZE`
+    /// guard before this is called; the `idx / 64` and `idx % 64` arithmetic
+    /// is therefore safely in range.
+    #[inline]
+    pub fn test_and_set(&mut self, idx: usize) -> bool {
+        let word = idx / 64;
+        let bit = 1u64 << (idx % 64);
+        let was_set = self.words[word] & bit != 0;
+        self.words[word] |= bit;
+        was_set
+    }
+}
+
+impl Default for SeenBitset {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Compute the initial cache slot for an atom given its UTF-8 name bytes.
 ///
 /// This mirrors OTP's `atom2cix`:
@@ -169,13 +216,12 @@ impl AtomCache {
         &mut self,
         cix: u16,
         atom: Atom,
-        seen_in_this_msg: &mut [bool; CACHE_SIZE],
+        seen_in_this_msg: &mut SeenBitset,
     ) -> Result<(), AtomCacheError> {
         let idx = cix as usize;
-        if seen_in_this_msg[idx] {
+        if seen_in_this_msg.test_and_set(idx) {
             return Err(AtomCacheError::DuplicateNewEntry { cix });
         }
-        seen_in_this_msg[idx] = true;
         self.in_arr[idx] = Some(atom);
         Ok(())
     }
@@ -581,10 +627,9 @@ pub fn decode_dist_header(
     let long_atoms = (flags_slice[long_byte_idx] >> long_bit_shift) & 0x01 != 0;
 
     // Track which slots are newly populated in this message (for duplicate
-    // detection).  TODO: 2KB heap allocation per decode call; a u64-bitset
-    // (256 bytes) or a per-connection reusable buffer would be cheaper if
-    // this lands on a hot path.
-    let mut seen_in_msg = Box::new([false; CACHE_SIZE]);
+    // detection).  Stack-allocated bitset (256 bytes); no per-message heap
+    // traffic.  See `SeenBitset`.
+    let mut seen_in_msg = SeenBitset::new();
 
     let mut attab: Vec<Atom> = Vec::with_capacity(n);
 
@@ -1021,5 +1066,61 @@ mod tests {
         let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &attab).unwrap();
         assert!(rest.is_empty());
         assert_eq!(decoded, term);
+    }
+
+    /// `SeenBitset` must address every cache slot up to and including the
+    /// 11-bit max (`CACHE_SIZE - 1` = 2047); the word index lands at the last
+    /// word (`2047 / 64 == 31`) and the bit position at `2047 % 64 == 63`.
+    /// A regression that mis-sized the array or truncated the index would
+    /// panic here.
+    #[test]
+    fn seen_bitset_addresses_max_cix() {
+        let mut bs = SeenBitset::new();
+        assert!(!bs.test_and_set(2047), "max slot must be vacant initially");
+        assert!(
+            bs.test_and_set(2047),
+            "max slot must read as occupied on the second probe"
+        );
+        // Neighbouring bits stay clear (no aliasing into adjacent slots).
+        let mut bs2 = SeenBitset::new();
+        assert!(!bs2.test_and_set(2047));
+        assert!(
+            !bs2.test_and_set(2046),
+            "setting slot 2047 must not pollute slot 2046"
+        );
+        assert!(
+            !bs2.test_and_set(0),
+            "setting slot 2047 must not pollute slot 0"
+        );
+    }
+
+    /// End-to-end: an inbound distribution header that teaches a new atom at
+    /// the maximum cache index (2047) must round-trip through
+    /// `decode_dist_header`. The 11-bit `cix` is assembled as
+    /// `(upper_cix << 8) | lower_cix` with `upper_cix <= 7`, so `cix = 2047`
+    /// is the largest reachable value.
+    #[test]
+    fn decode_dist_header_round_trips_max_cix() {
+        // Wire layout for one new entry at cix = 2047 = 0b111_11111111:
+        //   upper_cix = 0b111 (top 3 bits) -> nibble = 0b1000 | 0b111 = 0b1111 (is_new + upper)
+        //   lower_cix = 0xFF
+        //   long_atoms = 0 (we use a short atom)
+        // Flag bytes: floor(N/2) + 1 = 1 byte.
+        //   Nibble 0 in low half = 0b1111 (0x0F); LongAtoms nibble at position
+        //   1 = 0 (no long atoms).  Byte: 0x0F.
+        // N = 1.
+        // Body of decode_dist_header (starts AFTER the 'D' and AFTER VERSION):
+        //   [N=1, flags=0x0F, lower_cix=0xFF, atom_len=2, 'h','i']
+        let header_input: Vec<u8> = vec![1, 0x0F, 0xFF, 2, b'h', b'i'];
+        let mut cache = AtomCache::default();
+        let (attab, consumed) =
+            decode_dist_header(&header_input, &mut cache).expect("decode succeeds");
+        assert_eq!(consumed, header_input.len(), "consumed full header");
+        assert_eq!(attab.len(), 1);
+        assert_eq!(attab[0].as_str(), "hi");
+
+        // Slot 2047 must now resolve to the taught atom.
+        let resolved = cache.resolve_inbound(2047).expect("slot 2047 populated");
+        assert_eq!(resolved.as_str(), "hi");
     }
 }
