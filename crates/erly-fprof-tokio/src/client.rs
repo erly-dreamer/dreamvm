@@ -119,12 +119,13 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let inner = AsyncClient::spawn(adapter, rpc);
-        Self(inner, peer_info)
+        let mut client = Self(inner, peer_info);
+        client.0.set_rpc_timeout(FPROF_RPC_TIMEOUT);
+        client
     }
 
     /// The per-call RPC timeout.
-    /// Defaults to [`FPROF_RPC_TIMEOUT`] (30s) when constructed via
-    /// [`connect`](FprofTokioClient::connect); 5s for `with_adapter`.
+    /// Defaults to [`FPROF_RPC_TIMEOUT`] (30s).
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }

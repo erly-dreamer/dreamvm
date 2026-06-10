@@ -22,6 +22,7 @@
 use std::time::Duration;
 
 use erly_etf::Term;
+use erly_fprof_tokio::_internals::FPROF_RPC_TIMEOUT;
 use erly_fprof_tokio::{FprofProcs, FprofServerIdentity, FprofTokioClient, FprofTokioClientError};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
@@ -400,4 +401,25 @@ async fn trace_start_error_tuple_surfaces_as_operation_failed_after_exit_arm() {
         }
         other => panic!("expected OperationFailed, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// with_adapter -- timeout alignment with the blocking sibling
+// ---------------------------------------------------------------------------
+
+/// `with_adapter` installs `FPROF_RPC_TIMEOUT` (30s) on the constructed
+/// client, mirroring `erly-fprof-blocking::FprofClient::with_adapter`.
+///
+/// Without the override the inner `AsyncClient` keeps its 5s default; the
+/// profile leg can run longer than 5s on a real trace and would trip
+/// `RpcTimeout` silently. Production callers chaining `with_adapter` for
+/// multi-family adapter sharing (ADR 0024) hit the same trap.
+#[tokio::test]
+async fn with_adapter_defaults_rpc_timeout_to_fprof_budget() {
+    let live = build_live(vec![]);
+    assert_eq!(
+        live.rpc_timeout(),
+        FPROF_RPC_TIMEOUT,
+        "with_adapter should install FPROF_RPC_TIMEOUT for parity with connect()"
+    );
 }
