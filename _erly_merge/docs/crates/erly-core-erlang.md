@@ -447,23 +447,23 @@ but are not tuned to defeat attackers.
 
 ## Test strategy
 
-- **Unit tests** (`tests/unit.rs`, 28 tests): per-error-variant
+- **Unit tests** (`tests/unit.rs`): per-error-variant
   tests with hand-constructed invalid inputs; per-cerl-record
   happy-path decode tests via `from_term`. Note: c_record /
   c_record_pair / c_opaque coverage lives entirely here because
   `no_copt` lowers Erlang records to tagged tuples before the
   Core Erlang stage -- these nodes do not appear in the oracle
   fixture ETF outputs.
-- **Real fixtures** (`tests/realfixture.rs`, 1 test): iterates
+- **Real fixtures** (`tests/realfixture.rs`): iterates
   the full oracle-output directory, runs `from_term` on each ETF
   blob, asserts `min_exports` and `min_defs` per a static fixture
   table. Complements `tests/oracle.rs` (structural sentinels per
   fixture) with a completeness-style assertion.
-- **Differential oracle** (`tests/oracle.rs`, 20 tests, ADR 0008):
+- **Differential oracle** (`tests/oracle.rs`, ADR 0008):
   per-fixture structural assertions confirm the ETF decoder
   produces correctly-shaped `Module` values for every curated
   OTP-produced input.
-- **Inline `render` tests** (`src/print.rs`, 32 tests):
+- **Inline `render` tests** (`src/print.rs`):
   per-cerl-node rendering correctness; CVar / CAtom / CLit
   display; tuple and list rendering; fun / letrec / apply;
   try/catch; module-level `render` round-trip over a minimal
