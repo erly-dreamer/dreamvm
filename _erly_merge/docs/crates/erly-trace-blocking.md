@@ -266,7 +266,7 @@ pub enum Pattern {
         action: PatternAction,
         scope: PatternScope,
     },
-    /// `dbg:tp(M, '_', '_', ...)`-style wildcard on functions.
+    /// `dbg:tp(M, '_', '_', Action)`-style wildcard on functions.
     ModuleWildcard {
         module: Atom,
         action: PatternAction,
@@ -798,7 +798,7 @@ opportunity, but per the trust model that is out of scope.
 ## Test strategy
 
 - **Recipe encoding** (`tests/recipe_encoding.rs`,
-  24 tests): golden ETF blobs for each `PatternAction`
+  25 tests): golden ETF blobs for each `PatternAction`
   variant, each `PatternScope` variant, each
   `ProcessSelector` variant, limits encoding, and
   `Pattern::Raw(Term)` validation.
@@ -815,12 +815,17 @@ opportunity, but per the trust model that is out of scope.
 - **Adapter errors** (`tests/adapter_errors.rs`, 2 tests):
   `MockAdapter::failing()` surfaces
   `TraceClientError::Adapter` on send failure.
+- **Recv-flag match-spec** (`tests/recv_flag.rs`, 2 tests):
+  setting the `recv` global flag installs a `receive`
+  match-spec via `dbg:tp(erlang, '_', '_', ...)` during
+  `start()`; omitting `recv` skips the receive match-spec
+  RPC.
 - **Real-OTP integration** (`tests/realotp.rs`, 3 tests):
   happy-path iterate-to-completion, explicit stop
   mid-session, post-condition trace state cleared. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
   the OTP toolchain is absent; no `#[ignore]`.
-- **Inline unit tests**: `src/session.rs` (15 tests,
+- **Inline unit tests**: `src/session.rs` (17 tests,
   `Limits` enforcement -- max_events, max_duration,
   read_timeout, constructor rejection); `src/limits.rs`
   (4 tests, per-limit-combination boundary cases);

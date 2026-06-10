@@ -23,7 +23,7 @@ use crate::recipe::{
 /// A live tracer attached to a remote BEAM node.
 ///
 /// Owns the dist control plane (an [`Adapter`]) and an [`Rpc`] state
-/// machine. Spawns at most one [`TraceSession`] at a time; the
+/// machine. Allows at most one [`TraceSession`] at a time; the
 /// borrow on `&'a mut self` enforces this at compile time.
 ///
 /// Generic over the control-plane adapter so tests can substitute a

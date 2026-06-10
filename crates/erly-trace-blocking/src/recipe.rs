@@ -58,7 +58,7 @@ pub enum Pattern {
         /// exported (`tpl`).
         scope: PatternScope,
     },
-    /// `dbg:tp(M, '_', '_', ...)`-style wildcard on functions.
+    /// `dbg:tp(M, '_', '_', Action)`-style wildcard on functions.
     ModuleWildcard {
         /// Module to wildcard within.
         module: Atom,
@@ -68,7 +68,7 @@ pub enum Pattern {
         /// exported (`tpl`).
         scope: PatternScope,
     },
-    /// `dbg:tp(M, F, '_', ...)`-style wildcard over function arities.
+    /// `dbg:tp(M, F, '_', Action)`-style wildcard over function arities.
     ///
     /// Useful for tracing every clause / arity of a named function
     /// without enumerating arities by hand. Fills the gap between
