@@ -138,10 +138,12 @@ pub enum SysConfigError {
     /// The underlying Erlang term parse failed.
     #[error("parse error: {0}")]
     Parse(#[from] erly_erl_term::ParseError),
-    /// `file:consult/1` accepts zero or more period-terminated
-    /// terms; OTP's sys.config reader takes the *first* term and
-    /// ignores the rest. We follow the same rule for v0.1; an
-    /// empty file surfaces as `Empty`.
+    /// The file contained zero terms. OTP's `scan_file/1`
+    /// (`application_controller.erl:2057-2079`) reads exactly one
+    /// term via `erl_scan`/`erl_parse` and then calls `only_ws/1`
+    /// (`application_controller.erl:2136-2143`) on the remainder;
+    /// non-whitespace trailing content is a hard error (see
+    /// `TrailingTerm`). An empty file is a structural error.
     #[error("sys.config file is empty (no terms)")]
     Empty,
     /// The first term was not a list. OTP's
@@ -167,11 +169,15 @@ pub enum SysConfigError {
     KeyNotAtom { kind: &'static str },
     /// The sys.config file must contain ONE list ended by `<dot>`;
     /// any trailing non-whitespace, non-comment content is rejected.
-    /// `count` is the number of additional terms the parser saw.
-    /// Matches OTP's `scan_file/1` -> `only_ws/1` -> `config_error/0`
-    /// path (`application_controller.erl::check_conf_sys/4`).
-    #[error("trailing terms after the first list ({count} additional)")]
-    TrailingTerm { count: usize },
+    /// `count` is the total number of terms parsed (always >= 2 when
+    /// this error fires). Matches OTP's `scan_file/1` -> `only_ws/1`
+    /// -> `config_error/0` path
+    /// (`application_controller.erl:2057-2079`).
+    #[error("sys.config file contains {count} terms; exactly 1 is required")]
+    TrailingTerm {
+        /// Number of terms parsed (always >= 2 when this error fires).
+        count: usize,
+    },
     /// A string-style include directive (list of codepoints) contained
     /// a value outside the valid Unicode scalar-value range for a
     /// UTF-8 path (UTF-16 surrogate in 0xD800..=0xDFFF, or > 0x10FFFF).
@@ -462,7 +468,7 @@ enforces.
 ## Test strategy
 
 - **Unit tests.** Per-error-variant tests for both `SysConfigError`
-  (`Empty`, `NotAList`, `InvalidEntry`, `AppNameNotAtom`,
+  (`Parse`, `Empty`, `NotAList`, `InvalidEntry`, `AppNameNotAtom`,
   `EnvNotProplist`, `KeyNotAtom`, `TrailingTerm`,
   `InvalidIncludeCodepoint`) and `VmArgsError`
   (`InvalidUtf8`, `MalformedFlag`).

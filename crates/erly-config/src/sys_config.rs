@@ -101,12 +101,18 @@ pub enum SysConfigError {
 impl SysConfig {
     /// Apply OTP's merge across all `App` entries.
     ///
-    /// Includes are skipped (resolving them requires I/O). Within a
-    /// single `App` entry's env, duplicate keys are **first-wins**,
-    /// matching OTP's `proplists:get_value` semantics. Across `App`
-    /// entries with the same name, later entries overwrite earlier
-    /// ones per `application_controller:merge_env/2` (which we DO
-    /// match).
+    /// Includes are skipped (resolving them requires I/O). Across `App`
+    /// entries with the same name, the merge follows
+    /// `application_controller:merge_app_env/2`
+    /// (`application_controller.erl:1744-1762`) and
+    /// `get_env_key/2` (`application_controller.erl:1757-1762`):
+    /// env2's value wins when a key is present in both; keys absent
+    /// from env2 carry through from env1; keys present only in env2
+    /// appear at the front of the merged proplist. Duplicate keys
+    /// within a single `App` entry's env are preserved per OTP's
+    /// tail-recursive accumulator semantics. The returned `BTreeMap`'s
+    /// value is `get_value(K, MergedList)` equivalent -- first
+    /// occurrence in the merged proplist wins.
     ///
     /// The returned `BTreeMap` orders applications alphabetically
     /// by `AppName` (and per-app keys alphabetically as well) --
@@ -114,22 +120,22 @@ impl SysConfig {
     /// merged view sorts. Consumers that need source order should
     /// fold over `self.entries` directly.
     pub fn merged_env(&self) -> BTreeMap<Atom, BTreeMap<Atom, Term>> {
-        let mut out: BTreeMap<Atom, BTreeMap<Atom, Term>> = BTreeMap::new();
+        let mut per_app: BTreeMap<Atom, Vec<(Atom, Term)>> = BTreeMap::new();
         for entry in &self.entries {
             if let SysConfigEntry::App { name, env } = entry {
-                // Build a first-wins map for this single entry's env list,
-                // matching OTP's proplists:get_value semantics (first occurrence
-                // of a duplicate key wins within one entry).
-                let mut entry_env: BTreeMap<Atom, Term> = BTreeMap::new();
-                for (k, v) in env {
-                    entry_env.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                // Merge into the accumulator: across distinct App entries with
-                // the same name, later entries overwrite earlier ones
-                // (application_controller:merge_env/2 last-wins semantics).
-                let bucket = out.entry(name.clone()).or_default();
-                bucket.extend(entry_env);
+                let existing = per_app.entry(name.clone()).or_default();
+                let merged = merge_app_env(existing, env);
+                *existing = merged;
             }
+        }
+        let mut out = BTreeMap::new();
+        for (app, env_list) in per_app {
+            let mut view: BTreeMap<Atom, Term> = BTreeMap::new();
+            for (k, v) in env_list {
+                // First-occurrence wins, matching proplists:get_value semantics.
+                view.entry(k).or_insert(v);
+            }
+            out.insert(app, view);
         }
         out
     }
@@ -314,10 +320,11 @@ pub fn render_sys_config(config: &SysConfig) -> String {
             }
             SysConfigEntry::Include { path } => {
                 // Encode the path as an Erlang charlist (list of codepoints).
-                // This form always parses back correctly -- the printer's
-                // charlist heuristic (printable ASCII -> double-quoted string)
-                // applies to exactly the cases that also parse as charlist,
-                // so either representation is accepted by parse_sys_config.
+                // This always parses back to the same charlist regardless of
+                // whether the path contains characters outside printable ASCII --
+                // no shape heuristic involved. The env-value emitter elsewhere
+                // uses print_term's charlist heuristic; include paths bypass it
+                // because they go through this manual integer-list emitter.
                 out.push('[');
                 for (j, ch) in path.chars().enumerate() {
                     if j > 0 {
@@ -414,6 +421,38 @@ fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
     Ok(env)
 }
 
+/// Mirrors `application_controller:merge_app_env/2`
+/// (`application_controller.erl:1744-1762`).
+///
+/// For each `{Key, Val}` in `env1`:
+/// - If `Key` is present in `env2`, take `env2`'s value (and remove that entry
+///   from `env2` via `get_env_key/2`'s first-match removal semantics).
+/// - Otherwise carry `Val` from `env1`.
+///
+/// The result is `remaining_env2 ++ reversed(res)`, matching the Erlang
+/// accumulator pattern. `proplists:get_value(K, result)` returns the value of
+/// the first occurrence, which is the semantics the caller's final
+/// `view.entry(k).or_insert(v)` loop relies on.
+fn merge_app_env(env1: &[(Atom, Term)], env2: &[(Atom, Term)]) -> Vec<(Atom, Term)> {
+    let mut env2: Vec<(Atom, Term)> = env2.to_vec();
+    let mut res: Vec<(Atom, Term)> = Vec::with_capacity(env1.len() + env2.len());
+    for (key, val) in env1 {
+        if let Some(pos) = env2.iter().position(|(k, _)| k == key) {
+            let (_, new_val) = env2.remove(pos);
+            res.push((key.clone(), new_val));
+        } else {
+            res.push((key.clone(), val.clone()));
+        }
+    }
+    // OTP returns `Env2 ++ Res` where Res was built by prepending (reverse order).
+    // We built Res by appending (forward order), so reverse it first.
+    res.reverse();
+    let mut out = Vec::with_capacity(env2.len() + res.len());
+    out.extend(env2);
+    out.extend(res);
+    out
+}
+
 /// If `term` is a proper list, return its elements. Otherwise `None`.
 fn list_elements(term: &Term) -> Option<&[Term]> {
     match term {
@@ -482,8 +521,11 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
-        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
-        // UnknownTag, so this variant cannot appear in terms read from disk.
+        // Distribution-layer artifact: AtomCacheRef is an ETF wire-format
+        // optimisation injected by the distribution-protocol encoder. The
+        // erly_erl_term::parse_terms entry point here is a SOURCE TEXT
+        // parser (sys.config is Erlang source, not ETF wire bytes), so this
+        // variant cannot appear in terms read from disk.
         Term::AtomCacheRef(_) => {
             unreachable!("Term::AtomCacheRef in sys.config ETF")
         }
@@ -653,6 +695,57 @@ mod tests {
             }
             other => panic!("expected Term::Binary(b\"hello\"), got {other:?}"),
         }
+    }
+
+    /// Feeds two App entries for the same app where the first entry has
+    /// duplicate keys `[{k,1},{k,2}]` and the second entry has `[{k,3}]`.
+    /// OTP's `application_controller:merge_app_env/2` (`application_controller.erl:1744-1762`)
+    /// processes env1=`[{k,1},{k,2}]` against env2=`[{k,3}]`:
+    ///
+    /// - `{k,1}` matches `{k,3}` in env2 -> take 3, remove from env2 -> `res=[{k,3}]`
+    /// - `{k,2}` not in env2 -> `res=[{k,2},{k,3}]`
+    /// - Final (`Env2 ++ Res` reversed): `[{k,2},{k,3}]`
+    ///
+    /// `proplists:get_value(k, [{k,2},{k,3}])` = 2.
+    #[test]
+    fn merged_env_duplicate_keys_within_entry_matches_otp_get_value() {
+        // env1 = [{k,1},{k,2}] (two entries same key), env2 = [{k,3}]
+        let cfg = parse("[{a, [{k, 1}, {k, 2}]}, {a, [{k, 3}]}].").expect("parses");
+        let merged = cfg.merged_env();
+        let a: Atom = "a".parse().unwrap();
+        let k: Atom = "k".parse().unwrap();
+        // OTP get_value semantics: first occurrence in merged proplist wins -> 2.
+        assert_eq!(
+            merged.get(&a).and_then(|env| env.get(&k)),
+            Some(&Term::SmallInteger(2)),
+            "duplicate-key merge: first occurrence in merged proplist must win (2, not 3)"
+        );
+    }
+
+    #[test]
+    fn merged_env_typical_two_app_merge_last_wins() {
+        // Simple no-duplicates case: [{k,1}] merged with [{k,3}] -> 3 wins.
+        let cfg = parse("[{a, [{k, 1}]}, {a, [{k, 3}]}].").expect("parses");
+        let merged = cfg.merged_env();
+        let a: Atom = "a".parse().unwrap();
+        let k: Atom = "k".parse().unwrap();
+        assert_eq!(
+            merged.get(&a).and_then(|env| env.get(&k)),
+            Some(&Term::SmallInteger(3)),
+            "simple two-entry merge: later value (3) must win"
+        );
+    }
+
+    #[test]
+    fn bytes_that_fail_term_parse_surface_parse_error() {
+        // An unclosed bracket is malformed Erlang source that erly_erl_term
+        // rejects before any structural validation. Verify that the error
+        // surfaces as SysConfigError::Parse, not Empty or any other variant.
+        let err = parse_sys_config(b"[{kernel, [").unwrap_err();
+        assert!(
+            matches!(err, SysConfigError::Parse(_)),
+            "unclosed-bracket input must surface SysConfigError::Parse, got {err:?}"
+        );
     }
 
     // ----- resolved_with tests -------------------------------------------

@@ -194,6 +194,13 @@ proptest! {
         }
     }
 
+    #[test]
+    fn sysconfig_never_panics_on_random_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..=128)) {
+        // parse_sys_config must return Result or Ok, never panic, for arbitrary
+        // input. Mirrors the vm.args proptest above.
+        let _ = parse_sys_config(&bytes);
+    }
+
     // -----------------------------------------------------------------------
     // sys.config
     // -----------------------------------------------------------------------
