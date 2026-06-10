@@ -481,9 +481,10 @@ logging. `Send + Sync + 'static` value types throughout
 (`EpmdRegistration` is `Send` because `TcpStream` is, and
 the contained `String`/`u32` fields are trivially so; not
 `Sync` because giving two threads a shared reference to the
-registration is meaningless). The crate adds zero
-third-party dependencies beyond `erly-symbols` and
-`erly-epmd`.
+registration is meaningless). The only workspace dependency
+is `erly-epmd` (the sans-io codec one layer down);
+`erly-symbols` is not pulled in directly or transitively,
+since the v0.1 codec surface accepts `&str` for node names.
 
 ## Open questions
 
