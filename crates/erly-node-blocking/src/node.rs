@@ -803,6 +803,26 @@ impl Node {
     pub fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         self.core.borrow_mut().exit(to, reason)
     }
+
+    /// Model OTP `erlang:exit/2` self-suicide semantics: a process calling
+    /// `exit(self(), Reason)` while not trapping exits.
+    ///
+    /// Per OTP's "very old and *very strange* behaviour" (`bif.c:1748-1763`),
+    /// this terminates the target even when `Reason` is `normal`. Use this
+    /// only when modeling self-targeted `exit/2` from a Rust-hosted process;
+    /// the regular [`Node::exit`] preserves the standard "normal is silently
+    /// ignored for non-trapping receivers" semantics.
+    ///
+    /// A trapping `self_pid` still receives `{'EXIT', Self, Reason}` as a
+    /// mailbox message and stays alive -- the per-signal NORMAL_KILLS flag
+    /// only applies on the non-trapping arm (`erl_proc_sig_queue.c:4758-4763`).
+    ///
+    /// `self_pid` must be a local pid (the substrate's idea of the caller
+    /// exiting itself). Returns [`NodeError::PidNotLocal`] otherwise.
+    /// For exit signals from one process to another, use [`Node::exit`].
+    pub fn exit_self(&mut self, self_pid: Pid, reason: Term) -> Result<(), NodeError> {
+        self.core.borrow_mut().exit_self(self_pid, reason)
+    }
 }
 
 impl NodeCore {
@@ -1266,7 +1286,7 @@ impl NodeCore {
 
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
-            self.dispatch_exit_to_local(&to, None, reason);
+            self.dispatch_exit_to_local(&to, None, reason, false);
         } else if let Some(node) = to.node_as_node_name()
             && let Some(entry) = self.peer_registry.get_mut(&node)
         {
@@ -1282,6 +1302,28 @@ impl NodeCore {
                 .send(msg)
                 .map_err(|e| NodeError::DispatchFailed { reason: e })?;
         }
+        Ok(())
+    }
+
+    /// Model OTP `erlang:exit/2` self-suicide for a local pid.
+    ///
+    /// Sets the per-signal `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag that OTP
+    /// attaches in `bif.c:1748-1763`'s `exit2_suicide` clause: when a process
+    /// calls `exit(self(), Reason)` while not trapping exits, the signal
+    /// terminates the process even if `Reason` is `normal`. The OTP source
+    /// itself calls this out as "very old and *very strange* behaviour".
+    ///
+    /// A trapping pid still receives `{'EXIT', Self, Reason}` as a mailbox
+    /// message and stays alive -- the flag only applies on the non-trapping
+    /// arm (`erl_proc_sig_queue.c:4758-4763` ignores `normal` ONLY when the
+    /// flag is unset). For exit signals from one process to another, use
+    /// [`NodeCore::exit`]: it preserves the default "normal is silently
+    /// ignored for non-trapping receivers" semantics.
+    pub(crate) fn exit_self(&mut self, self_pid: Pid, reason: Term) -> Result<(), NodeError> {
+        if !self.is_local_pid(&self_pid) {
+            return Err(NodeError::PidNotLocal { pid: self_pid });
+        }
+        self.dispatch_exit_to_local(&self_pid, Some(self_pid.clone()), reason, true);
         Ok(())
     }
 
@@ -2513,26 +2555,28 @@ impl NodeCore {
                 from, to, reason, ..
             } => {
                 // Link-broken path: uniform OTP exit-signal rule applies
-                // (erl_proc_sig_queue.c:4738-4769).
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                // (erl_proc_sig_queue.c:4738-4769). NORMAL_KILLS is never set
+                // on a wire-inbound signal (bif.c:1748-1763 only sets it for
+                // local exit/2 self-suicide).
+                self.dispatch_exit_to_local(&to, Some(from), reason, false);
             }
             DistMessage::Exit2 {
                 from, to, reason, ..
             } => {
                 // Explicit exit signal from a remote process: same uniform rule.
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                self.dispatch_exit_to_local(&to, Some(from), reason, false);
             }
             DistMessage::PayloadExit {
                 from, to, reason, ..
             } => {
                 // Payload variant of the link-broken path.
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                self.dispatch_exit_to_local(&to, Some(from), reason, false);
             }
             DistMessage::PayloadExit2 {
                 from, to, reason, ..
             } => {
                 // Payload variant of the explicit-exit path.
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                self.dispatch_exit_to_local(&to, Some(from), reason, false);
             }
             DistMessage::MonitorPExit {
                 from,
@@ -2631,12 +2675,12 @@ impl NodeCore {
                         self.dispatch_reg_send(from_peer, from, name, payload);
                     }
                     (true, AltactTarget::Pid(pid)) => {
-                        self.dispatch_exit_to_local(&pid, Some(from), payload);
+                        self.dispatch_exit_to_local(&pid, Some(from), payload, false);
                     }
                     (true, AltactTarget::Name(name)) => {
                         // Look up the registered pid, then deliver the exit.
                         if let Some(pid) = self.named_processes.whereis(&name) {
-                            self.dispatch_exit_to_local(&pid, Some(from), payload);
+                            self.dispatch_exit_to_local(&pid, Some(from), payload, false);
                         }
                     }
                     // Alias targets (is_exit=true or the non-rpc is_exit=false
@@ -3599,25 +3643,38 @@ impl NodeCore {
     /// because `normal` returns early and the kill/other paths do not need a
     /// `from` for the kill event.
     ///
-    /// Assumption (documented): `from != to` always holds here. Self-exit
-    /// via `exit(self(), normal)` is handled by OTP's own process and does
-    /// not reach this helper -- the substrate `exit` op is always a signal
-    /// from an external sender to another pid. We therefore model
-    /// `normal`-to-non-trapping as ALWAYS ignored, with no self-exit branch.
+    /// `force_kill_on_normal` models the per-signal
+    /// `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag (`erl_proc_sig_queue.c:1808-1810`,
+    /// `4758-4763`). The flag is set ONLY by `exit/2` BIF self-suicide when the
+    /// caller is not trapping exits (`bif.c:1748-1763`): a process calling
+    /// `exit(self(), normal)` while `!F_TRAP_EXIT` terminates anyway -- the
+    /// "very old and *very strange* behaviour" called out in the OTP source.
+    /// All other plain exit signals (peer Exit2, link-broken, substrate
+    /// `Node::exit`) leave the flag unset, so `normal`-to-non-trapping is
+    /// ignored on those paths. Only [`NodeCore::exit_self`] passes `true`.
     ///
     /// A local pid with no mailbox slot is still a real process to the rest
     /// of the cluster (e.g. an erpc-hosted process spawned via SPAWN_REQUEST).
     /// For those, we skip the slot operations but still run monitor-down and
-    /// link propagation -- except for `normal`, which is ignored at all layers.
-    fn dispatch_exit_to_local(&mut self, to: &Pid, from: Option<Pid>, reason: Term) {
+    /// link propagation -- except for `normal`, which is ignored at all layers
+    /// unless `force_kill_on_normal` is set.
+    fn dispatch_exit_to_local(
+        &mut self,
+        to: &Pid,
+        from: Option<Pid>,
+        reason: Term,
+        force_kill_on_normal: bool,
+    ) {
         let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
         let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
 
         // No-mailbox branch: still a real OTP process (erpc-spawn case), but we
         // can only run propagation, not slot operations.
         if !self.mailbox_manager.is_subscribed(to) {
-            // `normal` is ignored at all layers (erl_proc_sig_queue.c:4758-4762).
-            if is_normal {
+            // `normal` is ignored unless the per-signal NORMAL_KILLS flag is
+            // set (erl_proc_sig_queue.c:4758-4763); only exit/2 self-suicide
+            // sets it (bif.c:1748-1763).
+            if is_normal && !force_kill_on_normal {
                 return;
             }
             let kill_reason = if is_kill {
@@ -3660,11 +3717,17 @@ impl NodeCore {
 
         // Non-trapping path (or kill overriding trap_exit).
         //
-        // `normal` to a non-trapping process: silently ignore
-        // (erl_proc_sig_queue.c:4758-4762). This applies uniformly for all
-        // callers -- there is no distinction between link-broken and explicit
-        // exit/2 at the OTP level for a plain exit signal.
-        if is_normal {
+        // `normal` to a non-trapping process: silently ignored UNLESS the
+        // per-signal `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is set
+        // (`erl_proc_sig_queue.c:4758-4763`). That flag is set ONLY when a
+        // process exits ITSELF via `exit/2` while not trapping exits
+        // (`bif.c:1748-1763`'s `exit2_suicide` clause). Plain exit signals
+        // (peer Exit2, link-broken, substrate `Node::exit` to another pid)
+        // never set it. So link-broken-normal and substrate `exit(Pid, normal)`
+        // both fall through here; only the dedicated `exit_self` entry passes
+        // `force_kill_on_normal=true` to model the "very old and *very strange*
+        // behaviour" the OTP source explicitly calls out.
+        if is_normal && !force_kill_on_normal {
             return;
         }
 
@@ -3692,8 +3755,10 @@ impl NodeCore {
         for other in &linked {
             if self.is_local_pid(other) {
                 // Link-propagation path: the unified rule applies (normal is
-                // ignored, kill → killed, other reasons kill).
-                self.dispatch_exit_to_local(other, Some(killed_pid.clone()), reason.clone());
+                // ignored, kill → killed, other reasons kill). Link-broken
+                // exits never set NORMAL_KILLS (only exit/2 self-suicide does,
+                // bif.c:1748-1763).
+                self.dispatch_exit_to_local(other, Some(killed_pid.clone()), reason.clone(), false);
             } else if let Some(node) = other.node_as_node_name()
                 && let Some(entry) = self.peer_registry.get_mut(&node)
             {
@@ -3845,7 +3910,12 @@ impl NodeCore {
             // is `noconnection`, which is not `normal`, so the
             // non-trapping process is always killed here (no early return
             // for normal). Unified rule applies.
-            self.dispatch_exit_to_local(&local_pid, Some(linked_pid.clone()), down_term.clone());
+            self.dispatch_exit_to_local(
+                &local_pid,
+                Some(linked_pid.clone()),
+                down_term.clone(),
+                false,
+            );
             self.link_registry.remove(&local_pid, &linked_pid);
         }
 

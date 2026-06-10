@@ -644,6 +644,15 @@ impl Node {
     /// Exit event.
     pub fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError>;
 
+    /// Model OTP `erlang:exit/2` self-suicide semantics: a
+    /// process calling `exit(self(), Reason)` while not trapping
+    /// exits. Per OTP's "very old and *very strange* behaviour"
+    /// (bif.c:1748-1763), this terminates the target even when
+    /// `Reason` is `normal`. Returns `PidNotLocal` for a non-
+    /// local pid. The trap-exit arm is unchanged: a trapping pid
+    /// receives `{'EXIT', Self, Reason}` as a mailbox message.
+    pub fn exit_self(&mut self, self_pid: Pid, reason: Term) -> Result<(), NodeError>;
+
     // -- Drive loop --
     /// Accept new inbound connections, dispatch inbound
     /// messages, tick outbound connections, run pool

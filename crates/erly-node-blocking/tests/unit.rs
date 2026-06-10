@@ -2884,6 +2884,123 @@ fn exit_arbitrary_reason_kills_non_trapping_and_monitor_down_carries_reason() {
     node.shutdown().unwrap();
 }
 
+/// OTP-rule: `exit_self(SelfPid, normal)` to a NON-trapping pid TERMINATES it.
+///
+/// Models `exit/2` BIF self-suicide: when a process calls `exit(self(), normal)`
+/// while not trapping exits, the per-signal `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`
+/// flag is set (`bif.c:1748-1763`'s `exit2_suicide` clause) and the receiver
+/// terminates instead of ignoring (`erl_proc_sig_queue.c:4758-4763`). The OTP
+/// source itself calls this out as "very old and *very strange* behaviour".
+#[test]
+fn exit_self_normal_to_non_trapping_kills() {
+    use erly_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    let target = node.local_pid();
+    let mut target_mb = node.subscribe(target.clone()).expect("subscribe target");
+
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+    watcher_mb.set_trap_exit(true);
+
+    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .expect("monitor");
+
+    // Self-suicide: target calls exit(self(), normal). Non-trapping target
+    // must die anyway.
+    let normal = Term::Atom(Atom::known("normal"));
+    node.exit_self(target.clone(), normal.clone())
+        .expect("exit_self should not error");
+
+    let result = target_mb.try_recv();
+    assert!(
+        matches!(result, Err(MailboxError::Killed { .. })),
+        "exit_self(Pid, normal) on a non-trapping pid must kill it; got {result:?}"
+    );
+
+    // Watcher's MonitorDown carries the original `normal` reason (NOT killed --
+    // the rewrite only applies to `kill`, erl_proc_sig_queue.c:4767-4768).
+    let event = watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("watcher must receive MonitorDown");
+    match event {
+        MailboxEvent::MonitorDown { reason, .. } => {
+            assert_eq!(
+                reason, normal,
+                "MonitorDown reason for self-suicide normal must be `normal`; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+
+    node.shutdown().unwrap();
+}
+
+/// OTP-rule: `exit_self(SelfPid, normal)` to a TRAPPING pid delivers the
+/// exit as `{'EXIT', SelfPid, normal}` and the pid stays alive.
+///
+/// The NORMAL_KILLS flag only applies on the NON-trapping arm
+/// (`erl_proc_sig_queue.c:4758-4763`); a trapping process always traps,
+/// regardless of the flag.
+#[test]
+fn exit_self_normal_to_trapping_delivers_exit_message() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
+    mailbox.set_trap_exit(true);
+
+    let normal = Term::Atom(Atom::known("normal"));
+    node.exit_self(pid.clone(), normal.clone())
+        .expect("exit_self should not error");
+
+    let event = mailbox
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("trapping pid must receive the Exit message");
+
+    match &event {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(*reason, normal, "Exit reason must be normal");
+            assert_eq!(
+                *from, pid,
+                "self-suicide Exit From must be the self pid itself"
+            );
+        }
+        other => panic!("trapping pid must receive Exit; got {other:?}"),
+    }
+
+    assert!(
+        node.is_process_alive(&pid),
+        "trapping pid that received the exit message must remain alive"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// Regression pin: the default `Node::exit` (NOT self-suicide) preserves the
+/// standard OTP semantics -- `normal` to a non-trapping pid is silently
+/// ignored. The `exit_self` widening must not leak `force_kill_on_normal`
+/// into the regular `exit` path.
+#[test]
+fn exit_normal_to_non_trapping_still_ignored_after_exit_self_added() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let target = node.local_pid();
+    let _mb = node.subscribe(target.clone()).expect("subscribe");
+
+    let normal = Term::Atom(Atom::known("normal"));
+    node.exit(target.clone(), normal)
+        .expect("exit should not error");
+
+    assert!(
+        node.is_process_alive(&target),
+        "regular Node::exit(Pid, normal) to non-trapping pid must still be ignored"
+    );
+
+    node.shutdown().unwrap();
+}
+
 /// OTP-rule (inbound path): an inbound exit2 carrying `normal` to a
 /// NON-trapping local pid must be ignored -- the same rule applies regardless
 /// of whether the signal origin is local (`Node::exit`) or remote (inbound
