@@ -102,9 +102,10 @@ pub enum CoverTokioClientError {
 
     /// Dist channel closed before the reply arrived.
     ///
-    /// In the async tier, adapter send errors drain all pending wakers with
-    /// `Status::Unknown` before the driver exits, so transport-level errors
-    /// surface as `NodeDown` rather than `Adapter`.
+    /// Surfaces when the peer closed the dist channel (orderly close,
+    /// net_tick timeout, or peer-side send failure) before the reply
+    /// arrived. Local adapter send/poll errors surface as `Adapter`, not
+    /// `NodeDown`.
     #[error("dist channel went down before {call} completed ({reason:?})")]
     NodeDown {
         /// The remote function whose reply we were waiting for.

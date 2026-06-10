@@ -3,10 +3,15 @@
 Status: ready (v0.1)
 Layer: 7 (application-tier; depends on `erly-symbols`, `erly-etf`,
 `erly-erldist`, `erly-erldist-tokio`, `erly-rpc`, `erly-rpc-tokio`,
-`erly-cover-types`, `erly-cover-blocking`)
-Peer-OTP: 27.0+ required for the native path. The peer must report
-`code:coverage_support() = true`. Auto resolves to FormPatch for
-OTP < 27 (which returns FormPatchDeferred in v0.1).
+`erly-cover-blocking`)
+Peer-OTP: 27.0+ required for the native path on
+`Function`/`FunctionCounters`/`Line`/`LineCounters` modes. `Auto`
+resolves as follows: `Branch` -> `FormPatch` (deferred in v0.1);
+`Function`/`FunctionCounters` with `coverage_support = true` ->
+`Native`; `Line`/`LineCounters` with `coverage_support = true` ->
+`Native`; `Line`/`LineCounters` with `coverage_support = false` ->
+`FormPatch` (deferred); `Function`/`FunctionCounters` with
+`coverage_support = false` -> `CoverModeUnsupported`.
 
 ## What this crate is
 
@@ -25,7 +30,7 @@ via `code:set_coverage_mode/1`, `code:get_coverage/2`,
 and `ClusterCoverSession` multi-peer fan-out are deferred; see
 *Out of scope -> Deferred*.
 
-The crate is **single-crate lifecycle-oriented** per CLAUDE.md guidance.
+The crate is **single-crate lifecycle-oriented** per AGENTS.md guidance.
 ADR 0017's sans-io / `-live` split does not apply -- the codec lives in
 `erly-cover` (sans-io); the value-add here is async composition + lifecycle
 (capability probe / mode install / counter survey), not BIF wrapping. Same
@@ -58,8 +63,9 @@ the native-path subset of the blocking sibling.
 
 A `CoverTokioClient<A: AsyncAdapter>` for single-peer async native-path
 sessions. `CoverConfig`, `CoverPath`, `CoverageMode`, `ModuleFilter`,
-`AnchorPolicy`, and the snapshot types are re-exported from
-`erly-cover-blocking` / `erly-cover-types`; no duplication.
+`AnchorPolicy`, and the snapshot types are re-exported via
+`erly-cover-blocking` (which re-exports them from `erly-cover-types`);
+no duplication.
 
 ### Public surface
 
@@ -231,7 +237,7 @@ coverage mode on the peer is sufficient).
   disconnect-safe cleanup of coverage mode on peer crash (today the peer's
   own restart is the recovery path).
 
-- **Real-OTP integration tests.** `tests/realotp.rs` (live dist, OTP 27+).
+- **Real-OTP integration tests.** Live dist, OTP 27+.
   *Engineering reason:* the `OtpFixture` harness requires `erl` in `PATH`
   and a networked BEAM. The mock-based reply-unwrapping suite covers the
   full encode/decode path; the live differential (OTP oracle) is deferred
@@ -253,15 +259,16 @@ coverage mode on the peer is sufficient).
   No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
 - `CoverTokioClientError` with all native-path variants; `From<DriveError<E>>`
   impl; `From<SpawnNotNegotiated>` impl.
-- Shared types re-exported from `erly-cover-blocking` / `erly-cover-types`
-  without duplication. `pub use erly_etf::TermDescription;` in `error.rs`;
-  no local redefinition.
+- Shared types re-exported via `erly-cover-blocking` without duplication.
+  `pub use erly_etf::TermDescription;` in `error.rs`; no local
+  redefinition.
 - Parse helpers reused from `erly-cover-blocking::_internals`; no copy.
 - `tests/reply_unwrapping.rs` with `MockAsyncAdapter`: coverage_support
   paths (true/false/undef-badrpc/unexpected), begin paths (FormPatch
   deferred/Branch deferred/no-support/happy), snapshot/reset/end lifecycle,
-  not-covered skip, line mode, NodeDown, peer(), timeout. 23 tests.
-- 13 unit tests in `src/error.rs`.
+  not-covered skip, line mode, NodeDown, peer(), timeout.
+- Unit tests in `src/error.rs` covering each variant's display and the
+  `From<DriveError>` mapping.
 - Layer-7 entry in `crates/xtask/src/main.rs::layer_map`. All five
   workspace gates green.
 - Scope-doc Status set to `ready (v0.1)` and per-crate row added to
@@ -274,7 +281,7 @@ coverage mode on the peer is sufficient).
 - **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`): `MockAsyncAdapter`
   scripted replies for each native BIF; one test per error-variant arm (for
   the native-path arms); lifecycle envelope assertions.
-- **Real-OTP integration tests** (`tests/realotp.rs`): deferred (see above).
+- **Real-OTP integration tests:** deferred (see above).
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out), the
   wire shapes are owned by `erly-rpc`, `erly-cover-blocking`, and the OTP
   BIFs. The real-OTP integration test is the live differential surface.

@@ -73,8 +73,6 @@ pub struct CoverTokioClient<A: AsyncAdapter + Send + 'static> {
     mode: Option<CoverageMode>,
     /// Modules instrumented by this session; used for cleanup.
     instrumented: Vec<Atom>,
-    /// Whether `end()` has been called; suppresses redundant cleanup.
-    ended: bool,
 }
 
 impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
@@ -102,7 +100,6 @@ impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
             resolved_path: None,
             mode: None,
             instrumented: Vec::new(),
-            ended: false,
         })
     }
 }
@@ -120,7 +117,6 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             resolved_path: None,
             mode: None,
             instrumented: Vec::new(),
-            ended: false,
         }
     }
 
@@ -155,9 +151,12 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Returns [`ShutdownResult`] so callers can observe whether the driver
-    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
-    /// Callers who do not care can use `let _ = client.close().await`.
+    /// Explicit close awaits the driver task exit and returns a typed
+    /// [`ShutdownResult`] so callers can observe whether the driver task
+    /// exited cleanly (`clean: true`) or panicked (`clean: false`). Dropping
+    /// the client fires shutdown asynchronously without surfacing the
+    /// outcome. Callers who do not care can use
+    /// `let _ = client.close().await`.
     pub async fn close(self) -> ShutdownResult {
         self.inner.shutdown().await
     }
@@ -226,16 +225,17 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         self.resolved_path = Some(resolved_path);
         self.mode = Some(config.mode);
         self.instrumented = instrumented;
-        self.ended = false;
         Ok(())
     }
 
     /// Snapshot the current counters without resetting.
     ///
-    /// Returns `NotCovered` for modules loaded before `begin` was called (or
-    /// sticky stdlib modules); those are silently skipped in the snapshot.
+    /// Returns [`SessionNotBegun`] if `begin` has not been called. Modules
+    /// loaded before `begin` was called (or sticky stdlib modules) return
+    /// `NotCovered` from the peer and are silently skipped from the snapshot
+    /// (best-effort per module).
     ///
-    /// `begin` must have been called first; panics in debug builds if not.
+    /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn snapshot(&self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("snapshot")?;
         self.native_snapshot(mode).await
@@ -243,7 +243,9 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Zero the counters in place.
     ///
-    /// `begin` must have been called first.
+    /// Returns [`SessionNotBegun`] if `begin` has not been called.
+    ///
+    /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn reset(&self) -> Result<(), CoverTokioClientError> {
         self.require_begun("reset")?;
         self.native_reset().await
@@ -252,7 +254,9 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Snapshot + reset in one logical operation (two sequential RPCs per
     /// module; not atomic across the module set).
     ///
-    /// `begin` must have been called first.
+    /// Returns [`SessionNotBegun`] if `begin` has not been called.
+    ///
+    /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn snapshot_and_reset(&self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("snapshot_and_reset")?;
         let snap = self.native_snapshot(mode).await?;
@@ -269,7 +273,9 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// retried). On success, the session state is cleared and the client can
     /// be reused for a fresh `begin()`.
     ///
-    /// `begin` must have been called first.
+    /// Returns [`SessionNotBegun`] if `begin` has not been called.
+    ///
+    /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn end(&mut self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("end")?;
         let snap = self.native_snapshot(mode).await?;
@@ -284,7 +290,6 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         let stop_reply = self.inner.run_rpc(stop_env).await?;
         parse_set_coverage_mode(stop_reply).map_err(blocking_to_tokio_err)?;
         // Clear local state only after successful peer cleanup.
-        self.ended = true;
         self.resolved_path = None;
         self.mode = None;
         self.instrumented.clear();
