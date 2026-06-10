@@ -9,7 +9,7 @@ use erly_fprof_blocking::_internals::{
     encode_trace_start_call, encode_trace_stop_call, sample_sleep_timeout,
 };
 use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
-use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ClosedReason, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
@@ -147,6 +147,38 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// Callers who do not care can use `let _ = client.close().await`.
     pub async fn close(self) -> ShutdownResult {
         self.0.shutdown().await
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check liveness
+    /// without starting fprof, and as the sentinel for
+    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests.
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub async fn probe(&self) -> Result<Atom, FprofTokioClientError> {
+        let env = RpcEnvelope {
+            module: Atom::known("erlang"),
+            function: Atom::known("node"),
+            args: Term::Nil,
+            label: "erlang:node/0",
+        };
+        let reply = self.0.run_rpc(env).await?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(FprofTokioClientError::BadRpc {
+                call: "erlang:node/0",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match reply {
+            Term::Atom(a) => Ok(a),
+            other => Err(FprofTokioClientError::UnexpectedReply {
+                call: "erlang:node/0",
+                term: Box::new(other),
+            }),
+        }
     }
 
     // -------------------------------------------------------------------------

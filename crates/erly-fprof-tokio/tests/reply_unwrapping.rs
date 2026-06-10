@@ -404,6 +404,51 @@ async fn trace_start_error_tuple_surfaces_as_operation_failed_after_exit_arm() {
 }
 
 // ---------------------------------------------------------------------------
+// probe -- liveness sentinel
+// ---------------------------------------------------------------------------
+
+/// A happy-path atom reply to `probe` returns the node atom. Mirrors
+/// `erly-fprof-blocking::tests::reply_unwrapping::probe_atom_reply_succeeds_with_badrpc_guard_in_place`.
+#[tokio::test]
+async fn probe_atom_reply_returns_node_atom() {
+    let live = build_live(vec![atom_term("mynode@host")]);
+    let result = live.probe().await;
+    assert!(
+        matches!(&result, Ok(a) if a == &Atom::known("mynode@host")),
+        "expected Ok(mynode@host atom), got {result:?}"
+    );
+}
+
+/// `{badrpc, nodedown}` from `erlang:node/0` surfaces as `BadRpc`, not
+/// `UnexpectedReply`.
+#[tokio::test]
+async fn probe_badrpc_nodedown_surfaces_bad_rpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.probe().await.unwrap_err();
+    match err {
+        FprofTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:node/0");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc from probe, got {other:?}"),
+    }
+}
+
+/// A non-atom reply to `probe` surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn probe_non_atom_reply_surfaces_unexpected_reply() {
+    let live = build_live(vec![error_tuple("not_a_node")]);
+    let err = live.probe().await.unwrap_err();
+    match err {
+        FprofTokioClientError::UnexpectedReply { call, term } => {
+            assert_eq!(call, "erlang:node/0");
+            assert_eq!(*term, error_tuple("not_a_node"));
+        }
+        other => panic!("expected UnexpectedReply from probe, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // with_adapter -- timeout alignment with the blocking sibling
 // ---------------------------------------------------------------------------
 
