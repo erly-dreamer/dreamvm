@@ -437,6 +437,63 @@ fn monitors_port_by_name_decoded() {
 }
 
 #[test]
+fn monitors_process_atom_target_fails_loud() {
+    // `{process, Atom}` is NOT a wire shape current OTP emits: the
+    // `erlang:monitor(process, RegName)` path resolves to a named
+    // monitor (`bif.c:795-799` sets `name = target_atom` non-NIL;
+    // `erl_monitor_link.c:938` sets `ERTS_ML_FLG_NAME`), and
+    // `collect_one_origin_monitor` (`erl_bif_info.c:611-628`) routes
+    // named monitors through the `{process|port, {Name, Node}}`
+    // branch at `erl_bif_info.c:1795-1814`. The only path that emits
+    // a bare-atom monitor payload is `ERTS_MON_TYPE_TIME_OFFSET`
+    // (`bif.c:943-952`, creating with `target=am_clock_service,
+    // name=NIL`), which is already typed as
+    // `MonitorTarget::TimeOffset(Atom)`.
+    //
+    // This test pins the fail-loud contract: if a future OTP release
+    // ever surfaces `{process, Atom}` in a monitors reply, the
+    // decoder must raise `DecodeItem` rather than silently fabricate
+    // a typed value. Same posture as `monitors_unknown_tag_fails_loud`.
+    let entry = Term::Tuple(vec![atom_term("process"), atom_term("some_name")]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let err = query_one(Item::Monitors, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::Monitors,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn monitors_port_atom_target_fails_loud() {
+    // Sibling of `monitors_process_atom_target_fails_loud`. The same
+    // OTP-side analysis applies to the port arm: bare-atom port
+    // monitor targets are not emitted by current OTP, and the
+    // decoder must fail loud if one ever surfaces rather than
+    // fabricate a typed value.
+    let entry = Term::Tuple(vec![atom_term("port"), atom_term("some_name")]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let err = query_one(Item::Monitors, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::Monitors,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn monitors_bad_entry_arity() {
     let bad = Term::List {
         elements: vec![Term::Tuple(vec![atom_term("process")])],

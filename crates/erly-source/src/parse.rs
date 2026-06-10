@@ -157,7 +157,8 @@ fn collect_errors_inner(node: tree_sitter::Node<'_>, source: &str, out: &mut Vec
         let end = node.end_byte() as u32;
         let text = &source[node.start_byte()..node.end_byte()];
         let snippet: String = if text.len() > 40 {
-            // Find a UTF-8-safe truncation boundary at or before byte 40.
+            // Truncate at a UTF-8-safe boundary after at most 40 characters
+            // (not 40 bytes; multi-byte chars can push the end past byte 40).
             let safe_end = text
                 .char_indices()
                 .take(40)

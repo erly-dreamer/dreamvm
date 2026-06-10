@@ -9,8 +9,8 @@ use erly_source::{Language, parse};
 /// Build Erlang source whose first 40 bytes straddle a multi-byte character,
 /// then induce a syntax error at that position.
 ///
-/// The strategy: plant a 3-byte UTF-8 codepoint (U+00E9 LATIN SMALL LETTER E
-/// WITH ACUTE, encoded as 0xC3 0xA9) at byte offset 39 in an otherwise-ASCII
+/// The strategy: plant a 2-byte UTF-8 codepoint (U+00E9 LATIN SMALL LETTER E
+/// WITH ACUTE, encoded as 0xC3 0xA9) at bytes 38-39 in an otherwise-ASCII
 /// error node. If `&text[..40]` were used directly it would slice through the
 /// 2nd byte of the 2-byte sequence, panicking. The safe truncation must step
 /// back to a codepoint boundary.
