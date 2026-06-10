@@ -319,11 +319,26 @@ impl<A: Adapter> FprofClient<A> {
     /// `filename` must not be empty; an empty string is rejected with
     /// [`FprofClientError::InvalidFilename`] without sending any RPC.
     ///
-    /// If `trace_start`'s reply is accepted and an error occurs during the
-    /// sleep, stop, or profile step, `trace_stop` is attempted before the
-    /// error is returned. If `trace_start`'s reply is unexpected (malformed
-    /// shape), `trace_stop` is attempted defensively before returning the
-    /// step-1 error. If both calls fail, the first error is returned.
+    /// **Error handling.** Failures in step 1 (`trace_start`) split by
+    /// kind:
+    ///
+    /// - A *transport* error -- [`run_rpc`] returning `Err` (channel
+    ///   closed, RPC timeout, adapter failure) -- means the RPC never
+    ///   reached the remote node, so no tracer was started. The error
+    ///   propagates immediately; no cleanup is attempted.
+    /// - A *reply-shape* error -- the RPC round-trip completed but the
+    ///   reply term was unexpected -- means the remote may have started
+    ///   tracing despite the malformed reply. `trace_stop` is attempted
+    ///   defensively before the step-1 error is returned. If the cleanup
+    ///   `trace_stop` itself fails, that error is dropped and the
+    ///   original step-1 error is what the caller sees.
+    ///
+    /// If `trace_start` succeeds and an error occurs in the sleep, stop,
+    /// or profile step, `trace_stop` is attempted before the error is
+    /// returned. If both the leg error and the cleanup `trace_stop`
+    /// fail, the leg error is returned.
+    ///
+    /// [`run_rpc`]: erly_rpc_blocking::BlockingClient::run_rpc
     ///
     /// [`trace_start`]: FprofClient::trace_start
     pub fn sample(
