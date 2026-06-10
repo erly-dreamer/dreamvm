@@ -92,21 +92,20 @@ fn encode_heap_entry(addr: u64, entry: &HeapEntry) -> String {
             let v_parts: Vec<String> = values.iter().map(encode_inline).collect();
             format!("Mf{:X}:{}:{}", size, encode_inline(keys), v_parts.join(","))
         }
-        HeapEntry::Float(_) | HeapEntry::BigInt(_) | HeapEntry::Map(_) => {
-            // Float and BigInt are verbatim-text shapes: the parser
-            // returns the source text unchanged and the encoder would
-            // have to reproduce the exact same formatting. They are
-            // exercised in the `parse::term::tests` constructed-input
-            // tests in `src/parse/term.rs`.
-            //
+        HeapEntry::Float(text) => {
+            // F<hex_len>:<text> where hex_len is the byte length of `text`.
+            format!("F{:X}:{}", text.len(), text)
+        }
+        HeapEntry::BigInt(text) => {
+            // B<text> -- the text is the verbatim decimal representation
+            // produced by encode_bigint below.
+            format!("B{}", text)
+        }
+        HeapEntry::Map(_) => {
             // HashHead / HashNode are faithfully decoded but the on-disk
             // trie shape is intricate; the constructed-input tests in
-            // `src/parse/term.rs` cover both variants.
-            //
-            // None of these shapes appear in the proptest universe because
-            // the encoder would need to exactly reproduce the on-disk text
-            // for a round-trip -- not a meaningful property test target.
-            panic!("encode_heap_entry skips Float / BigInt / non-Flat maps (see comment)")
+            // `src/parse/term.rs` cover both variants. Skipped here.
+            panic!("encode_heap_entry skips non-Flat maps (HashHead/HashNode)")
         }
     };
     format!("{:X}:{}", addr, payload)
@@ -132,6 +131,23 @@ fn arb_inline_term() -> impl Strategy<Value = TermValue> {
     ]
 }
 
+/// Format a finite f64 the same way as `encode_heap_entry` for Float.
+///
+/// The round-trip contract: encode writes the text verbatim; the parser
+/// reads back the same bytes. Using Rust's `{:e}` (lower-case scientific
+/// notation) gives a stable, decoder-transparent representation.
+fn format_float(v: f64) -> String {
+    format!("{:e}", v)
+}
+
+/// Generate a BigInt text string: a non-empty decimal integer (positive or
+/// negative). Text length is bounded to 64 chars to stay reasonable.
+fn arb_bigint_text() -> impl Strategy<Value = String> {
+    // Produce an i128 and format it as decimal. i128 covers a wide range
+    // while staying entirely in the decimal path of parse_bignum_entry.
+    any::<i128>().prop_map(|n| format!("{}", n))
+}
+
 fn arb_heap_entry() -> impl Strategy<Value = (u64, HeapEntry)> {
     let addr = any::<u64>();
     let payload = prop_oneof![
@@ -149,6 +165,14 @@ fn arb_heap_entry() -> impl Strategy<Value = (u64, HeapEntry)> {
             .prop_map(|(ptr, offset, size)| HeapEntry::SubBinary { ptr, offset, size }),
         // External-format payload up to 32 bytes.
         prop::collection::vec(any::<u8>(), 0..=32).prop_map(HeapEntry::ExternalFormat),
+        // Float: finite f64 only, encoded as lower-case scientific notation.
+        // F<hex_len>:<text> -- the round-trip is text-identity.
+        any::<f64>()
+            .prop_filter("must be finite", |v| v.is_finite())
+            .prop_map(|v| HeapEntry::Float(format_float(v))),
+        // BigInt: decimal integer as a string. B<text> -- round-trip is
+        // text-identity through parse_bignum_entry's decimal path.
+        arb_bigint_text().prop_map(HeapEntry::BigInt),
         // Flat map: keys are a heap pointer (typical), values are inline.
         (
             1u64..=8,
