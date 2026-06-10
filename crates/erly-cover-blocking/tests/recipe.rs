@@ -110,10 +110,11 @@ fn require_anchor_config() -> CoverConfig {
 
 #[test]
 fn between_returns_closure_result_and_snapshot() {
-    // NoAnchor: 3 begin RPCs, then end fires one get_coverage (no cleanup_anchor
-    // because there is no stashed anchor pid).
+    // NoAnchor: 3 begin RPCs, then end fires one get_coverage + one
+    // set_coverage_mode(none) cleanup. No cleanup_anchor (no stashed pid).
     let mut replies = no_anchor_begin_replies();
     replies.push(get_coverage_reply_for("run", 0, 7));
+    replies.push(atom_term("function")); // set_coverage_mode(none) previous-mode reply
 
     let (mut adapter, sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
@@ -129,10 +130,12 @@ fn between_returns_closure_result_and_snapshot() {
     assert_eq!(snap.modules[0].module.as_str(), "my_worker");
 
     let msgs = sent.lock().unwrap();
-    // 3 begin + 1 end snapshot.
-    assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
+    // 3 begin + 1 end snapshot + 1 set_coverage_mode(none) cleanup.
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
     let (m, f) = extract_mf(&msgs[3]);
     assert_eq!((m.as_str(), f.as_str()), ("code", "get_coverage"));
+    let (m, f) = extract_mf(&msgs[4]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "set_coverage_mode"));
 }
 
 // ---------------------------------------------------------------------------
@@ -214,8 +217,9 @@ fn watch_next_snapshot_yields_a_snapshot() {
 fn watch_end_runs_session_cleanup() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: final get_coverage + cleanup_anchor.
+    // end: final get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor.
     replies.push(get_coverage_reply_for("run", 0, 0));
+    replies.push(atom_term("function")); // set_coverage_mode(none) previous-mode reply
     replies.push(atom_term("ok"));
 
     let (mut adapter, sent) = MockAdapter::new(replies);

@@ -324,8 +324,9 @@ fn snapshot_and_reset_sends_get_then_reset() {
 fn end_sends_final_snapshot_and_cleanup_anchor() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: get_coverage + cleanup_anchor
+    // end: get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor
     replies.push(get_coverage_reply_for("run", 0, 1));
+    replies.push(atom_term("function")); // previous mode returned by set_coverage_mode(none)
     replies.push(cleanup_ok());
 
     let (adapter, sent) = MockAdapter::new(replies);
@@ -345,14 +346,17 @@ fn end_sends_final_snapshot_and_cleanup_anchor() {
     let _snap = session.end(TIMEOUT).expect("end");
 
     let msgs = sent.lock().unwrap();
-    // 7 begin + 1 get_coverage + 1 cleanup_anchor
-    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
+    // 7 begin + 1 get_coverage + 1 set_coverage_mode(none) + 1 cleanup_anchor
+    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
     let (m7, f7) = extract_mf(&msgs[7]);
     assert_eq!(m7, "code");
     assert_eq!(f7, "get_coverage");
     let (m8, f8) = extract_mf(&msgs[8]);
-    assert_eq!(m8, "erly_companion");
-    assert_eq!(f8, "cleanup_anchor");
+    assert_eq!(m8, "code");
+    assert_eq!(f8, "set_coverage_mode");
+    let (m9, f9) = extract_mf(&msgs[9]);
+    assert_eq!(m9, "erly_companion");
+    assert_eq!(f9, "cleanup_anchor");
 }
 
 // ---------------------------------------------------------------------------
@@ -455,8 +459,9 @@ fn no_anchor_begin_issues_no_install_rpcs() {
 fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: get_coverage + cleanup_anchor
+    // end: get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor
     replies.push(get_coverage_reply_for("run", 0, 0));
+    replies.push(atom_term("function")); // previous mode returned by set_coverage_mode(none)
     replies.push(cleanup_ok());
 
     let (adapter, sent) = MockAdapter::new(replies);

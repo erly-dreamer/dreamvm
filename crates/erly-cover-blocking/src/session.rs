@@ -15,8 +15,9 @@ use crate::form_patch::{
 };
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
-    is_instrumentation_invariant_skip, is_stdlib_module, parse_coverage_support,
-    parse_get_coverage, parse_loaded_modules, parse_reset_coverage, parse_set_coverage_mode,
+    args_set_coverage_mode_none, is_instrumentation_invariant_skip, is_stdlib_module,
+    parse_coverage_support, parse_get_coverage, parse_loaded_modules, parse_reset_coverage,
+    parse_set_coverage_mode,
 };
 use crate::path::resolve_path;
 use crate::types::{
@@ -503,13 +504,20 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         self.ended = true;
         let snap = match self.resolved_path {
-            CoverPath::Native => native_snapshot(
-                self.rpc,
-                self.adapter,
-                self.mode,
-                &self.instrumented,
-                timeout,
-            )?,
+            CoverPath::Native => {
+                let snap = native_snapshot(
+                    self.rpc,
+                    self.adapter,
+                    self.mode,
+                    &self.instrumented,
+                    timeout,
+                )?;
+                // Stop coverage on the peer so its counter arrays stop growing.
+                // Scope doc: native-path cleanup is "stopping coverage mode on
+                // the peer is sufficient." Mirrors `erly-cover-tokio::end`.
+                native_set_coverage_mode_none(self.rpc, self.adapter, timeout)?;
+                snap
+            }
             CoverPath::FormPatch => {
                 let snap = fp_snapshot(
                     self.rpc,
@@ -593,6 +601,27 @@ fn native_set_coverage_mode<A: Adapter>(
         pending_id,
         timeout,
         "code:set_coverage_mode/1",
+    )?;
+    parse_set_coverage_mode(reply)
+}
+
+fn native_set_coverage_mode_none<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<(), CoverClientError> {
+    let (pending_id, msg) = rpc.call(
+        Atom::known("code"),
+        Atom::known("set_coverage_mode"),
+        args_set_coverage_mode_none(),
+    );
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "code:set_coverage_mode/1 (cleanup)",
     )?;
     parse_set_coverage_mode(reply)
 }
