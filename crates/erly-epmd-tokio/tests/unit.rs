@@ -321,6 +321,37 @@ async fn names_port_match_succeeds() {
     assert!(resp.entries.is_empty());
 }
 
+#[tokio::test]
+async fn names_connection_closed_before_reply() {
+    let addr = spawn_epmd_harness(|stream| {
+        drop(stream);
+    });
+    let client = EpmdClient::new(addr);
+    let err = client.names().await.expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::BeforeReply
+            }
+        ) | matches!(err, EpmdTokioError::Write(_) | EpmdTokioError::Read(_)),
+        "expected Closed(BeforeReply) or I/O error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn names_decode_error() {
+    // The NAMES_RESP requires a 4-byte port header. Send fewer than 4 bytes
+    // to force the decoder to fail before it can parse the header.
+    let addr = spawn_epmd_emitter(vec![0xFF, 0xDE, 0xAD]);
+    let client = EpmdClient::new(addr);
+    let err = client.names().await.expect_err("should fail");
+    assert!(
+        matches!(err, EpmdTokioError::Decode(_)),
+        "expected Decode, got: {err}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // kill: happy paths
 // ---------------------------------------------------------------------------
@@ -452,6 +483,47 @@ async fn register_empty_name_encode_error() {
     assert!(
         matches!(err, EpmdTokioError::Encode(_)),
         "expected Encode, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn register_connection_closed_before_reply() {
+    // Harness accepts the connection, drains the request, then closes
+    // immediately without sending any reply bytes.
+    let listener_addr = spawn_epmd_harness(|mut stream| {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .ok();
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // Drop closes the stream before any reply byte is sent.
+    });
+    let client = EpmdClient::new(listener_addr);
+    let req = RegisterRequest::new("closedearly".to_owned(), 7777);
+    let err = client
+        .register(&req)
+        .await
+        .expect_err("should fail before reply");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Closed {
+                stage: CloseStage::BeforeReply
+            }
+        ),
+        "expected Closed(BeforeReply), got: {err}"
     );
 }
 
