@@ -120,8 +120,14 @@ impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
     pub fn peer(&self) -> &PeerInfo;
 
     /// Graceful shutdown of the async driver task.
-    /// Equivalent to dropping the client; surfaced explicitly so callers
-    /// can `await` the clean exit.
+    ///
+    /// Sends `DriverCmd::Shutdown` and awaits the driver task's exit
+    /// before returning; on success the task has finished. Distinct
+    /// from drop: dropping the client closes the mpsc command channel
+    /// and returns immediately, and the task exits asynchronously when
+    /// it next observes the closed channel. Both paths eventually stop
+    /// the task; only `close` guarantees task completion before the
+    /// call returns.
     pub async fn close(self);
 }
 ```

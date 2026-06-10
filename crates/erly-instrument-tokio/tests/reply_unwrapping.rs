@@ -9,9 +9,12 @@
 //! - `allocations()` `{ok, _}` reply -> decoded `Allocations`.
 //! - `allocations()` `{error, not_enabled}` -> `NotEnabled`.
 //! - `allocations()` unexpected shape -> `UnexpectedReply`.
+//! - `allocations()` `{ok, junk}` -> `Decode` (envelope OK, parser fails).
 //! - `allocations()` `{badrpc, _}` -> `BadRpc`.
 //! - `carriers()` `{ok, _}` reply -> decoded `Carriers`.
 //! - `carriers()` `{error, not_enabled}` -> `NotEnabled`.
+//! - `carriers()` `{ok, junk}` -> `Decode` (envelope OK, parser fails).
+//! - `carriers()` `{error, _}` non-not_enabled -> `UnexpectedReply`.
 //! - `carriers()` `{badrpc, _}` -> `BadRpc`.
 //! - `NodeDown` (adapter send error in async tier drains wakers).
 
@@ -133,6 +136,27 @@ async fn allocations_badrpc_surfaces_badrpc() {
 }
 
 #[tokio::test]
+async fn allocations_bad_inner_term_yields_decode_error() {
+    // `{ok, junk}` -- passes the envelope check but fails the parser.
+    let bad = Term::Tuple(vec![atom_term("ok"), atom_term("junk")]);
+    let live = build_live(vec![bad]);
+    let err = live
+        .allocations(&AllocationsOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentTokioClientError::Decode {
+                call: "instrument:allocations",
+                ..
+            }
+        ),
+        "expected Decode, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn allocations_unexpected_error_reason_surfaces_unexpected() {
     let reply = Term::Tuple(vec![atom_term("error"), atom_term("some_other_reason")]);
     let live = build_live(vec![reply]);
@@ -205,6 +229,47 @@ async fn carriers_badrpc_surfaces_badrpc() {
 #[tokio::test]
 async fn carriers_bare_atom_is_unexpected() {
     let live = build_live(vec![atom_term("nope")]);
+    let err = live
+        .carriers(&CarriersOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentTokioClientError::UnexpectedReply {
+                call: "instrument:carriers",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn carriers_bad_inner_term_yields_decode_error() {
+    // `{ok, junk}` -- passes the envelope check but fails the parser.
+    let bad = Term::Tuple(vec![atom_term("ok"), atom_term("junk")]);
+    let live = build_live(vec![bad]);
+    let err = live
+        .carriers(&CarriersOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentTokioClientError::Decode {
+                call: "instrument:carriers",
+                ..
+            }
+        ),
+        "expected Decode, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn carriers_unexpected_error_reason_surfaces_unexpected() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("some_other_reason")]);
+    let live = build_live(vec![reply]);
     let err = live
         .carriers(&CarriersOptions::default())
         .await
