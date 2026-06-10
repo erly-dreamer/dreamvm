@@ -333,10 +333,7 @@ where
         });
         match result {
             Ok(Ok(cs)) => successes.push((node, cs)),
-            Ok(Err(_)) | Err(PoolError::NoSuchPeer { .. }) | Err(PoolError::PeerExited { .. }) => {
-                failures.push(node);
-            }
-            Err(_) => {
+            Ok(Err(_)) | Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. }) => {
                 failures.push(node);
             }
         }

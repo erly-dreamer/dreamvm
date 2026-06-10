@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use erly_dist_pool_types::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
-    PoolError, PoolEvent, ReconnectPolicy, SkipReason,
+    PoolError, PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
 use erly_erldist::{AsyncAdapter, DFlag};
 use erly_rpc::{LocalCaller, Rpc};
@@ -232,6 +232,21 @@ struct CoordinatorHandle {
 }
 
 impl<A: AsyncAdapter + Send + 'static> Inner<A> {
+    /// Publish `event` to both the mpsc and broadcast channels.
+    ///
+    /// **mpsc channel** (`poll_events`): bounded; a full channel increments
+    /// `events_dropped`. The next `poll_events` call prepends an
+    /// `EventsDropped` marker so consumers know they missed events.
+    ///
+    /// **broadcast channel** (`subscribe_events`): lagged subscribers observe
+    /// `RecvError::Lagged(n)` on their next `recv` call, which `EventStream`
+    /// converts to a `PoolEvent::EventsDropped` marker. A `SendError` here
+    /// means there are no active subscribers at this instant, which is fine --
+    /// the event is not lost from the mpsc path, and a future subscriber
+    /// simply won't see historical events (broadcast channels are not
+    /// persistent). We intentionally do not increment `events_dropped` for the
+    /// broadcast no-receivers case: the mpsc path is the authoritative
+    /// delivery channel; the broadcast is a supplementary "live" channel.
     fn push_event(&mut self, event: PoolEvent) {
         let _ = self.broadcast_tx.send(event.clone());
         if self.events_tx.try_send(event).is_err() {
@@ -301,10 +316,7 @@ pub struct Pool<A: AsyncAdapter + Send + 'static> {
     handle: Arc<()>,
 }
 
-impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A>
-where
-    A::Error: Send + Sync + 'static,
-{
+impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -694,11 +706,6 @@ where
                         Err(PoolError::NoSuchPeer { .. } | PoolError::PeerExited { .. }) => {
                             Outcome::Failure(FanOutError::PeerGone)
                         }
-                        // `with_peer` only returns the two delivery-failure
-                        // variants above; any other is an internal invariant
-                        // break. Map to `PeerGone` rather than masking it as a
-                        // timeout (the caller still learns delivery failed).
-                        Err(_) => Outcome::Failure(FanOutError::PeerGone),
                     }
                 })
                 .await;
@@ -761,9 +768,10 @@ where
                 ..
             }) => PeerFanoutState::Connecting,
             Some(entry) => PeerFanoutState::Settled(skip_reason(entry)),
-            // Removed mid-wait: treat as a skip (it is no longer a peer to
-            // operate on).
-            None => PeerFanoutState::Settled(SkipReason::Connecting),
+            // Removed mid-wait: the peer is no longer a pool member.
+            // `SkipReason::Removed` is the accurate signal; `Connecting` was
+            // wrong here (the entry is absent, not still connecting).
+            None => PeerFanoutState::Settled(SkipReason::Removed),
         }
     }
 
@@ -842,7 +850,9 @@ where
     /// the broadcast channel's buffer overflows.
     pub fn subscribe_events(&self) -> EventStream {
         let rx = self.inner.lock().unwrap().broadcast_tx.subscribe();
-        EventStream { rx }
+        EventStream {
+            recv_fut: make_recv_fut(rx),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -851,6 +861,13 @@ where
 
     /// Gracefully shut down the pool, awaiting all peer actors, all
     /// coordinator tasks (under `Multiplexed`), and the supervisor task.
+    ///
+    /// Returns a [`ShutdownResult`] that partitions the peers that were `Up`
+    /// at shutdown time into two buckets: `joined` (actor task awaited
+    /// cleanly) and `abandoned` (actor task panicked, i.e.
+    /// `JoinHandle::await` returned a `JoinError`). In practice panics are
+    /// rare and the pool wraps actors in `catch_unwind`, so `abandoned` is
+    /// almost always empty.
     ///
     /// Emits a [`PoolEvent::PeerDown`] with
     /// [`PeerDownReason::Disconnect`](erly_dist_pool_types::PeerDownReason::Disconnect)
@@ -864,24 +881,25 @@ where
     /// emitted here. Consumers maintaining a mirror of peer state see the
     /// same lifecycle shape for every peer departure regardless of who
     /// initiated it.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(self) -> ShutdownResult {
         // Step 1: drain peer entries, signal Shutdown to every Up peer, and
-        // collect their host handles + the coordinator handles + the
-        // supervisor join. Drain and abort any in-flight reconnect timers
-        // (sleeping `tokio::time::sleep` tasks have nothing useful to do
-        // once peers are gone, and the abort releases the
-        // `Arc<Mutex<Inner<A>>>` clones they hold). Done under the lock.
-        let (hosts, coordinators, supervisor_join) = {
+        // collect their host handles (paired with node names for the result)
+        // + the coordinator handles + the supervisor join. Drain and abort
+        // any in-flight reconnect timers (sleeping `tokio::time::sleep`
+        // tasks have nothing useful to do once peers are gone, and the abort
+        // releases the `Arc<Mutex<Inner<A>>>` clones they hold). Done under
+        // the lock.
+        let (up_hosts, coordinators, supervisor_join) = {
             let mut inner = self.inner.lock().unwrap();
-            let hosts: Vec<PeerHost> = inner
+            let up_hosts: Vec<(NodeName, PeerHost)> = inner
                 .peers
                 .drain()
-                .filter_map(|(_, entry)| match entry.state {
+                .filter_map(|(node, entry)| match entry.state {
                     PeerInternalState::Up { shutdown, host, .. } => {
                         // Reliable teardown (see `remove_peer`): notify is not
                         // subject to the bounded command-channel capacity.
                         shutdown.notify_one();
-                        Some(host)
+                        Some((node, host))
                     }
                     _ => None,
                 })
@@ -899,7 +917,7 @@ where
                 h.abort();
             }
             let supervisor_join = inner.supervisor_join.take();
-            (hosts, coordinators, supervisor_join)
+            (up_hosts, coordinators, supervisor_join)
         };
 
         // Step 2: await each peer's actor completion (the actor exits after
@@ -907,8 +925,26 @@ where
         // `ExitNotice { reason: None }` to the supervisor before completion
         // fires; for `Multiplexed`, completion also means the peer's slot
         // in its coordinator has been released).
-        for h in hosts {
-            h.await_completion().await;
+        //
+        // Track which peers completed cleanly vs whose task panicked. Under
+        // `TaskPerPeer` the `JoinHandle` tells us directly. Under
+        // `Multiplexed` the oneshot signals completion (the actor body is
+        // already wrapped in `catch_unwind` so a caught panic surfaces as
+        // `PeerDownReason::Panicked`, not as a task abort); we treat
+        // completion-oneshot success as `joined` and a dropped/closed
+        // channel as `abandoned`.
+        let mut joined = Vec::new();
+        let mut abandoned = Vec::new();
+        for (node, host) in up_hosts {
+            let clean = match host {
+                PeerHost::OwnTask(join) => join.await.is_ok(),
+                PeerHost::Coordinator { completion_rx, .. } => completion_rx.await.is_ok(),
+            };
+            if clean {
+                joined.push(node);
+            } else {
+                abandoned.push(node);
+            }
         }
 
         // Step 3: await every coordinator's join. By this point every
@@ -937,6 +973,8 @@ where
         if let Some(join) = supervisor_join {
             let _ = join.await;
         }
+
+        ShutdownResult { joined, abandoned }
     }
 
     // -----------------------------------------------------------------------
@@ -1458,12 +1496,46 @@ async fn run_supervisor<A>(
 // EventStream: Stream<Item = PoolEvent> backed by broadcast::Receiver
 // ---------------------------------------------------------------------------
 
+/// Output type of the `recv` future stored in [`EventStream`]: the receive
+/// result plus the receiver, threaded back out so the caller can re-arm
+/// without keeping a `&mut` reference alive across the `.await`.
+type RecvFutOutput = (
+    Result<PoolEvent, tokio::sync::broadcast::error::RecvError>,
+    broadcast::Receiver<PoolEvent>,
+);
+
+/// Boxed recv future. Ownership of the `Receiver` lives inside the future
+/// and is returned via [`RecvFutOutput`] on completion.
+type RecvFut = std::pin::Pin<Box<dyn std::future::Future<Output = RecvFutOutput> + Send>>;
+
 /// Lifecycle event stream returned by [`Pool::subscribe_events`].
 ///
 /// Backed by `tokio::sync::broadcast`. Lags surface as
 /// [`PoolEvent::EventsDropped`] markers.
 pub struct EventStream {
-    rx: broadcast::Receiver<PoolEvent>,
+    /// In-flight async `recv` future. The `Receiver` is threaded through
+    /// the future as `(result, rx)` so ownership can be recovered after each
+    /// poll without borrowing from `self` across an await point.
+    ///
+    /// The pattern mirrors `tokio_stream::wrappers::BroadcastStream`: build
+    /// `Box::pin(async move { let r = rx.recv().await; (r, rx) })`, poll it
+    /// to completion to get the result and the receiver back, then build a
+    /// fresh future for the next item. This avoids the busy-spin that results
+    /// from registering `cx.waker().wake_by_ref()` and returning
+    /// `Poll::Pending` every time the channel is momentarily empty -- the
+    /// waker registered inside `recv().await` fires only when a new item or
+    /// a close arrives.
+    recv_fut: RecvFut,
+}
+
+/// Build an owned async future that drives one `recv` call on `rx` and
+/// returns both the result and the receiver so `EventStream` can recover
+/// ownership after polling.
+fn make_recv_fut(mut rx: broadcast::Receiver<PoolEvent>) -> RecvFut {
+    Box::pin(async move {
+        let result = rx.recv().await;
+        (result, rx)
+    })
 }
 
 impl futures_util::Stream for EventStream {
@@ -1474,28 +1546,27 @@ impl futures_util::Stream for EventStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         use std::task::Poll;
-        use tokio::sync::broadcast::error::TryRecvError;
+        use tokio::sync::broadcast::error::RecvError;
 
-        match self.rx.try_recv() {
-            Ok(event) => Poll::Ready(Some(event)),
-            Err(TryRecvError::Lagged(n)) => Poll::Ready(Some(PoolEvent::EventsDropped {
-                dropped: n as usize,
-                at: Instant::now(),
-            })),
-            Err(TryRecvError::Empty) => {
-                // Register waker via a yield trick. Tokio broadcast does not
-                // expose a poll_recv; we wake immediately and the caller will
-                // call us again shortly. For a production-grade stream we'd
-                // use a pinned recv future.
-                cx.waker().wake_by_ref();
-                Poll::Pending
+        match self.recv_fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready((result, rx)) => {
+                // Immediately arm the next future so `EventStream` is ready
+                // to receive the following item without an extra `poll_next`
+                // call to re-arm.
+                self.recv_fut = make_recv_fut(rx);
+                match result {
+                    Ok(event) => Poll::Ready(Some(event)),
+                    Err(RecvError::Lagged(n)) => Poll::Ready(Some(PoolEvent::EventsDropped {
+                        dropped: n as usize,
+                        at: Instant::now(),
+                    })),
+                    Err(RecvError::Closed) => Poll::Ready(None),
+                }
             }
-            Err(TryRecvError::Closed) => Poll::Ready(None),
         }
     }
 }
-
-impl Unpin for EventStream {}
 
 // ---------------------------------------------------------------------------
 // Helpers

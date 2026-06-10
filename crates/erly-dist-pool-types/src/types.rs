@@ -69,13 +69,18 @@ pub struct PoolConfig {
     ///
     /// Shorter values keep per-peer fairness tight at the cost of more
     /// syscall overhead. Typical cluster-scale default: 100 ms.
+    ///
+    /// Used only by `erly-dist-pool-blocking`'s tick-based event-pump.
+    /// `erly-dist-pool-tokio` ignores this field: the async pool drives
+    /// each peer in its own task (or via a multiplexed coordinator) and
+    /// does not tick-poll adapters.
     pub tick_interval: Duration,
 
     /// Maximum number of events buffered in the pool's internal queue.
     ///
     /// Events past this cap are dropped oldest-first. Consumers wanting
-    /// lossless delivery drain frequently via `Pool::tick` or
-    /// `Pool::poll_events`.
+    /// lossless delivery drain frequently via `poll_events` / `EventStream`
+    /// (tokio) or `tick` (blocking).
     pub max_pending_events: usize,
 
     /// When `true`, `Pool::fan_out` blocks (up to the per-call adapter
@@ -138,9 +143,9 @@ impl Default for PoolConfig {
 
 /// A lifecycle event emitted by the pool.
 ///
-/// All events are queued internally and drained by `Pool::tick` or
-/// `Pool::poll_events`. No event is emitted synchronously inside `add_peer`,
-/// `remove_peer`, `get`, `get_or_connect`, or `fan_out`.
+/// All events are queued internally and drained by `poll_events` /
+/// `EventStream` (tokio) or `tick` (blocking). No event is emitted
+/// synchronously inside `add_peer`, `remove_peer`, `get`, or `fan_out`.
 #[derive(Debug, Clone)]
 pub enum PoolEvent {
     /// A peer transitioned to the `Up` state.
@@ -487,6 +492,11 @@ pub enum SkipReason {
         /// When the peer entered `Failed` state.
         since: Instant,
     },
+    /// The peer was removed from the pool between the start-of-call snapshot
+    /// and dispatch (or mid-wait on the `fan_out_wait_connecting` path).
+    /// Distinct from [`SkipReason::Connecting`]: the peer is no longer a
+    /// member of the pool, not merely still connecting.
+    Removed,
 }
 
 // ---------------------------------------------------------------------------
@@ -495,13 +505,22 @@ pub enum SkipReason {
 
 /// Result of a graceful pool shutdown.
 ///
-/// Reports which per-peer workers joined cleanly within the timeout
-/// and which were abandoned when the deadline elapsed. Consumers running
-/// on resource-constrained hardware care about the abandoned set.
+/// Reports which per-peer workers completed cleanly and which did not.
+///
+/// For `erly-dist-pool-blocking`: `joined` holds peers whose threads
+/// joined before the 10-second deadline; `abandoned` holds peers whose
+/// threads did not join in time. Consumers on resource-constrained
+/// hardware care about the abandoned set.
+///
+/// For `erly-dist-pool-tokio`: every peer's actor task is awaited to
+/// completion (no timeout). `joined` holds peers that completed without
+/// a task panic; `abandoned` holds peers whose tokio task panicked
+/// (i.e. `JoinHandle::await` returned a `JoinError`).
 #[derive(Debug)]
 pub struct ShutdownResult {
-    /// Peers whose worker threads joined cleanly before the timeout.
+    /// Peers whose workers completed cleanly.
     pub joined: Vec<NodeName>,
-    /// Peers whose worker threads did not join before the timeout elapsed.
+    /// Peers whose workers did not complete cleanly (timeout elapsed for
+    /// blocking; task panic for tokio).
     pub abandoned: Vec<NodeName>,
 }

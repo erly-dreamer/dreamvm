@@ -18,7 +18,7 @@ console = ["dep:console-subscriber"]
 
 [dependencies]
 erly-dist-pool-types = { path = "../erly-dist-pool-types" }
-erly-erldist = { path = "../erly-erldist" }
+erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
 erly-rpc = { path = "../erly-rpc" }
 erly-symbols = { path = "../erly-symbols" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }

@@ -50,19 +50,4 @@ pub enum PoolError {
         /// The node whose actor exited during the call.
         node: NodeName,
     },
-
-    /// The connector returned an error while trying to establish the
-    /// connection (surfaced by `get_or_connect`).
-    #[error("connect error: {source}")]
-    Connect {
-        /// The underlying connect failure.
-        #[source]
-        source: ConnectError,
-    },
-
-    /// The internal deadline elapsed before the peer reached `Up` state
-    /// (surfaced by `get_or_connect` when the connector's own timeout
-    /// elapses or the reconnect policy gives up).
-    #[error("timed out waiting for peer to come up")]
-    Timeout,
 }
