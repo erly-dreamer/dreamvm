@@ -13,8 +13,8 @@
 //!
 //! Each yielded `MockAdapter` owns its own `sent` buffer (the existing per-
 //! adapter recording path is unchanged). `MultiMockAdapter` keeps a parallel
-//! `HashMap` whose values are `Rc` clones pointing at the same buffers.
-//! `sent_for(&peer)` looks up the map and returns a clone of the `Rc`, so the
+//! `HashMap` whose values are `Arc` clones pointing at the same buffers.
+//! `sent_for(&peer)` looks up the map and returns a clone of the `Arc`, so the
 //! caller can inspect the buffer without indexing into the `adapters` vec.
 //!
 //! Individual adapters default to `MockAdapter::new(vec![])` (record sends,
@@ -51,7 +51,7 @@ use crate::mock::MockAdapter;
 /// Each adapter defaults to `MockAdapter::new(vec![])`: it records sends and
 /// returns no canned replies. Tests that need a scripted shape (closing,
 /// ticking, etc.) for a specific peer should replace that slot's adapter
-/// after construction -- preserving the original `Rc` buffer, or accepting
+/// after construction -- preserving the original `Arc` buffer, or accepting
 /// that `sent_for` will point at the original (empty) buffer.
 ///
 /// The simplest pool test flow:
@@ -76,7 +76,7 @@ pub struct MultiMockAdapter {
     pub adapters: Vec<MockAdapter>,
     /// Keyed index: `PeerInfo -> Arc<Mutex<Vec<DistMessage>>>`.
     ///
-    /// Each `Rc` points at the same buffer the corresponding adapter in
+    /// Each `Arc` points at the same buffer the corresponding adapter in
     /// `adapters` writes into on each `send` call.
     pub sent_by_peer: HashMap<PeerInfo, Arc<Mutex<Vec<DistMessage>>>>,
 }

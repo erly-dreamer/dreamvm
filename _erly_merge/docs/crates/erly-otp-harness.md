@@ -159,7 +159,9 @@ pub struct OtpNodeSpec {
     /// peer's code path at boot (e.g. the Elixir ebin directory).
     pub extra_pa: Vec<String>,
     /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
-    /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
+    /// subprocesses. `Some(v)` invokes the matching toolchain via
+    /// `mise exec erlang@<v>`; `None` falls back to PATH. `new()`
+    /// seeds this from `ERLY_OTP_VERSION` when the env var is set.
     pub otp_version: Option<String>,
     /// When `true`, `OtpFixture::start` writes the OTP-major-matched
     /// `erly_companion.beam` (from `erly-companion-beams`) into a
@@ -175,7 +177,8 @@ pub struct OtpNodeSpec {
     /// When `Some`, boots the peer with `inet_tls_dist` enabled.
     /// `OtpFixture::start` renders `ssl_dist.conf` from the config
     /// and threads `-proto_dist inet_tls -ssl_dist_optfile <path>`
-    /// into the `erl` boot args. Auto-chains `skip_application_readiness`.
+    /// into the `erl` boot args. Set via `with_tls`, which also
+    /// auto-chains `skip_application_readiness`.
     pub tls: Option<otp_tls::OtpTlsConfig>,
     /// When `true`, the `wait_for_applications` RPC probe inside
     /// `OtpFixture::start` is skipped. EPMD registration is still
@@ -589,12 +592,12 @@ pub fn charlist(s: &str) -> Term;
 pub fn binary_str(s: &str) -> Term;
 ```
 
-The eleven constructors back nine internal `Mode` enum variants
-(`Replies`, `Failing`, `DroppingAfterSend`, `Closing`, `Ticking`,
-`RepliesThenDrop`, `InboundCall`, `WithExit`, `Fanout`, `SlowDrain`);
-`closing` and `closing_with_reason` share the `Closing` variant.
-Adding a new mode adds an enum arm,
-not a struct field with conditional invariants.
+The constructors back an internal `Mode` enum
+(`Replies`, `Failing`, `DroppingAfterSend`, `RepliesThenDrop`,
+`Closing`, `Ticking`, `WithExit`, `Fanout`, `SlowDrain`,
+`InboundCall`); `closing` and `closing_with_reason` share the
+`Closing` variant. Adding a new mode adds an enum arm, not a struct
+field with conditional invariants.
 
 Per-consumer test wiring shrinks to a thin `build_live`
 helper around the harness primitives:
@@ -765,7 +768,7 @@ for what the harness owes those consumers.
    Builds one `MockAdapter::new(vec![])` per peer and keeps a
    parallel `HashMap<PeerInfo, Arc<Mutex<Vec<DistMessage>>>>`
    index pointing at the same buffers. `sent_for(&peer)` returns
-   the per-peer `Rc` clone for keyed lookup. Each adapter
+   the per-peer `Arc` clone for keyed lookup. Each adapter
    defaults to record-only mode; re-wrap any slot via the
    regular `MockAdapter` constructors for scripted shapes.
 7. **TLS cert verifier hooks.** Scenarios that drive
@@ -967,10 +970,12 @@ each, with `cite` pointing at the implementation.
   `selected_elixir_version` present so Elixir form-patch tests
   can run against explicit Erlang / Elixir matrix rows.
 - `mock` cargo feature gates a `mock` module with
-  `MockAdapter` (impl `erly_erldist::Adapter`, six
-  behaviour modes via seven constructors: `new` / `failing` /
-  `dropping_after_send` / `closing` / `closing_with_reason` /
-  `ticking` / `replies_then_drop`), `MockError`, `extract_alias`,
+  `MockAdapter` (impl `erly_erldist::Adapter`, behaviour modes
+  span standard reply queues, send-failure, close-after-send,
+  unconditional close with custom `NodeDownReason`, idle ticking,
+  reply-then-drop, slow-drain latency model, one-shot inbound
+  `$gen_call`, one-shot exit signal, and multi-pid fanout),
+  `MockError`, `extract_alias`,
   `mock_local_caller`, `mock_rpc`, `mock_peer_info`, `atom`,
   `atom_term`. Plus the `poll_until` + `PollStep` polling
   helper at the crate root (not gated; used by realotp tests

@@ -193,8 +193,9 @@ impl OtpClusterSpec {
     /// For heterogeneous clusters built with
     /// [`from_specs`](Self::from_specs), per-node names come from each
     /// spec's `short_name`; this method overwrites them all to the
-    /// `{prefix}{i}` pattern. Call before [`from_specs`](Self::from_specs)
-    /// (by editing the specs directly) if you need bespoke names.
+    /// `{prefix}{i}` pattern. To preserve bespoke per-spec names, set
+    /// `OtpNodeSpec::short_name` on each spec before calling
+    /// [`from_specs`](Self::from_specs) and do not call this method.
     pub fn short_name_prefix(mut self, prefix: impl Into<String>) -> Self {
         let prefix = prefix.into();
         for (i, ns) in self.node_specs.iter_mut().enumerate() {

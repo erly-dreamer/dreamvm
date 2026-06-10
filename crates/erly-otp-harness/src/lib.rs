@@ -666,8 +666,11 @@ pub struct OtpNodeSpec {
     /// `elixir_erl` availability).
     pub extra_pa: Vec<String>,
     /// Erlang/OTP version to use for this fixture's `epmd`, `erl`,
-    /// and dynamic `erlc` subprocesses. Defaults to
-    /// [`OTP_VERSION_ENV`] when set.
+    /// and dynamic `erlc` subprocesses. `Some(v)` invokes the
+    /// matching toolchain via `mise exec erlang@<v>`; `None`
+    /// falls back to whatever `erl` / `epmd` are on `PATH`.
+    /// [`OtpNodeSpec::new`] seeds this from [`OTP_VERSION_ENV`]
+    /// when the env var is set.
     pub otp_version: Option<String>,
     /// When `true`, [`OtpFixture::start`] writes the OTP-major-matching
     /// `erly_companion.beam` (from `erly-companion-beams`) into a
@@ -690,23 +693,11 @@ pub struct OtpNodeSpec {
     /// boot args. The rendered file is written to a per-fixture tempdir
     /// that stays on disk for the node's lifetime.
     ///
-    /// Automatically chains [`skip_application_readiness`]: a TLS-only
-    /// node rejects the plaintext dist connection that
-    /// `wait_for_applications` uses internally, so the RPC-based
-    /// readiness probe is skipped when TLS is enabled. EPMD
-    /// registration is still confirmed (the EPMD protocol is plaintext
-    /// regardless of dist crypto).
+    /// Set via [`OtpNodeSpec::with_tls`], which also auto-chains
+    /// `skip_application_readiness` (TLS-only nodes reject the
+    /// plaintext dist probe). Default: `None` (plaintext dist).
     ///
-    /// Migration target for
-    /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
-    /// hand-rolls `EpmdGuard::start` + TLS boot args outside the
-    /// `OtpFixture` lifecycle. With `with_tls`, consumers get the full
-    /// `OtpFixture` API (`compile_and_load`, `wait_for_applications`,
-    /// `connect_options`, etc.) on a TLS-enabled peer.
-    ///
-    /// Default: `None` (plaintext dist).
-    ///
-    /// [`skip_application_readiness`]: OtpNodeSpec::skip_application_readiness
+    /// [`OtpNodeSpec::with_tls`]: OtpNodeSpec::with_tls
     pub tls: Option<otp_tls::OtpTlsConfig>,
     /// When `true`, the `wait_for_applications` RPC readiness probe
     /// inside [`OtpFixture::start`] is skipped. EPMD registration is
@@ -728,6 +719,12 @@ pub struct OtpNodeSpec {
 impl OtpNodeSpec {
     /// Build a spec with the given short name and the defaults for
     /// every other field.
+    ///
+    /// `otp_version` is seeded from [`OTP_VERSION_ENV`]
+    /// (`ERLY_OTP_VERSION`) when the env var is set, otherwise
+    /// `None` (PATH lookup). Override via
+    /// [`OtpNodeSpec::otp_version`] if a specific OTP release matters
+    /// for the test (matrix mode).
     pub fn new(short_name: impl Into<String>) -> Self {
         Self {
             short_name: short_name.into(),

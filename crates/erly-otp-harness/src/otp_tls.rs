@@ -83,8 +83,11 @@ pub struct OtpTlsConfig {
     pub client_key_path: PathBuf,
     /// Whether to require and verify peer certificates in both directions.
     ///
-    /// `true` maps to `verify_peer` + `fail_if_no_peer_cert, true` in both
-    /// the `client` and `server` sections.
+    /// `true` maps to `verify_peer` in both the `client` and `server`
+    /// sections, plus `fail_if_no_peer_cert, true` in the `server` section
+    /// only. OTP rejects `fail_if_no_peer_cert` as a client-side option
+    /// (`{error, {option, server_only, fail_if_no_peer_cert}}`), so the
+    /// renderer gates the entry to the server section.
     /// `false` maps to `verify_none` + no `fail_if_no_peer_cert` entry.
     ///
     /// Default: `true`.
