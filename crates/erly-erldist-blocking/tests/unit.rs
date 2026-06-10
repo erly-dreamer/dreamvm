@@ -63,11 +63,24 @@ fn build_status(status: &[u8]) -> Vec<u8> {
     frame(&body)
 }
 
-/// MD5(cookie_bytes ++ challenge_decimal_string)
+/// MD5(Latin-1(cookie) ++ challenge_decimal_string).
+///
+/// Matches production `internal::compute_digest`: OTP's `gen_digest/2`
+/// (`dist_util.erl:546-547`) feeds the cookie atom's byte list (one byte
+/// per codepoint) into MD5. For pure-ASCII cookies UTF-8 and Latin-1 agree,
+/// but a cookie with codepoints 0x80..=0xFF would silently disagree if the
+/// harness used `cookie.as_bytes()` (UTF-8) while production used Latin-1.
 fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
-    h.update(cookie.as_bytes());
+    for ch in cookie.chars() {
+        debug_assert!(
+            (ch as u32) <= 0xFF,
+            "test_digest harness assumes a Latin-1 cookie; got codepoint U+{:04X}",
+            ch as u32
+        );
+        h.update([ch as u8]);
+    }
     h.update(challenge.to_string().as_bytes());
     h.finalize().into()
 }

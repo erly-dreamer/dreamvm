@@ -163,10 +163,22 @@ fn build_status(status: &[u8]) -> Vec<u8> {
     frame(&body)
 }
 
+/// MD5(Latin-1(cookie) ++ challenge_decimal_string).
+///
+/// Matches production `internal::compute_digest`. See `tests/unit.rs::
+/// test_digest` for the rationale (OTP feeds one byte per codepoint, not
+/// UTF-8 bytes; the two disagree for codepoints 0x80..=0xFF).
 fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
-    h.update(cookie.as_bytes());
+    for ch in cookie.chars() {
+        debug_assert!(
+            (ch as u32) <= 0xFF,
+            "test_digest harness assumes a Latin-1 cookie; got codepoint U+{:04X}",
+            ch as u32
+        );
+        h.update([ch as u8]);
+    }
     h.update(challenge.to_string().as_bytes());
     h.finalize().into()
 }
