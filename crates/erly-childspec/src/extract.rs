@@ -38,6 +38,7 @@ use erly_core_erlang::{
     VarName,
 };
 use erly_etf::Term;
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -56,7 +57,7 @@ use erly_etf::Term;
 /// do not match are classified as `Completeness::Partial`.
 pub fn extract_child_specs(module: &Module) -> Option<SupervisorChildSpecs> {
     let init1 = FunctionName {
-        name: "init".parse().expect("static atom"),
+        name: Atom::known("init"),
         arity: 1,
     };
 

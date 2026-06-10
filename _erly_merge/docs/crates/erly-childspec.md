@@ -96,9 +96,21 @@ pub struct StartMfa {
     pub arity: usize,
 }
 
+/// OTP restart type for a child spec's `restart` field.
 pub enum RestartType { Permanent, Transient, Temporary }
+
+/// OTP shutdown strategy for a child spec's `shutdown` field.
+/// `Timeout(ms)` carries the millisecond timeout; `BrutalKill` and
+/// `Infinity` correspond to the OTP atom values.
 pub enum Shutdown { BrutalKill, Timeout(u64), Infinity }
+
+/// OTP child process type for a child spec's `type` field.
 pub enum ChildType { Worker, Supervisor }
+
+/// OTP callback-module list for a child spec's `modules` field.
+/// `List(atoms)` is the explicit module list; `Dynamic` is the OTP
+/// `dynamic` atom (used when the callback module is unknown until
+/// runtime, e.g. for `gen_event` handlers).
 pub enum Modules { List(Vec<Atom>), Dynamic }
 ```
 
@@ -135,12 +147,20 @@ the shutdown fallback.
   supervisors. Ambiguous second elements (a variable or call whose runtime
   type cannot be statically determined) are treated conservatively as
   potential supervisors: `found_sup_shape = true`, completeness `Partial`.
-- **Map-form.** A `Term::Map` in the `c_literal` value. Keys are
-  atom-keyed pairs; non-atom keys produce `Unknown` for the corresponding
-  field (not a fabricated value). Missing optional keys take OTP defaults.
-  The required `id` and `start` fields produce `Unknown` when absent.
+- **Map-form.** A `Term::Map` in the `c_literal` value. Only atom-keyed
+  pairs are observed: non-atom keys are silently ignored, and the
+  corresponding field receives the OTP default for that key (matching
+  OTP `supervisor:check_childspec/2`, which composes the input map onto
+  the default child spec via `maps:merge(?default_child_spec, ChildSpec)`
+  -- non-atom keys ride along but do not override a default). For the
+  required `id` and `start` keys (which have no OTP default), an absent
+  key produces `Unknown`. Missing optional keys take OTP defaults.
   A `Cerl::Map` node (partially-literal map) is also handled: literal
-  values yield `Known`, non-literal values yield `Unknown`.
+  values yield `Known`, non-literal values yield `Unknown` (not the OTP
+  default), reflecting that the pair was present but unresolvable. Keys
+  in a `Cerl::Map` are accepted only when they are a literal atom; pairs
+  with non-literal-atom keys are silently ignored (same default-fallback
+  behaviour as the fully-literal map path).
 - **Legacy 6-tuple.** A `Term::Tuple` of length 6 in the `c_literal`
   value. Fields are positional: `{Id, {M,F,Args}, Restart, Shutdown,
   Type, Modules}`. All six elements are present by definition. A
@@ -248,14 +268,15 @@ matched as a child list).
   be list-shaped (literal Nil/List or Cons) or ambiguous (call/var);
   statically non-list literals (`c_literal` with non-list term, or cerl
   `Tuple`/`Map` node) reject the branch and prevent false supervisor IDs.
-- Real-fixture tests for six supervisor fixture modules plus one
-  non-supervisor: `sup_map_form`, `sup_tuple_form`,
-  `sup_simple_one_for_one`, `sup_partial`, `sup_supervisor_child`,
-  `sup_mixed_literal_dynamic`, `gen_server_tuple_state`. Fixtures are
-  committed to the core-erlang oracle inputs and compiled by
-  `cargo xtask gen-core-erlang-oracle`.
-- Non-supervisor modules (arith, funs, map, records, gen_server_tuple_state)
-  return `None`.
+- Real-fixture tests covering both supervisor and non-supervisor
+  modules in `crates/xtask/oracles/core-erlang/`. Supervisor fixtures
+  exercise map-form, legacy 6-tuple, simple_one_for_one, partial
+  branches, supervisor-typed children (for the `infinity` shutdown
+  default), mixed-literal-dynamic Cons-spine lists, the `significant`
+  flag, and seq-wrapped bodies. Non-supervisor fixtures (arith, funs,
+  map, records, etc.) plus the `gen_server_tuple_state` shape-check
+  fixture assert `None`. Fixtures are committed to the core-erlang
+  oracle inputs and compiled by `cargo xtask gen-core-erlang-oracle`.
 - `SupervisorChildSpecs`, `ChildSpec` (with the `significant` field),
   `Resolved<T>`, `Completeness`,
   `StartMfa`, `RestartType`, `Shutdown`, `ChildType`, `Modules` all
@@ -287,13 +308,14 @@ total over the typed tree.
 
 ## Test strategy
 
-- **Real fixtures (ADR 0010 inheritance).** Six supervisor `.erl` source
-  files are committed to `crates/xtask/oracles/core-erlang/inputs/` and
-  compiled by the existing `cargo xtask gen-core-erlang-oracle` command.
-  Tests in `tests/realfixture.rs` load the ETF outputs, decode them via
+- **Real fixtures (ADR 0010 inheritance).** Supervisor and non-supervisor
+  `.erl` source files are committed to
+  `crates/xtask/oracles/core-erlang/inputs/` and compiled by the existing
+  `cargo xtask gen-core-erlang-oracle` command. Tests in
+  `tests/realfixture.rs` load the ETF outputs, decode them via
   `erly_core_erlang::from_term`, and assert per-fixture extraction
   results. Expected values are hand-verified against the `.erl` source.
-  The fixture list:
+  Supervisor fixtures (each named `sup_*`) cover:
   - `sup_map_form`: map-form specs with all fields explicit.
   - `sup_tuple_form`: legacy 6-tuple specs with two children.
   - `sup_simple_one_for_one`: simple_one_for_one with `modules => dynamic`.
@@ -304,8 +326,14 @@ total over the typed tree.
   - `sup_mixed_literal_dynamic`: 2 literal children + 1 dynamic (variable)
     element in a Cons-spine list; tests that literal siblings are extracted
     with Partial completeness.
+  - `sup_significant`: three children covering `significant => true`,
+    `significant => false`, and the OTP-default-`false` absent case.
+  - `sup_seq_body`: supervisor `init/1` with a side-effect expression
+    before the return; tests the `c_seq` recursion arm.
   - `gen_server_tuple_state`: gen_server returning `{ok, {state_a, 0}}`
     (literal 2-tuple state); asserts `None` (the B2 shape-check rejection).
+  Non-supervisor fixtures (arith, funs, map, records, and the other
+  general core-erlang inputs in the same oracle) assert `None`.
 - **Inline unit tests** (`src/extract.rs`, 6 tests): `Shutdown` type
   boundary conditions -- small integer, positive integer, negative integer
   rejection, BigInt fitting u64, BigInt overflow rejection, negative BigInt
