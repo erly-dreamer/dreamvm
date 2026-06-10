@@ -42,13 +42,14 @@ for the protocol contract.
 - `ErpcHost::handle_event<S: NodeSubstrate>(&mut self, substrate: &mut S, event: SubstrateEvent) -> Result<(), ErpcHostError<S::Error>>`
   -- the substrate-neutral entry point. On a `SubstrateEvent::SpawnRequest`:
   - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
-    the request args); a non-erpc MFA or malformed args is refused via
-    `substrate.reply_spawn_request(&request.ref_, SpawnResponse::default_refused())`.
+    the request args); a non-erpc MFA refuses with reason `system_limit`,
+    a malformed argument list refuses with `argument_list_decode_failure`
+    via `substrate.reply_spawn_request(&request.ref_, SpawnResponse::Refused { reason })`.
   - Else allocates `substrate.local_pid()`, replies `Accepted { pid }`, and
     spawns the handler future on a tokio task.
   - There is no shared pending map: decode + decide + reply all happen in one
     place.
-- `ErpcHost::handle_node_events<S: NodeSubstrate>(&mut self, substrate: &mut S, events: &[NodeEvent]) -> Result<(), ErpcHostError<S::Error>>`
+- `ErpcHost::handle_node_events<S: NodeSubstrate>(&mut self, events: &[NodeEvent], substrate: &mut S) -> Result<(), ErpcHostError<S::Error>>`
   -- the concrete async convenience: bridges each `NodeEvent::SpawnRequest`
   into a `SubstrateEvent::SpawnRequest` and threads it through `handle_event`.
 - `ErpcHost::drain_results<S: NodeSubstrate>(&mut self, substrate: &mut S) -> Result<usize, ErpcHostError<S::Error>>`
@@ -218,14 +219,14 @@ and related methods over the foreign `StubSubstrate`:
 - `erpc_execute_call_is_accepted`: valid `erpc:execute_call/4` is decoded,
   replies `Accepted`, and spawns the handler future.
 - `wrong_arity_is_refused`: arity mismatch rejected.
-- `handle_node_events_dispatches_pending_erpc_request`: deferred event
-  sends `Accepted`, spawns the handler future, and drains the result.
+- `wrong_module_is_refused`: wrong module name rejected.
+- `erpc_request_dispatches_and_drains`: a deferred event sends `Accepted`,
+  spawns the handler future, and drains the result.
 - `panicking_handler_still_drains_error_result`: panic translation still
   yields a completed result for `drain_results`.
-- `panicking_handler_closure_still_drains_error_result`: synchronous panic
-  translation also yields a completed result for `drain_results`.
+- `handle_node_events_bridges_node_event`: the concrete `NodeEvent` bridge
+  routes through `SubstrateEvent::SpawnRequest`.
 - `drain_results_is_noop_when_empty`: empty result channel returns 0.
-- One additional dispatch test covering the concrete `Node` bridge path.
 - `custom_reply_channel_capacity_accepts_and_drains`: `build_with_reply_channel_capacity`
   accepts and drains a request identically to the default constructor.
 
