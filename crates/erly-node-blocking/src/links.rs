@@ -50,6 +50,24 @@ impl LinkRegistry {
             .unwrap_or_default()
     }
 
+    /// Whether `pid` appears in the link registry (has at least one link).
+    ///
+    /// Used by `process_info`/`on_peer_disconnect` to recognise pids that
+    /// are real OTP processes on this node but carry no subscribed mailbox
+    /// (e.g. erpc-hosted pids accepted via SPAWN_REQUEST). Such pids are
+    /// known to the substrate solely through their links and monitors.
+    pub(crate) fn has_pid(&self, pid: &Pid) -> bool {
+        self.links.contains_key(pid)
+    }
+
+    /// Iterator over every pid known to the registry (local + remote ends
+    /// of every link). Symmetric storage means a remote pid linked to a
+    /// local pid appears here too; callers filter by `is_local_pid` as
+    /// needed.
+    pub(crate) fn all_pids(&self) -> impl Iterator<Item = &Pid> {
+        self.links.keys()
+    }
+
     /// Remove `pid` from the registry entirely and return all pids that were
     /// linked to it.
     pub(crate) fn remove_pid(&mut self, pid: &Pid) -> Vec<Pid> {
@@ -214,6 +232,16 @@ impl MonitorRegistry {
     /// All monitor refs watching a specific target pid.
     pub(crate) fn refs_for_target_pid(&self, pid: &Pid) -> Vec<Ref> {
         self.by_target_pid.get(pid).cloned().unwrap_or_default()
+    }
+
+    /// Whether `pid` appears in the registry as a monitor target or source.
+    /// Used by `process_info` to recognise erpc-hosted pids that carry
+    /// monitors but no mailbox subscription.
+    pub(crate) fn has_pid(&self, pid: &Pid) -> bool {
+        if self.by_target_pid.contains_key(pid) {
+            return true;
+        }
+        self.monitors.values().any(|e| &e.from == pid)
     }
 
     /// All monitor references currently tracked.

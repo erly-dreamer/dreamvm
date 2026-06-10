@@ -3333,7 +3333,14 @@ impl NodeCore {
     fn build_process_info_reply(&self, pid: &Pid, item_arg: &Term) -> Term {
         let undefined = Term::Atom(Atom::from_utf8(b"undefined").expect("valid atom"));
 
-        if !self.is_local_pid(pid) || !self.mailbox_manager.is_subscribed(pid) {
+        // OTP returns `undefined` when the pid does not exist on this node
+        // (erl_bif_info.c, `process_info_aux`). Erly's substrate has no
+        // standalone "all local pids" registry; a pid is known if it has a
+        // mailbox subscription OR appears in the link/monitor registries
+        // (the latter catches erpc-hosted pids accepted via SPAWN_REQUEST,
+        // which are real OTP processes from the cluster's perspective but
+        // never get a local mailbox slot).
+        if !self.is_local_pid(pid) || !self.knows_local_pid(pid) {
             return undefined;
         }
 
@@ -3639,8 +3646,16 @@ impl NodeCore {
         // Trapping path: deliver as `{'EXIT', From, Reason}` -- UNLESS the
         // reason is `kill`, which bypasses trap_exit unconditionally
         // (erl_proc_sig_queue.c:4740).
+        //
+        // When `from` is None the signal is substrate-originated (e.g.
+        // `Node::exit(Pid, Reason)` invoked by Rust-side code with no pid
+        // identity of its own); use the node's synthetic self pid as the
+        // sender. This mirrors the OTP wire encoding where a node-originated
+        // Exit2 carries the node's self-process as `From` (and is what
+        // `erly-node-tokio` does on the same path -- core.rs:1119).
         if trap && !is_kill {
-            let from_pid = from.unwrap_or_else(|| to.clone());
+            let from_pid =
+                from.unwrap_or_else(|| self.process_registry.peek_or_synthetic_pid(&self.name));
             let event = MailboxEvent::Exit {
                 from: from_pid,
                 reason,
@@ -3803,34 +3818,41 @@ impl NodeCore {
         self.pending_spawn_requests
             .retain(|_, handle| handle.peer != *peer);
 
-        // Collect pids on the disconnected peer's node.
-        // We iterate the link registry for any pid whose node matches `peer`.
+        // Find every local pid linked to a pid on the disconnected peer.
+        //
+        // We iterate the link_registry directly rather than scanning
+        // mailbox subscriptions, because erpc-hosted local pids (spawned
+        // via SPAWN_REQUEST with Linked flag) appear in the link registry
+        // without ever subscribing a mailbox -- scanning subscriptions
+        // alone would skip their link cleanup and leak the noconnection
+        // exit signal that their cluster-side counterparts expect.
         let down_reason = Atom::from_utf8(b"noconnection").expect("noconnection is valid UTF-8");
         let down_term = Term::Atom(down_reason);
 
-        // Find all local pids linked to pids on the disconnected peer.
-        // We do a full scan of the link_registry keyed-by-local-pids approach:
-        // iterate our subscribed pids and check their links.
-        let subscribed_pids: Vec<Pid> = self.mailbox_manager.all_pids().into_iter().collect();
+        // Collect (local_pid, remote_linked_pid) pairs from the registry
+        // before mutating it. The link_registry stores links symmetrically,
+        // so we iterate keys, find ones on the disconnected peer (remote
+        // side), and read their linked local counterparts.
+        let pairs: Vec<(Pid, Pid)> = self
+            .link_registry
+            .all_pids()
+            .filter(|p| p.node_as_node_name().map(|n| n == *peer).unwrap_or(false))
+            .flat_map(|remote_pid| {
+                self.link_registry
+                    .linked_to(remote_pid)
+                    .into_iter()
+                    .filter(|local_pid| self.is_local_pid(local_pid))
+                    .map(move |local_pid| (local_pid, remote_pid.clone()))
+            })
+            .collect();
 
-        for local_pid in &subscribed_pids {
-            let linked = self.link_registry.linked_to(local_pid);
-            for linked_pid in linked {
-                if let Some(node) = linked_pid.node_as_node_name()
-                    && node == *peer
-                {
-                    // Peer disconnect fires a link-broken exit signal; the
-                    // reason is `noconnection`, which is not `normal`, so the
-                    // non-trapping process is always killed here (no early
-                    // return for normal). Unified rule applies.
-                    self.dispatch_exit_to_local(
-                        local_pid,
-                        Some(linked_pid.clone()),
-                        down_term.clone(),
-                    );
-                    self.link_registry.remove(local_pid, &linked_pid);
-                }
-            }
+        for (local_pid, linked_pid) in pairs {
+            // Peer disconnect fires a link-broken exit signal; the reason
+            // is `noconnection`, which is not `normal`, so the
+            // non-trapping process is always killed here (no early return
+            // for normal). Unified rule applies.
+            self.dispatch_exit_to_local(&local_pid, Some(linked_pid.clone()), down_term.clone());
+            self.link_registry.remove(&local_pid, &linked_pid);
         }
 
         // Fire DOWN for monitors targeting the disconnected peer.
@@ -3921,6 +3943,25 @@ impl NodeCore {
         let node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
             .expect("NodeName already validated UTF-8");
         pid.node() == &node_atom && pid.creation() == self.creation
+    }
+
+    /// Whether `pid` is locally known to this node, by any means.
+    ///
+    /// True iff `pid` has a mailbox subscription OR appears in the link or
+    /// monitor registries. The substrate has no standalone "all allocated
+    /// pids" tracker, so this is the union of every place a real OTP
+    /// process leaves a trace: subscribed mailbox (the usual case), link
+    /// (for erpc-hosted pids spawned via SPAWN_REQUEST that the substrate
+    /// learnt about via `Linked` flag on the accepted spawn), or monitor
+    /// (the accepted-spawn monitor recorded under the spawn `request_id`
+    /// in `send_spawn_reply`).
+    ///
+    /// Caller must check `is_local_pid(pid)` first; this helper does NOT
+    /// validate the node atom or creation.
+    pub(crate) fn knows_local_pid(&self, pid: &Pid) -> bool {
+        self.mailbox_manager.is_subscribed(pid)
+            || self.link_registry.has_pid(pid)
+            || self.monitor_registry.has_pid(pid)
     }
 
     /// Whether `pid` refers to a live process from this node's perspective.

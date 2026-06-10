@@ -2552,6 +2552,58 @@ fn process_info_monitors_remote_named_target_uses_remote_node() {
     node.shutdown().unwrap();
 }
 
+/// OTP-rule: `process_info(Pid, Item)` on an unsubscribed local pid that is
+/// known to the substrate (e.g. erpc-hosted via SPAWN_REQUEST and tracked via
+/// links) must return data, NOT `undefined`. OTP returns `undefined` only
+/// when the pid does not exist on the node (`erl_bif_info.c`,
+/// `process_info_aux`). Erly's substrate recognises such pids via their
+/// presence in the link or monitor registries.
+#[test]
+fn process_info_on_unsubscribed_but_linked_pid_returns_data() {
+    use erly_node_substrate::LinkTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    // A SUBSCRIBED anchor pid (would be the erpc requester proxy in a
+    // real cluster).
+    let anchor = node.local_pid();
+    let _anchor_mb = node.subscribe(anchor.clone()).expect("subscribe anchor");
+
+    // An UNSUBSCRIBED local pid (would be an erpc-hosted process accepted
+    // via SPAWN_REQUEST with Linked flag). Make it known to the substrate
+    // by linking it to the anchor.
+    let hosted = node.local_pid();
+    node.link(anchor.clone(), LinkTarget::LocalPid(hosted.clone()))
+        .expect("link should succeed");
+
+    // process_info(hosted, links) must list the anchor, NOT return undefined.
+    let key = Term::Atom(Atom::known("links"));
+    let reply = node._test_process_info_reply(&hosted, &key);
+    let expected = Term::Tuple(vec![
+        Term::Atom(Atom::known("links")),
+        Term::List {
+            elements: vec![Term::Pid(anchor.clone())],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    assert_eq!(
+        reply, expected,
+        "process_info on a substrate-known unsubscribed pid must return data, not undefined; got {reply:?}"
+    );
+
+    // A truly unknown local pid (allocated but never linked / monitored /
+    // subscribed) still reports undefined.
+    let unknown = node.local_pid();
+    let reply = node._test_process_info_reply(&unknown, &key);
+    assert_eq!(
+        reply,
+        Term::Atom(Atom::known("undefined")),
+        "process_info on a substrate-unknown local pid must still return undefined; got {reply:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // OTP-faithful exit-signal semantics: the full rule from erlang.erl
 // exit_signal/2 docs (lines 2520-2534, verified against erl_proc_sig_queue.c).
@@ -2624,9 +2676,19 @@ fn exit_normal_to_non_trapping_is_ignored() {
 /// OTP-rule: `exit(Pid, normal)` to a TRAPPING pid delivers the exit as a
 /// mailbox message and the pid stays alive
 /// (erlang.erl exit_signal/2 docs line 2520-2522; erl_proc_sig_queue.c:4758-4762).
+///
+/// Also asserts the `From` field of the delivered `{'EXIT', From, Reason}`
+/// carries the node's synthetic self pid (id=0, serial=0) rather than the
+/// destination pid. OTP's signal-queue dispatch always records the actual
+/// sender (`erl_proc_sig_queue.c:1627-1813`); a substrate-originated exit
+/// (no caller pid) uses the node-self pid -- the same identity that
+/// `Node::exit` already uses for outbound remote Exit2.
 #[test]
 fn exit_normal_to_trapping_delivers_exit_message() {
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    // Burn the first allocation -- it collides with the synthetic
+    // node-self pid (id=0, serial=0) used by node-originated signals.
+    let _bystander = node.local_pid();
     let pid = node.local_pid();
     let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
     mailbox.set_trap_exit(true);
@@ -2639,10 +2701,28 @@ fn exit_normal_to_trapping_delivers_exit_message() {
         .try_recv()
         .expect("try_recv must not error")
         .expect("trapping pid must receive the Exit message");
-    assert!(
-        matches!(&event, MailboxEvent::Exit { reason, .. } if *reason == normal),
-        "trapping pid must receive Exit{{normal}}; got {event:?}"
-    );
+
+    // Build the expected synthetic node-self pid (id=0, serial=0, this
+    // node's atom and creation). The `From` field must NOT be the
+    // destination pid (F-0001 regression guard).
+    let node_atom =
+        Atom::from_utf8(node.name().as_str().as_bytes()).expect("node name is valid UTF-8");
+    let expected_self = erly_symbols::Pid::new(node_atom, 0, 0, node.creation());
+
+    match &event {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(*reason, normal, "Exit reason must be normal");
+            assert_ne!(
+                *from, pid,
+                "{{'EXIT', From, Reason}} From must not be the destination pid"
+            );
+            assert_eq!(
+                *from, expected_self,
+                "substrate-originated Exit From must be the node's synthetic self pid"
+            );
+        }
+        other => panic!("trapping pid must receive Exit; got {other:?}"),
+    }
 
     // Trapping pid stays alive.
     assert!(
@@ -2897,6 +2977,89 @@ fn disconnect_fires_monitor_down_for_remote_pid() {
         matches!(got, Some(MailboxEvent::MonitorDown { .. })),
         "expected MonitorDown in mailbox after disconnect; got {got:?}"
     );
+
+    node.shutdown().unwrap();
+}
+
+/// `Node::disconnect` cleans up links from unsubscribed-but-substrate-known
+/// local pids (e.g. erpc-hosted via SPAWN_REQUEST with `Linked` flag) to
+/// remote pids on the disconnected peer.
+///
+/// Before the fix: `on_peer_disconnect` iterated `mailbox_manager.all_pids()`
+/// to find linked local pids, which skips unsubscribed local pids entirely.
+/// Their links to remote pids on the disconnected peer were silently
+/// retained, leaking link entries and (worse) leaving the substrate's
+/// `process_info(Pid, links)` reporting links to dead remote pids forever.
+#[test]
+fn disconnect_cleans_links_for_unsubscribed_local_pid() {
+    use erly_node_substrate::LinkTarget;
+
+    let cookie = "disc_unsub_cookie";
+    let node_name_str = "disc_unsub_node@127.0.0.1";
+    let peer_name_str = "disc_unsub_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    // Wait for PeerConnected.
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Allocate an unsubscribed local pid -- this stands in for an
+    // erpc-hosted process accepted via SPAWN_REQUEST.
+    let hosted = node.local_pid();
+    let remote = make_pid_for_peer(peer_name_str, 42);
+    node.link(hosted.clone(), LinkTarget::RemotePid(remote.clone()))
+        .expect("link should succeed");
+
+    // Sanity: process_info(hosted, links) lists the remote pid.
+    let key = Term::Atom(Atom::known("links"));
+    let reply_before = node._test_process_info_reply(&hosted, &key);
+    let expected_before = Term::Tuple(vec![
+        Term::Atom(Atom::known("links")),
+        Term::List {
+            elements: vec![Term::Pid(remote.clone())],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    assert_eq!(
+        reply_before, expected_before,
+        "hosted pid must be linked to remote before disconnect; got {reply_before:?}"
+    );
+
+    // Disconnect the peer; on_peer_disconnect must remove the link.
+    let peer = node_name(peer_name_str);
+    node.disconnect(&peer).expect("disconnect should succeed");
+    let _ = node.poll(Duration::from_millis(1));
+
+    // The unsubscribed-but-known hosted pid must no longer carry the link.
+    // (process_info still returns data for it -- it remains substrate-known
+    // via the monitor registry or until garbage-collected.) If the link
+    // registry now has no entry for `hosted`, process_info(links) returns
+    // an empty list; either way, the link to `remote` must be gone.
+    let reply_after = node._test_process_info_reply(&hosted, &key);
+    match &reply_after {
+        Term::Tuple(t) if t.len() == 2 => match &t[1] {
+            Term::List { elements, .. } => {
+                assert!(
+                    !elements
+                        .iter()
+                        .any(|e| matches!(e, Term::Pid(p) if *p == remote)),
+                    "link to disconnected peer's pid must be cleared; got {reply_after:?}"
+                );
+            }
+            _ => panic!("links value must be a list; got {reply_after:?}"),
+        },
+        // process_info now returning undefined is also acceptable: the
+        // hosted pid had only the one link, so after cleanup it is
+        // substrate-unknown.
+        Term::Atom(a) if a.as_str() == "undefined" => {}
+        _ => panic!("unexpected process_info reply: {reply_after:?}"),
+    }
 
     node.shutdown().unwrap();
 }
