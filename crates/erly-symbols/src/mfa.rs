@@ -3,10 +3,10 @@
 //! Shared across `erly-fprof`, `erly-eprof`, `erly-cprof`,
 //! `erly-trace-events`, and `erly-process-info` per ADR 0019.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
-use crate::{Atom, AtomError, parse_atom_name, push_atom_name};
+use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
 
 /// A `{Module, Function, Arity}` identity triple.
 ///
@@ -52,32 +52,16 @@ impl Mfa {
             arity,
         }
     }
-
-    /// The module atom.
-    pub fn module(&self) -> &Atom {
-        &self.module
-    }
-
-    /// The function-name atom.
-    pub fn function(&self) -> &Atom {
-        &self.function
-    }
-
-    /// The function arity (parameter count).
-    pub fn arity(&self) -> u32 {
-        self.arity
-    }
 }
 
 impl fmt::Display for Mfa {
     /// Format as `module:function/arity` with Erlang-convention atom
     /// quoting (bare where possible, single-quoted otherwise).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        push_atom_name(&mut s, self.module.as_str());
-        s.push(':');
-        push_atom_name(&mut s, self.function.as_str());
-        write!(f, "{}/{}", s, self.arity)
+        write_atom_name(f, self.module.as_str())?;
+        f.write_char(':')?;
+        write_atom_name(f, self.function.as_str())?;
+        write!(f, "/{}", self.arity)
     }
 }
 
@@ -245,11 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn mfa_accessors() {
+    fn mfa_fields_accessible() {
+        // Fields are pub -- no accessors needed.
         let m = mfa("lists", "reverse", 2);
-        assert_eq!(m.module(), &Atom::known("lists"));
-        assert_eq!(m.function(), &Atom::known("reverse"));
-        assert_eq!(m.arity(), 2);
+        assert_eq!(m.module, Atom::known("lists"));
+        assert_eq!(m.function, Atom::known("reverse"));
+        assert_eq!(m.arity, 2);
     }
 
     #[test]
@@ -293,5 +278,20 @@ mod tests {
     fn mfa_parse_error_display() {
         let e = "bad".parse::<Mfa>().unwrap_err();
         assert!(!e.to_string().is_empty());
+    }
+
+    #[test]
+    fn mfa_display_with_control_chars_round_trips() {
+        // Display writes directly to the Formatter (no intermediate String).
+        // Verify that a complex Mfa with control characters in atom names
+        // survives the Display -> FromStr round-trip with structural equality.
+        let m = Mfa {
+            module: Atom::known("mod\x01ule"),
+            function: Atom::known("fun\x7fc"),
+            arity: 3,
+        };
+        let displayed = m.to_string();
+        let parsed: Mfa = displayed.parse().expect("round-trips");
+        assert_eq!(m, parsed);
     }
 }
