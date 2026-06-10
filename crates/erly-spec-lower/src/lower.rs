@@ -205,8 +205,9 @@ fn lower_binary(ctx: &TypeCtx, base_size: &TypeExpr, unit: &TypeExpr) -> Type {
 }
 
 /// A function type. `fun()` -> `function_any()`; `fun((...) -> R)` (arity
-/// wildcarded) lowers to `function_any_arity(R)`, preserving the return
-/// type per OTP's `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`;
+/// wildcarded) lowers `R` to a `Type` first, then wraps via
+/// `function_any_arity(Type)`, preserving the return type per OTP's
+/// `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`;
 /// a fixed `fun((A, B) -> R)` lowers to a precise `Function([A, B], R)`.
 fn lower_fun(
     ctx: &TypeCtx,
@@ -250,7 +251,8 @@ fn lower_map(
 ) -> Type {
     let mut required: Vec<(Type, Type)> = Vec::new();
     let mut optional: Vec<(Type, Type)> = Vec::new();
-    let mut rest: Option<(Type, Type)> = None;
+    let mut rest_keys: Vec<Type> = Vec::new();
+    let mut rest_values: Vec<Type> = Vec::new();
 
     for entry in entries {
         let key = lower(ctx, &entry.key, scope, local);
@@ -261,14 +263,18 @@ fn lower_map(
                 if is_singleton_key(ctx, key) {
                     optional.push((key, value));
                 } else {
-                    rest = Some(match rest {
-                        None => (key, value),
-                        Some((k, v)) => (ctx.union(vec![k, key]), ctx.union(vec![v, value])),
-                    });
+                    rest_keys.push(key);
+                    rest_values.push(value);
                 }
             }
         }
     }
+
+    let rest = if rest_keys.is_empty() {
+        None
+    } else {
+        Some((ctx.union(rest_keys), ctx.union(rest_values)))
+    };
 
     ctx.map_with_shape(MapShape {
         required,
@@ -365,24 +371,24 @@ fn lower_local_call(
                 ctx.user_type(r, lowered_args)
             };
         }
+        if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, Some(local)) {
+            return t;
+        }
+        let lowered_args: Vec<Type> = args
+            .iter()
+            .map(|a| lower(ctx, a, scope, Some(local)))
+            .collect();
+        return if local.opaque_locals.contains(&r) {
+            ctx.opaque(r, lowered_args)
+        } else {
+            ctx.user_type(r, lowered_args)
+        };
     }
 
-    if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, local) {
+    if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, None) {
         return t;
     }
-    let Some(local) = local else {
-        return ctx.any();
-    };
-    let lowered_args: Vec<Type> = args
-        .iter()
-        .map(|a| lower(ctx, a, scope, Some(local)))
-        .collect();
-    let r = TypeRef::new(local.module.clone(), name.clone(), clamp_arity(args.len()));
-    if local.opaque_locals.contains(&r) {
-        ctx.opaque(r, lowered_args)
-    } else {
-        ctx.user_type(r, lowered_args)
-    }
+    ctx.any()
 }
 
 /// The canonical set of `(name, arity)` pairs that `lower_builtin` recognises.
@@ -391,7 +397,8 @@ fn lower_local_call(
 /// `is_builtin_type` is derived from it; `lower_builtin`'s match arms must
 /// each correspond to an entry here. The pinning test
 /// `builtin_types_const_covers_lower_builtin` enforces that every entry
-/// actually fires a `lower_builtin` arm (catches drift in both directions).
+/// actually fires a `lower_builtin` arm (catches const entries with no arm;
+/// reverse drift surfaces as dead-code warnings or oracle failures).
 ///
 /// `record/0` is an OTP-29 predefined type added with native records
 /// (`-type record() :: record().` in `erts/preloaded/src/erlang.erl`);
@@ -1188,9 +1195,9 @@ mod tests {
     fn any_arity_fun_lowers_to_function_any_arity_preserving_range() {
         // `fun((...) -> integer())` lowers to the FunctionAnyArity variant
         // with the integer range preserved -- matching OTP's
-        // `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`. Pre-fix
-        // it collapsed to `function_any()` and the range was lost; the
-        // recent audit decline (erly-spec-lower F-0002) tracked this.
+        // `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`. Pins
+        // the contract that the wildcard arity does NOT lose the range
+        // (which would have collapsed it to `function_any()`).
         let ctx = TypeCtx::new();
         let any_arity = TypeExpr::Fun {
             spec: FunctionTypeShape::AnyArity {
@@ -1396,7 +1403,9 @@ mod tests {
     ///
     /// For each `(name, arity)` pair, build `arity` dummy `any()` arg
     /// `TypeExpr`s and assert that `lower_builtin` returns `Some`. Fails if
-    /// a const entry has no matching arm (catches drift in both directions).
+    /// a const entry has no matching arm (catches entries in BUILTIN_TYPES
+    /// that have no arm; reverse drift -- arms with no const entry -- surfaces
+    /// as dead-code warnings or oracle failures at v0.1).
     #[test]
     fn builtin_types_const_covers_lower_builtin() {
         let ctx = TypeCtx::new();

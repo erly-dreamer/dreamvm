@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use erly_erl_ast::{FunctionType, FunctionTypeShape, MapTypeEntry, TypeConstraint, TypeExpr};
 use erly_spec::{SpecDb, TypeDeclKind};
-use erly_symbols::{FunctionRef, TypeRef};
+use erly_symbols::{Atom, FunctionRef, TypeRef};
 use erly_types::{ParamId, Type, TypeCtx};
 
 use crate::lower::{LocalScope, is_builtin_type, lower_type_expr_in};
@@ -84,6 +84,11 @@ pub struct LoweredTypeBody {
     pub type_ref: TypeRef,
     /// Type-parameter arity (the number of `Param`s the body is over).
     pub arity: usize,
+    /// The original parameter names, in declaration order (`Param(i)` maps to
+    /// `param_names[i]`). Consumers re-emitting type bodies into a new
+    /// `TypeCtx` (e.g. the stdlib generator) need the original names to
+    /// preserve human-readable parameter identifiers.
+    pub param_names: Vec<Atom>,
     /// The lowered body, parameterised by `Param(0..arity)`.
     pub body: Type,
     /// `true` if declared `-opaque` (nominal outside its module).
@@ -142,8 +147,10 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
             continue;
         }
         let mut scope = TypeParamScope::new();
+        let mut param_names: Vec<Atom> = Vec::with_capacity(decl.params.len());
         for param in &decl.params {
             scope.bind(param.as_str());
+            param_names.push(param.clone());
         }
         let body = lower_type_expr_in(ctx, &decl.body, &scope, &local);
         let arity = decl.params.len();
@@ -165,6 +172,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         type_bodies.push(LoweredTypeBody {
             type_ref: type_ref.clone(),
             arity,
+            param_names,
             body,
             opaque,
         });
@@ -702,8 +710,8 @@ mod tests {
         let ctx = TypeCtx::new();
         // reverse-shape: -spec h(A) -> B when A :: [T], B :: [T].
         // The shared element variable T links arg and return: both are
-        // proper lists, and they are the SAME type (the linkage the bug
-        // dropped).
+        // proper lists of the SAME type. Pins the when-constraint linkage
+        // across argument and return positions.
         let db = build(vec![spec_form_when(
             "h",
             vec![var("A")],

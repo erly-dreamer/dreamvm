@@ -95,6 +95,7 @@ pub struct LoweredSpecs {
 pub struct LoweredTypeBody {
     pub type_ref: TypeRef,
     pub arity: usize,
+    pub param_names: Vec<Atom>,   // original parameter names, Param(i) -> param_names[i]
     pub body: Type,
     pub opaque: bool,
 }
