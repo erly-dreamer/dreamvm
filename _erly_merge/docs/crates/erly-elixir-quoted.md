@@ -211,6 +211,7 @@ pub struct AliasCall {
 
 pub struct RequireCall {
     pub module: ModuleName,
+    pub as_alias: Option<ModuleName>,
     pub span: ByteRange,
     pub line: u32,
 }
