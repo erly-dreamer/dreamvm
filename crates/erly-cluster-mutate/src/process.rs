@@ -2,13 +2,14 @@
 //!
 //! Wraps:
 //! - `erlang:exit/2` -- send an exit signal to a process.
-//! - `erlang:exit/3` -- send an exit signal with options (OTP 26+).
+//! - `erlang:exit/3` -- send an exit signal with options (OTP 28+).
 //! - `erlang:suspend_process/1` -- suspend a process.
 //! - `erlang:suspend_process/2` -- suspend with options.
 //! - `erlang:resume_process/1` -- resume a suspended process.
 //!
 //! Reference:
-//! - `erts/preloaded/src/erlang.erl:exit/2`, `exit/3` (line 2653),
+//! - `erts/preloaded/src/erlang.erl:exit/2`, `exit/3` (since OTP 28.0 per
+//!   the `-doc #{since => <<"OTP 28.0">>}` annotation at `erlang.erl:2647`),
 //!   `suspend_process/1,2` (lines 6367-6390), `resume_process/1`.
 //!
 //! Wire shapes:
@@ -28,7 +29,7 @@ use crate::parsers::{describe_term, is_badrpc};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
-// ExitOpts (erlang:exit/3, OTP 26+)
+// ExitOpts (erlang:exit/3, OTP 28+)
 // ---------------------------------------------------------------------------
 
 /// Options for `erlang:exit/3`.
@@ -204,11 +205,12 @@ pub fn exit(
     Ok((id, msg, parser))
 }
 
-/// Build a request for `erlang:exit/3` (OTP 26+ signal-options form).
+/// Build a request for `erlang:exit/3` (OTP 28+ signal-options form).
 ///
-/// Sends an exit signal with options. Callers targeting OTP < 26 should use
-/// [`exit`] instead; this call will return a `BadRpc` at runtime on older peers.
-/// Reference: `erts/preloaded/src/erlang.erl:2653`.
+/// Sends an exit signal with options. Callers targeting OTP < 28 should use
+/// [`exit`] instead; this call will return a `BadRpc` at runtime on older peers
+/// (the BIF is undefined there).
+/// Reference: `erts/preloaded/src/erlang.erl:2647` (`-doc #{since => <<"OTP 28.0">>}`).
 pub fn exit_opts(
     rpc: &mut Rpc,
     pid: Pid,

@@ -215,7 +215,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
-    /// Call `erlang:exit/3` (OTP 26+) on the remote peer.
+    /// Call `erlang:exit/3` (OTP 28+) on the remote peer.
     pub fn exit_opts(
         &mut self,
         pid: erly_symbols::Pid,

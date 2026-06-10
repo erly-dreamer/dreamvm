@@ -243,7 +243,7 @@ loop feed the polled `Term` here; `MutateSession` calls
 
 ```text
 pub struct ExitOpts {
-    /// Signal priority override (OTP 26+, `erlang:exit/3` option list).
+    /// Signal priority override (OTP 28+, `erlang:exit/3` option list).
     /// `None` sends with default priority.
     pub priority: Option<ExitPriority>,
 }
@@ -291,11 +291,11 @@ _}` envelope; there is no typed-error return from OTP on this
 verb.
 
 `exit_opts` wraps `erlang:exit/3` (the signal-options form
-added in OTP 26; `erlang.erl:2653`). `ExitOpts` mirrors OTP's
-option list: currently `priority` only. The two-arg and
-three-arg forms are separate functions because `exit_opts` is
-OTP-26+ and callers operating against older peers need to know
-which form to use.
+added in OTP 28; `erlang.erl:2647`, `-doc #{since => <<"OTP
+28.0">>}`). `ExitOpts` mirrors OTP's option list: currently
+`priority` only. The two-arg and three-arg forms are separate
+functions because `exit_opts` is OTP-28+ and callers operating
+against older peers need to know which form to use.
 
 `suspend` wraps `erlang:suspend_process/1`. `suspend_opts`
 wraps `erlang:suspend_process/2` with the `asynchronous`,
@@ -679,16 +679,17 @@ canonical type per the CLAUDE.md pitfall; no local copy).
   connect/disconnect; at that point `erly-net-kernel` grows a
   mutate surface or a thin `erly-net-kernel-mutate` crate is
   added.
-- **`exit_opts` OTP-26+ guard.** The `erlang:exit/3` form was
-  added in OTP 26. `exit_opts` ships in v0.1 but callers on
-  older peers get a `BadRpc` at runtime. A compile-time version
-  gate or a `try_exit_opts` that issues the `/2` form as a
-  fallback earns its place when a consumer that needs cross-
-  version compatibility surfaces. Engineering reason: OTP version
-  gating at the codec tier requires plumbing the target OTP
-  version through as a parameter; that is a workspace-wide
-  design question not yet resolved. **Trigger:** cross-version
-  consumer appears.
+- **`exit_opts` OTP-28+ guard.** The `erlang:exit/3` form was
+  added in OTP 28 (`erlang.erl:2647`, `-doc #{since =>
+  <<"OTP 28.0">>}`). `exit_opts` ships in v0.1 but callers on
+  older peers get a `BadRpc` at runtime (the BIF is undefined
+  there). A compile-time version gate or a `try_exit_opts` that
+  issues the `/2` form as a fallback earns its place when a
+  consumer that needs cross-version compatibility surfaces.
+  Engineering reason: OTP version gating at the codec tier
+  requires plumbing the target OTP version through as a
+  parameter; that is a workspace-wide design question not yet
+  resolved. **Trigger:** cross-version consumer appears.
 - **Async-adapter bridge (`erly-cluster-mutate-tokio`-style).**
   The `Adapter` trait makes async adapters straightforward, and
   `erly-erldist-tokio` (Status: ready) provides the async
