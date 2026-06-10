@@ -137,7 +137,8 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - [x] `info_item(port, item)` -- encodes, drives RPC, decodes single
   item; returns `Ok(None)` on `undefined`.
 - [x] `PortInfoClientError` variants cover all blocking-drive-loop failure
-  modes and wrap `PortInfoError` via `#[from]`.
+  modes and wrap `PortInfoError` via an explicit `From` impl that
+  lifts `BadRpc` to a top-level variant.
 - [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,
   decode-error-recovery, send-failure, NodeDown-after-close,
   PortDead / None signals.

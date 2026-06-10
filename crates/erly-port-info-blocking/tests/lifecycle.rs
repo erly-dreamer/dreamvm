@@ -14,11 +14,12 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::DistMessage;
+use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
+use erly_erldist_blocking::ConnectOptions;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_port_info_blocking::{Item, PortInfoClient, PortInfoClientError};
-use erly_symbols::Port;
+use erly_symbols::{NodeName, Port};
 
 fn make_port() -> Port {
     Port::new(atom("nonode@nohost"), 1, 1)
@@ -201,4 +202,29 @@ fn info_item_returns_none_on_undefined_reply() {
     let (mut live, _) = build_live_with_replies(vec![atom_term("undefined")]);
     let result = live.info_item(port, Item::Id).unwrap();
     assert!(result.is_none(), "expected None for dead port");
+}
+
+/// `PortInfoClient::connect` with a `creation == 0` identity returns
+/// `Err(PortInfoClientError::ZeroCreation)` before attempting the
+/// network handshake (ADR 0022). Revert the early guard in
+/// `erly-rpc-blocking::BlockingClient::connect` and this test panics
+/// instead of returning the typed error.
+#[test]
+fn connect_with_zero_creation_returns_typed_error() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("erly@127.0.0.1").unwrap(),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse("nonexistent@127.0.0.1").unwrap();
+    let result = PortInfoClient::connect(&local, &peer, "cookie", &ConnectOptions::default());
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("expected ZeroCreation error, but connect succeeded"),
+    };
+    assert!(
+        matches!(err, PortInfoClientError::ZeroCreation(_)),
+        "expected ZeroCreation error, got {err:?}"
+    );
 }
