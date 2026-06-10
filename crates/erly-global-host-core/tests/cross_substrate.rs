@@ -140,3 +140,65 @@ fn send_unknown_name_over_foreign_substrate() {
         "an absent name produces NotRegistered"
     );
 }
+
+/// OTP `global.erl:468-482` `check_dupname`: with the default `new()` host
+/// (OTP `global_multi_name_action = error`), registering a pid that already
+/// holds a name under a second name returns `PidAlreadyRegistered`.
+#[test]
+fn pid_already_registered_is_rejected_by_default() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("first"), pid.clone(), &stub)
+        .expect("first registration succeeds");
+
+    let err = global
+        .register_name(name("second"), pid.clone(), &stub)
+        .expect_err("second name for the same pid is rejected under new()");
+
+    assert!(
+        matches!(
+            err,
+            GlobalHostError::PidAlreadyRegistered { name: ref held, .. } if **held == name("first")
+        ),
+        "error carries the already-held name; got: {:?}",
+        err
+    );
+}
+
+/// OTP `global_multi_name_action = allow` escape hatch: a host built with
+/// `new_allowing_multi_name()` permits one pid to hold multiple distinct names.
+/// Both `whereis_name` and `send` work on either name.
+#[test]
+fn multi_name_registration_allowed_with_new_allowing_multi_name() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new_allowing_multi_name();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("alpha"), pid.clone(), &stub)
+        .expect("first name");
+    global
+        .register_name(name("beta"), pid.clone(), &stub)
+        .expect("second name for the same pid is allowed");
+
+    assert_eq!(
+        global.whereis_name(&stub, &name("alpha")),
+        Some(pid.clone()),
+        "alpha resolves to the pid"
+    );
+    assert_eq!(
+        global.whereis_name(&stub, &name("beta")),
+        Some(pid.clone()),
+        "beta resolves to the same pid"
+    );
+
+    global
+        .send(&mut stub, &name("alpha"), name("ping"))
+        .expect("send via alpha");
+    global
+        .send(&mut stub, &name("beta"), name("pong"))
+        .expect("send via beta");
+}

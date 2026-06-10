@@ -163,12 +163,11 @@ impl GlobalHost {
     /// Look up the pid registered under `name`, applying a liveness check for
     /// local pids.
     ///
-    /// Mirrors OTP `global:where/1` (`global.erl:2070-2082`): if the pid
-    /// belongs to this node incarnation (same node atom AND creation), it is
-    /// checked via `NodeSubstrate::is_process_alive`; a dead local pid returns
-    /// `None` even though the registry still holds the entry. Remote pids are
-    /// returned as-is -- liveness of remote pids is the responsibility of the
-    /// owning node.
+    /// Mirrors OTP `global:where/1` (`global.erl:2070-2082`): local pids
+    /// (creation-aware) gate on `NodeSubstrate::is_process_alive`; a dead local
+    /// pid returns `None` even though the registry still holds the entry. Remote
+    /// pids are returned as-is -- liveness of remote pids is the responsibility
+    /// of the owning node.
     ///
     /// # Why creation-aware local-pid identity is correct here
     ///
@@ -192,21 +191,24 @@ impl GlobalHost {
     /// Reference: `global.erl:380-383`, `global.erl:2070-2082`.
     pub fn whereis_name<S: NodeSubstrate>(&self, substrate: &S, name: &Term) -> Option<Pid> {
         let pid = self.registry.get(name)?;
-        if substrate.is_process_alive(pid) {
-            Some(pid.clone())
-        } else {
-            None
+        // OTP global.erl:2070-2082 where/1: local pids gate on liveness;
+        // remote pids return as-is.
+        if substrate.is_local_pid(pid) && !substrate.is_process_alive(pid) {
+            return None;
         }
+        Some(pid.clone())
     }
 
     /// Send `message` to the pid registered under `name`.
     ///
     /// Returns `Err(NotRegistered)` if `name` has no live registered pid --
     /// either the name is absent, or its registered LOCAL pid is dead. This
-    /// mirrors OTP `global:send/2`, which calls `whereis_name/1` (and through
-    /// it the `where/1` liveness check) and exits with `{badarg, {Name, Msg}}`
-    /// when it returns `undefined` (`global.erl:360-373`). We surface a typed
-    /// error rather than routing a message to a dead pid.
+    /// mirrors OTP `global:send/2`, which delegates to `whereis_name/1` (and
+    /// through it the `where/1` liveness check) and exits with
+    /// `{badarg, {Name, Msg}}` when it returns `undefined`
+    /// (`global.erl:360-373`). We delegate to
+    /// [`whereis_name`](Self::whereis_name) for the same liveness gate and
+    /// surface a typed error rather than routing a message to a dead pid.
     ///
     /// Local-vs-remote routing uses `NodeSubstrate::is_local_pid`, which checks
     /// both the node name atom AND the creation counter. See the rationale on
@@ -223,17 +225,13 @@ impl GlobalHost {
         name: &Term,
         message: Term,
     ) -> Result<(), SubErr<S>> {
-        // OTP send/2 delegates to whereis_name/1, which applies the where/1
-        // liveness check: a dead local pid reads as `undefined` and produces
-        // a `{badarg, ...}` exit. We mirror that with a typed NotRegistered.
-        let pid = self
-            .registry
-            .get(name)
-            .filter(|pid| substrate.is_process_alive(pid))
-            .ok_or_else(|| GlobalHostError::NotRegistered {
-                name: Box::new(name.clone()),
-            })?
-            .clone();
+        // OTP send/2 delegates to whereis_name/1 for the where/1 liveness
+        // check: a dead local pid reads as undefined and produces {badarg,...}.
+        let pid =
+            self.whereis_name(substrate, name)
+                .ok_or_else(|| GlobalHostError::NotRegistered {
+                    name: Box::new(name.clone()),
+                })?;
 
         let target = if substrate.is_local_pid(&pid) {
             SendTarget::LocalPid(pid)
