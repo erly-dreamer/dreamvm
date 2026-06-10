@@ -213,7 +213,7 @@ pub struct TtbMetadata {
     /// `queue_size`, `resume`, plus any user-defined keys
     /// written via `ttb:write_trace_info/2`). Surfaced raw so
     /// consumers do not couple to the open-shape value side.
-    pub config: Vec<(Atom, Term)>,
+    pub config: Vec<(Term, Term)>,
     /// Pid -> process info, accumulated from `{pid, PI}`
     /// records emitted at session start and on
     /// register/spawn interception.
@@ -333,7 +333,11 @@ shape, not the size byte's value.
   `observer_backend.erl:ttb_meta_tracer_loop` before writing
   to the `.ti` file; `{M, F, ArgList}` never reaches disk.
 - `{Key, Value}` -- session config or user-supplied trace
-  info (`Key` is always an atom; `Value` is open shape).
+  info. OTP's `ttb:start_tracer/2` accepts `Key :: term()`
+  (`ttb.erl:1691`), so non-atom keys are preserved verbatim.
+  Atom keys (`node`, `file`, etc.) are the common case but
+  the decoder does not restrict the type. `Value` is open
+  shape.
 
 **Session directory layout.** Per `ttb.erl:468-471, 1368-1370,
 1675-1679`:

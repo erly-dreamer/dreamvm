@@ -279,14 +279,18 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
             }
         }
         IntegrityIssue::MetadataParseFailed { source, .. } => {
-            match Arc::try_unwrap(source) {
-                Ok(e) => e,
-                // Unreachable in practice.
-                Err(arc) => TtbError::MetadataFrameShape {
-                    offset: 0,
-                    detail: format!("(reparse needed: {arc})"),
-                },
-            }
+            // The `source` Arc was just moved out of `integrity.nodes` by
+            // this caller -- refcount is 1 and `try_unwrap` always succeeds.
+            // A failure here would mean the construction invariant has been
+            // violated (the Arc was cloned somewhere it should not have been);
+            // fail loud rather than fabricate a misleading `MetadataFrameShape`
+            // with offset 0 and a synthesized detail string.
+            Arc::try_unwrap(source).unwrap_or_else(|_| {
+                unreachable!(
+                    "MetadataParseFailed Arc had refcount > 1 at strict-error \
+                     hoist; construction invariant violated"
+                )
+            })
         }
         IntegrityIssue::NodeKeyMissing { path } => TtbError::NodeKeyMissing { path },
         // These variants never appear in per-node issue lists
