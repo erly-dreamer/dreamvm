@@ -227,7 +227,7 @@ fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> 
                 .join("lib")
                 .join(&name)
                 .join("ebin"),
-            app: Some(name),
+            app: name,
         }],
         gleam_artefact_dirs: Vec::new(),
     })
@@ -320,7 +320,7 @@ fn load_umbrella(root: &Path) -> Result<Project, ProjectError> {
                     .join("lib")
                     .join(&dir_str)
                     .join("ebin"),
-                app: Some(child_name),
+                app: child_name,
             });
         }
     }

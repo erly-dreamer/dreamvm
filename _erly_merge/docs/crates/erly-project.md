@@ -132,7 +132,7 @@ pub struct SourceRoot {
 
 pub struct BeamDir {
     pub path: PathBuf,
-    pub app: Option<String>,
+    pub app: String,
 }
 
 pub struct GleamArtefactDir {
@@ -157,6 +157,10 @@ pub enum ProjectError {
     /// No `.app.src` was readable AND the directory name was
     /// non-UTF-8.
     Rebar3AppNameUnknown { root: PathBuf },
+    /// `gleam.toml` has no `name` key AND the directory name is
+    /// non-UTF-8 (so neither the config nor the filesystem
+    /// fallback can supply a valid name).
+    GleamAppNameUnknown { dir: PathBuf },
 }
 ```
 
@@ -274,8 +278,12 @@ pub enum ProjectError {
   `apps/`. Falls back to directory name for app name when atom
   literal is absent.
 - Heuristic rebar3 detection: reads `rebar.config`, detects
-  multi-app via `apps_dirs:` / `libs_dirs:` / presence of
-  `apps/`. Resolves app name from `src/*.app.src`
+  multi-app via `project_app_dirs:` (the canonical modern
+  rebar3 key; see `rebar_dir:project_app_dirs/2`) or presence
+  of `apps/`. The legacy `apps_dirs:` / `libs_dirs:` keys
+  (rebar2-era) are not implemented; they are out of scope
+  unless a real consumer surfaces a rebar2-era config that
+  needs them. Resolves app name from `src/*.app.src`
   `{application, name, ...}` scan, falling back to directory
   name. (`{app_name, _}` is not a recognised `rebar.config`
   key; rebar3 derives app name from `.app.src` exclusively.)
@@ -328,15 +336,16 @@ genuine I/O failure).
 
 ## Test strategy
 
-- **`tests/detect.rs`** (13 tests). Per-fixture detection assertions
-  against the 5 committed project trees, plus negative cases.
+- **`tests/detect.rs`** (15 tests). Per-fixture detection assertions
+  against the 5 committed project trees, plus negative cases and
+  all three pairwise precedence tests (gleam>mix, mix>rebar3,
+  gleam>rebar3).
 - **`tests/unit.rs`** (19 tests). Per-component unit tests with
   hand-built inputs.
 - **`src/gleam.rs` inline tests** (9 tests). Gleam detector path
   parsing, version extraction, and fallback behaviour.
 - **`src/rebar3.rs` inline tests** (13 tests). rebar3 multi-app
-  detection, app-name resolution from `.app.src`, `apps_dirs` /
-  `libs_dirs` paths.
+  detection, app-name resolution from `.app.src`.
 - **`src/mix.rs` inline tests** (23 tests). Mix umbrella detection,
   `apps_path:` / `apps/` heuristics, app-name extraction.
 - **No oracle.** This crate performs heuristic detection over
@@ -375,17 +384,6 @@ input.
    lands, it likely sits in a separate `erly-project-probe`
    adapter crate that shells out to `mix` / `rebar3` / `gleam`
    for the cases heuristics cannot cover.
-4. **Public `Project.deps` field always empty at v0.1.** The
-   scope doc's Crate-wide shape includes a `pub deps: Vec<Dep>`
-   field, but no detector populates it. Surfaced by a workspace-
-   wide audit for documented-but-unwired contracts. Two valid
-   resolutions: (a) implement dependency parsing from
-   Mix/rebar3/Gleam configs (real feature, real scope creep),
-   or (b) remove the field from the public surface until the
-   parsing is implemented (pre-1.0 simplicity discipline). Pick
-   one at the next `erly-project` maintenance pass; the audit
-   does not gate that decision.
-
 ## Notes on design choices
 
 - **Heuristics over probe-tool at v0.1.** The roadmap mentions
@@ -395,10 +393,10 @@ input.
   90% of projects that follow conventions. Probe-tool is a
   deferred adapter for the long tail.
 - **Three detect entry points + a precedence wrapper.** Standard
-  `detect_mix` / `detect_rebar3` / `detect_gleam` /
-  `detect_project` shape. Tool builders that want explicit
-  ordering have it; the convenience wrapper handles the typical
-  case.
+  `detect_mix` / `detect_rebar3` / `detect_gleam` per-tool
+  detectors plus the orchestrating `detect` function. Tool
+  builders that want explicit ordering have it; the convenience
+  wrapper handles the typical case.
 - **`Project` carries paths to watch even for unbuilt
   artefacts.** A consumer (LSP, file watcher) wants to know
   where compiled BEAMs *will* land, not just where they

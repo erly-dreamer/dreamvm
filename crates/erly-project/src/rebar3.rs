@@ -79,6 +79,13 @@ fn sniff_multi_app(root: &Path, content: &str) -> bool {
 
 /// Scan `src/*.app.src` for the application name in
 /// `{application, <name>, [...]}`.
+///
+/// Returns `None` when:
+/// - `src_dir` does not exist (normal for a project without a `src/` dir yet).
+/// - `src_dir` is not readable (I/O error -- graceful degradation; the caller
+///   falls back to the directory name, which is the correct rebar3 fallback
+///   for the vast majority of projects).
+/// - No `.app.src` file is found or none contains an `{application, ...}` tuple.
 fn sniff_app_name_from_app_src(src_dir: &Path) -> Option<String> {
     let rd = std::fs::read_dir(src_dir).ok()?;
     for entry in rd.flatten() {
@@ -217,7 +224,7 @@ fn load_single_app(root: &Path, config_content: &str) -> Result<Project, Project
                 .join("lib")
                 .join(&name)
                 .join("ebin"),
-            app: Some(name),
+            app: name,
         }],
         gleam_artefact_dirs: Vec::new(),
     })
@@ -283,7 +290,7 @@ fn load_multi_app(root: &Path) -> Result<Project, ProjectError> {
                     .join("lib")
                     .join(&dir_str)
                     .join("ebin"),
-                app: Some(app_name),
+                app: app_name,
             });
         }
     }

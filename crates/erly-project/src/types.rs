@@ -56,7 +56,7 @@ pub struct SourceRoot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeamDir {
     pub path: PathBuf,
-    pub app: Option<String>,
+    pub app: String,
 }
 
 /// A Gleam-specific artefact cache directory

@@ -292,34 +292,26 @@ fn gleam_io_error_on_unreadable_toml() {
 // == Edge cases ================================================================
 
 /// Non-UTF-8 directory name: when gleam.toml has no `name` key and the
-/// directory name is non-UTF-8, we fall back to the static "package" placeholder
-/// (the `unwrap_or("package")` in gleam.rs) rather than returning an error.
-/// This is acceptable per the scope doc: gleam.toml is required to have a
-/// valid `name` by the Gleam compiler; the fallback is a graceful recovery
-/// for abnormal inputs.
+/// directory name is non-UTF-8, `detect_gleam` returns `GleamAppNameUnknown`.
+/// This aligns with Mix (`MixAppNameUnknown`) and rebar3 (`Rebar3AppNameUnknown`):
+/// fail loud at the format boundary when neither the config nor the filesystem
+/// can supply a valid name.
 #[test]
-fn gleam_fallback_name_non_utf8_dir_uses_placeholder() {
+fn gleam_non_utf8_dir_name_without_name_key_is_error() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    // Create a temp dir with a valid UTF-8 name (we cannot control OsStr from
-    // tempfile) but then simulate the non-UTF-8 root by calling detect_gleam
-    // with a path whose file_name() returns a non-UTF-8 OsStr. The simplest
-    // approach is to write gleam.toml without `name` and use a path that we
-    // construct manually to have a non-UTF-8 final component.
-    //
-    // On Linux, paths can contain arbitrary bytes.  We write the gleam.toml
-    // into a sub-directory whose name is invalid UTF-8 by constructing the
-    // path from raw bytes.
     let parent = tempfile::tempdir().unwrap();
     let non_utf8_name = OsStr::from_bytes(b"bad\xff\xfename");
     let child = parent.path().join(non_utf8_name);
     std::fs::create_dir(&child).unwrap();
     std::fs::write(child.join("gleam.toml"), "version = \"0.1.0\"\n").unwrap();
 
-    let project = detect_gleam(&child).unwrap().unwrap();
-    // Falls back to "package" (the static placeholder in gleam.rs).
-    assert_eq!(project.name, "package");
+    let err = detect_gleam(&child).unwrap_err();
+    assert!(
+        matches!(err, ProjectError::GleamAppNameUnknown { .. }),
+        "expected GleamAppNameUnknown, got {err:?}"
+    );
 }
 
 /// Mix with a non-UTF-8 directory name and no app: key returns

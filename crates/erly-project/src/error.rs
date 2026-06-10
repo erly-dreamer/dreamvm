@@ -33,6 +33,11 @@ pub enum ProjectError {
     /// `.app.src` was readable AND the directory name was non-UTF-8.
     #[error("could not determine rebar3 app name at `{root}`")]
     Rebar3AppNameUnknown { root: PathBuf },
+
+    /// `gleam.toml` has no `name` key AND the directory name is non-UTF-8
+    /// (so neither the config nor the filesystem fallback can supply a name).
+    #[error("could not determine Gleam package name at `{dir}`")]
+    GleamAppNameUnknown { dir: PathBuf },
 }
 
 /// Convenience constructor: wrap an [`std::io::Error`] with a path.

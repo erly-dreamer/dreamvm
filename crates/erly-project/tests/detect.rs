@@ -248,3 +248,45 @@ fn detect_prefers_gleam_over_mix() {
     assert_eq!(project.build_tool, BuildTool::Gleam);
     assert_eq!(project.name, "my_gleam");
 }
+
+/// Mix wins over rebar3 when both mix.exs and rebar.config are present.
+/// A project using Mix does not become a rebar3 project because a rebar.config
+/// also exists (e.g. for Erlang dep compatibility shims).
+#[test]
+fn detect_prefers_mix_over_rebar3() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mix.exs"),
+        "defmodule MyApp.MixProject do\n  def project do\n    [app: :my_mix, version: \"0.1.0\"]\n  end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("rebar.config"),
+        "{erl_opts, [debug_info]}.\n",
+    )
+    .unwrap();
+
+    let project = detect(dir.path()).unwrap().unwrap();
+    assert_eq!(project.build_tool, BuildTool::Mix);
+    assert_eq!(project.name, "my_mix");
+}
+
+/// Gleam wins over rebar3 when both gleam.toml and rebar.config are present.
+#[test]
+fn detect_prefers_gleam_over_rebar3() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("gleam.toml"),
+        "name = \"my_gleam\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("rebar.config"),
+        "{erl_opts, [debug_info]}.\n",
+    )
+    .unwrap();
+
+    let project = detect(dir.path()).unwrap().unwrap();
+    assert_eq!(project.build_tool, BuildTool::Gleam);
+    assert_eq!(project.name, "my_gleam");
+}

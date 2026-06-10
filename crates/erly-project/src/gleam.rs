@@ -39,16 +39,23 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 
     // Parse `gleam.toml`. A parse failure is a hard error: the file exists
     // but is malformed.
-    let pkg_name = parse_gleam_toml(&content)?.unwrap_or_else(|| {
-        // `name` key absent -- fall back to directory name.
-        root.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("package")
-            .to_string()
-    });
+    let pkg_name = match parse_gleam_toml(&content)? {
+        Some(name) => name,
+        None => {
+            // `name` key absent -- fall back to the directory name. If the
+            // directory name is non-UTF-8 we cannot form a valid name and
+            // must fail loud (same posture as Mix / rebar3).
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| ProjectError::GleamAppNameUnknown {
+                    dir: root.to_path_buf(),
+                })?
+        }
+    };
 
     let build_dir = root.join("build");
-    let envs = discover_build_envs(&build_dir, &pkg_name);
+    let envs = discover_build_envs(&build_dir, &pkg_name)?;
 
     let mut beam_dirs = Vec::new();
     let mut gleam_artefact_dirs = Vec::new();
@@ -58,7 +65,7 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
         let base = build_dir.join("dev").join("erlang").join(&pkg_name);
         beam_dirs.push(BeamDir {
             path: base.join("ebin"),
-            app: Some(pkg_name.clone()),
+            app: pkg_name.clone(),
         });
         gleam_artefact_dirs.push(GleamArtefactDir {
             path: base.join("_gleam_artefacts"),
@@ -69,7 +76,7 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
             let base = build_dir.join(env_name).join("erlang").join(&pkg_name);
             beam_dirs.push(BeamDir {
                 path: base.join("ebin"),
-                app: Some(pkg_name.clone()),
+                app: pkg_name.clone(),
             });
             gleam_artefact_dirs.push(GleamArtefactDir {
                 path: base.join("_gleam_artefacts"),
@@ -119,15 +126,15 @@ fn parse_gleam_toml(content: &str) -> Result<Option<String>, ProjectError> {
 /// Discover build environment names by scanning `build/*/erlang/<pkg>/`.
 ///
 /// Returns sorted names so output is deterministic across runs.
-fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Vec<String> {
+/// Returns `Err(ProjectError::Io)` if the `build/` directory exists but
+/// cannot be read (permission denied, etc.) -- callers can distinguish
+/// "no build yet" (`build/` absent) from an I/O failure.
+fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, ProjectError> {
     if !build_dir.is_dir() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    let rd = match std::fs::read_dir(build_dir) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+    let rd = std::fs::read_dir(build_dir).map_err(|e| io_err(build_dir.to_path_buf(), e))?;
 
     let mut envs = Vec::new();
     for entry in rd.flatten() {
@@ -150,7 +157,7 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Vec<String> {
     }
 
     envs.sort();
-    envs
+    Ok(envs)
 }
 
 // -- unit tests ---------------------------------------------------------------
