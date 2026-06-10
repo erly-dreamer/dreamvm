@@ -54,6 +54,8 @@ pub enum SystemMessageKind {
     ReplaceState,
     /// Corresponds to [`SystemMessage::ChangeCode`].
     ChangeCode,
+    /// Corresponds to [`SystemMessage::Debug`].
+    Debug,
     /// Corresponds to [`SystemMessage::Other`].
     Other,
 }

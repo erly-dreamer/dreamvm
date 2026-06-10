@@ -42,8 +42,9 @@ pub use options::SpawnOptions;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use substrate::NodeSubstrate;
 pub use system::{
-    SystemMessage, SystemMessageEnvelope, classify_system_message, try_decode_system_message,
+    DebugCmd, LogCmd, LogToFileCmd, StatsCmd, SystemMessage, SystemMessageEnvelope,
+    classify_system_message, try_decode_system_message,
 };
 pub use value_types::{
-    GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_term,
+    GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_term, try_strip_gen_cast,
 };

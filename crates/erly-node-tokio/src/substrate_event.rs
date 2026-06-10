@@ -9,7 +9,8 @@
 //!
 //! | `MailboxEvent` variant       | `SubstrateEvent` variant          |
 //! |------------------------------|-----------------------------------|
-//! | `Message(term)`              | `Message(term)`                   |
+//! | `Message({'$gen_cast', M})`  | `Cast { msg: M }`                 |
+//! | `Message(term)` (otherwise)  | `Message(term)`                   |
 //! | `Exit { from, reason }`      | `Exit { from, reason }`           |
 //! | `MonitorDown { .. }`         | `MonitorDown { .. }`              |
 //! | `GenCall { envelope }`       | `GenCall { envelope }`            |
@@ -32,14 +33,21 @@
 //! variants. The tokio bridge crates that need those events drive both streams
 //! (see `erly-pg-host-tokio` for the pattern).
 
-use erly_node_substrate::SubstrateEvent;
+use erly_node_substrate::{SubstrateEvent, try_strip_gen_cast};
 
 use crate::mailbox::MailboxEvent;
 
 impl From<MailboxEvent> for SubstrateEvent {
     fn from(event: MailboxEvent) -> Self {
         match event {
-            MailboxEvent::Message(term) => SubstrateEvent::Message(term),
+            // `MailboxEvent::Message` is the only path the local mailbox uses
+            // for fire-and-forget sends; `'$gen_cast'` is a symmetric pre-decode
+            // to `'$gen_call'` so substrate-generic hosts (`erly-genserver-*`)
+            // see a typed `Cast` event instead of re-stripping the wrapper.
+            MailboxEvent::Message(term) => match try_strip_gen_cast(&term) {
+                Some(msg) => SubstrateEvent::Cast { msg },
+                None => SubstrateEvent::Message(term),
+            },
             MailboxEvent::Exit { from, reason } => SubstrateEvent::Exit { from, reason },
             MailboxEvent::MonitorDown {
                 ref_,
@@ -107,6 +115,27 @@ mod tests {
     fn message_maps_one_to_one() {
         let ev = SubstrateEvent::from(MailboxEvent::Message(atom("hello")));
         assert!(matches!(ev, SubstrateEvent::Message(t) if t == atom("hello")));
+    }
+
+    #[test]
+    fn gen_cast_message_maps_to_cast() {
+        let inner = atom("hello");
+        let envelope = Term::Tuple(vec![atom("$gen_cast"), inner.clone()]);
+        let ev = SubstrateEvent::from(MailboxEvent::Message(envelope));
+        match ev {
+            SubstrateEvent::Cast { msg } => assert_eq!(msg, inner),
+            other => panic!("expected Cast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_cast_message_stays_message() {
+        let raw = Term::Tuple(vec![atom("not_a_cast"), atom("payload")]);
+        let ev = SubstrateEvent::from(MailboxEvent::Message(raw.clone()));
+        match ev {
+            SubstrateEvent::Message(t) => assert_eq!(t, raw),
+            other => panic!("expected Message, got {other:?}"),
+        }
     }
 
     #[test]

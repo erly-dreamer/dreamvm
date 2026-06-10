@@ -42,6 +42,17 @@ pub enum SubstrateEvent {
         /// The decoded envelope; reply via `reply_gen_call`.
         envelope: GenCallEnvelope,
     },
+    /// A decoded `'$gen_cast'` arrived for this process.
+    ///
+    /// Wire shape `{'$gen_cast', Msg}` per `gen.erl:240-340` and
+    /// `gen_server.erl:cast/2`. Symmetric with [`GenCall`](Self::GenCall): the
+    /// substrate strips the `'$gen_cast'` wrapper so substrate-generic hosts
+    /// (`erly-genserver-*`) don't repeat the same one-tag match in every
+    /// implementation. Cast is fire-and-forget -- no reply contract.
+    Cast {
+        /// The inner message (the stripped-`'$gen_cast'` payload).
+        msg: Term,
+    },
     /// A decoded `sys`-protocol message arrived for this process.
     ///
     /// The sys-protocol inbound, mirroring `erly-node-blocking`'s

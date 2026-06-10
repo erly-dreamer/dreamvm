@@ -687,6 +687,16 @@ impl<M> PgHost<M> {
             SubstrateEvent::Message(term) => {
                 self.handle_peer_message(substrate, &term)?;
             }
+            // OTP's `data_publisher` sends `local_data` replies via
+            // `gen_server:cast` (`data_publisher.erl::handle_info({discover,
+            // ...})` line 209), so the substrate pre-strips the
+            // `{'$gen_cast', _}` envelope into a typed `Cast` event. The
+            // protocol decoder also handles the wrapped shape defensively
+            // (`unwrap_gen_cast`), so the same routing applies to the inner
+            // payload.
+            SubstrateEvent::Cast { msg } => {
+                self.handle_peer_message(substrate, &msg)?;
+            }
             SubstrateEvent::MonitorDown { ref_, .. } => {
                 self.on_monitor_down(substrate, ref_)?;
             }

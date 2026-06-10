@@ -80,7 +80,13 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
     match event {
         SubstrateEvent::GenCall { envelope } => Dispatch::Call(envelope),
 
+        // Substrate now pre-strips `'$gen_cast'` into a typed `Cast` event.
+        SubstrateEvent::Cast { msg } => Dispatch::Cast(msg),
+
         SubstrateEvent::Message(term) => {
+            // Defensive fallback: a `Message({'$gen_cast', _})` that bypassed
+            // the substrate's strip (e.g. a foreign substrate that does not
+            // pre-decode) still routes to the cast callback.
             if let Some(inner) = try_decode_cast(&term) {
                 Dispatch::Cast(inner)
             } else {

@@ -4251,6 +4251,7 @@ fn system_message_kind(msg: &SystemMessage) -> SystemMessageKind {
         SystemMessage::Terminate { .. } => SystemMessageKind::Terminate,
         SystemMessage::ReplaceState(_) => SystemMessageKind::ReplaceState,
         SystemMessage::ChangeCode { .. } => SystemMessageKind::ChangeCode,
+        SystemMessage::Debug(_) => SystemMessageKind::Debug,
         SystemMessage::Other(_) => SystemMessageKind::Other,
     }
 }

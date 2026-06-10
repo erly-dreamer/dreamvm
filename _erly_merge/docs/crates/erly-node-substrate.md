@@ -161,7 +161,8 @@ API in `docs/crates/erly-node-blocking.md`):
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
   `Exit { from, reason }`, `MonitorDown { ref_, target, reason }`,
-  `GenCall { envelope }`, `SysCall { from_pid, tag, message }`,
+  `GenCall { envelope }`, `Cast { msg }` (pre-stripped `'$gen_cast'`
+  envelope, symmetric with `GenCall`), `SysCall { from_pid, tag, message }`,
   `SpawnRequest { request }` (inbound `SPAWN_REQUEST`, answered by
   `reply_spawn_request`; ADR 0035), `NodeUp(NodeName)`, and
   `NodeDown { node, reason }`. `NodeDown`'s
@@ -183,6 +184,16 @@ API in `docs/crates/erly-node-blocking.md`):
     `sys:get_status` etc., so it needs the sys inbound on the
     substrate-neutral event. `SystemMessageHandler` / `SystemMessageKind`
     (Node config / event-classifier types) stayed in `erly-node-blocking`.
+    The `SystemMessage::Debug(DebugCmd)` arm covers the `sys.erl` debug
+    family (`trace`/`log`/`log_to_file`/`statistics`/`no_debug`/`install`/
+    `remove`) per `sys.erl:1025-1070` so a host that opts in answers the
+    whole `sys:` API surface, not just state / status / suspend.
+  - `SubstrateEvent::Cast { msg }` joined the enum symmetric with
+    `GenCall { envelope }`: the substrate pre-strips the `'$gen_cast'`
+    envelope so substrate-generic hosts (`erly-genserver-*`) consume the
+    inner payload directly instead of repeating the one-tag match in every
+    implementation. Fire-and-forget per OTP `gen_server:cast/2`; no reply
+    contract.
   - `terminate_local` joined the trait (the spawn-op group above): the
     gen_server host's OTP-faithful `gen_server:init_it/6` init-failure
     path frees the spawned process slot, which the substrate-neutral trait
@@ -267,7 +278,8 @@ API in `docs/crates/erly-node-blocking.md`):
   concept a substrate maps to its native mailbox options), `SubstrateEvent`
   (the driver-fed inbound event above), `SystemMessage` (the decoded
   sys-protocol message `SubstrateEvent::SysCall` carries, lifted from
-  `erly-node-blocking` for the genserver retrofit), the inbound
+  `erly-node-blocking` for the genserver retrofit) and its `DebugCmd` /
+  `LogCmd` / `LogToFileCmd` / `StatsCmd` payload enums, the inbound
   spawn-request types `SpawnMfa` / `SpawnOpts` / `SpawnRequest` /
   `SpawnResponse` (carried by `SubstrateEvent::SpawnRequest` and
   `reply_spawn_request`, lifted from `erly-node-blocking` for the erpc
@@ -285,8 +297,9 @@ API in `docs/crates/erly-node-blocking.md`):
   - `classify_system_message(request: Term) -> SystemMessage` -- decodes
     the inner `Request` term from a sys message into a typed
     `SystemMessage` variant (`GetStatus`, `GetState`, `Resume`,
-    `Suspend`, etc.). Called by `try_decode_system_message` and
-    available to consumers that have already unpacked the outer envelope.
+    `Suspend`, etc.). `{debug, What}` envelopes route into a typed
+    `DebugCmd` per `sys.erl:debug_cmd/2` (`sys.erl:1025-1070`). Available
+    to consumers that have already unpacked the outer envelope.
   - `monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term`
     -- encodes a `MonitorTarget` to its dist wire-format `Term` (pid
     for `Process`, `{name, node}` 2-tuple for named targets). Used by
@@ -390,9 +403,10 @@ adapter" shape does not apply here.
   (`reply_gen_call`), spawn-request reply (`reply_spawn_request`),
   and node-state queries (`is_process_alive`, `is_local_pid`). Value
   types in scope -- `SendTarget`, `LinkTarget`, `GenCallEnvelope`,
-  `GenCallTag`, `SpawnOptions`, `SubstrateEvent`, `SystemMessage`,
-  `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` -- are
-  lifted here and re-exported by the Node crates (ADR 0004; no
+  `GenCallTag`, `SpawnOptions`, `SubstrateEvent`, `SystemMessage`
+  (and the `DebugCmd` / `LogCmd` / `LogToFileCmd` / `StatsCmd` payload
+  enums), `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` --
+  are lifted here and re-exported by the Node crates (ADR 0004; no
   identity fork).
 - **All three `NodeSubstrate` implementations pass the conformance
   battery.** `erly-node-substrate-conformance::run_all` (driven via

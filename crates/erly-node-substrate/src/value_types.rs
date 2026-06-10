@@ -138,6 +138,27 @@ pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
     }
 }
 
+/// Try to decode `message` as a `'$gen_cast'` envelope.
+///
+/// Returns the inner `Msg` if the term matches `{'$gen_cast', Msg}` per
+/// `gen.erl:240-340` and `gen_server.erl:cast/2`. Returns `None` otherwise.
+///
+/// The companion of [`GenCallEnvelope::try_from_term`]: the substrate's
+/// driver-side bridge calls this on plain `Message` events to surface
+/// `{'$gen_cast', _}` as the typed [`SubstrateEvent::Cast`](crate::SubstrateEvent::Cast)
+/// rather than dumping the raw envelope on hosts that already pre-decode
+/// `'$gen_call'`.
+pub fn try_strip_gen_cast(message: &Term) -> Option<Term> {
+    let elements = match message {
+        Term::Tuple(e) if e.len() == 2 => e,
+        _ => return None,
+    };
+    match &elements[0] {
+        Term::Atom(a) if a.as_str() == "$gen_cast" => Some(elements[1].clone()),
+        _ => None,
+    }
+}
+
 /// Decode the `Tag` field of a `'$gen_call'` envelope.
 ///
 /// Returns `Some(GenCallTag::Mref(r))` for a bare `Reference`, or
@@ -248,5 +269,48 @@ mod tests {
             Term::Nil,
         ]);
         assert!(GenCallEnvelope::try_from_term(&term).is_none());
+    }
+
+    #[test]
+    fn strip_gen_cast_extracts_inner_message() {
+        // `{'$gen_cast', Msg}` -- `gen.erl:240-340`.
+        let inner = Term::Atom(Atom::from_utf8(b"hello").unwrap());
+        let term = Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"$gen_cast").unwrap()),
+            inner.clone(),
+        ]);
+        assert_eq!(try_strip_gen_cast(&term), Some(inner));
+    }
+
+    #[test]
+    fn strip_gen_cast_rejects_gen_call_envelope() {
+        // A `'$gen_call'` envelope must NOT be stripped as a cast: the
+        // GenCall arm of the bridge handles it.
+        let pid = test_pid();
+        let mref = test_ref();
+        let term = Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"$gen_call").unwrap()),
+            Term::Tuple(vec![Term::Pid(pid), Term::Reference(mref)]),
+            Term::Atom(Atom::from_utf8(b"ping").unwrap()),
+        ]);
+        assert!(try_strip_gen_cast(&term).is_none());
+    }
+
+    #[test]
+    fn strip_gen_cast_rejects_plain_message() {
+        // A bare atom is a regular message, not a cast.
+        let bare = Term::Atom(Atom::from_utf8(b"hello").unwrap());
+        assert!(try_strip_gen_cast(&bare).is_none());
+    }
+
+    #[test]
+    fn strip_gen_cast_rejects_wrong_arity_tuple() {
+        // `{'$gen_cast', a, b}` -- arity 3, not the cast envelope.
+        let term = Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"$gen_cast").unwrap()),
+            Term::Atom(Atom::from_utf8(b"a").unwrap()),
+            Term::Atom(Atom::from_utf8(b"b").unwrap()),
+        ]);
+        assert!(try_strip_gen_cast(&term).is_none());
     }
 }
