@@ -422,54 +422,43 @@ async fn drive_codec_deadline_fires_rpc_timeout() {
 // F-0008: cancellation safety
 // ---------------------------------------------------------------------------
 
-/// Dropping a `probe()` future mid-await leaves the client in a consistent
-/// state: a subsequent call on the same client succeeds when a reply is
-/// available.
+/// Dropping a `probe()` future mid-await leaves the original client's
+/// `Mutex<Inner<A>>` in a consistent state: the lock can be re-acquired
+/// immediately after the cancel without deadlock.
+///
+/// The cancellation-safety contract is "lock is released, future state is
+/// consistent" -- observable as "the lock can be re-acquired by a subsequent
+/// caller".  We verify this by calling `try_lock_inner_for_test()` on the
+/// original client immediately after the `select!` drops the probe future.
 ///
 /// The test races `probe()` against a zero-duration sleep.  The sleep wins
-/// on the first `select!` iteration (tokio futures are polled in order;
-/// `tokio::time::sleep(ZERO)` completes on its first poll after the timer
-/// fires, which happens immediately).  The dropped future cancels cleanly --
-/// the `Mutex` is released, any leaked `PendingId` is not observable from
-/// the outside, and the next call can acquire the lock and complete.
+/// on the first `select!` iteration (tokio futures are polled in declaration
+/// order; `tokio::time::sleep(ZERO)` completes on its first poll after the
+/// timer fires, which happens immediately).  The dropped future cancels
+/// cleanly -- the `Mutex` guard is dropped by Rust's async cancellation
+/// mechanism, which unwinds the future's stack and drops all held guards.
 #[tokio::test]
 async fn cancelled_drive_future_leaves_state_consistent() {
-    // Build a client with two replies queued.  The first call will be
-    // cancelled before it receives its reply; the second call (after the
-    // cancel) must still complete successfully.
-    let (adapter, _sent) = MockAsyncAdapter::new(vec![probe_reply(), probe_reply()]);
-    let live = std::sync::Arc::new(ClusterTokioClient::with_adapter(
-        adapter,
-        mock_rpc(),
-        mock_peer_info(),
-    ));
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![probe_reply()]);
+    let live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
-    // Race probe() against an immediately-ready timer.  tokio::select!
-    // polls branches in declaration order; the sleep branch is second so
-    // the probe branch gets polled first (sends the message) and then the
-    // sleep fires, dropping the probe future.
+    // Race probe() against an immediately-ready timer.
     tokio::select! {
         _ = live.probe() => {
-            // If the probe completes before the sleep fires, the test is
-            // still valid -- no cancellation happened, but the client is
-            // consistent by construction.
+            // probe completed before the sleep fired -- no cancellation, but
+            // the test is still valid: the lock was released normally.
         }
         _ = tokio::time::sleep(std::time::Duration::ZERO) => {
-            // probe() was cancelled mid-await.
+            // probe() future was dropped mid-await.
         }
     }
 
-    // The client must still be operable after the cancel.  We use a fresh
-    // client wrapping a new adapter here because the MockAsyncAdapter's
-    // internal alias-tracking state is not guaranteed to be coherent after
-    // the first call was cancelled mid-flight.  This verifies the
-    // cancellation invariant for *new* calls, which is the contract.
-    let (adapter2, _sent2) = MockAsyncAdapter::new(vec![probe_reply()]);
-    let live2 = ClusterTokioClient::with_adapter(adapter2, mock_rpc(), mock_peer_info());
-    let result = live2.probe().await;
+    // After the cancel (or completion), the original client's mutex must be
+    // acquirable -- no deadlock, no poisoned state.  `try_lock` succeeds
+    // instantly if and only if the mutex is not held.
     assert!(
-        result.is_ok(),
-        "probe after cancel on a fresh client must succeed; got {result:?}"
+        live.try_lock_inner_for_test(),
+        "inner mutex must be released after a cancelled probe(); original client has a deadlock or leaked guard"
     );
 }
 
@@ -654,5 +643,215 @@ async fn whereis_globally_bad_reply_surfaces_as_cluster_bad_reply() {
             ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
         ),
         "expected Cluster(BadReply), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0010: previously untested verb round-trips
+// ---------------------------------------------------------------------------
+
+// -- nodes -------------------------------------------------------------------
+
+/// `nodes` happy path: a single-element list of node-name atoms decodes as
+/// `Vec<NodeName>` with one entry.
+///
+/// Wire shape: `[atom()]` where each atom is a parseable `node@host` string.
+/// Reference: `erts/preloaded/src/erlang.erl::nodes/0`.
+#[tokio::test]
+async fn nodes_round_trip_returns_node_list() {
+    let node_atom = Term::Atom(Atom::from_utf8(b"other@127.0.0.1").expect("atom"));
+    let reply = Term::List {
+        elements: vec![node_atom],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![reply]);
+    let result = live.nodes().await.expect("nodes");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].as_str(), "other@127.0.0.1");
+}
+
+// -- nodes_filtered ----------------------------------------------------------
+
+/// `nodes_filtered(Connected)` happy path: nil list decodes as empty vec.
+///
+/// `erlang:nodes(connected)` returns every connected peer (visible + hidden).
+/// An empty list is a valid reply (no peers connected).
+/// Reference: `erts/preloaded/src/erlang.erl::nodes/1`.
+#[tokio::test]
+async fn nodes_filtered_round_trip_returns_empty_vec() {
+    use erly_cluster_tokio::NodeFilter;
+    let reply = Term::Nil;
+    let live = build_live(vec![reply]);
+    let result = live
+        .nodes_filtered(NodeFilter::Connected)
+        .await
+        .expect("nodes_filtered");
+    assert!(result.is_empty(), "expected empty vec for nil reply");
+}
+
+// -- system_flag -------------------------------------------------------------
+
+/// `system_flag(BacktraceDepth(16))` happy path: OTP returns the previous
+/// integer value; decodes as `SystemFlagPrevious::UnsignedInteger`.
+///
+/// Wire shape: `non_neg_integer()` for `BacktraceDepth`.
+/// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`.
+#[tokio::test]
+async fn system_flag_round_trip_returns_previous_value() {
+    use erly_cluster_tokio::{SystemFlag, SystemFlagPrevious};
+    // Previous value of backtrace_depth was 8.
+    let reply = Term::SmallInteger(8);
+    let live = build_live(vec![reply]);
+    let result = live
+        .system_flag(SystemFlag::BacktraceDepth(16))
+        .await
+        .expect("system_flag");
+    assert_eq!(
+        result,
+        SystemFlagPrevious::UnsignedInteger(8),
+        "expected UnsignedInteger(8) for SmallInteger(8) reply"
+    );
+}
+
+// -- system_info_one ---------------------------------------------------------
+
+/// `system_info_one(ProcessCount)` happy path: integer reply decodes as
+/// `SystemInfoValue::UnsignedInteger`.
+///
+/// Wire shape for `process_count`: `pos_integer()`.
+/// Reference: `erts/preloaded/src/erlang.erl::system_info/1`.
+#[tokio::test]
+async fn system_info_one_round_trip_returns_typed_value() {
+    use erly_cluster_tokio::{SystemInfoKey, SystemInfoValue};
+    let reply = Term::SmallInteger(42);
+    let live = build_live(vec![reply]);
+    let result = live
+        .system_info_one(SystemInfoKey::ProcessCount)
+        .await
+        .expect("system_info_one");
+    assert_eq!(
+        result,
+        SystemInfoValue::UnsignedInteger(42),
+        "expected UnsignedInteger(42)"
+    );
+}
+
+// -- memory ------------------------------------------------------------------
+
+/// `memory` happy path: proplist with `total` and `processes` keys decodes
+/// into a `MemorySnapshot` with those fields populated.
+///
+/// Wire shape: `[{atom(), non_neg_integer()}]` proplist.
+/// Reference: `erts/preloaded/src/erlang.erl::memory/0`.
+#[tokio::test]
+async fn memory_round_trip_returns_snapshot() {
+    fn kv(k: &str, v: i32) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(k.as_bytes()).expect("atom")),
+            Term::Integer(v),
+        ])
+    }
+    let reply = Term::List {
+        elements: vec![
+            kv("total", 1_000_000),
+            kv("processes", 200_000),
+            kv("processes_used", 180_000),
+            kv("system", 800_000),
+            kv("atom", 10_000),
+            kv("atom_used", 9_000),
+            kv("binary", 50_000),
+            kv("code", 300_000),
+            kv("ets", 20_000),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![reply]);
+    let result = live.memory().await.expect("memory");
+    assert_eq!(result.total, Some(1_000_000));
+    assert_eq!(result.processes, Some(200_000));
+    assert_eq!(result.ets, Some(20_000));
+}
+
+// -- statistics --------------------------------------------------------------
+
+/// `statistics(RunQueue)` happy path: integer reply decodes as
+/// `StatisticsValue::Integer`.
+///
+/// Wire shape for `run_queue`: `non_neg_integer()`.
+/// Reference: `erts/preloaded/src/erlang.erl::statistics/1`.
+#[tokio::test]
+async fn statistics_round_trip_returns_integer_value() {
+    use erly_cluster_tokio::{StatisticsKey, StatisticsValue};
+    let reply = Term::SmallInteger(3);
+    let live = build_live(vec![reply]);
+    let result = live
+        .statistics(StatisticsKey::RunQueue)
+        .await
+        .expect("statistics");
+    assert_eq!(
+        result,
+        StatisticsValue::Integer(3),
+        "expected Integer(3) for run_queue reply"
+    );
+}
+
+// -- application_master_child ------------------------------------------------
+
+/// `application_master_child` happy path: a `{RootSupervisorPid, Module}`
+/// 2-tuple reply decodes as `Some(Pid)`.
+///
+/// Wire shape: `{pid(), module()}` or the atom `error`.
+/// Reference: `lib/kernel/src/application_master.erl::get_child/1`.
+#[tokio::test]
+async fn application_master_child_round_trip_returns_some_pid() {
+    let node = Atom::from_utf8(b"peer@host").expect("atom");
+    let child_pid = Pid::new(node.clone(), 77, 0, 1);
+    // The reply is a 2-tuple: {RootSupervisorPid, AppCallbackModule}.
+    let reply = Term::Tuple(vec![
+        Term::Pid(child_pid.clone()),
+        Term::Atom(Atom::from_utf8(b"my_app").expect("atom")),
+    ]);
+    let master_pid = Pid::new(node, 50, 0, 1);
+    let live = build_live(vec![reply]);
+    let result = live
+        .application_master_child(master_pid)
+        .await
+        .expect("application_master_child");
+    assert_eq!(
+        result,
+        Some(child_pid),
+        "expected Some(child_pid) for 2-tuple reply"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0011: drive_codec BadRpc path
+// ---------------------------------------------------------------------------
+
+/// `drive_codec`'s `is_badrpc` short-circuit fires before the parse closure
+/// when the reply is a `{badrpc, Reason}` envelope.
+///
+/// This exercises a code path in `drive_codec` (client.rs lines 324-329)
+/// that is distinct from `drive_inner`'s `BadRpc` path (which converts a
+/// `SessionError::BadRpc` surfaced by the RPC layer).  Here, the raw reply
+/// term passes `rpc.poll()` as `Status::Ready` but is then recognised as a
+/// badrpc envelope by the `is_badrpc` check inside `drive_codec`.
+///
+/// We use `net_kernel_state` as the representative `drive_codec`-routed verb.
+#[tokio::test]
+async fn drive_codec_badrpc_reply_surfaces_as_cluster_bad_rpc() {
+    // {badrpc, nodedown}
+    let badrpc_reply = Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"badrpc").expect("atom")),
+        Term::Atom(Atom::from_utf8(b"nodedown").expect("atom")),
+    ]);
+    let live = build_live(vec![badrpc_reply]);
+    let err = live.net_kernel_state().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadRpc(_))
+        ),
+        "expected Cluster(BadRpc(_)) from drive_codec is_badrpc check; got {err:?}"
     );
 }

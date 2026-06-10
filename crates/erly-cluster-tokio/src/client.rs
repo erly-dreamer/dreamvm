@@ -158,6 +158,16 @@ where
             .store(timeout.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Attempt to acquire the inner mutex without blocking.
+    ///
+    /// Returns `true` if the lock was acquired (and immediately released),
+    /// `false` if the mutex is currently held. Used only in integration
+    /// tests to verify the lock is released after a future is dropped.
+    #[doc(hidden)]
+    pub fn try_lock_inner_for_test(&self) -> bool {
+        self.inner.try_lock().is_ok()
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_nanos(self.timeout_ns.load(Ordering::Relaxed))
     }
