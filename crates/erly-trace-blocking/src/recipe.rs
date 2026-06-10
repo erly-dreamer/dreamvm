@@ -412,13 +412,12 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
         } => {
             // OTP caps function arity at 255 (erl_term.h: "arity and number
             // of free variables are both limited to 255"). Values above 255
-            // are not valid BEAM function arities; reject early so the
-            // integer_term u32->i32 cast never sees an out-of-range value.
-            if *arity > 255 {
-                return Err(TraceClientError::InvalidRecipe(
+            // are not valid BEAM function arities.
+            let arity_u8 = u8::try_from(*arity).map_err(|_| {
+                TraceClientError::InvalidRecipe(
                     "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)",
-                ));
-            }
+                )
+            })?;
             let action_term = encode_action(action)?;
             let func_atom = match scope {
                 PatternScope::Exported => Atom::known("tp"),
@@ -433,7 +432,7 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
                 list_or_nil(vec![
                     Term::Atom(module.clone()),
                     Term::Atom(function.clone()),
-                    integer_term(*arity),
+                    integer_term(arity_u8),
                     action_term,
                 ]),
                 label,
@@ -596,9 +595,9 @@ pub(crate) fn list_or_nil(elements: Vec<Term>) -> Term {
 
 /// Encode a pattern arity as a `SmallInteger`.
 ///
-/// The caller (`encode_pattern`) validates `arity <= 255` before
-/// calling this, so the input is always in `0..=255`.
-fn integer_term(n: u32) -> Term {
-    debug_assert!(n <= 255, "integer_term: caller must validate 0..=255");
-    Term::SmallInteger(n as u8)
+/// Takes `u8` so the type system enforces the 0..=255 range; the
+/// caller uses `u8::try_from` to convert and surface an `InvalidRecipe`
+/// error before this function is ever reached with an out-of-range value.
+fn integer_term(n: u8) -> Term {
+    Term::SmallInteger(n)
 }
