@@ -17,8 +17,8 @@ erly-supervisor-host-core = { path = "../erly-supervisor-host-core" }
 erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
 [dev-dependencies]
+erly-etf = { path = "../erly-etf" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

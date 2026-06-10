@@ -190,7 +190,7 @@ pub fn try_decode_system_message(message: &Term) -> Option<SystemMessageEnvelope
 ///
 /// Atom and tuple shapes per `sys.erl` (`send_system_msg/2` and the public API
 /// functions in `lib/stdlib/src/sys.erl`). `{debug, What}` shapes route into
-/// [`classify_debug_cmd`].
+/// the private `classify_debug_cmd` helper, which decodes into [`DebugCmd`].
 pub fn classify_system_message(request: Term) -> SystemMessage {
     // Bare-atom shapes: get_state / get_status / resume / suspend.
     if let Term::Atom(a) = &request {

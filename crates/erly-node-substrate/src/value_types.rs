@@ -112,9 +112,9 @@ impl GenCallEnvelope {
     }
 }
 
-/// Render a [`MonitorTarget`] as a [`MonitorDownTarget`] for a `'DOWN'`
-/// message's `Object` field, parameterized by the node the monitored entity
-/// lives on.
+/// Render a [`MonitorTarget`] as a [`crate::MonitorDownTarget`] for a
+/// `'DOWN'` message's `Object` field, parameterized by the node the
+/// monitored entity lives on.
 ///
 /// `MonitorTarget` is local-only (its `Name` variant is always a local-node
 /// registered name -- see `erly_symbols::MonitorTarget`); a fired monitor's
