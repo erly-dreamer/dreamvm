@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
+use erly_node_tokio::{
+    MailboxEvent, MailboxOptions, MailboxOverflowPolicy, MonitorTarget, Node, NodeConfig, NodeMode,
+};
 use erly_supervisor_host_tokio::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
     Shutdown, StartFn, StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError,
@@ -79,6 +81,28 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
 
 fn abnormal_reason() -> Term {
     Term::Atom(Atom::known("crash"))
+}
+
+/// A `start_fn` that allocates a local pid and subscribes a `trap_exit: true`
+/// mailbox. A trapping child SURVIVES `exit(pid, shutdown)` (delivered as a
+/// trappable `Exit`); only `exit(pid, kill)` terminates it. Used to exercise
+/// the timeout -> kill escalation path (mirrors the blocking sibling's
+/// `trap_exit_start_fn`).
+fn trap_exit_start_fn() -> StartFn {
+    Arc::new(|node: &Node| {
+        Box::pin(async move {
+            let pid = node.local_pid().await;
+            let options = MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: true,
+            };
+            let _mb = node
+                .subscribe_with_options(pid.clone(), options)
+                .await
+                .expect("fresh pid subscribes cleanly");
+            Ok(StartOutcome::Started(pid))
+        })
+    })
 }
 
 fn child_spec(id: &str, start_fn: StartFn, restart_type: RestartType) -> ChildSpec {
@@ -927,5 +951,262 @@ async fn start_dynamic_child_ignored_outcome_returns_ok_none() {
         sup.which_children().len(),
         0,
         "Ignored dynamic child must not appear in which_children"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown timeout escalation
+// ---------------------------------------------------------------------------
+
+/// `Shutdown::Timeout(N)` with a trapping child: the child ignores the
+/// `shutdown` exit, the deadline elapses, and the supervisor escalates to an
+/// untrappable `kill`. OTP `supervisor.erl:shutdown/1` -- the timer fires and
+/// `exit(Pid, kill)` runs. The independent observer monitor sees the DOWN
+/// once escalation lands; without escalation a trapping child would survive
+/// indefinitely and the observer would never see a DOWN.
+///
+/// Ported from the blocking sibling's
+/// `shutdown_timeout_escalates_to_kill_for_trapping_child`.
+#[tokio::test]
+async fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    let spec = ChildSpec {
+        id: Atom::known("trapper"),
+        start_fn: trap_exit_start_fn(),
+        restart_type: RestartType::Permanent,
+        // Short grace period: shutdown is trapped (ignored), so the deadline
+        // fires and the supervisor escalates to kill.
+        shutdown: Shutdown::Timeout(50),
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    let trapper_pid = sup
+        .start_child(&node, spec)
+        .await
+        .expect("start succeeded")
+        .expect("started");
+
+    // Independent test-side observer monitor: it fires DOWN iff the child is
+    // actually terminated. With fire-and-forget `shutdown` a trapping child
+    // survives and the observer never sees a DOWN -- this asserts the kill
+    // escalation ran.
+    let observer = node.local_pid().await;
+    let mut obs_mb = node
+        .subscribe(observer.clone())
+        .await
+        .expect("subscribe observer");
+    let obs_ref = node
+        .monitor(observer.clone(), MonitorTarget::Pid(trapper_pid.clone()))
+        .await
+        .expect("monitor");
+
+    sup.terminate_child(&node, &Atom::known("trapper"))
+        .await
+        .expect("terminate completes after kill escalation");
+
+    // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1);
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "trapper retained as NotRunning"
+    );
+
+    let down = tokio::time::timeout(Duration::from_secs(1), obs_mb.recv())
+        .await
+        .expect("observer DOWN arrives within 1s")
+        .expect("observer mailbox alive");
+    assert!(
+        matches!(down, MailboxEvent::MonitorDown { ref ref_, .. } if *ref_ == obs_ref),
+        "observer must see the trapping child's DOWN after kill escalation; got {down:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mid-drive supervisor death
+// ---------------------------------------------------------------------------
+
+/// `drive_pending` receiving a `MailboxEvent::Killed` for the supervisor's
+/// own pid mid-wait surfaces `SupervisorTerminated { reason }` with the reason
+/// from the killing signal. The wait is set up by starting a trapping child
+/// with `Shutdown::Infinity` and requesting termination: the child traps the
+/// shutdown signal and stays alive, so `drive_pending` parks in
+/// `recv_with_timeout`. A concurrent task then sends `exit(sup_pid, kill)`;
+/// OTP's untrappable-`kill` semantics deliver
+/// `MailboxEvent::Killed { reason: killed }` even to a trapping mailbox,
+/// which the bridge's `Killed` arm in `drive_pending` intercepts.
+#[tokio::test]
+async fn supervisor_killed_mid_drive_pending_returns_supervisor_terminated() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    let spec = ChildSpec {
+        id: Atom::known("trapper"),
+        // Trapping child + Infinity shutdown: the shutdown exit is delivered
+        // as a trappable Exit, so the child stays alive and drive_pending
+        // parks indefinitely.
+        start_fn: trap_exit_start_fn(),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Infinity,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    sup.start_child(&node, spec)
+        .await
+        .expect("start succeeded")
+        .expect("started");
+
+    // Set up the pending termination -- after this, drive_pending will park
+    // waiting for the trapper's DOWN (which never arrives, because the child
+    // traps the shutdown).
+    sup.request_terminate_child(&node, &Atom::known("trapper"))
+        .await
+        .expect("request_terminate_child");
+    assert!(sup.has_pending_termination());
+
+    // Schedule the supervisor's death after drive_pending has parked.
+    // `kill` is untrappable -- the bridge delivers
+    // `MailboxEvent::Killed { reason: killed }` even to the supervisor's
+    // trap_exit mailbox.
+    let killer_node = node.clone();
+    let sup_pid = sup.self_pid().clone();
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        killer_node
+            .exit(sup_pid, Term::Atom(Atom::known("kill")))
+            .await
+            .expect("exit delivers");
+    });
+
+    let result = sup.drive_pending(&node).await;
+    killer.await.expect("killer task");
+
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SupervisorTerminated { reason: Term::Atom(ref a) })
+                if a.as_str() == "killed"
+        ),
+        "drive_pending must surface SupervisorTerminated with the kill reason; got {result:?}"
+    );
+}
+
+/// `drive_pending` whose supervisor mailbox is closed mid-wait (the sender
+/// half is dropped without a Killed event) returns
+/// `SupervisorTerminated { reason: killed }` -- the bridge synthesises the
+/// fallback `killed` reason. Exercises the `RecvOutcome::Closed` arm
+/// distinctly from the `Killed` arm above. The mailbox close is induced by
+/// `node.terminate_local(sup_pid)`, which unsubscribes the slot without
+/// enqueuing any event first.
+#[tokio::test]
+async fn supervisor_mailbox_closed_mid_drive_pending_returns_supervisor_terminated() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    let spec = ChildSpec {
+        id: Atom::known("trapper"),
+        start_fn: trap_exit_start_fn(),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Infinity,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    sup.start_child(&node, spec)
+        .await
+        .expect("start succeeded")
+        .expect("started");
+
+    sup.request_terminate_child(&node, &Atom::known("trapper"))
+        .await
+        .expect("request_terminate_child");
+    assert!(sup.has_pending_termination());
+
+    // terminate_local unsubscribes the mailbox slot without enqueuing any
+    // event, so the receiver sees `MailboxError::Closed`
+    // -> `RecvOutcome::Closed`.
+    let closer_node = node.clone();
+    let sup_pid = sup.self_pid().clone();
+    let closer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        closer_node.terminate_local(&sup_pid).await;
+    });
+
+    let result = sup.drive_pending(&node).await;
+    closer.await.expect("closer task");
+
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SupervisorTerminated { reason: Term::Atom(ref a) })
+                if a.as_str() == "killed"
+        ),
+        "drive_pending must surface SupervisorTerminated with synthetic 'killed' reason \
+         on Closed; got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Restart intensity threshold
+// ---------------------------------------------------------------------------
+
+/// Intensity exceeded when restart count > max_restarts within the window.
+/// OTP `supervisor.erl:add_restart/1` records each restart in the window and
+/// trips when the count exceeds `intensity`.
+///
+/// Ported from the blocking sibling's `intensity_exceeded_stops_supervisor`.
+#[tokio::test]
+async fn intensity_exceeded_stops_supervisor() {
+    let node = test_node();
+    // max_restarts=2, so 3rd restart exceeds.
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 2, 60)
+        .await
+        .expect("with_node");
+
+    let spec = ChildSpec {
+        id: Atom::known("crashy"),
+        start_fn: simple_start_fn(),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(0),
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    sup.start_child(&node, spec).await.expect("start");
+
+    // Trigger restarts until intensity is exceeded.
+    let mut exceeded = false;
+    for _ in 0..5 {
+        let which = sup.which_children();
+        let Some(pid) = which.first().and_then(|c| c.pid().cloned()) else {
+            break;
+        };
+        let event = MailboxEvent::Exit {
+            from: pid,
+            reason: abnormal_reason(),
+        };
+        match sup.handle_mailbox_event(event, &node).await {
+            Ok(()) => {}
+            Err(SupervisorHostError::MaxRestartIntensityExceeded { .. }) => {
+                exceeded = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert!(
+        exceeded,
+        "should have exceeded intensity within 5 restarts with max=2"
     );
 }
