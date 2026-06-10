@@ -268,6 +268,32 @@ fn get_status_non_pid_parent_field_is_decode_status() {
 }
 
 #[test]
+fn get_status_improper_items_list_is_decode_status() {
+    // outer[3] is a list whose tail is a non-Nil term -- the encoded shape
+    // of `[PDict, SysState, Parent, Debug, Misc | oops]`. The decoder must
+    // reject this rather than silently treating it as the proper 5-list
+    // and dropping the tail.
+    let items = Term::List {
+        elements: vec![
+            Term::Nil,
+            atom_term("running"),
+            pid_term(),
+            Term::Nil,
+            atom_term("misc"),
+        ],
+        tail: Box::new(atom_term("oops")),
+    };
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("improper list should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
 fn get_status_pdict_debug_misc_passed_through_opaque() {
     let pdict = proper_list(vec![Term::Tuple(vec![atom_term("key"), atom_term("val")])]);
     let debug = proper_list(vec![atom_term("some_debug_opt")]);
@@ -370,6 +396,19 @@ fn log_get_with_non_list_payload_is_unexpected_reply() {
     // {ok, not_a_list} is malformed.
     let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_list")]);
     let err = parse_log_reply(reply, LOG).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn log_get_with_improper_event_list_is_unexpected_reply() {
+    // {ok, [Event | non_nil]} -- the event list has a non-Nil tail.
+    // The decoder must reject this rather than silently dropping the tail.
+    let improper_events = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("in"), atom_term("msg")])],
+        tail: Box::new(atom_term("oops")),
+    };
+    let reply = Term::Tuple(vec![atom_term("ok"), improper_events]);
+    let err = parse_log_reply(reply, LOG).expect_err("improper list should fail");
     assert!(matches!(err, SysError::UnexpectedReply { .. }));
 }
 
@@ -575,6 +614,20 @@ fn statistics_non_list_payload_is_unexpected_reply() {
 fn statistics_non_ok_atom_is_unexpected_reply() {
     let reply = atom_term("error");
     let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn statistics_get_with_improper_proplist_is_unexpected_reply() {
+    // {ok, [StatTuple | non_nil]} -- the statistics proplist has a non-Nil
+    // tail. The decoder must reject this rather than silently dropping the
+    // tail (and then failing on missing keys).
+    let improper_payload = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("start_time"), time_term()])],
+        tail: Box::new(atom_term("oops")),
+    };
+    let reply = Term::Tuple(vec![atom_term("ok"), improper_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("improper list should fail");
     assert!(matches!(err, SysError::UnexpectedReply { .. }));
 }
 

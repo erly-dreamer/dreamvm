@@ -96,15 +96,14 @@ pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatu
             });
         }
     };
-    // outer[3] must be a 5-element list [PDict, SysState, Parent, Debug, Misc]
+    // outer[3] must be a 5-element proper list [PDict, SysState, Parent, Debug, Misc].
+    // An improper list (non-Nil tail) is rejected rather than silently
+    // truncated: OTP's `sys:get_status/5` constructs the items list with
+    // a literal positional list (sys.erl lines 1005-1016), so an improper
+    // tail signals corruption / a peer that is not OTP-faithful, not a
+    // representation the codec should coerce.
     let items = match &outer[3] {
-        Term::List { elements, .. } => elements,
-        Term::Nil => {
-            return Err(SysError::DecodeStatus {
-                call,
-                got: describe_term(&outer[3]),
-            });
-        }
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         _ => {
             return Err(SysError::DecodeStatus {
                 call,
@@ -255,10 +254,15 @@ pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysEr
 }
 
 /// Decode the event list from `{ok, [system_event()]}`.
+///
+/// Rejects improper lists (non-Nil tail) rather than silently truncating
+/// the tail: OTP returns the event log as a proper list of `system_event()`
+/// terms, and an improper tail signals corruption / a peer that is not
+/// OTP-faithful.
 fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysError> {
     match term {
         Term::Nil => Ok(vec![]),
-        Term::List { elements, .. } => Ok(elements.clone()),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Ok(elements.clone()),
         _ => Err(SysError::UnexpectedReply {
             call,
             term: Box::new(term.clone()),
@@ -384,13 +388,19 @@ pub fn parse_statistics_reply(term: Term, call: &'static str) -> Result<Statisti
 }
 
 /// Decode the statistics payload: `no_statistics` atom or `[StatTuple]` list.
+///
+/// Rejects improper lists (non-Nil tail) rather than silently truncating
+/// the tail: OTP's `sys:statistics/2 get` returns the typed
+/// `[StatisticsTuple]` proplist (sys.erl `StatisticsTuple` type, lines
+/// 639-650), and an improper tail signals corruption / a peer that is not
+/// OTP-faithful.
 fn decode_statistics_payload(
     payload: &Term,
     call: &'static str,
 ) -> Result<StatisticsReply, SysError> {
     match payload {
         Term::Atom(a) if a.as_str() == "no_statistics" => Ok(StatisticsReply::NoStatistics),
-        Term::List { elements, .. } => {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
             let stats = decode_statistics_proplist(elements, call)?;
             Ok(StatisticsReply::Stats(Box::new(stats)))
         }
