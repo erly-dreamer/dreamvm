@@ -21,7 +21,9 @@
 
 use std::time::Duration;
 
-use erly_eprof_tokio::{EprofPattern, EprofScope, EprofTokioClient, EprofTokioClientError};
+use erly_eprof_tokio::{
+    EprofMode, EprofPattern, EprofScope, EprofTokioClient, EprofTokioClientError,
+};
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
@@ -68,6 +70,42 @@ lists:seq/2                                        1   100.00   100  [    100.00
 --------                                       -----  -------  ----  [----------]\n\
 Total:                                             1   100.00%  100  [    100.00]\n";
     Term::Tuple(vec![atom_term("ok"), Term::Binary(text.to_vec())])
+}
+
+/// `{ok, Binary}` reply with a minimal valid procs-mode eprof output
+/// containing two process blocks. Mirrors the blocking sibling's
+/// `read_file_procs_ok_reply`.
+fn valid_procs_file_read_reply() -> Term {
+    let text = concat!(
+        "\n",
+        "****** Process <0.84.0>    -- 60.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     3       [3.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     3       [3.00]\n",
+        "\n",
+        "****** Process <0.85.0>    -- 40.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     2       [2.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     2       [2.00]\n",
+    );
+    Term::Tuple(vec![
+        atom_term("ok"),
+        Term::Binary(text.as_bytes().to_vec()),
+    ])
+}
+
+/// `{error, enoent}` reply for `file:read_file/1`.
+fn read_file_error_reply() -> Term {
+    Term::Tuple(vec![atom_term("error"), atom_term("enoent")])
+}
+
+/// `{ok, Binary}` reply with non-UTF-8 bytes (`0xff 0xfe`).
+fn read_file_ok_bad_utf8_reply() -> Term {
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(vec![0xff, 0xfe])])
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +305,64 @@ async fn start_profiling_set_process_trace_failed_returns_typed_error() {
     );
 }
 
+#[tokio::test]
+async fn start_profiling_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {undef, _}}} injected as the reply to
+    // eprof:start_profiling/2. start() succeeds; the badrpc arrives
+    // for the start_profiling gen_server call.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+    ]);
+    let replies = vec![ok_pid_reply(), badrpc(reason)];
+    let live = build_live(replies);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:start_profiling/2",
+                ..
+            }
+        ),
+        "expected BadRpc for start_profiling, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_reply_does_not_prevent_subsequent_call() {
+    // First start_profiling: start/0 ok, start_profiling -> nope ->
+    // UnexpectedReply. Second start_profiling on the SAME client:
+    // start/0 ok, start_profiling -> profiling -> Ok. Confirms an
+    // UnexpectedReply does not poison the connection.
+    let replies = vec![
+        ok_pid_reply(),         // first call: eprof:start/0
+        atom_term("nope"),      // first call: start_profiling -> UnexpectedReply
+        ok_pid_reply(),         // second call: eprof:start/0
+        atom_term("profiling"), // second call: start_profiling -> Ok
+    ];
+    let live = build_live(replies);
+
+    let first = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await;
+    assert!(
+        matches!(first, Err(EprofTokioClientError::UnexpectedReply { .. })),
+        "first call should fail with UnexpectedReply, got {first:?}"
+    );
+
+    let second = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await;
+    assert!(
+        second.is_ok(),
+        "second call on same EprofTokioClient should succeed; got {second:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // eprof:stop_profiling/0 reply paths
 // ---------------------------------------------------------------------------
@@ -320,8 +416,14 @@ async fn analyze_ok_then_reads_parses_file() {
         atom_term("ok"),         // file:delete
     ];
     let live = build_live(replies);
-    let result = live.analyze().await;
-    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let analysis = live.analyze().await.expect("expected Ok(EprofAnalysis)");
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Total,
+        "analyze() must return Total mode"
+    );
+    let (total_calls, _) = analysis.totals();
+    assert_eq!(total_calls, 1, "expected one call in the parsed totals");
 }
 
 #[tokio::test]
@@ -351,15 +453,82 @@ async fn analyze_badrpc_surfaces_as_badrpc() {
 }
 
 #[tokio::test]
-async fn analyze_procs_ok_returns_analysis() {
+async fn analyze_file_read_error_returns_file_read_error() {
+    // analyze: ok -> file:read_file -> {error, enoent}
+    use erly_file::FileError;
     let replies = vec![
-        atom_term("ok"),         // eprof:analyze(procs,...)
-        valid_file_read_reply(), // file:read_file
-        atom_term("ok"),         // file:delete
+        atom_term("ok"),         // eprof:analyze
+        read_file_error_reply(), // file:read_file -> {error, enoent}
     ];
     let live = build_live(replies);
-    let result = live.analyze_procs().await;
-    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::FileRead(FileError::Posix { .. })
+        ),
+        "expected FileRead(Posix), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_invalid_utf8_in_file_returns_file_read_utf8() {
+    // analyze: ok -> file:read_file -> {ok, BadUtf8}
+    let replies = vec![
+        atom_term("ok"),               // eprof:analyze
+        read_file_ok_bad_utf8_reply(), // file:read_file -> {ok, [0xff, 0xfe]}
+    ];
+    let live = build_live(replies);
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::FileReadUtf8),
+        "expected FileReadUtf8 for non-UTF-8 binary, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_malformed_text_returns_decode_error() {
+    // analyze: ok -> file:read_file -> {ok, junk}
+    let bad_text = b"this is not eprof output at all";
+    let bad_reply = Term::Tuple(vec![atom_term("ok"), Term::Binary(bad_text.to_vec())]);
+    let replies = vec![atom_term("ok"), bad_reply];
+    let live = build_live(replies);
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::Decode {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected Decode error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_procs_ok_returns_analysis() {
+    let replies = vec![
+        atom_term("ok"),               // eprof:analyze(procs,...)
+        valid_procs_file_read_reply(), // file:read_file
+        atom_term("ok"),               // file:delete
+    ];
+    let live = build_live(replies);
+    let analysis = live
+        .analyze_procs()
+        .await
+        .expect("expected Ok(EprofAnalysis)");
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Procs,
+        "analyze_procs must return Procs mode"
+    );
+    assert_eq!(
+        analysis.processes().len(),
+        2,
+        "expected two process blocks, got {}",
+        analysis.processes().len()
+    );
 }
 
 #[tokio::test]

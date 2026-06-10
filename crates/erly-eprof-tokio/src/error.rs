@@ -381,4 +381,14 @@ mod tests {
             "expected NodeDown, got {err:?}"
         );
     }
+
+    #[test]
+    fn from_drive_error_driver_gone_maps_to_driver_gone() {
+        let err: EprofTokioClientError =
+            DriveError::<MockAsyncError>::DriverGone { label: "test" }.into();
+        assert!(
+            matches!(err, EprofTokioClientError::DriverGone { call: "test" }),
+            "expected DriverGone, got {err:?}"
+        );
+    }
 }
