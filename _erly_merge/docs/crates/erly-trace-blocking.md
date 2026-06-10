@@ -312,7 +312,7 @@ pub enum ProcessSelector {
     Pids(Vec<Pid>),
 }
 
-#[derive(Clone, Copy, Default)]
+// ProcessFlags is a small Copy struct of trace flags; standard derives apply.
 pub struct ProcessFlags {
     pub call: bool,
     pub send: bool,
@@ -323,7 +323,7 @@ pub struct ProcessFlags {
     pub timestamp: bool,
 }
 
-#[derive(Clone, Copy)]
+// Limits is a small Copy struct of session bounds; standard derives apply.
 pub struct Limits {
     /// Maximum number of trace events before auto-stop.
     /// `None` is unbounded; not recommended.
