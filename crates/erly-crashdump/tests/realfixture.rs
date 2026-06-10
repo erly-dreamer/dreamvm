@@ -434,3 +434,57 @@ fn distribution_dump_local_node() {
         "testnode@localhost"
     );
 }
+
+#[test]
+fn parse_persistent_terms_returns_cached_after_load_all_terms() {
+    let bytes = read_fixture("minimal.dump");
+    let mut cd = from_bytes(&bytes).expect("minimal.dump should parse");
+
+    // load_all_terms populates the cache.
+    cd.load_all_terms();
+    assert!(
+        !cd.persistent_terms.is_empty(),
+        "load_all_terms should populate persistent_terms"
+    );
+
+    // parse_persistent_terms should return the same result as the cache.
+    let first_call = cd.parse_persistent_terms();
+    let second_call = cd.parse_persistent_terms();
+    assert_eq!(
+        first_call, second_call,
+        "parse_persistent_terms should return consistent results"
+    );
+    assert_eq!(
+        first_call, cd.persistent_terms,
+        "parse_persistent_terms should return the cached value after load_all_terms"
+    );
+}
+
+#[test]
+fn parse_literals_returns_cached_after_load_all_terms() {
+    let bytes = read_fixture("minimal.dump");
+    let mut cd = from_bytes(&bytes).expect("minimal.dump should parse");
+
+    // load_all_terms populates the cache.
+    cd.load_all_terms();
+    assert!(
+        cd.literals.is_some(),
+        "load_all_terms should populate literals"
+    );
+
+    // parse_literals should return the same result as the cache.
+    let first_call = cd.parse_literals();
+    let second_call = cd.parse_literals();
+    assert_eq!(
+        first_call.is_some(),
+        second_call.is_some(),
+        "parse_literals should return consistent results"
+    );
+    // The cached literal area and the on-demand parse should have the same entry count.
+    let cached_len = cd.literals.as_ref().unwrap().entries.len();
+    let parsed_len = first_call.unwrap().entries.len();
+    assert_eq!(
+        cached_len, parsed_len,
+        "parse_literals should return the cached value after load_all_terms"
+    );
+}

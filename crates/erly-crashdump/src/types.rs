@@ -341,8 +341,12 @@ impl<'a> CrashDump<'a> {
     /// Decode the persistent-terms section on demand.
     ///
     /// Returns an empty vec when no `=persistent_terms` section is
-    /// present.
+    /// present. If [`CrashDump::load_all_terms`] has been called, returns
+    /// a clone of the cached result without re-parsing.
     pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry> {
+        if !self.persistent_terms.is_empty() {
+            return self.persistent_terms.clone();
+        }
         crate::parse::persistent_terms::parse_persistent_terms(
             &self.sections.sections,
             self.sections.source,
@@ -351,8 +355,13 @@ impl<'a> CrashDump<'a> {
 
     /// Decode the literals section on demand.
     ///
-    /// Returns `None` when no `=literals` section is present.
+    /// Returns `None` when no `=literals` section is present. If
+    /// [`CrashDump::load_all_terms`] has been called, returns a clone of
+    /// the cached result without re-parsing.
     pub fn parse_literals(&self) -> Option<LiteralArea> {
+        if self.literals.is_some() {
+            return self.literals.clone();
+        }
         crate::parse::proc_heap::parse_literals(&self.sections.sections, self.sections.source)
     }
 
