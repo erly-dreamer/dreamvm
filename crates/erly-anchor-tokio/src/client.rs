@@ -651,3 +651,90 @@ fn is_badrpc_undef(reply: &Term) -> bool {
     }
     matches!(&inner[0], Term::Atom(a) if a.as_str() == "undef")
 }
+
+// ---------------------------------------------------------------------------
+// Wire-encoding tests for `encode_action`
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod encode_action_tests {
+    //! One test per `CleanupAction` variant. The sans-io codec in
+    //! `erly-anchor::encoding` is the canonical implementation; this test
+    //! mod proves the local `encode_action` in this crate produces an
+    //! equivalent `Term` shape so the tokio install path emits the same
+    //! wire format as the blocking sibling. Mirrors
+    //! `crates/erly-anchor/src/encoding.rs` tests.
+    use super::*;
+
+    #[test]
+    fn encode_uncover_module() {
+        let action = CleanupAction::UncoverModule(Atom::known("my_module"));
+        let term = encode_action(action);
+        match term {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("uncover")));
+                assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_module")));
+            }
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_stop_tracer() {
+        let action = CleanupAction::StopTracer;
+        let term = encode_action(action);
+        assert!(matches!(&term, Term::Atom(a) if a == &Atom::known("stop_tracer")));
+    }
+
+    #[test]
+    fn encode_unregister_name() {
+        let action = CleanupAction::UnregisterName(Atom::known("my_server"));
+        let term = encode_action(action);
+        match term {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("unregister_name")));
+                assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_server")));
+            }
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_delete_ets_table() {
+        let action = CleanupAction::DeleteEtsTable(Atom::known("my_table"));
+        let term = encode_action(action);
+        match term {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("delete_ets")));
+                assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_table")));
+            }
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_apply() {
+        let action = CleanupAction::Apply {
+            module: Atom::known("mymod"),
+            function: Atom::known("myfun"),
+            args: vec![Term::SmallInteger(42)],
+        };
+        let term = encode_action(action);
+        match term {
+            Term::Tuple(elems) if elems.len() == 4 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("apply")));
+                assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("mymod")));
+                assert!(matches!(&elems[2], Term::Atom(a) if a == &Atom::known("myfun")));
+                match &elems[3] {
+                    Term::List { elements, tail } => {
+                        assert_eq!(elements.len(), 1);
+                        assert!(matches!(elements[0], Term::SmallInteger(42)));
+                        assert!(matches!(**tail, Term::Nil));
+                    }
+                    other => panic!("expected args list, got {other:?}"),
+                }
+            }
+            other => panic!("expected 4-tuple, got {other:?}"),
+        }
+    }
+}
