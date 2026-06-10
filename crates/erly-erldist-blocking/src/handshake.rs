@@ -471,7 +471,7 @@ pub(crate) fn run_acceptor_handshake_inner(
             )
         }
         AcceptDecision::Refuse => {
-            let status_frame = encode_status_frame(b"nok");
+            let status_frame = encode_status_frame(b"nok").expect("static status 'nok' fits u16");
             let status_write_error = stream.write_all(&status_frame).err();
             Err(DistBlockingError::AcceptRefused {
                 peer: peer_name_parsed,
@@ -480,7 +480,7 @@ pub(crate) fn run_acceptor_handshake_inner(
             })
         }
         AcceptDecision::NotAllowed => {
-            let status_frame = encode_status_frame(b"not_allowed");
+            let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
             let status_write_error = stream.write_all(&status_frame).err();
             Err(DistBlockingError::AcceptRefused {
                 peer: peer_name_parsed,
@@ -1038,8 +1038,9 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
     }
 
-    // Send custom status.
-    let status_frame = encode_status_frame(status_bytes);
+    // Send custom status. `status_bytes` is always a small static literal
+    // (`b"ok_simultaneous"`); the propagated `?` is defensive.
+    let status_frame = encode_status_frame(status_bytes)?;
     stream.write_all(&status_frame).map_err(|e| {
         if is_timeout_error(&e) {
             DistBlockingError::Timeout {
@@ -1076,7 +1077,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // BEFORE send_challenge on the acceptor side (dist.h:80-98 defines the set).
     let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
     if missing_mandatory != 0 {
-        let status_frame = encode_status_frame(b"not_allowed");
+        let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
         stream.write_all(&status_frame).ok();
         return Err(DistBlockingError::MissingMandatoryFlags {
             missing: DFlags::from_bits(missing_mandatory),
@@ -1102,7 +1103,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         challenge,
         local.creation(),
         &local_name,
-    );
+    )?;
     stream.write_all(&challenge_frame).map_err(|e| {
         if is_timeout_error(&e) {
             DistBlockingError::Timeout {
@@ -1254,18 +1255,18 @@ pub(crate) fn handle_dynamic_peer_name(
     host: String,
 ) -> Result<(), DistBlockingError> {
     let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
-        let status_frame = encode_status_frame(b"not_allowed");
+        let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
         stream.write_all(&status_frame).ok();
         return Err(DistBlockingError::PeerStatusNotAllowed);
     };
     let Some((name, creation)) = assigner(&host) else {
-        let status_frame = encode_status_frame(b"not_allowed");
+        let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
         stream.write_all(&status_frame).ok();
         return Err(DistBlockingError::PeerStatusNotAllowed);
     };
     let decision = accept_predicate(&name);
     if !matches!(decision, AcceptDecision::Accept) {
-        let status_frame = encode_status_frame(b"not_allowed");
+        let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
         let status_write_error = stream.write_all(&status_frame).err();
         return Err(DistBlockingError::AcceptRefused {
             peer: Some(name),

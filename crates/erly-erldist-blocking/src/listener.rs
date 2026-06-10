@@ -246,7 +246,8 @@ impl DistListener {
                 )
             }
             AcceptDecision::Refuse => {
-                let status_frame = encode_status_frame(b"nok");
+                let status_frame =
+                    encode_status_frame(b"nok").expect("static status 'nok' fits u16");
                 let status_write_error = stream.write_all(&status_frame).err();
                 Err(DistBlockingError::AcceptRefused {
                     peer: peer_name_parsed,
@@ -255,7 +256,8 @@ impl DistListener {
                 })
             }
             AcceptDecision::NotAllowed => {
-                let status_frame = encode_status_frame(b"not_allowed");
+                let status_frame =
+                    encode_status_frame(b"not_allowed").expect("static status fits u16");
                 let status_write_error = stream.write_all(&status_frame).err();
                 Err(DistBlockingError::AcceptRefused {
                     peer: peer_name_parsed,

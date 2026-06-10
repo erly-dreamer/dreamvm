@@ -41,26 +41,55 @@ pub fn is_timeout_error(e: &io::Error) -> bool {
     )
 }
 
+/// Maximum body length for a dist handshake frame: the wire-level length
+/// prefix is a single big-endian `u16`, so any body that does not fit in
+/// `u16::MAX` cannot be encoded.
+pub(crate) const HANDSHAKE_FRAME_BODY_MAX: usize = u16::MAX as usize;
+
 /// Encode a dist-handshake status frame: `[len:2][b's'][status_bytes]`.
-pub(crate) fn encode_status_frame(status: &[u8]) -> Vec<u8> {
+///
+/// Returns `HandshakeFrameTooLarge` if `1 + status.len()` would not fit in
+/// the wire's `u16` length prefix. All in-tree callers pass static byte
+/// strings well under the cap (`b"nok"`, `b"not_allowed"`,
+/// `b"ok_simultaneous"`), so the check is defensive against
+/// adapter-boundary misuse rather than reachable from a user payload.
+pub(crate) fn encode_status_frame(status: &[u8]) -> Result<Vec<u8>, DistBlockingError> {
     let body_len = 1 + status.len();
+    if body_len > HANDSHAKE_FRAME_BODY_MAX {
+        return Err(DistBlockingError::HandshakeFrameTooLarge {
+            len: body_len,
+            max: HANDSHAKE_FRAME_BODY_MAX,
+        });
+    }
     let mut buf = Vec::with_capacity(2 + body_len);
     buf.extend_from_slice(&(body_len as u16).to_be_bytes());
     buf.push(b's');
     buf.extend_from_slice(status);
-    buf
+    Ok(buf)
 }
 
 /// Encode a dist `send_challenge` frame (tag `'N'`).
+///
+/// Returns `HandshakeFrameTooLarge` if the encoded body would not fit in the
+/// wire's `u16` length prefix. The `name_len` sub-field is itself a `u16`,
+/// so any name longer than `u16::MAX` is also rejected up-front.
+/// `NodeName::parse` (erly-symbols) caps names at 255 codepoints (well
+/// within `u16`); the check is defensive against the symbol-cap drifting.
 pub(crate) fn build_send_challenge_frame(
     flags: u64,
     challenge: u32,
     creation: u32,
     name: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, DistBlockingError> {
     let name_bytes = name.as_bytes();
-    let name_len = name_bytes.len() as u16;
     let body_len = 1 + 8 + 4 + 4 + 2 + name_bytes.len();
+    if name_bytes.len() > u16::MAX as usize || body_len > HANDSHAKE_FRAME_BODY_MAX {
+        return Err(DistBlockingError::HandshakeFrameTooLarge {
+            len: body_len,
+            max: HANDSHAKE_FRAME_BODY_MAX,
+        });
+    }
+    let name_len = name_bytes.len() as u16;
     let mut buf = Vec::with_capacity(2 + body_len);
     buf.extend_from_slice(&(body_len as u16).to_be_bytes());
     buf.push(b'N');
@@ -69,10 +98,14 @@ pub(crate) fn build_send_challenge_frame(
     buf.extend_from_slice(&creation.to_be_bytes());
     buf.extend_from_slice(&name_len.to_be_bytes());
     buf.extend_from_slice(name_bytes);
-    buf
+    Ok(buf)
 }
 
 /// Encode a dist `challenge_ack` frame (tag `'a'`).
+///
+/// The body is always `1 + 16 = 17` bytes -- well within the `u16` cap --
+/// so no overflow check is needed. Kept as a `Vec` return for symmetry
+/// with the sibling builders.
 pub(crate) fn build_challenge_ack_frame(digest: &[u8; 16]) -> Vec<u8> {
     let body_len = 1 + 16;
     let mut buf = Vec::with_capacity(2 + body_len);
@@ -131,4 +164,55 @@ pub(crate) fn compute_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     }
     h.update(challenge.to_string().as_bytes());
     h.finalize().into()
+}
+
+#[cfg(test)]
+mod frame_cap_tests {
+    use super::*;
+
+    #[test]
+    fn encode_status_frame_rejects_body_exceeding_u16_cap() {
+        // body_len = 1 + status.len(); cap is u16::MAX. A status of
+        // u16::MAX bytes makes body_len = u16::MAX + 1, which overflows.
+        let oversize = vec![0u8; u16::MAX as usize];
+        match encode_status_frame(&oversize) {
+            Err(DistBlockingError::HandshakeFrameTooLarge { len, max }) => {
+                assert_eq!(len, u16::MAX as usize + 1);
+                assert_eq!(max, HANDSHAKE_FRAME_BODY_MAX);
+            }
+            other => panic!("expected HandshakeFrameTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_status_frame_accepts_max_body() {
+        // Largest body the wire allows: u16::MAX bytes total =>
+        // status.len() = u16::MAX - 1.
+        let just_under = vec![0u8; u16::MAX as usize - 1];
+        let frame = encode_status_frame(&just_under).expect("at cap");
+        assert_eq!(frame.len(), 2 + u16::MAX as usize);
+    }
+
+    #[test]
+    fn build_send_challenge_frame_rejects_oversized_name() {
+        // A name with u16::MAX bytes pushes body_len past the cap because of
+        // the 19-byte header (`'N' + 8 flags + 4 challenge + 4 creation + 2
+        // name_len`).
+        let huge_name = "x".repeat(u16::MAX as usize);
+        match build_send_challenge_frame(0, 0, 0, &huge_name) {
+            Err(DistBlockingError::HandshakeFrameTooLarge { len, max }) => {
+                assert!(len > max, "len {len} must exceed max {max}");
+            }
+            other => panic!("expected HandshakeFrameTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_send_challenge_frame_accepts_realistic_name() {
+        // NodeName cap is 255 codepoints (`erly-symbols` node_name.rs).
+        let name = "node@".to_owned() + &"h".repeat(250);
+        let frame = build_send_challenge_frame(0, 0, 0, &name).expect("under cap");
+        // 2-byte length prefix + 19-byte header + name bytes.
+        assert_eq!(frame.len(), 2 + 19 + name.len());
+    }
 }
