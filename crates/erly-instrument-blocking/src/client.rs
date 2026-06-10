@@ -76,13 +76,16 @@ impl<A: Adapter> InstrumentClient<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `InstrumentClient` drop --
-    /// the wrapper holds no resources of its own, so this is a marker
-    /// for call-site clarity, not a structured-shutdown handle. Unlike
-    /// `erly-erldist-blocking::DistConnection::close`, this method
-    /// does not surface adapter-level teardown errors; if a caller
-    /// needs them, drop the wrapper, recover the adapter (out of scope
-    /// for v0.1; see Open Questions), and call its own close.
+    /// Consume the client and run the inner blocking client's `close`.
+    ///
+    /// The wrapper holds no resources of its own; calling `close` is
+    /// equivalent to letting the client drop. The method exists as a
+    /// call-site marker (it consumes `self`, so the lifetime of the
+    /// client is visibly ended at the call site) rather than a
+    /// structured-shutdown handle. Unlike
+    /// `erly-erldist-blocking::DistConnection::close`, this method does
+    /// not surface adapter-level teardown errors -- the underlying
+    /// adapter is dropped as part of `self`.
     pub fn close(self) {
         self.0.close();
     }
