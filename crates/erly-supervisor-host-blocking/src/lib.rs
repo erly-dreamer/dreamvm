@@ -314,10 +314,24 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
 
     /// Add a child to the supervisor and start it immediately.
     ///
-    /// Returns `Ok(Some(pid))` when the child started successfully, or
-    /// `Ok(None)` when the start function returned
-    /// [`StartOutcome::Ignored`] and the child spec was retained (or dropped
-    /// if the child is `Temporary`).
+    /// # Returns
+    ///
+    /// - `Ok(Some(pid))` when the child started successfully.
+    /// - `Ok(None)` when the start function returned
+    ///   [`StartOutcome::Ignored`] and the child spec was retained (or dropped
+    ///   if the child is `Temporary`).
+    /// - `Err(_)` for one of:
+    ///   - spec validation failure (duplicate id, `SimpleOneForOne` rejected,
+    ///     significant/auto_shutdown misuse, etc.; see core's
+    ///     `validate_for_start`);
+    ///   - the user's start closure errored (surfaced as
+    ///     [`SupervisorHostError::ChildStartFailed`] with the typed source
+    ///     preserved);
+    ///   - `register_started_child` failure on a foreign substrate whose
+    ///     `monitor` is fallible (the shipped `erly-node-blocking` `Node` is
+    ///     infallible here);
+    ///   - a deferred-start drained off the back of this call errored (group
+    ///     restart, queued retry).
     ///
     /// On a `register_started_child` failure the bridge calls
     /// `substrate.terminate_local(&pid)` to tear down the just-spawned pid;
@@ -587,8 +601,15 @@ fn invoke_starter<S: NodeSubstrate>(
 const DRIVE_SLICE: Duration = Duration::from_millis(50);
 
 impl SupervisorHost<Node> {
-    /// Synchronously terminate a child by id, returning once the child is dead
-    /// and its entry removed.
+    /// Synchronously terminate a child by id.
+    ///
+    /// On `Ok(())`, the child is dead and its entry has been removed (or
+    /// retained per `RestartType`, mirroring OTP). On `Err`, see the
+    /// `SupervisorHostError` variants for partial state: in particular,
+    /// `SupervisorTerminated` means the supervisor's own mailbox died
+    /// mid-shutdown, in which case the in-flight termination is drained but
+    /// the child entry may remain in [`which_children`](Self::which_children)
+    /// for inspection.
     pub fn terminate_child(
         &mut self,
         node: &mut Node,
