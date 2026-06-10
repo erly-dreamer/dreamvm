@@ -75,9 +75,10 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 #### `ChildSpec` -- the user-facing async spec
 
 - `id: Atom`
-- `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, _>> + Send + Sync + 'static>`.
+- `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, SupervisorHostError>> + Send + Sync + 'static>`.
   The closure receives `&Node` (immutable; `Node` is `Arc`-backed in the tokio
-  runtime) and must allocate and subscribe a local pid.
+  runtime) and must either allocate and subscribe a local pid (returning
+  `StartOutcome::Started`) or return `StartOutcome::Ignored`.
 - `restart_type: RestartType`, `shutdown: Shutdown`, `child_type: ChildType`,
   `modules: Modules`, `significant: bool` -- re-exported from
   `erly-supervisor-host-core`. Same semantics as the blocking sibling.
@@ -167,38 +168,12 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 
 ### Drive-loop sketch
 
-```ignore
-use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown, RestartType, Modules};
-use std::sync::Arc;
-
-let node = Node::new(config)?;
-let mut sup = SupervisorHost::with_node(
-    &node, RestartStrategy::OneForOne, 5, 5,
-).await?;
-
-sup.start_child(&node, ChildSpec {
-    id: atom("worker"),
-    start_fn: Arc::new(|node| Box::pin(async move {
-        let (pid, _mb) = node.spawn_local(opts).await;
-        Ok(pid)
-    })),
-    restart_type: RestartType::Permanent,
-    shutdown: Shutdown::Timeout(5_000),
-    child_type: ChildType::Worker,
-    modules: Modules::Dynamic,
-    significant: false,
-}).await?;
-
-loop {
-    match sup.mailbox().recv().await {
-        Some(ev) => sup.handle_mailbox_event(ev, &node).await?,
-        None => break,
-    }
-    if sup.has_pending_retries() {
-        sup.drive_retries(&node).await?;
-    }
-}
-```
+See the `lib.rs` crate-level doc comment for the complete pattern, including
+the `Node::pending_events_notified` arm-before-drain idiom, the `select!`
+wake on mailbox events and peer lifecycle `NodeEvent`s, and the
+`has_pending_retries` / `drive_retries` tail. The source sketch uses the
+correct `recv()` return shape (`Ok(ev)` / `Err(_closed)`) and includes the
+peer-event drain via `handle_node_event`.
 
 ### Out of scope
 

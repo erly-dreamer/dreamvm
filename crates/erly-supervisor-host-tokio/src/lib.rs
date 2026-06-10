@@ -341,7 +341,6 @@ impl SupervisorHost {
     /// a global channel). Best-effort cleanup. Reachable only for foreign
     /// substrates whose `monitor` can fail; the shipped `erly-node-tokio`
     /// `Node` is infallible here.
-    /// Add a child to the supervisor and start it immediately.
     ///
     /// Returns `Ok(Some(pid))` when the child started successfully, or
     /// `Ok(None)` when the start function returned
@@ -406,8 +405,6 @@ impl SupervisorHost {
     /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
     /// this supervisor was constructed via [`Self::with_node`] (not
     /// `with_node_dynamic`), because no shared spec is stored.
-    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
-    /// supervisor.
     ///
     /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
     /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --

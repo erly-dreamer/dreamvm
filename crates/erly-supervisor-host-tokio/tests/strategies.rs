@@ -494,6 +494,87 @@ async fn terminate_child_completes_synchronously_via_drive_pending() {
     );
 }
 
+/// `drive_pending` with `Shutdown::BrutalKill`: the child is killed without
+/// waiting for a graceful exit signal, and `terminate_child` returns after
+/// the DOWN arrives.
+#[tokio::test]
+async fn terminate_child_with_brutal_kill_completes_synchronously_via_drive_pending() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    sup.start_child(
+        &node,
+        ChildSpec {
+            id: Atom::known("bk"),
+            start_fn: simple_start_fn(),
+            restart_type: RestartType::Permanent,
+            shutdown: Shutdown::BrutalKill,
+            child_type: ChildType::Worker,
+            modules: Modules::Dynamic,
+            significant: false,
+        },
+    )
+    .await
+    .expect("start");
+    let _ = sup.take_events();
+
+    sup.terminate_child(&node, &Atom::known("bk"))
+        .await
+        .expect("BrutalKill terminate completes");
+
+    assert!(!sup.has_pending_termination(), "termination complete");
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1, "permanent spec retained");
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "killed permanent child appears as NotRunning"
+    );
+}
+
+/// `drive_pending` with `Shutdown::Infinity`: the child exits cleanly when it
+/// receives the shutdown signal (non-trapping process dies on shutdown exit
+/// signal), and `terminate_child` returns after the DOWN arrives without
+/// any timeout escalation.
+#[tokio::test]
+async fn terminate_child_with_infinity_shutdown_completes_synchronously_via_drive_pending() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    sup.start_child(
+        &node,
+        ChildSpec {
+            id: Atom::known("inf"),
+            start_fn: simple_start_fn(),
+            restart_type: RestartType::Permanent,
+            shutdown: Shutdown::Infinity,
+            child_type: ChildType::Worker,
+            modules: Modules::Dynamic,
+            significant: false,
+        },
+    )
+    .await
+    .expect("start");
+    let _ = sup.take_events();
+
+    sup.terminate_child(&node, &Atom::known("inf"))
+        .await
+        .expect("Infinity terminate completes");
+
+    assert!(!sup.has_pending_termination(), "termination complete");
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1, "permanent spec retained");
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "terminated permanent child appears as NotRunning"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AutoShutdown (significant children)
 // ---------------------------------------------------------------------------
@@ -606,10 +687,12 @@ async fn start_failure_defers_retry_via_drive_retries() {
 
     // Now register a successful child, then induce a runtime restart
     // failure to exercise the deferred-retry path: use a starter that
-    // succeeds once then fails forever.
+    // succeeds on the 1st call (initial start), fails on the 2nd call
+    // (first restart attempt), then succeeds on the 3rd call
+    // (drive_retries).
     let attempts = Arc::new(Mutex::new(0u32));
     let a2 = Arc::clone(&attempts);
-    let one_shot: StartFn = Arc::new(move |node: &Node| {
+    let two_shot: StartFn = Arc::new(move |node: &Node| {
         let a2 = Arc::clone(&a2);
         Box::pin(async move {
             let n = {
@@ -617,7 +700,13 @@ async fn start_failure_defers_retry_via_drive_retries() {
                 *g += 1;
                 *g
             };
-            if n == 1 {
+            if n == 2 {
+                // Second invocation: the first restart attempt fails.
+                Err(SupervisorHostError::InvalidChildSpec {
+                    reason: "test-only failure on first restart",
+                })
+            } else {
+                // Calls 1 and 3+: succeed.
                 let (pid, _mb) = node
                     .spawn_local(erly_node_tokio::MailboxOptions {
                         policy: MailboxOverflowPolicy::Unbounded,
@@ -625,15 +714,11 @@ async fn start_failure_defers_retry_via_drive_retries() {
                     })
                     .await;
                 Ok(StartOutcome::Started(pid))
-            } else {
-                Err(SupervisorHostError::InvalidChildSpec {
-                    reason: "test-only failure on restart",
-                })
             }
         })
     });
     let pid = sup
-        .start_child(&node, child_spec("retry", one_shot, RestartType::Permanent))
+        .start_child(&node, child_spec("retry", two_shot, RestartType::Permanent))
         .await
         .expect("initial start succeeds")
         .expect("started");
@@ -647,7 +732,32 @@ async fn start_failure_defers_retry_via_drive_retries() {
         .expect("handle");
     assert!(sup.has_pending_retries(), "child is restarting");
     let which = sup.which_children();
-    assert!(matches!(which[0].status, ChildStatus::Restarting));
+    assert!(
+        matches!(which[0].status, ChildStatus::Restarting),
+        "child must be Restarting before drive_retries; got {:?}",
+        which[0].status
+    );
+
+    // drive_retries calls the starter a third time (n=3), which succeeds.
+    // The child must be Running with a fresh pid afterward.
+    sup.drive_retries(&node)
+        .await
+        .expect("drive_retries succeeds on second attempt");
+    assert!(
+        !sup.has_pending_retries(),
+        "no pending retries after successful drive_retries"
+    );
+    let which_after = sup.which_children();
+    assert_eq!(which_after.len(), 1, "child still registered");
+    assert!(
+        matches!(which_after[0].status, ChildStatus::Running(_)),
+        "child is Running after successful drive_retries; got {:?}",
+        which_after[0].status
+    );
+    assert!(
+        which_after[0].pid().is_some(),
+        "child has a pid after successful drive_retries"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -729,4 +839,93 @@ async fn simple_one_for_one_terminate_child_by_id_rejected() {
         result,
         Err(SupervisorHostError::SimpleOneForOneTerminateByPid)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// StartOutcome::Ignored
+// ---------------------------------------------------------------------------
+
+/// When the start closure returns `StartOutcome::Ignored` for a named
+/// non-temporary child, `start_child` returns `Ok(None)` and the child spec
+/// is retained with `ChildStatus::NotRunning`.
+///
+/// OTP `handle_start_child` (`supervisor.erl:1395`): `{ok, undefined}` for a
+/// non-temporary child -> `save_child(Child#child{pid=undefined}, State)`.
+#[tokio::test]
+async fn start_child_ignored_outcome_registers_via_register_ignored_child() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+
+    let ignored_start_fn: StartFn =
+        Arc::new(|_node: &Node| Box::pin(async move { Ok(StartOutcome::Ignored) }));
+
+    let result = sup
+        .start_child(
+            &node,
+            ChildSpec {
+                id: Atom::known("ignorable"),
+                start_fn: ignored_start_fn,
+                restart_type: RestartType::Permanent,
+                shutdown: Shutdown::Timeout(5_000),
+                child_type: ChildType::Worker,
+                modules: Modules::Dynamic,
+                significant: false,
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(result, Ok(None)),
+        "Ignored start outcome must produce Ok(None); got {result:?}"
+    );
+
+    // Spec retained with pid=None.
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1, "spec retained for non-temporary child");
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "ignored non-temporary child appears as NotRunning"
+    );
+    assert_eq!(which[0].id, Atom::known("ignorable"));
+}
+
+/// When the start closure returns `StartOutcome::Ignored` for a dynamic
+/// child under `SimpleOneForOne`, `start_dynamic_child` returns `Ok(None)`
+/// and the child is NOT tracked.
+///
+/// OTP `simple_one_for_one` + `{ok, undefined}` (`supervisor.erl:1079-1080`):
+/// the entry is discarded (not added to the children list).
+#[tokio::test]
+async fn start_dynamic_child_ignored_outcome_returns_ok_none() {
+    let node = test_node();
+    let ignored_start_fn: StartFn =
+        Arc::new(|_node: &Node| Box::pin(async move { Ok(StartOutcome::Ignored) }));
+    let shared = ChildSpec {
+        id: Atom::known("dyn"),
+        start_fn: ignored_start_fn,
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(5_000),
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    let mut sup = SupervisorHost::with_node_dynamic(&node, 5, 60, shared)
+        .await
+        .expect("with_node_dynamic");
+
+    let result = sup.start_dynamic_child(&node).await;
+    assert!(
+        matches!(result, Ok(None)),
+        "Ignored dynamic start outcome must produce Ok(None); got {result:?}"
+    );
+
+    // No child entry must have been recorded.
+    assert_eq!(
+        sup.which_children().len(),
+        0,
+        "Ignored dynamic child must not appear in which_children"
+    );
 }
