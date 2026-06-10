@@ -39,6 +39,8 @@ mod types;
 
 pub use types::{DocSection, DocSections, EdocTag, TagName};
 
+use scanner::is_tag_name_initial;
+
 /// Extract EDoc comment blocks from Erlang source text.
 ///
 /// Walks `source` line by line, identifies `%%`-prefixed comment blocks, and
@@ -72,12 +74,33 @@ pub fn extract_docs(source: &str) -> DocSections {
 
 /// Cheap format-detection probe per ADR 0018.
 ///
-/// Returns `true` when `source` contains at least one EDoc comment block with
-/// a recognised tag -- i.e. when [`extract_docs`] would return a non-empty
-/// [`DocSections`].
+/// Structural prefilter: walks `source` line by line, looking for a `%`
+/// comment whose content (after stripping the leading `%` run and any
+/// adjacent whitespace) opens with either `TODO:` or `@` followed by a
+/// valid tag-name initial character. Returns `true` on the first hit.
 ///
-/// Suitable for use as a fast pre-filter: run `probe` before committing to a
-/// full `extract_docs` call when scanning many files for EDoc content.
+/// Does not allocate, does not invoke the full scanner, and stops at the
+/// first plausible tag marker. False positives are possible (e.g. an `@`
+/// inside a non-doc comment); a true match requires [`extract_docs`].
+///
+/// Suitable as a fast pre-filter for callers scanning many files for EDoc
+/// content.
 pub fn probe(source: &str) -> bool {
-    !scanner::extract_docs(source).sections.is_empty()
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('%') {
+            continue;
+        }
+        let after_percents = trimmed.trim_start_matches('%').trim_start();
+        if after_percents.starts_with("TODO:") {
+            return true;
+        }
+        if let Some(rest) = after_percents.strip_prefix('@')
+            && let Some(c) = rest.chars().next()
+            && is_tag_name_initial(c)
+        {
+            return true;
+        }
+    }
+    false
 }

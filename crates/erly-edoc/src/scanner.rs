@@ -298,7 +298,7 @@ fn parse_continuation_tag_marker(s: &str) -> Option<(TagName, &str)> {
 /// - ASCII uppercase: `A`-`Z`
 /// - Underscore: `_`
 /// - Latin-1 high bytes: 0xC0-0xFF excluding 0xD7 and 0xF7
-fn is_tag_name_initial(ch: char) -> bool {
+pub(crate) fn is_tag_name_initial(ch: char) -> bool {
     is_continuation_tag_initial(ch) || ch == '_'
 }
 
