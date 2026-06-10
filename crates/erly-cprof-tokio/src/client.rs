@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_cprof::{CprofAnalysis, parse_term};
+use erly_cprof::{CprofAnalysis, bigint_to_u64, parse_term};
 use erly_cprof_blocking::{
     _internals::{
         duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
@@ -125,8 +125,8 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// Returns the number of matching functions that now have call-count
     /// breakpoints (same semantics as OTP's return value).
     ///
-    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
-    /// `start/2` (line 107), `start/3` (line 122).
+    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 90),
+    /// `start/2` (line 102), `start/3` (line 119).
     pub async fn start(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError> {
         let env = encode_start_call(scope).map_err(CprofTokioClientError::WireEncode)?;
         let label = env.label;
@@ -239,7 +239,33 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
         // must attempt cprof:stop to avoid leaving breakpoints installed.
         let start_env = encode_start_call(scope).map_err(CprofTokioClientError::WireEncode)?;
         let start_label = start_env.label;
-        let start_reply = self.0.run_rpc(start_env).await?;
+        let start_reply = match self.0.run_rpc(start_env).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                // `NodeDown` and `RpcTimeout` mean the start message was
+                // sent (send succeeded) and the remote may have installed
+                // breakpoints before the transport failure. Attempt a
+                // best-effort stop to avoid leaving breakpoints installed
+                // on the remote BEAM.
+                //
+                // `Adapter` and `DriverGone` errors indicate the send itself
+                // failed or the driver exited; the message never reached the
+                // remote, so no breakpoints were installed and no cleanup is
+                // needed.
+                //
+                // OTP: `cprof:start/*` installs breakpoints as soon as the
+                // BIF executes on the remote; they persist until
+                // `cprof:stop/0` or BEAM restart.
+                if matches!(
+                    e,
+                    CprofTokioClientError::NodeDown { .. }
+                        | CprofTokioClientError::RpcTimeout { .. }
+                ) {
+                    let _ = self.0.run_rpc(encode_stop_call()).await;
+                }
+                return Err(e);
+            }
+        };
         if let Err(e) = extract_count(start_reply, start_label) {
             // Best-effort cleanup; preserve the original error.
             let _ = self.0.run_rpc(encode_stop_call()).await;
@@ -312,17 +338,12 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofTokioClien
             })
         }
         Term::BigInt(ref bi) => {
-            if bi.digits.len() > 8 {
-                return Err(CprofTokioClientError::UnexpectedReply {
-                    call,
-                    term: Box::new(reply),
-                });
-            }
-            let mut v: u64 = 0;
-            for (i, &byte) in bi.digits.iter().enumerate() {
-                v |= (byte as u64) << (8 * i);
-            }
-            Ok(v)
+            // Delegate reconstruction to the canonical helper in erly-cprof.
+            // bigint_to_u64 rejects digit lists wider than 8 bytes (overflow).
+            bigint_to_u64(bi, call).map_err(|_| CprofTokioClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            })
         }
         other => Err(CprofTokioClientError::UnexpectedReply {
             call,

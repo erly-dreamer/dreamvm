@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_cprof::{CprofAnalysis, parse_term};
+use erly_cprof::{CprofAnalysis, bigint_to_u64, parse_term};
 use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -346,19 +346,12 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofClientErro
             })
         }
         Term::BigInt(ref bi) => {
-            // Reject digit lists wider than 8 bytes (overflow u64).
-            if bi.digits.len() > 8 {
-                return Err(CprofClientError::UnexpectedReply {
-                    call,
-                    term: Box::new(reply),
-                });
-            }
-            // Little-endian base-256: shift each byte into position.
-            let mut v: u64 = 0;
-            for (i, &byte) in bi.digits.iter().enumerate() {
-                v |= (byte as u64) << (8 * i);
-            }
-            Ok(v)
+            // Delegate reconstruction to the canonical helper in erly-cprof.
+            // bigint_to_u64 rejects digit lists wider than 8 bytes (overflow).
+            bigint_to_u64(bi, call).map_err(|_| CprofClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            })
         }
         other => Err(CprofClientError::UnexpectedReply {
             call,

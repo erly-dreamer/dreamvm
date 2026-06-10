@@ -277,7 +277,13 @@ fn extract_count(term: Term, field: &'static str) -> Result<u64, CprofError> {
 
 /// Convert a non-negative [`BigInt`] to `u64`, or return `InvalidCount`
 /// if the value overflows.
-fn bigint_to_u64(b: &BigInt, field: &'static str) -> Result<u64, CprofError> {
+///
+/// `field` names the slot in the cprof term being decoded (e.g.
+/// `"AllCallCount"`) and is included in the error message.
+///
+/// Also used by `erly-cprof-blocking` and `erly-cprof-tokio` to decode
+/// the integer reply from `cprof:start/*`, `stop/0`, and `restart/0`.
+pub fn bigint_to_u64(b: &BigInt, field: &'static str) -> Result<u64, CprofError> {
     // digits are little-endian base-256. Anything beyond 8 bytes overflows u64.
     if b.digits.len() > 8 {
         return Err(CprofError::InvalidCount {

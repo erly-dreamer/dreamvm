@@ -245,4 +245,50 @@ mod tests {
             "expected NodeDown, got {err:?}"
         );
     }
+
+    #[test]
+    fn from_drive_error_adapter_maps_to_adapter() {
+        let err: CprofTokioClientError =
+            DriveError::Adapter(erly_otp_harness::mock_async::MockAsyncError("adapter fail"))
+                .into();
+        assert!(
+            matches!(err, CprofTokioClientError::Adapter(_)),
+            "expected Adapter, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_driver_gone_maps_to_driver_gone() {
+        let err: CprofTokioClientError =
+            DriveError::<erly_otp_harness::mock_async::MockAsyncError>::DriverGone {
+                label: "cprof:start/0",
+            }
+            .into();
+        assert!(
+            matches!(err, CprofTokioClientError::DriverGone { .. }),
+            "expected DriverGone, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_not_negotiated_displays_message() {
+        let err = CprofTokioClientError::SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rpc encode failed"),
+            "expected 'rpc encode failed' in display, got {msg}"
+        );
+    }
+
+    #[test]
+    fn wire_encode_error_displays_message() {
+        let err = CprofTokioClientError::WireEncode(
+            erly_cprof_blocking::WireEncodeError::ArityOutOfRange { arity: 256 },
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wire encode failed"),
+            "expected 'wire encode failed' in display, got {msg}"
+        );
+    }
 }

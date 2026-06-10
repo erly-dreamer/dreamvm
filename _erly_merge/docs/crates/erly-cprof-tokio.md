@@ -39,8 +39,8 @@ conventions.
 References:
 
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
-  `start/0` (line 72), `start/1` (line 84), `start/2` (line 107),
-  `start/3` (line 122), `stop/0` (line 133), `restart/0` (line 187),
+  `start/0` (line 72), `start/1` (line 90), `start/2` (line 102),
+  `start/3` (line 119), `stop/0` (line 133), `restart/0` (line 187),
   `analyse/0` (line 310), `analyse/1` (line 333), `analyse/2` (line 373).
 
 ## In scope

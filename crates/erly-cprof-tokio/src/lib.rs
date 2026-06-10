@@ -73,3 +73,7 @@ pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofMo
 // Re-export upstream dist / connection types consumers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
+
+// Re-export Term so consumers pattern-matching on BadRpc { reason } or
+// UnexpectedReply { term } variants do not need a direct erly-etf dep.
+pub use erly_etf::Term;
