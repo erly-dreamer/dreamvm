@@ -157,6 +157,8 @@ pub enum ParseErrorKind {
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
     TrailingContent,                // for parse_term only
     InvalidUtf8 { detail: String },
+    AdjacentStringLiterals,         // erl_scan rejects "abc""def" (no whitespace)
+    IllegalCharacter { codepoint: u32 }, // raw char not a valid Unicode scalar
 }
 ```
 
