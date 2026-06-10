@@ -1184,9 +1184,7 @@ impl NodeCore {
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target,
-                        reason: Term::Atom(
-                            Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8"),
-                        ),
+                        reason: Term::Atom(Atom::known("noproc")),
                     };
                     let _ = self.mailbox_manager.enqueue(&from, event, None);
                 }
@@ -1601,7 +1599,7 @@ impl NodeCore {
         // this before calling here; the `client_host` teardown path
         // reaches us directly and would otherwise leak the mapping.
         self.named_processes.unregister_pid(pid);
-        let normal = Term::Atom(Atom::from_utf8(b"normal").expect("normal is valid UTF-8"));
+        let normal = Term::Atom(Atom::known("normal"));
         self.propagate_exit_from_kill(pid, normal);
         for ref_ in self.monitor_registry.refs_for_source_pid(pid) {
             let _ = self.demonitor(pid.clone(), ref_);
@@ -2446,7 +2444,7 @@ impl NodeCore {
                 // `to` = the remote linking pid (from), `reason` = noproc.
                 if self.is_local_pid(&to) && !self.mailbox_manager.is_subscribed(&to) {
                     // `to` is a dead local pid. Send EXIT(noproc) to the linker.
-                    let noproc = Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8");
+                    let noproc = Atom::known("noproc");
                     let exit_msg = DistMessage::Exit {
                         from: to,
                         to: from,
@@ -3157,8 +3155,8 @@ impl NodeCore {
             Atom::from_utf8(self.name.as_str().as_bytes())
                 .expect("NodeName already validated UTF-8"),
         );
-        let ack_atom = Atom::from_utf8(b"init_connect_ack").expect("valid atom");
-        let global_ns_atom = Atom::from_utf8(b"global_name_server").expect("valid atom");
+        let ack_atom = Atom::known("init_connect_ack");
+        let global_ns_atom = Atom::known("global_name_server");
         // Message: bare {init_connect_ack, OurNode, HisTag, MyTag} -- no
         // gen_cast envelope (OTP routes via handle_info).
         let message = Term::Tuple(vec![Term::Atom(ack_atom), our_node, his_tag, my_tag]);
@@ -3181,13 +3179,13 @@ impl NodeCore {
             Atom::from_utf8(self.name.as_str().as_bytes())
                 .expect("NodeName already validated UTF-8"),
         );
-        let gen_cast_atom = Atom::from_utf8(b"$gen_cast").expect("valid atom");
-        let in_sync_atom = Atom::from_utf8(b"in_sync").expect("valid atom");
-        let global_ns_atom = Atom::from_utf8(b"global_name_server").expect("valid atom");
+        let gen_cast_atom = Atom::known("$gen_cast");
+        let in_sync_atom = Atom::known("in_sync");
+        let global_ns_atom = Atom::known("global_name_server");
         let inner = Term::Tuple(vec![
             Term::Atom(in_sync_atom),
             our_node,
-            Term::Atom(Atom::from_utf8(b"true").expect("valid atom")),
+            Term::Atom(Atom::known("true")),
         ]);
         let message = Term::Tuple(vec![Term::Atom(gen_cast_atom), inner]);
         let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
@@ -3317,10 +3315,7 @@ impl NodeCore {
         let target_pid = match &call.args[0] {
             Term::Pid(p) => p.clone(),
             _ => {
-                let _ = self.reply_gen_call(
-                    &env,
-                    Term::Atom(Atom::from_utf8(b"undefined").expect("valid atom")),
-                );
+                let _ = self.reply_gen_call(&env, Term::Atom(Atom::known("undefined")));
                 return;
             }
         };
@@ -3331,7 +3326,7 @@ impl NodeCore {
     }
 
     fn build_process_info_reply(&self, pid: &Pid, item_arg: &Term) -> Term {
-        let undefined = Term::Atom(Atom::from_utf8(b"undefined").expect("valid atom"));
+        let undefined = Term::Atom(Atom::known("undefined"));
 
         // OTP returns `undefined` when the pid does not exist on this node
         // (erl_bif_info.c, `process_info_aux`). Erly's substrate has no
@@ -3422,7 +3417,7 @@ impl NodeCore {
                     .into_iter()
                     .filter_map(|r| {
                         let entry = self.monitor_registry.get(&r)?;
-                        let process_atom = Atom::from_utf8(b"process").expect("valid atom");
+                        let process_atom = Atom::known("process");
                         // OTP returns {process, {RegName, Node}} for named
                         // monitors, where Node is where the name lives
                         // (erl_bif_info.c:1810-1814, erlang.erl:8584). For a
@@ -3479,7 +3474,7 @@ impl NodeCore {
                 Some(u64_to_term(len as u64))
             }
             "status" => {
-                let waiting = Atom::from_utf8(b"waiting").expect("valid atom");
+                let waiting = Atom::known("waiting");
                 Some(Term::Atom(waiting))
             }
             "trap_exit" => {
@@ -3489,9 +3484,9 @@ impl NodeCore {
                     false
                 };
                 let v = if trap {
-                    Atom::from_utf8(b"true").expect("valid atom")
+                    Atom::known("true")
                 } else {
-                    Atom::from_utf8(b"false").expect("valid atom")
+                    Atom::known("false")
                 };
                 Some(Term::Atom(v))
             }
@@ -3502,22 +3497,18 @@ impl NodeCore {
             }
             "parent" => {
                 // Locally-allocated pids: undefined.
-                Some(Term::Atom(
-                    Atom::from_utf8(b"undefined").expect("valid atom"),
-                ))
+                Some(Term::Atom(Atom::known("undefined")))
             }
             "initial_call" => {
                 // For locally-allocated pids: {undefined, undefined, 0}.
-                let undef = Atom::from_utf8(b"undefined").expect("valid atom");
+                let undef = Atom::known("undefined");
                 Some(Term::Tuple(vec![
                     Term::Atom(undef.clone()),
                     Term::Atom(undef),
                     Term::SmallInteger(0),
                 ]))
             }
-            "current_function" => Some(Term::Atom(
-                Atom::from_utf8(b"undefined").expect("valid atom"),
-            )),
+            "current_function" => Some(Term::Atom(Atom::known("undefined"))),
             _ => None,
         }
     }
@@ -3630,7 +3621,7 @@ impl NodeCore {
                 return;
             }
             let kill_reason = if is_kill {
-                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+                Term::Atom(Atom::known("killed"))
             } else {
                 reason
             };
@@ -3680,7 +3671,7 @@ impl NodeCore {
         // Translate `kill` -> `killed` before propagating to monitors and links
         // (erl_proc_sig_queue.c:4767-4768).
         let kill_reason = if is_kill {
-            Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            Term::Atom(Atom::known("killed"))
         } else {
             reason
         };
@@ -3829,7 +3820,7 @@ impl NodeCore {
         // without ever subscribing a mailbox -- scanning subscriptions
         // alone would skip their link cleanup and leak the noconnection
         // exit signal that their cluster-side counterparts expect.
-        let down_reason = Atom::from_utf8(b"noconnection").expect("noconnection is valid UTF-8");
+        let down_reason = Atom::known("noconnection");
         let down_term = Term::Atom(down_reason);
 
         // Collect (local_pid, remote_linked_pid) pairs from the registry
@@ -4262,20 +4253,14 @@ fn undef_badrpc(call: &RpcCall) -> Term {
         Term::Nil,
     ]);
     let undef = Term::Tuple(vec![
-        Term::Atom(Atom::from_utf8(b"undef").expect("valid atom")),
+        Term::Atom(Atom::known("undef")),
         Term::List {
             elements: vec![frame],
             tail: Box::new(Term::Nil),
         },
     ]);
-    let exit = Term::Tuple(vec![
-        Term::Atom(Atom::from_utf8(b"EXIT").expect("valid atom")),
-        undef,
-    ]);
-    Term::Tuple(vec![
-        Term::Atom(Atom::from_utf8(b"badrpc").expect("valid atom")),
-        exit,
-    ])
+    let exit = Term::Tuple(vec![Term::Atom(Atom::known("EXIT")), undef]);
+    Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), exit])
 }
 
 // The system-message decoder functions (try_decode_system_message /

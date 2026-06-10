@@ -58,12 +58,11 @@ mod tests {
     use super::*;
 
     fn atom(s: &str) -> Term {
-        Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+        Term::Atom(Atom::known(s))
     }
 
     fn pid(id: u32) -> Pid {
-        let a = Atom::from_utf8(b"n@h").expect("valid atom");
-        Pid::new(a, id, 0, 1)
+        Pid::new(Atom::known("n@h"), id, 0, 1)
     }
 
     #[test]

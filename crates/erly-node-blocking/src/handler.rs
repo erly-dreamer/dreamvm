@@ -52,7 +52,7 @@ mod tests {
     }
 
     fn dummy_context() -> HandlerContext {
-        let node = Atom::from_utf8(b"test@host").unwrap();
+        let node = Atom::known("test@host");
         let pid = Pid::new(node.clone(), 0, 0, 1);
         HandlerContext::SystemMessage {
             from_pid: pid,

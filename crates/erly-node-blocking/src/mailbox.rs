@@ -432,8 +432,7 @@ mod backpressure_tests {
     }
 
     fn pid(id: u32) -> Pid {
-        let a = Atom::from_utf8(b"n@h").expect("valid atom");
-        Pid::new(a, id, 0, 1)
+        Pid::new(Atom::known("n@h"), id, 0, 1)
     }
 
     fn bp_policy(high_water: usize, low_water: usize) -> MailboxOverflowPolicy {
