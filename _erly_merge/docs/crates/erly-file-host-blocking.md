@@ -52,6 +52,11 @@ covered by `erly-file-host-core`'s round-trip tests (which use
 v0.1 ships:
 
 - **`FileHost` type alias** bound to `erly_node_blocking::Mailbox`.
+- **`FileHost::pid()`** (inherited from `erly-file-host-core`): returns
+  `&Pid` -- the host's registered process identity.
+- **`FileHost::mailbox()`** (inherited from `erly-file-host-core`): returns
+  `&mut Mailbox` -- the blocking mailbox handle drivers call
+  `try_recv` / `recv` on.
 - **`handle_mailbox_event`**: lifts `MailboxEvent` -> `SubstrateEvent` and
   dispatches; ignores non-GenCall events (no reply produced).
 - **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from

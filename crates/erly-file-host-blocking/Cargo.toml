@@ -15,7 +15,6 @@ erly-node-blocking = { path = "../erly-node-blocking" }
 erly-node-substrate = { path = "../erly-node-substrate" }
 
 [dev-dependencies]
-erly-file = { path = "../erly-file" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }

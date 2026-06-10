@@ -1189,9 +1189,7 @@ dependencies = [
  "erly-etf",
  "erly-spec",
  "erly-symbols",
- "serde",
  "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -1486,7 +1484,6 @@ version = "0.0.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
- "erly-file",
  "erly-file-host-core",
  "erly-node-blocking",
  "erly-node-substrate",
