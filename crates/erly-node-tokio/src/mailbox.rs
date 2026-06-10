@@ -197,7 +197,6 @@ impl AsyncMailbox {
 /// The sender half of a mailbox channel, held by `MailboxManager`.
 pub(crate) struct MailboxSlot {
     pub(crate) tx: mpsc::UnboundedSender<MailboxEvent>,
-    #[allow(dead_code)]
     pub(crate) trap_exit: bool,
 }
 
