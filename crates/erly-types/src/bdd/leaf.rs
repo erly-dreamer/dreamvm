@@ -1233,6 +1233,14 @@ fn check_list_kind_with_improper(
         line_node = bdd_and(ctx, line_node, bdd_not(ctx, ctx.positive_atom(n.clone())));
     }
 
+    // Per-recursion-level owned clone of the assumption map. The clone
+    // is O(|assumptions|) per `expand_depth` step (default 8, balanced
+    // 32 -- see `WideningParams::expand_depth`), so the total cost is
+    // O(depth * |assumptions|) on deep improper-list types with large
+    // assumption sets. `ExpandDepthGuard` above bounds `depth`; if a
+    // realistic consumer benchmark shows the clone overhead dominating
+    // here, the readable owned-map shape can be swapped for a
+    // persistent / chained map (tracked in the crate's Deferred list).
     let mut rec_assumptions = assumptions.clone();
     rec_assumptions.insert(line_node, true);
     // Also cut every bare ImproperList node, for recurrences where the

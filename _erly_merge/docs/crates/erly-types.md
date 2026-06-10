@@ -258,6 +258,18 @@ shape cannot.
   cross-implementation check, but `Descr` is not a stable public API and
   wiring it is its own infra task. The lattice laws (property tests) are
   the v0.1 correctness spine; this is a future hardening option.
+- **Persistent / chained assumption-map sharing in
+  `check_list_kind_with_improper`.** The current per-level
+  `HashMap::clone()` is O(|assumptions|) per `expand_depth` step
+  (default 8, balanced 32), so a deeply nested improper-list type with
+  a large in-flight assumption set pays O(depth * |assumptions|) in
+  clone overhead. `ExpandDepthGuard` bounds the depth factor, and the
+  owned-map shape is the readable choice. Trigger: a realistic consumer
+  benchmark showing >X% of total emptiness-check time landing in
+  `check_list_kind_with_improper` from the clone, at which point a
+  persistent / chained assumption map (im-rc style or hand-rolled
+  cons-list) would be the principled replacement. Pre-1.0 the simple
+  owned-map is the right shape.
 
 ## Definition of done for v0.1
 
