@@ -13,11 +13,10 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use erly_rpc::LocalCaller;
 //! use erly_cluster_fanout::FleetSession;
 //!
-//! # fn example<A: erly_erldist::Adapter>(pool: &mut erly_dist_pool_blocking::Pool<A>, local: LocalCaller) {
-//! let mut fleet = FleetSession::new(pool, local);
+//! # fn example<A: erly_erldist::Adapter + Send + 'static>(pool: &mut erly_dist_pool_blocking::Pool<A>) {
+//! let mut fleet = FleetSession::new(pool);
 //! let result = fleet.process_count(Duration::from_secs(5));
 //! for (node, count) in &result.successes {
 //!     println!("{node}: {count} processes");
@@ -26,7 +25,7 @@
 //! ```
 //!
 //! Layer 7 per `crates/xtask/src/main.rs::layer_map`. Blocking, sans-io,
-//! sequential at v0.1.
+//! thread-per-peer parallel execution (ADR 0030).
 //!
 //! See `docs/crates/erly-cluster-fanout.md` for full scope, design notes,
 //! and open questions.

@@ -25,10 +25,6 @@ use erly_dist_pool_blocking::{
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::{Atom, NodeName};
 
-/// Per-call timeout for fan_out in these routing tests.
-/// The closures return immediately, so any non-zero value is fine.
-const TIMEOUT: Duration = Duration::from_secs(5);
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -93,10 +89,9 @@ fn fan_out_all_success() {
     pool.add_peer(n2.clone());
     drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
-    let result = fleet.fan_out::<_, u32>(|_s| Ok(42), TIMEOUT);
+    let result = fleet.fan_out::<_, u32>(|_s| Ok(42));
 
     assert_eq!(result.success_count(), 2, "expected 2 successes");
     assert_eq!(result.failure_count(), 0, "expected 0 failures");
@@ -117,24 +112,20 @@ fn fan_out_one_timeout() {
     pool.add_peer(n2.clone());
     drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
     // Peers are visited in NodeName lexicographic order (fanout_c < fanout_d).
     // First peer succeeds, second returns Timeout.
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter_c = counter.clone();
-    let result = fleet.fan_out::<_, u32>(
-        move |_s| {
-            let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                Ok(99)
-            } else {
-                Err(SessionError::Timeout)
-            }
-        },
-        TIMEOUT,
-    );
+    let result = fleet.fan_out::<_, u32>(move |_s| {
+        let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            Ok(99)
+        } else {
+            Err(SessionError::Timeout)
+        }
+    });
 
     assert_eq!(result.success_count(), 1);
     assert_eq!(result.failure_count(), 1);
@@ -162,22 +153,18 @@ fn fan_out_one_adapter_error() {
     pool.add_peer(n2.clone());
     drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter_c = counter.clone();
-    let result = fleet.fan_out::<_, u32>(
-        move |_s| {
-            let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                Ok(7)
-            } else {
-                Err(SessionError::Adapter(MockError("broken pipe")))
-            }
-        },
-        TIMEOUT,
-    );
+    let result = fleet.fan_out::<_, u32>(move |_s| {
+        let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            Ok(7)
+        } else {
+            Err(SessionError::Adapter(MockError("broken pipe")))
+        }
+    });
 
     assert_eq!(result.success_count(), 1);
     assert_eq!(result.failure_count(), 1);
@@ -207,22 +194,18 @@ fn fan_out_node_down_maps_to_node_down() {
     pool.add_peer(n2.clone());
     drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter_c = counter.clone();
-    let result = fleet.fan_out::<_, u32>(
-        move |_s| {
-            let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                Ok(11)
-            } else {
-                Err(SessionError::NodeDown { reason: None })
-            }
-        },
-        TIMEOUT,
-    );
+    let result = fleet.fan_out::<_, u32>(move |_s| {
+        let n = counter_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            Ok(11)
+        } else {
+            Err(SessionError::NodeDown { reason: None })
+        }
+    });
 
     assert_eq!(result.success_count(), 1);
     assert_eq!(result.failure_count(), 1);
@@ -267,9 +250,9 @@ fn fan_out_connecting_peer_is_skipped() {
     // Give n_down time to fail and land in Failed state.
     let _ = pool.poll_events(Duration::from_millis(50));
 
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
-    let result = fleet.fan_out::<_, u32>(|_s| Ok(5), TIMEOUT);
+    let result = fleet.fan_out::<_, u32>(|_s| Ok(5));
 
     assert_eq!(result.success_count(), 1);
     assert_eq!(result.failure_count(), 0);
@@ -287,20 +270,19 @@ fn fan_out_connecting_peer_is_skipped() {
 #[test]
 fn fan_out_empty_pool_all_empty() {
     let local = mock_local_caller();
-    let mut pool: Pool<MockAdapter> =
-        Pool::with_connector(PoolConfig::default(), local.clone(), |_| {
-            Err(ConnectError::Underlying("no peers".to_owned()))
-        });
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(PoolConfig::default(), local, |_| {
+        Err(ConnectError::Underlying("no peers".to_owned()))
+    });
 
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
-    let result = fleet.fan_out::<_, u32>(|_s| Ok(0), TIMEOUT);
+    let result = fleet.fan_out::<_, u32>(|_s| Ok(0));
 
     assert_eq!(result.success_count(), 0);
     assert_eq!(result.failure_count(), 0);
     assert!(result.skipped.is_empty());
-    // is_complete is true: no failures, no skipped.
-    assert!(result.is_complete());
+    // is_complete is false: no successes, no failures, no skipped -- empty pool.
+    assert!(!result.is_complete());
 }
 
 /// Verify that `BadRpc` SessionError maps to FleetError::BadRpc.
@@ -312,17 +294,13 @@ fn fan_out_bad_rpc_maps_to_bad_rpc() {
     pool.add_peer(n1.clone());
     drain_until_all_up(&mut pool, std::slice::from_ref(&n1), Duration::from_secs(2));
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
-    let result = fleet.fan_out::<_, u32>(
-        |_s| {
-            Err(SessionError::BadRpc(erly_etf::Term::Atom(
-                erly_symbols::Atom::from_utf8(b"noconnection").expect("valid atom"),
-            )))
-        },
-        TIMEOUT,
-    );
+    let result = fleet.fan_out::<_, u32>(|_s| {
+        Err(SessionError::BadRpc(erly_etf::Term::Atom(
+            erly_symbols::Atom::from_utf8(b"noconnection").expect("valid atom"),
+        )))
+    });
 
     assert_eq!(result.success_count(), 0);
     assert_eq!(result.failure_count(), 1);
@@ -356,13 +334,9 @@ fn fan_out_all_fail_survey_completes() {
         Duration::from_secs(2),
     );
 
-    let local = mock_local_caller();
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let mut fleet = FleetSession::new(&mut pool);
 
-    let result = fleet.fan_out::<_, u32>(
-        |_s| Err(SessionError::Adapter(MockError("all busted"))),
-        TIMEOUT,
-    );
+    let result = fleet.fan_out::<_, u32>(|_s| Err(SessionError::Adapter(MockError("all busted"))));
 
     assert_eq!(result.success_count(), 0);
     assert_eq!(result.failure_count(), 3);
@@ -411,7 +385,8 @@ fn whereis_anywhere_no_peers_all_skipped() {
         }
     }
     // All three peers are Failed -> skipped in fan_out; no closure ran.
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let _ = local;
+    let mut fleet = FleetSession::new(&mut pool);
     let name = Atom::from_utf8(b"my_server").expect("valid atom");
     let result = fleet.whereis_anywhere(name, Duration::from_millis(100));
     assert!(
@@ -453,7 +428,8 @@ fn partition_view_no_peers_all_skipped() {
             break;
         }
     }
-    let mut fleet = FleetSession::new(&mut pool, local);
+    let _ = local;
+    let mut fleet = FleetSession::new(&mut pool);
     let result = fleet.partition_view(Duration::from_millis(100));
     assert!(
         matches!(result, Err(FleetError::NoPeers)),

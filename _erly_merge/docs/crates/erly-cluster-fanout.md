@@ -42,13 +42,11 @@ is the multi-adapter composition that runs cluster's verbs
 against every peer the pool currently knows.
 
 Shape: blocking, generic over `erly_erldist::Adapter`,
-sequential at v0.1. Each `FleetSession` borrows a mutable
-reference to a `erly_dist_pool::Pool` and maintains one
-`erly_rpc::Rpc` per peer it has talked to (the per-peer RPC
-state caches the pending-id machinery across calls). Parallel
-execution lands when benchmarks warrant; the v0.1 sequential
-shape is correctness-first and matches the
-`erly-dist-pool-blocking::fan_out` precedent.
+parallel execution via the ADR 0030 thread-per-peer pool.
+Each `FleetSession` borrows a mutable reference to an
+`erly_dist_pool_blocking::Pool` and fans out closures to each
+peer's dedicated worker thread. Per-peer `Rpc` state is owned
+by the worker thread; the session holds no per-peer cache.
 
 ## Scope
 
@@ -62,20 +60,16 @@ fingerprints), and three result / error types.
 ### Public surface
 
 ```text
-pub struct FleetSession<'a, A: erly_erldist::Adapter> {
-    pool: &'a mut erly_dist_pool::Pool<A>,
-    // Each cached Rpc is tagged with the peer's connection
-    // generation (pool failure_count) so a same-window reconnect
-    // resets stale state before reuse -- see behavioral guarantees.
-    rpcs: HashMap<NodeName, erly_rpc::Rpc /* + generation */>,
+pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
+    pool: &'a mut erly_dist_pool_blocking::Pool<A>,
 }
 
-impl<'a, A: erly_erldist::Adapter> FleetSession<'a, A> {
-    pub fn new(pool: &'a mut erly_dist_pool::Pool<A>, local_caller: erly_rpc::LocalCaller) -> Self;
+impl<'a, A: erly_erldist::Adapter + Send + 'static> FleetSession<'a, A> {
+    pub fn new(pool: &'a mut erly_dist_pool_blocking::Pool<A>) -> Self;
 
     // -- Per-node fan-out primitive --
 
-    pub fn fan_out<F, R>(&mut self, op: F, timeout: Duration) -> FleetResult<R>
+    pub fn fan_out<F, R>(&mut self, op: F) -> FleetResult<R>
     where
         F: Fn(&mut erly_cluster::Session<'_, A>)
             -> Result<R, erly_cluster::SessionError<A::Error>>
@@ -129,7 +123,7 @@ pub enum FleetError {
     BadRpc(erly_etf::Term),
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
     Timeout,
-    NodeDown,
+    NodeDown { reason: Option<erly_dist_pool_blocking::NodeDownReason> },
     NoPeers,
 }
 
@@ -165,12 +159,12 @@ impl PartitionView {
    to the distinct cause. This is the load-bearing property of
    the crate; every verb is built on `fan_out` so the same
    guarantee holds across the public surface.
-2. **Sequential execution at v0.1.** `fan_out` iterates peers
-   in `NodeName` order, one call at a time. The `timeout`
-   argument is passed as the per-peer deadline; `fan_out`
-   enforces it around each closure call. Total wall time is at
-   most `timeout * healthy_peer_count`. Parallel execution is
-   benchmark-earned future work (see Open question 1).
+2. **Parallel execution.** `fan_out` dispatches each peer's
+   closure to its dedicated worker thread; results are collected
+   as they complete. Total wall time is bounded by the slowest
+   peer's closure plus a small dispatch overhead, not by the sum
+   of per-peer times. Per-peer failure isolation: a slow or
+   failing peer does not block others.
 3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
    moment fan-out starts are reported as `skipped`. Peers
    that fail mid-call (timeout, adapter error, decode failure,
@@ -188,41 +182,27 @@ impl PartitionView {
    consumer that wants to capture late-joiners runs a second
    `fan_out` once the first completes; the snapshot semantics
    keep each survey a clean unit of work.
-4. **Per-peer RPC state caching.** Each `FleetSession`
-   maintains one `erly_rpc::Rpc` per peer it has talked to,
-   cached in the `rpcs` field. Subsequent calls to the same
-   peer reuse the same pending-state machinery. The
-   `FleetSession` cleans up per-peer state via
-   `Rpc::on_disconnect` when a peer transitions to a non-`Up`
-   state observed during fan-out.
-
-   The cached `Rpc` is tagged with the peer's connection
-   generation -- the pool's `PeerSnapshot::failure_count`, which
-   increments on every disconnect. A peer that cycles
-   Up->Down->Up entirely between two `fan_out` calls is `Up`
-   again at the post-fan-out cleanup, so the "no longer Up"
-   sweep cannot see the drop; its `failure_count` advanced,
-   though. Before reusing a cached `Rpc`, `fan_out` compares the
-   recorded generation against the current snapshot and, on a
-   mismatch, resets the state machine via `Rpc::on_disconnect`
-   so stale `alias_index` / `spawn_index` / `outbound` / pending
-   entries from the dead connection do not leak into the fresh
-   one. This mirrors OTP's per-connection session reset, where a
-   new distribution connection establishes an independent
-   session.
+4. **Per-peer Rpc state owned by the worker thread.** Per-peer
+   `Rpc` state is owned by the pool's per-peer worker thread
+   (ADR 0030 thread-per-peer model). A peer that reconnects after
+   a Down event gets a fresh `Rpc` on its worker; stale state
+   from the dead connection is dropped automatically. The fleet
+   session holds no per-peer cache.
 
 ### `fan_out`
 
-The primitive every other verb uses. Walks the pool's
-currently-`Up` peers in order; for each one, constructs (or
-reuses) the per-peer `Rpc`, builds a transient
-`erly_cluster::Session` around the pool's adapter for that
-peer, and invokes the closure with that session. The explicit
-`timeout: Duration` argument is the per-peer deadline enforced
-around each closure call. The closure gets the full
-`erly-cluster` typed-verb surface; the crate adds the
-multi-peer dispatch, the per-target outcome bucket, and the
-timeout enforcement around each call.
+The primitive every other verb uses. Dispatches the closure to
+every currently-`Up` peer's worker thread. Each worker thread
+builds a transient `erly_cluster::Session` around its owned
+`Rpc` and adapter, then invokes the closure with that session.
+Per-peer RPC deadlines are enforced inside the closure via the
+`erly_cluster::Session` verbs (e.g.
+`Session::system_info_one(key, timeout)`). The pool-level
+safety ceiling is internal (`POOL_FAN_OUT_CEILING`, 600s) and
+does not need to be threaded through the fleet-session API. The
+closure gets the full `erly-cluster` typed-verb surface; the
+crate adds the multi-peer dispatch and per-target outcome
+buckets.
 
 The closure bound (`Fn + Send + Sync + Clone + 'static`) allows
 `fan_out` to clone the closure for each peer's call without
@@ -396,18 +376,6 @@ crate does.
 
 ### Deferred (with engineering reason)
 
-- **Parallel fan-out execution.** Tool-builder test: a tool
-  surveying hundreds of peers would expect per-peer calls to
-  overlap rather than serialise. Engineering reason: the same
-  as `erly-dist-pool-blocking::fan_out` -- parallel execution requires
-  either thread-per-call (with cancellation, joining, and
-  panic-isolation complexity per call) or a multiplexing
-  event-loop reshape of the pool's `tick` model. Neither is
-  the right v0.1 work without a workload showing it pays.
-  Deferred-with-trigger per ADR 0015: lands when a benchmark
-  demonstrates fan-out latency dominates a measurable
-  workload. The same benchmark that earns parallel fan-out at
-  the pool layer earns it here.
 - **Streaming results.** Tool-builder test: a long-running
   dashboard might want to act on partial results (render the
   first 5 nodes' answers while the 6th is still in flight)
@@ -562,66 +530,55 @@ peers) is out of scope.
   batch-4 audit); the per-verb reply shapes are exercised by
   `erly-cluster`'s tests. The integration test is the live
   differential.
-- **Benchmarks.** Deferred-with-trigger per ADR 0015. Same
-  trigger as the parallel-fan-out deferred entry above.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:
+  a benchmark shows fan-out latency dominates a measurable
+  workload.
 
 ## Performance budget
 
 "Don't be embarrassing." Total wall time for an N-peer fan-out
-is at most `timeout * healthy_peer_count` at v0.1 (sequential).
-Per-peer overhead is dominated by the cluster verb's own work
-plus the underlying adapter round trip; the fan-out layer's
-own work (per-peer outcome bookkeeping, RPC-state cache
-lookups) is microseconds per call.
-
-The sequential shape's trade-off is explicit: for an N-peer
-cluster with M-millisecond per-peer round trips, a fan-out call
-takes ~N*M milliseconds. Parallel execution would reduce this
-to ~max-of-per-peer at the cost of cancellation and
-panic-isolation complexity; benchmark-earned per the deferred
-entry above.
+is bounded by the slowest peer's round trip (parallel dispatch
+via ADR 0030 thread-per-peer pool). Per-peer overhead is
+dominated by the cluster verb's own work plus the underlying
+adapter round trip; the fan-out layer's own work (per-peer
+outcome bookkeeping, worker-thread dispatch) is microseconds
+per call.
 
 ## Runtime stance
 
 Blocking, sans-runtime, generic over `Adapter`. No async, no
 `tokio` / `async-std` / `mio`. No salsa. No logging.
-`FleetSession: !Sync` because it borrows the pool mutably and
-mutates its per-peer `rpcs` map across calls; concurrent
-access from two threads would race the same way concurrent
-`Pool::tick` does. A consumer that wants concurrent surveys
-wraps the pool itself with `Mutex<Pool<A>>` and rebuilds a
-`FleetSession` per access; the typical case (one tool, one
-event loop) needs neither.
+`FleetSession: !Sync` because it borrows the pool mutably;
+concurrent access from two threads would race. A consumer that
+wants concurrent surveys wraps the pool itself with
+`Mutex<Pool<A>>` and rebuilds a `FleetSession` per access; the
+typical case (one tool, one event loop) needs neither.
 
 ## Open questions
 
-1. **Parallel fan-out.** Same trigger as `erly-dist-pool-blocking`'s
-   identical open question: a benchmark shows fan-out latency
-   dominates a measurable workload. The reshape touches every
-   verb on the public surface; not free.
-2. **Streaming results vs collected.** Trigger: a consumer
+1. **Streaming results vs collected.** Trigger: a consumer
    surfaces a need to act on partial results before the
    survey completes (most likely candidate is an
    observability dashboard rendering incrementally).
-3. **Aggregation DSL** (sum across nodes, max, percentile).
+2. **Aggregation DSL** (sum across nodes, max, percentile).
    Consumers iterate `FleetResult::successes` themselves at
    v0.1. Trigger: a recurring aggregation pattern shows up
    across multiple consumer tools.
-4. **`partition_view` peer scope.** v0.1 considers only the
+3. **`partition_view` peer scope.** v0.1 considers only the
    peers currently in `PeerState::Up`; nodes that are
    registered in the pool but not connected do not
    participate in the consensus-set or disagreement
    computation. A consumer wanting a "missing nodes" axis
    (registered-but-unreachable as a third partition shape)
    surfaces the trigger to revisit.
-5. **Per-node caching with TTL.** Every call currently hits
+4. **Per-node caching with TTL.** Every call currently hits
    every peer. A cache-with-TTL helper on `FleetSession`
    would let a dashboard at 1Hz reuse results from a slower
    underlying sweep at 10Hz. Trigger: a consumer surfaces
    the access pattern (most likely candidate is a
    refresh-driven UI). See the matching Deferred entry above
    for engineering reasoning.
-6. **Configurable `HealthFingerprint` axes.** v0.1 ships the
+5. **Configurable `HealthFingerprint` axes.** v0.1 ships the
    fixed three-field shape (`process_count`, `memory_total`,
    `run_queue`). Production tools sometimes want `port_count`,
    `atom_count`, `binary_memory`, `gc_count`, or per-
@@ -633,13 +590,13 @@ event loop) needs neither.
    `FleetSession::fan_out` with a custom closure -- the
    richer axes are not blocked, just not memoised as a named
    verb.
-7. **Per-query peer-set filter (`fan_out_to`).** Useful for
+6. **Per-query peer-set filter (`fan_out_to`).** Useful for
    targeted debugging ("run this only on these three nodes").
    Expressible today via a closure that skips peers outside
    the set; the helper surface is a convenience method.
    Trigger: a consumer asks for it. See the matching
    Deferred entry above.
-8. **Realotp coverage of an actually-healthy multi-peer
+7. **Realotp coverage of an actually-healthy multi-peer
    cluster.** The current `partition_view_detects_isolated_peers`
    realotp test exercises three isolated OTP peers behind one
    client: each peer's `erlang:nodes()` lists only the client,
@@ -655,15 +612,7 @@ event loop) needs neither.
 
 ## Notes on design choices
 
-**`LocalCaller` in `new`.** The scope doc originally omitted
-`LocalCaller` from the `new` signature; it is required because
-`FleetSession` constructs per-peer `Rpc` state machines on demand
-(caching them in `rpcs`), and `Rpc::new` requires a `LocalCaller`
-carrying the local node name and creation. Consumers supply the
-same `LocalCaller` they negotiated during handshake, mirroring the
-pattern `erly-cluster`'s realotp tests use directly.
-
-Four load-bearing decisions, surfaced because the alternatives
+Three load-bearing decisions, surfaced because the alternatives
 are tempting:
 
 - **Composition crate, not an extension of `erly-cluster`.**
@@ -680,21 +629,12 @@ are tempting:
   two-bucket success-or-error shape would force consumers to
   infer the difference from error variants; three buckets
   surfaces it as data.
-- **Per-peer `Rpc` cached in `FleetSession`.** Reusing the
-  pending-state machinery across calls to the same peer is
-  cheaper than rebuilding an `Rpc` per call (the
-  pending-id allocator, the request-tracking map). The
-  `FleetSession` is a transient borrow over the pool, so the
-  cache is bounded by the session's lifetime; long-lived
-  consumers either keep the session around or accept rebuilds
-  per query batch.
-- **Sequential at v0.1, parallelism earned.** Correctness
-  first. Per-target failure isolation is the load-bearing
-  property; that is achieved in the sequential shape without
-  the cancellation-and-panic-isolation complexity that
-  parallel execution brings. Parallel fan-out is benchmark-
-  earned future work, not a v0.1 cut. The same posture lives
-  one layer down in `erly-dist-pool-blocking::fan_out`.
+- **Per-peer Rpc owned by the pool's worker thread.**
+  The ADR 0030 thread-per-peer model means each peer's `Rpc`
+  lives on its dedicated worker thread, not in
+  `FleetSession`. A reconnect resets the Rpc automatically
+  without any session-level bookkeeping; `FleetSession` no
+  longer carries any per-peer state.
 
 ## Notes on shape
 

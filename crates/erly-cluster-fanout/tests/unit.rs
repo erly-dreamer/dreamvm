@@ -79,9 +79,11 @@ fn fleet_result_is_complete_false_with_skipped() {
 }
 
 #[test]
-fn fleet_result_empty_is_complete() {
+fn fleet_result_empty_is_not_complete() {
+    // A vacuously-empty result (no peers in scope at all) is not complete --
+    // "every registered peer was contacted" is false when zero peers were in scope.
     let r: FleetResult<u32> = make_fleet_result(vec![], vec![], vec![]);
-    assert!(r.is_complete());
+    assert!(!r.is_complete());
     assert_eq!(r.success_count(), 0);
     assert_eq!(r.failure_count(), 0);
 }

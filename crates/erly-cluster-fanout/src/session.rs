@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use erly_cluster::{Session, SessionError};
 use erly_dist_pool_blocking::{FanOutError, FanOutResult, Pool};
-use erly_rpc::LocalCaller;
 use erly_symbols::{Atom, NodeName};
 
 // ---------------------------------------------------------------------------
@@ -64,8 +63,6 @@ const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 /// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
 pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
     pool: &'a mut Pool<A>,
-    #[allow(dead_code)]
-    local_caller: LocalCaller,
 }
 
 impl<'a, A> FleetSession<'a, A>
@@ -74,10 +71,10 @@ where
 {
     /// Create a new `FleetSession`.
     ///
-    /// `local_caller` is retained for symmetry with the old API and future
-    /// use; Rpc identity is now managed by the pool's worker threads.
-    pub fn new(pool: &'a mut Pool<A>, local_caller: LocalCaller) -> Self {
-        FleetSession { pool, local_caller }
+    /// Rpc identity is managed by the pool's per-peer worker threads
+    /// (ADR 0030 thread-per-peer model); no additional arguments are needed.
+    pub fn new(pool: &'a mut Pool<A>) -> Self {
+        FleetSession { pool }
     }
 
     // -----------------------------------------------------------------------
@@ -87,8 +84,11 @@ where
     /// Run `op` against every peer currently in `Up` state.
     ///
     /// Dispatches to all `Up` peers in [`NodeName`] lexicographic order. Each
-    /// peer's closure runs on its worker thread. `timeout` is passed as the
-    /// per-peer deadline to the pool's `fan_out` dispatcher.
+    /// peer's closure runs on its worker thread.
+    ///
+    /// Per-peer RPC deadlines are enforced inside the closure via the
+    /// `erly_cluster::Session` verbs (e.g. `Session::system_info_one(key, timeout)`).
+    /// The pool-level safety ceiling is internal (`POOL_FAN_OUT_CEILING`).
     ///
     /// The closure receives `&mut Session<'_, A>` -- a transient session
     /// wrapping the worker-thread Rpc and adapter for one call. Rpc state
@@ -96,7 +96,7 @@ where
     ///
     /// Failure isolation: a closure returning `Err` records in
     /// [`FleetResult::failures`] without interrupting subsequent peers.
-    pub fn fan_out<F, R>(&mut self, op: F, timeout: Duration) -> FleetResult<R>
+    pub fn fan_out<F, R>(&mut self, op: F) -> FleetResult<R>
     where
         F: Fn(&mut Session<'_, A>) -> Result<R, SessionError<A::Error>>
             + Send
@@ -145,8 +145,6 @@ where
             .map(|(node, _)| node)
             .collect();
 
-        let _ = timeout; // timeout enforced inside cluster verbs via Session
-
         FleetResult {
             successes,
             failures,
@@ -160,31 +158,28 @@ where
 
     /// Call `erlang:system_info(process_count)` on every peer.
     pub fn process_count(&mut self, timeout: Duration) -> FleetResult<u64> {
-        self.fan_out(
-            move |s| {
-                let val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
-                match val {
-                    SystemInfoValue::UnsignedInteger(n) => Ok(n),
-                    _other => Err(SessionError::BadReply {
-                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                            context: "system_info(process_count)",
-                            got: erly_cluster::TermDescription::Other,
-                        },
-                    }),
-                }
-            },
-            timeout,
-        )
+        self.fan_out(move |s| {
+            let val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
+            match val {
+                SystemInfoValue::UnsignedInteger(n) => Ok(n),
+                _other => Err(SessionError::BadReply {
+                    reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                        context: "system_info(process_count)",
+                        got: erly_cluster::TermDescription::Other,
+                    },
+                }),
+            }
+        })
     }
 
     /// Call `erlang:nodes()` on every peer.
     pub fn nodes_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>> {
-        self.fan_out(move |s| s.nodes(timeout), timeout)
+        self.fan_out(move |s| s.nodes(timeout))
     }
 
     /// Call `erlang:nodes(connected)` on every peer -- visible AND hidden.
     pub fn nodes_connected_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>> {
-        self.fan_out(move |s| s.nodes_connected(timeout), timeout)
+        self.fan_out(move |s| s.nodes_connected(timeout))
     }
 
     /// Call `erlang:registered()` on every peer.
@@ -192,7 +187,7 @@ where
         &mut self,
         timeout: Duration,
     ) -> FleetResult<Vec<erly_cluster::process::RegisteredEntry>> {
-        self.fan_out(move |s| s.registered(timeout), timeout)
+        self.fan_out(move |s| s.registered(timeout))
     }
 
     /// Call `erlang:whereis(name)` on every peer.
@@ -201,7 +196,7 @@ where
         name: Atom,
         timeout: Duration,
     ) -> FleetResult<Option<erly_cluster::process::WhereisTarget>> {
-        self.fan_out(move |s| s.whereis(name.clone(), timeout), timeout)
+        self.fan_out(move |s| s.whereis(name.clone(), timeout))
     }
 
     /// Call `application:which_applications()` on every peer.
@@ -209,7 +204,7 @@ where
         &mut self,
         timeout: Duration,
     ) -> FleetResult<Vec<erly_cluster::app::ApplicationEntry>> {
-        self.fan_out(move |s| s.which_applications(timeout), timeout)
+        self.fan_out(move |s| s.which_applications(timeout))
     }
 
     /// Call `erlang:system_info(key)` on every peer.
@@ -218,7 +213,7 @@ where
         key: SystemInfoKey,
         timeout: Duration,
     ) -> FleetResult<SystemInfoValue> {
-        self.fan_out(move |s| s.system_info_one(key.clone(), timeout), timeout)
+        self.fan_out(move |s| s.system_info_one(key.clone(), timeout))
     }
 
     /// Call `erlang:memory()` on every peer.
@@ -226,7 +221,7 @@ where
         &mut self,
         timeout: Duration,
     ) -> FleetResult<erly_cluster::system::MemorySnapshot> {
-        self.fan_out(move |s| s.memory(timeout), timeout)
+        self.fan_out(move |s| s.memory(timeout))
     }
 
     /// Call `ets:all()` on every peer.
@@ -234,7 +229,7 @@ where
         &mut self,
         timeout: Duration,
     ) -> FleetResult<Vec<erly_cluster::ets::EtsTableId>> {
-        self.fan_out(move |s| s.ets_all(timeout), timeout)
+        self.fan_out(move |s| s.ets_all(timeout))
     }
 
     // -----------------------------------------------------------------------
@@ -270,65 +265,62 @@ where
 
     /// Gather a lightweight health fingerprint from every peer in one pass.
     pub fn health_fingerprints(&mut self, timeout: Duration) -> FleetResult<HealthFingerprint> {
-        self.fan_out(
-            move |s| {
-                let at = Instant::now();
+        self.fan_out(move |s| {
+            let at = Instant::now();
 
-                let pc_val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
-                let process_count = match pc_val {
-                    SystemInfoValue::UnsignedInteger(n) => n,
-                    _other => {
-                        return Err(SessionError::BadReply {
-                            reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                                context: "system_info(process_count) in health_fingerprint",
-                                got: erly_cluster::TermDescription::Other,
-                            },
-                        });
-                    }
-                };
+            let pc_val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
+            let process_count = match pc_val {
+                SystemInfoValue::UnsignedInteger(n) => n,
+                _other => {
+                    return Err(SessionError::BadReply {
+                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                            context: "system_info(process_count) in health_fingerprint",
+                            got: erly_cluster::TermDescription::Other,
+                        },
+                    });
+                }
+            };
 
-                let mem = s.memory(timeout)?;
-                let memory_total = match mem.total {
-                    Some(n) => n,
-                    None => {
-                        return Err(SessionError::BadReply {
-                            reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                                context: "memory.total in health_fingerprint",
-                                got: erly_cluster::TermDescription::Nil,
-                            },
-                        });
-                    }
-                };
+            let mem = s.memory(timeout)?;
+            let memory_total = match mem.total {
+                Some(n) => n,
+                None => {
+                    return Err(SessionError::BadReply {
+                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                            context: "memory.total in health_fingerprint",
+                            got: erly_cluster::TermDescription::Nil,
+                        },
+                    });
+                }
+            };
 
-                let rq_val = s.statistics(StatisticsKey::RunQueue, timeout)?;
-                let run_queue = match rq_val {
-                    StatisticsValue::Integer(n) => {
-                        u32::try_from(n).map_err(|_| SessionError::BadReply {
-                            reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                                context: "statistics(run_queue) value exceeds u32 range",
-                                got: erly_cluster::TermDescription::Other,
-                            },
-                        })?
-                    }
-                    _other => {
-                        return Err(SessionError::BadReply {
-                            reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                                context: "statistics(run_queue) in health_fingerprint",
-                                got: erly_cluster::TermDescription::Other,
-                            },
-                        });
-                    }
-                };
+            let rq_val = s.statistics(StatisticsKey::RunQueue, timeout)?;
+            let run_queue = match rq_val {
+                StatisticsValue::Integer(n) => {
+                    u32::try_from(n).map_err(|_| SessionError::BadReply {
+                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                            context: "statistics(run_queue) value exceeds u32 range",
+                            got: erly_cluster::TermDescription::Other,
+                        },
+                    })?
+                }
+                _other => {
+                    return Err(SessionError::BadReply {
+                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                            context: "statistics(run_queue) in health_fingerprint",
+                            got: erly_cluster::TermDescription::Other,
+                        },
+                    });
+                }
+            };
 
-                Ok(HealthFingerprint {
-                    process_count,
-                    memory_total,
-                    run_queue,
-                    at,
-                })
-            },
-            timeout,
-        )
+            Ok(HealthFingerprint {
+                process_count,
+                memory_total,
+                run_queue,
+                at,
+            })
+        })
     }
 
     /// Compare every peer's `nodes()` view to detect partition-like splits.
@@ -440,8 +432,8 @@ mod tests {
 
         // fan_out #1: returns a result from the peer.
         let r1 = {
-            let mut fleet = FleetSession::new(&mut pool, local.clone());
-            fleet.fan_out::<_, u32>(|_s| Ok(1), Duration::from_secs(2))
+            let mut fleet = FleetSession::new(&mut pool);
+            fleet.fan_out::<_, u32>(|_s| Ok(1))
         };
         assert_eq!(r1.success_count(), 1, "first fan_out should reach the peer");
 
@@ -469,8 +461,8 @@ mod tests {
 
         // fan_out #2: the worker has a fresh Rpc.
         let r2 = {
-            let mut fleet2 = FleetSession::new(&mut pool, local);
-            fleet2.fan_out::<_, u32>(|_s| Ok(2), Duration::from_secs(2))
+            let mut fleet2 = FleetSession::new(&mut pool);
+            fleet2.fan_out::<_, u32>(|_s| Ok(2))
         };
         // We accept either 0 or 1 success; the key invariant is no panic.
         let _ = r2;

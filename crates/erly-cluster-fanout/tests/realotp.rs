@@ -136,7 +136,6 @@ fn local_caller(local_short: &str) -> LocalCaller {
 fn warmup_fleet(
     pool: &mut Pool<DistConnection>,
     peers: &[NodeName],
-    lc: LocalCaller,
     expected_successes: usize,
     max_attempts: u32,
 ) {
@@ -171,7 +170,7 @@ fn warmup_fleet(
         }
 
         if pool.healthy_count() >= expected_successes {
-            let mut fleet = FleetSession::new(pool, lc.clone());
+            let mut fleet = FleetSession::new(pool);
             let r = fleet.process_count(TIMEOUT);
             if r.success_count() >= expected_successes {
                 return;
@@ -193,7 +192,6 @@ fn warmup_fleet(
 fn survey_until_n_successes<T, F>(
     pool: &mut Pool<DistConnection>,
     peers: &[NodeName],
-    lc: LocalCaller,
     expected: usize,
     deadline: Instant,
     mut op: F,
@@ -218,7 +216,7 @@ where
                 let _ = pool.poll_events(SHORT_TICK);
             }
 
-            let mut fleet = FleetSession::new(pool, lc.clone());
+            let mut fleet = FleetSession::new(pool);
             op(&mut fleet)
         },
         |r| r.success_count() >= expected,
@@ -267,7 +265,7 @@ fn process_count_three_nodes() {
         jitter_seed: None,
     };
     let lc = local_caller("fanout_pc_client");
-    let mut pool = Pool::with_connector(config, lc.clone(), connector);
+    let mut pool = Pool::with_connector(config, lc, connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -288,7 +286,6 @@ fn process_count_three_nodes() {
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         5,
     );
@@ -298,7 +295,6 @@ fn process_count_three_nodes() {
     let result = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc,
         3,
         survey_deadline,
         |fleet| fleet.process_count(TIMEOUT),
@@ -370,7 +366,7 @@ fn one_node_down_mid_survey() {
         jitter_seed: None,
     };
     let lc = local_caller("fanout_down_client");
-    let mut pool = Pool::with_connector(config, lc.clone(), connector);
+    let mut pool = Pool::with_connector(config, lc, connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -386,7 +382,6 @@ fn one_node_down_mid_survey() {
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         5,
     );
@@ -398,7 +393,6 @@ fn one_node_down_mid_survey() {
     let r = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         pre_deadline,
         |fleet| fleet.process_count(TIMEOUT),
@@ -427,7 +421,7 @@ fn one_node_down_mid_survey() {
         }
     }
 
-    let mut fleet2 = FleetSession::new(&mut pool, lc);
+    let mut fleet2 = FleetSession::new(&mut pool);
     let r2 = fleet2.process_count(TIMEOUT);
 
     // After f3 is dropped, peer3 may be in Reconnecting, Failed, or the call
@@ -484,7 +478,7 @@ fn whereis_anywhere_finds_well_known_name() {
         jitter_seed: None,
     };
     let lc = local_caller("fanout_wi_client");
-    let mut pool = Pool::with_connector(config, lc.clone(), connector);
+    let mut pool = Pool::with_connector(config, lc, connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -500,11 +494,10 @@ fn whereis_anywhere_finds_well_known_name() {
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         5,
     );
-    let mut fleet = FleetSession::new(&mut pool, lc);
+    let mut fleet = FleetSession::new(&mut pool);
 
     let kernel_sup =
         erly_symbols::Atom::from_utf8(b"kernel_sup").expect("kernel_sup fits the atom cap");
@@ -589,7 +582,7 @@ fn partition_view_detects_isolated_peers() {
         jitter_seed: None,
     };
     let lc = local_caller("fanout_pv_client");
-    let mut pool = Pool::with_connector(config, lc.clone(), connector);
+    let mut pool = Pool::with_connector(config, lc, connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -605,12 +598,11 @@ fn partition_view_detects_isolated_peers() {
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         5,
     );
     let client_node = NodeName::parse("fanout_pv_client@127.0.0.1").unwrap();
-    let mut fleet = FleetSession::new(&mut pool, lc);
+    let mut fleet = FleetSession::new(&mut pool);
 
     let pv = fleet.partition_view(TIMEOUT).expect("no FleetError");
 
@@ -702,7 +694,7 @@ fn health_fingerprints_three_nodes() {
         jitter_seed: None,
     };
     let lc = local_caller("fanout_hf_client");
-    let mut pool = Pool::with_connector(config, lc.clone(), connector);
+    let mut pool = Pool::with_connector(config, lc, connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -718,7 +710,6 @@ fn health_fingerprints_three_nodes() {
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc.clone(),
         3,
         5,
     );
@@ -728,7 +719,6 @@ fn health_fingerprints_three_nodes() {
     let result = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        lc,
         3,
         survey_deadline,
         |fleet| fleet.health_fingerprints(TIMEOUT),
