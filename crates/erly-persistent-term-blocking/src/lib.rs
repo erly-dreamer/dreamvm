@@ -57,9 +57,9 @@ pub use error::PersistentTermClientError;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_persistent_term::{
-    PersistentTermError, PersistentTermInfo, RpcEnvelope, TermDescription, encode_get_all_call,
-    encode_get_call, encode_get_default_call, encode_info_call, parse_get_all_reply,
-    parse_get_default_reply, parse_get_reply, parse_info_reply,
+    PersistentTermError, PersistentTermInfo, RpcEnvelope, encode_get_all_call, encode_get_call,
+    encode_get_default_call, encode_info_call, parse_get_all_reply, parse_get_default_reply,
+    parse_get_reply, parse_info_reply,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

@@ -41,5 +41,5 @@ pub use decoding::{
 pub use encoding::{
     RpcEnvelope, encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
 };
-pub use error::{PersistentTermError, TermDescription};
+pub use error::PersistentTermError;
 pub use types::PersistentTermInfo;
