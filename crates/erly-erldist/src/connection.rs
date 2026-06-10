@@ -204,16 +204,17 @@ pub enum DistEvent {
     },
 
     /// A distribution fragmentation frame (`'E'` DIST_FRAG_HEADER or `'F'`
-    /// DIST_FRAG_CONT) arrived but `DFLAG_FRAGMENTS` was not negotiated, or the
-    /// consumer has not yet implemented fragment reassembly.
+    /// DIST_FRAG_CONT) arrived without `DFLAG_FRAGMENTS` having been negotiated.
     ///
     /// OTP only sends fragmented messages when `DFLAG_FRAGMENTS` was negotiated
     /// during the handshake (`erts/emulator/beam/dist.h:DFLAG_FRAGMENTS = 0x800000`).
-    /// Since erly v0.1 excludes `DFLAG_FRAGMENTS` from the default advertised
-    /// flags, a well-behaved OTP peer never sends fragment frames. This variant
-    /// exists as a safety valve: if a non-standard peer sends a fragment frame
-    /// anyway, we skip it gracefully (log + continue) rather than failing the
-    /// connection with a protocol error.
+    /// When the flag *is* negotiated -- the default since erly v0.1 -- the
+    /// reassembler at `feed_bytes` consumes these frames internally and the
+    /// reconstructed message surfaces as [`DistEvent::Message`] instead; this
+    /// variant never fires on the negotiated path. It exists as a safety valve:
+    /// if a non-standard peer sends a fragment frame anyway (e.g. after a
+    /// consumer cleared `DFLAG_FRAGMENTS`), we skip it gracefully rather than
+    /// failing the connection with a protocol error.
     ///
     /// OTP wire format reference:
     /// - `DIST_FRAG_HEADER` (`'E'`, 69): `VERSION_MAGIC + 'E' + seq_id(8) + frag_id(8) + atom_cache_header + terms`
@@ -983,11 +984,13 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 // OTP's canonical fragment frame shape:
                 //   [VERSION_MAGIC(131), tag('E'/'F'), seq_id(8BE), frag_id(8BE), ...]
                 //
-                // Since erly v0.1 does not advertise DFLAG_FRAGMENTS, a
-                // well-behaved OTP peer will never send these.  If they arrive
-                // anyway (non-standard peer, or future erly that enables the
-                // flag), skip gracefully: emit FragmentFrame rather than
-                // failing the connection with UnknownTag.
+                // When DFLAG_FRAGMENTS is negotiated (the v0.1 default) the
+                // reassembly arm in feed_bytes consumes these frames and emits
+                // a Message event with the rebuilt body; control only reaches
+                // this match arm when the flag was cleared by the consumer or
+                // never negotiated.  Emit FragmentFrame rather than failing
+                // the connection with UnknownTag so a non-standard peer that
+                // ignores the negotiated flag set is logged, not torn down.
                 //
                 // OTP wire format: erts/emulator/beam/external.c:465-479
                 //   erts_encode_ext_dist_header_fragment: *ep++ = VERSION_MAGIC;

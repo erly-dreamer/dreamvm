@@ -1006,12 +1006,11 @@ bytes; no `unwrap` outside tests.
   continuation) are handled via `DFLAG_FRAGMENTS`; this
   variant fires only for truly unrecognised tag bytes.
 - `UnsupportedDistributionHeader { reason: &'static str }`
-  -- a `'D'`-tagged header that we could not honor for a
-  reason orthogonal to atom-cache desync (e.g. a fragment
-  header arrived but `DFLAG_FRAGMENTS` was not negotiated).
-  The atom-cache reject path that v0.1 documented has moved
-  out of this variant now that the cache is in scope; see
-  `DistError::AtomCache` for cache-decode failures.
+  -- a `'D'`-tagged header advertised atom-cache entries
+  (`N > 0`) but `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated,
+  so no per-connection cache exists to interpret them.
+  Cache-decode failures on the negotiated path surface as
+  `DistError::AtomCache` instead.
 - `AtomCache { source: AtomCacheError }` -- the inbound
   distribution header referenced an atom-cache slot we have
   not been taught, marked a slot new twice within the same
