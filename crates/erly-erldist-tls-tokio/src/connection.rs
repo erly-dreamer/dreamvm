@@ -286,8 +286,16 @@ impl TlsDistState {
         self.last_read_at.elapsed() > self.net_ticktime
     }
 
+    /// Whether a tick should be sent at this moment.
+    ///
+    /// Returns `true` only when the tick interval has elapsed AND there is no
+    /// pending data in the send queue. Mirrors OTP `dist_util.erl:1231-1238`
+    /// `need_to_tick/4` clauses 1 and 2: when the send queue has bytes, the
+    /// peer is already receiving data from us and a tick would be redundant.
+    /// (Clause 3 -- nothing read from a hidden peer -- is a higher-layer
+    /// read-counter concern; it does not apply at the adapter level.)
     pub(crate) fn should_send_tick(&self) -> bool {
-        self.last_write_at.elapsed() >= self.tick_interval
+        self.last_write_at.elapsed() >= self.tick_interval && self.write_buf.is_empty()
     }
 
     pub(crate) fn enqueue_tick(&mut self) -> Result<(), TlsDistTokioError> {
@@ -870,6 +878,45 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, DistConnectionEvent::TickReceived)),
             "TickReceived lifecycle event must be emitted; got: {lifecycle:?}"
+        );
+    }
+
+    /// `should_send_tick` must return false when the send queue has pending
+    /// bytes, even if the tick interval has elapsed.
+    ///
+    /// Mirrors OTP `dist_util.erl:1231-1238` `need_to_tick/4` clauses 1 and 2:
+    /// when there is pending data in the send queue, the peer is already
+    /// receiving data; the tick is redundant.
+    #[test]
+    fn should_send_tick_false_when_pending_data_in_write_buf() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+
+        // Wind last_write_at back past tick_interval so the timer alone would
+        // fire, then verify it fires on an empty buffer.
+        state.last_write_at =
+            std::time::Instant::now() - state.tick_interval - std::time::Duration::from_millis(1);
+        assert!(
+            state.write_buf.is_empty(),
+            "precondition: write buffer must be empty"
+        );
+        assert!(
+            state.should_send_tick(),
+            "should_send_tick must return true when interval elapsed and buffer is empty"
+        );
+
+        // Push a byte into the write buffer to simulate pending user data.
+        state.write_buf.push(0xff);
+        assert!(
+            !state.should_send_tick(),
+            "should_send_tick must return false when write buffer has pending data"
+        );
+
+        // Drain the buffer; the tick should fire again.
+        state.write_buf.clear();
+        assert!(
+            state.should_send_tick(),
+            "should_send_tick must return true after write buffer is drained"
         );
     }
 

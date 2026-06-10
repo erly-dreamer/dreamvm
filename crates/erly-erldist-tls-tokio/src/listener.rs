@@ -117,7 +117,11 @@ impl Default for TlsAcceptOptions {
                 server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
                     rustls::pki_types::PrivatePkcs8KeyDer::from(vec![]),
                 ),
-                allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+                // Default to TLS 1.2 only, matching OTP `inet_tls_dist`
+                // `dist_defaults/1` (OTP >= 26: `[tlsv1.2]` only) and the
+                // blocking sibling. Consumers wanting TLS 1.3 build their own
+                // `TlsServerConfig` and set `allowed_versions` explicitly.
+                allowed_versions: vec![&rustls::version::TLS12],
                 ocsp_response: None,
             },
             check_ip: false,

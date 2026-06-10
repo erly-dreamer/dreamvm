@@ -279,6 +279,22 @@ from a dedicated task.
   TLS fixture support, which is not yet wired for TLS peers. Deferred to
   the harness-TLS buildout; the in-process tests cover protocol correctness
   against the sans-io codec.
+- **Acceptor `up_pending` (simultaneous-connect coordination).** (ADR 0015)
+  OTP `dist_util.erl:237-243` (`wait_pending`) and `dist_util.erl:344-359`
+  (`do_mark_pending`) implement a coordination phase the acceptor enters when
+  a simultaneous connection arrives: the acceptor sends `"alive"` and waits
+  for the initiator's `true`/`false` reply before resolving which connection
+  wins. The TLS acceptor in `run_acceptor_dist_handshake` does not call
+  `mark_pending`, so `AcceptorUpPending` and `WaitPending` events can fire
+  if the sans-io state machine enters that path; the adapter currently
+  returns `InvalidConfig` for those events rather than completing the
+  coordination. Impact: in a genuine simultaneous-connect race over TLS the
+  acceptor skips the OTP coordination phase; the existing "ok" + challenge
+  path runs instead, potentially admitting a duplicate connection where OTP
+  would have entered `up_pending`. The same limitation exists in the
+  blocking sibling (`erly-erldist-tls-blocking`). Trigger: a consumer
+  surfaces a real "two nodes connecting at the same time over TLS" workload
+  that requires the OTP coordination semantics.
 
 ## Definition of done
 

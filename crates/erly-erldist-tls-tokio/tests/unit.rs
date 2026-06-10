@@ -516,6 +516,26 @@ fn default_tls_connect_options_allowed_versions_is_tls12_only() {
     );
 }
 
+/// `TlsAcceptOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
+/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
+/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
+/// the caller omits `versions`), and matching the blocking sibling. TLS 1.3
+/// is an explicit opt-in.
+#[test]
+fn default_tls_accept_options_allowed_versions_is_tls12_only() {
+    let opts = erly_erldist_tls_tokio::TlsAcceptOptions::default();
+    assert_eq!(
+        opts.tls.allowed_versions.len(),
+        1,
+        "default TlsAcceptOptions allowed_versions must contain exactly one entry (TLS 1.2)"
+    );
+    assert_eq!(
+        opts.tls.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2,
+        "default TlsAcceptOptions allowed_versions must be TLS 1.2 only"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // F-0002: DynamicNameAssigned captured on the initiator handshake path
 // ---------------------------------------------------------------------------

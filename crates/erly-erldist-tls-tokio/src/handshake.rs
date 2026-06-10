@@ -523,8 +523,10 @@ pub(crate) async fn run_acceptor_dist_handshake(
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
                     return Err(TlsDistTokioError::InvalidConfig {
-                        reason: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
-                                 up_pending is not wired into run_acceptor_dist_handshake",
+                        reason: "AcceptorUpPending / WaitPending (simultaneous-connect \
+                                 coordination) is not yet implemented on the TLS acceptor; \
+                                 matches the documented limitation in the scope doc (Deferred). \
+                                 See docs/crates/erly-erldist-tls-tokio.md.",
                     });
                 }
                 // F-0001: same as above -- assign_dynamic_peer must be called
