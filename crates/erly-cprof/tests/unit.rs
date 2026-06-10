@@ -8,7 +8,7 @@
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
-use erly_cprof::{CprofError, CprofFunction, CprofMfa, CprofModule, parse_term};
+use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofModule, parse_term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -518,4 +518,31 @@ fn hidden_call_count_saturates_on_fabricated_data() {
 fn hidden_call_count_zero_mod_count() {
     let m = make_module("mymod", 0, &[]);
     assert_eq!(m.hidden_call_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// CprofAnalysis::new -- programmatic constructor for simulators / harnesses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analysis_new_round_trips_fields_through_accessors() {
+    // The doc on `CprofAnalysis::new` calls it out as the entry point for
+    // downstream simulators and test harnesses; pin that contract with a
+    // round-trip test asserting the accessors surface the constructor input.
+    let modules = vec![
+        make_module("a_mod", 5, &[("a_mod", "foo", 0, 3)]),
+        make_module("b_mod", 7, &[("b_mod", "bar", 1, 7)]),
+    ];
+    let analysis = CprofAnalysis::new(42, modules.clone());
+    assert_eq!(analysis.total_call_count(), 42);
+    assert_eq!(analysis.modules().len(), 2);
+    assert_eq!(analysis.modules()[0].module.as_str(), "a_mod");
+    assert_eq!(analysis.modules()[1].module.as_str(), "b_mod");
+}
+
+#[test]
+fn analysis_new_with_empty_modules_is_legal() {
+    let analysis = CprofAnalysis::new(0, vec![]);
+    assert_eq!(analysis.total_call_count(), 0);
+    assert!(analysis.modules().is_empty());
 }
