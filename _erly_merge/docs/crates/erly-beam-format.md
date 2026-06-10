@@ -161,9 +161,10 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   when it lands.
 - **Encode entry points.** `ParsedBeam::encode(&self) ->
   Result<Vec<u8>, EncodeError>` re-emits a BEAM file from a
-  parsed value. All chunks re-emit their borrowed bytes verbatim
+  parsed value. All chunks re-emit their borrowed bytes
   (structural re-encoding from decoded form is deferred -- see
-  Deferred entries). Padding bytes are zero; chunk order is
+  Deferred entries). Padding bytes are written as zero,
+  overwriting any non-zero pad in the source; chunk order is
   preserved from the original (callers who want canonical order
   rebuild explicitly). Returns `EncodeError::FormSizeOverflow` or
   `EncodeError::ChunkSizeOverflow` if any size exceeds the 4 GiB

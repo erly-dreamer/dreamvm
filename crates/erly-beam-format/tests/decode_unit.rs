@@ -1588,13 +1588,21 @@ fn parse_line_tag_a_fname_index_out_of_range() {
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.lines().expect("Line chunk should be present");
+    let err = result.expect_err("expected LineFileIndexOutOfRange");
     assert!(
         matches!(
-            result,
-            Err(BeamError::LineFileIndexOutOfRange { wire_index, num_fnames })
-            if wire_index == 5 && num_fnames == 2
+            &err,
+            BeamError::LineFileIndexOutOfRange { wire_index, num_fnames }
+            if *wire_index == 5 && *num_fnames == 2
         ),
-        "expected LineFileIndexOutOfRange for tag_a(5) with num_fnames=2, got {result:?}"
+        "expected LineFileIndexOutOfRange for tag_a(5) with num_fnames=2, got {err:?}"
+    );
+    // Display advertises the inclusive `0..=num_fnames` range: 0 is a valid
+    // wire index (it maps to `LineFile::Source`), so the lower bound is 0.
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("(valid: 0..=2)"),
+        "expected Display to advertise '(valid: 0..=2)', got {rendered:?}"
     );
 }
 

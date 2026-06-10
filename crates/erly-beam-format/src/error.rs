@@ -242,7 +242,7 @@ impl fmt::Display for BeamError {
                 write!(
                     f,
                     "Line chunk tag_a wire index {wire_index} out of range: \
-                     declared num_fnames={num_fnames} (valid: 1..={num_fnames})"
+                     declared num_fnames={num_fnames} (valid: 0..={num_fnames})"
                 )
             }
         }

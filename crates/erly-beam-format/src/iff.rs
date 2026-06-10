@@ -204,11 +204,15 @@ impl<'a> ParsedBeam<'a> {
 
     /// Decoded `ExpT` (export table) chunk.
     ///
-    /// `ExpT` is mandatory per the parse-time gate, so this always
-    /// returns a populated `Vec` for valid BEAMs. An empty chunk
-    /// (no exports) legitimately returns an empty `Vec`.
+    /// The chunk's presence is guaranteed by the mandatory-chunk gate in
+    /// `parse()`; the `Result` covers atom-table corruption surfaced by
+    /// `decode_expt` (e.g. an entry referencing an atom index outside the
+    /// `AtU8` table). An empty chunk (no exports) legitimately decodes to
+    /// an empty `Vec`.
     pub fn exports(&self) -> Result<Vec<crate::chunk::Export>, BeamError> {
         match self.chunk(b"ExpT") {
+            // The mandatory-chunk gate in `parse()` ensures `ExpT` is present;
+            // reaching `None` here would mean the gate was bypassed.
             Some(c) => decode_expt(c.data, &self.atoms),
             None => unreachable!(
                 "ExpT is a mandatory chunk per the parse-time gate — \
@@ -219,9 +223,15 @@ impl<'a> ParsedBeam<'a> {
 
     /// Decoded `ImpT` (import table) chunk.
     ///
-    /// `ImpT` is mandatory per the parse-time gate.
+    /// The chunk's presence is guaranteed by the mandatory-chunk gate in
+    /// `parse()`; the `Result` covers atom-table corruption surfaced by
+    /// `decode_impt` (e.g. an entry referencing an atom index outside the
+    /// `AtU8` table). An empty chunk (no imports) legitimately decodes to
+    /// an empty `Vec`.
     pub fn imports(&self) -> Result<Vec<crate::chunk::Import>, BeamError> {
         match self.chunk(b"ImpT") {
+            // The mandatory-chunk gate in `parse()` ensures `ImpT` is present;
+            // reaching `None` here would mean the gate was bypassed.
             Some(c) => decode_impt(c.data, &self.atoms),
             None => unreachable!(
                 "ImpT is a mandatory chunk per the parse-time gate — \
@@ -304,8 +314,9 @@ impl<'a> ParsedBeam<'a> {
 
     /// Re-emit a BEAM file from the parsed value.
     ///
-    /// Chunks re-emit their borrowed bytes verbatim. Padding bytes
-    /// are zero; chunk order is preserved from the original.
+    /// Chunks re-emit their borrowed bytes; padding bytes are written
+    /// as zero, overwriting any non-zero pad in the source. Chunk order
+    /// is preserved from the original.
     ///
     /// Returns [`EncodeError::FormSizeOverflow`],
     /// [`EncodeError::ChunkSizeOverflow`], or

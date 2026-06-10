@@ -886,7 +886,8 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                             let version = match version_term {
                                 Term::Atom(a) => a,
                                 _ => unreachable!(
-                                    "elixir_v1 version atom already matched as Atom above"
+                                    "inner.len()==3 + outer guard matched \
+                                     Term::Atom(\"elixir_v1\"); inner[0] is an Atom"
                                 ),
                             };
                             Ok(DebugInfo::Elixir {
