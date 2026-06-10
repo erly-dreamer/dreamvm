@@ -1,8 +1,9 @@
 //! Error type for the blocking `net_kernel` wrapper.
 //!
 //! Wraps `erly_net_kernel::NetKernelError` (the sans-io codec error)
-//! and adds the four blocking-drive-loop failure modes: `Connect`, `Adapter`,
-//! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
+//! and adds the five blocking-drive-loop failure modes: `Connect`,
+//! `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`. Per ADR 0017's
+//! API-stability commitment, the
 //! variant set mirrors the pre-split shape; `From<NetKernelError>` flattens
 //! decoder errors into the matching variants so call sites can
 //! `?`-propagate naturally.
