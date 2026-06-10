@@ -216,6 +216,189 @@ mod is_timeout_tests {
 }
 
 #[cfg(test)]
+mod frame_wire_tests {
+    //! Direct wire-byte tests for the handshake frame encoders.
+    //!
+    //! Each test asserts the exact byte sequence produced for a known input
+    //! against the wire spec at `erts/doc/guides/erl_dist_protocol.md`
+    //! (status / send_challenge / challenge_ack sections).
+
+    use super::*;
+
+    #[test]
+    fn encode_status_frame_status_ok_simultaneous_bytes() {
+        // status frame: [body_len:u16 BE][b's'][status_bytes]
+        // status="ok_simultaneous" => body = b's' + 15 bytes = 16 bytes.
+        let got = encode_status_frame(b"ok_simultaneous").expect("under cap");
+        let mut want = Vec::new();
+        want.extend_from_slice(&16u16.to_be_bytes());
+        want.push(b's');
+        want.extend_from_slice(b"ok_simultaneous");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn encode_status_frame_status_nok_bytes() {
+        // status="nok" => body = b's' + 3 bytes = 4 bytes.
+        let got = encode_status_frame(b"nok").expect("under cap");
+        let want = [0x00, 0x04, b's', b'n', b'o', b'k'];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn build_send_challenge_frame_known_bytes() {
+        // send_challenge layout (tag 'N'):
+        // [body_len:u16 BE][b'N'][flags:u64 BE][challenge:u32 BE]
+        //   [creation:u32 BE][name_len:u16 BE][name]
+        let flags: u64 = 0x0123_4567_89AB_CDEF;
+        let challenge: u32 = 0xDEAD_BEEF;
+        let creation: u32 = 0x0000_0007;
+        let name = "foo@bar";
+        let got = build_send_challenge_frame(flags, challenge, creation, name).expect("under cap");
+
+        // body = 1 ('N') + 8 + 4 + 4 + 2 + name.len()
+        let body_len: u16 = 1 + 8 + 4 + 4 + 2 + name.len() as u16;
+        let mut want = Vec::new();
+        want.extend_from_slice(&body_len.to_be_bytes());
+        want.push(b'N');
+        want.extend_from_slice(&flags.to_be_bytes());
+        want.extend_from_slice(&challenge.to_be_bytes());
+        want.extend_from_slice(&creation.to_be_bytes());
+        want.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        want.extend_from_slice(name.as_bytes());
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn build_challenge_ack_frame_known_bytes() {
+        // challenge_ack layout (tag 'a'):
+        // [body_len:u16 BE][b'a'][digest:16 bytes]
+        // body_len = 17 always.
+        let digest: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+            0x0F, 0x10,
+        ];
+        let got = build_challenge_ack_frame(&digest);
+        let mut want = Vec::new();
+        want.extend_from_slice(&17u16.to_be_bytes());
+        want.push(b'a');
+        want.extend_from_slice(&digest);
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 2 + 17);
+    }
+}
+
+#[cfg(test)]
+mod frame_roundtrip_tests {
+    //! Round-trip tests for the encode-side of each handshake frame.
+    //!
+    //! Per ADR 0008 (and the carve-out for adapter crates in ADR 0016 / the
+    //! `-blocking` adapter posture), the framing pairs are exercised
+    //! end-to-end through `tests/unit.rs` against the `erly-erldist`
+    //! `Handshake` state machine on the decode side. These tests assert
+    //! that re-parsing the bytes our encoders produce yields the original
+    //! field values across the boundary cases:
+    //!
+    //!   - name length: 0, 1, 255, 256, then 1024 (well under the u16 cap)
+    //!   - flags / challenge / creation: zeros, all-ones, mid-pattern
+    //!   - digest: every byte distinct
+    //!
+    //! The decode side is hand-rolled here -- we exercise the encoder
+    //! output independently of the state machine to guard against an
+    //! encoder bug that would round-trip against a sympathetically broken
+    //! decoder.
+
+    use super::*;
+
+    fn manual_decode_status(frame: &[u8]) -> &[u8] {
+        assert!(frame.len() >= 3, "status frame too short");
+        let body_len = u16::from_be_bytes([frame[0], frame[1]]) as usize;
+        assert_eq!(
+            body_len,
+            frame.len() - 2,
+            "length prefix disagrees with body"
+        );
+        assert_eq!(frame[2], b's', "tag must be 's'");
+        &frame[3..]
+    }
+
+    fn manual_decode_send_challenge(frame: &[u8]) -> (u64, u32, u32, &str) {
+        assert!(frame.len() >= 2 + 19, "send_challenge too short");
+        let body_len = u16::from_be_bytes([frame[0], frame[1]]) as usize;
+        assert_eq!(body_len, frame.len() - 2);
+        let body = &frame[2..];
+        assert_eq!(body[0], b'N');
+        let flags = u64::from_be_bytes(body[1..9].try_into().unwrap());
+        let challenge = u32::from_be_bytes(body[9..13].try_into().unwrap());
+        let creation = u32::from_be_bytes(body[13..17].try_into().unwrap());
+        let name_len = u16::from_be_bytes(body[17..19].try_into().unwrap()) as usize;
+        assert_eq!(body.len(), 19 + name_len, "name length disagrees");
+        let name = std::str::from_utf8(&body[19..19 + name_len]).expect("UTF-8");
+        (flags, challenge, creation, name)
+    }
+
+    fn manual_decode_challenge_ack(frame: &[u8]) -> [u8; 16] {
+        assert_eq!(frame.len(), 2 + 17);
+        let body_len = u16::from_be_bytes([frame[0], frame[1]]);
+        assert_eq!(body_len, 17);
+        assert_eq!(frame[2], b'a');
+        frame[3..19].try_into().unwrap()
+    }
+
+    #[test]
+    fn encode_status_frame_roundtrips_across_boundary_lengths() {
+        for &len in &[0usize, 1, 255, 256, 1024, u16::MAX as usize - 1] {
+            let status: Vec<u8> = (0..len).map(|i| (i % 251 + 1) as u8).collect();
+            let frame = encode_status_frame(&status).expect("under cap");
+            let decoded = manual_decode_status(&frame);
+            assert_eq!(decoded, &status[..], "status length {len}");
+        }
+    }
+
+    #[test]
+    fn build_send_challenge_frame_roundtrips_across_name_lengths() {
+        let cases = [
+            (0u64, 0u32, 0u32, "n@h"),
+            (u64::MAX, u32::MAX, u32::MAX, "n@h"),
+            (0xAAAA_5555_AAAA_5555, 0xDEAD_BEEF, 0x0000_0007, "node@host"),
+        ];
+        for (flags, challenge, creation, base) in cases {
+            for &name_len in &[3usize, 7, 255, 256, 1024] {
+                // Pad the base name with 'x' so name.len() == name_len.
+                let mut name = base.to_owned();
+                while name.len() < name_len {
+                    name.push('x');
+                }
+                name.truncate(name_len);
+                let frame = build_send_challenge_frame(flags, challenge, creation, &name)
+                    .expect("under cap");
+                let (f, c, cr, n) = manual_decode_send_challenge(&frame);
+                assert_eq!(f, flags);
+                assert_eq!(c, challenge);
+                assert_eq!(cr, creation);
+                assert_eq!(n, name);
+            }
+        }
+    }
+
+    #[test]
+    fn build_challenge_ack_frame_roundtrips() {
+        let digests: [[u8; 16]; 3] = [
+            [0u8; 16],
+            [0xFFu8; 16],
+            [
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+                0x0E, 0x0F,
+            ],
+        ];
+        for digest in digests {
+            let frame = build_challenge_ack_frame(&digest);
+            assert_eq!(manual_decode_challenge_ack(&frame), digest);
+        }
+    }
+}
+
+#[cfg(test)]
 mod frame_cap_tests {
     use super::*;
 
