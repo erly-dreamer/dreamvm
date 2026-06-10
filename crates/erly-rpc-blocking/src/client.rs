@@ -54,8 +54,19 @@ impl<E: BlockingError> BlockingClient<DistConnection, E> {
         let conn = erly_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(E::from_connect)?;
         let peer_info = conn.peer().clone();
+        // Read the post-handshake negotiated flag set so the `Rpc` state
+        // machine knows whether the peer supports erpc (DFLAG_SPAWN). Without
+        // this, every `erpc_call*` / `erpc_cast` through the convenience
+        // `connect` path would return `Err(SpawnNotNegotiated)` even when the
+        // peer announced support during the handshake. Mirrors the pattern in
+        // `erly-dist-pool-tokio::pool` for consistency.
+        let spawn_negotiated = conn.negotiated_flags().contains(erly_erldist::DFlag::Spawn);
         let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
-        Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
+        Ok(Self::with_adapter(
+            conn,
+            Rpc::new(lc, spawn_negotiated),
+            peer_info,
+        ))
     }
 }
 
