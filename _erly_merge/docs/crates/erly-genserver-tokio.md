@@ -105,13 +105,6 @@ and `supervisor` behaviour belongs to `erly-supervisor-host-*`.
   demand): the default mailbox uses `trap_exit = false`. Consumers that
   want to trap exits must subscribe a custom mailbox and wire the drive loop
   manually.
-- **NodeUp / NodeDown delivery from the convenience driver** (deferred,
-  engineering-bounded): the shipped `run_drive_loop` waits on the mailbox
-  only and does not pump node events. `SubstrateEvent::NodeUp` /
-  `NodeDown` arms are handled correctly by `classify` (so a BYO loop
-  feeding node events works), but the convenience driver does not deliver
-  them. A proper fix requires the tokio awaitable node-event primitive (a
-  node-tier change). Tracked in `backlog.md` (latent bugs #1/#2).
 
 ## ADR-0008 oracle posture
 
@@ -128,8 +121,14 @@ the bridge integration tests (`tests/callback_dispatch.rs`,
 ## Dependencies
 
 - `erly-genserver-core` (layer 8, same-layer DAG per ADR 0009) -- reply
-  enums, `Outcome`, `ApplyResult`, `GenServerError<E>`, `classify`, mappers,
-  `apply_outcome`, `dispatch_event`.
+  enums (`CallReply`, `CastReply`, `InfoReply`, `SysReply`),
+  `Dispatch` / `Outcome` / `ApplyResult`, `GenServerError<E>`, `classify`,
+  the outcome mappers (`outcome_from_call_reply`,
+  `outcome_from_cast_reply`, `outcome_from_info_reply`,
+  `outcome_from_sys_reply`), and `apply_outcome`. The tokio drive loop
+  composes these into its own async dispatch (`dispatch_async`) rather
+  than reusing the sync `dispatch_event` from core, since the callbacks
+  are `async fn`.
 - `erly-node-substrate` (layer 6) -- `SubstrateEvent`, `SystemMessage`,
   `GenCallEnvelope` (used directly in the async trait).
 - `erly-node-tokio` (layer 7) -- `Node`, `AsyncMailbox`, `MailboxEvent`,
