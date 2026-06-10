@@ -125,14 +125,16 @@ impl fmt::Display for Pid {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing a [`Pid`] from its display string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PidParseError {
     /// The input does not match the `<node.id.serial>` shape.
     Format,
     /// The node atom string is not a valid [`Atom`].
     InvalidNode(crate::AtomError),
-    /// A numeric field (`id` or `serial`) is not a valid `u32`.
-    InvalidU32,
+    /// The `id` field is not a valid `u32`.
+    InvalidId(std::num::ParseIntError),
+    /// The `serial` field is not a valid `u32`.
+    InvalidSerial(std::num::ParseIntError),
 }
 
 impl fmt::Display for PidParseError {
@@ -140,7 +142,8 @@ impl fmt::Display for PidParseError {
         match self {
             Self::Format => f.write_str("pid string must have the form `<node.id.serial>`"),
             Self::InvalidNode(e) => write!(f, "invalid node atom: {e}"),
-            Self::InvalidU32 => f.write_str("numeric field is not a valid u32"),
+            Self::InvalidId(e) => write!(f, "id field is not a valid u32: {e}"),
+            Self::InvalidSerial(e) => write!(f, "serial field is not a valid u32: {e}"),
         }
     }
 }
@@ -149,7 +152,9 @@ impl std::error::Error for PidParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidNode(e) => Some(e),
-            _ => None,
+            Self::InvalidId(e) => Some(e),
+            Self::InvalidSerial(e) => Some(e),
+            Self::Format => None,
         }
     }
 }
@@ -184,8 +189,8 @@ impl FromStr for Pid {
         }
 
         let node: Atom = node_str.parse().map_err(PidParseError::InvalidNode)?;
-        let id: u32 = id_str.parse().map_err(|_| PidParseError::InvalidU32)?;
-        let serial: u32 = serial_str.parse().map_err(|_| PidParseError::InvalidU32)?;
+        let id: u32 = id_str.parse().map_err(PidParseError::InvalidId)?;
+        let serial: u32 = serial_str.parse().map_err(PidParseError::InvalidSerial)?;
 
         Ok(Pid::new(node, id, serial, 0))
     }
@@ -232,5 +237,26 @@ mod tests {
     fn pid_parse_error_display() {
         let e = "bad".parse::<Pid>().unwrap_err();
         assert!(!e.to_string().is_empty());
+    }
+
+    #[test]
+    fn pid_parse_error_preserves_typed_source() {
+        // InvalidId and InvalidSerial carry the ParseIntError as source.
+        let e = "<node@host.notanumber.0>".parse::<Pid>().unwrap_err();
+        assert!(
+            matches!(e, PidParseError::InvalidId(_)),
+            "expected InvalidId, got {e:?}"
+        );
+        assert!(
+            std::error::Error::source(&e).is_some(),
+            "source must be preserved"
+        );
+
+        let e2 = "<node@host.0.notanumber>".parse::<Pid>().unwrap_err();
+        assert!(
+            matches!(e2, PidParseError::InvalidSerial(_)),
+            "expected InvalidSerial, got {e2:?}"
+        );
+        assert!(std::error::Error::source(&e2).is_some());
     }
 }

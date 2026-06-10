@@ -70,14 +70,14 @@ impl fmt::Display for Mfa {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing an [`Mfa`] from its display string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum MfaParseError {
     /// The input does not match the `module:function/arity` shape.
     Format,
     /// A module or function atom token is not a valid [`Atom`].
     InvalidAtom(AtomError),
     /// The arity field is not a valid `u32`.
-    InvalidArity,
+    InvalidArity(std::num::ParseIntError),
 }
 
 impl fmt::Display for MfaParseError {
@@ -85,7 +85,7 @@ impl fmt::Display for MfaParseError {
         match self {
             Self::Format => f.write_str("mfa string must have the form `module:function/arity`"),
             Self::InvalidAtom(e) => write!(f, "invalid atom: {e}"),
-            Self::InvalidArity => f.write_str("arity field is not a valid u32"),
+            Self::InvalidArity(e) => write!(f, "arity field is not a valid u32: {e}"),
         }
     }
 }
@@ -94,7 +94,8 @@ impl std::error::Error for MfaParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidAtom(e) => Some(e),
-            _ => None,
+            Self::InvalidArity(e) => Some(e),
+            Self::Format => None,
         }
     }
 }
@@ -125,7 +126,7 @@ impl FromStr for Mfa {
         if arity_str.is_empty() {
             return Err(MfaParseError::Format);
         }
-        let arity: u32 = arity_str.parse().map_err(|_| MfaParseError::InvalidArity)?;
+        let arity: u32 = arity_str.parse().map_err(MfaParseError::InvalidArity)?;
         let module: Atom = module_str.parse().map_err(MfaParseError::InvalidAtom)?;
         let function: Atom = function_str.parse().map_err(MfaParseError::InvalidAtom)?;
         Ok(Mfa::new(module, function, arity))
@@ -278,6 +279,19 @@ mod tests {
     fn mfa_parse_error_display() {
         let e = "bad".parse::<Mfa>().unwrap_err();
         assert!(!e.to_string().is_empty());
+    }
+
+    #[test]
+    fn mfa_parse_error_preserves_typed_source() {
+        let e = "mod:func/notanumber".parse::<Mfa>().unwrap_err();
+        assert!(
+            matches!(e, MfaParseError::InvalidArity(_)),
+            "expected InvalidArity, got {e:?}"
+        );
+        assert!(
+            std::error::Error::source(&e).is_some(),
+            "ParseIntError source must be preserved"
+        );
     }
 
     #[test]

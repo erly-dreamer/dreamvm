@@ -71,14 +71,14 @@ impl fmt::Display for Port {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing a [`Port`] from its display string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PortParseError {
     /// The input does not match the `#Port<node.id>` shape.
     Format,
     /// The node atom string is not a valid [`Atom`].
     InvalidNode(crate::AtomError),
     /// The `id` field is not a valid `u64`.
-    InvalidU64,
+    InvalidU64(std::num::ParseIntError),
 }
 
 impl fmt::Display for PortParseError {
@@ -86,7 +86,7 @@ impl fmt::Display for PortParseError {
         match self {
             Self::Format => f.write_str("port string must have the form `#Port<node.id>`"),
             Self::InvalidNode(e) => write!(f, "invalid node atom: {e}"),
-            Self::InvalidU64 => f.write_str("id field is not a valid u64"),
+            Self::InvalidU64(e) => write!(f, "id field is not a valid u64: {e}"),
         }
     }
 }
@@ -95,7 +95,8 @@ impl std::error::Error for PortParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidNode(e) => Some(e),
-            _ => None,
+            Self::InvalidU64(e) => Some(e),
+            Self::Format => None,
         }
     }
 }
@@ -125,7 +126,7 @@ impl FromStr for Port {
         }
 
         let node: Atom = node_str.parse().map_err(PortParseError::InvalidNode)?;
-        let id: u64 = id_str.parse().map_err(|_| PortParseError::InvalidU64)?;
+        let id: u64 = id_str.parse().map_err(PortParseError::InvalidU64)?;
 
         Ok(Port::new(node, id, 0))
     }
@@ -168,5 +169,18 @@ mod tests {
     fn port_parse_error_display() {
         let e = "bad".parse::<Port>().unwrap_err();
         assert!(!e.to_string().is_empty());
+    }
+
+    #[test]
+    fn port_parse_error_preserves_typed_source() {
+        let e = "#Port<node@host.notanumber>".parse::<Port>().unwrap_err();
+        assert!(
+            matches!(e, PortParseError::InvalidU64(_)),
+            "expected InvalidU64, got {e:?}"
+        );
+        assert!(
+            std::error::Error::source(&e).is_some(),
+            "ParseIntError source must be preserved"
+        );
     }
 }
