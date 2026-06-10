@@ -233,7 +233,7 @@ local registry; no shared state, no thread-ownership model.
 - `global_multi_name_action = allow` escape hatch via
   `new_allowing_multi_name`.
 - `GlobalHostError<E>` generic over substrate error.
-- 4-test cross-substrate suite over `StubSubstrate`
+- 6-test cross-substrate suite over `StubSubstrate`
   (`tests/cross_substrate.rs`).
 
 ---
