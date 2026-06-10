@@ -206,14 +206,17 @@ observed in the same poll batch.
 
 - `ClusterClient::connect`, `with_adapter`, `peer`, `close`, `probe`,
   `set_timeout` implemented per the surface above.
-- One typed method per `erly-cluster::Session` verb (32 methods
-  spanning process / app / code / ets / system / net_kernel / global
-  domains). Each delegates by constructing a local `Session` over
-  `&mut self`'s adapter + rpc borrows.
-- `ClusterClientError` with `From<SessionError<DistBlockingError>>`,
-  `From<DistBlockingError>` (for `Connect`), `From<ZeroCreation>`,
-  and the blocking-only `RpcTimeout` / `NodeDown` variants.
-  `NodeDown` carries `reason: Option<NodeDownReason>` per ADR 0026.
+- One typed method per `erly-cluster::Session` verb, spanning process
+  / app / code / ets / system / net_kernel / global domains. Each
+  delegates by constructing a local `Session` over `&mut self`'s
+  adapter + rpc borrows.
+- `ClusterClientError` with `From<DistBlockingError>` (for `Connect`)
+  and `From<ZeroCreation>`, the `Cluster(SessionError<...>)` variant
+  populated via the public `map_session_error` helper (no blanket
+  `From`, so `RpcTimeout` / `NodeDown` / `Adapter` can be lifted to
+  top-level variants), and the blocking-only `RpcTimeout` / `NodeDown`
+  variants. `NodeDown` carries `reason: Option<NodeDownReason>` per
+  ADR 0026.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
 - Real-OTP integration test at
   `crates/erly-cluster-blocking/tests/realotp.rs`: not `#[ignore]`-gated

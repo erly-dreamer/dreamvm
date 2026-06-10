@@ -300,10 +300,6 @@ where
     /// Call `ets:info(Table, fixed)` -- whether the table is currently fixed.
     ///
     /// Returns `Ok(None)` if the table does not exist.
-    ///
-    /// Included for parity with the actual `Session` surface: `ets_fixed` /
-    /// `ets_fixation` post-date the scope doc's enumerated verb list (the doc
-    /// count is updated to 25 to match).
     pub fn ets_fixed(
         &mut self,
         table: ets::EtsTableId,
@@ -317,9 +313,6 @@ where
     /// Call `ets:info(Table, safe_fixed_monotonic_time)`.
     ///
     /// Returns `Ok(None)` if the table does not exist.
-    ///
-    /// Note: present in `Session` but not in the scope doc's 23-verb list;
-    /// included for parity with the actual `Session` surface.
     pub fn ets_fixation(
         &mut self,
         table: ets::EtsTableId,
