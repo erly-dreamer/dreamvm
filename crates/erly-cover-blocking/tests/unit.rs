@@ -105,7 +105,7 @@ fn make_snapshot(mode: CoverageMode) -> CoverageSnapshot {
         modules: Vec::new(),
         mode,
         path_used: CoverPath::Native,
-        at: std::time::Instant::now(),
+        at: std::time::SystemTime::now(),
     }
 }
 

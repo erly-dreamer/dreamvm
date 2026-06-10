@@ -33,7 +33,7 @@
 //! the counter array to `LineCoverage` entries grouped under each function.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use erly_beam_format::ParsedBeam;
 use erly_erl_ast::{Anno, Expr, Module as ErlModule};
@@ -510,7 +510,9 @@ fn map_branch_snapshot(
                     branch_kind,
                     generated: site.generated,
                     hit: count > 0,
-                    call_count: None,
+                    // Form-patch instrumentation always uses counters:add, so
+                    // the raw count is always available on this path.
+                    call_count: Some(count),
                 });
             }
 
@@ -1226,7 +1228,7 @@ pub(crate) fn fp_snapshot<A: erly_erldist::Adapter>(
         modules: Vec::new(),
         mode,
         path_used: CoverPath::FormPatch,
-        at: Instant::now(),
+        at: SystemTime::now(),
     };
 
     for state in states {
@@ -1704,6 +1706,18 @@ mod tests {
         assert_eq!(fc.branch_coverage.len(), 2);
         assert!(fc.branch_coverage[0].hit);
         assert!(!fc.branch_coverage[1].hit);
+        // Form-patch Branch mode always populates call_count (counters:add is
+        // unconditional; the raw count is always available).
+        assert_eq!(
+            fc.branch_coverage[0].call_count,
+            Some(3),
+            "branch arm with count=3 must have call_count=Some(3)"
+        );
+        assert_eq!(
+            fc.branch_coverage[1].call_count,
+            Some(0),
+            "unhit branch arm must have call_count=Some(0), not None"
+        );
         // Verify real labels and source lines.
         assert_eq!(fc.branch_coverage[0].node_line, 4);
         assert_eq!(fc.branch_coverage[1].node_line, 4);

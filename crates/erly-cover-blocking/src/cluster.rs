@@ -543,7 +543,7 @@ fn native_snapshot<A: Adapter>(
         modules: Vec::new(),
         mode: cs.mode,
         path_used: cs.resolved_path,
-        at: Instant::now(),
+        at: std::time::SystemTime::now(),
     };
     for module in &cs.instrumented {
         let (pending_id, msg) = rpc.call(

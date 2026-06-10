@@ -57,8 +57,13 @@ pub struct CoverageSnapshot {
     pub mode: CoverageMode,
     /// The instrumentation path actually used for this session.
     pub path_used: CoverPath,
-    /// Wall-clock instant when the snapshot was assembled on the Rust side.
-    pub at: std::time::Instant,
+    /// Wall-clock time when the snapshot was assembled on the Rust side.
+    ///
+    /// Uses [`std::time::SystemTime`] so the timestamp can be correlated with
+    /// system logs and peer-side timestamps. Monotonic timing (e.g. elapsed
+    /// duration between two snapshots) requires capturing `SystemTime::now()`
+    /// at both snapshot sites and computing the difference.
+    pub at: std::time::SystemTime,
 }
 
 /// Coverage data for one module.
@@ -79,26 +84,31 @@ pub struct ModuleCoverage {
 }
 
 /// Coverage data for one function.
-///
-/// `Clone` is not derived because `branch_coverage: Vec<BranchCoverage>` and
-/// [`BranchCoverage`] cannot be cloned (its `label` field uses a non-Clone type).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionCoverage {
     /// Function name atom.
     pub function: Atom,
     /// Function arity.
     pub arity: u32,
-    /// Function-level hit indicator. `Some(true/false)` when the snapshot
-    /// was taken under native `Function` or `FunctionCounters` mode (per
-    /// OTP's `get_function_coverage()` BIF in
-    /// `erts/emulator/beam/erl_bif_coverage.c`, which returns per-function
-    /// data with no clause granularity). `None` for form-patch modes,
-    /// where the per-clause `clauses` slot carries the data.
+    /// Function-level hit indicator.
+    ///
+    /// - **Native `Function` mode** (`ERTS_COV_FUNCTION`,
+    ///   `erts/emulator/beam/erl_bif_coverage.c:174-199`): OTP returns a
+    ///   boolean per function (`p[i] ? am_true : am_false`). Rust maps it
+    ///   directly to `Some(true)` / `Some(false)`.
+    /// - **Native `FunctionCounters` mode** (`ERTS_COV_FUNCTION_COUNTERS`,
+    ///   `erts/emulator/beam/erl_bif_coverage.c:201-227`): OTP returns an
+    ///   integer count per function (`make_small(MIN(p[i], MAX_SMALL))`).
+    ///   Rust derives `hit = count > 0` and preserves the raw count in
+    ///   `call_count`.
+    /// - **Form-patch path**: `None`; per-clause data is in `clauses`.
     pub hit: Option<bool>,
-    /// Function-level execution count. `Some(n)` under native
-    /// `FunctionCounters` mode; `None` otherwise. Mirrors the per-function
-    /// `Uint` counter returned by the OTP BIF under
-    /// `ERTS_COV_FUNCTION_COUNTERS`.
+    /// Function-level execution count.
+    ///
+    /// `Some(n)` under native `FunctionCounters` mode (count derived from
+    /// the OTP BIF's `Uint` counter). `None` under native `Function` mode
+    /// (wire format is boolean) and on the form-patch path (per-clause
+    /// `ClauseCoverage::call_count` carries the data there instead).
     pub call_count: Option<u64>,
     /// Per-clause coverage; one entry per function clause.
     pub clauses: Vec<ClauseCoverage>,
@@ -133,11 +143,7 @@ pub struct LineCoverage {
 }
 
 /// Coverage data for one branch site (form-patch only).
-///
-/// `Clone` is not derived because [`BranchLabel`] (from `erly-erl-rewrite`)
-/// does not implement `Clone`. Consumers that need to clone a `BranchCoverage`
-/// can construct one from its fields.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BranchCoverage {
     /// Source line of the branch node (the `case`/`if`/`receive`/`try` keyword).
     pub node_line: u32,
@@ -149,7 +155,11 @@ pub struct BranchCoverage {
     pub generated: bool,
     /// Whether the branch was taken at least once.
     pub hit: bool,
-    /// Execution count; `Some` when the form-patch counter mode is active.
+    /// Execution count; `Some(n)` on the form-patch branch path (the
+    /// form-patch instrumentation always uses `counters:add` so the raw
+    /// count is always available). `None` only when the producer did not
+    /// populate it (e.g. a snapshot synthesised in tests or a future path
+    /// that does not track counts).
     pub call_count: Option<u64>,
 }
 
@@ -194,5 +204,46 @@ mod tests {
             functions: vec![],
         };
         assert!(mc.file.is_none());
+    }
+
+    #[test]
+    fn function_coverage_is_clone() {
+        // BranchLabel and BranchKind both derive Clone+Copy; FunctionCoverage
+        // must be Clone (the prior "not Clone because BranchLabel isn't Clone"
+        // doc was wrong).
+        let fc = FunctionCoverage {
+            function: Atom::known("go"),
+            arity: 0,
+            hit: Some(false),
+            call_count: None,
+            clauses: vec![],
+            line_coverage: vec![],
+            branch_coverage: vec![BranchCoverage {
+                node_line: 5,
+                label: BranchLabel::Clause { index: 0, total: 2 },
+                branch_kind: BranchKind::Case,
+                generated: false,
+                hit: false,
+                call_count: Some(0),
+            }],
+        };
+        let cloned = fc.clone();
+        assert_eq!(cloned.branch_coverage.len(), 1);
+        assert_eq!(cloned.branch_coverage[0].call_count, Some(0));
+    }
+
+    #[test]
+    fn branch_coverage_is_clone() {
+        let bc = BranchCoverage {
+            node_line: 10,
+            label: BranchLabel::Clause { index: 1, total: 3 },
+            branch_kind: BranchKind::If,
+            generated: false,
+            hit: true,
+            call_count: Some(7),
+        };
+        let cloned = bc.clone();
+        assert_eq!(cloned.node_line, 10);
+        assert_eq!(cloned.call_count, Some(7));
     }
 }

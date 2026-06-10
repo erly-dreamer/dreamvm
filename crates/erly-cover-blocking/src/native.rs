@@ -732,7 +732,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::Function,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         assert!(matches!(
             parse_get_coverage(
@@ -756,7 +756,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::Function,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         assert!(matches!(
             parse_get_coverage(
@@ -781,7 +781,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::Function,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         assert!(matches!(
             parse_get_coverage(
@@ -807,7 +807,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::Function,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         parse_get_coverage(
             CoverageMode::Function,
@@ -842,7 +842,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::FunctionCounters,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         parse_get_coverage(
             CoverageMode::FunctionCounters,
@@ -871,7 +871,7 @@ mod tests {
             modules: Vec::new(),
             mode: CoverageMode::Line,
             path_used: CoverPath::Native,
-            at: std::time::Instant::now(),
+            at: std::time::SystemTime::now(),
         };
         parse_get_coverage(CoverageMode::Line, Atom::known("mymod"), list, &mut snap).unwrap();
         assert_eq!(snap.modules.len(), 1);

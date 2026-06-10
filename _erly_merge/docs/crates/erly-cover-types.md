@@ -46,9 +46,8 @@ the `CoverageMode` and `CoverPath` enums; and a re-export of `BranchKind` /
 `BranchLabel` from `erly-erl-rewrite` (the canonical home for branch-site
 identity -- not forked here).
 
-`FunctionCoverage` and `BranchCoverage` are deliberately not `Clone`
-(`BranchLabel` is not `Clone`); consumers that need a copy reconstruct from
-fields.
+`FunctionCoverage` and `BranchCoverage` both derive `Clone` (`BranchLabel`
+and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
 
 ## Out of scope
 

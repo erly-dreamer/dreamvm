@@ -1,6 +1,6 @@
 //! `CoverTokioClient` -- async native-path coverage session.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use erly_cover_blocking::_internals::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
@@ -361,7 +361,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             modules: Vec::new(),
             mode,
             path_used: CoverPath::Native,
-            at: Instant::now(),
+            at: SystemTime::now(),
         };
         for module in &self.instrumented {
             let env = RpcEnvelope {

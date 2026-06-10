@@ -1,6 +1,6 @@
 //! `CoverSession` and `ClusterCoverSession` runtime.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
 use erly_erldist::{Adapter, DistMessage};
@@ -640,7 +640,7 @@ fn native_snapshot<A: Adapter>(
         modules: Vec::new(),
         mode,
         path_used: CoverPath::Native,
-        at: Instant::now(),
+        at: SystemTime::now(),
     };
     for module in modules {
         let (pending_id, msg) = rpc.call(
