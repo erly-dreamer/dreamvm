@@ -122,7 +122,13 @@ pub enum SupervisorHostError<E> {
     /// starter for every pending restart; if the entry is absent the state
     /// machine cannot safely continue, so the supervisor surfaces this error
     /// instead of panicking.
-    #[error("missing start closure for child '{child_id}' during restart")]
+    #[error(
+        "erly-supervisor-host bridge invariant violated: core queued a restart \
+         for child '{child_id}' but no starter is registered. This indicates \
+         the bridge's starters map fell out of sync with core state -- likely \
+         a bridge bug (drain_pending_starts / reconcile_starters), not a \
+         consumer error"
+    )]
     MissingStarter {
         /// The child id whose starter was expected but not found.
         child_id: Atom,

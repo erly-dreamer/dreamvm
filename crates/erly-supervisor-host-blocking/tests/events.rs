@@ -872,3 +872,61 @@ fn start_dynamic_child_ignored_returns_none() {
         "Ignored dynamic start must not produce supervisor events; got {events:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ChildSpec Debug
+// ---------------------------------------------------------------------------
+
+/// `ChildSpec`'s `Debug` impl renders the closure as a stable pointer to its
+/// `Arc` allocation, so two specs sharing one start closure render
+/// identically and distinct closures render distinctly. This is enough signal
+/// for postmortem inspection of a `ChildSpec` (e.g. from logs / panic
+/// output) without leaking closure internals.
+#[test]
+fn child_spec_debug_renders_pointer_for_start_fn() {
+    let spec_a = permanent_subscribed_spec("alpha");
+    let spec_a_again = ChildSpec {
+        id: Atom::known("alpha2"),
+        start_fn: spec_a.start_fn.clone(),
+        restart_type: spec_a.restart_type,
+        shutdown: spec_a.shutdown,
+        child_type: spec_a.child_type,
+        modules: spec_a.modules.clone(),
+        significant: spec_a.significant,
+    };
+    let spec_b = transient_subscribed_spec("beta");
+
+    let dbg_a = format!("{:?}", spec_a);
+    let dbg_a_again = format!("{:?}", spec_a_again);
+    let dbg_b = format!("{:?}", spec_b);
+
+    // The new repr names the type and includes a hex pointer.
+    assert!(
+        dbg_a.contains("start_fn: Arc<dyn Fn> at 0x"),
+        "Debug must name Arc<dyn Fn> and a pointer; got {dbg_a}"
+    );
+
+    // Specs sharing the same start closure render the same pointer.
+    let ptr_a = extract_start_fn_ptr(&dbg_a);
+    let ptr_a_again = extract_start_fn_ptr(&dbg_a_again);
+    assert_eq!(
+        ptr_a, ptr_a_again,
+        "shared start_fn must render the same pointer; got {dbg_a} vs {dbg_a_again}"
+    );
+
+    // Distinct start closures render distinct pointers.
+    let ptr_b = extract_start_fn_ptr(&dbg_b);
+    assert_ne!(
+        ptr_a, ptr_b,
+        "distinct start_fn allocations must render distinct pointers; got {dbg_a} vs {dbg_b}"
+    );
+}
+
+/// Pull the `start_fn` pointer hex out of a `Debug`-rendered ChildSpec.
+fn extract_start_fn_ptr(dbg: &str) -> String {
+    let needle = "start_fn: Arc<dyn Fn> at ";
+    let start = dbg.find(needle).expect("start_fn field present") + needle.len();
+    let tail = &dbg[start..];
+    let end = tail.find([',', ' ', '}']).unwrap_or(tail.len());
+    tail[..end].to_string()
+}

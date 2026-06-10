@@ -137,6 +137,11 @@ pub struct ChildSpec<S: NodeSubstrate> {
 
 impl<S: NodeSubstrate> std::fmt::Debug for ChildSpec<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Render the closure as the pointer to its Arc allocation so two
+        // ChildSpecs sharing one start closure render identically and
+        // distinct closures render distinctly -- enough signal for
+        // postmortem inspection without exposing the closure's type.
+        let start_fn_ptr = Arc::as_ptr(&self.start_fn) as *const ();
         f.debug_struct("ChildSpec")
             .field("id", &self.id)
             .field("restart_type", &self.restart_type)
@@ -144,7 +149,7 @@ impl<S: NodeSubstrate> std::fmt::Debug for ChildSpec<S> {
             .field("child_type", &self.child_type)
             .field("modules", &self.modules)
             .field("significant", &self.significant)
-            .field("start_fn", &"<Arc<dyn Fn>>")
+            .field("start_fn", &format_args!("Arc<dyn Fn> at {start_fn_ptr:p}"))
             .finish()
     }
 }
