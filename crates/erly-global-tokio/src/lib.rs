@@ -14,3 +14,7 @@ pub mod error;
 
 pub use client::GlobalClient;
 pub use error::GlobalClientError;
+
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;

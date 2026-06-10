@@ -8,7 +8,7 @@ use erly_instrument::{Allocations, Carriers, parse_allocations_term, parse_carri
 use erly_instrument_blocking::_internals::{encode_allocations_call, encode_carriers_call};
 use erly_instrument_blocking::{AllocationsOptions, CarriersOptions};
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
 
 use crate::error::InstrumentTokioClientError;
@@ -81,10 +81,11 @@ impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Equivalent to dropping the client (which triggers a shutdown command);
-    /// surfaced explicitly so callers can `await` the clean exit.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     /// Snapshot `instrument:allocations/1` per `opts`.

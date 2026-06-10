@@ -6,7 +6,7 @@ use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_msacc::{MsaccData, parse_term};
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT};
+use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::NodeName;
 
 use crate::error::MsaccTokioClientError;
@@ -84,10 +84,11 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Equivalent to dropping the client (which triggers a shutdown command);
-    /// surfaced explicitly so callers can `await` the clean exit.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     /// Probe `msacc:available/0`.

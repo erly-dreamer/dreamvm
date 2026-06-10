@@ -22,3 +22,7 @@ pub use erly_supervisor::{
     ChildCounts, ChildInfo, ChildMutationReason, ChildState, ChildType, RestartChildOk,
     StartChildResult,
 };
+
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;

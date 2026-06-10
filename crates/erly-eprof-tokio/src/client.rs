@@ -14,7 +14,7 @@ use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_file::encode_read_file_call;
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT};
+use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofTokioClientError;
@@ -190,15 +190,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Sends `DriverCmd::Shutdown` and awaits the driver task's exit
-    /// before returning; on success the task has finished. Distinct
-    /// from drop: dropping the client closes the mpsc command channel
-    /// and returns immediately, and the task exits asynchronously when
-    /// it next observes the closed channel. Both paths eventually stop
-    /// the task; only `close` guarantees task completion before the
-    /// call returns.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.

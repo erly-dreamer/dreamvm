@@ -74,6 +74,10 @@ pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofMo
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;
+
 // Re-export Term so consumers pattern-matching on BadRpc { reason } or
 // UnexpectedReply { term } variants do not need a direct erly-etf dep.
 pub use erly_etf::Term;

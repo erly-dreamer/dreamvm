@@ -34,3 +34,7 @@ pub use erly_code::{
 // Re-export upstream dist / connection types consumers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
+
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;

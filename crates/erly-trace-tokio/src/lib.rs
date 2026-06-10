@@ -83,3 +83,7 @@ pub use erly_trace_blocking::{
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 pub use erly_trace_events::TraceEvent;
+
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;

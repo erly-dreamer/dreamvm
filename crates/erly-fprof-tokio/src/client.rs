@@ -10,7 +10,7 @@ use erly_fprof_blocking::_internals::{
 };
 use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::FprofTokioClientError;
@@ -140,8 +140,12 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     }
 
     /// Graceful shutdown of the async driver task.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    ///
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     // -------------------------------------------------------------------------

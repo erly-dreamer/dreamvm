@@ -12,7 +12,7 @@ use erly_app_runtime::{
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeClientError;
@@ -88,8 +88,12 @@ impl<A: AsyncAdapter + Send + 'static> AppRuntimeClient<A> {
     }
 
     /// Graceful shutdown of the async driver task.
-    pub async fn close(self) {
-        let _ = self.0.shutdown().await;
+    ///
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.0.shutdown().await
     }
 
     // ----- which_applications -----

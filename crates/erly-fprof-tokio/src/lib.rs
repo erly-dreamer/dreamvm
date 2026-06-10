@@ -78,6 +78,10 @@ pub use erly_erldist_tokio::ConnectOptions;
 // consumers can name them without adding a direct dep on erly-symbols.
 pub use erly_symbols::Pid;
 
+// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// without adding `erly-rpc-tokio` as a direct dep.
+pub use erly_rpc_tokio::ShutdownResult;
+
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {

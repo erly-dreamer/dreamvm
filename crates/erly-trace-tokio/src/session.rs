@@ -6,7 +6,7 @@ use std::time::Duration;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_trace_blocking::{_recipe_internals as recipe, Limits, Recipe, TraceClientError};
 use erly_tracer_client::{TraceEvent, TracerClient};
@@ -97,9 +97,13 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         &self.peer_info
     }
 
-    /// Graceful shutdown.
-    pub async fn close(self) {
-        let _ = self.inner.shutdown().await;
+    /// Graceful shutdown of the async driver task.
+    ///
+    /// Returns [`ShutdownResult`] so callers can observe whether the driver
+    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
+    /// Callers who do not care can use `let _ = client.close().await`.
+    pub async fn close(self) -> ShutdownResult {
+        self.inner.shutdown().await
     }
 
     /// Start a trace session per `recipe_cfg`.
