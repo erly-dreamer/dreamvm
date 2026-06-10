@@ -71,7 +71,7 @@ mod error;
 mod scope;
 mod wire;
 
-pub use client::EprofClient;
+pub use client::{ANALYZE_RPC_TIMEOUT, EprofClient};
 pub use erly_erldist_blocking::Adapter;
 pub use error::EprofClientError;
 pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};

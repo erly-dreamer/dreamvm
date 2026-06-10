@@ -718,3 +718,106 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
         "expected BadRpc for timer:sleep/1, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// _with_timeout variants
+// ---------------------------------------------------------------------------
+
+/// `stop_profiling_with_timeout` with a valid reply returns Ok(()).
+///
+/// Confirms the variant forwards the reply through the same decoder as
+/// `stop_profiling`, independently of which constant the caller picks for
+/// the deadline.
+#[test]
+fn stop_profiling_with_timeout_ok_returns_unit() {
+    let (mut live, _) = build_live(vec![atom_term("profiling_stopped")]);
+    let result = live.stop_profiling_with_timeout(Duration::from_secs(60));
+    assert!(
+        result.is_ok(),
+        "expected Ok(()) from stop_profiling_with_timeout, got {result:?}"
+    );
+}
+
+/// `stop_profiling_with_timeout` with a very short timeout and no reply
+/// surfaces `RpcTimeout`.
+///
+/// Confirms the caller-supplied deadline is actually used: a zero-ms timeout
+/// fires before the (non-existent) reply arrives.
+#[test]
+fn stop_profiling_with_timeout_short_deadline_times_out() {
+    let (mut live, _) = build_live(vec![]); // No reply queued.
+    let err = live
+        .stop_profiling_with_timeout(Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::RpcTimeout { .. }),
+        "expected RpcTimeout from stop_profiling_with_timeout, got {err:?}"
+    );
+}
+
+/// `analyze_with_timeout` with a valid reply returns an `EprofAnalysis`.
+#[test]
+fn analyze_with_timeout_ok_returns_analysis() {
+    let replies = vec![
+        atom_term("ok"),      // eprof:analyze -> ok
+        read_file_ok_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),      // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.analyze_with_timeout(Duration::from_secs(60));
+    assert!(
+        result.is_ok(),
+        "expected Ok(EprofAnalysis) from analyze_with_timeout, got {result:?}"
+    );
+}
+
+/// `analyze_with_timeout` with a very short timeout and no reply surfaces
+/// `RpcTimeout`.
+#[test]
+fn analyze_with_timeout_short_deadline_times_out() {
+    let (mut live, _) = build_live(vec![]); // No reply queued.
+    let err = live
+        .analyze_with_timeout(Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::RpcTimeout { .. }),
+        "expected RpcTimeout from analyze_with_timeout, got {err:?}"
+    );
+}
+
+/// `analyze_procs_with_timeout` with a valid reply returns an `EprofAnalysis`
+/// in procs mode.
+#[test]
+fn analyze_procs_with_timeout_ok_returns_procs_mode_analysis() {
+    let replies = vec![
+        atom_term("ok"),            // eprof:analyze(procs,...) -> ok
+        read_file_procs_ok_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),            // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.analyze_procs_with_timeout(Duration::from_secs(60));
+    assert!(
+        result.is_ok(),
+        "expected Ok(EprofAnalysis) from analyze_procs_with_timeout, got {result:?}"
+    );
+    let analysis = result.unwrap();
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Procs,
+        "analyze_procs_with_timeout must return Procs mode"
+    );
+}
+
+/// `analyze_procs_with_timeout` with a very short timeout and no reply
+/// surfaces `RpcTimeout`.
+#[test]
+fn analyze_procs_with_timeout_short_deadline_times_out() {
+    let (mut live, _) = build_live(vec![]); // No reply queued.
+    let err = live
+        .analyze_procs_with_timeout(Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::RpcTimeout { .. }),
+        "expected RpcTimeout from analyze_procs_with_timeout, got {err:?}"
+    );
+}

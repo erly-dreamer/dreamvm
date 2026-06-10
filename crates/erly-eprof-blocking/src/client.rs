@@ -21,14 +21,27 @@ use crate::wire::{
     encode_stop_profiling_call,
 };
 
-/// Per-call timeout for `eprof:stop_profiling/0` and `eprof:analyze/2`.
+/// Safe-default per-call timeout for `eprof:stop_profiling/0` and
+/// `eprof:analyze/2`.
 ///
-/// With a restricted `EprofPattern` (e.g. `EprofPattern::module(...)`)
-/// these calls are fast: only the traced MFAs are iterated. With the
-/// wildcard `EprofPattern::ANY` on a real OTP node with hundreds of
-/// loaded modules, `stop_profiling` + `analyze` can take many seconds.
-/// The 30s budget covers the wildcard case; callers using a restricted
-/// pattern will return well within `DEFAULT_RPC_TIMEOUT`.
+/// `eprof:stop_profiling/0` triggers `eprof`'s `collect_bpd` pass, which
+/// calls `erlang:trace_info` per MFA across every module returned by
+/// `code:all_loaded()`. `eprof:analyze/2` then walks the same per-MFA
+/// table to write the report. Wall time scales with the number of loaded
+/// modules on the peer.
+///
+/// This constant is sized for **small-to-medium nodes** (up to ~hundreds
+/// of loaded modules). It is a per-call bound -- it covers exactly one
+/// `stop_profiling` or `analyze` RPC, not the whole sample lifecycle.
+///
+/// For **wildcard profiling on nodes with thousands of loaded modules**,
+/// use [`EprofClient::stop_profiling_with_timeout`],
+/// [`EprofClient::analyze_with_timeout`], or
+/// [`EprofClient::analyze_procs_with_timeout`] instead. Those variants
+/// accept an explicit `Duration` so the caller can set a deadline that
+/// matches the node's module count. Set it generously: these operations
+/// are a one-time per-profile bookend; timing out early is worse than
+/// waiting slightly longer.
 pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Produce a per-instance temp file path for `eprof:log/1` + `file:read_file/1`.
@@ -167,17 +180,24 @@ impl<A: Adapter> EprofClient<A> {
     /// for a reply before returning [`EprofClientError::RpcTimeout`]).
     /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
     ///
-    /// Note: `stop_profiling` and `analyze` always use `ANALYZE_RPC_TIMEOUT`
-    /// (30s) regardless of this setting, because their run-time is bounded by
-    /// the size of the traced MFA set rather than the caller's latency budget.
+    /// Note: `stop_profiling`, `analyze`, and `analyze_procs` always use
+    /// [`ANALYZE_RPC_TIMEOUT`] (30s) regardless of this setting. To override
+    /// the deadline for those calls, use the `_with_timeout` variants:
+    /// [`stop_profiling_with_timeout`], [`analyze_with_timeout`],
+    /// [`analyze_procs_with_timeout`].
+    ///
+    /// [`stop_profiling_with_timeout`]: EprofClient::stop_profiling_with_timeout
+    /// [`analyze_with_timeout`]: EprofClient::analyze_with_timeout
+    /// [`analyze_procs_with_timeout`]: EprofClient::analyze_procs_with_timeout
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment. Applies to every subsequent query on this client,
-    /// except `stop_profiling` and `analyze` which always use
-    /// `ANALYZE_RPC_TIMEOUT`.
+    /// except `stop_profiling`, `analyze`, and `analyze_procs` which always
+    /// use [`ANALYZE_RPC_TIMEOUT`]. Use the `_with_timeout` variants to
+    /// control those calls individually.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -396,6 +416,94 @@ impl<A: Adapter> EprofClient<A> {
         let reply = self
             .0
             .run_rpc_with_timeout(encode_analyze_procs_call(), ANALYZE_RPC_TIMEOUT)?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofClientError::NothingToAnalyze);
+        }
+        self.read_and_parse_log()
+    }
+
+    /// Stop call-time tracing with an explicit per-call timeout.
+    ///
+    /// Equivalent to [`stop_profiling`] but uses `timeout` instead of
+    /// [`ANALYZE_RPC_TIMEOUT`].
+    ///
+    /// ## When to use this
+    ///
+    /// `eprof:stop_profiling/0` triggers `eprof`'s `collect_bpd` pass:
+    /// for every module returned by `code:all_loaded()` it calls
+    /// `erlang:trace_info` per MFA. Wall time scales with the number of
+    /// loaded modules. On nodes with thousands of loaded modules and a
+    /// wildcard [`EprofPattern::ANY`] pattern, this can easily exceed 30s.
+    ///
+    /// Set `timeout` generously. This is a one-time per-profile bookend;
+    /// over-budget is preferable to under-budget. A rule of thumb:
+    /// `Duration::from_secs(60)` for ~1 000 modules, `from_secs(120)` for
+    /// ~5 000+ modules.
+    ///
+    /// [`stop_profiling`]: EprofClient::stop_profiling
+    pub fn stop_profiling_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), EprofClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_stop_profiling_call(), timeout)?;
+        extract_stop_profiling_reply(reply)
+    }
+
+    /// Collect call-time data with an explicit per-call timeout.
+    ///
+    /// Equivalent to [`analyze`] but uses `timeout` instead of
+    /// [`ANALYZE_RPC_TIMEOUT`].
+    ///
+    /// ## When to use this
+    ///
+    /// `eprof:analyze/2` walks the per-MFA `Bpd` table collected by
+    /// `stop_profiling` and writes the full report to the log file. The
+    /// same module-count scaling applies: on nodes with thousands of loaded
+    /// modules the 30s safe-default can be insufficient.
+    ///
+    /// Set `timeout` generously for the same reason as
+    /// [`stop_profiling_with_timeout`]: over-budget is preferable to
+    /// under-budget for a one-time per-profile step.
+    ///
+    /// [`analyze`]: EprofClient::analyze
+    /// [`stop_profiling_with_timeout`]: EprofClient::stop_profiling_with_timeout
+    pub fn analyze_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_call(), timeout)?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofClientError::NothingToAnalyze);
+        }
+        self.read_and_parse_log()
+    }
+
+    /// Collect per-process call-time data with an explicit per-call timeout.
+    ///
+    /// Equivalent to [`analyze_procs`] but uses `timeout` instead of
+    /// [`ANALYZE_RPC_TIMEOUT`].
+    ///
+    /// ## When to use this
+    ///
+    /// Same scaling concern as [`analyze_with_timeout`]: `eprof:analyze/2`
+    /// in procs mode iterates the same per-MFA table and is equally
+    /// affected by module count. Set `timeout` generously.
+    ///
+    /// [`analyze_procs`]: EprofClient::analyze_procs
+    /// [`analyze_with_timeout`]: EprofClient::analyze_with_timeout
+    pub fn analyze_procs_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_procs_call(), timeout)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofClientError::NothingToAnalyze);

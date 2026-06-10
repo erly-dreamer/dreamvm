@@ -173,7 +173,26 @@ impl<A: Adapter> EprofClient<A> {
     pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofClientError>;
     pub fn stop(&mut self) -> Result<(), EprofClientError>;
 
-    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    // Per-call timeout overrides for the analyze-heavy methods.
+    // Use these on nodes with thousands of loaded modules where the 30s
+    // ANALYZE_RPC_TIMEOUT safe-default is insufficient.
+    pub fn stop_profiling_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), EprofClientError>;
+    pub fn analyze_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofClientError>;
+    pub fn analyze_procs_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofClientError>;
+
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method
+    // except stop_profiling, analyze, and analyze_procs which use
+    // ANALYZE_RPC_TIMEOUT. Use the _with_timeout variants above to
+    // control those calls individually.
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
@@ -288,18 +307,17 @@ pub enum EprofClientError {
    (by the consumer or by `sample`'s cleanup step). Drop closes the
    dist socket.
 9. **`eprof:stop/0` uses `DEFAULT_RPC_TIMEOUT` (5s); `stop_profiling` and
-   `analyze` use `ANALYZE_RPC_TIMEOUT` (30s).** OTP `eprof.erl:97` calls
-   `gen_server:call(?MODULE, stop, infinity)`. This crate uses
-   `DEFAULT_RPC_TIMEOUT` (5s) for `stop`. The stop handler is instantaneous
-   but a backlogged gen_server mailbox (e.g. an `analyze` call ahead of
-   `stop`) could exhaust the 5s window where OTP would wait indefinitely.
-   Fine-grained callers who need longer can call
-   `set_rpc_timeout(Duration::from_secs(60))` before `stop()`.
-   `stop_profiling` and `analyze` / `analyze_procs` use a separate
-   `ANALYZE_RPC_TIMEOUT` (30s) rather than `DEFAULT_RPC_TIMEOUT` (5s),
-   because large eprof gen_server mailboxes and slow trace-file analysis
-   steps frequently exceed 5s. Callers that need tighter timeouts on
-   those calls should call `set_rpc_timeout` before invoking them.
+   `analyze` use `ANALYZE_RPC_TIMEOUT` (30s) as a safe default.**
+   `stop_profiling` triggers `eprof`'s `collect_bpd` pass: for every module
+   returned by `code:all_loaded()` it calls `erlang:trace_info` per MFA.
+   `analyze` walks the same per-MFA table to write the report. Wall time
+   scales with module count. `ANALYZE_RPC_TIMEOUT` (30s) is sized for
+   small-to-medium nodes (up to ~hundreds of loaded modules). On nodes
+   with thousands of loaded modules and a wildcard `EprofPattern::ANY`
+   pattern, 30s can be insufficient. In those cases use the explicit-
+   timeout variants: `stop_profiling_with_timeout`, `analyze_with_timeout`,
+   `analyze_procs_with_timeout`. Set the deadline generously: these are
+   one-time per-profile bookend steps.
 10. **Temp file path is fixed.** `/tmp/erly_eprof_blocking_<peer>.log` is used
    for `eprof:log/1` and `file:read_file/1`. Tool builders run one
    profiling pass at a time; concurrent sessions are not supported.

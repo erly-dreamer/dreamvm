@@ -77,8 +77,10 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     // Gleader bootstrap intentionally skipped.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
-    // Per-client RPC timeout (default 5s). stop_profiling and
-    // analyze always use ANALYZE_RPC_TIMEOUT (30s) regardless.
+    // Per-client RPC timeout (default 5s). stop_profiling, analyze, and
+    // analyze_procs always use ANALYZE_RPC_TIMEOUT (30s) regardless.
+    // Use the _with_timeout variants below to control those calls
+    // individually.
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
@@ -102,6 +104,22 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     pub async fn analyze(&self) -> Result<EprofAnalysis, EprofTokioClientError>;
     pub async fn analyze_procs(&self) -> Result<EprofAnalysis, EprofTokioClientError>;
     pub async fn stop(&self) -> Result<(), EprofTokioClientError>;
+
+    // Per-call timeout overrides for the analyze-heavy methods.
+    // Use these on nodes with thousands of loaded modules where the 30s
+    // ANALYZE_RPC_TIMEOUT safe-default is insufficient.
+    pub async fn stop_profiling_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), EprofTokioClientError>;
+    pub async fn analyze_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofTokioClientError>;
+    pub async fn analyze_procs_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofTokioClientError>;
 
     // Sugar: start gen_server, log, start_profiling, sleep,
     // stop_profiling, analyze, read_file, parse, stop gen_server.
@@ -186,8 +204,14 @@ async-specific notes:
    `already_started` is treated as success. Callers do not need a
    separate `start()` call.
 3. **`stop_profiling` and `analyze`/`analyze_procs` use `ANALYZE_RPC_TIMEOUT`
-   (30s).** Same reasoning as the blocking sibling: these calls iterate
-   every traced MFA and can take many seconds on unscoped profiling passes.
+   (30s) as a safe default.** Same reasoning as the blocking sibling:
+   `stop_profiling` triggers `eprof`'s `collect_bpd` pass which calls
+   `erlang:trace_info` per MFA across every module returned by
+   `code:all_loaded()`. `analyze` walks the same table. Wall time scales
+   with module count. `ANALYZE_RPC_TIMEOUT` (30s) is sized for small-to-
+   medium nodes. For nodes with thousands of loaded modules use
+   `stop_profiling_with_timeout`, `analyze_with_timeout`, or
+   `analyze_procs_with_timeout` and set the deadline generously.
 4. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly.
    `close()` shuts down the async driver task. Drop also triggers a
    shutdown command, but does not issue any RPC.
@@ -307,10 +331,11 @@ node; in single-tenant deployments this is acceptable.
 
 ## Open questions
 
-1. **Should `sample` expose a configurable per-call timeout?** v0.1 uses
-   `DEFAULT_RPC_TIMEOUT` (5s) for non-analyze steps and `ANALYZE_RPC_TIMEOUT`
-   (30s) for stop_profiling and analyze. Surfaces if a consumer hits the
-   defaults.
+1. ~~**Should `stop_profiling`/`analyze` expose a configurable per-call
+   timeout?**~~ *Resolved.* `stop_profiling_with_timeout`,
+   `analyze_with_timeout`, and `analyze_procs_with_timeout` are shipped.
+   The non-suffixed methods retain `ANALYZE_RPC_TIMEOUT` (30s) as the
+   safe default for small-to-medium nodes.
 2. **Should `NothingToAnalyze` be `Ok(None)` instead of `Err`?** Same
    question as the blocking sibling; revisit if consumers surface the
    distinction as actionable.
