@@ -73,9 +73,15 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
 
     let anno = map_get(&pairs, "anno").cloned().unwrap_or(Term::Nil);
 
-    let file = map_get(&pairs, "file").and_then(decode_binary_or_charlist_path);
+    let file = match map_get(&pairs, "file") {
+        Some(t) => decode_binary_or_charlist_path(t, "metadata:file")?,
+        None => None,
+    };
 
-    let relative_file = map_get(&pairs, "relative_file").and_then(decode_binary_or_charlist_path);
+    let relative_file = match map_get(&pairs, "relative_file") {
+        Some(t) => decode_binary_or_charlist_path(t, "metadata:relative_file")?,
+        None => None,
+    };
 
     let deprecated = {
         match map_get(&pairs, "deprecated") {
@@ -86,8 +92,15 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
 
     let defines_behaviour = {
         match map_get(&pairs, "defines_behaviour") {
-            Some(Term::Atom(a)) => a.as_str() == "true",
-            _ => false,
+            None => false,
+            Some(Term::Atom(a)) if a.as_str() == "true" => true,
+            Some(Term::Atom(a)) if a.as_str() == "false" => false,
+            Some(other) => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: "metadata:defines_behaviour: expected atom true or false",
+                    payload: describe(other),
+                });
+            }
         }
     };
 
@@ -195,8 +208,8 @@ fn decode_definition(term: Term) -> Result<Definition, DbgiError> {
     // Clauses: list of {Meta, Args, Guards, Body}
     let clauses_list = expect_list(it.next().unwrap(), "definition clauses")?;
 
-    let line = meta_line(&meta_terms);
-    let source_file = meta_file(&meta_terms);
+    let line = meta_line(&meta_terms)?;
+    let source_file = meta_file(&meta_terms)?;
 
     let clauses = clauses_list
         .into_iter()
@@ -238,7 +251,7 @@ fn decode_clause(term: Term) -> Result<Clause, DbgiError> {
     let guards = it.next().unwrap();
     let body = it.next().unwrap();
 
-    let line = meta_line(&meta_terms);
+    let line = meta_line(&meta_terms)?;
 
     Ok(Clause {
         args,
@@ -476,7 +489,12 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
             }
             let line = match &elems[1] {
                 Term::SmallInteger(n) => u32::from(*n),
-                Term::Integer(n) if *n >= 0 => u32::try_from(*n).unwrap_or(0),
+                Term::Integer(n) if *n >= 0 => {
+                    u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                        reason: "absform attribute line overflow",
+                        payload: TermDescription::Integer((*n).into()),
+                    })?
+                }
                 other => {
                     return Err(DbgiError::UnexpectedShape {
                         reason: "absform attribute line not an integer",
@@ -557,23 +575,56 @@ fn collect_export_type_names(payload: &Term, out: &mut std::collections::HashSet
 /// The Elixir compiler's `:file` and `:relative_file` keys can be either a
 /// binary (`Term::Binary`) or an Erlang charlist (`Term::List` of integers),
 /// depending on the BEAM toolchain version and bootstrap mode.
-fn decode_binary_or_charlist_path(term: &Term) -> Option<String> {
+///
+/// - `Term::Nil` -> `Ok(None)` (legitimately empty path).
+/// - `Term::Binary` with invalid UTF-8 -> `Err(InvalidUtf8)`.
+/// - charlist with a non-integer element or invalid codepoint ->
+///   `Err(UnexpectedShape)`. Silently dropping malformed codepoints would
+///   fabricate a partial path; per the resilience discipline, surface a
+///   typed error.
+/// - non-binary, non-list term -> `Err(UnexpectedShape)`.
+fn decode_binary_or_charlist_path(
+    term: &Term,
+    context: &'static str,
+) -> Result<Option<String>, DbgiError> {
     match term {
-        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Term::Binary(bytes) => {
+            let s = String::from_utf8(bytes.clone())
+                .map_err(|source| DbgiError::InvalidUtf8 { context, source })?;
+            Ok(Some(s))
+        }
+        Term::Nil => Ok(None), // empty list = no path
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
             // Charlist: list of codepoint integers.
-            let chars: Option<Vec<char>> = elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(n) => char::from_u32(u32::from(*n)),
-                    Term::Integer(n) if *n >= 0 => u32::try_from(*n).ok().and_then(char::from_u32),
-                    _ => None,
-                })
-                .collect();
-            chars.map(|cs| cs.into_iter().collect())
+            let mut chars = String::with_capacity(elements.len());
+            for e in elements {
+                let cp = match e {
+                    Term::SmallInteger(n) => u32::from(*n),
+                    Term::Integer(n) if *n >= 0 => {
+                        u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                            reason: "charlist path: codepoint integer overflow",
+                            payload: TermDescription::Integer((*n).into()),
+                        })?
+                    }
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "charlist path: element not a non-negative integer",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                let ch = char::from_u32(cp).ok_or(DbgiError::UnexpectedShape {
+                    reason: "charlist path: invalid Unicode codepoint",
+                    payload: TermDescription::Integer(cp.into()),
+                })?;
+                chars.push(ch);
+            }
+            Ok(Some(chars))
         }
-        Term::Nil => None, // empty list = no path
-        _ => None,
+        other => Err(DbgiError::UnexpectedShape {
+            reason: context,
+            payload: describe(other),
+        }),
     }
 }
 
@@ -626,7 +677,12 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
                 };
                 // Second element: reason binary
                 let reason = match &elems[1] {
-                    Term::Binary(bytes) => String::from_utf8(bytes.clone()).unwrap_or_default(),
+                    Term::Binary(bytes) => String::from_utf8(bytes.clone()).map_err(|source| {
+                        DbgiError::InvalidUtf8 {
+                            context: "deprecated entry: reason",
+                            source,
+                        }
+                    })?,
                     other => {
                         return Err(DbgiError::UnexpectedShape {
                             reason: "deprecated entry: reason not a binary",

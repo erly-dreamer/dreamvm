@@ -137,11 +137,15 @@ pub(crate) fn expect_tuple(
 
 /// Extract a line number from a clause meta property list `[{key, val}, ...]`.
 ///
-/// Scans for the first `{:line, integer}` pair. Returns `None` when no `:line`
-/// key is present (generated code may omit it). Elixir always uses 1-indexed
-/// lines, so `Some(0)` never appears in practice -- `None` is the honest
-/// sentinel for "no line information."
-pub(crate) fn meta_line(meta: &[Term]) -> Option<u32> {
+/// Scans for the first `{:line, integer}` pair.
+///
+/// - Returns `Ok(None)` when no `:line` key is present (generated code may
+///   omit it). Elixir always uses 1-indexed lines, so `Some(0)` never appears
+///   in practice -- `None` is the honest sentinel for "no line information."
+/// - Returns `Err(UnexpectedShape)` when the `:line` key is present but its
+///   value is not a non-negative integer that fits in `u32`. Per the
+///   resilience discipline: a malformed value is not silently coerced to 0.
+pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
     for entry in meta {
         if let Term::Tuple(kv) = entry
             && kv.len() == 2
@@ -149,19 +153,36 @@ pub(crate) fn meta_line(meta: &[Term]) -> Option<u32> {
             && k.as_str() == "line"
         {
             match &kv[1] {
-                Term::SmallInteger(n) => return Some(u32::from(*n)),
-                Term::Integer(n) if *n >= 0 => return Some(u32::try_from(*n).unwrap_or(0)),
-                _ => {}
+                Term::SmallInteger(n) => return Ok(Some(u32::from(*n))),
+                Term::Integer(n) if *n >= 0 => {
+                    return u32::try_from(*n)
+                        .map(Some)
+                        .map_err(|_| DbgiError::UnexpectedShape {
+                            reason: "meta :line value overflow",
+                            payload: TermDescription::Integer((*n).into()),
+                        });
+                }
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "meta :line value not a non-negative integer",
+                        payload: describe(other),
+                    });
+                }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Extract the `:file` value from a clause meta property list.
 ///
-/// Returns the source file path string if found.
-pub(crate) fn meta_file(meta: &[Term]) -> Option<String> {
+/// Returns:
+/// - `Ok(None)` when no `:file` key is present.
+/// - `Ok(Some(path))` when present and valid UTF-8.
+/// - `Err(InvalidUtf8)` when present with a binary that is not valid UTF-8.
+/// - `Err(UnexpectedShape)` when present with a non-binary / non-`{binary,_}`
+///   value.
+pub(crate) fn meta_file(meta: &[Term]) -> Result<Option<String>, DbgiError> {
     for entry in meta {
         if let Term::Tuple(kv) = entry
             && kv.len() == 2
@@ -172,16 +193,39 @@ pub(crate) fn meta_file(meta: &[Term]) -> Option<String> {
             // just a binary. Both shapes appear in practice.
             match &kv[1] {
                 Term::Binary(bytes) => {
-                    return String::from_utf8(bytes.clone()).ok();
+                    let s = String::from_utf8(bytes.clone()).map_err(|source| {
+                        DbgiError::InvalidUtf8 {
+                            context: "meta :file binary",
+                            source,
+                        }
+                    })?;
+                    return Ok(Some(s));
                 }
-                Term::Tuple(ft) if ft.len() == 2 => {
-                    if let Term::Binary(bytes) = &ft[0] {
-                        return String::from_utf8(bytes.clone()).ok();
+                Term::Tuple(ft) if ft.len() == 2 => match &ft[0] {
+                    Term::Binary(bytes) => {
+                        let s = String::from_utf8(bytes.clone()).map_err(|source| {
+                            DbgiError::InvalidUtf8 {
+                                context: "meta :file {binary, line} first element",
+                                source,
+                            }
+                        })?;
+                        return Ok(Some(s));
                     }
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "meta :file {binary, line}: first element not a binary",
+                            payload: describe(other),
+                        });
+                    }
+                },
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "meta :file value not a binary or {binary, line} tuple",
+                        payload: describe(other),
+                    });
                 }
-                _ => {}
             }
         }
     }
-    None
+    Ok(None)
 }

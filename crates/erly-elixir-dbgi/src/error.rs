@@ -50,6 +50,20 @@ pub enum DbgiError {
         /// The atom key name that was absent.
         key: &'static str,
     },
+
+    /// A binary (or charlist codepoint sequence) at a specific position was
+    /// not valid UTF-8.
+    ///
+    /// Per the resilience discipline (`docs/stewardship/resilience.md`):
+    /// malformed input surfaces as a typed error with the source preserved,
+    /// not as a silently-fabricated empty string or `None`.
+    InvalidUtf8 {
+        /// Human-readable description of where in the decode the failure occurred.
+        context: &'static str,
+        /// The underlying conversion error from `String::from_utf8`. Preserved
+        /// for source-chain inspection; never stringified at the boundary.
+        source: std::string::FromUtf8Error,
+    },
 }
 
 impl fmt::Display for DbgiError {
@@ -64,8 +78,18 @@ impl fmt::Display for DbgiError {
             DbgiError::MissingKey { key } => {
                 write!(f, "required key `{key}` missing from metadata map")
             }
+            DbgiError::InvalidUtf8 { context, source } => {
+                write!(f, "invalid UTF-8 at {context}: {source}")
+            }
         }
     }
 }
 
-impl std::error::Error for DbgiError {}
+impl std::error::Error for DbgiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DbgiError::InvalidUtf8 { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

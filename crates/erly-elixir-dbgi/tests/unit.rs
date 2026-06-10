@@ -843,6 +843,134 @@ fn struct_field_with_required_true_is_enforce_key() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Fail-loud sweep: malformed input must not be silently coerced
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deprecated_reason_with_invalid_utf8_returns_invalid_utf8() {
+    // A :deprecated entry whose reason binary is not valid UTF-8 must surface
+    // as a typed InvalidUtf8 error, not a silently-fabricated empty string.
+    // Before the fix this used `.unwrap_or_default()` which fabricated "".
+    let bad_reason = Term::Binary(vec![0xFF, 0xFE, 0xFD]); // not valid UTF-8
+    let entry = tuple(vec![
+        tuple(vec![atom("legacy_fn"), u32_term(1)]),
+        bad_reason,
+    ]);
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("deprecated", list(vec![entry])),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(
+            result,
+            Err(DbgiError::InvalidUtf8 { context, .. })
+                if context == "deprecated entry: reason"
+        ),
+        "invalid-UTF-8 deprecated reason should return InvalidUtf8, got {result:?}"
+    );
+}
+
+#[test]
+fn file_path_with_invalid_utf8_returns_invalid_utf8() {
+    // :file key with an invalid-UTF-8 binary must surface InvalidUtf8, not
+    // silently become None. Before the fix this used `.ok()`.
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("file", Term::Binary(vec![0xFF, 0xFE])),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(
+            result,
+            Err(DbgiError::InvalidUtf8 { context, .. })
+                if context == "metadata:file"
+        ),
+        "invalid-UTF-8 :file binary should return InvalidUtf8, got {result:?}"
+    );
+}
+
+#[test]
+fn meta_line_with_non_integer_value_returns_unexpected_shape() {
+    // Definition clause meta whose :line value is not a non-negative integer
+    // (e.g. an atom from malformed metadata) must surface UnexpectedShape.
+    // Before the fix the `_ => {}` arm in `meta_line` silently treated a
+    // malformed :line value as "no :line key", masking the malformation.
+    let def_bad_line = tuple(vec![
+        tuple(vec![atom("foo"), u32_term(0)]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), atom("not_an_integer")])]),
+        list(vec![simple_clause(1)]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def_bad_line], vec![], atom("nil"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, .. })
+                if reason.contains("line")
+        ),
+        "non-integer :line value should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn defines_behaviour_with_non_boolean_returns_unexpected_shape() {
+    // :defines_behaviour value that is not the atom :true or :false must
+    // surface UnexpectedShape. Before the fix the `_ => false` arm silently
+    // treated anything non-:true as false.
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("defines_behaviour", atom("maybe")),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "non-boolean :defines_behaviour should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn charlist_path_with_invalid_codepoint_returns_unexpected_shape() {
+    // A charlist :file whose elements include an invalid Unicode codepoint
+    // (e.g. a surrogate) must surface UnexpectedShape, not become None.
+    // 0xD800 is a high-surrogate, not a valid scalar value.
+    let charlist = Term::List {
+        elements: vec![Term::Integer(0xD800)],
+        tail: Box::new(Term::Nil),
+    };
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("file", charlist),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, .. })
+                if reason.contains("charlist") || reason.contains("codepoint")
+        ),
+        "charlist with invalid codepoint should return UnexpectedShape, got {result:?}"
+    );
+}
+
 #[test]
 fn struct_field_with_required_false_is_not_enforce_key() {
     // :required = false atom: should NOT be in enforce_keys.

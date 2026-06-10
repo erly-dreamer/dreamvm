@@ -220,12 +220,15 @@ pub enum DbgiError {
     UnknownVersion { version: Atom, raw: Box<Term> },
     UnexpectedShape { reason: &'static str, payload: TermDescription },
     MissingKey { key: &'static str },
+    InvalidUtf8 { context: &'static str, source: std::string::FromUtf8Error },
 }
 ```
 
 `Atom`, `Term`, `TermDescription` are
 `erly_symbols::Atom`, `erly_etf::Term`,
-`erly_etf::TermDescription`.
+`erly_etf::TermDescription`. `InvalidUtf8` preserves the typed
+`FromUtf8Error` source (resilience: never stringify a typed
+source at the format boundary).
 
 ### Error handling
 
