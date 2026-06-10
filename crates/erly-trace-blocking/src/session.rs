@@ -483,9 +483,15 @@ impl<'a, A: Adapter> Iterator for TraceSession<'a, A> {
     type Item = Result<TraceEvent, TraceClientError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.stopped {
-            return None;
-        }
+        // No iter-level `if self.stopped { return None; }` guard:
+        // `next_event` short-circuits on `self.stopped` itself, and
+        // every terminal path in `next_event` sets `self.stopped =
+        // true` before returning, so subsequent calls fall through
+        // the short-circuit and return `Ok(None)` here. Adding the
+        // guard at this layer too is defensive duplication of the
+        // consumer's safe arm -- see the "defensive belt-and-
+        // suspenders state as load-bearing without checking the
+        // consumer's safety arm" pitfall in CLAUDE.md.
         match self.next_event() {
             Ok(Some(event)) => Some(Ok(event)),
             Ok(None) => None,
