@@ -294,13 +294,15 @@ is added in a future release (to match the format-crate pattern), an
   - latin-1 / non-ASCII body characters preserved
 - Real-fixture tests against committed `.erl` files
   under `crates/erly-edoc/tests/fixtures/`:
-  - hand-rolled `comprehensive_edoc.erl`: ~38 sections,
-    153 tags across 17 distinct tag names -- @doc,
-    @deprecated, @equiv, @private, @todo, @spec, @param,
-    @returns/@return (alias), @author, @since, @see,
-    @throws, @hidden, @version, @made_up (Unknown),
-    bare TODO: shorthand. Verifies triple-percent banner
-    is correctly skipped. Maintain manually.
+  - hand-rolled `comprehensive_edoc.erl`: 38 comment
+    sections, 153 tags total (152 `@`-prefixed comment lines
+    plus one bare `TODO:` line). Eighteen distinct `@` names:
+    @author, @copyright, @deprecated, @doc, @equiv, @example,
+    @hidden, @made_up (Unknown), @param, @private, @return,
+    @returns (alias of @return), @see, @since, @spec, @throws,
+    @todo, @version. Plus the bare `TODO:` shorthand.
+    Verifies triple-percent banner is correctly skipped.
+    Maintain manually.
   - hand-rolled `simple_edoc.erl` exercising the
     full tag vocabulary
   Both fixtures are committed and maintained manually;
