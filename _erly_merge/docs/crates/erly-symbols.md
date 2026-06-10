@@ -365,11 +365,11 @@ implemented or classified as out-of-domain above.
     round-trip, UTF-8 round-trip, `NodeName` well-formed / malformed
     rejection; the file carrying the four property-test axes
     described below.
-  - `tests/identity_props.rs` (56 tests, 6 proptest! blocks): `Pid`,
-    `Port`, `Ref`, `NodeName`, `FunctionRef`, `TypeRef` constructor-
-    accessor round-trips; `Ref` trailing-zero normalisation; `Ref`
-    ids-length invariants; `Ord` stability; `BTreeMap`/`BTreeSet`
-    membership.
+  - `tests/identity_props.rs`: `Pid`, `Port`, `Ref`, `NodeName`,
+    `FunctionRef`, `TypeRef`, `MonitorTarget` constructor-accessor
+    round-trips; `Ref` Display+FromStr round-trip; `Ref`
+    trailing-zero preservation; `Ref` ids-length invariants;
+    `Ord` stability; `BTreeMap`/`BTreeSet` membership.
   - `tests/module_ref_props.rs` (20 tests, 9 proptest! blocks):
     `ModuleRef` encode/decode round-trip across Erlang / Elixir /
     Gleam; edge cases including bare `Elixir`, double-prefix,

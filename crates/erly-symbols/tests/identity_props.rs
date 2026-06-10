@@ -1,6 +1,9 @@
 // Property and unit tests for Pid, Port, Ref, and NodeName.
 
-use erly_symbols::{Atom, ConstructionError, NodeName, NodeNameError, Pid, Port, REF_MAX_IDS, Ref};
+use erly_symbols::{
+    Atom, ConstructionError, FunctionRef, ModuleRef, MonitorTarget, NodeName, NodeNameError, Pid,
+    Port, REF_MAX_IDS, Ref, TypeRef,
+};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -571,5 +574,70 @@ proptest! {
         // creation is zeroed by parse (not in the display form).
         prop_assert_eq!(parsed.node(), &node);
         prop_assert_eq!(parsed.ids(), ids.as_slice());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FunctionRef constructor-accessor round-trip (F-0015)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn function_ref_roundtrip_proptest(
+        module_name in arb_name_part(),
+        fn_name in arb_name_part(),
+        arity in any::<u8>(),
+    ) {
+        let module = ModuleRef::Erlang(module_name.parse().expect("valid atom"));
+        let name: Atom = fn_name.parse().expect("valid atom");
+        let fref = FunctionRef::new(module.clone(), name.clone(), arity);
+        prop_assert_eq!(fref.module(), &module);
+        prop_assert_eq!(fref.name(), &name);
+        prop_assert_eq!(fref.arity(), arity);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeRef constructor-accessor round-trip (F-0015)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn type_ref_roundtrip_proptest(
+        module_name in arb_name_part(),
+        type_name in arb_name_part(),
+        arity in any::<u8>(),
+    ) {
+        let module = ModuleRef::Erlang(module_name.parse().expect("valid atom"));
+        let name: Atom = type_name.parse().expect("valid atom");
+        let tref = TypeRef::new(module.clone(), name.clone(), arity);
+        prop_assert_eq!(tref.module(), &module);
+        prop_assert_eq!(tref.name(), &name);
+        prop_assert_eq!(tref.arity(), arity);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MonitorTarget constructor round-trip (F-0015)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn monitor_target_roundtrip_proptest(
+        id in any::<u32>(),
+        serial in any::<u32>(),
+        creation in arb_creation(),
+        name in arb_name_part(),
+    ) {
+        // Pid variant: extract the pid back from the target.
+        let node = Atom::known("test@host");
+        let pid = Pid::new(node.clone(), id, serial, creation);
+        let target_pid = MonitorTarget::Pid(pid.clone());
+        prop_assert!(matches!(&target_pid, MonitorTarget::Pid(p) if p == &pid));
+
+        // Name variant: extract the atom name back from the target.
+        let atom: Atom = name.parse().expect("valid atom");
+        let target_name = MonitorTarget::Name(atom.clone());
+        prop_assert!(matches!(&target_name, MonitorTarget::Name(a) if a == &atom));
     }
 }
