@@ -1,13 +1,15 @@
 # crashdump_oracle.toml -- committed differential oracle for erly-crashdump
 #
-# DO NOT HAND-EDIT for minimal.dump and with-many-processes.dump entries.
-# Regenerate with:
+# DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-crashdump-oracle
 #
-# NOTE: the with-distribution entry is hand-curated (not OTP-extracted).
-# crashdump_viewer cannot meaningfully read the hand-crafted synthetic fixture.
-# Its numeric fields are plausible round numbers that exercise the parser, not
-# values extracted from a real OTP node. See tests/fixtures/README.md.
+# NOTE: with-distribution.dump is NOT in this oracle. It is a hand-crafted
+# synthetic fixture used as a constructed-input fixture for the distribution
+# parser only (see realfixture.rs). crashdump_viewer cannot extract meaningful
+# field values from it, so it cannot participate in OTP differential testing.
+# Its distribution-section tests live in realfixture.rs, not here.
+# See tests/fixtures/README.md for the hand-crafted fixture's origin and the
+# steps to replace it with a real OTP-generated cluster dump.
 #
 # OTP release: 28
 # Probe:       crates/xtask/oracles/crashdump/probe.erl
@@ -145,40 +147,3 @@ persistent_terms_present = true
 literals_present = true
 binary_count = 25
 
-[[entry]]
-fixture = "with-distribution.dump"
-slogan = "distribution test"
-system_version = "Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:4:4] [ds:4:4:10] [async-threads:1] [jit:ns]"
-atom_count = -1
-process_count = 0
-port_count = 0
-ets_table_count = 0
-no_distribution = false
-visible_node_count = 2
-hidden_node_count = 1
-not_connected_count = 1
-total_memory = 10000000
-processes_memory = 2000000
-system_memory = 8000000
-atom_memory = 100000
-binary_memory = 5000
-code_memory = 500000
-ets_memory = 50000
-loaded_module_count = 2
-truncated = false
-taints = ""
-scheduler_count = 0
-dirty_cpu_scheduler_count = 0
-dirty_io_scheduler_count = 0
-dirty_cpu_run_queue = false
-dirty_io_run_queue = false
-allocator_count = 0
-timer_count = 0
-proc_stack_count = 0
-fun_count = 0
-proc_heap_count = 0
-proc_messages_count = 0
-proc_dictionary_count = 0
-persistent_terms_present = false
-literals_present = false
-binary_count = 0

@@ -18,11 +18,14 @@ use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtas
 
 const CRASHDUMP_PROBE_REL: &str = "oracles/crashdump/probe.erl";
 const CRASHDUMP_ORACLE_REL: &str = "../erly-crashdump/tests/fixtures/crashdump_oracle.toml";
-const CRASHDUMP_FIXTURE_NAMES: &[&str] = &[
-    "minimal.dump",
-    "with-many-processes.dump",
-    "with-distribution.dump",
-];
+/// Fixtures included in the differential oracle.
+///
+/// `with-distribution.dump` is intentionally excluded: it is a hand-crafted
+/// synthetic fixture that `crashdump_viewer` cannot parse meaningfully. Its
+/// parser tests live in `tests/realfixture.rs` as constructed-input tests, not
+/// as differential oracle entries. See `tests/fixtures/README.md` for the
+/// rationale and the steps to replace it with an OTP-generated cluster dump.
+const CRASHDUMP_FIXTURE_NAMES: &[&str] = &["minimal.dump", "with-many-processes.dump"];
 
 #[derive(Serialize)]
 struct CrashdumpOracleEntry {
