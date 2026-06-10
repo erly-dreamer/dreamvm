@@ -71,6 +71,40 @@ removed entirely; git log carries the history.
     supervisor-host-blocking event dispatch) wants to inject a
     structured event the wire-decode path produces but `Node::send`
     does not.
+  - *ADR 0019 `EprofMfa` / `CprofMfa` alias removal.* Symmetric
+    follow-up to the `FprofMfa` removal that landed in the
+    2026-06-10 third-pass audit-followup. Same shape: `pub use
+    erly_symbols::Mfa as EprofMfa` (resp. `CprofMfa`) in the
+    sans-io codec's event.rs lives mid-transition, with
+    re-exports through the `-blocking` and `-tokio` siblings.
+    `rg "pub use erly_symbols::Mfa as"` enumerates the
+    remaining hits. Trigger: opportunistic touch, or roll the
+    sweep when one of the eprof/cprof families gets its next
+    real fix.
+  - *ADR-0024 `with_adapter` framing sibling sweep beyond the
+    fprof family.* The cprof/eprof/fprof-tokio scope-doc +
+    in-code framing was corrected in the third-pass round
+    (removed `#[doc(hidden)]`, leads with production
+    multi-family adapter-sharing use case). Other `-tokio`
+    capability clients (anchor-tokio, app-runtime-tokio,
+    code-tokio, file-tokio, msacc-tokio, persistent-term-tokio,
+    process-info-tokio, port-info-tokio, supervisor-tokio,
+    sys-tokio, system-info-tokio, trace-tokio, instrument-tokio,
+    pg-tokio, net-kernel-tokio, global-tokio) likely still
+    carry the template-copied "test-only entry point" framing.
+    Mechanical sweep mirroring the fprof family's pattern.
+    Trigger: opportunistic touch, or batch when the next
+    `-tokio` capability gets a substantive fix.
+  - *Redundant iter-level guard sibling sweep across `-blocking`
+    session/iterator wrappers.* The `erly-trace-blocking::TraceSession`
+    iter-level `if self.stopped { return None; }` was found to
+    be defensive duplication of the `next_event` short-circuit
+    (third-pass audit). Same shape is plausible across
+    `erly-{cprof,eprof,fprof,cover}-blocking` session iterators
+    that pair an `Iterator::next` impl with an inner `next_event`
+    or equivalent. Mechanical: grep `if self.stopped` /
+    `if self.ended` inside `Iterator::next` impls. Trigger:
+    opportunistic touch.
   - *`ZeroCreation` per-crate unit-test sweep across the 17
     `-blocking` capability clients.* The shared
     `erly-rpc-blocking::BlockingClient::connect` reorder moved the
@@ -114,6 +148,28 @@ removed entirely; git log carries the history.
   reproduce.
 
 ## Known bugs (latent)
+
+- **erly-fprof `trace_call` undefined-CP catch-all skips ACC unwind.**
+  Surfaced in the 2026-06-10 third-pass audit and verified against
+  OTP `~/github/erlang/otp/lib/tools/src/fprof.erl`. The catch-all
+  branch in `analysis.rs::trace_call` (around line 586-593) only
+  invokes `call_push`, which charges OWN for the displaced top.
+  OTP's path calls `trace_return_to_int(... undefined, TS, Stack)`
+  first, which (1) charges OWN on the top, (2) recursively walks
+  the WHOLE stack from rear to front charging `#clocks.acc` for
+  each frame not already charged, and (3) prepends an explicit
+  `{undefined, TS}` marker frame -- then `trace_call_push` runs on
+  that augmented stack. The erly translation misses steps 2 and 3.
+  The inline self-flag "the unwind already happened implicitly" is
+  WRONG -- ACC charges happen NOW, not later. Per-MFA ACC totals
+  drift from OTP whenever a trace contains an undefined-CP catch-all
+  path. Behavioural impact depends on how often this branch fires
+  in real fprof captures. Design pass needed: either a new
+  `StackEntry::Undefined` variant or repurposing an existing one,
+  plus a helper mirroring `trace_return_to_int(undefined)`'s ACC
+  sweep. Detail in `~/audits/erly/needs-guidance.md` (erly-fprof
+  F-0005). The misleading self-flag stays in code until the real
+  fix lands -- removing it without the fix would obscure the gap.
 
 - **realotp tests: cross-binary EPMD port contention residual.** Within
   a single test binary, `FIXTURE_START_LOCK` serialises and the

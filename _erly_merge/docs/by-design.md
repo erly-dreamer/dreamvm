@@ -2151,3 +2151,60 @@ The cluster crates give the unqualified `NodeName` slot to
 from `erly-etf` at the cluster crate root by the same logic --
 the consumer should not have to add `erly-etf` as a direct dep
 just to name the return type.
+
+## Why does `FloatLit` distinguish `+0.0` and `-0.0`?
+
+erly's `FloatLit` (`erly-types/src/kind.rs`) compares floats
+bitwise via `to_bits()` for `PartialEq` and hashes via `to_bits()`
+for `Hash`. Erlang's `=:=` treats `+0.0 == -0.0`, so the
+distinction is BEAM-inconsistent on the surface.
+
+The rationale is hash-cons correctness, not modelling. The
+lattice's BDD unique-table requires `Eq + Hash` consistency: if
+`PartialEq` collapsed `+0.0 == -0.0` while the hashes differed
+(or vice versa), the unique-table would silently corrupt --
+two semantically-equal values would land in distinct buckets, or
+two semantically-distinct values would collide as one. The
+lattice does not model `=:=`; it models set-membership, where
+the canonical-bit-pattern distinction is the only invariant-safe
+choice.
+
+NaN is the symmetric case: the `Hash` impl canonicalises every
+NaN bit pattern to a single representative, so `PartialEq`
+returns true on any NaN-vs-NaN comparison. Same invariant,
+opposite direction.
+
+The trade-off is documented in-source at `kind.rs:24-29`. Audit
+2026-06-10 (third pass) F-0005 flagged this as a "BEAM-faithful
+violation"; declined with this rationale recorded for future
+auditors. The decline is hard -- the invariant is not
+evidence-gated.
+
+## Why does `erly-fprof::call_push` always charge CNT, including on push-onto-empty-stack?
+
+OTP's `trace_call_push` (`~/github/erlang/otp/lib/tools/src/fprof.erl`):
+
+    trace_call_push(Table, Pid, Func, TS, Stack) ->
+        case Stack of
+            [] -> ok;
+            [_ | _] -> trace_clock(Table, Pid, TS, Stack, #clocks.own)
+        end,
+        NewStack = [[{Func, TS}] | Stack],
+        trace_clock(Table, Pid, 1, NewStack, #clocks.cnt),
+        NewStack.
+
+The `case Stack of [] -> ok` clause skips the OWN charge for the
+displaced top when there is no displaced top (empty stack ->
+nothing to displace). CNT is charged unconditionally after the
+case, on `NewStack` -- the entry pushed gets credited regardless
+of whether the prior stack was empty.
+
+erly's `analysis.rs::call_push` matches this: OWN is charged
+inside `call_push` only when `!stack.is_empty()`; the per-entry
+`cnt += 1` runs unconditionally after the push. This is
+faithful, not buggy.
+
+Audit 2026-06-10 (third pass) F-0001 misread the OTP source --
+read the `[] -> ok` clause as a CNT skip rather than an OWN
+skip. Declined after OTP source verification. Recorded here so
+the next auditor's grep hits this rationale before re-filing.
