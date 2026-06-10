@@ -181,11 +181,14 @@ pub enum MsaccCounter {
     Microseconds(u64),
     /// `(thread_percent, system_percent)` from `msacc:stats/2`.
     Percent { thread: f64, system: f64 },
-    /// Raw microseconds plus a hardware performance counter, produced
-    /// when OTP is compiled with `ERTS_MSACC_STATE_COUNTERS`.
-    /// Each Data counter becomes a `{PerfCount, StateCount}` 2-tuple
-    /// (msacc.erl:427-434 with the counters flag).
-    MicrosecondsWithCount { value: u64, count: u64 },
+    /// Raw microseconds plus a state-transition count, produced when
+    /// OTP is compiled with `ERTS_MSACC_STATE_COUNTERS` defined
+    /// (`erl_msacc.c:190-194`). The ERTS C layer emits a
+    /// `{PerfCount, StateCount}` 2-tuple; `msacc:stats/0` converts
+    /// `PerfCount` to microseconds via
+    /// `erlang:convert_time_unit(PerfCount, perf_counter, 1000000)`
+    /// before re-wrapping (`msacc.erl:308-312`).
+    MicrosecondsWithCount { us: u64, count: u64 },
     /// Percentage pair plus a hardware counter, produced when OTP is
     /// compiled with `ERTS_MSACC_STATE_COUNTERS` and the stats form
     /// is used. The `cnt` key is added to the stats counter map.
@@ -325,10 +328,9 @@ parser does not range-check them.
   `crates/xtask/oracles/msacc/probe.erl`. The probe decodes
   each fixture's ETF bytes via OTP's `binary_to_term/1` and
   emits a TOML reduction: per-fixture `kind`, `thread_count`,
-  thread-type histogram, state-key set, and (for `Data` kind)
-  total microseconds across all threads. Counter-value-stable
-  comparison is not in scope (microseconds drift run-to-run);
-  the oracle compares shape and totals.
+  thread-type histogram, and state-key set. The oracle compares
+  structural shape only -- counter values drift across runs and
+  are not asserted.
 - Per-error-variant unit tests using hand-built
   `erly_etf::Term` values.
 - Property test (proptest): `parse_bytes` never panics on

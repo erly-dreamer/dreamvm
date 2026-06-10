@@ -409,12 +409,12 @@ fn improper_top_list_rejected() {
     assert!(matches!(err, MsaccError::InvalidShape { .. }));
 }
 
-// --- Failing tests (to be made passing by the fixes) ---
+// --- ERTS_MSACC_STATE_COUNTERS counter shapes ---
 
-// Fix: ERTS_MSACC_STATE_COUNTERS builds emit {PerfCount, StateCount} 2-tuples
-// for each counter in a Data map (erl_msacc.c:188-195).  The OTP stdlib
-// handles both shapes in msacc.erl:308-312.  decode_data_counter must accept
-// this 2-tuple and produce MsaccCounter::MicrosecondsWithCount.
+// ERTS_MSACC_STATE_COUNTERS builds emit a {PerfCount, StateCount} 2-tuple
+// for each counter in a Data map (erl_msacc.c:188-195); msacc.erl:308-312
+// converts PerfCount to microseconds before re-wrapping. decode_data_counter
+// accepts the 2-tuple and produces MsaccCounter::MicrosecondsWithCount.
 #[test]
 fn data_counter_perf_counter_tuple_decodes() {
     // {12345, 67} -- microseconds and state-transition count.
@@ -446,9 +446,9 @@ fn data_counter_perf_counter_tuple_decodes() {
     }
 }
 
-// Fix: ERTS_MSACC_STATE_COUNTERS adds a `cnt` key to each stats counter map
-// (msacc.erl:427-434).  decode_stats_counter must accept `cnt` and produce
-// MsaccCounter::PercentWithCount.
+// ERTS_MSACC_STATE_COUNTERS adds a `cnt` key to each stats counter map
+// (msacc.erl:427-434); decode_stats_counter accepts `cnt` and produces
+// MsaccCounter::PercentWithCount carrying the state-transition count.
 #[test]
 fn stats_counter_cnt_key_decodes() {
     let counter_map = map(vec![
@@ -567,9 +567,10 @@ fn data_accessors_smoke_test() {
     assert_eq!(data.kind(), MsaccKind::Data);
 }
 
-// F-0003: MsaccState::Unknown is removed; unknown wire state atoms must now
-// return Err(MsaccError::InvalidShape) rather than silently wrapping the atom.
-// This aligns msacc with the closed-enum discipline used by ProcessStatus /
+// Closed-enum discipline: unknown wire state atoms surface as
+// MsaccError::InvalidShape rather than being silently wrapped as an
+// Unknown variant. The detail names the offending atom so callers can
+// trace which OTP capture introduced it. Aligns with the ProcessStatus /
 // ProcessPriority / memory-key parsers (ecosystem-citizenship.md).
 #[test]
 fn unknown_state_atom_returns_invalid_shape_error() {
@@ -590,11 +591,11 @@ fn unknown_state_atom_returns_invalid_shape_error() {
     }
 }
 
-// F-0002: msacc:stats(type, Data) aggregation strips the `id` field via
-// maps:remove(id, M0) at msacc.erl:443,469.  The documented call path at
-// msacc.erl:244-246 produces a type-merged reply without `id`.  The parser
-// must accept a thread map where `id` is absent and produce
-// MsaccThread { id: None, ... }.
+// Type-merged thread maps drop the `id` field: msacc:stats(type, Data)
+// aggregates threads by type via maps:remove(id, M0) at msacc.erl:443,469,
+// and the documented call path at msacc.erl:244-246 produces a type-merged
+// reply without `id`. The parser accepts a thread map where `id` is absent
+// and produces MsaccThread { id: None, ... }.
 #[test]
 fn type_merged_thread_without_id_decodes() {
     let term = proper_list(vec![data_thread_term_no_id(
@@ -610,11 +611,10 @@ fn type_merged_thread_without_id_decodes() {
     assert_eq!(t.counters.len(), 2);
 }
 
-// F-0001: the C wire atom for fullsweep GC is "gc_full" (erl_msacc.h:119),
-// not the documented "gc_fullsweep" that appears in the Erlang type spec at
-// msacc.erl:138 (a doc artifact).  A capture with extended states enabled
-// will carry "gc_full"; it must decode to MsaccState::GcFullsweep, not
-// MsaccState::Unknown.
+// The C wire atom for fullsweep GC is "gc_full" (erl_msacc.h:119), not the
+// "gc_fullsweep" that appears in the Erlang type spec at msacc.erl:138
+// (a doc artifact). A capture with extended states enabled carries
+// "gc_full"; it decodes to MsaccState::GcFullsweep.
 #[test]
 fn gc_full_wire_atom_decodes_to_gc_fullsweep() {
     let term = proper_list(vec![data_thread_term(
