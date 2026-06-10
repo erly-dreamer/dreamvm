@@ -66,11 +66,11 @@
 
 use std::collections::HashMap;
 
-use erly_symbols::Pid;
+use erly_symbols::{Mfa, Pid};
 use erly_trace_events::Timestamp;
 
 use crate::error::FprofAnalysisError;
-use crate::event::{FprofEvent, FprofMfa};
+use crate::event::FprofEvent;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -94,19 +94,19 @@ pub struct MfaTiming {
 /// Global per-MFA analysis, equivalent to `fprof:analyse/1` with
 /// `{totals, true}`.
 ///
-/// Keyed by [`FprofMfa`] for real functions and by a display name
+/// Keyed by [`Mfa`] for real functions and by a display name
 /// for pseudo-functions (`"suspend"`, `"garbage_collect"`).
 /// Access real-function entries with [`FprofAnalysis::mfa`] and
 /// pseudo-function entries with [`FprofAnalysis::pseudo`].
 #[derive(Debug, Clone, Default)]
 pub struct FprofAnalysis {
-    mfa: HashMap<FprofMfa, MfaTiming>,
+    mfa: HashMap<Mfa, MfaTiming>,
     pseudo: HashMap<&'static str, MfaTiming>,
 }
 
 impl FprofAnalysis {
     /// Return the timing for the given MFA, if it appeared in the trace.
-    pub fn mfa(&self, key: &FprofMfa) -> Option<&MfaTiming> {
+    pub fn mfa(&self, key: &Mfa) -> Option<&MfaTiming> {
         self.mfa.get(key)
     }
 
@@ -117,7 +117,7 @@ impl FprofAnalysis {
     }
 
     /// Iterate over all real-function entries.
-    pub fn iter_mfa(&self) -> impl Iterator<Item = (&FprofMfa, &MfaTiming)> {
+    pub fn iter_mfa(&self) -> impl Iterator<Item = (&Mfa, &MfaTiming)> {
         self.mfa.iter()
     }
 
@@ -160,7 +160,7 @@ impl FprofAnalysis {
 /// A stack entry: either a real MFA or one of the two pseudo-functions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum StackEntry {
-    Mfa(FprofMfa),
+    Mfa(Mfa),
     Suspend,
     GarbageCollect,
 }
@@ -366,8 +366,8 @@ impl AnalysisState {
     fn trace_call(
         &mut self,
         pid: &Pid,
-        callee: &FprofMfa,
-        caller: Option<&FprofMfa>,
+        callee: &Mfa,
+        caller: Option<&Mfa>,
         ts: &Timestamp,
     ) -> Result<(), FprofAnalysisError> {
         let cp = caller.cloned().map(StackEntry::Mfa);
@@ -754,7 +754,7 @@ impl AnalysisState {
     fn trace_return_to(
         &mut self,
         pid: &Pid,
-        target: Option<&FprofMfa>,
+        target: Option<&Mfa>,
         ts: &Timestamp,
     ) -> Result<(), FprofAnalysisError> {
         let target_entry = target.cloned().map(StackEntry::Mfa);
@@ -960,7 +960,7 @@ impl AnalysisState {
     // trace_out / trace_in
     // ------------------------------------------------------------------
 
-    fn trace_out(&mut self, pid: &Pid, mfa: Option<&FprofMfa>, ts: &Timestamp) {
+    fn trace_out(&mut self, pid: &Pid, mfa: Option<&Mfa>, ts: &Timestamp) {
         // Mirrors `trace_out(Table, Pid, Func, TS)` in fprof.erl:2900-2916,
         // which has three cases keyed on the current stack.
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
@@ -1003,7 +1003,7 @@ impl AnalysisState {
     fn trace_in(
         &mut self,
         pid: &Pid,
-        mfa: Option<&FprofMfa>,
+        mfa: Option<&Mfa>,
         ts: &Timestamp,
     ) -> Result<(), FprofAnalysisError> {
         // Return from `suspend`. The function to return to is whatever
@@ -1177,7 +1177,7 @@ impl AnalysisState {
     fn trace_exception(
         &mut self,
         pid: &Pid,
-        mfa: &FprofMfa,
+        mfa: &Mfa,
         ts: &Timestamp,
     ) -> Result<(), FprofAnalysisError> {
         // exception_from: equivalent to return_to the caller of `mfa`.
@@ -1191,7 +1191,7 @@ impl AnalysisState {
 
         // Find `mfa` in the stack and determine what's below it.
         let mfa_entry = StackEntry::Mfa(mfa.clone());
-        let mut below: Option<FprofMfa> = None;
+        let mut below: Option<Mfa> = None;
         'outer: for (level_idx, level) in stack_snapshot.iter().enumerate() {
             for (entry, _) in level.iter() {
                 if entry == &mfa_entry {

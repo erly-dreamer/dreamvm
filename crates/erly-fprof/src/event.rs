@@ -4,13 +4,8 @@
 //! `fprof:trace_handler/4` (`fprof.erl:2345-2547`).
 
 use erly_etf::Term;
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace_events::{ExceptionClass, Timestamp};
-
-/// MFA in arity form. Source-compatible alias for [`erly_symbols::Mfa`]
-/// during the transition window per ADR 0019. Consumers can migrate to
-/// `erly_symbols::Mfa` directly; this alias will be removed once they do.
-pub use erly_symbols::Mfa as FprofMfa;
 
 /// One event from an fprof trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +19,10 @@ pub enum FprofEvent {
         /// The traced process.
         pid: Pid,
         /// The function being called.
-        callee: FprofMfa,
+        callee: Mfa,
         /// The call-stack return address (`{cp, CP}`). `None` when the trace
         /// shows the call was made from top-of-stack (`{cp, undefined}`).
-        caller: Option<FprofMfa>,
+        caller: Option<Mfa>,
         /// Event timestamp.
         timestamp: Timestamp,
     },
@@ -39,7 +34,7 @@ pub enum FprofEvent {
         /// The traced process.
         pid: Pid,
         /// The function being returned to, or `None` for top-of-stack.
-        target: Option<FprofMfa>,
+        target: Option<Mfa>,
         /// Event timestamp.
         timestamp: Timestamp,
     },
@@ -51,7 +46,7 @@ pub enum FprofEvent {
         /// The traced process.
         pid: Pid,
         /// Function being scheduled in, or `None` for top-level scheduling.
-        mfa: Option<FprofMfa>,
+        mfa: Option<Mfa>,
         /// Event timestamp.
         timestamp: Timestamp,
     },
@@ -61,7 +56,7 @@ pub enum FprofEvent {
         /// The traced process.
         pid: Pid,
         /// Function being scheduled out, or `None` for top-level scheduling.
-        mfa: Option<FprofMfa>,
+        mfa: Option<Mfa>,
         /// Event timestamp.
         timestamp: Timestamp,
     },
@@ -123,7 +118,7 @@ pub enum FprofEvent {
         /// The traced process.
         pid: Pid,
         /// The function from which the exception was thrown.
-        mfa: FprofMfa,
+        mfa: Mfa,
         /// Exception class (`error`, `exit`, `throw`, or unknown).
         class: ExceptionClass,
         /// Exception value (raw term).
@@ -182,7 +177,7 @@ pub enum GcKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofMfaArgs {
     /// `{Module, Function, Arity}`.
-    Arity(FprofMfa),
+    Arity(Mfa),
     /// `{Module, Function, ArgList}`. The arg list is
     /// preserved as raw [`Term`]s; consumers wanting typed
     /// argument projection can walk it themselves.

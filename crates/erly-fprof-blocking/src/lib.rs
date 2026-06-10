@@ -71,7 +71,7 @@ pub use procs::FprofProcs;
 
 // Re-export erly-fprof public types so consumers get the full typed
 // output without needing a direct dep on erly-fprof.
-pub use erly_fprof::{FprofError, FprofEvent, FprofMfa, FprofMfaArgs, FprofProfile, GcKind};
+pub use erly_fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind};
 
 // Re-export upstream dist / connection types consumers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

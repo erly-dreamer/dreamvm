@@ -35,8 +35,8 @@
 //!   - foo/0: cnt=1, own=30µs, acc=30µs
 //!   - bar/0: cnt=1, own=50µs, acc=50µs
 
-use erly_fprof::{FprofAnalysis, FprofEvent, FprofMfa, FprofMfaArgs};
-use erly_symbols::{Atom, Pid};
+use erly_fprof::{FprofAnalysis, FprofEvent, FprofMfaArgs};
+use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace_events::Timestamp;
 
 // ---------------------------------------------------------------------------
@@ -51,8 +51,8 @@ fn pid2() -> Pid {
     Pid::new(Atom::known("nonode@nohost"), 2, 0, 1)
 }
 
-fn mfa(m: &str, f: &str, a: u32) -> FprofMfa {
-    FprofMfa {
+fn mfa(m: &str, f: &str, a: u32) -> Mfa {
+    Mfa {
         module: Atom::known(m),
         function: Atom::known(f),
         arity: a,
@@ -67,7 +67,7 @@ fn ts(micro_seconds: u32) -> Timestamp {
     }
 }
 
-fn call(callee: FprofMfa, caller: Option<FprofMfa>, t: u32) -> FprofEvent {
+fn call(callee: Mfa, caller: Option<Mfa>, t: u32) -> FprofEvent {
     FprofEvent::Call {
         pid: pid(),
         callee,
@@ -76,7 +76,7 @@ fn call(callee: FprofMfa, caller: Option<FprofMfa>, t: u32) -> FprofEvent {
     }
 }
 
-fn return_to(target: Option<FprofMfa>, t: u32) -> FprofEvent {
+fn return_to(target: Option<Mfa>, t: u32) -> FprofEvent {
     FprofEvent::ReturnTo {
         pid: pid(),
         target,
@@ -84,7 +84,7 @@ fn return_to(target: Option<FprofMfa>, t: u32) -> FprofEvent {
     }
 }
 
-fn call_pid(pid: Pid, callee: FprofMfa, caller: Option<FprofMfa>, t: u32) -> FprofEvent {
+fn call_pid(pid: Pid, callee: Mfa, caller: Option<Mfa>, t: u32) -> FprofEvent {
     FprofEvent::Call {
         pid,
         callee,
@@ -93,7 +93,7 @@ fn call_pid(pid: Pid, callee: FprofMfa, caller: Option<FprofMfa>, t: u32) -> Fpr
     }
 }
 
-fn return_to_pid(pid: Pid, target: Option<FprofMfa>, t: u32) -> FprofEvent {
+fn return_to_pid(pid: Pid, target: Option<Mfa>, t: u32) -> FprofEvent {
     FprofEvent::ReturnTo {
         pid,
         target,
@@ -101,7 +101,7 @@ fn return_to_pid(pid: Pid, target: Option<FprofMfa>, t: u32) -> FprofEvent {
     }
 }
 
-fn in_event(pid: Pid, mfa: Option<FprofMfa>, t: u32) -> FprofEvent {
+fn in_event(pid: Pid, mfa: Option<Mfa>, t: u32) -> FprofEvent {
     FprofEvent::In {
         pid,
         mfa,
@@ -293,7 +293,7 @@ fn prime_fold_fixture_yields_expected_call_counts() {
         .expect("well-formed trace events must not produce inconsistent state");
 
     // From the oracle: fprof_worker:is_prime/2 was called 2207 times.
-    let is_prime2 = FprofMfa {
+    let is_prime2 = Mfa {
         module: Atom::from_utf8(b"fprof_worker").unwrap(),
         function: Atom::from_utf8(b"is_prime").unwrap(),
         arity: 2,
@@ -304,7 +304,7 @@ fn prime_fold_fixture_yields_expected_call_counts() {
     assert_eq!(t.cnt, 2207, "fprof_worker:is_prime/2 cnt");
 
     // fprof_worker:count_if_prime/2 was called 500 times.
-    let count_if_prime = FprofMfa {
+    let count_if_prime = Mfa {
         module: Atom::from_utf8(b"fprof_worker").unwrap(),
         function: Atom::from_utf8(b"count_if_prime").unwrap(),
         arity: 2,

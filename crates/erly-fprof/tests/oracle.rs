@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use erly_fprof::{FprofAnalysis, FprofEvent, FprofMfa, GcKind, StreamItem, iter_events};
-use erly_symbols::Pid;
+use erly_fprof::{FprofAnalysis, FprofEvent, GcKind, StreamItem, iter_events};
+use erly_symbols::{Mfa, Pid};
 use erly_trace_events::ExceptionClass;
 use serde::Deserialize;
 
@@ -188,7 +188,7 @@ fn assert_profile(
 /// Assert `FprofAnalysis::compute` matches OTP's `fprof:analyse/1` output.
 ///
 /// For each `(mfa_string, cnt, acc_us, own_us)` entry captured by the probe:
-/// - Parse the MFA string back to `FprofMfa`.
+/// - Parse the MFA string back to `Mfa`.
 /// - Assert erly's `(cnt, acc, own)` equals the oracle's values exactly.
 ///
 /// Pseudo-functions (`suspend`, `garbage_collect`) are excluded from the
@@ -300,7 +300,7 @@ fn tally_mfa_calls(events: &[FprofEvent]) -> std::collections::HashMap<String, u
     out
 }
 
-fn format_mfa(mfa: &FprofMfa) -> String {
+fn format_mfa(mfa: &Mfa) -> String {
     format!(
         "{}:{}/{}",
         mfa.module.as_str(),
@@ -449,8 +449,8 @@ fn event_to_seq_entry(
 }
 
 /// Parse an MFA string of the form `"module:function/arity"` back to
-/// `FprofMfa`. Returns `None` if the string does not match that shape.
-fn parse_mfa(s: &str) -> Option<FprofMfa> {
+/// `Mfa`. Returns `None` if the string does not match that shape.
+fn parse_mfa(s: &str) -> Option<Mfa> {
     use erly_symbols::Atom;
 
     // Split on the last `/` to separate the arity.
@@ -466,7 +466,7 @@ fn parse_mfa(s: &str) -> Option<FprofMfa> {
     let module = Atom::from_utf8(module_str.as_bytes()).ok()?;
     let function = Atom::from_utf8(function_str.as_bytes()).ok()?;
 
-    Some(FprofMfa {
+    Some(Mfa {
         module,
         function,
         arity,

@@ -287,7 +287,7 @@ constructor was used.
 - `sample` sugar: `trace_start(filename, procs)` + sleep +
   `trace_stop` + `profile_file`.
 - `connect`, `with_adapter` (ADR-0024), `peer`, `close`.
-- Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
+- Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
   `FprofProfile`, `GcKind` (from `erly-fprof`); `Adapter`, `DFlags`,
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
   `FprofProcs`.

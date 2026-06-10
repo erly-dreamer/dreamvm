@@ -149,7 +149,7 @@ of 5 s unless the caller calls `set_rpc_timeout`.
 `DriverGone` is the async-only variant: the async driver task exited
 unexpectedly while the call was in flight. Not present on the blocking sibling.
 
-Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
+Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
 `FprofProfile`, `GcKind` (from `erly-fprof`); `AsyncAdapter`, `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, `PeerInfo` (from `erly-erldist`);
 `ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs`,

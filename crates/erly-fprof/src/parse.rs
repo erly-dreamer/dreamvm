@@ -6,11 +6,11 @@
 //! annotation; everything else is a standard `trace_ts` shape.
 
 use erly_etf::{BigInt, Sign, Term};
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace_events::{ExceptionClass, Timestamp};
 
 use crate::error::FprofError;
-use crate::event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
+use crate::event::{FprofEvent, FprofMfaArgs, GcKind};
 
 /// Decode one ETF term into a typed [`FprofEvent`]. Unknown
 /// `trace_ts` tags surface as [`FprofEvent::Unknown`] (preserving
@@ -216,7 +216,7 @@ fn parse_call(
             // form by enabling fprof's `arity=false` flag and
             // walking the raw events directly. For v0.1 the
             // typed callee carries arity only.
-            FprofMfa {
+            Mfa {
                 module,
                 function,
                 arity: args.len() as u32,
@@ -251,7 +251,7 @@ fn parse_single_mfa_or_undefined<F>(
     build: F,
 ) -> Result<FprofEvent, FprofError>
 where
-    F: FnOnce(Option<FprofMfa>) -> FprofEvent,
+    F: FnOnce(Option<Mfa>) -> FprofEvent,
 {
     if payload.len() != 1 {
         return Ok(FprofEvent::Unknown { term: term.clone() });
@@ -269,7 +269,7 @@ where
             module,
             function,
             args,
-        }) => Ok(build(Some(FprofMfa {
+        }) => Ok(build(Some(Mfa {
             module,
             function,
             arity: args.len() as u32,
@@ -289,7 +289,7 @@ fn parse_single_mfa_or_zero<F>(
     build: F,
 ) -> Result<FprofEvent, FprofError>
 where
-    F: FnOnce(Option<FprofMfa>) -> FprofEvent,
+    F: FnOnce(Option<Mfa>) -> FprofEvent,
 {
     if payload.len() != 1 {
         return Ok(FprofEvent::Unknown { term: term.clone() });
@@ -303,7 +303,7 @@ where
             module,
             function,
             args,
-        }) => Ok(build(Some(FprofMfa {
+        }) => Ok(build(Some(Mfa {
             module,
             function,
             arity: args.len() as u32,
@@ -468,7 +468,7 @@ fn parse_exit(
 // Field decoders
 // ---------------------------------------------------------------------
 
-fn parse_mfa(term: &Term) -> Option<FprofMfa> {
+fn parse_mfa(term: &Term) -> Option<Mfa> {
     let els = match term {
         Term::Tuple(t) if t.len() == 3 => t,
         _ => return None,
@@ -476,7 +476,7 @@ fn parse_mfa(term: &Term) -> Option<FprofMfa> {
     let module = atom_of(&els[0])?;
     let function = atom_of(&els[1])?;
     let arity = term_to_u32(&els[2])?;
-    Some(FprofMfa {
+    Some(Mfa {
         module,
         function,
         arity,
@@ -492,7 +492,7 @@ fn parse_mfa_or_args(term: &Term) -> Option<FprofMfaArgs> {
     let function = atom_of(&els[1])?;
     // The third element is either an integer arity or a list of args.
     if let Some(arity) = term_to_u32(&els[2]) {
-        return Some(FprofMfaArgs::Arity(FprofMfa {
+        return Some(FprofMfaArgs::Arity(Mfa {
             module,
             function,
             arity,
@@ -539,8 +539,8 @@ fn parse_exception_class_val(term: &Term) -> Result<(ExceptionClass, Term), Stri
     }
 }
 
-/// `{cp, MFA | undefined}` -> `Option<FprofMfa>`.
-fn parse_cp(term: &Term) -> Result<Option<FprofMfa>, String> {
+/// `{cp, MFA | undefined}` -> `Option<Mfa>`.
+fn parse_cp(term: &Term) -> Result<Option<Mfa>, String> {
     let els = match term {
         Term::Tuple(t) if t.len() == 2 => t,
         _ => return Err(format!("expected {{cp, _}}, got {term:?}")),

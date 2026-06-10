@@ -146,8 +146,8 @@ pub enum FprofEvent {
     /// (`{cp, undefined}`).
     Call {
         pid: Pid,
-        callee: FprofMfa,
-        caller: Option<FprofMfa>,
+        callee: Mfa,
+        caller: Option<Mfa>,
         timestamp: Timestamp,
     },
 
@@ -156,7 +156,7 @@ pub enum FprofEvent {
     /// `undefined` (return to top-of-stack).
     ReturnTo {
         pid: Pid,
-        target: Option<FprofMfa>,
+        target: Option<Mfa>,
         timestamp: Timestamp,
     },
 
@@ -165,14 +165,14 @@ pub enum FprofEvent {
     /// at top-level).
     In {
         pid: Pid,
-        mfa: Option<FprofMfa>,
+        mfa: Option<Mfa>,
         timestamp: Timestamp,
     },
 
     /// `{trace_ts, Pid, out, MFA | 0, TS}`.
     Out {
         pid: Pid,
-        mfa: Option<FprofMfa>,
+        mfa: Option<Mfa>,
         timestamp: Timestamp,
     },
 
@@ -218,7 +218,7 @@ pub enum FprofEvent {
     /// call stack).
     ExceptionFrom {
         pid: Pid,
-        mfa: FprofMfa,
+        mfa: Mfa,
         class: erly_trace_events::ExceptionClass,
         value: Term,
         timestamp: Timestamp,
@@ -258,14 +258,9 @@ pub enum GcKind {
     Unspecified,
 }
 
-/// MFA in arity form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FprofMfa {
-    pub module: Atom,
-    pub function: Atom,
-    pub arity: u32,
-}
-
+/// MFA in arity form. The canonical [`erly_symbols::Mfa`] per
+/// ADR 0019; this crate re-uses it without a local alias.
+///
 /// MFA-or-MFArgs. fprof's recording flags include `arity`
 /// (default-on for trace recording, default-off for spawn
 /// records); both shapes appear, depending on the call site
@@ -273,7 +268,7 @@ pub struct FprofMfa {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofMfaArgs {
     /// `{Module, Function, Arity}`.
-    Arity(FprofMfa),
+    Arity(Mfa),
     /// `{Module, Function, ArgList}`. The arg list is
     /// preserved as raw `Term`s; consumers wanting typed
     /// argument projection can walk it themselves.
@@ -370,17 +365,17 @@ pub struct MfaTiming {
 }
 
 /// Global per-MFA analysis; replicates `fprof:analyse/1` `{totals, true}`
-/// output. Keyed by [`FprofMfa`] for real functions and by name string for
+/// output. Keyed by [`Mfa`] for real functions and by name string for
 /// pseudo-functions (`"suspend"`, `"garbage_collect"`).
 pub struct FprofAnalysis { /* private */ }
 
 impl FprofAnalysis {
     /// Return timing for the given MFA, if it appeared in the trace.
-    pub fn mfa(&self, key: &FprofMfa) -> Option<&MfaTiming>;
+    pub fn mfa(&self, key: &Mfa) -> Option<&MfaTiming>;
     /// Return timing for a pseudo-function by name.
     pub fn pseudo(&self, name: &str) -> Option<&MfaTiming>;
     /// Iterate over all real-function entries.
-    pub fn iter_mfa(&self) -> impl Iterator<Item = (&FprofMfa, &MfaTiming)>;
+    pub fn iter_mfa(&self) -> impl Iterator<Item = (&Mfa, &MfaTiming)>;
     /// Iterate over all pseudo-function entries.
     pub fn iter_pseudo(&self) -> impl Iterator<Item = (&&'static str, &MfaTiming)>;
     /// Compute the global per-MFA analysis from a decoded event stream.
@@ -554,7 +549,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
 
 ## Definition of done for v0.1
 
-- `open`, `parse`, `FprofProfile`, `FprofEvent`, `FprofMfa`,
+- `open`, `parse`, `FprofProfile`, `FprofEvent`, `Mfa`,
   `FprofMfaArgs`, `GcKind`, `FprofError` implemented as
   documented.
 - Framing decode composes `erly_trace_events::frames`
@@ -695,7 +690,7 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
   compatibility with future OTP additions (e.g. new port
   trace tags) without forcing every recognised-but-
   irrelevant tag into the typed enum.
-- **`{cp, CP}` annotation modelled as `caller: Option<FprofMfa>`.**
+- **`{cp, CP}` annotation modelled as `caller: Option<Mfa>`.**
   Consumers thinking about fprof traces think in terms of
   "callee called by caller", not in terms of "the cp
   annotation"; the typed shape matches the mental model.

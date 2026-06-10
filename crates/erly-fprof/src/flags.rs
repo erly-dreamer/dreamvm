@@ -83,17 +83,17 @@ impl ObservedFlags {
 mod tests {
     use super::*;
     use erly_etf::Term;
-    use erly_symbols::{Atom, Pid};
+    use erly_symbols::{Atom, Mfa, Pid};
     use erly_trace_events::{ExceptionClass, Timestamp};
 
-    use crate::event::{FprofMfa, FprofMfaArgs, GcKind};
+    use crate::event::{FprofMfaArgs, GcKind};
 
     fn pid() -> Pid {
         Pid::new(Atom::from_utf8(b"node@host").expect("valid atom"), 1, 0, 1)
     }
 
-    fn mfa(m: &str, f: &str, a: u32) -> FprofMfa {
-        FprofMfa {
+    fn mfa(m: &str, f: &str, a: u32) -> Mfa {
+        Mfa {
             module: Atom::from_utf8(m.as_bytes()).expect("valid atom"),
             function: Atom::from_utf8(f.as_bytes()).expect("valid atom"),
             arity: a,
