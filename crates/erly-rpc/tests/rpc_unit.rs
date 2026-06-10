@@ -1829,6 +1829,53 @@ fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
     );
 }
 
+/// A second `SpawnReply::Spawned` for the same `request_id` (e.g. a
+/// peer-protocol violation: the spec says exactly one) must NOT destroy
+/// the entry. The previous shape unconditionally `remove()`d the
+/// pending, then re-inserted only if the let-pattern matched
+/// `AwaitingSpawn` -- a duplicate `Spawned` against an entry already
+/// advanced to `AwaitingExecute` therefore silently destroyed it,
+/// leaving `spawn_index` pointing at an orphan slot. Revert the
+/// match-on-remove to the `if let Some(...) = remove(...)` shape and
+/// this test fires.
+#[test]
+fn erpc_call_duplicate_spawned_does_not_destroy_pending() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+    let request_id = request_id.clone();
+    let self_pid = r.self_pid().clone();
+
+    use erly_erldist::SpawnReplyFlags;
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 99, 0, 1);
+    let make_spawned = || {
+        DistEvent::Message(Box::new(DistMessage::SpawnReply {
+            request_id: request_id.clone(),
+            to: self_pid.clone(),
+            flags: SpawnReplyFlags::from_raw(0),
+            result: SpawnResult::Spawned(worker_pid.clone()),
+            trace_token: None,
+        }))
+    };
+
+    // First Spawned: advances to AwaitingExecute.
+    let _ = r.on_event(&make_spawned());
+    assert_eq!(r.debug_pending_variant(id), Some("AwaitingExecute"));
+
+    // Second Spawned (duplicate / late): must NOT destroy the entry.
+    let _ = r.on_event(&make_spawned());
+    assert_eq!(
+        r.debug_pending_variant(id),
+        Some("AwaitingExecute"),
+        "duplicate Spawned must leave the entry intact"
+    );
+}
+
 #[test]
 fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
     let mut r = rpc_with_spawn();

@@ -1074,21 +1074,40 @@ impl Rpc {
                         // If the entry is gone (cancelled), spawn_index was
                         // already cleaned by cancel(); the MonitorPExit lookup
                         // will also return None via spawn_index.get() -> None.
-                        if let Some(PendingEntry::AwaitingSpawn {
-                            request_id: req,
-                            result_ref,
-                        }) = self.pending.remove(&pending_id)
-                        {
-                            self.pending.insert(
-                                pending_id,
-                                PendingEntry::AwaitingExecute {
-                                    request_id: req,
-                                    result_ref,
-                                    worker: worker_pid.clone(),
-                                },
-                            );
+                        //
+                        // The match is exhaustive: we must NOT unconditionally
+                        // `remove()` and rely on a let-else pattern, because a
+                        // duplicate `Spawned` (after the entry has already been
+                        // advanced to `AwaitingExecute`) would otherwise destroy
+                        // the entry and orphan the pending (spawn_index still
+                        // points at a `pending` slot that no longer exists).
+                        match self.pending.remove(&pending_id) {
+                            Some(PendingEntry::AwaitingSpawn {
+                                request_id: req,
+                                result_ref,
+                            }) => {
+                                self.pending.insert(
+                                    pending_id,
+                                    PendingEntry::AwaitingExecute {
+                                        request_id: req,
+                                        result_ref,
+                                        worker: worker_pid.clone(),
+                                    },
+                                );
+                            }
+                            Some(other) => {
+                                // Duplicate / late Spawned for an entry we have
+                                // already advanced. Trust-model says peers are
+                                // cookie-authenticated; treat this as a peer
+                                // protocol error and put the entry back
+                                // unchanged rather than dropping the pending.
+                                self.pending.insert(pending_id, other);
+                            }
+                            None => {
+                                // Entry truly gone (cancelled); spawn_index was
+                                // already cleaned by cancel().
+                            }
                         }
-                        // Forward-compat / entry already gone: no entry to advance.
                         None // not yet ready
                     }
                     // Forward-compat: ignore unknown SpawnResult variants.
