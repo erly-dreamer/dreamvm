@@ -4,8 +4,9 @@
 //! `erly-trace-events`, and `erly-process-info` per ADR 0019.
 
 use std::fmt;
+use std::str::FromStr;
 
-use crate::{Atom, push_atom_name};
+use crate::{Atom, AtomError, parse_atom_name, push_atom_name};
 
 /// A `{Module, Function, Arity}` identity triple.
 ///
@@ -42,6 +43,32 @@ pub struct Mfa {
     pub arity: u32,
 }
 
+impl Mfa {
+    /// Construct an [`Mfa`] from its three components.
+    pub fn new(module: Atom, function: Atom, arity: u32) -> Self {
+        Self {
+            module,
+            function,
+            arity,
+        }
+    }
+
+    /// The module atom.
+    pub fn module(&self) -> &Atom {
+        &self.module
+    }
+
+    /// The function-name atom.
+    pub fn function(&self) -> &Atom {
+        &self.function
+    }
+
+    /// The function arity (parameter count).
+    pub fn arity(&self) -> u32 {
+        self.arity
+    }
+}
+
 impl fmt::Display for Mfa {
     /// Format as `module:function/arity` with Erlang-convention atom
     /// quoting (bare where possible, single-quoted otherwise).
@@ -51,6 +78,73 @@ impl fmt::Display for Mfa {
         s.push(':');
         push_atom_name(&mut s, self.function.as_str());
         write!(f, "{}/{}", s, self.arity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse error
+// ---------------------------------------------------------------------------
+
+/// Errors returned when parsing an [`Mfa`] from its display string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MfaParseError {
+    /// The input does not match the `module:function/arity` shape.
+    Format,
+    /// A module or function atom token is not a valid [`Atom`].
+    InvalidAtom(AtomError),
+    /// The arity field is not a valid `u32`.
+    InvalidArity,
+}
+
+impl fmt::Display for MfaParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Format => f.write_str("mfa string must have the form `module:function/arity`"),
+            Self::InvalidAtom(e) => write!(f, "invalid atom: {e}"),
+            Self::InvalidArity => f.write_str("arity field is not a valid u32"),
+        }
+    }
+}
+
+impl std::error::Error for MfaParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidAtom(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Parse an [`Mfa`] from the erly display form `module:function/arity`.
+///
+/// Both `module` and `function` are Erlang-source atoms: bare (`lists`) or
+/// single-quoted (`'hello world'`), using the same escape rules as
+/// [`push_atom_name`].
+impl FromStr for Mfa {
+    type Err = MfaParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Parse the module atom.
+        let (module_str, after_module) = parse_atom_name(s).ok_or(MfaParseError::Format)?;
+        // Consume ':'.
+        let after_colon = after_module
+            .strip_prefix(':')
+            .ok_or(MfaParseError::Format)?;
+        // Parse the function atom.
+        let (function_str, after_function) =
+            parse_atom_name(after_colon).ok_or(MfaParseError::Format)?;
+        // Consume '/'.
+        let arity_str = after_function
+            .strip_prefix('/')
+            .ok_or(MfaParseError::Format)?;
+        // Require that the arity consumes the entire remaining input.
+        if arity_str.is_empty() {
+            return Err(MfaParseError::Format);
+        }
+        let arity: u32 = arity_str.parse().map_err(|_| MfaParseError::InvalidArity)?;
+        let module: Atom = module_str.parse().map_err(MfaParseError::InvalidAtom)?;
+        let function: Atom = function_str.parse().map_err(MfaParseError::InvalidAtom)?;
+        Ok(Mfa::new(module, function, arity))
     }
 }
 
@@ -142,5 +236,62 @@ mod tests {
     fn clone_round_trips() {
         let m = mfa("erlang", "length", 1);
         assert_eq!(m.clone(), m);
+    }
+
+    #[test]
+    fn mfa_new_constructor() {
+        let m = Mfa::new(Atom::known("lists"), Atom::known("reverse"), 1);
+        assert_eq!(m.to_string(), "lists:reverse/1");
+    }
+
+    #[test]
+    fn mfa_accessors() {
+        let m = mfa("lists", "reverse", 2);
+        assert_eq!(m.module(), &Atom::known("lists"));
+        assert_eq!(m.function(), &Atom::known("reverse"));
+        assert_eq!(m.arity(), 2);
+    }
+
+    #[test]
+    fn mfa_round_trips_through_display_and_parse() {
+        let m = mfa("lists", "reverse", 1);
+        let parsed: Mfa = m.to_string().parse().expect("parses");
+        assert_eq!(m, parsed);
+    }
+
+    #[test]
+    fn mfa_round_trips_with_quoted_module() {
+        let m = Mfa {
+            module: Atom::known("hello world"),
+            function: Atom::known("foo"),
+            arity: 1,
+        };
+        let parsed: Mfa = m.to_string().parse().expect("parses quoted module");
+        assert_eq!(m, parsed);
+    }
+
+    #[test]
+    fn mfa_round_trips_with_quoted_function() {
+        let m = Mfa {
+            module: Atom::known("mod"),
+            function: Atom::known("is-ok?"),
+            arity: 0,
+        };
+        let parsed: Mfa = m.to_string().parse().expect("parses quoted function");
+        assert_eq!(m, parsed);
+    }
+
+    #[test]
+    fn mfa_parse_rejects_bad_input() {
+        assert!("not_an_mfa".parse::<Mfa>().is_err());
+        assert!("mod:func".parse::<Mfa>().is_err());
+        assert!("mod:func/".parse::<Mfa>().is_err());
+        assert!(":func/1".parse::<Mfa>().is_err());
+    }
+
+    #[test]
+    fn mfa_parse_error_display() {
+        let e = "bad".parse::<Mfa>().unwrap_err();
+        assert!(!e.to_string().is_empty());
     }
 }

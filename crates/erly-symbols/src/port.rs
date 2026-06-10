@@ -1,6 +1,7 @@
 //! Erlang port identifier.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::Atom;
 
@@ -62,5 +63,110 @@ impl fmt::Display for Port {
     /// useful than the creation counter.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#Port<{}.{}>", self.node, self.id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse error
+// ---------------------------------------------------------------------------
+
+/// Errors returned when parsing a [`Port`] from its display string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortParseError {
+    /// The input does not match the `#Port<node.id>` shape.
+    Format,
+    /// The node atom string is not a valid [`Atom`].
+    InvalidNode(crate::AtomError),
+    /// The `id` field is not a valid `u64`.
+    InvalidU64,
+}
+
+impl fmt::Display for PortParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Format => f.write_str("port string must have the form `#Port<node.id>`"),
+            Self::InvalidNode(e) => write!(f, "invalid node atom: {e}"),
+            Self::InvalidU64 => f.write_str("id field is not a valid u64"),
+        }
+    }
+}
+
+impl std::error::Error for PortParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidNode(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a [`Port`] from the erly display form `#Port<node.id>`.
+///
+/// The `creation` field is not preserved in the display form; the parsed
+/// [`Port`] carries `creation = 0`.
+impl FromStr for Port {
+    type Err = PortParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Must start with `#Port<` and end with `>`.
+        let inner = s
+            .strip_prefix("#Port<")
+            .and_then(|t| t.strip_suffix('>'))
+            .ok_or(PortParseError::Format)?;
+
+        // The format is `node.id`. The node atom may contain dots, so locate
+        // the last '.' to split off the numeric id.
+        let last_dot = inner.rfind('.').ok_or(PortParseError::Format)?;
+        let id_str = &inner[last_dot + 1..];
+        let node_str = &inner[..last_dot];
+
+        if node_str.is_empty() {
+            return Err(PortParseError::Format);
+        }
+
+        let node: Atom = node_str.parse().map_err(PortParseError::InvalidNode)?;
+        let id: u64 = id_str.parse().map_err(|_| PortParseError::InvalidU64)?;
+
+        Ok(Port::new(node, id, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_round_trips_through_display_and_parse() {
+        // creation is not preserved in the display form; parse produces 0.
+        let node = Atom::known("foo@host");
+        let p = Port::new(node.clone(), 12345, 7);
+        let displayed = p.to_string();
+        let parsed: Port = displayed.parse().expect("parses");
+        assert_eq!(parsed.node(), &node);
+        assert_eq!(parsed.id(), 12345);
+        // creation is zeroed by parse (not in the display form).
+        assert_eq!(parsed.creation(), 0);
+    }
+
+    #[test]
+    fn port_round_trips_with_dotted_hostname() {
+        let node = Atom::known("mynode@host.example.com");
+        let p = Port::new(node.clone(), 99, 1);
+        let parsed: Port = p.to_string().parse().expect("parses dotted hostname");
+        assert_eq!(parsed.node(), &node);
+        assert_eq!(parsed.id(), 99);
+    }
+
+    #[test]
+    fn port_parse_rejects_bad_input() {
+        assert!("not_a_port".parse::<Port>().is_err());
+        assert!("#Port<>".parse::<Port>().is_err());
+        assert!("<foo@host.1>".parse::<Port>().is_err());
+    }
+
+    #[test]
+    fn port_parse_error_display() {
+        let e = "bad".parse::<Port>().unwrap_err();
+        assert!(!e.to_string().is_empty());
     }
 }

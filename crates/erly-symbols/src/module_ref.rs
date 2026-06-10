@@ -75,6 +75,24 @@ pub enum ModuleRef {
 }
 
 impl ModuleRef {
+    /// Construct a `ModuleRef::Erlang` from an owned [`Atom`].
+    ///
+    /// This is the owned-input counterpart to [`ModuleRef::from_atom`],
+    /// which takes a reference and clones. Callers that already hold an
+    /// owned `Atom` avoid an extra clone by using this constructor.
+    pub fn new(name: Atom) -> Self {
+        ModuleRef::Erlang(name)
+    }
+
+    /// Construct a `ModuleRef::Erlang` from a statically-known `&str`.
+    ///
+    /// Equivalent to `ModuleRef::Erlang(Atom::known(name))`. Panics if
+    /// `name` exceeds OTP's 255-character atom cap (same contract as
+    /// [`Atom::known`]).
+    pub fn erlang(name: &str) -> Self {
+        ModuleRef::Erlang(Atom::known(name))
+    }
+
     /// Construct a `ModuleRef::Elixir` from a parts slice, normalising
     /// bare-alias inputs on the way in.
     ///

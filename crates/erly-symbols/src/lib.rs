@@ -26,17 +26,17 @@ mod reference;
 mod type_ref;
 
 pub use atom::{Atom, AtomError};
-pub use atom_quoting::{is_bare_atom_name, is_reserved_word, push_atom_name};
+pub use atom_quoting::{is_bare_atom_name, is_reserved_word, parse_atom_name, push_atom_name};
 pub use error::ConstructionError;
 pub use function_ref::FunctionRef;
-pub use mfa::Mfa;
+pub use mfa::{Mfa, MfaParseError};
 pub use module_ref::{
     ModuleParts, ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
     erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,
 };
 pub use monitor_target::MonitorTarget;
 pub use node_name::{NodeName, NodeNameError};
-pub use pid::Pid;
-pub use port::Port;
+pub use pid::{Pid, PidParseError};
+pub use port::{Port, PortParseError};
 pub use reference::{REF_MAX_IDS, Ref};
 pub use type_ref::TypeRef;

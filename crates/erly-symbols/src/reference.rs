@@ -42,6 +42,7 @@ pub const REF_MAX_IDS: usize = 5;
 /// With the `serde` feature, `Ref` round-trips through `RefRepr` so the
 /// `1..=REF_MAX_IDS` invariant on `ids.len()` is enforced via
 /// [`Ref::new`] on deserialize -- per ADR 0014.
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "RefRepr", try_from = "RefRepr"))]
 pub struct Ref {
@@ -147,7 +148,7 @@ impl Ref {
 }
 
 // ---------------------------------------------------------------------------
-// Manual PartialEq, Eq, Hash, Debug, Clone
+// Manual PartialEq, Eq, Hash, Debug
 //
 // The derived impls would consider the full `ids` array including the
 // zero-padded tail, which is always zero by invariant. We could rely on
@@ -155,6 +156,10 @@ impl Ref {
 // correct -- but an explicit impl that only compares/hashes the significant
 // slice is clearer about intent and immune to any future footgun where the
 // tail accidentally becomes non-zero.
+//
+// Clone is derived: `[u32; REF_MAX_IDS]` is `Copy` so the derived Clone is
+// identical to a field-by-field manual clone. The manual PartialEq / Hash /
+// Debug impls are justified by the zero-padded tail semantics; Clone is not.
 // ---------------------------------------------------------------------------
 
 impl PartialEq for Ref {
@@ -174,17 +179,6 @@ impl Hash for Ref {
         self.creation.hash(state);
         self.len.hash(state);
         self.ids().hash(state);
-    }
-}
-
-impl Clone for Ref {
-    fn clone(&self) -> Self {
-        Self {
-            node: self.node.clone(),
-            creation: self.creation,
-            ids: self.ids,
-            len: self.len,
-        }
     }
 }
 

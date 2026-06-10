@@ -150,6 +150,100 @@ pub fn push_atom_name(out: &mut String, name: &str) {
     out.push('\'');
 }
 
+/// Parse one atom name from the front of `input`, returning `(atom_name,
+/// remainder)` on success.
+///
+/// Handles both bare and single-quoted forms as emitted by
+/// [`push_atom_name`]. The escape sequences recognised inside quotes are
+/// the same ones [`push_atom_name`] emits: `\\`, `\'`, `\n`, `\r`, `\t`,
+/// and `\x{HH}`.
+///
+/// Returns `None` if `input` is empty or does not start with a valid atom.
+pub fn parse_atom_name(input: &str) -> Option<(String, &str)> {
+    if input.is_empty() {
+        return None;
+    }
+    if input.starts_with('\'') {
+        parse_quoted_atom_name(input)
+    } else {
+        parse_bare_atom_name(input)
+    }
+}
+
+fn parse_bare_atom_name(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.char_indices();
+    let (_, first) = chars.next()?;
+    // Bare atoms start with a lowercase ASCII letter or a Latin-1 lowercase
+    // supplement character in the ß..=ÿ range (minus ÷) per erl_scan rules.
+    if !first.is_ascii_lowercase() && !is_latin1_atom_start_char(first) {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (i, c) in chars {
+        if c.is_ascii_alphanumeric()
+            || c == '_'
+            || c == '@'
+            || is_latin1_atom_start_char(c)
+            || is_latin1_uppercase_supplement_char(c)
+        {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let name = &input[..end];
+    Some((name.to_string(), &input[end..]))
+}
+
+fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
+    // input starts with '\''
+    let mut chars = input[1..].char_indices();
+    let mut result = String::new();
+    loop {
+        let (i, c) = chars.next()?;
+        match c {
+            '\'' => {
+                // closing quote; remainder is everything after the quote
+                let consumed = 1 + i + 1; // opening '\'' + offset + closing '\''
+                return Some((result, &input[consumed..]));
+            }
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '\'' => result.push('\''),
+                    '\\' => result.push('\\'),
+                    'n' => result.push('\n'),
+                    'r' => result.push('\r'),
+                    't' => result.push('\t'),
+                    'x' => {
+                        // Expect '{', hex digits, '}'
+                        let (_, open) = chars.next()?;
+                        if open != '{' {
+                            return None;
+                        }
+                        let mut hex = String::new();
+                        loop {
+                            let (_, hc) = chars.next()?;
+                            if hc == '}' {
+                                break;
+                            }
+                            if !hc.is_ascii_hexdigit() {
+                                return None;
+                            }
+                            hex.push(hc);
+                        }
+                        let codepoint = u32::from_str_radix(&hex, 16).ok()?;
+                        let ch = char::from_u32(codepoint)?;
+                        result.push(ch);
+                    }
+                    other => result.push(other),
+                }
+            }
+            other => result.push(other),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +414,38 @@ mod tests {
         let mut s = String::new();
         push_atom_name(&mut s, "");
         assert_eq!(s, "''");
+    }
+
+    #[test]
+    fn parse_bare_atom_name_roundtrips() {
+        for name in &["foo", "bar_baz", "a1", "ok", "foo@bar"] {
+            let mut s = String::new();
+            push_atom_name(&mut s, name);
+            let (parsed, rest) = parse_atom_name(&s).unwrap();
+            assert_eq!(&parsed, name);
+            assert_eq!(rest, "");
+        }
+    }
+
+    #[test]
+    fn parse_quoted_atom_name_roundtrips() {
+        for name in &["hello world", "foo bar", "is-ok?", "case", "a'b\\c", ""] {
+            let mut s = String::new();
+            push_atom_name(&mut s, name);
+            let (parsed, rest) = parse_atom_name(&s).unwrap();
+            assert_eq!(&parsed, name);
+            assert_eq!(rest, "");
+        }
+    }
+
+    #[test]
+    fn parse_atom_name_leaves_trailing_input() {
+        let (parsed, rest) = parse_atom_name("foo:bar/1").unwrap();
+        assert_eq!(parsed, "foo");
+        assert_eq!(rest, ":bar/1");
+
+        let (parsed, rest) = parse_atom_name("'hello world':foo/0").unwrap();
+        assert_eq!(parsed, "hello world");
+        assert_eq!(rest, ":foo/0");
     }
 }
