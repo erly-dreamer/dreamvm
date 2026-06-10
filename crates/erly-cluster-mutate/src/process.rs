@@ -506,6 +506,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn suspend_badarg_atom_classified_as_no_such_process() {
+        // OTP wraps badarg via rex, but the parser also accepts a raw
+        // `badarg` atom defensively (the doc-comment on parse_suspend1_reply
+        // calls this out). Verify it classifies to NoSuchProcess rather
+        // than UnexpectedShape so consumers get a typed signal.
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let (_id, _msg, parser) = suspend(&mut rpc, pid).unwrap();
+        let err = parser.parse(atom_t("badarg")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::NoSuchProcess {
+                    call: "erlang:suspend_process/1"
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
     // --- suspend_process/2 ---
 
     #[test]

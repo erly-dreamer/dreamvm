@@ -639,6 +639,16 @@ mod tests {
     }
 
     #[test]
+    fn set_flag_min_bin_vheap_size_reply() {
+        // Per `erlang.erl:8327`, `min_bin_vheap_size` is non_neg_integer;
+        // the reply parser returns the old value in the same shape.
+        let mut rpc = test_rpc();
+        let (_id, _msg, parser) = set_flag(&mut rpc, ProcessFlag::MinBinVheapSize(46_422)).unwrap();
+        let result = parser.parse(Term::Integer(8_192)).unwrap();
+        assert_eq!(result, ProcessFlag::MinBinVheapSize(8_192));
+    }
+
+    #[test]
     fn set_flag_min_heap_size_reply() {
         let mut rpc = test_rpc();
         let (_id, _msg, parser) = set_flag(&mut rpc, ProcessFlag::MinHeapSize(4096)).unwrap();

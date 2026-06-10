@@ -303,4 +303,100 @@ mod tests {
         let s = format!("{e}");
         assert!(s.contains("test_call"), "got: {s}");
     }
+
+    #[test]
+    fn reply_parse_error_unexpected_shape_display() {
+        let e = ReplyParseError::UnexpectedShape {
+            context: "test_ctx",
+            got: erly_etf::TermDescription::Integer(7),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("test_ctx"), "got: {s}");
+        assert!(s.contains("integer 7"), "got: {s}");
+    }
+
+    #[test]
+    fn reply_parse_error_bad_atom_construction_chains_source() {
+        let raw = vec![0xFFu8; 256];
+        // Construct an AtomError by exceeding the 255-byte limit.
+        let atom_err = erly_symbols::Atom::from_utf8(&raw).expect_err("256 bytes is too long");
+        let e = ReplyParseError::BadAtomConstruction { source: atom_err };
+        let s = format!("{e}");
+        assert!(s.contains("bad atom"), "got: {s}");
+        // Source chain preserved -- callers can downcast to AtomError.
+        assert!(
+            std::error::Error::source(&e).is_some(),
+            "expected source chain"
+        );
+    }
+
+    #[test]
+    fn reply_parse_error_no_such_process_display() {
+        let e = ReplyParseError::NoSuchProcess {
+            call: "erlang:suspend_process/1",
+        };
+        let s = format!("{e}");
+        assert!(s.contains("suspend_process"), "got: {s}");
+        assert!(s.contains("no such process"), "got: {s}");
+    }
+
+    #[test]
+    fn reply_parse_error_no_such_application_display() {
+        let e = ReplyParseError::NoSuchApplication {
+            call: "application:stop/1",
+        };
+        let s = format!("{e}");
+        assert!(s.contains("application:stop"), "got: {s}");
+        assert!(s.contains("no such application"), "got: {s}");
+    }
+
+    #[test]
+    fn reply_parse_error_already_registered_display() {
+        let name = erly_symbols::Atom::from_utf8(b"my_server").unwrap();
+        let e = ReplyParseError::AlreadyRegistered { name };
+        let s = format!("{e}");
+        assert!(s.contains("my_server"), "got: {s}");
+        assert!(s.contains("already registered"), "got: {s}");
+    }
+
+    #[test]
+    fn reply_parse_error_bad_arg_display() {
+        let e = ReplyParseError::BadArg {
+            call: "erlang:register/2",
+            reason: erly_etf::TermDescription::Atom("system_reserved".to_owned()),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("erlang:register/2"), "got: {s}");
+        assert!(s.contains("badarg"), "got: {s}");
+    }
+
+    #[test]
+    fn reply_parse_error_code_codec_chains_source() {
+        let inner = erly_code::CodeError::UnexpectedReply {
+            call: "code:purge",
+            got: erly_etf::TermDescription::Integer(42),
+        };
+        let e = ReplyParseError::CodeCodec(inner);
+        let s = format!("{e}");
+        assert!(s.contains("code codec error"), "got: {s}");
+        // Source chain present: consumers can downcast to CodeError.
+        let src = std::error::Error::source(&e).expect("source chain present");
+        assert!(src.downcast_ref::<erly_code::CodeError>().is_some());
+    }
+
+    #[test]
+    fn reply_parse_error_supervisor_codec_chains_source() {
+        let inner = erly_supervisor::SupervisorError::DecodeChild {
+            call: "supervisor:which_children",
+            got: erly_etf::TermDescription::Integer(7),
+        };
+        let e = ReplyParseError::SupervisorCodec(inner);
+        let s = format!("{e}");
+        assert!(s.contains("supervisor codec error"), "got: {s}");
+        let src = std::error::Error::source(&e).expect("source chain present");
+        assert!(
+            src.downcast_ref::<erly_supervisor::SupervisorError>()
+                .is_some()
+        );
+    }
 }
