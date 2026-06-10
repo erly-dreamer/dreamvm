@@ -67,6 +67,16 @@ enum Mode {
         replies: VecDeque<Term>,
         closed_emitted: bool,
     },
+    /// Replies mode for the first N successful reply events, then `poll`
+    /// panics. Models a driver-task panic late in a call sequence -- used by
+    /// async-client tests that need to verify panic propagation surfaces as
+    /// `DriverGone` to the consumer.
+    PanicAfterNReplies {
+        pending_alias: Option<(Ref, Pid)>,
+        replies: VecDeque<Term>,
+        replies_delivered: usize,
+        panic_after: usize,
+    },
     /// Emits a caller-supplied event batch on the first `poll` (prepended
     /// ahead of the synthesised reply), then behaves like [`Mode::Replies`].
     ///
@@ -102,6 +112,7 @@ enum Mode {
 /// - [`MockAsyncAdapter::dropping_after_send`] -- close after first send.
 /// - [`MockAsyncAdapter::closing`] -- close on first poll.
 /// - [`MockAsyncAdapter::replies_then_drop`] -- N replies then close.
+/// - [`MockAsyncAdapter::panic_after_n_replies`] -- N replies then `poll` panics.
 pub struct MockAsyncAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
     /// Flags reported by [`AsyncAdapter::negotiated_flags`]. Defaults to
@@ -215,6 +226,34 @@ impl MockAsyncAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAsyncAdapter` that replies normally for the first `n`
+    /// reply events, then panics from the next `poll()` call.
+    ///
+    /// Used by async-client tests that verify panic propagation through the
+    /// driver task surfaces as `DriverGone` to consumers. `replies` must
+    /// contain at least `n` terms; the remainder (if any) is never consumed
+    /// because the panic from `poll()` aborts the driver task.
+    ///
+    /// The panic message names the constructor so a stray panic during a
+    /// different test is unambiguous in the test harness output.
+    pub fn panic_after_n_replies(
+        n: usize,
+        replies: Vec<Term>,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            negotiated_flags: DFlags::default(),
+            mode: Mode::PanicAfterNReplies {
+                pending_alias: None,
+                replies: VecDeque::from(replies),
+                replies_delivered: 0,
+                panic_after: n,
+            },
+        };
+        (adapter, sent)
+    }
+
     /// Override the flags reported by [`AsyncAdapter::negotiated_flags`].
     ///
     /// Tests exercising consumers that gate on a negotiated capability (for
@@ -270,6 +309,11 @@ impl AsyncAdapter for MockAsyncAdapter {
                 Ok(())
             }
             Mode::InjectThenReply { pending_alias, .. } => {
+                *pending_alias = extract_alias(&msg);
+                self.sent.lock().unwrap().push(msg);
+                Ok(())
+            }
+            Mode::PanicAfterNReplies { pending_alias, .. } => {
                 *pending_alias = extract_alias(&msg);
                 self.sent.lock().unwrap().push(msg);
                 Ok(())
@@ -342,6 +386,25 @@ impl AsyncAdapter for MockAsyncAdapter {
             } => {
                 let mut batch = injected.take().unwrap_or_default();
                 batch.extend(synthesise_alias_reply(pending_alias, replies));
+                Ok(batch)
+            }
+            Mode::PanicAfterNReplies {
+                pending_alias,
+                replies,
+                replies_delivered,
+                panic_after,
+            } => {
+                if *replies_delivered >= *panic_after {
+                    panic!(
+                        "MockAsyncAdapter::panic_after_n_replies({}) triggered \
+                         after {} successful replies",
+                        panic_after, replies_delivered
+                    );
+                }
+                let batch = synthesise_alias_reply(pending_alias, replies);
+                if !batch.is_empty() {
+                    *replies_delivered += 1;
+                }
                 Ok(batch)
             }
         }
@@ -504,6 +567,33 @@ mod tests {
             adapter.negotiated_flags(),
             custom,
             "with_negotiated_flags should override the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn panic_after_n_replies_delivers_then_panics() {
+        let reply = Term::Atom(atom("ok_reply"));
+        let (mut adapter, _sent) =
+            MockAsyncAdapter::panic_after_n_replies(1, vec![reply, Term::Atom(atom("unused"))]);
+        let mut rpc = mock_rpc();
+
+        // First send + poll: reply delivered normally.
+        let msg1 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_1")));
+        adapter.send(msg1).await.expect("first send ok");
+        let events1 = adapter.poll().await.expect("first poll");
+        assert!(matches!(events1[0], DistEvent::Message(_)));
+
+        // Second send + poll: panic_after threshold reached, next poll panics.
+        // Drive the panicking poll on a tokio task so JoinError captures it.
+        let msg2 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_2")));
+        adapter.send(msg2).await.expect("second send ok");
+        let handle = tokio::spawn(async move {
+            let _ = adapter.poll().await;
+        });
+        let join_result = handle.await;
+        assert!(
+            join_result.as_ref().is_err_and(|e| e.is_panic()),
+            "second poll should have panicked, got {join_result:?}"
         );
     }
 

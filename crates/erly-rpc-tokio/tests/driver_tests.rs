@@ -464,46 +464,11 @@ async fn async_client_timeout_returns_drive_error() {
 // Driver-panic isolation: panic in the driver task => DriverGone on reply_rx
 // ---------------------------------------------------------------------------
 
-// A minimal panic adapter: `poll()` panics unconditionally.
-// Used only inside a #[tokio::test()] that catches the panic via catch_unwind
-// so the test harness sees the driver task exit cleanly.
-mod panic_adapter {
-    use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage};
-    use std::fmt;
-
-    #[derive(Debug)]
-    pub struct PanicOnPollError;
-    impl fmt::Display for PanicOnPollError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "panic-on-poll")
-        }
-    }
-    impl std::error::Error for PanicOnPollError {}
-
-    pub struct PanicAdapter;
-
-    impl AsyncAdapter for PanicAdapter {
-        type Error = PanicOnPollError;
-
-        async fn send(&mut self, _msg: DistMessage) -> Result<(), PanicOnPollError> {
-            Ok(())
-        }
-
-        async fn poll(&mut self) -> Result<Vec<DistEvent>, PanicOnPollError> {
-            panic!("PanicAdapter: simulated driver-task panic");
-        }
-
-        fn negotiated_flags(&self) -> DFlags {
-            DFlags::default()
-        }
-    }
-}
-
 #[tokio::test]
 async fn driver_panic_produces_driver_gone() {
+    use erly_otp_harness::mock_async::MockAsyncError;
     use erly_rpc::RpcEnvelope;
     use erly_rpc_tokio::AsyncClient;
-    use panic_adapter::PanicAdapter;
 
     #[derive(Debug)]
     struct TestError(String);
@@ -513,14 +478,17 @@ async fn driver_panic_produces_driver_gone() {
         }
     }
     impl std::error::Error for TestError {}
-    impl From<DriveError<panic_adapter::PanicOnPollError>> for TestError {
-        fn from(e: DriveError<panic_adapter::PanicOnPollError>) -> Self {
+    impl From<DriveError<MockAsyncError>> for TestError {
+        fn from(e: DriveError<MockAsyncError>) -> Self {
             TestError(format!("{e:?}"))
         }
     }
 
+    // `panic_after_n_replies(0, _)` panics on the first poll, matching the
+    // semantics of the old local PanicAdapter (poll panics unconditionally).
+    let (adapter, _sent) = MockAsyncAdapter::panic_after_n_replies(0, vec![]);
     let rpc = mock_rpc();
-    let client: AsyncClient<PanicAdapter, TestError> = AsyncClient::spawn(PanicAdapter, rpc);
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
 
     let envelope = RpcEnvelope {
         module: atom("m"),
