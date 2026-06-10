@@ -12,8 +12,8 @@ use erly_genserver_tokio::{
     AsyncGenServer, CallReply, CastReply, GenServerError, InfoReply, SysReply,
 };
 use erly_node_tokio::{
-    GenCallEnvelope, GenCallTag, MailboxOverflowPolicy, Node, NodeConfig, NodeError, NodeMode,
-    SendTarget, SystemMessage, decode_gen_call,
+    GenCallEnvelope, GenCallTag, MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeError,
+    NodeMode, SendTarget, SystemMessage, decode_gen_call,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -98,6 +98,89 @@ impl AsyncGenServer for EchoServer {
 
     async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProbeServer: records which callback fired so routing tests can assert on
+// the actual dispatched callback rather than relying on indirect signals
+// (e.g. "the server is still registered").
+//
+// The probe is a thread_local `Arc<Mutex<Vec<CallbackKind>>>` set by the test
+// before `spawn_genserver` is called; the server snapshots it into state on
+// `init`, then each callback pushes its kind on entry. Tests sleep briefly
+// for the tokio task to process, then lock the probe and assert on its
+// contents.
+//
+// Same pattern as `TerminateCapturingServer` below (thread_local sink set
+// pre-spawn, snapshotted on init).
+// ---------------------------------------------------------------------------
+
+/// Which callback fired. Used by `ProbeServer` to record dispatch decisions
+/// for the routing tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallbackKind {
+    Call,
+    Cast,
+    Info,
+    Sys,
+}
+
+type ProbeSink = std::sync::Arc<std::sync::Mutex<Vec<CallbackKind>>>;
+
+thread_local! {
+    static PROBE_SINK: std::cell::RefCell<Option<ProbeSink>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+fn new_probe_sink() -> ProbeSink {
+    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+fn set_probe_sink(sink: ProbeSink) {
+    PROBE_SINK.with(|slot| *slot.borrow_mut() = Some(sink));
+}
+
+struct ProbeServer;
+
+struct ProbeState {
+    sink: ProbeSink,
+}
+
+impl AsyncGenServer for ProbeServer {
+    type State = ProbeState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        PROBE_SINK.with(|slot| {
+            let sink = slot
+                .borrow()
+                .clone()
+                .expect("probe sink must be set before init");
+            Ok(ProbeState { sink })
+        })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        state.sink.lock().unwrap().push(CallbackKind::Call);
+        CallReply::Reply {
+            reply_term: envelope.request.clone(),
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        state.sink.lock().unwrap().push(CallbackKind::Cast);
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        state.sink.lock().unwrap().push(CallbackKind::Info);
+        InfoReply::Continue { state }
+    }
+
+    async fn handle_sys(state: Self::State, _message: SystemMessage) -> SysReply<Self::State> {
+        state.sink.lock().unwrap().push(CallbackKind::Sys);
+        SysReply::Ignore { state }
     }
 }
 
@@ -353,66 +436,111 @@ async fn spawn_genserver_duplicate_name_returns_error() {
     );
 }
 
+/// Inject a structured `MailboxEvent::GenCall` directly into the server's
+/// mailbox (the same shape the wire decoder produces in
+/// `conn.rs::route_pid_message`) and assert `handle_call` fires.
+///
+/// `Node::send` for a local pid always enqueues `MailboxEvent::Message`; the
+/// structured `MailboxEvent::GenCall` variant is only produced by the peer-
+/// side wire decoder, so testing call-routing requires the injection seam
+/// (see `Node::_test_inject_mailbox_event`). Without it, a `$gen_call`-shaped
+/// term delivered via `Node::send` reaches `handle_info`, not `handle_call`
+/// (see `local_gen_call_term_routes_to_handle_info` below for the by-design
+/// behaviour).
 #[tokio::test]
 async fn drive_loop_routes_gen_call_to_handle_call() {
+    let sink = new_probe_sink();
+    set_probe_sink(sink.clone());
+
     let node = test_node();
     let name = Atom::known("echo_call");
 
     let server_pid =
-        erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
+        erly_genserver_tokio::spawn_genserver::<ProbeServer>(&node, name.clone(), Term::Nil)
             .await
             .expect("spawn succeeds");
 
-    // Send a gen_call message directly to the server's mailbox.
+    // Build the gen_call envelope the wire decoder would produce.
     let caller_pid = test_pid(&node);
     let tag_ref = test_ref();
     let request = Term::Atom(Atom::known("ping"));
-    let msg = gen_call_term(request.clone(), caller_pid.clone(), tag_ref.clone());
+    let raw = gen_call_term(request, caller_pid, tag_ref);
+    let envelope = GenCallEnvelope::try_from_term(&raw).expect("valid gen_call");
 
-    node.send(SendTarget::LocalPid(server_pid.clone()), msg)
-        .await
-        .expect("send succeeds");
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::GenCall { envelope })
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
 
-    // Give the tokio task a moment to process.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // Verify the server is still registered (not stopped).
-    assert_eq!(node.whereis(&name).await, Some(server_pid));
+    let fired = sink.lock().unwrap().clone();
+    assert_eq!(
+        fired,
+        vec![CallbackKind::Call],
+        "structured MailboxEvent::GenCall must route to handle_call"
+    );
 }
 
+/// Inject a `MailboxEvent::Message({'$gen_cast', _})` directly: substrate's
+/// `From<MailboxEvent>` strips the `'$gen_cast'` wrapper and produces
+/// `SubstrateEvent::Cast`, which `classify` routes to `handle_cast`. Unlike
+/// `'$gen_call'`, the cast-strip happens at the substrate seam (not the wire
+/// decoder), so `Node::send` of a `'$gen_cast'` term also works -- both paths
+/// are tested for symmetry.
 #[tokio::test]
 async fn drive_loop_routes_gen_cast_to_handle_cast() {
+    let sink = new_probe_sink();
+    set_probe_sink(sink.clone());
+
     let node = test_node();
     let name = Atom::known("echo_cast");
 
     let server_pid =
-        erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
+        erly_genserver_tokio::spawn_genserver::<ProbeServer>(&node, name.clone(), Term::Nil)
             .await
             .expect("spawn succeeds");
 
-    // Send a gen_cast message.
+    // `'$gen_cast'` is stripped at the substrate bridge (not the wire decoder),
+    // so injecting `Message({'$gen_cast', _})` exercises the same path
+    // `Node::send` would. We use injection here for symmetry with the
+    // gen_call test above.
     let cast_msg = gen_cast_term(Term::Atom(Atom::known("hello")));
-    node.send(SendTarget::LocalPid(server_pid.clone()), cast_msg)
-        .await
-        .expect("send succeeds");
+    let delivered = node
+        ._test_inject_mailbox_event(&server_pid, MailboxEvent::Message(cast_msg))
+        .await;
+    assert!(delivered, "pid must have a live mailbox subscription");
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // Server should still be running.
-    assert_eq!(node.whereis(&name).await, Some(server_pid));
+    let fired = sink.lock().unwrap().clone();
+    assert_eq!(
+        fired,
+        vec![CallbackKind::Cast],
+        "Message({{'$gen_cast', _}}) must route to handle_cast"
+    );
 }
 
+/// Deliver a plain (non-`$gen_call`, non-`$gen_cast`) term via `Node::send`.
+/// `Node::send` on a local pid produces `MailboxEvent::Message(term)`, which
+/// the substrate bridge passes through unchanged, and `classify` routes to
+/// `handle_info`.
 #[tokio::test]
 async fn drive_loop_routes_plain_message_to_handle_info() {
+    let sink = new_probe_sink();
+    set_probe_sink(sink.clone());
+
     let node = test_node();
     let name = Atom::known("echo_info");
 
     let server_pid =
-        erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
+        erly_genserver_tokio::spawn_genserver::<ProbeServer>(&node, name.clone(), Term::Nil)
             .await
             .expect("spawn succeeds");
 
-    // Send a plain message (not gen_call, not gen_cast).
+    // `Node::send` is the correct entry point here: a plain term produces
+    // `MailboxEvent::Message`, which is exactly the shape `handle_info`
+    // expects after the substrate bridge passes it through.
     let plain = Term::Atom(Atom::known("hello_info"));
     node.send(SendTarget::LocalPid(server_pid.clone()), plain)
         .await
@@ -420,8 +548,63 @@ async fn drive_loop_routes_plain_message_to_handle_info() {
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // Server should still be running.
-    assert_eq!(node.whereis(&name).await, Some(server_pid));
+    let fired = sink.lock().unwrap().clone();
+    assert_eq!(
+        fired,
+        vec![CallbackKind::Info],
+        "plain MailboxEvent::Message must route to handle_info"
+    );
+}
+
+/// Pin the by-design contract: a `'$gen_call'`-shaped term delivered locally
+/// via `Node::send` routes to `handle_info`, NOT `handle_call`.
+///
+/// The wire decoder in `conn.rs::route_pid_message` pre-decodes inbound
+/// `'$gen_call'` envelopes into `MailboxEvent::GenCall { envelope }` for
+/// subscribed pids; that pre-decode happens ONLY on the wire path. A local
+/// `Node::send` enqueues `MailboxEvent::Message(term)`, the substrate bridge
+/// passes it through, and `classify` sees a raw term -- not a typed call --
+/// and routes to `Dispatch::Info` (see `erly_genserver_core::dispatch::
+/// classify`'s `Message` arm: only `'$gen_cast'` is stripped at this layer,
+/// `'$gen_call'` is not).
+///
+/// Pinning this is important because the previous tests injected a raw
+/// `'$gen_call'` term via `Node::send` and asserted `whereis(name) == Some(pid)`,
+/// which passes for any non-stopping callback outcome -- including the
+/// actual route, which was `handle_info`.
+#[tokio::test]
+async fn local_gen_call_term_routes_to_handle_info() {
+    let sink = new_probe_sink();
+    set_probe_sink(sink.clone());
+
+    let node = test_node();
+    let name = Atom::known("local_gen_call_probe");
+
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<ProbeServer>(&node, name.clone(), Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    let caller_pid = test_pid(&node);
+    let tag_ref = test_ref();
+    let request = Term::Atom(Atom::known("ping"));
+    let msg = gen_call_term(request, caller_pid, tag_ref);
+
+    // Local Node::send: enqueues MailboxEvent::Message, NOT MailboxEvent::GenCall.
+    // The wire-decode pre-strip happens only on the peer-side connection path.
+    node.send(SendTarget::LocalPid(server_pid.clone()), msg)
+        .await
+        .expect("send succeeds");
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let fired = sink.lock().unwrap().clone();
+    assert_eq!(
+        fired,
+        vec![CallbackKind::Info],
+        "local Node::send of a '$gen_call' term routes to handle_info \
+         (wire decoder runs only on the peer-side path)"
+    );
 }
 
 #[tokio::test]
