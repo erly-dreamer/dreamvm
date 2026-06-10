@@ -130,7 +130,8 @@ is a one-liner for callers who want it).
 
 **`FileType` enum**
 
-Covers the documented OTP atom set from `kernel/include/file.hrl:29-30`:
+Covers the documented OTP atom set from the `type` field of the
+`#file_info{}` record in `kernel/include/file.hrl`:
 `Device | Directory | Other | Regular | Symlink`. An additional
 `Unknown(String)` variant carries forward-compat atoms that OTP might
 add in future releases. Note: `Other` is a *valid* OTP value (FIFOs,
@@ -139,7 +140,8 @@ These are distinct roles.
 
 **`Access` enum**
 
-Covers the closed set from `kernel/include/file.hrl:31`:
+Covers the closed set from the `access` field of the `#file_info{}`
+record in `kernel/include/file.hrl`:
 `Read | Write | ReadWrite | None`. Unknown access atoms surface as
 `WrongFieldType` rather than a passthrough variant; the access-mode
 set is not expected to grow.
