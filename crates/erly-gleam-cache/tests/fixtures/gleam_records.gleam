@@ -1,5 +1,5 @@
 /// A module exercising records, record accessors, and module constants.
-/// Used by rizer-gleam-cache fixture generation.
+/// Used by erly-gleam-cache fixture generation.
 
 /// A simple record type.
 pub type Point {

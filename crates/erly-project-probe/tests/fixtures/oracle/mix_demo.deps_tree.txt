@@ -1,4 +1,4 @@
-# rizer-project-probe oracle: mix::deps.tree
+# erly-project-probe oracle: mix::deps.tree
 # Tool: Mix 1.19.4 (compiled with Erlang/OTP 28)
 # Captured against fixtures/projects/mix_demo/
 # Regenerate via: cargo xtask gen-project-probe-oracle

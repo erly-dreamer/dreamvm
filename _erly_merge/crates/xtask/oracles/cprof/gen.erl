@@ -74,7 +74,7 @@ run('single-module', DestDir) ->
 %% cprof:start/3 with a non-matching pattern sets zero breakpoints.
 %% analyse(0) over all loaded modules finds nothing traced -> {0, []}.
 run(empty, DestDir) ->
-    cprof:start({nonexistent_module_xyz_rizer, '_', '_'}),
+    cprof:start({nonexistent_module_xyz_erly, '_', '_'}),
     cprof:pause(),
     Result = cprof:analyse(0),
     cprof:stop(),

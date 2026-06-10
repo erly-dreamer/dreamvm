@@ -1,4 +1,4 @@
-# rizer-project-probe oracle: rebar3::tree
+# erly-project-probe oracle: rebar3::tree
 # Tool: rebar 3.25.1 on Erlang/OTP 28 Erts 16.2
 # Captured against fixtures/projects/rebar3_demo/
 # Regenerate via: cargo xtask gen-project-probe-oracle

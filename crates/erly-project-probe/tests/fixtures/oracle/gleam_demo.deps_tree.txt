@@ -1,4 +1,4 @@
-# rizer-project-probe oracle: gleam::deps tree
+# erly-project-probe oracle: gleam::deps tree
 # Tool: gleam 1.15.0
 # Captured against fixtures/projects/gleam_demo/
 # Regenerate via: cargo xtask gen-project-probe-oracle

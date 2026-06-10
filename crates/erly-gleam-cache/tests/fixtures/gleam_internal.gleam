@@ -1,5 +1,5 @@
 /// A module exercising @internal types and values.
-/// Used by rizer-gleam-cache fixture generation.
+/// Used by erly-gleam-cache fixture generation.
 
 /// An internal type -- only usable within the package.
 @internal

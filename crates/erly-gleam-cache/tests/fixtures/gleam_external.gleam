@@ -1,5 +1,5 @@
 /// A module exercising @external bindings for Erlang and JavaScript.
-/// Used by rizer-gleam-cache fixture generation.
+/// Used by erly-gleam-cache fixture generation.
 
 /// Read environment variable (Erlang external).
 @external(erlang, "os", "getenv")
