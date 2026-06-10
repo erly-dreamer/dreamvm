@@ -137,12 +137,19 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 /// fine-grained introspection.
 fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
     match source {
-        EpmdBlockingError::Decode { .. } | EpmdBlockingError::RegistrationRejected { .. } => {
-            DiscoveryError::Resolution {
-                target: host.to_owned(),
-                source: Box::new(source),
-            }
-        }
+        // Resolution: the daemon responded but the reply was unusable as a
+        // name resolution -- malformed payload, rejected registration, or a
+        // mid-reply close that signals a protocol-shape break rather than a
+        // transport failure. (Header-first reads on a port mismatch close
+        // mid-reply by design; see erly-epmd-blocking::names().)
+        EpmdBlockingError::Decode { .. }
+        | EpmdBlockingError::RegistrationRejected { .. }
+        | EpmdBlockingError::Closed {
+            stage: erly_epmd_blocking::CloseStage::MidReply,
+        } => DiscoveryError::Resolution {
+            target: host.to_owned(),
+            source: Box::new(source),
+        },
         other => DiscoveryError::Io {
             source: Box::new(other),
             context: format!("EPMD NAMES_REQ to {host}"),

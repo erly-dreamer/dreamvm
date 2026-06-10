@@ -100,9 +100,10 @@ fn poll_through_scripted_emitter_diffs_correctly() {
 
 #[test]
 fn malformed_reply_surfaces_as_resolution_with_typed_source() {
-    // Body is too short to contain even the 4-byte EPMD port; the decoder
-    // returns Truncated. The strategy classifies decode failures as
-    // Resolution.
+    // Body is too short to even hold the 4-byte EPMD port header; the
+    // header-first reader (erly-epmd-blocking::names) surfaces this as
+    // `Closed { MidReply }`. The strategy classifies a mid-reply close as
+    // Resolution (a protocol-shape break, not a transport failure).
     let (addr, handle) = spawn_emitter(vec![0x00, 0x01]);
     let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts_for(addr));
     let err = s.poll().expect_err("malformed reply must fail");
@@ -114,8 +115,13 @@ fn malformed_reply_surfaces_as_resolution_with_typed_source() {
         .downcast_ref::<EpmdBlockingError>()
         .expect("typed source preserved");
     assert!(
-        matches!(typed, EpmdBlockingError::Decode { .. }),
-        "expected Decode, got {typed:?}"
+        matches!(
+            typed,
+            EpmdBlockingError::Closed {
+                stage: erly_epmd_blocking::CloseStage::MidReply
+            }
+        ),
+        "expected Closed {{ MidReply }}, got {typed:?}"
     );
     let _ = handle.join();
 }
