@@ -474,3 +474,202 @@ mod debug_cmd_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod decoder_tests {
+    //! Unit tests for [`try_decode_system_message`] and the bare-shape arms of
+    //! [`classify_system_message`]. The `DebugCmd` family is covered in
+    //! `debug_cmd_tests`; this module pins the rest of the envelope decoder.
+
+    use super::*;
+    use crate::value_types::GenCallTag;
+    use erly_symbols::Ref;
+
+    fn atom(s: &str) -> Term {
+        Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    }
+
+    fn tup(els: Vec<Term>) -> Term {
+        Term::Tuple(els)
+    }
+
+    fn test_pid() -> Pid {
+        let node = Atom::from_utf8(b"node@host").expect("valid atom");
+        Pid::new(node, 1, 0, 1)
+    }
+
+    fn test_ref() -> Ref {
+        let node = Atom::from_utf8(b"node@host").expect("valid atom");
+        Ref::new(node, 1, &[1, 0, 0]).expect("valid ref")
+    }
+
+    fn valid_envelope(request: Term) -> Term {
+        tup(vec![
+            atom("system"),
+            tup(vec![Term::Pid(test_pid()), Term::Reference(test_ref())]),
+            request,
+        ])
+    }
+
+    // -----------------------------------------------------------------------
+    // try_decode_system_message: 6 early-return paths
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn decode_rejects_non_tuple_input() {
+        // A bare atom is not an envelope.
+        assert!(try_decode_system_message(&atom("system")).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_wrong_arity_tuple() {
+        // `{system, From}` -- arity 2, not 3.
+        let bad = tup(vec![atom("system"), Term::Pid(test_pid())]);
+        assert!(try_decode_system_message(&bad).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_non_system_tag() {
+        // Tag is some other atom; only `system` is the sys envelope.
+        let bad = tup(vec![
+            atom("not_system"),
+            tup(vec![Term::Pid(test_pid()), Term::Reference(test_ref())]),
+            atom("get_state"),
+        ]);
+        assert!(try_decode_system_message(&bad).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_non_tuple_from_tag() {
+        // Second element must be a 2-tuple `{FromPid, Tag}`.
+        let bad = tup(vec![atom("system"), atom("not_a_tuple"), atom("get_state")]);
+        assert!(try_decode_system_message(&bad).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_non_pid_in_from_tag() {
+        // `{NotAPid, Ref}` -- the first element must be a pid.
+        let bad = tup(vec![
+            atom("system"),
+            tup(vec![atom("not_a_pid"), Term::Reference(test_ref())]),
+            atom("get_state"),
+        ]);
+        assert!(try_decode_system_message(&bad).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_invalid_tag() {
+        // Tag is neither a bare Reference nor an `[alias | Mref]` improper list.
+        let bad = tup(vec![
+            atom("system"),
+            tup(vec![Term::Pid(test_pid()), atom("not_a_ref")]),
+            atom("get_state"),
+        ]);
+        assert!(try_decode_system_message(&bad).is_none());
+    }
+
+    #[test]
+    fn decode_accepts_well_formed_envelope() {
+        // Sanity: a well-formed envelope decodes cleanly with the expected
+        // fields preserved.
+        let env = try_decode_system_message(&valid_envelope(atom("get_state")))
+            .expect("valid envelope decodes");
+        assert_eq!(env.from_pid, test_pid());
+        assert!(matches!(env.tag, GenCallTag::Mref(r) if r == test_ref()));
+        assert_eq!(env.request, atom("get_state"));
+    }
+
+    // -----------------------------------------------------------------------
+    // classify_system_message: bare-atom shapes and tuple shapes
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classifies_get_state_atom() {
+        assert!(matches!(
+            classify_system_message(atom("get_state")),
+            SystemMessage::GetState
+        ));
+    }
+
+    #[test]
+    fn classifies_get_status_atom() {
+        assert!(matches!(
+            classify_system_message(atom("get_status")),
+            SystemMessage::GetStatus
+        ));
+    }
+
+    #[test]
+    fn classifies_resume_atom() {
+        assert!(matches!(
+            classify_system_message(atom("resume")),
+            SystemMessage::Resume
+        ));
+    }
+
+    #[test]
+    fn classifies_suspend_atom() {
+        assert!(matches!(
+            classify_system_message(atom("suspend")),
+            SystemMessage::Suspend
+        ));
+    }
+
+    #[test]
+    fn unknown_bare_atom_preserved_as_other() {
+        // Any atom outside the known set falls through to `Other(_)`.
+        let unknown = atom("not_a_real_sys_command");
+        match classify_system_message(unknown.clone()) {
+            SystemMessage::Other(t) => assert_eq!(t, unknown),
+            other => panic!("expected Other, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_terminate_tuple() {
+        let req = tup(vec![atom("terminate"), atom("shutdown")]);
+        match classify_system_message(req) {
+            SystemMessage::Terminate { reason } => assert_eq!(reason, atom("shutdown")),
+            other => panic!("expected Terminate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_replace_state_tuple() {
+        let req = tup(vec![atom("replace_state"), atom("new_state")]);
+        match classify_system_message(req) {
+            SystemMessage::ReplaceState(state) => assert_eq!(state, atom("new_state")),
+            other => panic!("expected ReplaceState, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_change_code_tuple() {
+        // `{change_code, Module, Vsn, Extra}` -- arity 4 per `sys.erl`.
+        let req = tup(vec![
+            atom("change_code"),
+            atom("my_module"),
+            atom("v2"),
+            atom("extra"),
+        ]);
+        match classify_system_message(req) {
+            SystemMessage::ChangeCode { module, vsn, extra } => {
+                assert_eq!(module.as_str(), "my_module");
+                assert_eq!(vsn, atom("v2"));
+                assert_eq!(extra, atom("extra"));
+            }
+            other => panic!("expected ChangeCode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_change_code_preserved_as_other() {
+        // `change_code` with arity < 4 cannot be decoded into the typed
+        // variant; preserve as `Other` rather than fabricating defaults.
+        let bad = tup(vec![atom("change_code"), atom("only_module")]);
+        match classify_system_message(bad.clone()) {
+            SystemMessage::Other(t) => assert_eq!(t, bad),
+            other => panic!("expected Other, got {other:?}"),
+        }
+    }
+}
