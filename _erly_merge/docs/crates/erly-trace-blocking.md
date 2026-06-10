@@ -808,7 +808,7 @@ opportunity, but per the trust model that is out of scope.
   envelope).
 - **BadRpc routing** (`tests/badrpc_routing.rs`, 2 tests):
   `{badrpc, Reason}` reply surfaces as
-  `TraceClientError::RemoteRefused`.
+  `TraceClientError::BadRpc`.
 - **NodeDown routing** (`tests/nodedown_routing.rs`,
   1 test): dist channel close during a pending RPC surfaces
   as `TraceClientError::NodeDown`.
