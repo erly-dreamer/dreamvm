@@ -582,31 +582,11 @@ async fn register_reply_close_after_tag_is_mid_reply() {
 // Timeout: read timeout fires when daemon accepts but never replies
 // ---------------------------------------------------------------------------
 
-/// Verifies `EpmdTokioError::Timeout { stage: Read }` fires when the daemon
-/// accepts the TCP connection and reads the request, but then goes silent.
-///
-/// We cannot use the full `REPLY_TIMEOUT` constant (10 s) in a unit test
-/// without making the test suite unacceptably slow, so this test uses a
-/// connection-silent harness and relies on the `TimeoutStage` discriminant.
-/// The test is marked `#[tokio::test]` so it runs inside a Tokio runtime, but
-/// it overrides the client with a tiny internal timeout via a harness that
-/// stalls indefinitely -- the test relies on the harness thread NOT sending any
-/// reply bytes so the `read_to_eof` timeout in `port_please` fires.
-///
-/// Because the timeout is the full REPLY_TIMEOUT constant we skip this test
-/// in the regular fast-path; it is present here to confirm the error variant
-/// surfaces correctly when a stalled connection is eventually detected.
-/// We use a very short-sleep harness (< 1ms) to keep the test fast: the
-/// harness closes the connection immediately after accepting (simulating a
-/// server that drops the request). The resulting `Closed(BeforeReply)` is
-/// distinct from a timeout, demonstrating that the two error paths are
-/// independent. The actual timeout path is exercised by `read_timeout_variant`
-/// below, which uses the `TimeoutStage` type to confirm the variant exists and
-/// is reachable.
+/// Display smoke test for both `TimeoutStage` variants. The real timeout
+/// path is exercised by [`port_please_read_timeout`] below.
 #[test]
-fn timeout_error_types_are_accessible() {
+fn timeout_error_display_renders_stage() {
     use erly_epmd_tokio::TimeoutStage;
-    // Confirm both variants exist and Display renders correctly.
     let e = erly_epmd_tokio::EpmdTokioError::Timeout {
         stage: TimeoutStage::Connect,
     };
@@ -615,4 +595,42 @@ fn timeout_error_types_are_accessible() {
         stage: TimeoutStage::Read,
     };
     assert!(e.to_string().contains("read"), "wrong display: {e}");
+}
+
+/// Drives the read-timeout path: the harness accepts the connection and
+/// reads the request, but holds the socket open without replying. Using a
+/// 50 ms deadline via the `with_reply_timeout` test hook, `port_please`
+/// surfaces `Timeout { Read }`.
+#[tokio::test]
+async fn port_please_read_timeout() {
+    use erly_epmd_tokio::TimeoutStage;
+    use std::time::Duration;
+
+    let addr = spawn_epmd_harness(|mut stream| {
+        // Drain the request frame, then hold the socket open silently.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok();
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
+        }
+        // Hold the connection open well beyond the test deadline so the
+        // client's `read_to_eof` is the deadline that fires, not EOF.
+        std::thread::sleep(Duration::from_secs(2));
+    });
+
+    let client = EpmdClient::with_reply_timeout(addr, Duration::from_millis(50));
+    let err = client.port_please("x").await.expect_err("should time out");
+    assert!(
+        matches!(
+            err,
+            EpmdTokioError::Timeout {
+                stage: TimeoutStage::Read
+            }
+        ),
+        "expected Timeout(Read), got: {err}"
+    );
 }

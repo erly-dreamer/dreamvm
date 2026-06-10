@@ -108,12 +108,15 @@ impl EpmdRegistration {
 #### Out-of-domain
 - **Blocking I/O.** Handled by `erly-epmd-blocking`.
 - **Running an EPMD server.** This crate is a client only.
-- **Configurable timeout values.** The 10-second constant
+- **Configurable timeout values.** The 10-second default
   matches OTP's documented behaviour. `ConnectOptions`-style
   configurability is a `erly-epmd-blocking` concern because
   that crate also handles DNS and address-family selection;
   the tokio sibling dials a pre-resolved `SocketAddr` and
-  has no need for the extra surface.
+  has no need for the extra surface. A `#[doc(hidden)]`
+  `EpmdClient::with_reply_timeout` constructor exists to
+  let the unit suite exercise the read-timeout path on a
+  small deadline; it is not part of the supported surface.
 
 #### Deferred
 - **Registration auto-reconnect on daemon disconnect.** OTP's `erl_epmd`

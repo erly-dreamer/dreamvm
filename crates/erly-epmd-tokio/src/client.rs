@@ -27,14 +27,14 @@ use erly_epmd::{
 
 use crate::error::{CloseStage, EpmdTokioError, TimeoutStage};
 
-/// Per-reply deadline applied to all connect and read operations.
+/// Default per-reply deadline applied to all connect and read operations.
 ///
 /// For `port_please`, `kill`, and `register` this matches OTP's 10-second
 /// `after` clause: `wait_for_reg_reply` (line 514), `wait_for_port_reply`
 /// (line 563), `wait_for_port_reply_cont` (line 586). The `names` path is
 /// a defensive addition: OTP's `do_get_names`/`names_loop`
 /// (`erl_epmd.erl` ~660-689) uses bare `receive` with no `after` clause.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Internal async I/O helpers
@@ -49,9 +49,13 @@ async fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<(), EpmdTokioEr
 ///
 /// Returns `Closed { BeforeReply }` if EOF arrives before any bytes,
 /// `Closed { MidReply }` if it arrives after some bytes but before `n`.
-/// Returns `Timeout { Read }` if `REPLY_TIMEOUT` elapses.
-async fn read_exact_n(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>, EpmdTokioError> {
-    timeout(REPLY_TIMEOUT, read_exact_n_inner(stream, n))
+/// Returns `Timeout { Read }` if `reply_timeout` elapses.
+async fn read_exact_n(
+    stream: &mut TcpStream,
+    n: usize,
+    reply_timeout: Duration,
+) -> Result<Vec<u8>, EpmdTokioError> {
+    timeout(reply_timeout, read_exact_n_inner(stream, n))
         .await
         .unwrap_or(Err(EpmdTokioError::Timeout {
             stage: TimeoutStage::Read,
@@ -82,9 +86,12 @@ async fn read_exact_n_inner(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>,
 /// Read until EOF, accumulating all bytes.
 ///
 /// Returns `Closed { BeforeReply }` if the first read returns 0 bytes.
-/// Returns `Timeout { Read }` if `REPLY_TIMEOUT` elapses.
-async fn read_to_eof(stream: &mut TcpStream) -> Result<Vec<u8>, EpmdTokioError> {
-    timeout(REPLY_TIMEOUT, read_to_eof_inner(stream))
+/// Returns `Timeout { Read }` if `reply_timeout` elapses.
+async fn read_to_eof(
+    stream: &mut TcpStream,
+    reply_timeout: Duration,
+) -> Result<Vec<u8>, EpmdTokioError> {
+    timeout(reply_timeout, read_to_eof_inner(stream))
         .await
         .unwrap_or(Err(EpmdTokioError::Timeout {
             stage: TimeoutStage::Read,
@@ -204,8 +211,8 @@ impl Eq for EpmdRegistration {}
 /// completes leaves no background tasks and does not corrupt protocol state,
 /// because each method owns its connection end-to-end.
 ///
-/// Every method enforces a `REPLY_TIMEOUT` (10 seconds) on both the
-/// TCP connect and all reply reads, matching OTP's `after 10000` guards in
+/// Every method enforces a per-reply deadline (10 seconds by default) on both
+/// the TCP connect and all reply reads, matching OTP's `after 10000` guards in
 /// `erl_epmd.erl`.
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl`.
@@ -213,16 +220,38 @@ impl Eq for EpmdRegistration {}
 pub struct EpmdClient {
     addr: SocketAddr,
     port: u16,
+    reply_timeout: Duration,
 }
 
 impl EpmdClient {
     /// Connect to the EPMD daemon at `addr`.
     ///
     /// This constructor does not open a connection; it captures the address
-    /// for subsequent method calls.
+    /// for subsequent method calls. The per-reply deadline defaults to 10
+    /// seconds, matching OTP's `after 10000` guards.
     pub fn new(addr: SocketAddr) -> Self {
         let port = addr.port();
-        Self { addr, port }
+        Self {
+            addr,
+            port,
+            reply_timeout: DEFAULT_REPLY_TIMEOUT,
+        }
+    }
+
+    /// Construct an `EpmdClient` with a custom per-reply deadline.
+    ///
+    /// Test-only hook for exercising the timeout error path under a small
+    /// deadline without waiting the full 10-second default. Not intended for
+    /// production use; the default produced by [`EpmdClient::new`] mirrors
+    /// OTP's `after 10000` guards in `erl_epmd.erl`.
+    #[doc(hidden)]
+    pub fn with_reply_timeout(addr: SocketAddr, reply_timeout: Duration) -> Self {
+        let port = addr.port();
+        Self {
+            addr,
+            port,
+            reply_timeout,
+        }
     }
 
     /// The EPMD daemon address this client targets.
@@ -240,7 +269,8 @@ impl EpmdClient {
     /// reads until EOF (the daemon closes after replying), and decodes the
     /// response.
     ///
-    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
+    /// Times out after the configured reply deadline if the daemon does not
+    /// reply.
     ///
     /// Cancellation-safe.
     pub async fn port_please(&self, name: &str) -> Result<PortResponse, EpmdTokioError> {
@@ -248,7 +278,7 @@ impl EpmdClient {
 
         let mut stream = self.connect().await?;
         write_all(&mut stream, &frame).await?;
-        let reply = read_to_eof(&mut stream).await?;
+        let reply = read_to_eof(&mut stream, self.reply_timeout).await?;
         decode_port_response(&reply).map_err(EpmdTokioError::Decode)
     }
 
@@ -266,7 +296,8 @@ impl EpmdClient {
     /// with. Mirrors OTP's `get_epmd_port()` cross-check in
     /// `erl_epmd.erl:664-671`.
     ///
-    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
+    /// Times out after the configured reply deadline if the daemon does not
+    /// reply.
     ///
     /// Cancellation-safe.
     pub async fn names(&self) -> Result<NamesResponse, EpmdTokioError> {
@@ -274,7 +305,7 @@ impl EpmdClient {
 
         let mut stream = self.connect().await?;
         write_all(&mut stream, &frame).await?;
-        let reply = read_to_eof(&mut stream).await?;
+        let reply = read_to_eof(&mut stream, self.reply_timeout).await?;
         let resp = decode_names_response(&reply).map_err(EpmdTokioError::Decode)?;
 
         if resp.epmd_port != u32::from(self.port) {
@@ -296,7 +327,8 @@ impl EpmdClient {
     /// bytes, and decodes the response. The daemon replies `b"OK"` when it
     /// accepts the kill (no nodes registered) or `b"NO"` otherwise.
     ///
-    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
+    /// Times out after the configured reply deadline if the daemon does not
+    /// reply.
     ///
     /// Cancellation-safe.
     pub async fn kill(&self) -> Result<KillResponse, EpmdTokioError> {
@@ -304,7 +336,7 @@ impl EpmdClient {
 
         let mut stream = self.connect().await?;
         write_all(&mut stream, &frame).await?;
-        let reply = read_exact_n(&mut stream, 2).await?;
+        let reply = read_exact_n(&mut stream, 2, self.reply_timeout).await?;
         decode_kill_response(&reply).map_err(EpmdTokioError::Decode)
     }
 
@@ -324,7 +356,8 @@ impl EpmdClient {
     /// Returns `EpmdTokioError::RegistrationRejected` if the daemon refuses
     /// the name (typically a duplicate node name).
     ///
-    /// Times out after `REPLY_TIMEOUT` if the daemon does not reply.
+    /// Times out after the configured reply deadline if the daemon does not
+    /// reply.
     ///
     /// Cancellation-safe.
     pub async fn register(
@@ -340,8 +373,9 @@ impl EpmdClient {
         // OTP's `wait_for_reg_reply` which uses one `after 10000` for the
         // entire reply receive (`erl_epmd.erl` ~489-517). Both the tag byte
         // and the remainder share this budget so the total block cannot exceed
-        // REPLY_TIMEOUT regardless of how the daemon fragments the reply.
-        let reply = timeout(REPLY_TIMEOUT, async {
+        // the configured reply deadline regardless of how the daemon
+        // fragments the reply.
+        let reply = timeout(self.reply_timeout, async {
             // Peek at the first byte to determine which variant to expect:
             // ALIVE2_X_RESP (tag 118) or ALIVE2_RESP (tag 121).
             let tag_byte = read_exact_n_inner(&mut stream, 1).await?;
@@ -390,7 +424,7 @@ impl EpmdClient {
     // -----------------------------------------------------------------------
 
     async fn connect(&self) -> Result<TcpStream, EpmdTokioError> {
-        timeout(REPLY_TIMEOUT, TcpStream::connect(self.addr))
+        timeout(self.reply_timeout, TcpStream::connect(self.addr))
             .await
             .unwrap_or(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
             .map_err(|source| {
