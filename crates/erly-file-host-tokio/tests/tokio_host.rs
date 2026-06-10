@@ -14,11 +14,17 @@
 //!
 //! ## Local-send caveat
 //!
-//! The gen_call decode hook only fires on inbound dist messages. A local
-//! `node.send(LocalName, term)` bypasses the dist layer and delivers as a raw
-//! `MailboxEvent::Message`. The file host ignores raw messages (it acts only
-//! on `SubstrateEvent::GenCall`), so local senders get no reply -- correct
-//! dist-peer-only semantics (see `docs/by-design.md`).
+//! The gen_call decode hook lives in `route_pid_message` (the routing
+//! function called for inbound dist `Send` / `RegSend` / `SendSender` /
+//! `AliasSend` and for substrate-fed events via `route_events`). A local
+//! `node.send(LocalName, term)` takes the direct `NodeCore::send` path,
+//! which calls `deliver_local` with `MailboxEvent::Message(term)` and never
+//! visits `route_pid_message`. The term therefore arrives at the host as a
+//! raw `Message`, not a decoded `GenCall`. The file host ignores raw
+//! messages (it acts only on `SubstrateEvent::GenCall`), so a local
+//! `node.send` produces no reply -- a real OTP peer's `gen_server:call`
+//! arrives over the dist connection and is decoded en route. See
+//! `docs/by-design.md`.
 //!
 //! ## Reply-path note
 //!
@@ -36,8 +42,10 @@
 //!   dispatches and returns `Ok`.
 //! - `handle_mailbox_event` with a missing file returns `Ok` (posix error
 //!   encoded in reply, not lifted as `FileHostError`).
-//! - `node.send(LocalName, gen_call_msg)` delivers as raw `Message` (local
-//!   send bypasses dist decode hook); host silently ignores it.
+//! - `node.send(LocalName, gen_call_msg)` delivers as raw `Message`
+//!   (`NodeCore::send` calls `deliver_local` directly; the decode hook lives
+//!   in `route_pid_message` and only fires on routed paths); host silently
+//!   ignores it.
 //! - `handle_mailbox_event` with a non-gen_call event is a no-op.
 //! - Additional request shapes (`list_dir`, `get_cwd`).
 
@@ -244,13 +252,16 @@ async fn handle_mailbox_event_non_gen_call_message_is_noop() {
 // ---------------------------------------------------------------------------
 
 /// Prove that `node.send(LocalName, gen_call_term)` delivers the term as a raw
-/// `MailboxEvent::Message` (not `GenCall`) because the gen_call decode hook only
-/// fires on inbound dist messages. The host silently ignores raw messages.
+/// `MailboxEvent::Message` (not `GenCall`) because the gen_call decode hook
+/// lives in `route_pid_message`, which `NodeCore::send` does not call -- it
+/// reaches `deliver_local` directly with a `MailboxEvent::Message`. The host
+/// silently ignores raw messages.
 ///
-/// This documents the dist-peer-only semantics: the tokio (and blocking) node's
-/// decode hook is a dist-layer concern; a local `node.send` bypasses it. A real
-/// OTP peer's gen_server:call arrives over the dist connection and is decoded
-/// before delivery (as `MailboxEvent::GenCall`).
+/// This documents the delivery-path distinction: inbound dist messages and
+/// substrate-routed events go through `route_pid_message` (decode hook fires);
+/// direct local `node.send` does not (no decode). A real OTP peer's
+/// `gen_server:call` arrives over the dist connection and is decoded en route,
+/// landing in the mailbox as `MailboxEvent::GenCall`.
 #[tokio::test(flavor = "multi_thread")]
 async fn send_to_named_host_delivers_message_to_host_mailbox() {
     let node = test_node().await;
@@ -278,7 +289,7 @@ async fn send_to_named_host_delivers_message_to_host_mailbox() {
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     let gen_call_term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
 
-    // A local send bypasses the dist decode hook.
+    // A direct local send does not visit route_pid_message; no decode hook.
     node.send(
         SendTarget::LocalName(Atom::known("file_server_2")),
         gen_call_term,
@@ -287,12 +298,13 @@ async fn send_to_named_host_delivers_message_to_host_mailbox() {
     .expect("send to registered name");
 
     // The tokio node delivers it as MailboxEvent::Message (raw term) --
-    // not GenCall, because local sends bypass the dist decode hook.
+    // not GenCall, because NodeCore::send routes through deliver_local
+    // directly rather than route_pid_message (where the decode hook lives).
     let received = host.mailbox().try_recv().expect("mailbox channel open");
 
     assert!(
         matches!(received, Some(MailboxEvent::Message(_))),
-        "expected raw Message (local send; dist decode hook not triggered); got {received:?}"
+        "expected raw Message (NodeCore::send -> deliver_local; decode hook lives in route_pid_message); got {received:?}"
     );
 
     // The host ignores raw messages (file_server_2 only acts on GenCall).

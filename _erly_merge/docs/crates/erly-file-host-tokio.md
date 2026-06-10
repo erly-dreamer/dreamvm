@@ -23,22 +23,28 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 - Re-exports of `FileHostConfig`, `FileHostError`, and `FileRoot` from
   `erly-file-host-core`.
 
-## Key asymmetry vs the blocking bridge
+## Relationship to the blocking bridge
 
-**`erly-node-blocking` pre-decodes `'$gen_call'` wire messages** and delivers
-them as `MailboxEvent::GenCall` to subscribed mailboxes.
+The two bridges are structurally identical -- both lift a node `MailboxEvent`
+to a `SubstrateEvent` via the node crate's `From<MailboxEvent>` impl and
+dispatch to `FileHost::handle_event`. Both nodes pre-decode inbound
+`'$gen_call'` wire messages into `MailboxEvent::GenCall { envelope }` for
+subscribed pids (see `erly-node-tokio` `conn.rs::route_pid_message` and the
+mirroring path in `erly-node-blocking`), so neither bridge has to re-parse
+the envelope.
 
-**`erly-node-tokio` does NOT.** Its `MailboxEvent` has no `GenCall` variant;
-inbound `'$gen_call'` messages arrive as raw `MailboxEvent::Message` terms.
-This is a deliberate difference in the two nodes' designs.
+The deltas are runtime-shape, not semantic:
 
-The tokio bridge therefore:
-1. Checks for `MailboxEvent::Message(term)`.
-2. Calls `decode_gen_call(&term)` to parse the `'$gen_call'` envelope.
-3. Acquires `node.substrate().await` (a `NodeSubstrateGuard`).
-4. Dispatches via `FileHost::handle_event(&mut sub, SubstrateEvent::GenCall { envelope })`.
+- **Async dispatch.** `handle_mailbox_event` is `async`; the blocking sibling
+  is sync.
+- **`NodeSubstrateGuard` acquire.** The tokio node's `NodeSubstrate`
+  implementation lives on a transient guard returned by `node.substrate().await`.
+  The bridge acquires the guard inside `handle_mailbox_event` and drops it
+  before returning; the blocking sibling passes `&mut Node` directly because
+  the blocking node implements `NodeSubstrate` inherently.
 
-Non-gen_call messages are silently ignored (no reply produced).
+Non-gen_call events are silently ignored by the host (OTP `gen_server`
+default clause), matching the blocking bridge.
 
 ## `with_substrate` construction pattern
 
@@ -79,7 +85,11 @@ v0.1 ships:
 - **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from
   `erly-file-host-core`.
 - **Integration tests** against a real `erly-node-tokio` `Node`, exercising
-  the async event delivery and reply paths end-to-end.
+  async dispatch and registration correctness. Tests assert `Ok` returns and
+  that requests reach the correct handler; reply wire-shape correctness is
+  covered by `erly-file-host-core`'s round-trip tests (replies routed via a
+  local caller pid are silently dropped, as documented in `Reply path`
+  below).
 - **Deferred carried**: `spawn_blocking` offload deferred-with-trigger per
   Open question 2.
 
