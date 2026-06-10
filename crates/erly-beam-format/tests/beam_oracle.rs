@@ -80,6 +80,65 @@ fn as_atom_str(term: &Term, ctx: &str) -> String {
     }
 }
 
+/// Structural Term equality that treats `Term::Map` as a multiset of
+/// key-value pairs (Erlang maps have no defined iteration order, but the
+/// ETF encoding preserves insertion order, so byte-equal ETF can produce
+/// `Term::Map` values whose Vec<(K, V)> ordering differs). Recurses into
+/// every composite term so a Map nested inside a Tuple / List / Map value
+/// is also compared as a multiset.
+fn terms_match_unordered_maps(a: &Term, b: &Term) -> bool {
+    match (a, b) {
+        (Term::Map(pa), Term::Map(pb)) => {
+            if pa.len() != pb.len() {
+                return false;
+            }
+            let mut matched = vec![false; pb.len()];
+            for (ka, va) in pa {
+                let mut found = false;
+                for (i, (kb, vb)) in pb.iter().enumerate() {
+                    if matched[i] {
+                        continue;
+                    }
+                    if terms_match_unordered_maps(ka, kb) && terms_match_unordered_maps(va, vb) {
+                        matched[i] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+            true
+        }
+        (Term::Tuple(ta), Term::Tuple(tb)) => {
+            ta.len() == tb.len()
+                && ta
+                    .iter()
+                    .zip(tb.iter())
+                    .all(|(x, y)| terms_match_unordered_maps(x, y))
+        }
+        (
+            Term::List {
+                elements: ea,
+                tail: ta,
+            },
+            Term::List {
+                elements: eb,
+                tail: tb,
+            },
+        ) => {
+            ea.len() == eb.len()
+                && ea
+                    .iter()
+                    .zip(eb.iter())
+                    .all(|(x, y)| terms_match_unordered_maps(x, y))
+                && terms_match_unordered_maps(ta, tb)
+        }
+        _ => a == b,
+    }
+}
+
 #[test]
 fn beam_oracle_matches_our_decoder() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("oracle.toml parses");
@@ -296,6 +355,27 @@ fn beam_oracle_matches_our_decoder() {
             assert_eq!(
                 our_hex, oracle_hex,
                 "[{desc}] module_md5 mismatch: ours {our_hex}, oracle {oracle_hex}"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // documentation: oracle decodes the Docs chunk's ETF blob and emits
+        // the resulting term verbatim. Only entries carrying a Docs chunk
+        // hit this branch (the probe omits the key for entries without one).
+        // -----------------------------------------------------------------
+        if let Some(docs_term) = get("documentation") {
+            let our_docs = parsed
+                .documentation()
+                .unwrap_or_else(|| {
+                    panic!("[{desc}] Docs chunk absent but oracle has documentation")
+                })
+                .unwrap_or_else(|e| panic!("[{desc}] Docs ETF decode failed: {e:?}"));
+            // Docs payloads embed maps whose Vec<(K, V)> ordering depends on
+            // beam_lib's binary_to_term order vs ours; compare structurally
+            // with map values treated as multisets.
+            assert!(
+                terms_match_unordered_maps(&our_docs, &docs_term),
+                "[{desc}] documentation mismatch:\n ours: {our_docs:?}\n oracle: {docs_term:?}"
             );
         }
     }

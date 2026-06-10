@@ -31,7 +31,7 @@ behaviour, design notes, and event surface.
   `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
   construction via `with_node_dynamic`). After every core operation that may
   queue starts, the wrapper drains `next_pending_start`, awaits the right
-  closure, and feeds the result back via `apply_start_result`, then
+  closure, and feeds the result back via `apply_start_outcome`, then
   reconciles the starters map against `core.which_children()` so entries
   left by removed children (Temporary exits, group-restart temp drops,
   terminate_child completion) do not leak.

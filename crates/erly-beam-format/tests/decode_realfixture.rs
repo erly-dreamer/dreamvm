@@ -27,6 +27,22 @@ const CROSS_LANG_GLEAM: &[u8] =
 
 const ELIXIR_SIMPLE: &[u8] = include_bytes!("fixtures/elixir_simple.beam");
 
+const OTP29_MD5_CHUNKS: &[u8] = include_bytes!("fixtures/otp29_md5_chunks.beam");
+
+const OTP29_MD5_CHUNKS_ATOMS: &[&str] = &[
+    "otp29_md5_chunks",
+    "make",
+    "entry",
+    "line",
+    "point",
+    "x",
+    "y",
+    "module_info",
+    "erlang",
+    "get_module_info",
+    "true",
+];
+
 // Expected atom tables (1-based order, 0-indexed in the returned slice).
 const TEST_SIMPLE_ATOMS: &[&str] = &[
     "test_simple",
@@ -136,6 +152,46 @@ fn cross_lang_gleam_atom_table_matches_oracle() {
         CROSS_LANG_ATOMS.len()
     );
     for (i, (got, expected)) in atoms.iter().zip(CROSS_LANG_ATOMS).enumerate() {
+        assert_eq!(
+            got.as_str(),
+            *expected,
+            "atom[{i}] mismatch: got {:?}, expected {:?}",
+            got.as_str(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn otp29_md5_chunks_parses_successfully() {
+    let parsed = ParsedBeam::parse(OTP29_MD5_CHUNKS).expect("otp29_md5_chunks.beam should parse");
+    assert!(
+        !parsed.chunks().is_empty(),
+        "expected at least one chunk in otp29_md5_chunks.beam"
+    );
+    assert!(
+        !parsed.atoms().is_empty(),
+        "expected atoms in otp29_md5_chunks.beam"
+    );
+    assert_eq!(
+        parsed.atoms()[0].as_str(),
+        "otp29_md5_chunks",
+        "first atom should be the module name"
+    );
+}
+
+#[test]
+fn otp29_md5_chunks_atom_table_matches_oracle() {
+    let parsed = ParsedBeam::parse(OTP29_MD5_CHUNKS).expect("otp29_md5_chunks.beam should parse");
+    let atoms = parsed.atoms();
+    assert_eq!(
+        atoms.len(),
+        OTP29_MD5_CHUNKS_ATOMS.len(),
+        "atom count mismatch: got {}, expected {}",
+        atoms.len(),
+        OTP29_MD5_CHUNKS_ATOMS.len()
+    );
+    for (i, (got, expected)) in atoms.iter().zip(OTP29_MD5_CHUNKS_ATOMS).enumerate() {
         assert_eq!(
             got.as_str(),
             *expected,
@@ -329,6 +385,21 @@ fn cross_lang_gleam_round_trip() {
     assert_eq!(
         reencoded, CROSS_LANG_GLEAM,
         "encode() should reproduce cross_lang_calls_gleam.beam byte-for-byte"
+    );
+}
+
+#[test]
+fn otp29_md5_chunks_round_trip() {
+    // Same invariant for otp29_md5_chunks.beam (OTP 29-compiled fixture
+    // carrying Docs + module_md5 surface for parallel coverage on a
+    // current-toolchain BEAM).
+    let parsed = ParsedBeam::parse(OTP29_MD5_CHUNKS).expect("otp29_md5_chunks.beam should parse");
+    let reencoded = parsed
+        .encode()
+        .expect("encode() should not fail for a valid fixture");
+    assert_eq!(
+        reencoded, OTP29_MD5_CHUNKS,
+        "encode() should reproduce otp29_md5_chunks.beam byte-for-byte"
     );
 }
 

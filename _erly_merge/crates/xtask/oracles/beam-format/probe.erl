@@ -23,8 +23,16 @@ process(Path) ->
     %% chunk bytes. The digest is stable across compilers; two builds of the
     %% same source agree on this value. Reference: beam_lib:md5_chunks/0.
     {ok, {_Mod2, MD5}} = beam_lib:md5(Path),
+    %% Docs chunk is EEP 48; not all modules have it. allow_missing_chunks
+    %% lets the read succeed when absent, yielding {"Docs", missing_chunk}.
+    {ok, {_Mod3, DocsChunks}} = beam_lib:chunks(Path, ["Docs"],
+        [allow_missing_chunks]),
+    DocsTerm = case proplists:get_value("Docs", DocsChunks) of
+        missing_chunk -> undefined;
+        DocsBin when is_binary(DocsBin) -> binary_to_term(DocsBin)
+    end,
     %% Build a digest term and emit as ETF hex on a single line.
-    Digest = #{
+    BaseDigest = #{
         chunk_ids => list_chunk_ids(Path),
         atoms => proplists:get_value(atoms, Chunks, []),
         exports => proplists:get_value(labeled_exports, Chunks, []),
@@ -34,6 +42,10 @@ process(Path) ->
         compile_info_present => proplists:get_value(compile_info, Chunks, undefined) =/= undefined,
         module_md5 => bin_to_hex(MD5)
     },
+    Digest = case DocsTerm of
+        undefined -> BaseDigest;
+        _         -> BaseDigest#{documentation => DocsTerm}
+    end,
     Bin = term_to_binary(Digest),
     io:format("~s~n", [bin_to_hex(Bin)]).
 
