@@ -24,7 +24,7 @@ use std::time::Duration;
 use erly_etf::Term;
 use erly_fprof_tokio::{FprofProcs, FprofTokioClient, FprofTokioClientError};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -36,6 +36,18 @@ fn badrpc(reason: Term) -> Term {
 
 fn error_tuple(reason: &str) -> Term {
     Term::Tuple(vec![atom_term("error"), atom_term(reason)])
+}
+
+fn test_pid() -> Pid {
+    Pid::new(Atom::known("testnode@localhost"), 42, 0, 1)
+}
+
+fn exit_tuple(pid: &Pid, reason: &str) -> Term {
+    Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Pid(pid.clone()),
+        atom_term(reason),
+    ])
 }
 
 fn build_live(replies: Vec<Term>) -> FprofTokioClient<MockAsyncAdapter> {
@@ -265,4 +277,69 @@ async fn node_down_surfaces_node_down() {
         matches!(err, FprofTokioClientError::NodeDown { .. }),
         "expected NodeDown on adapter send failure, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ServerDown -- EXIT tuple reply paths
+// ---------------------------------------------------------------------------
+
+/// `{'EXIT', Pid, noproc}` -- the plain return from `fprof:just_call/2` when
+/// the server is not registered (`fprof.erl` line 1547-1548) -- must surface
+/// as `ServerDown`, not `UnexpectedReply`.
+#[tokio::test]
+async fn trace_start_exit_tuple_surfaces_as_server_down() {
+    let pid = test_pid();
+    let live = build_live(vec![exit_tuple(&pid, "noproc")]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    match err {
+        FprofTokioClientError::ServerDown { server_pid, reason } => {
+            assert_eq!(
+                *server_pid, pid,
+                "server_pid should match the pid in the tuple"
+            );
+            assert!(
+                matches!(*reason, Term::Atom(ref a) if a.as_str() == "noproc"),
+                "reason should be noproc, got {reason:?}"
+            );
+        }
+        other => panic!("expected ServerDown, got {other:?}"),
+    }
+}
+
+/// `{'EXIT', Pid, killed}` -- server died during the call
+/// (`fprof.erl` lines 1572-1574) -- surfaces as `ServerDown`.
+#[tokio::test]
+async fn trace_start_exit_tuple_killed_surfaces_as_server_down() {
+    let pid = test_pid();
+    let live = build_live(vec![exit_tuple(&pid, "killed")]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofTokioClientError::ServerDown { .. }),
+        "expected ServerDown, got {err:?}"
+    );
+}
+
+/// `{error, already_tracing}` -- documented contract value -- surfaces as
+/// `OperationFailed`. Verifies the `error` arm still fires after the
+/// `EXIT` arm was inserted before the catch-all.
+#[tokio::test]
+async fn trace_start_error_tuple_surfaces_as_operation_failed_after_exit_arm() {
+    let live = build_live(vec![error_tuple("already_tracing")]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    match err {
+        FprofTokioClientError::OperationFailed { call, reason } => {
+            assert_eq!(call, "fprof:trace/1 start");
+            assert_eq!(*reason, atom_term("already_tracing"));
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
 }

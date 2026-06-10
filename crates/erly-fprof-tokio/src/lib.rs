@@ -73,6 +73,10 @@ pub use erly_fprof::{FprofError, FprofEvent, FprofMfa, FprofMfaArgs, FprofProfil
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
+// Re-export identity types that appear in public error variant fields so
+// consumers can name them without adding a direct dep on erly-symbols.
+pub use erly_symbols::Pid;
+
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {

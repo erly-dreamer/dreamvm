@@ -392,10 +392,12 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 ///
 /// fprof's `trace/1` and `profile/0,1` are specified as
 /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`).
-/// `{badrpc, Reason}` (including the `{'EXIT', _}` leg, which `rpc:call/4`
-/// wraps) is surfaced as `BadRpc` first. The documented `{error, Reason}`
-/// contract leg becomes `OperationFailed`; only genuinely unexpected terms
-/// are `UnexpectedReply`.
+///
+/// `{badrpc, Reason}` is surfaced as `BadRpc`. `{'EXIT', Pid, Reason}`
+/// is surfaced as `ServerDown` -- it is a PLAIN return value from
+/// `fprof:just_call/2`, not an Erlang exception, so `rpc:call/4` does
+/// NOT wrap it in `{badrpc, _}`. The `{error, Reason}` leg is
+/// surfaced as `OperationFailed`. Any other shape is `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofTokioClientError::BadRpc {
@@ -409,6 +411,12 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
             [Term::Atom(tag), reason] if tag.as_str() == "error" => {
                 Err(FprofTokioClientError::OperationFailed {
                     call,
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            [Term::Atom(tag), Term::Pid(pid), reason] if tag.as_str() == "EXIT" => {
+                Err(FprofTokioClientError::ServerDown {
+                    server_pid: Box::new(pid.clone()),
                     reason: Box::new(reason.clone()),
                 })
             }
