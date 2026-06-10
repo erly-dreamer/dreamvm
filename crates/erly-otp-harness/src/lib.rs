@@ -272,7 +272,7 @@ impl std::error::Error for FreePortError {}
 /// port in the window between the drop and the subsequent bind -- retrying
 /// with a fresh bind on collision reduces but does not eliminate the race.
 ///
-/// Returns [`Err(FreePortError)`] if 16 attempts all fail.
+/// Returns `Err(FreePortError::Exhausted)` if 16 attempts all fail.
 pub fn free_port() -> Result<u16, FreePortError> {
     const MAX_ATTEMPTS: usize = 16;
     let mut last_io = std::io::Error::other("no attempts made");

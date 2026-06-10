@@ -473,8 +473,12 @@ fn test_bad_instruction_field_code_change_unknown_mode() {
         other => panic!("expected BadInstructionField for code_change.mode, got {other:?}"),
     };
     assert!(
-        detail.contains("rejects them at parse time"),
-        "expected detail to mention OTP runtime behaviour; got: {detail}"
+        detail.contains("rejects them here at parse time"),
+        "expected detail to mention parse-time rejection; got: {detail}"
+    );
+    assert!(
+        detail.contains("systools_rc:check_mode/1"),
+        "expected detail to cite OTP's systools check_mode; got: {detail}"
     );
 }
 
