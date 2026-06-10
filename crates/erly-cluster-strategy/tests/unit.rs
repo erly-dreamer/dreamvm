@@ -32,7 +32,26 @@ fn spawn_emitter(reply_bytes: Vec<u8>) -> (SocketAddr, JoinHandle<Vec<u8>>) {
         let mut received = vec![0u8; 3];
         stream.read_exact(&mut received).expect("read NAMES_REQ");
         stream.write_all(&reply_bytes).ok();
-        // Drop closes the stream -- client sees EOF.
+        stream.flush().ok();
+        // Half-close write so the client reads the buffered reply bytes,
+        // then sees EOF -- yielding a deterministic Closed { MidReply }
+        // when reply_bytes is shorter than the expected header. A bare
+        // drop here would race: under cgroup-pids pressure the FIN can
+        // appear in the kernel before the bytes do, producing the
+        // wrong-variant Closed { BeforeReply } flake.
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+        // Hold the read half open until the client closes its end. The
+        // client's `read_exact_n_inner` returns once it sees EOF; the
+        // subsequent client-side drop closes its socket, our read returns
+        // 0, and the thread exits cleanly with the FIN already delivered.
+        let mut sink = [0u8; 16];
+        while let Ok(n) = stream.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
         received
     });
     (addr, handle)
