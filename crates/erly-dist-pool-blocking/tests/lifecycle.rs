@@ -482,6 +482,111 @@ fn peer_count_tracks_adds_and_removes() {
 // NodeDownReason mapping (unit: no thread needed)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// LivenessProbeFailed emission
+// ---------------------------------------------------------------------------
+
+/// A liveness probe that returns `Err(ConnectError)` causes
+/// `PeerDown { LivenessProbeFailed { source } }` with the typed source.
+#[test]
+fn liveness_probe_failure_emits_peer_down_typed() {
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let pool = Pool::with_connector(config, local, |_| Ok(healthy_adapter()));
+    // Attach a probe that always fails with a typed ConnectError.
+    let mut pool = pool
+        .with_liveness_probe(|_adapter| Err(ConnectError::Underlying("probe refused".to_owned())));
+
+    let n = node("probe_fail@127.0.0.1");
+    pool.add_peer(n.clone());
+
+    // Wait until we see PeerDown.
+    let events = wait_for_event(&mut pool, is_peer_down, BUDGET);
+    let down = events
+        .iter()
+        .find(|e| matches!(e, PoolEvent::PeerDown { .. }))
+        .expect("expected PeerDown from probe failure");
+
+    if let PoolEvent::PeerDown { reason, .. } = down {
+        assert!(
+            matches!(reason, PeerDownReason::LivenessProbeFailed { .. }),
+            "expected LivenessProbeFailed; got {reason:?}"
+        );
+        // The source must be the typed ConnectError; confirm it formats
+        // correctly (downcast is not needed to verify it flows through).
+        if let PeerDownReason::LivenessProbeFailed { source } = reason {
+            assert!(
+                source.to_string().contains("probe refused"),
+                "expected source to contain 'probe refused'; got {source}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panicked worker
+// ---------------------------------------------------------------------------
+
+/// A worker closure that panics causes
+/// `PeerDown { Panicked(payload) }` with the panic message string.
+#[test]
+fn worker_panic_emits_peer_down_panicked() {
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool: Pool<MockAdapter> =
+        Pool::with_connector(config, local, |_| Ok(healthy_adapter()));
+
+    let n = node("panicky@127.0.0.1");
+    pool.add_peer(n.clone());
+
+    // Wait for the peer to come Up, then trigger a panic via with_peer.
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    // Send a closure that panics. The pool's catch_unwind catches it, emits
+    // WorkerEvent::Panicked, which becomes PeerDown { Panicked }.
+    // The with_peer call returns PeerExited because the reply channel drops
+    // when the panic unwinds before the reply is sent.
+    let _ = pool.with_peer(&n, |_adapter, _rpc| {
+        panic!("test panic payload");
+    });
+
+    // Wait for PeerDown { Panicked }.
+    let events = wait_for_event(&mut pool, is_peer_down, BUDGET);
+    let down = events
+        .iter()
+        .find(|e| matches!(e, PoolEvent::PeerDown { .. }))
+        .expect("expected PeerDown after worker panic");
+
+    if let PoolEvent::PeerDown { reason, .. } = down {
+        assert!(
+            matches!(reason, PeerDownReason::Panicked(_)),
+            "expected Panicked; got {reason:?}"
+        );
+        if let PeerDownReason::Panicked(payload) = reason {
+            assert!(
+                payload.contains("test panic payload"),
+                "expected payload to contain 'test panic payload'; got {payload:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NodeDownReason mapping (unit: no thread needed)
+// ---------------------------------------------------------------------------
+
 /// The `nodedown_reason_maps_one_to_one` test from pool.rs is preserved.
 /// Covered by the inline #[test] in pool.rs; repeated here for completeness.
 #[test]

@@ -130,7 +130,10 @@ pub enum PoolError {
     Timeout,
 }
 
-pub struct ConnectError(pub String);
+pub enum ConnectError {
+    #[error("connect failed: {0}")]
+    Underlying(String),
+}
 
 pub struct ShutdownResult {
     pub joined: Vec<NodeName>,
@@ -243,9 +246,18 @@ one-shot `Sender<A::Waker>` is passed at spawn; the worker sends back
 its waker after the first successful connect. The coordinator caches it
 lazily on the first `with_peer`/`fan_out` call. Until the waker is
 cached, commands sent via `cmd_tx` are still processed on the next
-`poll()` return (at most `WORKER_POLL_TIMEOUT = 30s`). In practice the
-waker arrives within milliseconds of `PeerUp`, so the first `with_peer`
-call always has it cached.
+`poll()` return (at most `WORKER_POLL_TIMEOUT = 100ms`). In practice
+the waker arrives within milliseconds of `PeerUp`, so the first
+`with_peer` call always has it cached.
+
+The 100 ms value is a deliberate choice: mock-adapter tests use a
+no-op `MockWaker`, so the worker actually sleeps the full timeout on
+each idle poll cycle; bumping it higher would proportionally slow those
+tests. For production `DistConnection` adapters the value is
+immaterial -- `wake()` interrupts `select(2)` immediately. The 100 ms
+ceiling also bounds worst-case command latency for any future adapter
+that does not honour the waker. (See the `WORKER_POLL_TIMEOUT` comment
+in `pool.rs` for the full rationale.)
 
 ### `with_peer` latency model
 

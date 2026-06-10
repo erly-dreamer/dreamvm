@@ -19,7 +19,7 @@
 //! arrives almost immediately after `PeerUp`, so the first `with_peer` call
 //! always has it cached.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -102,6 +102,14 @@ enum WorkerEvent {
     ReconnectGaveUp {
         node: NodeName,
         attempts: u32,
+        at: Instant,
+    },
+    /// Worker thread caught a panic via `catch_unwind`. The payload
+    /// is the stringified panic message. The coordinator routes this
+    /// through the reconnect policy like a normal peer failure.
+    Panicked {
+        node: NodeName,
+        payload: String,
         at: Instant,
     },
     SnapshotUpdate {
@@ -199,6 +207,15 @@ where
                 let error_str = e.to_string();
                 let now = Instant::now();
                 *failure_count += 1;
+                // Emit PeerDown with the typed LivenessProbeFailed reason,
+                // preserving the source chain per the resilience discipline.
+                let _ = event_tx.send(WorkerEvent::PeerDown {
+                    node: node.clone(),
+                    reason: PeerDownReason::LivenessProbeFailed {
+                        source: Arc::new(e),
+                    },
+                    at: now,
+                });
                 let _ = event_tx.send(WorkerEvent::ReconnectFailed {
                     node: node.clone(),
                     attempt,
@@ -510,7 +527,7 @@ pub struct Pool<A: Adapter + Send + 'static> {
     peers: HashMap<NodeName, PeerHandle<A>>,
     event_rx: Receiver<WorkerEvent>,
     event_tx: Sender<WorkerEvent>,
-    pending_events: Vec<PoolEvent>,
+    pending_events: VecDeque<PoolEvent>,
     events_dropped_since_drain: usize,
 }
 
@@ -540,7 +557,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             peers: HashMap::new(),
             event_rx,
             event_tx,
-            pending_events: Vec::new(),
+            pending_events: VecDeque::new(),
             events_dropped_since_drain: 0,
         }
     }
@@ -621,70 +638,102 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let worker = thread::Builder::new()
             .name(format!("pool-{}", node))
             .spawn(move || {
-                let mut state = WorkerState::Connecting;
-                let mut failure_count: u32 = 0;
+                // `AssertUnwindSafe` is justified here: the captured state
+                // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
+                // PoolConfig) is logically safe to use after a panic in another
+                // part of the closure -- each capture is either a reference-
+                // counted handle or a plain-data config. A panic inside the
+                // worker loop does not leave any of these in a partially-mutated
+                // state that would be unsound to observe. The mutable state
+                // (`failure_count`, `state`) is local to the closure and is
+                // discarded when the closure exits.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut state = WorkerState::Connecting;
+                    let mut failure_count: u32 = 0;
 
-                loop {
-                    match state {
-                        WorkerState::Connecting => {
-                            state = do_connect(
-                                &node_for_thread,
-                                &connector,
-                                liveness_probe.as_deref(),
-                                &local_caller,
-                                &cmd_rx,
-                                &event_tx,
-                                &waker_tx,
-                                &config,
-                                1,
-                                false,
-                                &mut failure_count,
-                            );
-                            if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
-                                return;
-                            }
-                        }
-
-                        WorkerState::Up { .. } => {
-                            // Should not be reached; poll_loop is entered from do_connect.
-                            // If somehow reached, treat as terminal.
-                            return;
-                        }
-
-                        WorkerState::Reconnecting { attempt, next_try_at, .. } => {
-                            let sleep_dur = next_try_at.saturating_duration_since(Instant::now());
-                            if !sleep_dur.is_zero() {
-                                match cmd_rx.recv_timeout(sleep_dur) {
-                                    Ok(PeerCmd::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                                        return;
-                                    }
-                                    Ok(PeerCmd::WithAdapter(f)) => drop(f),
-                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    loop {
+                        match state {
+                            WorkerState::Connecting => {
+                                state = do_connect(
+                                    &node_for_thread,
+                                    &connector,
+                                    liveness_probe.as_deref(),
+                                    &local_caller,
+                                    &cmd_rx,
+                                    &event_tx,
+                                    &waker_tx,
+                                    &config,
+                                    1,
+                                    false,
+                                    &mut failure_count,
+                                );
+                                if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
+                                    return;
                                 }
                             }
-                            state = do_connect(
-                                &node_for_thread,
-                                &connector,
-                                liveness_probe.as_deref(),
-                                &local_caller,
-                                &cmd_rx,
-                                &event_tx,
-                                &waker_tx,
-                                &config,
-                                attempt,
-                                true,
-                                &mut failure_count,
-                            );
-                            if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
+
+                            WorkerState::Up { .. } => {
+                                // Should not be reached; poll_loop is entered from do_connect.
+                                // If somehow reached, treat as terminal.
+                                return;
+                            }
+
+                            WorkerState::Reconnecting { attempt, next_try_at, .. } => {
+                                let sleep_dur = next_try_at.saturating_duration_since(Instant::now());
+                                if !sleep_dur.is_zero() {
+                                    match cmd_rx.recv_timeout(sleep_dur) {
+                                        Ok(PeerCmd::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                            return;
+                                        }
+                                        Ok(PeerCmd::WithAdapter(f)) => drop(f),
+                                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                    }
+                                }
+                                state = do_connect(
+                                    &node_for_thread,
+                                    &connector,
+                                    liveness_probe.as_deref(),
+                                    &local_caller,
+                                    &cmd_rx,
+                                    &event_tx,
+                                    &waker_tx,
+                                    &config,
+                                    attempt,
+                                    true,
+                                    &mut failure_count,
+                                );
+                                if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
+                                    return;
+                                }
+                            }
+
+                            WorkerState::Failed { .. } => {
+                                drain_until_shutdown(&cmd_rx);
                                 return;
                             }
                         }
-
-                        WorkerState::Failed { .. } => {
-                            drain_until_shutdown(&cmd_rx);
-                            return;
-                        }
                     }
+                }));
+
+                if let Err(panic_payload) = result {
+                    // Extract a human-readable string from the panic payload.
+                    // Standard panic!("msg") gives &str or String; everything
+                    // else is represented as a fixed placeholder.
+                    let payload = panic_payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| {
+                            panic_payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                        })
+                        .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+
+                    let _ = event_tx.send(WorkerEvent::Panicked {
+                        node: node_for_thread,
+                        payload,
+                        at: Instant::now(),
+                    });
                 }
             })
             .expect("failed to spawn pool worker thread");
@@ -1008,6 +1057,30 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             WorkerEvent::ReconnectGaveUp { node, attempts, at } => {
                 self.push_event(PoolEvent::ReconnectGaveUp { node, attempts, at });
             }
+            WorkerEvent::Panicked { node, payload, at } => {
+                // Emit PeerDown with the typed Panicked reason.
+                self.push_event(PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: PeerDownReason::Panicked(payload.clone()),
+                    at,
+                });
+                // The worker thread has exited; remove its dead handle and
+                // spawn a fresh worker so the reconnect policy takes effect
+                // (same path as add_peer on a Failed entry). The old channel
+                // is already disconnected; join is a no-op.
+                if let Some(mut handle) = self.peers.remove(&node) {
+                    handle.snapshot.failure_count += 1;
+                    if let Some(worker) = handle.worker.take() {
+                        // The thread panicked, so join() returns Err -- discard.
+                        let _ = worker.join();
+                    }
+                }
+                // Spawn a new worker; it will handle the reconnect policy
+                // internally on its first connect attempt.
+                if self.peer_order.contains(&node) {
+                    self.spawn_peer_worker(node);
+                }
+            }
             WorkerEvent::SnapshotUpdate { node, snapshot } => {
                 if let Some(handle) = self.peers.get_mut(&node) {
                     handle.snapshot = snapshot;
@@ -1018,25 +1091,25 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     fn push_event(&mut self, event: PoolEvent) {
         if self.pending_events.len() >= self.config.max_pending_events {
-            self.pending_events.remove(0);
+            // Drop the oldest event (O(1) with VecDeque).
+            self.pending_events.pop_front();
             self.events_dropped_since_drain += 1;
         }
-        self.pending_events.push(event);
+        self.pending_events.push_back(event);
     }
 
     fn drain_events(&mut self) -> Vec<PoolEvent> {
         let mut out = std::mem::take(&mut self.pending_events);
         if self.events_dropped_since_drain > 0 {
             let dropped = std::mem::take(&mut self.events_dropped_since_drain);
-            out.insert(
-                0,
-                PoolEvent::EventsDropped {
-                    dropped,
-                    at: Instant::now(),
-                },
-            );
+            // Prepend the EventsDropped marker as the first event so consumers
+            // see the gap before any subsequent events. O(1) with VecDeque.
+            out.push_front(PoolEvent::EventsDropped {
+                dropped,
+                at: Instant::now(),
+            });
         }
-        out
+        out.into()
     }
 }
 
