@@ -54,6 +54,6 @@ mod drive;
 pub use drive::{AsyncGenServer, handle_node_event, spawn_genserver};
 pub use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
-    apply_outcome, classify, dispatch_event, outcome_from_call_reply, outcome_from_cast_reply,
-    outcome_from_info_reply, outcome_from_sys_reply,
+    SystemMessage, apply_outcome, classify, dispatch_event, outcome_from_call_reply,
+    outcome_from_cast_reply, outcome_from_info_reply, outcome_from_sys_reply,
 };

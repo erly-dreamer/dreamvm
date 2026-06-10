@@ -39,3 +39,8 @@ pub use dispatch::{
     outcome_from_sys_reply, spawn_genserver,
 };
 pub use error::GenServerError;
+
+// Re-export `SystemMessage` so consumers implementing `GenServer::handle_sys`
+// can name the parameter type without taking a direct dep on
+// `erly-node-substrate`.
+pub use erly_node_substrate::SystemMessage;
