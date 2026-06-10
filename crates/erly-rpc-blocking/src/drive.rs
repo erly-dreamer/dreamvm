@@ -58,8 +58,12 @@ pub fn drive<A: Adapter>(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            rpc.cancel(pending_id);
-            return Err(DriveError::Timeout);
+            // A reply may have landed in the adapter's inbound buffer
+            // during the previous iteration's send drain; drain it once
+            // more before declaring Timeout. Mirrors gen.erl do_call,
+            // which selects the reply arm in the same receive that
+            // observes the timeout.
+            return finalize_on_deadline(adapter, rpc, pending_id);
         }
         let events = adapter
             .poll(remaining.min(POLL_SLICE))
@@ -92,8 +96,46 @@ pub fn drive<A: Adapter>(
             adapter.send(out).map_err(DriveError::Adapter)?;
         }
         if Instant::now() >= deadline {
+            // Same race as the top-of-loop branch: the peer's reply may
+            // have arrived in the OS receive buffer while the auto-reply
+            // drain was running. Drain it before declaring Timeout, the
+            // same way gen.erl do_call selects the reply arm in the same
+            // receive that observes the timeout.
+            return finalize_on_deadline(adapter, rpc, pending_id);
+        }
+    }
+}
+
+/// Final non-blocking drain of the adapter before declaring [`DriveError::Timeout`].
+///
+/// A reply the peer already sent may be sitting unread in the adapter's
+/// inbound buffer when the deadline fires: between the previous `poll`
+/// and the deadline check, the peer's reply can land while the loop is
+/// inside `take_outbound` / `adapter.send`. OTP's `gen:call` (gen.erl
+/// `do_call/4`) avoids this race by selecting the reply arm in the same
+/// `receive` that observes the timeout, so a reply the remote already
+/// computed is never lost to a coincident deadline.
+///
+/// One non-blocking `poll(ZERO)` drains whatever is buffered, feeds it
+/// to the `Rpc`, then re-checks the pending slot. The `Ready` and
+/// `Unknown` arms take precedence over `Timeout` for exactly the same
+/// reason as the in-loop match: a reply we already received is observable
+/// data, not the race the deadline check is for.
+fn finalize_on_deadline<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+) -> Result<Term, DriveError<A::Error>> {
+    let events = adapter.poll(Duration::ZERO).map_err(DriveError::Adapter)?;
+    for ev in &events {
+        rpc.on_event(ev);
+    }
+    match rpc.poll(pending_id) {
+        Status::Ready(reply) => Ok(reply),
+        Status::Unknown => Err(DriveError::NodeDown),
+        Status::Pending => {
             rpc.cancel(pending_id);
-            return Err(DriveError::Timeout);
+            Err(DriveError::Timeout)
         }
     }
 }

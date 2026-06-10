@@ -250,6 +250,131 @@ fn reply_wins_over_close_in_same_batch() {
 }
 
 #[test]
+fn reply_wins_over_deadline_after_outbound_drain() {
+    // A reply that landed in the adapter's inbound queue while the loop was
+    // sending an auto-reply (the inner `while let Some(out) = rpc.take_outbound()`
+    // loop) must be delivered even when the deadline expired during that drain.
+    // Pre-fix the loop went:
+    //
+    //   poll -> on_event -> rpc.poll -> drain outbound (peer reply arrives
+    //     in OS buffer here) -> Instant::now() >= deadline -> rpc.cancel ->
+    //     return Timeout
+    //
+    // throwing away the reply. OTP's gen:call selects the reply arm in the
+    // same `receive` that observes the timeout (gen.erl do_call), so a reply
+    // the remote already sent is never lost to a coincident deadline.
+    //
+    // Stub adapter that drives the race deterministically:
+    //   - first poll: emit a MONITOR_P targeting self_pid. Rpc queues an
+    //     auto-MONITOR_P_EXIT, which the loop drains via take_outbound + send.
+    //   - on that auto-reply send: stash the synthetic reply addressed to
+    //     the original $gen_call alias (captured during the initial send),
+    //     then sleep past the remaining budget so the deadline check fires.
+    //   - the synthetic reply is surfaced by a subsequent poll(ZERO); the
+    //     pre-fix code never makes that call.
+    use erly_erldist::MonitorTarget;
+    use erly_symbols::{Pid, Ref};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("stub: {0}")]
+    struct StubError(&'static str);
+
+    struct DeadlineRaceStub {
+        self_pid: Pid,
+        // Alias captured from the outgoing $gen_call (set on the first send,
+        // before drive runs its loop), used to address the synthetic reply.
+        rpc_alias: Option<(Ref, Pid)>,
+        // The synthetic reply, surfaced on the poll AFTER the auto-reply
+        // send (so the inbound-buffered reply lands during the drain).
+        reply_pending: Option<Term>,
+        // Concrete reply term so the test can assert it.
+        reply_term: Term,
+        // First poll emits the MonitorP exactly once.
+        monitor_emitted: bool,
+        // Deadline-burning sleep on the auto-reply send.
+        burn_on_send: Duration,
+    }
+
+    impl Adapter for DeadlineRaceStub {
+        type Error = StubError;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
+        fn send(&mut self, msg: DistMessage) -> Result<(), StubError> {
+            // Capture the alias from the initial $gen_call. The auto-
+            // MONITOR_P_EXIT send (second call) is what burns the deadline.
+            if self.rpc_alias.is_none() {
+                self.rpc_alias = erly_otp_harness::mock::extract_alias(&msg);
+                return Ok(());
+            }
+            // Second send (auto-reply): the peer's reply arrives in the OS
+            // buffer "during" this send. Model the buffer by queueing the
+            // reply for the next poll, then sleep past the deadline.
+            std::thread::sleep(self.burn_on_send);
+            self.reply_pending = Some(self.reply_term.clone());
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, StubError> {
+            // Reply queued by the auto-reply send wins on the next poll.
+            if let Some(reply_term) = self.reply_pending.take() {
+                let (alias, from) = self
+                    .rpc_alias
+                    .clone()
+                    .expect("alias captured before reply is queued");
+                let tag = Term::List {
+                    elements: vec![Term::Atom(atom("alias"))],
+                    tail: Box::new(Term::Reference(alias.clone())),
+                };
+                let message = Term::Tuple(vec![tag, reply_term]);
+                return Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                    trace_token: None,
+                }))]);
+            }
+            // First poll: emit a MonitorP so the Rpc queues an auto-reply.
+            if !self.monitor_emitted {
+                self.monitor_emitted = true;
+                let peer = erly_symbols::Atom::from_utf8(b"peer@host").unwrap();
+                let ref_ = Ref::new(peer.clone(), 1, &[1, 0, 0]).expect("valid Ref");
+                let peer_pid = Pid::new(peer, 42, 0, 1);
+                return Ok(vec![DistEvent::Message(Box::new(DistMessage::MonitorP {
+                    from: peer_pid,
+                    to: MonitorTarget::Pid(self.self_pid.clone()),
+                    ref_,
+                }))]);
+            }
+            Ok(vec![])
+        }
+    }
+
+    let reply_term = atom_term("pong");
+    let mut rpc = mock_rpc();
+    let mut adapter = DeadlineRaceStub {
+        self_pid: rpc.self_pid().clone(),
+        rpc_alias: None,
+        reply_pending: None,
+        reply_term: reply_term.clone(),
+        monitor_emitted: false,
+        burn_on_send: Duration::from_millis(80),
+    };
+    let pending_id = start_call(&mut adapter, &mut rpc);
+
+    // Budget < the send-side sleep: the deadline is guaranteed to fire
+    // during the auto-reply drain, before the loop polls again.
+    let got = drive(
+        &mut adapter,
+        &mut rpc,
+        pending_id,
+        Duration::from_millis(40),
+    )
+    .expect("a reply already in the inbound buffer must win over a coincident deadline");
+    assert_eq!(got, reply_term);
+}
+
+#[test]
 fn surfaces_adapter_poll_error() {
     // The shared harness has no poll-failing mode; a local adapter that fails
     // poll is the documented exception (a failure shape the harness does not
