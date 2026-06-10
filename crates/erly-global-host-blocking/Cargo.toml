@@ -16,6 +16,8 @@ description = "Blocking-runtime bridge for erly-global-host-core: re-exports Glo
 [dependencies]
 erly-global-host-core = { path = "../erly-global-host-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
+
+[dev-dependencies]
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-etf = { path = "../erly-etf" }
 erly-symbols = { path = "../erly-symbols" }

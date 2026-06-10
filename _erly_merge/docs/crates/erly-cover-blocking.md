@@ -396,10 +396,6 @@ pub enum CoverClientError {
     /// `get_coverage/2` / equivalent called on a module that
     /// was never instrumented by this session.
     NotCovered { module: Atom },
-    /// `code:reset_coverage/1` returned `{error, Reason}`.
-    /// `CoverNotAvailable` is reserved for the
-    /// `coverage_support() = false` path only.
-    ResetFailed { reason: String },
     /// Form-patch path not yet implemented (chunk B). Returned
     /// when `CoverPath::FormPatch` (or `Auto` -> `FormPatch`)
     /// is selected in chunk A.

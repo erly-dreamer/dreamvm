@@ -14,12 +14,12 @@ description = "Fleet-wide cluster query layer: fan a typed verb across every pee
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
 erly-erldist = { path = "../erly-erldist" }
 erly-cluster = { path = "../erly-cluster" }
 erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking" }
 
 [dev-dependencies]
+erly-rpc = { path = "../erly-rpc" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
