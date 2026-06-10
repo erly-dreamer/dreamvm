@@ -173,10 +173,10 @@ after the initial handshake.
 
 Per ADR 0017, the blocking crate owns:
 
-- `tests/lifecycle.rs` (8 tests) -- drive-loop invariants:
+- `tests/lifecycle.rs` (9 tests) -- drive-loop invariants:
   reentrant-in-sequence, drop-sends-no-envelope, decode-error-recovery,
   send-failure, channel-close-surfaces-as-NodeDown, PortDead / None
-  signals for info and info_item.
+  signals for info and info_item, ZeroCreation guard before network.
 - `tests/reply_unwrapping.rs` (14 tests) -- per-BIF happy paths through
   the drive loop; malformed reply surfaces as `Codec(_)`; blocking-only
   variants (`Adapter`, `NodeDown`, `PortDead`).
