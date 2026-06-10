@@ -69,6 +69,49 @@ struct OracleEntry {
     literals_present: bool,
     #[serde(default = "default_neg_one")]
     binary_count: i64,
+
+    // Field-level slice: first scheduler (scheduler[0]).
+    // -1 means "skip this check".
+    #[serde(default = "default_neg_one")]
+    first_scheduler_run_queue_high_length: i64,
+    /// Empty means "skip"; non-empty must match verbatim.
+    #[serde(default)]
+    first_scheduler_sleep_info_flags: String,
+    /// Whether the first scheduler has a current_process.
+    #[serde(default)]
+    first_scheduler_has_current_process: Option<bool>,
+
+    // Field-level slice: first process (processes[0]).
+    /// Verbatim process state string; empty means "skip".
+    #[serde(default)]
+    first_process_state: String,
+    #[serde(default = "default_neg_one")]
+    first_process_heap_total_words: i64,
+    #[serde(default = "default_neg_one")]
+    first_process_links_count: i64,
+    #[serde(default = "default_neg_one")]
+    first_process_monitors_count: i64,
+
+    // Field-level slice: first port (ports[0]).
+    /// Verbatim driver string; empty means "skip".
+    #[serde(default)]
+    first_port_driver: String,
+    #[serde(default)]
+    first_port_has_slot: Option<bool>,
+    /// Whether the first port's state includes the CONNECTED flag.
+    #[serde(default)]
+    first_port_state_connected: Option<bool>,
+
+    // Field-level slice: first ETS table (ets_tables.tables[0]).
+    /// Verbatim table_type; empty means "skip".
+    #[serde(default)]
+    first_ets_table_type: String,
+    /// Verbatim protection; empty means "skip".
+    #[serde(default)]
+    first_ets_protection: String,
+    /// Whether chain_length_avg is present.
+    #[serde(default)]
+    first_ets_has_chain_length_stats: Option<bool>,
 }
 
 fn default_neg_one() -> i64 {
@@ -433,5 +476,131 @@ fn check_entry(entry: &OracleEntry) {
             "fixture {:?}: binary_count mismatch",
             entry.fixture
         );
+    }
+
+    // Field-level slice: first scheduler.
+    if let Some(first_sched) = cd.schedulers.first() {
+        if entry.first_scheduler_run_queue_high_length >= 0 {
+            assert_eq!(
+                first_sched.run_queue_high_length as i64,
+                entry.first_scheduler_run_queue_high_length,
+                "fixture {:?}: first_scheduler_run_queue_high_length mismatch",
+                entry.fixture
+            );
+        }
+        if !entry.first_scheduler_sleep_info_flags.is_empty() {
+            assert_eq!(
+                first_sched.sleep_info_flags, entry.first_scheduler_sleep_info_flags,
+                "fixture {:?}: first_scheduler_sleep_info_flags mismatch",
+                entry.fixture
+            );
+        }
+        if let Some(expected_has_process) = entry.first_scheduler_has_current_process {
+            assert_eq!(
+                first_sched.current_process.is_some(),
+                expected_has_process,
+                "fixture {:?}: first_scheduler_has_current_process mismatch",
+                entry.fixture
+            );
+        }
+    }
+
+    // Field-level slice: first process.
+    if let Some(first_proc) = cd.processes.processes.first() {
+        if !entry.first_process_state.is_empty() {
+            let state_str = match &first_proc.state {
+                erly_crashdump::ProcessState::Running => "Running",
+                erly_crashdump::ProcessState::Scheduled => "Scheduled",
+                erly_crashdump::ProcessState::Waiting => "Waiting",
+                erly_crashdump::ProcessState::Suspended => "Suspended",
+                erly_crashdump::ProcessState::Garbing => "Garbing",
+                erly_crashdump::ProcessState::Exiting => "Exiting",
+                erly_crashdump::ProcessState::Other(s) => s.as_str(),
+            };
+            assert_eq!(
+                state_str, entry.first_process_state,
+                "fixture {:?}: first_process_state mismatch",
+                entry.fixture
+            );
+        }
+        if entry.first_process_heap_total_words >= 0 {
+            assert_eq!(
+                first_proc.heap_total_words as i64, entry.first_process_heap_total_words,
+                "fixture {:?}: first_process_heap_total_words mismatch",
+                entry.fixture
+            );
+        }
+        if entry.first_process_links_count >= 0 {
+            assert_eq!(
+                first_proc.links.len() as i64,
+                entry.first_process_links_count,
+                "fixture {:?}: first_process_links_count mismatch",
+                entry.fixture
+            );
+        }
+        if entry.first_process_monitors_count >= 0 {
+            assert_eq!(
+                first_proc.monitors.len() as i64,
+                entry.first_process_monitors_count,
+                "fixture {:?}: first_process_monitors_count mismatch",
+                entry.fixture
+            );
+        }
+    }
+
+    // Field-level slice: first port.
+    if let Some(first_port) = cd.ports.ports.first() {
+        if !entry.first_port_driver.is_empty() {
+            assert_eq!(
+                first_port.driver, entry.first_port_driver,
+                "fixture {:?}: first_port_driver mismatch",
+                entry.fixture
+            );
+        }
+        if let Some(expected_has_slot) = entry.first_port_has_slot {
+            assert_eq!(
+                first_port.slot.is_some(),
+                expected_has_slot,
+                "fixture {:?}: first_port_has_slot mismatch",
+                entry.fixture
+            );
+        }
+        if let Some(expected_connected) = entry.first_port_state_connected {
+            assert_eq!(
+                first_port
+                    .state
+                    .flags
+                    .contains(&erly_crashdump::PortFlag::Connected),
+                expected_connected,
+                "fixture {:?}: first_port_state_connected mismatch",
+                entry.fixture
+            );
+        }
+    }
+
+    // Field-level slice: first ETS table.
+    if let Some(first_ets) = cd.ets_tables.tables.first() {
+        if !entry.first_ets_table_type.is_empty() {
+            assert_eq!(
+                first_ets.table_type, entry.first_ets_table_type,
+                "fixture {:?}: first_ets_table_type mismatch",
+                entry.fixture
+            );
+        }
+        if !entry.first_ets_protection.is_empty() {
+            assert_eq!(
+                first_ets.protection, entry.first_ets_protection,
+                "fixture {:?}: first_ets_protection mismatch",
+                entry.fixture
+            );
+        }
+        if let Some(expected_has_stats) = entry.first_ets_has_chain_length_stats {
+            let has_stats = first_ets.chain_length_avg.is_some();
+            assert_eq!(
+                has_stats, expected_has_stats,
+                "fixture {:?}: first_ets_has_chain_length_stats mismatch",
+                entry.fixture
+            );
+        }
     }
 }

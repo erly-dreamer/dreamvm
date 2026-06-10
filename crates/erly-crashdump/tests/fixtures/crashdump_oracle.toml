@@ -89,6 +89,23 @@ proc_dictionary_count = 25
 persistent_terms_present = true
 literals_present = true
 binary_count = 4
+# Field-level slice: first scheduler (scheduler:1).
+first_scheduler_run_queue_high_length = 0
+first_scheduler_sleep_info_flags = ""
+first_scheduler_has_current_process = true
+# Field-level slice: first process (<0.0.0> = init).
+first_process_state = "Waiting"
+first_process_heap_total_words = 987
+first_process_links_count = 4
+first_process_monitors_count = 0
+# Field-level slice: first port (#Port<0.0>).
+first_port_driver = "forker"
+first_port_has_slot = true
+first_port_state_connected = true
+# Field-level slice: first ETS table (logger).
+first_ets_table_type = "set"
+first_ets_protection = "protected"
+first_ets_has_chain_length_stats = true
 
 [[entry]]
 fixture = "with-many-processes.dump"
