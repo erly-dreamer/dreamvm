@@ -30,11 +30,30 @@ fn encode_inline(term: &TermValue) -> String {
         TermValue::Pid { node, id, serial } => format!("P<{}.{}.{}>", node, id, serial),
         TermValue::Port { node, id } => format!("p<{}.{}>", node, id),
         TermValue::HeapPointer(addr) => format!("H{:X}", addr),
-        // The variants below either don't appear inline in the dump format
-        // (Cons / Tuple / Map / Binary) or are verbatim-text shapes whose
-        // encoder is harder to round-trip cleanly (BigInt / Float verbatim,
-        // ExternalFormat / InfoString carry arbitrary bytes). They have
-        // their own constructed-input tests; we don't exercise them here.
+        // The following variants do NOT appear as inline terms in the dump
+        // format; they are heap-entry shapes only. The dump format's inline
+        // term grammar (`parse_inline_term`) has no tags for them.
+        //
+        //   Cons, Tuple, Map, Binary  -- only appear as =proc_heap / =literals
+        //       heap entries (l.., t.., Mf/Mh/Mn.., Yh/Yc/Ys..).
+        //       Tested in the `heap_entry_roundtrip` proptest below and the
+        //       `parse::term::tests` constructed-input suite in
+        //       `src/parse/term.rs`.
+        //
+        //   BigInt, Float -- verbatim-text heap entries (B.., F..).
+        //       The decoder returns the source text unchanged; tested in
+        //       `parse::term::tests` in `src/parse/term.rs`.
+        //
+        //   ExternalFormat -- heap entry (E..) or distributed-external
+        //       inline (D..). The inline D-form IS in `parse_inline_term`
+        //       but does not appear in this proptest because it contains
+        //       opaque binary payloads without a clean round-trip encoder.
+        //       Tested in `parse::term::tests` in `src/parse/term.rs`.
+        //
+        //   InfoString -- informational diagnostic emitted in place of a
+        //       real term by the crash dumper; appears inline as `S...`
+        //       but encodes the rest of the line verbatim and does not
+        //       round-trip cleanly. Tested in `parse::term::tests`.
         TermValue::BigInt(_)
         | TermValue::Float(_)
         | TermValue::Cons(_, _)
@@ -74,11 +93,20 @@ fn encode_heap_entry(addr: u64, entry: &HeapEntry) -> String {
             format!("Mf{:X}:{}:{}", size, encode_inline(keys), v_parts.join(","))
         }
         HeapEntry::Float(_) | HeapEntry::BigInt(_) | HeapEntry::Map(_) => {
-            // BigInt and Float are verbatim text the decoder hands back
-            // unchanged; HashHead / HashNode are also faithfully decoded
-            // but their on-disk shape is intricate and the constructed-
-            // input tests cover them. Skip from the proptest universe.
-            panic!("encode_heap_entry skips Float / BigInt / non-Flat maps")
+            // Float and BigInt are verbatim-text shapes: the parser
+            // returns the source text unchanged and the encoder would
+            // have to reproduce the exact same formatting. They are
+            // exercised in the `parse::term::tests` constructed-input
+            // tests in `src/parse/term.rs`.
+            //
+            // HashHead / HashNode are faithfully decoded but the on-disk
+            // trie shape is intricate; the constructed-input tests in
+            // `src/parse/term.rs` cover both variants.
+            //
+            // None of these shapes appear in the proptest universe because
+            // the encoder would need to exactly reproduce the on-disk text
+            // for a round-trip -- not a meaningful property test target.
+            panic!("encode_heap_entry skips Float / BigInt / non-Flat maps (see comment)")
         }
     };
     format!("{:X}:{}", addr, payload)
