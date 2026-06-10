@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `erly-system-info`.
+//! Real-OTP integration tests for `erly-system-info-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p erly-system-info --test realotp
+//!   cargo test -p erly-system-info-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -24,8 +24,8 @@
 
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release};
 use erly_system_info_blocking::{
-    NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
-    SystemInfoClient, SystemInfoClientError, SystemInfoKey, SystemInfoValue,
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag,
+    SystemFlagPrevious, SystemInfoClient, SystemInfoClientError, SystemInfoKey, SystemInfoValue,
 };
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
@@ -149,6 +149,87 @@ fn system_info_blocking_against_real_otp() {
     assert!(
         matches!(run_queue, StatisticsValue::Integer(_)),
         "expected Integer for RunQueue statistics, got {run_queue:?}"
+    );
+
+    live.close();
+}
+
+/// `system_info_many` returns a value for each requested key.
+///
+/// Uses two keys whose values are always present on a live OTP node.
+#[test]
+fn system_info_many_returns_each_requested_key() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_many")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let keys = &[SystemInfoKey::SchedulersOnline, SystemInfoKey::ProcessCount];
+    let info = live.system_info_many(keys).expect("system_info_many");
+
+    assert!(
+        info.schedulers_online.is_some(),
+        "SchedulersOnline should be populated"
+    );
+    assert!(
+        info.process_count.is_some(),
+        "ProcessCount should be populated"
+    );
+
+    live.close();
+}
+
+/// `nodes_with_info_iter` visits at least the fixture node itself when
+/// filtering with `NodeFilter::This`.
+#[test]
+fn nodes_with_info_iter_visits_at_least_self() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_iter")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let opts = NodesInfoOptions {
+        connection_id: false,
+        node_type: true,
+    };
+    let items: Vec<_> = live.nodes_with_info_iter(NodeFilter::This, opts).collect();
+
+    eprintln!("nodes_with_info_iter(This): {items:?}");
+    assert!(
+        !items.is_empty(),
+        "nodes_with_info_iter(This) must yield at least the self node"
+    );
+    for item in &items {
+        assert!(
+            item.is_ok(),
+            "each item should decode cleanly, got {item:?}"
+        );
+    }
+
+    live.close();
+}
+
+/// `memory_one(Total)` returns a non-zero byte count.
+#[test]
+fn memory_one_returns_subset() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_mem1")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let total = live
+        .memory_one(MemoryType::Total)
+        .expect("memory_one(Total)");
+    eprintln!("memory_one(Total): {total}");
+    assert!(
+        total > 0,
+        "memory_one(Total) should return a non-zero byte count"
     );
 
     live.close();

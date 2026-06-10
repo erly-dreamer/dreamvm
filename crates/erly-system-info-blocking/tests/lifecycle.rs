@@ -203,6 +203,57 @@ fn system_info_many_sends_n_envelopes() {
     assert_eq!(messages.len(), 3);
 }
 
+/// `system_info_many` short-circuits on the first decode error and returns
+/// immediately without sending remaining envelopes. The connection remains
+/// usable for a subsequent successful call.
+///
+/// Setup: three replies where the second is malformed (a bare atom, wrong shape
+/// for a `system_info` integer reply). `system_info_many` calls one key at a
+/// time; the first succeeds, the second fails, and the third is never attempted.
+#[test]
+fn system_info_many_short_circuits_on_decode_error() {
+    // First reply: valid integer (SchedulersOnline).
+    let good1 = uint(4);
+    // Second reply: wrong shape -> DecodeKey error.
+    let bad = Term::Tuple(vec![atom_term("bad")]);
+    // Third reply: valid integer (AtomCount) -- must not be consumed.
+    let good3 = uint(42_000);
+    // Fourth reply: valid integer for the subsequent single call.
+    let good4 = uint(99);
+
+    let (mut live, sent) = build_live_with_replies(vec![good1, bad, good3, good4]);
+
+    let keys = &[
+        SystemInfoKey::SchedulersOnline,
+        SystemInfoKey::ProcessCount,
+        SystemInfoKey::AtomCount,
+    ];
+    let result = live.system_info_many(keys);
+    assert!(
+        matches!(result, Err(SystemInfoClientError::DecodeKey { .. })),
+        "system_info_many should short-circuit with DecodeKey on the bad reply, got {result:?}"
+    );
+
+    // Only two envelopes sent: first key succeeded, second key's reply was bad,
+    // third key was never attempted.
+    {
+        let messages = sent.lock().unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "expected exactly 2 envelopes sent (third was not attempted), got {}",
+            messages.len()
+        );
+    }
+
+    // Connection remains usable for a subsequent valid call.
+    let subsequent = live.system_info(SystemInfoKey::SchedulersOnline);
+    assert!(
+        subsequent.is_ok(),
+        "connection must remain usable after short-circuit, got {subsequent:?}"
+    );
+}
+
 /// `Status::Unknown` -> `SystemInfoClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.

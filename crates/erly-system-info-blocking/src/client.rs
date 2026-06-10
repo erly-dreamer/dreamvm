@@ -264,13 +264,20 @@ impl<A: Adapter> SystemInfoClient<A> {
                 u32::try_from(n).map_err(|_| SystemInfoClientError::DecodeKey {
                     call: "erlang:system_info",
                     key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
+                    // n is a u64 that fit the decoder but exceeds u32::MAX.
+                    // TermDescription has no unsigned variant; Integer(i64) is
+                    // the closest and lossless for values that OTP can actually
+                    // return here (scheduler counts are well below i64::MAX).
                     got: erly_system_info::TermDescription::Integer(n as i64),
                 })
             }
-            _other => Err(SystemInfoClientError::DecodeKey {
+            other => Err(SystemInfoClientError::DecodeKey {
                 call: "erlang:system_info",
                 key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
-                got: erly_system_info::TermDescription::OtherShape,
+                // Preserve the received variant as a debug string in Atom so
+                // the caller sees what shape actually arrived instead of the
+                // unhelpful OtherShape.
+                got: erly_system_info::TermDescription::Atom(format!("{other:?}")),
             }),
         }
     }
@@ -287,10 +294,12 @@ impl<A: Adapter> SystemInfoClient<A> {
 /// iterator then yields items from the in-memory `Vec<NodeInfo>`.
 ///
 /// See [`SystemInfoClient::nodes_with_info_iter`] for the error policy.
+#[derive(Debug)]
 pub struct NodesWithInfoIter {
     inner: NodesWithInfoInner,
 }
 
+#[derive(Debug)]
 enum NodesWithInfoInner {
     Ok(std::vec::IntoIter<NodeInfo>),
     Err(Option<SystemInfoClientError>),
