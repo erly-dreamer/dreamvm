@@ -558,15 +558,18 @@ fn is_proper_list_or_nil_or_atom(t: &Term) -> bool {
     }
 }
 
-/// Build a small atom term (panics only if the static string fails
-/// `Atom::from_utf8` -- impossible for the literals we use here).
+/// Build a small atom term from a statically-known string.
+///
+/// Delegates to [`Atom::known`], which panics if the input exceeds
+/// OTP's 255-character atom cap. All literals used internally are
+/// well under that limit, so this is a programmer-error guard, not
+/// a runtime concern.
 pub(crate) fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
 }
 
-/// Build an `Atom` from a static string; panics only on the
-/// statically-impossible failure of `Atom::from_utf8`.
-/// Build either `Term::Nil` or a proper list with `Term::Nil` tail.
+/// Build either `Term::Nil` for empty input or a proper list with
+/// a `Nil` tail otherwise.
 pub(crate) fn list_or_nil(elements: Vec<Term>) -> Term {
     if elements.is_empty() {
         Term::Nil
