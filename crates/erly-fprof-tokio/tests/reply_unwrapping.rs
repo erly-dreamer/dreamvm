@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_fprof_tokio::{FprofProcs, FprofTokioClient, FprofTokioClientError};
+use erly_fprof_tokio::{FprofProcs, FprofServerIdentity, FprofTokioClient, FprofTokioClientError};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
 
@@ -283,34 +283,92 @@ async fn node_down_surfaces_node_down() {
 // ServerDown -- EXIT tuple reply paths
 // ---------------------------------------------------------------------------
 
-/// `{'EXIT', Pid, noproc}` -- the plain return from `fprof:just_call/2` when
-/// the server is not registered (`fprof.erl` line 1547-1548) -- must surface
-/// as `ServerDown`, not `UnexpectedReply`.
+/// `{'EXIT', Pid, Reason}` -- live pid in slot 1 (`fprof.erl`
+/// lines 1572-1574, server died mid-call) -- surfaces as `ServerDown`
+/// with [`FprofServerIdentity::Pid`].
 #[tokio::test]
-async fn trace_start_exit_tuple_surfaces_as_server_down() {
+async fn trace_start_exit_pid_tuple_surfaces_as_server_down() {
     let pid = test_pid();
-    let live = build_live(vec![exit_tuple(&pid, "noproc")]);
+    let live = build_live(vec![exit_tuple(&pid, "killed")]);
     let err = live
         .trace_start("test.trace", &FprofProcs::CallerSpawned)
         .await
         .unwrap_err();
     match err {
-        FprofTokioClientError::ServerDown { server_pid, reason } => {
-            assert_eq!(
-                *server_pid, pid,
-                "server_pid should match the pid in the tuple"
-            );
+        FprofTokioClientError::ServerDown { server, reason } => {
+            match server {
+                FprofServerIdentity::Pid(boxed) => {
+                    assert_eq!(*boxed, pid, "pid should match slot 1 of the tuple");
+                }
+                FprofServerIdentity::NotRegistered => {
+                    panic!("expected Pid identity, got NotRegistered")
+                }
+            }
             assert!(
-                matches!(*reason, Term::Atom(ref a) if a.as_str() == "noproc"),
-                "reason should be noproc, got {reason:?}"
+                matches!(*reason, Term::Atom(ref a) if a.as_str() == "killed"),
+                "reason should be killed, got {reason:?}"
             );
         }
         other => panic!("expected ServerDown, got {other:?}"),
     }
 }
 
+/// `{'EXIT', fprof_server, noproc}` -- the atom literal `?FPROF_SERVER`
+/// in slot 1 (`fprof.erl` lines 1547-1548, server never registered) --
+/// must surface as `ServerDown` with [`FprofServerIdentity::NotRegistered`],
+/// not `UnexpectedReply`. Pre-fix this reply fell through to
+/// `UnexpectedReply`, losing the "not registered" semantics.
+#[tokio::test]
+async fn trace_start_exit_fprof_server_atom_surfaces_as_server_down_not_registered() {
+    let exit_reply = Term::Tuple(vec![
+        atom_term("EXIT"),
+        atom_term("fprof_server"),
+        atom_term("noproc"),
+    ]);
+    let live = build_live(vec![exit_reply]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    match err {
+        FprofTokioClientError::ServerDown { server, reason } => {
+            assert!(
+                matches!(server, FprofServerIdentity::NotRegistered),
+                "expected NotRegistered, got {server:?}"
+            );
+            assert_eq!(*reason, atom_term("noproc"));
+        }
+        other => panic!("expected ServerDown for atom-arm EXIT, got {other:?}"),
+    }
+}
+
+/// `{'EXIT', some_other_atom, _}` -- an unrecognised atom in slot 1
+/// (not `fprof_server`) does NOT match the NotRegistered arm and
+/// surfaces as `UnexpectedReply`. Guards against the atom arm
+/// catching arbitrary `{'EXIT', atom, _}` tuples that did not come
+/// from `fprof:just_call/2`.
+#[tokio::test]
+async fn trace_start_exit_unrelated_atom_surfaces_as_unexpected_reply() {
+    let exit_reply = Term::Tuple(vec![
+        atom_term("EXIT"),
+        atom_term("some_other_server"),
+        atom_term("noproc"),
+    ]);
+    let live = build_live(vec![exit_reply]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FprofTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for non-fprof_server atom, got {err:?}"
+    );
+}
+
 /// `{'EXIT', Pid, killed}` -- server died during the call
 /// (`fprof.erl` lines 1572-1574) -- surfaces as `ServerDown`.
+/// Kept as a coarse-grained smoke test alongside the identity-asserting
+/// variant above.
 #[tokio::test]
 async fn trace_start_exit_tuple_killed_surfaces_as_server_down() {
     let pid = test_pid();

@@ -61,9 +61,10 @@ pub use client::FprofTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::FprofTokioClientError;
 
-// Re-export FprofProcs from the blocking sibling so consumers need only
-// one dep for the live client and its argument vocabulary.
-pub use erly_fprof_blocking::FprofProcs;
+// Re-export FprofProcs and FprofServerIdentity from the blocking sibling
+// so consumers need only one dep for the live client, its argument
+// vocabulary, and the error-variant payload types.
+pub use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
 
 // Re-export erly-fprof public types so consumers get the full typed
 // output without needing a direct dep on erly-fprof.

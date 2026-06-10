@@ -8,9 +8,9 @@ use std::error::Error as StdError;
 
 use erly_etf::Term;
 use erly_fprof::FprofError;
+use erly_fprof_blocking::FprofServerIdentity;
 use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::DriveError;
-use erly_symbols::Pid;
 
 // ---------------------------------------------------------------------------
 // FprofTokioClientError
@@ -68,18 +68,27 @@ pub enum FprofTokioClientError {
 
     /// The fprof server process was down when the call was made.
     ///
-    /// `fprof:just_call/2` returns `{'EXIT', ServerPid, noproc}` when the
-    /// server is not registered (`fprof.erl` line 1547-1548), and
-    /// `{'EXIT', Pid, Reason}` when the server dies during the call (lines
-    /// 1572-1574). This is a plain return value, not an Erlang exception,
-    /// so `rpc:call/4` passes it through unwrapped -- `{badrpc, _}` is not
-    /// involved. Consumers should attempt to restart the fprof server before
-    /// retrying.
-    #[error("fprof server {server_pid:?} is down: {reason:?}")]
+    /// `fprof:just_call/2` returns one of two `{'EXIT', _, _}` shapes,
+    /// disambiguated by [`FprofServerIdentity`]:
+    ///
+    /// - `{'EXIT', fprof_server, noproc}` when the server is not
+    ///   registered (`fprof.erl` lines 1547-1548) -- `?FPROF_SERVER` is
+    ///   the atom literal `fprof_server`, not a pid. Surfaces as
+    ///   [`FprofServerIdentity::NotRegistered`].
+    /// - `{'EXIT', Pid, Reason}` when the server dies during the call
+    ///   (lines 1572-1574). Surfaces as [`FprofServerIdentity::Pid`].
+    ///
+    /// This is a plain return value, not an Erlang exception, so
+    /// `rpc:call/4` passes it through unwrapped -- `{badrpc, _}` is not
+    /// involved. Consumers should attempt to restart the fprof server
+    /// before retrying.
+    #[error("fprof server {server:?} is down: {reason:?}")]
     ServerDown {
-        /// The pid of the fprof server process (or the atom
-        /// `fprof_server` when the server was never registered).
-        server_pid: Box<Pid>,
+        /// Identity of the unavailable server: either a concrete pid
+        /// (server died mid-call) or [`FprofServerIdentity::NotRegistered`]
+        /// (server was never registered; OTP emitted the atom literal
+        /// `fprof_server` in slot 1 of the EXIT tuple).
+        server: FprofServerIdentity,
         /// The reason for the server being unavailable (e.g. `noproc`,
         /// `killed`, `normal`). Boxed so this variant stays small.
         reason: Box<Term>,

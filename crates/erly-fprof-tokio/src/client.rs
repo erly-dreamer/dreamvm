@@ -8,7 +8,7 @@ use erly_fprof_blocking::_internals::{
     duration_to_ms, encode_profile0_call, encode_profile1_call, encode_sleep_call,
     encode_trace_start_call, encode_trace_stop_call, sample_sleep_timeout,
 };
-use erly_fprof_blocking::FprofProcs;
+use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
 use erly_rpc_tokio::AsyncClient;
 use erly_symbols::{Atom, NodeName};
@@ -393,11 +393,16 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 /// fprof's `trace/1` and `profile/0,1` are specified as
 /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`).
 ///
-/// `{badrpc, Reason}` is surfaced as `BadRpc`. `{'EXIT', Pid, Reason}`
-/// is surfaced as `ServerDown` -- it is a PLAIN return value from
+/// `{badrpc, Reason}` is surfaced as `BadRpc`. The `{'EXIT', _, Reason}`
+/// leg is surfaced as `ServerDown` -- it is a PLAIN return value from
 /// `fprof:just_call/2`, not an Erlang exception, so `rpc:call/4` does
-/// NOT wrap it in `{badrpc, _}`. The `{error, Reason}` leg is
-/// surfaced as `OperationFailed`. Any other shape is `UnexpectedReply`.
+/// NOT wrap it in `{badrpc, _}`. Slot 1 of the EXIT tuple is either a
+/// concrete pid (server died mid-call, `fprof.erl` lines 1572-1574) or
+/// the atom literal `fprof_server` (server never registered, lines
+/// 1547-1548 use the `?FPROF_SERVER` macro which expands to that atom);
+/// both arms surface as `ServerDown` with the identity captured in
+/// [`FprofServerIdentity`]. The `{error, Reason}` leg is surfaced as
+/// `OperationFailed`. Any other shape is `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofTokioClientError::BadRpc {
@@ -416,7 +421,15 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
             }
             [Term::Atom(tag), Term::Pid(pid), reason] if tag.as_str() == "EXIT" => {
                 Err(FprofTokioClientError::ServerDown {
-                    server_pid: Box::new(pid.clone()),
+                    server: FprofServerIdentity::pid(pid.clone()),
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            [Term::Atom(tag), Term::Atom(server_atom), reason]
+                if tag.as_str() == "EXIT" && server_atom.as_str() == "fprof_server" =>
+            {
+                Err(FprofTokioClientError::ServerDown {
+                    server: FprofServerIdentity::NotRegistered,
                     reason: Box::new(reason.clone()),
                 })
             }

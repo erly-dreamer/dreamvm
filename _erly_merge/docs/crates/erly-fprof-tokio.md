@@ -108,12 +108,20 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 
 // ----- error type ----------------------------------------------------
 
+// Re-exported from erly-fprof-blocking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FprofServerIdentity {
+    Pid(Box<Pid>),    // {'EXIT', Pid, Reason}: server died mid-call
+    NotRegistered,    // {'EXIT', fprof_server, noproc}: server never registered
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FprofTokioClientError {
     Connect(DistTokioError),
     Adapter(Box<dyn StdError + Send + Sync>),
     BadRpc { call: &'static str, reason: Box<Term> },
     OperationFailed { call: &'static str, reason: Box<Term> },
+    ServerDown { server: FprofServerIdentity, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode(FprofError),
     InvalidFilename(&'static str),
@@ -139,8 +147,8 @@ unexpectedly while the call was in flight. Not present on the blocking sibling.
 Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
 `FprofProfile`, `GcKind` (from `erly-fprof`); `AsyncAdapter`, `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, `PeerInfo` (from `erly-erldist`);
-`ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs` (from
-`erly-fprof-blocking`).
+`ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs`,
+`FprofServerIdentity` (from `erly-fprof-blocking`).
 
 Connect-time gleader bootstrap runs as a single async RPC against the raw
 adapter before `AsyncClient::spawn`; the drive loop polls `rpc.poll(pending_id)`
