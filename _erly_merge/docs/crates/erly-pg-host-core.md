@@ -184,6 +184,20 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
   OTP-source-derived oracle are sufficient to pin the wire shape in the
   meantime.
 
+- **v0 wire-form oracle differential**: the v1 wire form is differentially
+  pinned against OTP source via `tests/oracle.rs`; v0 (`sync`/`join`/`leave`
+  per `pg.erl::translate_local_data` / `translate_update` / `translate_message`)
+  is covered only by state-machine tests in `tests/peer_broadcast.rs`
+  (sync-reply on discover, legacy join+leave split on update broadcast, v0
+  sync-inbound snapshot registration -- exercised against fabricated input
+  bytes). The mise.toml-pinned OTP toolchain is OTP 29 (post-v1 only), so
+  the recorder peer cannot be coerced into emitting v0 wire traffic; a real
+  oracle capture requires a parallel OTP-23 toolchain pin. Cross-references
+  the workspace-level "Multi-toolchain fixture regeneration" entry in
+  `docs/process/backlog.md`. **Trigger:** OTP-23 (or any pre-OTP-24) row
+  added to the workspace fixture matrix, *or* an OTP-version-drift finding
+  on v0 that state-machine coverage doesn't surface.
+
 ### Also out of scope
 
 - **Salsa** (ADR 0003).
