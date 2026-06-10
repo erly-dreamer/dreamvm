@@ -145,9 +145,13 @@ directly. No helper -- the id is always caller-supplied.
 
 OTP returns a list of `{Id, Child, Type, Modules}` 4-tuples.
 
-- **Id**: `undefined` atom (for `simple_one_for_one` supervisors where
-  all children share one spec) maps to `None`; anything else is
-  `Some(Term)`.
+- **Id**: preserved verbatim as the raw `Term`. The `undefined`
+  atom appears for `simple_one_for_one` supervisors (where all
+  children share one spec) and is kept as `Term::Atom("undefined")`
+  rather than being mapped to `None`; consumers that need to
+  distinguish the two senses of `undefined` (terminated child vs.
+  `simple_one_for_one` spec sharing) query the supervisor's
+  `restart_strategy` separately.
 - **Child**: decoded as `ChildState`. Three valid wire atoms / types:
   `pid()` -> `Pid(p)`, `restarting` atom -> `Restarting`, `undefined`
   atom -> `Undefined` (terminated temporary children).
