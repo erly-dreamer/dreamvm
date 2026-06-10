@@ -412,13 +412,15 @@ crate docs for the full drive-loop sketches.
   remote members), `join_many` batched notification, `leave_many` batched
   notification, monitor-down notification, `demonitor` halt.
 
-- **`erly-pg-host-core/tests/peer_broadcast.rs`** (14 tests): peer-broadcast
+- **`erly-pg-host-core/tests/peer_broadcast.rs`** (17 tests): peer-broadcast
   state machine and codec. Covers v1/v0 decode, legacy `sync`/`join`/`leave`
   normalisation, `local_data` populating the remote view, `update` incremental
   delta, disconnect-race guard (unknown peer), multi-peer overlay merge,
   peer-disconnect-via-`NodeDown` removal, `which_groups` remote-only groups,
   `handle_event` routing, `enable_peer_broadcast` discover fan-out,
-  `NodeUp`-gated auto-discover, and `NodeUp`-ignored-when-not-enabled.
+  `NodeUp`-gated auto-discover, `NodeUp`-ignored-when-not-enabled, and v0
+  state-machine paths (sync-reply on discover, legacy join/leave split on
+  update broadcast, sync-inbound snapshot registration).
 
 - **`erly-pg-host-core/src/protocol.rs` inline tests** (6 tests): encode-side
   wire-form guards -- `encode_local_data_v1_wraps_in_gen_cast`,
