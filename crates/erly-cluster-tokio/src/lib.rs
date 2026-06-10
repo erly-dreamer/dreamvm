@@ -76,6 +76,18 @@ pub use erly_cluster::system::{
 };
 pub use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
 
+// Re-export the canonical identity types surfaced by the cluster API:
+// `NodeName` from `nodes()` / `nodes_filtered()`, `Term` from
+// `globally_registered_names()` / `whereis_globally()`, etc. Consumers
+// composing on these methods do not need a direct dep on `erly-symbols`
+// or `erly-etf`.
+pub use erly_etf::Term;
+pub use erly_symbols::NodeName;
+
 // Re-export net_kernel types surfaced by net_kernel_state(), net_ticktime(),
-// and peer_node_name().
-pub use erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind};
+// and peer_node_name(). The peer-name enum (Named | Ignored) is aliased
+// to `KernelNodeName` so it does not collide with the canonical
+// `erly_symbols::NodeName` identity type above.
+pub use erly_net_kernel::{
+    DistState, NameDomain, NameType, NetTicktime, NodeName as KernelNodeName, StartedKind,
+};

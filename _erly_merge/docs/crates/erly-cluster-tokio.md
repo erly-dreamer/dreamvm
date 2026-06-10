@@ -118,9 +118,9 @@ where A::Error: std::error::Error + Send + Sync + 'static
     pub async fn schedulers_online(&self)
         -> Result<u32, ClusterTokioClientError>;
     pub async fn nodes(&self)
-        -> Result<Vec<NodeName>, ClusterTokioClientError>;
+        -> Result<Vec<NodeName>, ClusterTokioClientError>;  // erly_symbols::NodeName
     pub async fn nodes_filtered(&self, filter: NodeFilter)
-        -> Result<Vec<NodeName>, ClusterTokioClientError>;
+        -> Result<Vec<NodeName>, ClusterTokioClientError>;  // erly_symbols::NodeName
     pub async fn system_flag(&self, flag: SystemFlag)
         -> Result<SystemFlagPrevious, ClusterTokioClientError>;
 
@@ -128,7 +128,7 @@ where A::Error: std::error::Error + Send + Sync + 'static
     pub async fn net_kernel_state(&self)
         -> Result<DistState, ClusterTokioClientError>;
     pub async fn peer_node_name(&self)
-        -> Result<NodeName, ClusterTokioClientError>;  // erly_net_kernel::NodeName
+        -> Result<KernelNodeName, ClusterTokioClientError>;  // erly_net_kernel::NodeName, re-exported as KernelNodeName
     pub async fn net_ticktime(&self)
         -> Result<NetTicktime, ClusterTokioClientError>;
 
@@ -145,9 +145,13 @@ Infrastructure methods: `connect`, `with_adapter`, `peer`, `close`,
 process (5) / app (6) / code (2) / ets (4) / system (7) / net_kernel (3) /
 global (2) domains.
 
-`NodeName` in the method signatures above refers to `erly_net_kernel::NodeName`
-for `peer_node_name` and `erly_symbols::NodeName` (via `erly_net_kernel` re-
-export) for `nodes` / `nodes_filtered`.
+The crate re-exports the canonical identity type `erly_symbols::NodeName`
+under the unqualified name `NodeName` (returned by `nodes` /
+`nodes_filtered`). The OTP sentinel enum `erly_net_kernel::NodeName`
+(`Named(Atom) | Ignored`, returned by `peer_node_name`) is re-exported as
+`KernelNodeName` to avoid the name collision. `Term` is re-exported from
+`erly-etf` so consumers of `globally_registered_names` and
+`whereis_globally` need no direct dep on `erly-etf`.
 
 ### Error type
 
@@ -198,8 +202,12 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoKey, SystemInfoValue,
   TimeOffset, TimeWarpMode}`
 - `erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription}`
-- `erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime, NodeName,
-  StartedKind}`
+- `erly_etf::Term` (returned by `globally_registered_names` /
+  `whereis_globally`)
+- `erly_symbols::NodeName` (canonical identity, returned by `nodes` /
+  `nodes_filtered`)
+- `erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime,
+  NodeName as KernelNodeName, StartedKind}`
 - `erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole,
   PeerInfo}`
 - `erly_erldist_tokio::ConnectOptions`
