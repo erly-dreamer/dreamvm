@@ -223,8 +223,9 @@ fn dcl_op_with_non_atom_tab_surfaces_error() {
 /// [node()]`, so `CstructNoStorage` cannot fire there. The
 /// canonical exercise is in oracle.rs, which loads every schema
 /// row mnesia produced; we are happy to leave the no-storage path
-/// asserted via type-level coverage (`MnesiaError` is a
-/// non_exhaustive enum the matches expand). When a fixture appears
+/// asserted via type-level coverage (the compiler enforces
+/// exhaustive matching across `MnesiaError`'s variants). When a
+/// fixture appears
 /// where mnesia genuinely emits a no-storage cstruct (it cannot
 /// today), this test gets a real input.
 #[test]

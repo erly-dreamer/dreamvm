@@ -728,7 +728,7 @@ mod tests {
         );
     }
 
-    // ----- F-0005 / F-0001: per-node classification -----------------------
+    // ----- per-node classification ----------------------------------------
 
     fn cstruct_with_layout(layout: StorageLayout) -> Cstruct {
         // Storage (dominant) is required to be non-empty for construction;
@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(cs.storage_for_node(&Atom::known("ghost@host")), None);
     }
 
-    // F-0001: a table may declare more than one external backend.
+    // A table may declare more than one external backend.
     // dominant_storage takes only the first; the per-node accessor must
     // reach every backend by membership.
     #[test]
@@ -984,7 +984,7 @@ mod tests {
         );
     }
 
-    // ----- F-0002: well-known typed fields --------------------------------
+    // ----- well-known typed fields ----------------------------------------
 
     fn list_of_pairs(pairs: Vec<(Term, Term)>) -> Term {
         list_of(

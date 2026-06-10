@@ -266,8 +266,10 @@ pub struct IndexSpec {
     /// OTP) that the index covers.
     pub attribute: erly_etf::Term,
     /// Index type. Modern OTP records `bag` or `ordered`; for
-    /// bare-term (older OTP) index entries, `kind` is set to the
-    /// atom `undefined` and the position lives in `attribute`.
+    /// bare-term (older OTP) index entries, `kind` is set to
+    /// `ordered` (the OTP-preferred default per
+    /// `mnesia_schema:prefered_index_types/1`) and the position
+    /// lives in `attribute`.
     pub kind: erly_etf::Term,
 }
 
@@ -303,6 +305,13 @@ pub struct DirectoryState {
     /// files exist. Modern OTP no longer writes these; presence
     /// suggests migration from a very old node.
     pub legacy_decision_log_present: bool,
+    /// Table-specific `.LOG` files (`<tab>.LOG` produced by
+    /// `mnesia_lib:tab2log/1`). Does not include `LATEST.LOG` or
+    /// `PREVIOUS.LOG`, which are surfaced in their own flags
+    /// above. OTP lists `.LOG` as a standard real suffix alongside
+    /// `.DAT`, `.BUP`, `.DCL`, `.DCD` in
+    /// `mnesia_schema:real_suffixes/1`.
+    pub table_logs: Vec<PathBuf>,
 }
 
 // ----- per-table reader ---------------------------------------------
