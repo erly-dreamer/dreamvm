@@ -12,7 +12,7 @@ use std::path::PathBuf;
 ///
 /// `code_server:get_object_code/2` returns `{Binary, File, State}` where
 /// `Binary` is the object code bytes and `File` is the absolute path string.
-/// Reference: `code_server.erl:1112-1128`.
+/// Reference: `code_server.erl:1112-1126`.
 #[derive(Debug, Clone)]
 pub struct ModuleEntry {
     /// The module atom name, e.g. `Atom::from_utf8(b"mymod")`.

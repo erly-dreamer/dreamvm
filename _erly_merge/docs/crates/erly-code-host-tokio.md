@@ -4,7 +4,7 @@ Status: ready
 Release: v0.1
 Layer: 8
 
-## What this crate is
+## Overview
 
 Thin tokio-runtime bridge over `erly-code-host-core`. See
 `docs/crates/erly-code-host-core.md` for the full behaviour, scope, and
