@@ -3,7 +3,7 @@
 //! Each test reads one of the committed crash dump fixtures and asserts
 //! shape invariants. These tests exercise the parser against real OTP output.
 
-use erly_crashdump::from_bytes;
+use erly_crashdump::{HeapEntry, TermValue, from_bytes};
 
 fn read_fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -193,14 +193,33 @@ fn minimal_dump_lazy_proc_heaps_have_entries() {
     );
     let mut total = 0;
     let mut with_entries = 0;
+    // Content-level: capture the first entry to assert shape.
+    let mut first_addr: Option<u64> = None;
+    let mut first_entry_is_tuple = false;
     cd.iter_proc_heaps(|h, _| {
         total += 1;
         if !h.entries.is_empty() {
             with_entries += 1;
         }
+        // Capture the first heap entry we see for shape assertions.
+        if first_addr.is_none()
+            && let Some((addr, entry)) = h.entries.first()
+        {
+            first_addr = Some(*addr);
+            first_entry_is_tuple = matches!(entry, HeapEntry::Tuple(_));
+        }
     });
     assert!(total > 0, "minimal.dump should have proc_heap sections");
     assert!(with_entries > 0, "at least one heap should have entries");
+    // The first heap's first entry address should be parseable as u64
+    // (non-zero hex address) and the entry type should be a Tuple (the
+    // init process heap starts with a tuple representing its state record).
+    let addr = first_addr.expect("should have at least one heap entry");
+    assert!(addr > 0, "heap entry address should be non-zero");
+    assert!(
+        first_entry_is_tuple,
+        "first heap entry should be a Tuple (state record)"
+    );
 }
 
 #[test]
@@ -212,6 +231,13 @@ fn minimal_dump_lazy_literals() {
         .parse_literals()
         .expect("minimal.dump should have literals");
     assert!(!lit.entries.is_empty(), "literals should have entries");
+    // Content-level: at least one literal entry has a non-zero address
+    // (the literals section stores shared heap objects at real addresses).
+    let first_addr = lit.entries[0].0;
+    assert!(
+        first_addr > 0,
+        "first literal entry address should be non-zero"
+    );
 }
 
 #[test]
@@ -240,6 +266,18 @@ fn minimal_dump_lazy_persistent_terms() {
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
     let pt = cd.parse_persistent_terms();
     assert!(!pt.is_empty(), "minimal.dump should have persistent terms");
+    // Content-level: at least one entry must have a non-empty key.
+    // The fixture has entries like `H<addr>|H<addr>` (heap-pointer pairs)
+    // and `A<len>:<atom>|...` (atom keys). None should be Nil/default.
+    let first = &pt[0];
+    assert!(
+        !matches!(first.key, TermValue::Nil),
+        "first persistent_term key should not be Nil"
+    );
+    assert!(
+        !matches!(first.value, TermValue::Nil),
+        "first persistent_term value should not be Nil"
+    );
 }
 
 #[test]
