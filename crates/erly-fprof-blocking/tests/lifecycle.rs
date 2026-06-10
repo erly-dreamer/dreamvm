@@ -365,6 +365,62 @@ fn sample_step1_decode_failure_still_attempts_trace_stop() {
     assert_eq!(f1, "trace", "second envelope must be trace_stop cleanup");
 }
 
+/// When the sleep RPC fails (channel closes mid-window), `sample`
+/// surfaces the sleep error -- not a stop error, and not a profile
+/// error -- and never reaches the profile step.
+///
+/// `replies_then_drop(vec![ok_start])` models the start succeeding,
+/// then the dist channel closing before the sleep reply arrives. The
+/// drive loop emits Closed -> `NodeDown { call: "timer:sleep/1" }`.
+/// `sample`'s unconditional `let stop_result = ...` then attempts a
+/// stop RPC on the already-closed channel; the send fails silently
+/// and `let _ = stop_result;` drops the resulting error. The sleep
+/// error is the one returned, and no profile envelope is sent --
+/// `sent.len() == 2` (start + sleep, no profile).
+///
+/// Guards the safety property: a mid-window failure leaves no profile
+/// step running on the remote and does not mask the sleep error with
+/// a downstream stop-or-profile error.
+#[test]
+fn sample_sleep_failure_does_not_reach_profile_step() {
+    let (adapter, sent) = MockAdapter::replies_then_drop(vec![atom_term("ok")]);
+    let mut live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
+    // The sleep leg surfaces NodeDown -- not a stop or profile error.
+    assert!(
+        matches!(
+            result,
+            Err(FprofClientError::NodeDown {
+                call: "timer:sleep/1"
+            })
+        ),
+        "expected NodeDown for sleep leg, got {result:?}"
+    );
+    // Two envelopes recorded: trace_start + timer:sleep. The unconditional
+    // trace_stop attempt was made but the closed-channel send failed
+    // silently (no envelope recorded). Critically, no profile envelope
+    // was ever sent -- sample short-circuited before step 4.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 envelopes (trace_start + timer:sleep), got {} -- \
+         a third envelope here would indicate the profile step was reached \
+         despite the sleep failure",
+        messages.len()
+    );
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "fprof");
+    assert_eq!(f0, "trace");
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "timer");
+    assert_eq!(f1, "sleep");
+}
+
 /// A MockAdapter that never delivers a reply combined with a past deadline
 /// (rpc_timeout = Duration::ZERO) surfaces as `FprofClientError::RpcTimeout`.
 ///

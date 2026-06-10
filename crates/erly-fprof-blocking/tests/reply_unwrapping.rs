@@ -26,9 +26,10 @@ use std::time::Duration;
 use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::bootstrap_default_gleader;
-use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
+use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs, FprofServerIdentity};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_rpc_blocking::BlockingClient;
+use erly_symbols::{Atom, Pid};
 
 fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
@@ -418,4 +419,81 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
         second.is_ok(),
         "second call on same FprofClient should succeed; got {second:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ServerDown -- EXIT tuple reply paths through the public API
+// ---------------------------------------------------------------------------
+//
+// Distinct from the unit tests on `expect_ok` in `client.rs`: these
+// drive the EXIT-tuple reply through the full `FprofClient::trace_start`
+// path so the routing from `run_rpc` -> `expect_ok` -> typed error
+// is exercised end-to-end via the mock adapter.
+
+fn server_pid() -> Pid {
+    Pid::new(Atom::known("target@127.0.0.1"), 7, 0, 1)
+}
+
+/// `{'EXIT', Pid, Reason}` fed through `trace_start` surfaces as
+/// `ServerDown` with [`FprofServerIdentity::Pid`] carrying the pid
+/// from slot 1 of the tuple. Matches the `fprof.erl` lines 1572-1574
+/// path where the server died mid-call.
+#[test]
+fn trace_start_exit_pid_tuple_surfaces_as_server_down() {
+    let pid = server_pid();
+    let exit_reply = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Pid(pid.clone()),
+        atom_term("killed"),
+    ]);
+    let (mut live, _sent) = build_live(vec![exit_reply]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    match err {
+        FprofClientError::ServerDown { server, reason } => {
+            match server {
+                FprofServerIdentity::Pid(boxed) => {
+                    assert_eq!(*boxed, pid, "pid should match the tuple's slot 1");
+                }
+                FprofServerIdentity::NotRegistered => {
+                    panic!("expected Pid identity, got NotRegistered")
+                }
+            }
+            assert_eq!(*reason, atom_term("killed"));
+        }
+        other => panic!("expected ServerDown, got {other:?}"),
+    }
+}
+
+/// `{'EXIT', fprof_server, noproc}` fed through `trace_start` surfaces
+/// as `ServerDown` with [`FprofServerIdentity::NotRegistered`]. Matches
+/// the `fprof.erl` lines 1547-1548 path where `whereis(?FPROF_SERVER)`
+/// returned `undefined`, so OTP synthesises an EXIT tuple with the
+/// atom literal `fprof_server` in slot 1 instead of a pid.
+///
+/// Pre-fix this reply fell through to `UnexpectedReply`, losing the
+/// "not registered" semantics. The integration test guards the public
+/// API against regressing back to that shape.
+#[test]
+fn trace_start_exit_fprof_server_atom_surfaces_as_server_down_not_registered() {
+    let exit_reply = Term::Tuple(vec![
+        atom_term("EXIT"),
+        atom_term("fprof_server"),
+        atom_term("noproc"),
+    ]);
+    let (mut live, _sent) = build_live(vec![exit_reply]);
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
+    match err {
+        FprofClientError::ServerDown { server, reason } => {
+            assert!(
+                matches!(server, FprofServerIdentity::NotRegistered),
+                "expected NotRegistered, got {server:?}"
+            );
+            assert_eq!(*reason, atom_term("noproc"));
+        }
+        other => panic!("expected ServerDown for atom-arm EXIT, got {other:?}"),
+    }
 }
