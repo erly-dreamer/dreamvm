@@ -731,3 +731,76 @@ async fn dns_failure_surfaces_as_resolve_variant() {
         ),
     }
 }
+
+// ---------------------------------------------------------------------------
+// F-0005: validate() rejects net_ticktime / tick_intensity combos yielding ZERO
+//
+// Integer division net_ticktime / tick_intensity rounds toward zero. When
+// net_ticktime is smaller than tick_intensity (in ms), the result is
+// Duration::ZERO, which floods the peer with ticks on every poll iteration.
+//
+// ConnectOptions::validate() and AcceptOptions::validate() must reject such
+// configurations with DistTokioError::InvalidConfig.
+//
+// Fail-when-reverted: if the tick-interval floor check is removed from
+// validate(), the result is Ok(()) and the assertion that it returns Err fails.
+// ---------------------------------------------------------------------------
+
+// connect_at validates options before connecting; InvalidConfig is returned
+// before any I/O is attempted, so no peer is needed.
+#[tokio::test]
+async fn connect_options_validate_rejects_zero_tick_interval() {
+    // net_ticktime 1ms / tick_intensity 4 = Duration::ZERO (integer division).
+    let local = HandshakeIdentity::new(
+        NodeName::parse("local@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse("peer@127.0.0.1").expect("valid");
+    let opts = ConnectOptions {
+        net_ticktime: Duration::from_millis(1),
+        tick_intensity: 4,
+        ..Default::default()
+    };
+    let err = connect_at(
+        "127.0.0.1:1".parse().expect("addr"),
+        &local,
+        &peer,
+        COOKIE,
+        &opts,
+    )
+    .await
+    .expect_err("net_ticktime(1ms) / tick_intensity(4) = ZERO must fail validation");
+    assert!(
+        matches!(err, DistTokioError::InvalidConfig { .. }),
+        "expected InvalidConfig for zero tick interval, got: {err:?}"
+    );
+}
+
+// bind_without_epmd validates options before binding; InvalidConfig is returned
+// before any I/O is attempted.
+#[tokio::test]
+async fn accept_options_validate_rejects_zero_tick_interval() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let opts = AcceptOptions {
+        net_ticktime: Duration::from_millis(1),
+        tick_intensity: 4,
+        ..Default::default()
+    };
+    let result =
+        bind_without_epmd(&local, COOKIE, "127.0.0.1:0".parse().expect("addr"), opts).await;
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("net_ticktime(1ms) / tick_intensity(4) = ZERO must fail validation"),
+    };
+    assert!(
+        matches!(err, DistTokioError::InvalidConfig { .. }),
+        "expected InvalidConfig for zero tick interval, got: {err:?}"
+    );
+}

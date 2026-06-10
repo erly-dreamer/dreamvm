@@ -98,6 +98,16 @@ impl ConnectOptions {
                 reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
             });
         }
+        // Integer division: net_ticktime / tick_intensity rounds toward zero.
+        // If net_ticktime < tick_intensity ms the result is Duration::ZERO,
+        // which floods the peer with ticks on every poll iteration.
+        // Require the computed interval to be at least 1ms.
+        if self.net_ticktime / self.tick_intensity < Duration::from_millis(1) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
+            });
+        }
         let warn = self.backpressure_warn_pct;
         let recover = self.backpressure_recover_pct;
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
@@ -240,6 +250,13 @@ impl AcceptOptions {
         if !(4..=1000).contains(&intensity) {
             return Err(DistTokioError::InvalidConfig {
                 reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+            });
+        }
+        // Same tick-interval floor check as ConnectOptions::validate.
+        if self.net_ticktime / self.tick_intensity < Duration::from_millis(1) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
             });
         }
         let warn = self.backpressure_warn_pct;
