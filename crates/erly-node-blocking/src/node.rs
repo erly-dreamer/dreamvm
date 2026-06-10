@@ -20,7 +20,7 @@ use erly_erldist_tls_blocking::{
     TlsDistBlockingError, TlsDistConnection, TlsListener, connect as tls_connect_peer,
     connect_at as tls_connect_at,
 };
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_file_blocking::FileClient;
 use erly_fprof_blocking::FprofClient;
 use erly_global_blocking::GlobalClient;
@@ -2824,7 +2824,7 @@ impl NodeCore {
                     other_opts.push(Term::Atom(a));
                 }
                 erly_erldist::SpawnOption::MaxHeapSize(n) => {
-                    other_opts.push(Term::Integer(n as i32));
+                    other_opts.push(u64_to_term(n));
                 }
                 erly_erldist::SpawnOption::Other(t) => {
                     other_opts.push(t);
@@ -3952,6 +3952,24 @@ fn make_handshake_identity(config: &NodeConfig) -> HandshakeIdentity {
         HandshakeRole::Acceptor,
         dflags,
     )
+}
+
+/// Encode a `u64` as the minimal `Term` integer / BigInt. Values above
+/// `i32::MAX` flow through `BigInt` so `SpawnOption::MaxHeapSize` is not
+/// truncated when folded into `SpawnOpts::other`. Mirrors the tokio
+/// sibling's `u64_to_term` in `erly-node-tokio/src/core.rs`.
+fn u64_to_term(n: u64) -> Term {
+    if n <= i32::MAX as u64 {
+        return Term::Integer(n as i32);
+    }
+    let mut digits = n.to_le_bytes().to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
 }
 
 fn mode_dflags(mode: NodeMode) -> DFlags {
