@@ -51,6 +51,12 @@ impl<E: BlockingError> BlockingClient<DistConnection, E> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, E> {
+        // Guard creation==0 before the network round-trip: the identity
+        // is caller-supplied, the check is local, and the dist handshake
+        // would otherwise burn an EPMD lookup + TCP connect on every
+        // invalid identity. Matches the early-guard pattern in
+        // `erly-cluster-blocking::ClusterClient::connect`.
+        let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
         let conn = erly_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(E::from_connect)?;
         let peer_info = conn.peer().clone();
@@ -61,7 +67,6 @@ impl<E: BlockingError> BlockingClient<DistConnection, E> {
         // peer announced support during the handshake. Mirrors the pattern in
         // `erly-dist-pool-tokio::pool` for consistency.
         let spawn_negotiated = conn.negotiated_flags().contains(erly_erldist::DFlag::Spawn);
-        let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
         Ok(Self::with_adapter(
             conn,
             Rpc::new(lc, spawn_negotiated),
