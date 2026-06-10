@@ -849,6 +849,73 @@ mod tests {
     }
 
     #[test]
+    fn callback_with_empty_exprs_is_error() {
+        // Zero-clause callback Exprs is unexpected (mirrors the spec path).
+        let cb = dbgi_callback("empty_cb", 0, false, Term::Nil);
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
+        let result = parse_callback(&cb, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "callback Exprs list is empty",
+                    ..
+                })
+            ),
+            "should be UnexpectedShape(callback Exprs list is empty), got {result:?}"
+        );
+    }
+
+    #[test]
+    fn spec_with_improper_exprs_list_is_error() {
+        // An Exprs list whose tail is not Nil is malformed: the absform
+        // contract is a proper list of FunctionType terms. The
+        // `proper_list` helper always emits Nil-terminated lists, so
+        // construct the improper list directly.
+        let improper = Term::List {
+            elements: vec![term_fun_type(
+                anno_int(1),
+                vec![term_integer_type(anno_int(1))],
+                term_atom_type(anno_int(1)),
+            )],
+            tail: Box::new(Term::Atom(Atom::known("garbage_tail"))),
+        };
+        let spec = dbgi_spec("bad_spec", 1, improper);
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "Exprs is an improper list",
+                    ..
+                })
+            ),
+            "should be UnexpectedShape(Exprs is an improper list), got {result:?}"
+        );
+    }
+
+    #[test]
+    fn u8_arity_rejects_overflow() {
+        // OTP's documented arity bound is 255; a u32 above that is a
+        // malformed form, not a normal input. u8_arity is the choke
+        // point for every parse_* path; exercise it directly so the
+        // overflow branch has coverage without contorting the public
+        // surface to accept arity > 255 just to reach it.
+        let result = u8_arity(300, "spec");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "spec",
+                    payload: TermDescription::Integer(300),
+                })
+            ),
+            "should be UnexpectedShape(spec) with the offending arity, got {result:?}"
+        );
+    }
+
+    #[test]
     fn callback_with_malformed_exprs_is_error() {
         let garbage = Term::Atom(Atom::known("not_a_function_type"));
         let exprs = proper_list(vec![garbage]);

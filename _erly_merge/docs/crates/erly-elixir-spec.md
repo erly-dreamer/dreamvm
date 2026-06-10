@@ -186,7 +186,7 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
 
 ## Test strategy
 
-- **Inline unit tests** (`src/adapter.rs`, 23 tests): per-kind unit
+- **Inline unit tests** (`src/adapter.rs`, 26 tests): per-kind unit
   tests (`parse_spec_simple`, `parse_type_public`, `parse_type_private`,
   `parse_type_opaque`, `parse_type_with_param`, bounded-fun, remote
   type, user type, callback, macrocallback, error paths) against
