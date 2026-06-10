@@ -867,14 +867,19 @@ fn parse_dist_header_body<'a>(
 ///
 /// Both fields are 64-bit big-endian values per OTP
 /// `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`.
-/// Returns `(0, 0)` for a truncated frame (fewer than 16 bytes available).
-fn frag_ids_from_body(after_tag: &[u8]) -> (u64, u64) {
+///
+/// Returns `Err(DistError::BadFraming)` when fewer than 16 bytes are available;
+/// a truncated fragment frame is a protocol error (fabricating ids from missing
+/// bytes would be silent corruption).
+fn frag_ids_from_body(after_tag: &[u8]) -> Result<(u64, u64), DistError> {
     if after_tag.len() >= 16 {
         let seq = u64::from_be_bytes(after_tag[0..8].try_into().unwrap_or([0u8; 8]));
         let frag = u64::from_be_bytes(after_tag[8..16].try_into().unwrap_or([0u8; 8]));
-        (seq, frag)
+        Ok((seq, frag))
     } else {
-        (0, 0)
+        Err(DistError::BadFraming {
+            reason: "fragment frame truncated: fewer than 16 bytes after tag (need seq_id + frag_id)",
+        })
     }
 }
 
@@ -961,11 +966,11 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
             }
             TAG_FRAG_HEADER | TAG_FRAG_CONT => {
                 // A bare fragment tag (no preceding VERSION_MAGIC). Non-OTP
-                // wire shape; treat as a fragment frame with truncated ids.
-                // See the ETF_VERSION + FRAG arm below for the canonical OTP shape.
+                // wire shape; see the ETF_VERSION + FRAG arm below for the
+                // canonical OTP shape.
                 let is_header = body[0] == TAG_FRAG_HEADER;
                 // body[0] = tag; body[1..9] = seq_id; body[9..17] = frag_id
-                let (seq_id, frag_id) = frag_ids_from_body(&body[1..]);
+                let (seq_id, frag_id) = frag_ids_from_body(&body[1..])?;
                 return Ok(DistEvent::FragmentFrame {
                     seq_id,
                     frag_id,
@@ -993,7 +998,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 let is_header = body[1] == TAG_FRAG_HEADER;
                 // body[0] = VERSION_MAGIC, body[1] = tag,
                 // body[2..10] = seq_id, body[10..18] = frag_id
-                let (seq_id, frag_id) = frag_ids_from_body(&body[2..]);
+                let (seq_id, frag_id) = frag_ids_from_body(&body[2..])?;
                 return Ok(DistEvent::FragmentFrame {
                     seq_id,
                     frag_id,

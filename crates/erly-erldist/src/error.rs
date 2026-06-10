@@ -44,8 +44,9 @@ pub enum DistError {
     /// handled before the tag dispatch; they do not carry a tag byte and
     /// never trigger this error.
     ///
-    /// v0.1 rejects `'E'` (69, fragment header) and `'F'` (70, fragment
-    /// continuation) since `DFLAG_FRAGMENTS` is out of scope.
+    /// `'E'` (69, fragment header) and `'F'` (70, fragment continuation)
+    /// are handled by the `DFLAG_FRAGMENTS` path and do not trigger this
+    /// error when negotiated or when the frame is for the skip path.
     UnknownTag {
         /// The unrecognised tag byte.
         tag: u8,

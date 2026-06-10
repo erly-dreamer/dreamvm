@@ -393,7 +393,9 @@ enum HandshakeState {
   `DFLAG_DIST_HDR_ATOM_CACHE`, so the cache engages whenever
   the peer also sets it; if a peer clears the flag, the
   protocol falls back to pass-through. `DFLAG_FRAGMENTS` is
-  still cleared from our outgoing set (deferred).
+  asserted in our outgoing set; outbound messages exceeding
+  64 KiB are split into `'E'`/`'F'` frames, and inbound
+  fragments are reassembled before delivery.
 - `StatusAlive { peer: NodeName }` -- the initiator received
   `send_status("alive")` from the acceptor, meaning an existing
   connection from this node is already active on the acceptor
@@ -838,16 +840,16 @@ see in peer's set fires `MissingMandatoryFlag` /
   outgoing set. Enables native record payloads encoded as
   `RECORD_EXT` (tag 67), with record metadata atoms participating
   in the distribution atom cache.
+- `DFLAG_FRAGMENTS` (`0x800000`) -- asserted in our outgoing
+  set. When negotiated, outbound messages exceeding
+  `FRAGMENT_SIZE` (64 KiB) are split into `DIST_FRAG_HEADER`
+  (`'E'`) + `DIST_FRAG_CONT` (`'F'`) frames; inbound
+  reassembler buffers continuations by sequence id and delivers
+  when the final fragment arrives.
 - `DFLAG_NAME_ME` (`(0x2 << 32)`) -- conditional; set by the
   initiator only when requesting a dynamic name (i.e. when
   `DFlag::NameMe` is present in the local flag set). Not set
   on ordinary outgoing connections.
-
-**Cleared from our outgoing set** (deferred or out of
-domain, see Out of scope):
-
-- `DFLAG_FRAGMENTS` (`0x800000`) -- deferred (large-message
-  fragmentation; reassembler not yet built).
 
 **Out of domain / internal-only** (never set; never matched):
 
@@ -1000,10 +1002,9 @@ bytes; no `unwrap` outside tests.
 - `UnknownTag { tag: u8 }` -- the byte after the 4-byte
   length was not one of `'D'` (68, distribution header),
   `'p'` (112, legacy pass-through), or 0 (tick frame).
-  v0.1 rejects `'E'` (69, fragment header) and `'F'` (70,
-  fragment continuation) per `DFLAG_FRAGMENTS` being
-  declined; see Out of scope (Deferred) for the fragment
-  deferral reasoning.
+  `'E'` (69, fragment header) and `'F'` (70, fragment
+  continuation) are handled via `DFLAG_FRAGMENTS`; this
+  variant fires only for truly unrecognised tag bytes.
 - `UnsupportedDistributionHeader { reason: &'static str }`
   -- a `'D'`-tagged header that we could not honor for a
   reason orthogonal to atom-cache desync (e.g. a fragment
@@ -1141,32 +1142,6 @@ crate does.
   frame sizes and surface truncation / oversize as typed
   errors; we do not harden against attacker-tuned dist
   impersonators.
-
-### Deferred (with engineering reason)
-
-In-domain features a tool builder would reasonably expect,
-deferred for concrete engineering reasons. Each entry names
-the work that makes it honest to ship without it now.
-
-- **Fragmented messages** (`DFLAG_FRAGMENTS`, `'E'` / `'F'`
-  tags). The decoder rejects `'E'` and `'F'` headers via
-  `DistError::UnknownTag`; we do not declare `DFLAG_FRAGMENTS`
-  in our outgoing flag set, so peers that respect the
-  rejection emit non-fragmented `'D'` headers. Per `dist.h`
-  the flag is also rejectable. Engineering reason: a fragment
-  reassembler state machine (buffering `'F'` continuation
-  payloads keyed by sequence id until the `'E'` head completes
-  the term) plus a cross-cutting correctness constraint -- atom-
-  cache updates must remain correct across fragment boundaries,
-  since a `DFLAG_DIST_HDR_ATOM_CACHE` header and its cache-update
-  references can span the fragment split. That is a substantial
-  but bounded body of work, and the cross-cutting cache
-  interaction is the kind of correctness hazard that must be
-  designed deliberately rather than bolted on; that bounded cost
-  is the engineering reason. The tool-builder test passes for
-  streaming-large-message consumers without it (peers that
-  respect our declined flag never fragment toward us). See Open
-  questions for the cache-across-fragments interaction.
 
 ## Definition of done
 
@@ -1430,9 +1405,12 @@ the work that makes it honest to ship without it now.
   - A peer-emitted unsupported op (a hand-crafted
     `DOP_UNLINK` op 4, obsolete since OTP 26) -> `UnsupportedOp` event,
     channel stays open.
-  - A peer-emitted fragmented header -> `BadFrame` event +
-    close (we declined `DFLAG_FRAGMENTS`; if the peer
-    emits one anyway, we treat as protocol error).
+  - A peer-emitted fragmented header on a
+    `DFLAG_FRAGMENTS`-negotiated connection -> reassembly
+    path; final fragment delivers a `Message` event.
+  - A peer-emitted fragmented header on a non-fragments
+    connection -> `FragmentFrame` skip event (non-fatal;
+    channel stays open).
 
   These scenarios require new entries in the
   `cargo xtask gen-erldist-oracle` driver: the atom-cache
@@ -1537,17 +1515,16 @@ rather than kept for history.
    how `quinn` handles timers. Trigger: an adapter author
    finds the current split awkward; the timer-wheel layer is
    the right place until then.
-7. **Atom cache + fragments interaction** (deferred; gates
-   the fragments work). When `DFLAG_FRAGMENTS` lands (still
-   deferred per Out of scope), cache-update entries in the
-   distribution header can be split across fragments and the
-   inbound cache must stay consistent across reassembly. OTP
-   handles this via the `'E'`-header carrying the cache
-   updates on the *first* fragment only, with continuation
-   `'F'` fragments carrying body bytes; reads against
-   `erts/emulator/beam/external.c` to confirm the
-   fragment-boundary semantics are part of the fragments
-   work-up. Trigger: the fragments deferral closes.
+7. **Atom cache + fragments interaction** (resolved). The
+   fragment reassembler buffers the full distribution-header
+   body from the `'E'` frame (which carries atom-cache header
+   + first payload bytes) and appends `'F'` continuation
+   bytes. The completed buffer is decoded via
+   `decode_reassembled`, which runs the normal atom-cache
+   path against the reassembled header. Cache updates are
+   therefore applied on completion of the last fragment,
+   consistent with OTP's `'E'`-header-carries-cache-updates
+   semantics (`erts/emulator/beam/external.c:465-479`).
 8. **Oracle residual variance in 4 scenarios.** Probe-level
    determinism + canon-level field substitution land 6/10
    scenarios byte-stable; `atom_cache_cold` / `_warm` / `_full`
@@ -1674,22 +1651,18 @@ alternatives are tempting:
   level; that does not generalise here. The streaming
   `feed_bytes(&[u8]) -> Vec<Event>` shape is the same
   pattern `quinn`, `h2`, and `rustls` use.
-- **Atom cache in scope; fragments deferred.** The two
+- **Atom cache and fragments both in scope.** The two
   rejectable flags per `dist.h`'s `DFLAG_DIST_REJECTABLE`
-  are independent: atom cache is now in scope (the encoder
-  declares `DFLAG_DIST_HDR_ATOM_CACHE` and the state
-  machine maintains the bidirectional cache); fragments
-  stay deferred (we do not declare `DFLAG_FRAGMENTS`, and
-  the decoder rejects `'E'` / `'F'` headers via
-  `DistError::UnknownTag`). The asymmetry is deliberate:
-  atom cache pays back per-atom bandwidth on every message
-  (cheap to enable, immediate value for any peer that
-  sends atoms repeatedly), while fragments only matter for
-  individual messages larger than the dist buffer, which
-  the validation plateau does not exercise. When fragments
-  do land, the cache-update-across-fragment-boundary
-  semantics are the work to figure out (see Open
-  questions, item 7).
+  are independent and both shipped: the encoder declares
+  `DFLAG_DIST_HDR_ATOM_CACHE` and the state machine
+  maintains the bidirectional cache; the encoder splits
+  messages exceeding `FRAGMENT_SIZE` (64 KiB) into
+  `'E'`/`'F'` fragment frames and the reassembler
+  reconstructs them. Cache updates on fragmented messages
+  are applied when the last fragment arrives (the `'E'`
+  header carries the cache header; `'F'` continuations
+  carry payload bytes only), matching OTP's
+  `erts_encode_ext_dist_header_fragment` semantics.
 - **MD5 not SHA-256 for cookie digest.** The OTP source
   uses MD5 in OTP 23 through 28: `dist_util.erl:546-547`
   defines `gen_digest(Challenge, Cookie) ->

@@ -1633,7 +1633,10 @@ fn fragment_header_tag_emits_fragment_frame() {
     // A bare 'E' (DIST_FRAG_HEADER) fragment frame (no VERSION_MAGIC prefix).
     // When DFLAG_FRAGMENTS is NOT negotiated the connection skips fragment
     // frames gracefully (emits FragmentFrame, stays alive) rather than failing.
-    let body = vec![b'E', 0, 0, 0];
+    // body[0] = 'E'; body[1..9] = seq_id (8 BE bytes); body[9..17] = frag_id (8 BE bytes).
+    let mut body = vec![b'E'];
+    body.extend_from_slice(&42u64.to_be_bytes()); // seq_id
+    body.extend_from_slice(&1u64.to_be_bytes()); // frag_id
     let frame = dist_frame(&body);
 
     let mut conn = make_connection_without_fragments();
@@ -1661,7 +1664,10 @@ fn fragment_header_tag_emits_fragment_frame() {
 fn fragment_cont_tag_emits_fragment_frame() {
     // A bare 'F' (DIST_FRAG_CONT) fragment frame (no VERSION_MAGIC prefix).
     // When DFLAG_FRAGMENTS is NOT negotiated, skipped gracefully.
-    let body = vec![b'F', 0, 0, 0];
+    // body[0] = 'F'; body[1..9] = seq_id (8 BE bytes); body[9..17] = frag_id (8 BE bytes).
+    let mut body = vec![b'F'];
+    body.extend_from_slice(&42u64.to_be_bytes()); // seq_id
+    body.extend_from_slice(&2u64.to_be_bytes()); // frag_id
     let frame = dist_frame(&body);
 
     let mut conn = make_connection_without_fragments();
@@ -1681,6 +1687,55 @@ fn fragment_cont_tag_emits_fragment_frame() {
     assert!(
         !conn.is_failed(),
         "connection must not fail on a fragment frame"
+    );
+}
+
+#[test]
+fn truncated_fragment_frame_surfaces_bad_frame() {
+    // A fragment frame with fewer than 16 bytes after the tag byte is
+    // malformed: seq_id and frag_id cannot be decoded. Must surface as
+    // BadFrame (fatal) rather than silently returning fabricated (0, 0) ids.
+    //
+    // Test both the bare-tag path (non-OTP) and the VERSION_MAGIC + tag path
+    // (OTP canonical). Both must fail because the id bytes are missing.
+
+    // Bare 'E' with only 3 bytes after the tag (< 16 required).
+    let mut body_bare = vec![b'E', 0x00, 0x01, 0x02];
+    let frame_bare = dist_frame(&body_bare);
+
+    let mut conn = make_connection_without_fragments();
+    let events = conn.feed_bytes(&frame_bare);
+    assert_eq!(events.len(), 1, "expected one event for truncated bare 'E'");
+    assert!(
+        matches!(events[0], DistEvent::BadFrame { .. }),
+        "truncated bare 'E' must produce BadFrame, got {:?}",
+        events[0]
+    );
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after truncated fragment frame"
+    );
+
+    // VERSION_MAGIC + 'F' with only 3 bytes after the tag (< 16 required).
+    // body[0] = 131, body[1] = 'F', body[2..5] = 3 bytes (not 16).
+    body_bare = vec![131u8, b'F', 0x00, 0x01, 0x02];
+    let frame_canonical = dist_frame(&body_bare);
+
+    let mut conn2 = make_connection_without_fragments();
+    let events2 = conn2.feed_bytes(&frame_canonical);
+    assert_eq!(
+        events2.len(),
+        1,
+        "expected one event for truncated canonical 'F'"
+    );
+    assert!(
+        matches!(events2[0], DistEvent::BadFrame { .. }),
+        "truncated canonical 'F' must produce BadFrame, got {:?}",
+        events2[0]
+    );
+    assert!(
+        conn2.is_failed(),
+        "connection must be failed after truncated canonical fragment frame"
     );
 }
 

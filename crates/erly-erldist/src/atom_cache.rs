@@ -654,27 +654,39 @@ pub fn decode_dist_header(
 /// Treating these terms as opaque keeps the contract honest.  See the
 /// plan.md open question for the planned follow-up that closes the gap.
 pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
+    // Pre-populate the seen set from whatever the caller already placed in
+    // `out` so we honour pre-existing entries without re-scanning the vec on
+    // every insertion.
+    let mut seen: std::collections::HashSet<Atom> = out.iter().cloned().collect();
+    collect_atoms_inner(term, out, &mut seen);
+}
+
+fn collect_atoms_inner(
+    term: &erly_etf::Term,
+    out: &mut Vec<Atom>,
+    seen: &mut std::collections::HashSet<Atom>,
+) {
     match term {
         erly_etf::Term::Atom(a) => {
-            if !out.contains(a) {
+            if seen.insert(a.clone()) {
                 out.push(a.clone());
             }
         }
         erly_etf::Term::Tuple(elems) => {
             for e in elems {
-                collect_atoms(e, out);
+                collect_atoms_inner(e, out, seen);
             }
         }
         erly_etf::Term::List { elements, tail } => {
             for e in elements {
-                collect_atoms(e, out);
+                collect_atoms_inner(e, out, seen);
             }
-            collect_atoms(tail, out);
+            collect_atoms_inner(tail, out, seen);
         }
         erly_etf::Term::Map(pairs) => {
             for (k, v) in pairs {
-                collect_atoms(k, out);
-                collect_atoms(v, out);
+                collect_atoms_inner(k, out, seen);
+                collect_atoms_inner(v, out, seen);
             }
         }
         erly_etf::Term::NativeRecord(record) => {
@@ -682,12 +694,12 @@ pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
                 .chain(std::iter::once(&record.name))
                 .chain(record.fields.iter().map(|(field_name, _)| field_name))
             {
-                if !out.contains(atom) {
+                if seen.insert(atom.clone()) {
                     out.push(atom.clone());
                 }
             }
             for (_, value) in &record.fields {
-                collect_atoms(value, out);
+                collect_atoms_inner(value, out, seen);
             }
         }
         // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,

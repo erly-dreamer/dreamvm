@@ -187,10 +187,11 @@ pub enum DFlag {
 
     /// Peer supports the `'E'`/`'F'` fragment distribution header.
     ///
-    /// Set in [`DFlags::default`] from v0.2 onward. When negotiated,
-    /// outbound messages exceeding `FRAGMENT_SIZE` (64 KiB) are split
-    /// into `DIST_FRAG_HEADER` + `DIST_FRAG_CONT` frames, and inbound
-    /// fragment sequences are reassembled before delivery.
+    /// Set in [`DFlags::default`]. When negotiated, outbound messages
+    /// exceeding `FRAGMENT_SIZE` (64 KiB) are split into
+    /// `DIST_FRAG_HEADER` + `DIST_FRAG_CONT` frames; the inbound
+    /// reassembler buffers `'F'` continuations by sequence id and
+    /// delivers the complete message when the final fragment arrives.
     ///
     /// `dist.h`: `DFLAG_FRAGMENTS = 0x800000`
     Fragments,
