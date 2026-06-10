@@ -247,7 +247,6 @@ pub enum DistTokioError {
 - `health_check` for liveness probing.
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
-- Tracing instrumentation per ADR 0028.
 
 ### Out of scope
 
@@ -328,14 +327,18 @@ MSRV per the workspace pin (1.75+ per ADR 0028).
 
 ## Dependencies
 
+Runtime:
 - `erly-erldist` (sans-io codec + trait definitions)
 - `erly-epmd-tokio` (EPMD lookup)
 - `erly-symbols` (NodeName, identity types)
-- `erly-etf` (Term encoding)
-- `tokio` (1.40+, `net`, `time`, `sync`, `task` features)
+- `tokio` (`net`, `io-util`, `time`, `rt`, `sync`, `macros` features)
 - `bytes` (buffer management)
-- `tracing` (lifecycle events)
 - `thiserror`
+
+Dev-only:
+- `erly-etf` (Term encoding; used in unit test message construction)
+- `erly-otp-harness`, `erly-erldist-blocking`, `erly-rpc` (integration test helpers)
+- `tokio` (`rt-multi-thread`, `test-util` features)
 
 ## Open questions
 
