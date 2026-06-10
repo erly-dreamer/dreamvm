@@ -44,6 +44,24 @@ pub fn is_guard_test(expr: &Expr) -> bool {
         // `{call,_,{atom,_,Test},As}`.
         Expr::Call { callee, args, .. } => match callee.as_ref() {
             Expr::Atom { value, .. } if is_type_test(value.as_str(), args.len()) => {
+                // Special case for `is_record/2`: OTP requires the second
+                // argument to be a literal atom (the record name). When it
+                // is anything else, the call is NOT a guard test. See
+                // `erl_lint:is_guard_test2/2` at lib/stdlib/src/erl_lint.erl
+                // lines 2937-2941:
+                //   true when Test =:= is_record, A =:= 2 ->
+                //       case As of
+                //           [_,{atom,_,_}] -> is_gexpr_list(As, Info);
+                //           _ -> false
+                //       end;
+                // This is a structural rule independent of whether a record
+                // with that name actually exists.
+                if value.as_str() == "is_record"
+                    && args.len() == 2
+                    && !matches!(&args[1], Expr::Atom { .. })
+                {
+                    return false;
+                }
                 is_gexpr_list(args)
             }
             // `erlang:is_record/3` rewrites to the local `is_record` form in
@@ -411,6 +429,43 @@ mod tests {
             "erlang",
             "is_integer",
             vec![var("X")]
+        )));
+    }
+
+    #[test]
+    fn is_record_2_with_atom_record_name_is_a_guard_test() {
+        // OTP's `is_record/2` is a guard test ONLY when the second argument
+        // is an atom literal (the record name). See erl_lint.erl:2937-2941.
+        assert!(is_guard_test(&local_call(
+            "is_record",
+            vec![var("X"), atom("my_record")]
+        )));
+    }
+
+    #[test]
+    fn is_record_2_with_variable_record_name_is_not_a_guard_test() {
+        // Second argument is a variable -- OTP rejects this as a guard test
+        // even though the call shape is `is_record/2`. The rewrite pass
+        // must agree so it does not desugar `andalso`/`orelse` inside such
+        // an expression incorrectly.
+        assert!(!is_guard_test(&local_call(
+            "is_record",
+            vec![var("X"), var("Name")]
+        )));
+    }
+
+    #[test]
+    fn is_record_2_with_non_atom_literal_record_name_is_not_a_guard_test() {
+        // Second argument is an integer -- still not a guard test per OTP.
+        assert!(!is_guard_test(&local_call(
+            "is_record",
+            vec![
+                var("X"),
+                Expr::Integer {
+                    value: 42,
+                    anno: Anno::new(1),
+                },
+            ],
         )));
     }
 

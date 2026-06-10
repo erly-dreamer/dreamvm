@@ -2,8 +2,9 @@
 
 Status: ready
 Release: v0.1
-Layer: 3 (see xtask layer map; depends on `erly-symbols`, `erly-etf`,
-`erly-erl-ast`)
+Layer: 3 (see xtask layer map; depends on `erly-symbols` and
+`erly-erl-ast`; `erly-etf` reaches transitively through
+`erly-erl-ast` -- this crate has no direct `erly_etf` usage)
 
 ## What this crate is
 
@@ -143,6 +144,7 @@ pub enum BranchKind {
     Try,        // the `of` / `catch` arms
     Fun,        // anonymous `fun`
     NamedFun,
+    Maybe,      // the `else` clauses of a `maybe ... else ... end` expression
 }
 
 pub enum BranchLabel {
