@@ -301,10 +301,14 @@ the dist handshake provides.
 
 - Differential against `erly-erldist-blocking` on every
   encode/decode operation (sibling-equivalence).
-- Property-based tests for round-trip framing.
 - OtpFixture integration tests with the `mise.toml`-pinned
   toolchain.
 - Cancellation-safety tests at each `.await` point.
+
+Note: framing round-trip property tests live at the `erly-erldist`
+sans-io layer (which already carries them). This crate wraps the
+sans-io codec without adding framing logic of its own, so there is
+nothing to cover here that isn't already covered there.
 
 ## Performance budget
 
