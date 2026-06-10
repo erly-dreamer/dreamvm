@@ -119,44 +119,62 @@ pub fn is_reserved_word(s: &str) -> bool {
 
 /// Append `name` to `out` in source-level Erlang form: bare if safe per
 /// [`is_bare_atom_name`], otherwise single-quoted with the standard
-/// escape sequences (`\\`, `\'`, `\n`, `\r`, `\t`, plus `\x{HH}` for
-/// other control characters below 0x20 and the DEL / C1 range
-/// 0x7F..=0x9F).
+/// escape sequences (`\\`, `\'`, `\n`, `\r`, `\t`, plus OTP-compatible
+/// 3-digit octal `\NNN` for other control characters below 0x20 and the
+/// DEL / C1 range 0x7F..=0x9F).
 ///
-/// This is the canonical source-form atom printer for the erly
-/// ecosystem. Callers writing to a non-`String` writer can compose
-/// [`is_bare_atom_name`] with their own escape loop; the body of this
-/// function shows the canonical escape set.
+/// The octal form matches OTP's `io_lib:write_atom` output
+/// (`io_lib.erl:1118-1124`), so erly-emitted atoms round-trip through
+/// `erl_scan` without modification.
+///
+/// This is the canonical source-form atom printer for the erly ecosystem.
+/// Callers writing to a [`std::fmt::Formatter`] or other [`std::fmt::Write`]
+/// implementor can use [`write_atom_name`] directly to avoid an intermediate
+/// `String` allocation.
 pub fn push_atom_name(out: &mut String, name: &str) {
+    // String: fmt::Write is infallible -- the expect is an invariant, not a
+    // user-visible failure path.
+    write_atom_name(out, name).expect("writing to String is infallible");
+}
+
+/// Write `name` to any [`std::fmt::Write`] implementor in source-level Erlang
+/// form: bare if safe per [`is_bare_atom_name`], otherwise single-quoted with
+/// the standard escape sequences. Propagates `fmt::Error` from the writer.
+///
+/// [`push_atom_name`] is the convenience wrapper for `&mut String` callers.
+/// `Mfa::Display` and `Ref::Display` use this function directly to avoid an
+/// intermediate `String` allocation.
+pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt::Result {
     if is_bare_atom_name(name) {
-        out.push_str(name);
-        return;
+        out.write_str(name)?;
+        return Ok(());
     }
-    out.push('\'');
+    out.write_char('\'')?;
     for c in name.chars() {
         match c {
-            '\'' => out.push_str("\\'"),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '\'' => out.write_str("\\'")?,
+            '\\' => out.write_str("\\\\")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
             c if (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) < 0xA0) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\x{{{:x}}}", c as u32);
+                write!(out, "\\{:03o}", c as u32)?;
             }
-            c => out.push(c),
+            c => out.write_char(c)?,
         }
     }
-    out.push('\'');
+    out.write_char('\'')?;
+    Ok(())
 }
 
 /// Parse one atom name from the front of `input`, returning `(atom_name,
 /// remainder)` on success.
 ///
-/// Handles both bare and single-quoted forms as emitted by
-/// [`push_atom_name`]. The escape sequences recognised inside quotes are
-/// the same ones [`push_atom_name`] emits: `\\`, `\'`, `\n`, `\r`, `\t`,
-/// and `\x{HH}`.
+/// Handles both bare and single-quoted forms. The escape sequences
+/// recognised inside quotes are:
+/// - `\\`, `\'`, `\n`, `\r`, `\t`
+/// - `\NNN` -- 3-digit octal (OTP-standard, as emitted by [`push_atom_name`])
+/// - `\x{HH}` -- hex escape (back-compat with erly's prior emitter)
 ///
 /// Returns `None` if `input` is empty or does not start with a valid atom.
 pub fn parse_atom_name(input: &str) -> Option<(String, &str)> {
@@ -197,7 +215,7 @@ fn parse_bare_atom_name(input: &str) -> Option<(String, &str)> {
 
 fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
     // input starts with '\''
-    let mut chars = input[1..].char_indices();
+    let mut chars = input[1..].char_indices().peekable();
     let mut result = String::new();
     loop {
         let (i, c) = chars.next()?;
@@ -216,7 +234,7 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                     'r' => result.push('\r'),
                     't' => result.push('\t'),
                     'x' => {
-                        // Expect '{', hex digits, '}'
+                        // Hex escape: \x{HH...} (back-compat with prior erly emitter).
                         let (_, open) = chars.next()?;
                         if open != '{' {
                             return None;
@@ -233,6 +251,24 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                             hex.push(hc);
                         }
                         let codepoint = u32::from_str_radix(&hex, 16).ok()?;
+                        let ch = char::from_u32(codepoint)?;
+                        result.push(ch);
+                    }
+                    '0'..='7' => {
+                        // Octal escape: \NNN (OTP-standard, up to 3 octal digits).
+                        // First digit is already in `esc`; consume up to 2 more.
+                        let mut octal = String::new();
+                        octal.push(esc);
+                        for _ in 0..2 {
+                            match chars.peek() {
+                                Some(&(_, d)) if ('0'..='7').contains(&d) => {
+                                    chars.next();
+                                    octal.push(d);
+                                }
+                                _ => break,
+                            }
+                        }
+                        let codepoint = u32::from_str_radix(&octal, 8).ok()?;
                         let ch = char::from_u32(codepoint)?;
                         result.push(ch);
                     }
@@ -366,29 +402,65 @@ mod tests {
 
     #[test]
     fn push_atom_escapes_low_control_chars() {
+        // OTP's io_lib:write_atom emits 3-digit octal for control chars.
         let mut s = String::new();
         push_atom_name(&mut s, "a\x01b");
-        assert_eq!(s, "'a\\x{1}b'");
+        assert_eq!(s, "'a\\001b'");
     }
 
     #[test]
     fn push_atom_name_escapes_del() {
-        // OTP's io_lib:write_atom escapes DEL (0x7F) -- it falls outside the
-        // printable guard `C >= $\s, C =< $~` (io_lib.erl:1169). erly renders
-        // it via the canonical `\x{HH}` form rather than OTP's octal `\NNN`;
-        // both round-trip cleanly through erl_scan (erl_scan.erl:464-468).
+        // OTP's io_lib:write_atom escapes DEL (0x7F) as octal \177
+        // (io_lib.erl:1118-1124). erly matches OTP's output.
         let mut s = String::new();
         push_atom_name(&mut s, "a\x7fb");
-        assert_eq!(s, "'a\\x{7f}b'");
+        assert_eq!(s, "'a\\177b'");
     }
 
     #[test]
     fn push_atom_name_escapes_c1_controls() {
         // C1 controls (0x80-0x9F) are non-printable in OTP's io_lib:write_atom
-        // and must be escaped. erly uses `\x{HH}` for them.
+        // and must be escaped as 3-digit octal.
         let mut s = String::new();
         push_atom_name(&mut s, "a\u{80}b\u{9f}c");
-        assert_eq!(s, "'a\\x{80}b\\x{9f}c'");
+        assert_eq!(s, "'a\\200b\\237c'");
+    }
+
+    #[test]
+    fn del_roundtrips_through_push_and_parse() {
+        // Exercises the octal emitter and octal parser together: DEL (0x7F)
+        // must survive a push_atom_name -> parse_atom_name round-trip.
+        // Without the parser octal arm the parse would return wrong chars.
+        let name = "a\x7fb";
+        let mut s = String::new();
+        push_atom_name(&mut s, name);
+        // Emitted form must use OTP-standard octal.
+        assert_eq!(s, "'a\\177b'");
+        let (parsed, rest) = parse_atom_name(&s).expect("parses");
+        assert_eq!(rest, "");
+        assert_eq!(parsed, name);
+    }
+
+    #[test]
+    fn parser_accepts_legacy_hex_escape_form() {
+        // Back-compat: \x{HH} was the prior erly emitter form. The parser
+        // must still accept it so committed fixtures and external callers
+        // using the old form round-trip cleanly.
+        let (parsed, rest) = parse_atom_name("'a\\x{1}b'").expect("parses hex escape");
+        assert_eq!(rest, "");
+        assert_eq!(parsed, "a\x01b");
+    }
+
+    #[test]
+    fn parser_accepts_octal_escape_form() {
+        // Octal form as emitted by push_atom_name (OTP-compatible \NNN).
+        let (parsed, rest) = parse_atom_name("'a\\001b'").expect("parses octal escape");
+        assert_eq!(rest, "");
+        assert_eq!(parsed, "a\x01b");
+
+        let (parsed2, rest2) = parse_atom_name("'a\\177b'").expect("parses DEL as octal");
+        assert_eq!(rest2, "");
+        assert_eq!(parsed2, "a\x7fb");
     }
 
     #[test]
