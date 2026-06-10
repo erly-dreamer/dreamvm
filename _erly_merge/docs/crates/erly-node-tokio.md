@@ -116,6 +116,14 @@ loop.
   register / deregister a local link. Async wrappers.
 - `Node::terminate_local(pid)` -- unregister name + fire EXIT to
   links + DOWN to monitors + unsubscribe mailbox; async wrapper.
+- `Node::exit_self(self_pid, reason)` -- model OTP `erlang:exit/2`
+  self-suicide. A non-trapping pid calling `exit(self(), normal)`
+  terminates anyway (the per-signal `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`
+  flag is set, `bif.c:1748-1763`); a trapping pid still receives
+  `{'EXIT', Self, Reason}` and stays alive (the trap-exit arm runs
+  before the normal-ignore arm). Distinct from `Node::exit`, which
+  preserves the default "`normal` is silently ignored for non-trapping
+  receivers" semantics. Returns `PidNotLocal` for a non-local pid.
 - `NodePeerHandle` -- handle to a connected peer; `send_raw()`,
   `is_connected()`.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,

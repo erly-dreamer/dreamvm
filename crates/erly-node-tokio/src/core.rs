@@ -1130,25 +1130,10 @@ impl NodeCore {
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
             let from = self.process_registry.peek_or_synthetic_pid(&self.name);
-            if self.mailbox_manager.contains(&to) {
-                // Pid has a mailbox slot: apply the full OTP exit-signal rule.
-                self.deliver_inbound_exit(&to, from, reason);
-            } else {
-                // No mailbox slot (erpc-accepted spawn etc.): same OTP rule
-                // for `normal` (ignored), `kill` -> `killed` rewrite, then
-                // propagation only (no slot to kill).
-                let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
-                if !is_normal {
-                    let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
-                    let kill_reason = if is_kill {
-                        Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
-                    } else {
-                        reason
-                    };
-                    self.fire_monitor_down_for_pid(&to, kill_reason.clone());
-                    self.propagate_links_on_death(&to, kill_reason);
-                }
-            }
+            // Substrate `Node::exit` is a plain exit signal -- never sets the
+            // per-signal NORMAL_KILLS flag (only exit/2 self-suicide does,
+            // bif.c:1748-1763).
+            self.dispatch_exit_to_local_pid(&to, from, reason, false);
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             // Outbound Exit2: silently drop if not connected (Mode A).
             if self.peer_senders.contains_key(&node) {
@@ -1163,6 +1148,62 @@ impl NodeCore {
             }
         }
         Ok(())
+    }
+
+    /// Model OTP `erlang:exit/2` self-suicide for a local pid.
+    ///
+    /// Sets the per-signal `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag that OTP
+    /// attaches in `bif.c:1748-1763`'s `exit2_suicide` clause: when a process
+    /// calls `exit(self(), Reason)` while not trapping exits, the signal
+    /// terminates the process even if `Reason` is `normal`. The OTP source
+    /// itself calls this out as "very old and *very strange* behaviour".
+    ///
+    /// A trapping pid still receives `{'EXIT', Self, Reason}` as a mailbox
+    /// message and stays alive -- the flag only applies on the non-trapping
+    /// arm (`erl_proc_sig_queue.c:4758-4763` ignores `normal` ONLY when the
+    /// flag is unset). For exit signals from one process to another, use
+    /// [`NodeCore::exit`].
+    pub(crate) fn exit_self(&mut self, self_pid: Pid, reason: Term) -> Result<(), NodeError> {
+        if !self.is_local_pid(&self_pid) {
+            return Err(NodeError::PidNotLocal { pid: self_pid });
+        }
+        self.dispatch_exit_to_local_pid(&self_pid, self_pid.clone(), reason, true);
+        Ok(())
+    }
+
+    /// Shared dispatch for substrate-originated exit signals targeting a
+    /// local pid (used by `exit` and `exit_self`). Handles both the
+    /// mailbox-present and no-mailbox (erpc-accepted spawn) branches.
+    ///
+    /// `force_kill_on_normal` models the per-signal NORMAL_KILLS flag; only
+    /// `exit_self` sets it.
+    fn dispatch_exit_to_local_pid(
+        &mut self,
+        to: &Pid,
+        from: Pid,
+        reason: Term,
+        force_kill_on_normal: bool,
+    ) {
+        if self.mailbox_manager.contains(to) {
+            // Pid has a mailbox slot: apply the full OTP exit-signal rule.
+            self.deliver_inbound_exit_inner(to, from, reason, force_kill_on_normal);
+        } else {
+            // No mailbox slot (erpc-accepted spawn etc.): same OTP rule
+            // for `normal` (ignored unless NORMAL_KILLS set), `kill` -> `killed`
+            // rewrite, then propagation only (no slot to kill).
+            let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
+            if is_normal && !force_kill_on_normal {
+                return;
+            }
+            let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
+            let kill_reason = if is_kill {
+                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            } else {
+                reason
+            };
+            self.fire_monitor_down_for_pid(to, kill_reason.clone());
+            self.propagate_links_on_death(to, kill_reason);
+        }
     }
 
     /// Deliver an inbound exit signal (from a peer) to a local pid.
@@ -1186,6 +1227,28 @@ impl NodeCore {
     /// Silently drops if `to` is not a subscribed local pid (OTP delivers a
     /// signal to a non-existent process as a no-op).
     pub(crate) fn deliver_inbound_exit(&mut self, to: &Pid, from: Pid, reason: Term) {
+        // Wire-inbound signals never set NORMAL_KILLS (only local exit/2
+        // self-suicide does, bif.c:1748-1763).
+        self.deliver_inbound_exit_inner(to, from, reason, false);
+    }
+
+    /// Inner exit-signal dispatch for a local pid that owns a mailbox slot.
+    ///
+    /// `force_kill_on_normal` models the per-signal
+    /// `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag. It is set ONLY when a process
+    /// exits ITSELF via `exit/2` while not trapping exits
+    /// (`bif.c:1748-1763`'s `exit2_suicide` clause). All other plain exit
+    /// signals (peer Exit2, link-broken, substrate `Node::exit`) leave the
+    /// flag unset, so `normal`-to-non-trapping is ignored on those paths.
+    /// The trap-exit arm is unchanged: a trapping process always traps,
+    /// regardless of the flag.
+    fn deliver_inbound_exit_inner(
+        &mut self,
+        to: &Pid,
+        from: Pid,
+        reason: Term,
+        force_kill_on_normal: bool,
+    ) {
         if !self.is_local_pid(to) || !self.mailbox_manager.contains(to) {
             return;
         }
@@ -1194,7 +1257,9 @@ impl NodeCore {
         let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
         let traps = self.mailbox_manager.trap_exit_for(to);
 
-        // `kill` bypasses trap_exit (erl_proc_sig_queue.c:4740).
+        // `kill` bypasses trap_exit (erl_proc_sig_queue.c:4740). The trap-exit
+        // arm runs BEFORE the normal-ignore arm, so a trapping process always
+        // receives `{'EXIT', From, normal}` regardless of NORMAL_KILLS.
         if traps && !is_kill {
             self.mailbox_manager.enqueue(
                 to,
@@ -1206,9 +1271,9 @@ impl NodeCore {
             return;
         }
 
-        // Non-trapping (or kill): `normal` is ignored (no NORMAL_KILLS flag on
-        // a plain exit signal, erl_proc_sig_queue.c:4758-4762).
-        if is_normal {
+        // Non-trapping (or kill): `normal` is ignored UNLESS NORMAL_KILLS is
+        // set (`erl_proc_sig_queue.c:4758-4763`). Only `exit_self` sets it.
+        if is_normal && !force_kill_on_normal {
             return;
         }
 

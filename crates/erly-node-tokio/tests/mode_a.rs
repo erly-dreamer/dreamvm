@@ -902,6 +902,156 @@ async fn tokio_exit_normal_to_non_trapping_is_ignored() {
     );
 }
 
+/// OTP-rule: `exit_self(SelfPid, normal)` to a NON-trapping pid TERMINATES it.
+///
+/// Models `exit/2` BIF self-suicide: a process calling `exit(self(), normal)`
+/// while not trapping exits sets the per-signal
+/// `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag (`bif.c:1748-1763`'s `exit2_suicide`
+/// clause); the receiver then terminates instead of ignoring
+/// (`erl_proc_sig_queue.c:4758-4763`). The OTP source calls this the "very
+/// old and *very strange* behaviour".
+#[tokio::test]
+async fn tokio_exit_self_normal_to_non_trapping_kills() {
+    use erly_erldist::MonitorTarget;
+    use erly_etf::Term;
+    use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
+
+    let node = Node::new(test_config("erly-exit-self-norm@127.0.0.1")).unwrap();
+
+    let target_pid = node.local_pid().await;
+    let mut target_mb = node
+        .subscribe_with_options(
+            target_pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("subscribe target");
+
+    let (watcher_pid, mut watcher_mb) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: true,
+        })
+        .await;
+
+    node.monitor(watcher_pid.clone(), MonitorTarget::Pid(target_pid.clone()))
+        .await
+        .expect("monitor");
+
+    let normal = Term::Atom(Atom::from_utf8(b"normal").unwrap());
+    node.exit_self(target_pid.clone(), normal.clone())
+        .await
+        .expect("exit_self should not error");
+
+    let ev = target_mb.try_recv().expect("try_recv must not error");
+    assert!(
+        matches!(ev, Some(MailboxEvent::Killed { .. })),
+        "exit_self(Pid, normal) on a non-trapping pid must kill it; got {ev:?}"
+    );
+
+    // Watcher's MonitorDown carries the original `normal` reason (not killed --
+    // the rewrite only applies to `kill`, erl_proc_sig_queue.c:4767-4768).
+    let mon_ev = watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("watcher must receive MonitorDown");
+    match mon_ev {
+        MailboxEvent::MonitorDown { reason, .. } => {
+            assert_eq!(
+                reason, normal,
+                "MonitorDown reason for self-suicide normal must be `normal`; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+}
+
+/// OTP-rule: `exit_self(SelfPid, normal)` to a TRAPPING pid delivers the
+/// exit as `{'EXIT', SelfPid, normal}` and the pid stays alive.
+///
+/// The NORMAL_KILLS flag only applies on the non-trapping arm
+/// (`erl_proc_sig_queue.c:4758-4763`); the trap-exit arm runs first
+/// (`erl_proc_sig_queue.c:4738-4745`).
+#[tokio::test]
+async fn tokio_exit_self_normal_to_trapping_delivers_exit_message() {
+    use erly_etf::Term;
+    use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
+
+    let node = Node::new(test_config("erly-exit-self-trap@127.0.0.1")).unwrap();
+
+    let pid = node.local_pid().await;
+    let mut mb = node
+        .subscribe_with_options(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: true,
+            },
+        )
+        .await
+        .expect("subscribe");
+
+    let normal = Term::Atom(Atom::from_utf8(b"normal").unwrap());
+    node.exit_self(pid.clone(), normal.clone())
+        .await
+        .expect("exit_self should not error");
+
+    let ev = mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("trapping pid must receive the Exit message");
+    match &ev {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(*reason, normal, "Exit reason must be normal");
+            assert_eq!(
+                *from, pid,
+                "self-suicide Exit From must be the self pid itself"
+            );
+        }
+        other => panic!("trapping pid must receive Exit; got {other:?}"),
+    }
+
+    assert!(
+        node.is_process_alive(&pid).await,
+        "trapping pid that received the exit message must remain alive"
+    );
+}
+
+/// Regression pin: the default `Node::exit` (NOT self-suicide) preserves the
+/// standard OTP semantics -- `normal` to a non-trapping pid is silently
+/// ignored. The `exit_self` widening must not leak `force_kill_on_normal`
+/// into the regular `exit` path.
+#[tokio::test]
+async fn tokio_exit_normal_to_non_trapping_still_ignored_after_exit_self_added() {
+    use erly_etf::Term;
+    use erly_node_tokio::{MailboxOptions, MailboxOverflowPolicy};
+
+    let node = Node::new(test_config("erly-exit-default-pin@127.0.0.1")).unwrap();
+
+    let pid = node.local_pid().await;
+    let _mb = node
+        .subscribe_with_options(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("subscribe");
+
+    let normal = Term::Atom(Atom::from_utf8(b"normal").unwrap());
+    node.exit(pid.clone(), normal).await.unwrap();
+
+    assert!(
+        node.is_process_alive(&pid).await,
+        "regular Node::exit(Pid, normal) to non-trapping pid must still be ignored"
+    );
+}
+
 /// OTP-rule: `exit(Pid, kill)` to a TRAPPING pid still kills it
 /// (kill bypasses trap_exit unconditionally; erl_proc_sig_queue.c:4740).
 #[tokio::test]

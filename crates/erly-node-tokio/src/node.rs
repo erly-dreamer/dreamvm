@@ -380,6 +380,26 @@ impl Node {
         self.core.lock().await.exit(to, reason)
     }
 
+    /// Model OTP `erlang:exit/2` self-suicide semantics: a process calling
+    /// `exit(self(), Reason)` while not trapping exits.
+    ///
+    /// Per OTP's "very old and *very strange* behaviour" (`bif.c:1748-1763`),
+    /// this terminates the target even when `Reason` is `normal`. Use this
+    /// only when modeling self-targeted `exit/2` from a Rust-hosted process;
+    /// the regular [`Node::exit`] preserves the standard "normal is silently
+    /// ignored for non-trapping receivers" semantics.
+    ///
+    /// A trapping `self_pid` still receives `{'EXIT', Self, Reason}` as a
+    /// mailbox message and stays alive -- the per-signal NORMAL_KILLS flag
+    /// only applies on the non-trapping arm (`erl_proc_sig_queue.c:4758-4763`).
+    ///
+    /// `self_pid` must be a local pid. Returns [`NodeError::PidNotLocal`]
+    /// otherwise. For exit signals from one process to another, use
+    /// [`Node::exit`].
+    pub async fn exit_self(&self, self_pid: Pid, reason: Term) -> Result<(), NodeError> {
+        self.core.lock().await.exit_self(self_pid, reason)
+    }
+
     /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
     ///
     /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
