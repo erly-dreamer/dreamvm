@@ -111,12 +111,20 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// Build a `FprofTokioClient` from caller-supplied parts.
     ///
-    /// Test-only entry point used to drive the lifecycle through a mock async
-    /// adapter; production code calls [`FprofTokioClient::connect`].
-    /// The gleader bootstrap is intentionally skipped here; tests supply a
-    /// pre-configured [`Rpc`] (typically via `mock_rpc()` from
-    /// `erly-otp-harness`).
-    #[doc(hidden)]
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses [`FprofTokioClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple -- chain several client constructors on a single
+    /// connection without re-running EPMD lookup + dist handshake.
+    /// Also the entry point tests use to drive the lifecycle through
+    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    ///
+    /// The gleader bootstrap performed by [`FprofTokioClient::connect`]
+    /// is intentionally skipped here: ADR-0024 callers chaining multiple
+    /// BIF-family clients on a single adapter handle bootstrap once at
+    /// connect time; tests supply a pre-configured [`Rpc`] (typically via
+    /// `mock_rpc()` from `erly-otp-harness`).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let inner = AsyncClient::spawn(adapter, rpc);
         let mut client = Self(inner, peer_info);

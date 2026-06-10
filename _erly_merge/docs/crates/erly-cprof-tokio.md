@@ -61,8 +61,12 @@ impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
-    /// Test-only entry point; production code calls `connect`.
-    /// `#[doc(hidden)]`.
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses `connect` when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple. Also the entry
+    /// point tests use to drive the lifecycle through a recording
+    /// `MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Per-client RPC timeout (default 5 s). Applies to every BIF method.

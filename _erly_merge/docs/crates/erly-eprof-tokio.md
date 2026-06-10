@@ -73,8 +73,13 @@ impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
-    // Test-only entry point; #[doc(hidden)].
-    // Gleader bootstrap intentionally skipped.
+    // ADR-0024 constructor for sharing an existing adapter across
+    // multiple BIF families or wiring a non-default transport (TLS,
+    // bespoke). Bypasses connect when the consumer already holds an
+    // authenticated (adapter, rpc, peer_info) triple. Also the entry
+    // point tests use to drive the lifecycle through a recording
+    // MockAsyncAdapter. Gleader bootstrap intentionally skipped --
+    // ADR-0024 callers handle bootstrap once at connect time.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Per-client RPC timeout (default 5s). stop_profiling, analyze, and
