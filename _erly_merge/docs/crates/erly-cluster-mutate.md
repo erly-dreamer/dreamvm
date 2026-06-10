@@ -123,7 +123,10 @@ documented):
 - `MinBinVheapSize(u64)` -- `min_bin_vheap_size`
 - `MaxHeapSize(MaxHeapSize)` -- the structured map form
 - `MessageQueueData(MessageQueueData)` -- `off_heap | on_heap`
-- `SaveCalls(u32)` -- `0..10000`; self-target form only
+- `SaveCalls(u32)` -- `0..=10000` (`erlang.erl:8262`,`:8336`);
+  self-target form only. Construct via
+  `ProcessFlag::try_save_calls(n)` to validate the range locally;
+  the bare variant remains constructible without validation.
 - `Sensitive(bool)` -- `sensitive`
 - `FullsweepAfter(u32)` -- `fullsweep_after`
 - `AsyncDist(bool)` -- `async_dist`

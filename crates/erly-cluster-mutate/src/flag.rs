@@ -19,13 +19,76 @@
 //!
 //! The `ErrorHandler(Atom)` variant is deferred (cascade risk; see scope doc).
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
 use crate::parsers::{expect_atom, expect_bool, expect_nonneg_integer, is_badrpc};
 use crate::{DistMessage, ReplyParser};
+
+// ---------------------------------------------------------------------------
+// Integer encoding helpers
+// ---------------------------------------------------------------------------
+
+/// Encode a non-negative `u64` as an ETF `Term::Integer` when it fits in
+/// `i32`, otherwise as a `Term::BigInt`.
+///
+/// The previous code used `n.try_into().unwrap_or(i32::MAX)` which
+/// silently truncated values above `i32::MAX` -- a non-negative integer
+/// flag value (`min_heap_size`, `min_bin_vheap_size`,
+/// `fullsweep_after`, `max_heap_size`'s `size`) larger than 2^31-1
+/// would arrive at OTP as `i32::MAX` rather than the requested value,
+/// changing behaviour silently. Per OTP's wire format, non-negative
+/// values outside `i32` range use `LARGE_BIG_EXT` (encoded here via
+/// `Term::BigInt` with little-endian base-256 digits).
+fn nonneg_u64_to_term(n: u64) -> Term {
+    if let Ok(small) = i32::try_from(n) {
+        Term::Integer(small)
+    } else {
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: u64_to_le_digits(n),
+        })
+    }
+}
+
+/// Encode a `u64` as little-endian base-256 digits with no trailing zero
+/// byte. Used to build `Term::BigInt`.
+fn u64_to_le_digits(n: u64) -> Vec<u8> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut digits = Vec::with_capacity(8);
+    let mut v = n;
+    while v != 0 {
+        digits.push((v & 0xFF) as u8);
+        v >>= 8;
+    }
+    digits
+}
+
+/// Maximum value documented for `process_flag(save_calls, N)`: 0..10000
+/// per `erlang.erl:8262`, `:8336`.
+const SAVE_CALLS_MAX: u32 = 10_000;
+
+/// Error returned by validating constructors when a value falls outside
+/// the OTP-documented range for a flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagOptionsError {
+    /// The flag name (e.g. `"save_calls"`).
+    pub flag: &'static str,
+    /// A short description of the violated constraint.
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for FlagOptionsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid {} value: {}", self.flag, self.reason)
+    }
+}
+
+impl std::error::Error for FlagOptionsError {}
 
 // ---------------------------------------------------------------------------
 // PriorityLevel
@@ -128,13 +191,13 @@ impl MaxHeapSizeOpts {
             && self.error_logger.is_none()
             && self.include_shared_binaries.is_none()
         {
-            return Term::Integer(self.size.try_into().unwrap_or(i32::MAX));
+            return nonneg_u64_to_term(self.size);
         }
         // Otherwise encode as a map.
         let mut pairs: Vec<(Term, Term)> = Vec::new();
         pairs.push((
             Term::Atom(Atom::known("size")),
-            Term::Integer(self.size.try_into().unwrap_or(i32::MAX)),
+            nonneg_u64_to_term(self.size),
         ));
         if let Some(k) = self.kill {
             pairs.push((
@@ -218,15 +281,42 @@ impl ProcessFlag {
         match self {
             Self::TrapExit(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
             Self::Priority(p) => Term::Atom(Atom::known(p.as_atom_str())),
-            Self::MinHeapSize(n) => Term::Integer((*n).try_into().unwrap_or(i32::MAX)),
-            Self::MinBinVheapSize(n) => Term::Integer((*n).try_into().unwrap_or(i32::MAX)),
+            Self::MinHeapSize(n) => nonneg_u64_to_term(*n),
+            Self::MinBinVheapSize(n) => nonneg_u64_to_term(*n),
             Self::MaxHeapSize(opts) => opts.to_term(),
             Self::MessageQueueData(mqd) => Term::Atom(Atom::known(mqd.as_atom_str())),
+            // save_calls is documented 0..10000 (erlang.erl:8262); the
+            // raw `SaveCalls(u32)` variant is constructible without
+            // validation (pre-1.0 freedom; pair with `try_save_calls`
+            // for validated construction). The encoder always fits in
+            // i32 for the documented range.
             Self::SaveCalls(n) => Term::Integer(*n as i32),
             Self::Sensitive(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
-            Self::FullsweepAfter(n) => Term::Integer(*n as i32),
+            // fullsweep_after is non_neg_integer per erlang.erl:8327
+            // (no documented upper bound); fall back to bignum if it
+            // overflows i32 rather than wrap silently.
+            Self::FullsweepAfter(n) => nonneg_u64_to_term(u64::from(*n)),
             Self::AsyncDist(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
         }
+    }
+
+    /// Construct a `ProcessFlag::SaveCalls(n)` after validating that `n`
+    /// is in the OTP-documented `0..=10000` range (`erlang.erl:8262`,
+    /// `:8336`).
+    ///
+    /// The raw `ProcessFlag::SaveCalls(u32)` variant remains constructible
+    /// without validation -- pre-1.0 we leave the door open for direct
+    /// construction -- but this is the recommended entry point. Out-of-
+    /// range values would otherwise produce a `BadRpc` at runtime when
+    /// OTP rejects them.
+    pub fn try_save_calls(n: u32) -> Result<Self, FlagOptionsError> {
+        if n > SAVE_CALLS_MAX {
+            return Err(FlagOptionsError {
+                flag: "save_calls",
+                reason: "n must be in 0..=10000 (erlang.erl:8262)",
+            });
+        }
+        Ok(Self::SaveCalls(n))
     }
 }
 
@@ -395,7 +485,14 @@ fn parse_set_flag_reply(
         }
         "save_calls" => {
             let n = expect_nonneg_integer(&t, call)?;
-            Ok(ProcessFlag::SaveCalls(n as u32))
+            // OTP-documented range is 0..=10000 so this conversion never
+            // truncates for valid replies; an out-of-range value here
+            // signals a malformed reply rather than silent truncation.
+            let n = u32::try_from(n).map_err(|_| ReplyParseError::UnexpectedShape {
+                context: call,
+                got: erly_etf::describe_term(&t),
+            })?;
+            Ok(ProcessFlag::SaveCalls(n))
         }
         "sensitive" => {
             let b = expect_bool(&t, call)?;
@@ -403,7 +500,14 @@ fn parse_set_flag_reply(
         }
         "fullsweep_after" => {
             let n = expect_nonneg_integer(&t, call)?;
-            Ok(ProcessFlag::FullsweepAfter(n as u32))
+            // OTP allows non_neg_integer (erlang.erl:8327) so the reply
+            // could exceed u32::MAX in principle; surface as malformed
+            // reply rather than wrap.
+            let n = u32::try_from(n).map_err(|_| ReplyParseError::UnexpectedShape {
+                context: call,
+                got: erly_etf::describe_term(&t),
+            })?;
+            Ok(ProcessFlag::FullsweepAfter(n))
         }
         "async_dist" => {
             let b = expect_bool(&t, call)?;
@@ -449,12 +553,19 @@ pub fn set_flag(
 /// Build a request for `erlang:process_flag/3` (Pid, save_calls, N).
 ///
 /// Sets the `save_calls` flag on `pid` and returns the old value as `u32`.
-/// This is the only `/3` form; `erlang.erl:5517-5521`.
+/// This is the only `/3` form; `erlang.erl:5517-5521`. Validates `n` is in
+/// the OTP-documented `0..=10000` range (`erlang.erl:8262`, `:8336`) to
+/// fail loud locally rather than as a remote `BadRpc`.
 pub fn set_save_calls(
     rpc: &mut Rpc,
     pid: Pid,
     n: u32,
 ) -> Result<(PendingId, DistMessage, ReplyParser<u32>), MutateError> {
+    if n > SAVE_CALLS_MAX {
+        return Err(MutateError::InvalidArgument {
+            reason: "save_calls n must be in 0..=10000 (erlang.erl:8262)",
+        });
+    }
     let (id, msg) = rpc.call(
         Atom::known("erlang"),
         Atom::known("process_flag"),
@@ -472,7 +583,10 @@ pub fn set_save_calls(
             });
         }
         let n = expect_nonneg_integer(&t, "erlang:process_flag/3")?;
-        Ok(n as u32)
+        u32::try_from(n).map_err(|_| ReplyParseError::UnexpectedShape {
+            context: "erlang:process_flag/3",
+            got: erly_etf::describe_term(&t),
+        })
     });
     Ok((id, msg, parser))
 }
@@ -754,5 +868,141 @@ mod tests {
             matches!(err, ReplyParseError::UnexpectedShape { .. }),
             "got: {err:?}"
         );
+    }
+
+    // --- Encoding: bignum fallback and range validation ---
+
+    /// Pull `(sign, digits)` out of a `Term::BigInt`, or fail loud with the
+    /// actual variant for diagnostic clarity.
+    fn assert_bigint(t: &Term) -> (Sign, &Vec<u8>) {
+        match t {
+            Term::BigInt(bi) => (bi.sign, &bi.digits),
+            other => panic!("expected Term::BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn min_heap_size_above_i32_encodes_as_bignum() {
+        // A u64 above i32::MAX must not silently truncate to i32::MAX
+        // (the previous behaviour). It encodes as Term::BigInt.
+        let n: u64 = (i32::MAX as u64) + 1;
+        let flag = ProcessFlag::MinHeapSize(n);
+        let t = flag.value_term();
+        let (sign, digits) = assert_bigint(&t);
+        assert_eq!(sign, Sign::Positive);
+        // Reconstruct: digits are little-endian base-256.
+        let mut acc: u64 = 0;
+        for (i, b) in digits.iter().enumerate() {
+            acc |= u64::from(*b) << (i * 8);
+        }
+        assert_eq!(acc, n);
+    }
+
+    #[test]
+    fn min_bin_vheap_size_above_i32_encodes_as_bignum() {
+        let n: u64 = u64::from(u32::MAX);
+        let flag = ProcessFlag::MinBinVheapSize(n);
+        match flag.value_term() {
+            Term::BigInt(_) => {}
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fullsweep_after_above_i32_encodes_as_bignum() {
+        // u32::MAX > i32::MAX so this must fall back to BigInt rather
+        // than wrap to a negative i32 (previous `as i32` cast).
+        let flag = ProcessFlag::FullsweepAfter(u32::MAX);
+        match flag.value_term() {
+            Term::BigInt(_) => {}
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_heap_size_above_i32_encodes_as_bignum_integer_form() {
+        // No structured opts -> integer form. Size above i32::MAX must
+        // still arrive at OTP intact.
+        let flag = ProcessFlag::MaxHeapSize(MaxHeapSizeOpts {
+            size: (i32::MAX as u64) + 100,
+            kill: None,
+            error_logger: None,
+            include_shared_binaries: None,
+        });
+        match flag.value_term() {
+            Term::BigInt(_) => {}
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_heap_size_above_i32_encodes_as_bignum_in_map_form() {
+        let flag = ProcessFlag::MaxHeapSize(MaxHeapSizeOpts {
+            size: (i32::MAX as u64) + 100,
+            kill: Some(true),
+            error_logger: None,
+            include_shared_binaries: None,
+        });
+        match flag.value_term() {
+            Term::Map(pairs) => {
+                let (_k, v) = pairs
+                    .iter()
+                    .find(|(k, _)| matches!(k, Term::Atom(a) if a.as_str() == "size"))
+                    .expect("size key present");
+                assert!(
+                    matches!(v, Term::BigInt(_)),
+                    "size value should be BigInt, got {v:?}"
+                );
+            }
+            other => panic!("expected map, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn try_save_calls_within_range_ok() {
+        assert!(matches!(
+            ProcessFlag::try_save_calls(0),
+            Ok(ProcessFlag::SaveCalls(0))
+        ));
+        assert!(matches!(
+            ProcessFlag::try_save_calls(SAVE_CALLS_MAX),
+            Ok(ProcessFlag::SaveCalls(SAVE_CALLS_MAX))
+        ));
+    }
+
+    #[test]
+    fn try_save_calls_above_max_errors() {
+        let err = ProcessFlag::try_save_calls(SAVE_CALLS_MAX + 1).unwrap_err();
+        assert_eq!(err.flag, "save_calls");
+    }
+
+    #[test]
+    fn set_save_calls_above_max_returns_invalid_argument() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let err = set_save_calls(&mut rpc, pid, SAVE_CALLS_MAX + 1).unwrap_err();
+        assert!(
+            matches!(err, MutateError::InvalidArgument { .. }),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn nonneg_u64_to_term_below_i32_uses_small_int() {
+        assert!(matches!(nonneg_u64_to_term(0), Term::Integer(0)));
+        assert!(matches!(
+            nonneg_u64_to_term(i32::MAX as u64),
+            Term::Integer(i) if i == i32::MAX
+        ));
+    }
+
+    #[test]
+    fn u64_to_le_digits_round_trip() {
+        // Spot-check the digit layout for a representative big value.
+        let n: u64 = 0x0102_0304_0506_0708;
+        let digits = u64_to_le_digits(n);
+        assert_eq!(digits, vec![0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        // Zero -> empty digits (canonical form).
+        assert!(u64_to_le_digits(0).is_empty());
     }
 }
