@@ -526,13 +526,13 @@ fn nodename_multibyte_both_parts_roundtrip() {
 // Ref all-zero ids tests
 // ---------------------------------------------------------------------------
 
-/// A single all-zero id word is valid and the ids() accessor returns &[0].
-/// Exercises the `map_or(1, ...)` fallback in the trailing-zero strip logic.
+/// A single all-zero id word is valid. `Ref::new` stores `len=1` and
+/// `ids=[0,0,0,0,0]`; `ids()` returns `&[0]` verbatim. No stripping
+/// or fallback logic involved -- `len` is the stored input length.
 #[test]
 fn ref_all_zero_single() {
     let node = Atom::known("nonode@nohost");
     let r = Ref::new(node.clone(), 1, &[0]).expect("single zero id must be valid");
-    // All-zero single word: sig_len = 1 (the map_or(1, ...) path).
     assert_eq!(r.ids(), &[0u32]);
     assert_eq!(r.node(), &node);
     assert_eq!(r.creation(), 1);

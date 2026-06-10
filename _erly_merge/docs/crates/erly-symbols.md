@@ -248,8 +248,11 @@ implemented or classified as out-of-domain above.
   (`Ref::ids` length `1..=5`), typed errors via `ConstructionError`.
   `Pid::new` and `Port::new` return `Self` (total; ADR 0012 relaxed
   the creation==0 rejection). `Ref::new` still returns `Result`
-  because `ids` length can fail. `Ref` normalises trailing zeros in
-  the `ids` input so equality and hashing are correct by construction.
+  because `ids` length can fail. `Ref` preserves the input `ids`
+  length exactly; trailing zero words are NOT stripped. Equality and
+  hashing compare only `ids[..len]` (the significant prefix) via
+  manual `PartialEq` and `Hash` impls -- two refs with the same
+  prefix but different lengths are NOT equal.
   Manual `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref`
   operate on the significant slice rather than the full fixed array.
 - Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
@@ -286,8 +289,10 @@ implemented or classified as out-of-domain above.
 - `NodeName` multi-byte (non-ASCII) parsing verified by unit tests: latin-
   extended name part, CJK host, and both-parts-multibyte roundtrip. Confirms
   byte-position tracking is correct across variable-width UTF-8 sequences.
-- `Ref` all-zero `ids` path covered by unit tests: `&[0]` and `&[0, 0, 0]`
-  both normalize to `ids() == &[0]` via the `map_or(1, ...)` fallback.
+- `Ref` all-zero `ids` path covered by unit tests: `Ref::new(node, 1, &[0])`
+  stores `len=1, ids=[0,0,0,0,0]` and `ids()` returns `&[0]` verbatim.
+  A 3-element all-zero slice similarly returns `&[0, 0, 0]`. The two refs
+  are not equal (different `len`). No fallback logic involved.
 - `Pid::Display` documented honestly as a erly-specific debug-friendly
   format (not OTP shell output). `NodeName::parse` permissive-validation
   rationale documented in the struct-level doc comment.
