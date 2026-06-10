@@ -4,6 +4,10 @@ defmodule ErlyElixirDbgiSample do
   # Module attributes (persisted)
   @vsn "1.0.0"
 
+  # @after_verify registration exercises the after_verify ModuleMap key.
+  # The handler is invoked with the module atom after verification.
+  @after_verify {__MODULE__, :__verify__}
+
   # A struct definition
   @enforce_keys [:name]
   defstruct name: nil, value: 0, optional: nil
@@ -30,6 +34,10 @@ defmodule ErlyElixirDbgiSample do
   @spec private_helper(term()) :: boolean()
   defp private_helper(_term), do: true
 
+  # @deprecated annotation exercises the deprecated ModuleMap key.
+  @deprecated "use add/2 instead"
+  def legacy_add(a, b), do: a + b
+
   # Macro definitions
   defmacro my_macro(x) do
     quote do
@@ -55,4 +63,7 @@ defmodule ErlyElixirDbgiSample do
   def public_fn do
     :ok
   end
+
+  # The @after_verify hook target. Receives the module atom.
+  def __verify__(_module), do: :ok
 end

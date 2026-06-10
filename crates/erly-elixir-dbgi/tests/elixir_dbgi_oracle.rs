@@ -14,6 +14,7 @@ use std::path::Path;
 
 use erly_beam_format::{DebugInfo, ParsedBeam};
 use erly_elixir_dbgi::{DefinitionKind, ElixirDbgi, TypeVisibility, parse_module};
+use erly_etf::Term;
 
 const ORACLE_TOML: &str = include_str!("fixtures/elixir_dbgi_oracle.toml");
 
@@ -110,15 +111,89 @@ fn fingerprint(dbgi: &ElixirDbgi) -> String {
         .collect();
     callbacks.sort();
 
+    let defines_behaviour = format!("defines_behaviour:{}", dbgi.defines_behaviour);
+
+    let anno = format!("anno:{}", describe_anno(&dbgi.anno));
+
+    let file = format!("file:{}", path_basename(dbgi.file.as_deref()));
+    let relative_file = format!(
+        "relative_file:{}",
+        path_basename(dbgi.relative_file.as_deref())
+    );
+
+    let mut deprecated: Vec<String> = dbgi
+        .deprecated
+        .iter()
+        .map(|d| format!("{}/{}", d.name.as_str(), d.arity))
+        .collect();
+    deprecated.sort();
+
+    let impls_count = format!("impls:{}", dbgi.impls.len());
+
+    let mut after_verify: Vec<String> = dbgi
+        .after_verify
+        .iter()
+        .map(|av| format!("{}:{}", av.module.as_str(), av.function.as_str()))
+        .collect();
+    after_verify.sort();
+
+    let mut unreachable: Vec<String> = dbgi
+        .unreachable
+        .iter()
+        .map(|u| format!("{}/{}", u.name.as_str(), u.arity))
+        .collect();
+    unreachable.sort();
+
     format!(
         "{module}|defs:[{defs}]|attrs:[{attrs}]|struct:[{struct_fields}]enforce:[{enforce_keys}]|\
-         specs:[{specs}]|types:[{types}]|callbacks:[{callbacks}]",
+         specs:[{specs}]|types:[{types}]|callbacks:[{callbacks}]|{defines_behaviour}|{anno}|\
+         {file}|{relative_file}|deprecated:[{deprecated}]|{impls_count}|\
+         after_verify:[{after_verify}]|unreachable:[{unreachable}]",
         defs = defs.join(","),
         attrs = attrs.join(","),
         specs = specs.join(","),
         types = types.join(","),
         callbacks = callbacks.join(","),
+        deprecated = deprecated.join(","),
+        after_verify = after_verify.join(","),
+        unreachable = unreachable.join(","),
     )
+}
+
+/// Render an `erl_anno` annotation, matching the Elixir probe's
+/// `describe_anno/1`. The compiler emits `?ann(Meta) = erl_anno:new(Loc)`;
+/// `Loc` is either a line integer or a `{line, column}` 2-tuple in OTP 27+.
+/// The probe runs `:erl_anno.line/1` to flatten both shapes to the line
+/// integer; we mirror that here.
+fn describe_anno(anno: &Term) -> String {
+    match anno {
+        Term::Nil => "none".to_owned(),
+        Term::SmallInteger(n) => format!("line:{n}"),
+        Term::Integer(n) => format!("line:{n}"),
+        // `{line, column}` shape -- take the first element if it is an
+        // integer (mirrors `:erl_anno.line/1`).
+        Term::Tuple(elems) if elems.len() == 2 => match &elems[0] {
+            Term::SmallInteger(n) => format!("line:{n}"),
+            Term::Integer(n) => format!("line:{n}"),
+            _ => "complex".to_owned(),
+        },
+        // Richer shapes (keyword-list annotations) fall back to `complex`;
+        // the probe likewise reports `complex` when `:erl_anno.line/1` does
+        // not return an integer.
+        _ => "complex".to_owned(),
+    }
+}
+
+/// Return the basename of a path (the segment after the last `/`).
+///
+/// Mirrors the Elixir probe's `Path.basename/1`. We strip the directory
+/// prefix so the fingerprint stays stable across the tempdir paths that
+/// the oracle generator compiles fixtures into.
+fn path_basename(path: Option<&str>) -> String {
+    match path {
+        None | Some("") => String::new(),
+        Some(p) => p.rsplit('/').next().unwrap_or(p).to_owned(),
+    }
 }
 
 fn parse_beam_file(path: &Path) -> ElixirDbgi {
