@@ -574,7 +574,10 @@ fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceClientError> {
         });
     }
     match reply {
-        Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
+        // OTP returns a non-negative count. SmallInteger is u8, so
+        // always non-negative. Integer is i32; guard against negatives.
+        Term::SmallInteger(_) => Ok(()),
+        Term::Integer(n) if *n >= 0 => Ok(()),
         Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
             Err(TraceClientError::RemoteRefused {
                 call: "erlang:trace_pattern",
@@ -606,27 +609,34 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClien
             })
         }
         Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            // The second element must be a list (possibly empty/Nil).
             // Walk the match list: a {matched, Node, 0, Else} 4-tuple signals a
             // per-node failure from dbg:do_tp_on_nodes (dbg.erl lines 656-665).
             // The 3-tuple {matched, Node, N} is the success shape.
-            if let Term::List {
-                elements: items, ..
-            } = &elements[1]
-            {
-                for item in items {
-                    if let Term::Tuple(t) = item
-                        && t.len() == 4
-                        && atom_eq(&t[0], "matched")
-                    {
-                        return Err(TraceClientError::TracePatternRefused {
-                            call: label,
-                            node: Box::new(t[1].clone()),
-                            rpc_error: Box::new(t[3].clone()),
-                        });
+            match &elements[1] {
+                Term::Nil => Ok(()),
+                Term::List {
+                    elements: items, ..
+                } => {
+                    for item in items {
+                        if let Term::Tuple(t) = item
+                            && t.len() == 4
+                            && atom_eq(&t[0], "matched")
+                        {
+                            return Err(TraceClientError::TracePatternRefused {
+                                call: label,
+                                node: Box::new(t[1].clone()),
+                                rpc_error: Box::new(t[3].clone()),
+                            });
+                        }
                     }
+                    Ok(())
                 }
+                other => Err(TraceClientError::UnexpectedReply {
+                    call: label,
+                    term: Box::new(other.clone()),
+                }),
             }
-            Ok(())
         }
         _ => Err(TraceClientError::UnexpectedReply {
             call: label,
@@ -899,5 +909,33 @@ mod tests {
         let reply = Term::Atom(Atom::known("nope"));
         let err = parse_listen_port_reply(&reply).unwrap_err();
         assert!(matches!(err, TraceClientError::UnexpectedReply { .. }));
+    }
+
+    #[test]
+    fn check_setup_reply_non_list_second_element_is_unexpected() {
+        // {ok, not_a_list} -- second element must be a list or Nil.
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Atom(Atom::known("not_a_list")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply { call: "dbg:tp", .. }
+        ));
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_rejects_negative_integer() {
+        // erlang:trace_pattern/3 returns a non-negative count;
+        // a negative Integer is malformed / unexpected.
+        let err = check_trace_pattern_reply(&Term::Integer(-1)).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
     }
 }

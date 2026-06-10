@@ -3,7 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
-`erly-trace-events`, `erly-rpc`, `erly-tracer-client`,
+`erly-trace-events`, `erly-rpc`, `erly-rpc-blocking`,
+`erly-erldist`, `erly-tracer-client`,
 `erly-erldist-blocking`)
 Peer-OTP: 26.0+ (legacy `dbg` API; default range per
 `docs/stewardship/peer-otp-range.md`)
@@ -266,6 +267,16 @@ pub enum Pattern {
     /// `dbg:tp(M, '_', '_', ...)`-style wildcard on functions.
     ModuleWildcard {
         module: Atom,
+        action: PatternAction,
+        scope: PatternScope,
+    },
+    /// `dbg:tp(M, F, '_', Action)` / `dbg:tpl(M, F, '_', Action)` --
+    /// wildcard over all arities of a named function. Fills the gap
+    /// between `Mfa` (concrete arity) and `ModuleWildcard` (function
+    /// and arity both `'_'`).
+    FunctionWildcard {
+        module: Atom,
+        function: Atom,
         action: PatternAction,
         scope: PatternScope,
     },
@@ -685,14 +696,16 @@ disambiguation).
   `TraceClientError` defined.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`,
   with explicit edges to `erly-rpc` (4),
+  `erly-rpc-blocking` (5), `erly-erldist` (4),
   `erly-erldist-blocking` (5), `erly-tracer-client` (4),
   `erly-trace-events` (3), `erly-symbols` (1),
-  `erly-etf` (2). Same-layer edge to
-  `erly-erldist-blocking` per ADR 0009. The cookie value
-  flows through `connect()`'s `cookie: &str` parameter
-  (matching `erly-erldist-blocking::connect`); no direct
-  dep on `erly-cookie` -- consumers that read cookies
-  from disk wire `erly-cookie` themselves.
+  `erly-etf` (2). Same-layer edges to
+  `erly-rpc-blocking` and `erly-erldist-blocking` per
+  ADR 0009. The cookie value flows through `connect()`'s
+  `cookie: &str` parameter (matching
+  `erly-erldist-blocking::connect`); no direct dep on
+  `erly-cookie` -- consumers that read cookies from disk
+  wire `erly-cookie` themselves.
 - Unit tests:
   - Recipe -> `dbg:tp` / `dbg:p` argument encoding (golden
     ETF blobs covering each `PatternAction` variant, each
@@ -835,11 +848,11 @@ opportunity, but per the trust model that is out of scope.
 I/O-allowed (Layer 5): owns a `DistConnection` and a
 `TracerClient`, both blocking-I/O. Std-only plus
 `erly-symbols`, `erly-etf`, `erly-trace-events`,
-`erly-rpc`, `erly-erldist-blocking`,
-`erly-tracer-client`, and `thiserror`. No tokio, no
-async-std, no salsa, no logging. `Send` (the underlying
-adapters are `Send`); not `Sync` (one consumer per
-session, by design).
+`erly-rpc`, `erly-rpc-blocking`, `erly-erldist`,
+`erly-erldist-blocking`, `erly-tracer-client`, and
+`thiserror`. No tokio, no async-std, no salsa, no
+logging. `Send` (the underlying adapters are `Send`);
+not `Sync` (one consumer per session, by design).
 
 ## Open questions
 

@@ -578,11 +578,11 @@ pub(crate) fn list_or_nil(elements: Vec<Term>) -> Term {
     }
 }
 
-/// Pick the smallest ETF integer encoding that fits `n`.
+/// Encode a pattern arity as a `SmallInteger`.
+///
+/// The caller (`encode_pattern`) validates `arity <= 255` before
+/// calling this, so the input is always in `0..=255`.
 fn integer_term(n: u32) -> Term {
-    if n <= 255 {
-        Term::SmallInteger(n as u8)
-    } else {
-        Term::Integer(n as i32)
-    }
+    debug_assert!(n <= 255, "integer_term: caller must validate 0..=255");
+    Term::SmallInteger(n as u8)
 }
