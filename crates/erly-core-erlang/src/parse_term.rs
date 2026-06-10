@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, CoreErlangError>;
 /// The input must be a tuple `{c_module, Anno, Name, Exports, Attrs, Defs}`
 /// as produced by `compile:forms(Forms, [to_core, binary])` and then
 /// encoded via `term_to_binary/1`.
-pub fn from_term(term: &Term) -> Result<Module> {
+pub(crate) fn from_term(term: &Term) -> Result<Module> {
     let tuple = as_tuple(term).ok_or(CoreErlangError::NotCoreModule)?;
 
     // c_module encodes as a 6-tuple: {c_module, Anno, Name, Exports, Attrs, Defs}
@@ -212,7 +212,7 @@ fn decode_defs(term: &Term) -> Result<Vec<(FunctionName, Cerl)>> {
 ///
 /// Every cerl record encodes as `{Tag, Anno, Field1, ...}` where `Tag` is
 /// the record-name atom and fields appear in the HRL definition order.
-pub fn decode_cerl(term: &Term) -> Result<Cerl> {
+pub(crate) fn decode_cerl(term: &Term) -> Result<Cerl> {
     let tuple = as_tuple(term).ok_or_else(|| CoreErlangError::BadShape {
         node: "cerl",
         detail: "expected a tuple".to_string(),

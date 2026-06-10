@@ -716,6 +716,218 @@ fn atom_quoting_unnamed_control_octal() {
 }
 
 // ---------------------------------------------------------------------------
+// Render branch coverage (audit drift fix)
+// ---------------------------------------------------------------------------
+
+/// format_module annotation wrapper: a Module with a non-empty anno field must
+/// produce the `( module ... -| [...] )` wrapper rather than the bare inner form.
+#[test]
+fn render_format_module_anno_wrapper() {
+    use erly_core_erlang::Module;
+    use erly_symbols::Atom;
+
+    let module = Module {
+        anno: vec![atom_term("generated")],
+        name: Atom::known("mymod"),
+        exports: vec![],
+        attrs: vec![],
+        defs: vec![],
+    };
+    let output = render(&module);
+    // Wrapped form must start with `(` and contain the annotation separator.
+    assert!(
+        output.starts_with("( "),
+        "annotated module must start with '( '; got: {output}"
+    );
+    assert!(
+        output.contains("-| "),
+        "annotated module must contain '-| '; got: {output}"
+    );
+    assert!(
+        output.contains("generated"),
+        "anno atom must appear after '-| '; got: {output}"
+    );
+}
+
+/// format_record_id fallback: a CRecord whose id is a c_literal carrying a
+/// Tuple whose elements are not both atoms (e.g., {atom, integer}) must fall
+/// through to the `format_cerl(id, ...)` fallback path, producing some output.
+#[test]
+fn render_format_record_id_fallback() {
+    use erly_core_erlang::{CFun, CLiteral, CRecord, FunctionName, Module};
+    use erly_symbols::Atom;
+
+    // id = c_literal({some_tag, 99}) -- Tuple(Atom, Integer).
+    // Does NOT match {Atom, Atom} (two-atom cross-module shape), Nil, or bare Atom.
+    let id_val = Term::Tuple(vec![atom_term("some_tag"), Term::Integer(99)]);
+    let id_cerl = erly_core_erlang::Cerl::Literal(CLiteral {
+        anno: vec![],
+        val: id_val,
+    });
+    let node = erly_core_erlang::Cerl::Record(CRecord {
+        anno: vec![],
+        arg: Box::new(erly_core_erlang::Cerl::Literal(CLiteral {
+            anno: vec![],
+            val: atom_term("ok"),
+        })),
+        id: Box::new(id_cerl),
+        es: vec![],
+    });
+    // Build the module directly using public types.
+    let def_body = erly_core_erlang::Cerl::Fun(CFun {
+        anno: vec![],
+        vars: vec![],
+        body: Box::new(node),
+    });
+    let module = Module {
+        anno: vec![],
+        name: Atom::known("m"),
+        exports: vec![],
+        attrs: vec![],
+        defs: vec![(
+            FunctionName {
+                name: Atom::known("f"),
+                arity: 0,
+            },
+            def_body,
+        )],
+    };
+    let output = render(&module);
+    // The fallback renders the id via format_cerl, so some output is produced.
+    assert!(
+        !output.is_empty(),
+        "record with non-standard id must render non-empty"
+    );
+    // The fallback path produces the id via format_cerl; it will contain
+    // some_tag (as a literal atom inside the tuple literal).
+    assert!(
+        output.contains("some_tag"),
+        "fallback record id rendering must contain the id atom; got: {output}"
+    );
+}
+
+/// format_anno_item tuple rendering: a module with a Tuple annotation item
+/// that is NOT `{file, _}` renders it as `{key,val}`.
+/// A module with a `{file, atom}` annotation item renders it as `{'file',atom}`.
+#[test]
+fn render_format_anno_item_tuple() {
+    use erly_core_erlang::Module;
+    use erly_symbols::Atom;
+
+    // Non-file tuple: {user_tag, info} -- hits the general tuple branch.
+    let module = Module {
+        anno: vec![Term::Tuple(vec![atom_term("user_tag"), atom_term("info")])],
+        name: Atom::known("m"),
+        exports: vec![],
+        attrs: vec![],
+        defs: vec![],
+    };
+    let output = render(&module);
+    assert!(
+        output.contains("{user_tag,"),
+        "tuple anno item must render as {{key,val}}; got: {output}"
+    );
+    assert!(
+        output.contains('}'),
+        "tuple anno item must close with '}}'; got: {output}"
+    );
+}
+
+/// format_anno_item list rendering: a module with a List annotation item
+/// renders it as an annotation list `[...]`.
+#[test]
+fn render_format_anno_item_list() {
+    use erly_core_erlang::Module;
+    use erly_symbols::Atom;
+
+    // Anno item is itself a list: [tag] -- hits the List/Nil branch.
+    let list_item = Term::List {
+        elements: vec![atom_term("tag")],
+        tail: Box::new(Term::Nil),
+    };
+    let module = Module {
+        anno: vec![list_item],
+        name: Atom::known("m"),
+        exports: vec![],
+        attrs: vec![],
+        defs: vec![],
+    };
+    let output = render(&module);
+    // The list item renders via format_anno_list_term which produces "[tag]".
+    assert!(
+        output.contains("[tag]"),
+        "list anno item must render as [tag]; got: {output}"
+    );
+}
+
+/// format_list_tail non-empty-cons-with-anno: when the tail of a cons is
+/// itself a Cerl::Cons carrying a non-empty annotation, the rendering must
+/// use `|` (pipe) rather than `,` to separate the tail, because the
+/// `cons.anno.is_empty()` guard fails.
+#[test]
+fn render_format_list_tail_cons_with_anno_uses_pipe() {
+    use erly_core_erlang::{CCons, CFun, CLiteral, FunctionName, Module};
+    use erly_symbols::Atom;
+
+    // Build: [1 | TailCons] where TailCons has a non-empty anno.
+    // TailCons = (Cerl::Cons with anno=[foo]) { hd=2, tl=[] }
+    let inner_nil = erly_core_erlang::Cerl::Literal(CLiteral {
+        anno: vec![],
+        val: Term::Nil,
+    });
+    // The tail cons carries a non-empty annotation -- this causes the
+    // `cons.anno.is_empty()` guard to fail, routing to the `|Tail]` fallback.
+    let tail_cons = erly_core_erlang::Cerl::Cons(CCons {
+        anno: vec![atom_term("anno")],
+        hd: Box::new(erly_core_erlang::Cerl::Literal(CLiteral {
+            anno: vec![],
+            val: Term::Integer(2),
+        })),
+        tl: Box::new(inner_nil),
+    });
+    let outer_cons = erly_core_erlang::Cerl::Cons(CCons {
+        anno: vec![],
+        hd: Box::new(erly_core_erlang::Cerl::Literal(CLiteral {
+            anno: vec![],
+            val: Term::Integer(1),
+        })),
+        tl: Box::new(tail_cons),
+    });
+
+    let def_body = erly_core_erlang::Cerl::Fun(CFun {
+        anno: vec![],
+        vars: vec![],
+        body: Box::new(outer_cons),
+    });
+    let module = Module {
+        anno: vec![],
+        name: Atom::known("m"),
+        exports: vec![],
+        attrs: vec![],
+        defs: vec![(
+            FunctionName {
+                name: Atom::known("f"),
+                arity: 0,
+            },
+            def_body,
+        )],
+    };
+    let output = render(&module);
+    // The tail cons has a non-empty anno, so format_list_tail falls to the
+    // `|Tail]` branch: output must contain `|`.
+    assert!(
+        output.contains('|'),
+        "cons tail with anno must render with pipe separator; got: {output}"
+    );
+    // Must NOT render as a plain comma-separated list (the comma path requires
+    // anno to be empty).
+    assert!(
+        !output.contains("[1,2]"),
+        "cons tail with anno must not use comma form; got: {output}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F-0008: c_record.id and c_record_pair.key must be c_literal
 // ---------------------------------------------------------------------------
 
