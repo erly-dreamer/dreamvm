@@ -45,10 +45,11 @@ property tests over the rules plus per-rule unit tests.
 ## Scope
 
 A single crate exposing a typed `Snapshot` value, per-module
-state types, four pure-function operations (`would_load`,
-`would_purge`, `would_soft_purge`, `would_delete`), and
-predicate queries the analyzer uses (`is_safe_to_load`,
-`processes_holding_old`, `versions_present`).
+state types, five pure-function operations (`would_load`,
+`would_purge`, `would_soft_purge`, `would_delete`,
+`would_atomic_load`), and predicate queries the analyzer uses
+(`is_safe_to_load`, `processes_holding_old`, `versions_present`,
+`is_holding_old`, `is_safe_to_load_file`).
 
 The model is **immutable**: every operation returns a new
 `Snapshot` rather than mutating in place. This supports
@@ -86,6 +87,7 @@ pub struct ModuleState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct ModuleVersion(pub Cow<'static, str>);
+// impl Display renders the inner label string directly.
 ```
 
 The `holders_of_old` set is the load-bearing piece: it captures
@@ -223,10 +225,12 @@ pub enum AtomicLoadOutcome {
     /// appears on the success path.
     Loaded { outcomes: Vec<(Atom, LoadOutcome)> },
 
-    /// One or more modules had both version slots occupied and would
-    /// have required auto-purge. The entire batch was rejected;
-    /// snapshot unchanged. Lists the modules that blocked.
-    NotPurged { blocked: Vec<Atom> },
+    /// Aborted: at least one module has both version slots occupied,
+    /// so loading a new version would require auto-purge. The entire
+    /// batch was rejected; snapshot unchanged. Modules that could not
+    /// be loaded because both version slots were occupied (an
+    /// auto-purge would be required).
+    NotPurged { modules: BTreeSet<Atom> },
 }
 ```
 
@@ -247,14 +251,36 @@ content-derived labels (e.g. MD5 of the `Code` chunk) avoid this
 ambiguity by construction; consumers using user-supplied
 `-vsn(...)` attributes accept the simplification.
 
-This is why, when the module is in the deleted state
-(`current=None, old=Some(v)`) and a new load arrives with the
-same label `v`, `would_load` returns `AlreadyCurrent` rather than
-attempting to put the same label in both slots (which would
-violate the `CurrentEqualsOld` invariant). Under the label-as-
-identity contract, loading "the same label" when it already
-occupies the old slot is a no-op. Consumers that must distinguish
-same-label reloads should soft-purge the old slot first, then load.
+This applies in two places:
+
+*Deleted-state same-label case.* When the module is in the
+deleted state (`current=None, old=Some(v)`) and a new load
+arrives with the same label `v`, `would_load` returns
+`AlreadyCurrent` rather than attempting to put the same label
+in both slots (which would violate the `CurrentEqualsOld`
+invariant). Under the label-as-identity contract, loading "the
+same label" when it already occupies the old slot is a no-op.
+Consumers that must distinguish same-label reloads should
+soft-purge the old slot first, then load.
+
+*Current-slot same-label case.* When the module has a current
+slot (`current=Some(v)`) and a load arrives with the same
+label `v`, `would_load` returns `AlreadyCurrent` with an
+unchanged snapshot. OTP's `code:load_binary/3` with
+`Purge=true` behaves differently: it calls `do_purge(Mod)`
+first when `erlang:module_loaded(Mod)` is true
+(`code_server.erl:325-326`, `Purge andalso
+erlang:module_loaded(Mod)` -> `do_purge(Mod)`), which kills
+`holders_of_old` and clears the old slot, then writes the
+new bytes into the current slot. OTP post-state:
+`current=Some(label), old=None, holders_of_old={}`. The
+model instead takes the label-as-identity no-op stance:
+labels match, so analysis treats this as no change.
+Analysis impact: the model's `holders_of_old` survive the
+same-label reload where OTP's would not (under Purge=true).
+Consumers that need to model the kill-holders behaviour must
+call `would_purge` (or `would_soft_purge`) first, then
+`would_load`.
 
 **Deleted-state load semantics.** When a module is in the deleted
 state (`current=None, old=Some(_)`) and a new load arrives with a
@@ -426,12 +452,12 @@ block above; `is_safe_to_load_file` is in the Predicate queries block above.
 
 ## Definition of done for v0.1
 
-- `Snapshot`, `ModuleState`, `ModuleVersion`, the four
-  outcome enums, and the four `would_*` operations are
+- `Snapshot`, `ModuleState`, `ModuleVersion`, the five
+  outcome enums, and the five `would_*` operations are
   implemented and total over their input shapes.
 - `Snapshot::validate` implemented; both
   `CodeServerModelError` variants reachable with unit tests.
-- All four predicate query functions implemented.
+- All five predicate query functions implemented.
 - Unit tests covering every state transition documented
   above:
   - Initial load (module not loaded).

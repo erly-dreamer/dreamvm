@@ -107,3 +107,9 @@ pub struct ModuleState {
 /// equality means "the same version", inequality means "different versions".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct ModuleVersion(pub Cow<'static, str>);
+
+impl std::fmt::Display for ModuleVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}

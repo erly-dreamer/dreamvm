@@ -43,8 +43,7 @@ impl fmt::Display for CodeServerModelError {
             ),
             Self::CurrentEqualsOld { module, version } => write!(
                 f,
-                "module `{module}` has current == old == {}; versions must differ",
-                version.0,
+                "module `{module}` has current == old == {version}; versions must differ",
             ),
         }
     }

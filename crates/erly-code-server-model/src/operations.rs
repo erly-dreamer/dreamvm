@@ -167,6 +167,8 @@ pub fn would_load(
             }
             (Some(current_ver), old_slot) => {
                 if current_ver == &new_version {
+                    // Label-as-identity: see scope doc "Model simplifications"
+                    // for the current-slot same-label simplification.
                     return (snap.clone(), LoadOutcome::AlreadyCurrent);
                 }
                 match old_slot {

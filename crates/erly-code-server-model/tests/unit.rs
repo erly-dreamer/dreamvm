@@ -917,3 +917,124 @@ fn atomic_load_duplicate_reported_once_even_if_appears_three_times() {
         other => panic!("expected Duplicated, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// would_load -- deleted-state same-label with holders (model simplification)
+// ---------------------------------------------------------------------------
+
+/// Model-simplification: deleted-state same-label load is `AlreadyCurrent`
+/// even when `holders_of_old` is non-empty.
+///
+/// See "Model simplifications" in `docs/crates/erly-code-server-model.md`
+/// (Label-as-identity contract, deleted-state same-label case). The snapshot
+/// must be unchanged: holders survive because the no-op takes the label-as-
+/// identity path rather than purging or loading anything.
+#[test]
+fn would_load_in_deleted_state_with_holders_same_label_is_already_current() {
+    // current=None, old=Some("1.0.0"), holders={pid_a}, load "1.0.0".
+    // Reverts-to-break: if the same-label guard is removed the code falls
+    // through to LoadedIntoDeletedSlot or hits the CurrentEqualsOld invariant,
+    // so this test would fail or panic.
+    let module = Atom::known("myapp");
+    let pid_a = pid("node@host", 5, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(pid_a);
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: holders,
+    };
+    let original = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
+    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
+    assert_eq!(
+        new_snap, original,
+        "snapshot unchanged: holders survive same-label no-op"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// versions_present -- deleted state (current=None, old=Some)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn versions_present_in_deleted_state_returns_old() {
+    // current=None, old=Some("1.0.0"): the module is in the deleted state.
+    // versions_present must include the old version and nothing else for this
+    // module. Reverts-to-break: if the old-slot branch in versions_present is
+    // removed the returned set is empty.
+    let module = Atom::known("myapp");
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let vp = versions_present(&snap);
+    assert!(
+        vp.contains(&(module.clone(), ver("1.0.0"))),
+        "old version must appear in versions_present for a deleted-state module"
+    );
+    assert_eq!(
+        vp.len(),
+        1,
+        "only the old version present; no current to report"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// would_atomic_load -- deleted-state module succeeds unconditionally
+// ---------------------------------------------------------------------------
+
+#[test]
+fn would_atomic_load_in_deleted_state_succeeds() {
+    // current=None, old=Some("1.0.0"), load "2.0.0" atomically.
+    // The deleted-state module does NOT abort atomic_load: curr.code_hdr is NULL
+    // so finish_loading's not_purged guard (curr.code_hdr && old.code_hdr,
+    // beam_bif_load.c:446) short-circuits to false. The load yields
+    // LoadedIntoDeletedSlot; post-state: current=Some("2.0.0"),
+    // old=Some("1.0.0"), holders carried forward.
+    // Reverts-to-break: if would_atomic_load treats deleted-state the same as
+    // full-slots (i.e. puts it in not_purged), outcome is NotPurged, not Loaded.
+    let module = Atom::known("myapp");
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let original = snap_with(module.clone(), state);
+
+    let (new_snap, outcome) = would_atomic_load(&original, &[(module.clone(), ver("2.0.0"))]);
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(
+                outcomes[0],
+                (module.clone(), LoadOutcome::LoadedIntoDeletedSlot)
+            );
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    let s = new_snap
+        .modules
+        .get(&module)
+        .expect("module present after atomic load");
+    assert_eq!(
+        s.current,
+        Some(ver("2.0.0")),
+        "new version loaded into current slot"
+    );
+    assert_eq!(
+        s.old,
+        Some(ver("1.0.0")),
+        "pre-existing old version preserved"
+    );
+    assert!(
+        s.holders_of_old.is_empty(),
+        "no holders were present; carried forward empty"
+    );
+    new_snap
+        .validate()
+        .expect("valid after atomic load from deleted state");
+}
