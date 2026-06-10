@@ -42,5 +42,6 @@ tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"],
 # is excluded from the layer map, so check-layers does not fire on these.
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-erl-term = { path = "../erly-erl-term" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }

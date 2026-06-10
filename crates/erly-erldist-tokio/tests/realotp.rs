@@ -242,7 +242,7 @@ async fn bind_adopts_epmd_assigned_creation() {
     use erly_erldist_tokio::{AcceptOptions, bind, connect_at};
     use erly_otp_harness::{EpmdGuard, free_port};
 
-    let epmd_port = free_port();
+    let epmd_port = free_port().expect("free_port: failed to allocate epmd port");
     let _epmd = match EpmdGuard::start(epmd_port) {
         Some(g) => g,
         None => return, // `epmd` not on PATH; skip.

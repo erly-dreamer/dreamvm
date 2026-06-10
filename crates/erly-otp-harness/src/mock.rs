@@ -801,18 +801,28 @@ fn idle(timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
     Ok(vec![])
 }
 
-/// Pop the next reply off `replies` and emit it as an `AliasSend` event
-/// using the captured `pending_alias`. Returns `Ok(vec![])` if either is
-/// empty (i.e. the consumer polled before sending, or all replies are
-/// consumed).
+/// Synthesise one `AliasSend` reply from the queue.
+///
+/// Peeks the alias FIRST; only consumes the reply if the alias is already
+/// captured. Mirroring the async sibling's approach: in the blocking mock
+/// the send fires before poll, so the alias is always available when there
+/// are replies. But defensive ordering prevents a lost reply if a consumer
+/// calls poll before send (in which case we simply return `[]` and leave
+/// the reply queued for the next poll after send fires).
 fn synthesise_alias_reply(
     pending_alias: &mut Option<(Ref, Pid)>,
     replies: &mut VecDeque<Term>,
 ) -> Result<Vec<DistEvent>, MockError> {
-    let Some(reply_term) = replies.pop_front() else {
+    let Some((alias, from)) = pending_alias.take() else {
         return Ok(vec![]);
     };
-    let Some((alias, from)) = pending_alias.take() else {
+    let Some(reply_term) = replies.pop_front() else {
+        // Alias captured but queue empty (shouldn't happen in well-formed
+        // tests, but put the alias back so it is available for a future
+        // call when the queue is refilled -- though MockAdapter queues are
+        // fixed at construction time, this keeps the invariant symmetric
+        // with the async sibling).
+        *pending_alias = Some((alias, from));
         return Ok(vec![]);
     };
     let tag = Term::List {

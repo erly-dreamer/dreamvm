@@ -19,7 +19,7 @@ use erly_symbols::{Atom, NodeName};
 use crate::{
     DEFAULT_COOKIE, DEFAULT_EVAL, DEFAULT_READINESS_TIMEOUT, EpmdGuard, FIXTURE_START_LOCK,
     OtpFixture, OtpNodeGuard, OtpNodeSpec, READINESS_POLL_INTERVAL, epmd_available_for,
-    erl_available_for, fixture_unavailable_cluster, free_port, otp_command_for, poll_epmd_for_node,
+    erl_available_for, fixture_unavailable_cluster, otp_command_for, poll_epmd_for_node,
 };
 
 /// Cluster-wide boot specification for `OtpFixture::start_cluster`.
@@ -319,11 +319,21 @@ impl OtpFixture {
         // spawns to keep port allocation atomic relative to other
         // concurrent fixture starts.
         let (epmd, nodes) = {
+            // Same unpoison-on-acquire pattern as in OtpFixture::start:
+            // a prior panic must not cascade every subsequent test.
             let _guard = FIXTURE_START_LOCK
                 .lock()
-                .expect("FIXTURE_START_LOCK poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            let epmd_port = free_port();
+            let epmd_port = match crate::free_port() {
+                Ok(p) => p,
+                Err(e) => {
+                    return fixture_unavailable_cluster(
+                        otp_version,
+                        format!("failed to allocate epmd port: {e}"),
+                    );
+                }
+            };
             let epmd = match EpmdGuard::start_with_version(epmd_port, otp_version) {
                 Some(e) => e,
                 None => {
@@ -333,7 +343,15 @@ impl OtpFixture {
 
             let mut nodes: Vec<OtpFixture> = Vec::with_capacity(spec.size());
             for ns in node_specs {
-                let dist_port = free_port();
+                let dist_port = match crate::free_port() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return fixture_unavailable_cluster(
+                            otp_version,
+                            format!("failed to allocate dist port for `{}`: {e}", ns.short_name),
+                        );
+                    }
+                };
                 let node_name = format!("{}@127.0.0.1", ns.short_name);
 
                 let mut cmd = otp_command_for(otp_version, "erl");

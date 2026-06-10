@@ -1821,7 +1821,6 @@ dependencies = [
 name = "erly-msacc-blocking"
 version = "0.0.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1974,6 +1973,7 @@ dependencies = [
  "erly-app-runtime-blocking",
  "erly-companion-beams",
  "erly-epmd-blocking",
+ "erly-erl-term",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-erldist-tls-blocking",

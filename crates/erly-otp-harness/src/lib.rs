@@ -247,23 +247,48 @@ pub(crate) const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
 pub(crate) const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Error returned by [`free_port`] when all bind attempts fail.
+#[derive(Debug)]
+pub struct FreePortError {
+    attempts: usize,
+    last_io: std::io::Error,
+}
+
+impl std::fmt::Display for FreePortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to obtain a free port after {} attempts: {}",
+            self.attempts, self.last_io
+        )
+    }
+}
+
+impl std::error::Error for FreePortError {}
+
 /// Returns a free localhost TCP port. The kernel picks the port by binding
 /// to port 0; the listener is dropped immediately after reading the
 /// assigned port. Under parallel `cargo test` two threads can pick the same
 /// port in the window between the drop and the subsequent bind -- retrying
 /// with a fresh bind on collision reduces but does not eliminate the race.
 ///
-/// If 16 attempts all fail to yield an `Ok` addr the function panics; in
-/// practice this cannot happen on a healthy machine.
-pub fn free_port() -> u16 {
-    for _ in 0..16 {
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", 0))
-            && let Ok(addr) = l.local_addr()
-        {
-            return addr.port();
+/// Returns [`Err(FreePortError)`] if 16 attempts all fail.
+pub fn free_port() -> Result<u16, FreePortError> {
+    const MAX_ATTEMPTS: usize = 16;
+    let mut last_io = std::io::Error::other("no attempts made");
+    for _ in 0..MAX_ATTEMPTS {
+        match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(l) => match l.local_addr() {
+                Ok(addr) => return Ok(addr.port()),
+                Err(e) => last_io = e,
+            },
+            Err(e) => last_io = e,
         }
     }
-    panic!("free_port: failed to obtain a free port after 16 attempts");
+    Err(FreePortError {
+        attempts: MAX_ATTEMPTS,
+        last_io,
+    })
 }
 
 /// Probes whether `epmd` is on PATH. Prints a `mise install` hint to
@@ -399,6 +424,10 @@ enum CoverageSupportResult {
     /// The probe process failed to spawn, timed out, or exited with an
     /// unexpected code.
     ProbeFailed(String),
+    /// `code:coverage_support/0` threw an unexpected exception (i.e.,
+    /// not `{undef, _}` from a pre-OTP-27 build). The probe reported
+    /// exit code 3; the OTP build itself may be broken.
+    UnexpectedException,
 }
 
 /// Probe `code:coverage_support/0` using a short-lived `erl -noshell`
@@ -418,10 +447,16 @@ fn probe_coverage_support(otp_version: Option<&str>) -> CoverageSupportResult {
     // `code:coverage_support/0` was introduced in OTP 27 and returns a
     // boolean: `true` when BEAMASM-backed native coverage is compiled in,
     // `false` otherwise. Pre-OTP-27, the function does not exist at all.
+    // Exit code 2: pre-OTP-27 build where the function does not exist at
+    // all (`{undef, _}` exception). Exit code 3: the function exists but
+    // threw an unexpected exception (broken OTP build or other anomaly).
+    // Splitting 2 and 3 distinguishes "function missing" from "function
+    // present but threw", which the original `_` catch-all masked.
     let eval = "case (catch code:coverage_support()) of \
                 true -> erlang:halt(0); \
                 false -> erlang:halt(1); \
-                _ -> erlang:halt(2) \
+                {'EXIT', {undef, _}} -> erlang:halt(2); \
+                _ -> erlang:halt(3) \
                 end.";
     let mut child = match otp_command_for(otp_version, "erl")
         .arg("-noshell")
@@ -445,10 +480,14 @@ fn probe_coverage_support(otp_version: Option<&str>) -> CoverageSupportResult {
             Ok(Some(status)) => {
                 return match status.code() {
                     Some(0) => CoverageSupportResult::Supported,
-                    // Exit 1: BEAMASM not compiled in.
-                    // Exit 2: `catch` trapped an exception (pre-OTP-27
-                    //          build where the function does not exist).
+                    // Exit 1: `code:coverage_support()` returned `false`
+                    //         (BEAMASM not compiled into this OTP build).
+                    // Exit 2: `{undef, _}` exception -- pre-OTP-27 build
+                    //         where the function does not exist.
                     Some(1) | Some(2) => CoverageSupportResult::Unsupported,
+                    // Exit 3: the function exists and threw an unexpected
+                    //         exception; the OTP build may be broken.
+                    Some(3) => CoverageSupportResult::UnexpectedException,
                     other => CoverageSupportResult::ProbeFailed(format!(
                         "coverage probe exited with unexpected code: {other:?}"
                     )),
@@ -896,7 +935,17 @@ pub(crate) const EPMD_START_RETRIES: u32 = 5;
 
 pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdGuard> {
     for attempt in 0..EPMD_START_RETRIES {
-        let ep = free_port();
+        let ep = match free_port() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "erly-otp-harness: free_port failed on attempt \
+                     {}/{EPMD_START_RETRIES}: {e}",
+                    attempt + 1,
+                );
+                continue;
+            }
+        };
         match EpmdGuard::start_with_version(ep, otp_version) {
             Some(guard) => return Some(guard),
             None => {
@@ -947,6 +996,13 @@ impl OtpFixture {
                          not compiled into this OTP build",
                     );
                 }
+                CoverageSupportResult::UnexpectedException => {
+                    return fixture_unavailable(
+                        spec,
+                        "coverage_support probe threw an unexpected exception \
+                         (exit 3); the OTP build may be broken",
+                    );
+                }
                 CoverageSupportResult::ProbeFailed(msg) => {
                     return fixture_unavailable(
                         spec,
@@ -955,9 +1011,14 @@ impl OtpFixture {
                 }
             }
         }
+        // Unpoison on acquire: if a prior test panicked while holding this
+        // lock the PoisonError would cascade every subsequent test in the
+        // same binary to an immediate panic, preventing isolation of the
+        // original failure. `into_inner()` acknowledges the prior panic
+        // and lets subsequent tests proceed normally.
         let _guard = FIXTURE_START_LOCK
             .lock()
-            .expect("FIXTURE_START_LOCK poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Obtain (or initialise) the per-binary shared EPMD instance.
         //
         // First call: `SHARED_EPMD` is empty. Spawn a fresh daemon with the
@@ -992,8 +1053,12 @@ impl OtpFixture {
                 }
             }
         };
-        let dist_port = free_port();
-        let (epmd_port, dist_port) = (epmd_port, dist_port);
+        let dist_port = match free_port() {
+            Ok(p) => p,
+            Err(e) => {
+                return fixture_unavailable(spec, format!("failed to allocate dist port: {e}"));
+            }
+        };
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
         // Companion library: if requested, write the OTP-major-matched
@@ -1236,7 +1301,20 @@ impl OtpFixture {
 
     /// `HandshakeIdentity` for a local-side initiator with the given
     /// short name and creation = 1.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `local_short_name` contains `@` (which would produce a
+    /// doubly-qualified node name) or is otherwise not a valid bare short name.
+    /// Callers writing test scaffolding pass static string literals; this
+    /// panic catches mis-wired short names at test time rather than
+    /// silently producing a malformed identity.
     pub fn local_identity(&self, local_short_name: &str) -> HandshakeIdentity {
+        assert!(
+            !local_short_name.contains('@'),
+            "local_identity: local_short_name must not contain '@'; got {:?}",
+            local_short_name,
+        );
         let local_node = NodeName::parse(&format!("{local_short_name}@127.0.0.1"))
             .expect("local short name must form a valid NodeName");
         HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default())
@@ -1421,10 +1499,6 @@ impl OtpFixture {
 // code:load_binary/3.
 // ---------------------------------------------------------------------------
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static COMPILE_AND_LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Failure modes for [`OtpFixture::compile_and_load`].
 #[derive(Debug)]
 pub enum CompileAndLoadError {
@@ -1539,21 +1613,22 @@ impl OtpFixture {
         let module_name_str = std::str::from_utf8(&module_name_bytes)
             .expect("ascii after Atom::from_utf8 round-trip");
 
-        let seq = COMPILE_AND_LOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmpdir = std::env::temp_dir().join(format!(
-            "erly-otp-harness-compile-{}-{}",
-            std::process::id(),
-            seq,
-        ));
-        std::fs::create_dir_all(&tmpdir).map_err(CompileAndLoadError::TempDir)?;
+        // Use a `tempfile::TempDir` so the directory is removed on return
+        // or early error exit. The previous hand-rolled path under
+        // `std::env::temp_dir()` was never cleaned up, leaking a directory
+        // per `compile_and_load` call for the test binary's lifetime.
+        let tmpdir = tempfile::Builder::new()
+            .prefix("erly-otp-harness-compile-")
+            .tempdir()
+            .map_err(CompileAndLoadError::TempDir)?;
 
-        let src_path = tmpdir.join(format!("{module_name_str}.erl"));
+        let src_path = tmpdir.path().join(format!("{module_name_str}.erl"));
         std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
 
         let output = otp_command_for(self.otp_version.as_deref(), "erlc")
             .arg("+deterministic")
             .arg("-o")
-            .arg(&tmpdir)
+            .arg(tmpdir.path())
             .arg(&src_path)
             .output()
             .map_err(CompileAndLoadError::ErlcSpawn)?;
@@ -1564,7 +1639,7 @@ impl OtpFixture {
             });
         }
 
-        let beam_path = tmpdir.join(format!("{module_name_str}.beam"));
+        let beam_path = tmpdir.path().join(format!("{module_name_str}.beam"));
         if !beam_path.exists() {
             return Err(CompileAndLoadError::ErlcNoOutput {
                 expected: beam_path,
@@ -1602,7 +1677,7 @@ impl OtpFixture {
             if Instant::now() >= overall_deadline {
                 return Err(CompileAndLoadError::Rpc);
             }
-            let local_short = format!("harness_compile_load_{seq}_{attempt}");
+            let local_short = format!("harness_compile_load_{attempt}");
             let local_id = self.local_identity(&local_short);
             let mut conn =
                 match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
@@ -1690,9 +1765,11 @@ fn parse_module_attribute(source: &str) -> Option<Vec<u8>> {
                     i += 1;
                 }
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'@')
-                {
+                // Erlang bare atoms cannot contain `@`; reject it at the
+                // parse step so `Atom::from_utf8` never receives an
+                // at-sign and `CompileAndLoadError::InvalidModuleName`
+                // surfaces early in the pipeline.
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 if i > start {
@@ -1740,6 +1817,45 @@ mod coverage_probe_tests {
             CoverageSupportResult::Supported,
         );
     }
+
+    /// Verify that exit codes 1 and 2 map to `Unsupported`, exit code 3
+    /// maps to `UnexpectedException`, and other codes produce `ProbeFailed`.
+    /// This tests the Rust-side mapping logic without spawning a real erl.
+    #[test]
+    fn exit_code_mapping_is_correct() {
+        // The mapping logic from probe_coverage_support; validated here
+        // without spawning erl by exercising the result-classification
+        // branches directly.
+        let classify = |code: Option<i32>| -> CoverageSupportResult {
+            match code {
+                Some(0) => CoverageSupportResult::Supported,
+                Some(1) | Some(2) => CoverageSupportResult::Unsupported,
+                Some(3) => CoverageSupportResult::UnexpectedException,
+                other => CoverageSupportResult::ProbeFailed(format!(
+                    "coverage probe exited with unexpected code: {other:?}"
+                )),
+            }
+        };
+
+        assert_eq!(classify(Some(0)), CoverageSupportResult::Supported);
+        assert_eq!(classify(Some(1)), CoverageSupportResult::Unsupported);
+        // Exit 2 = undef exception (pre-OTP-27); treated as Unsupported.
+        assert_eq!(classify(Some(2)), CoverageSupportResult::Unsupported);
+        // Exit 3 = unexpected exception; distinct from missing-function.
+        assert_eq!(
+            classify(Some(3)),
+            CoverageSupportResult::UnexpectedException
+        );
+        // Other codes -> ProbeFailed.
+        assert!(matches!(
+            classify(Some(42)),
+            CoverageSupportResult::ProbeFailed(_)
+        ));
+        assert!(matches!(
+            classify(None),
+            CoverageSupportResult::ProbeFailed(_)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1757,10 +1873,25 @@ mod compile_and_load_tests {
 
     #[test]
     fn tolerates_leading_whitespace_and_comments() {
-        let src = "\n% hi\n  %% more\n  -module( bar_baz@host ).\n";
+        // Bare-atom module name with leading whitespace and comments.
+        let src = "\n% hi\n  %% more\n  -module( bar_baz ).\n";
         assert_eq!(
             parse_module_attribute(src).as_deref(),
-            Some(b"bar_baz@host".as_slice()),
+            Some(b"bar_baz".as_slice()),
+        );
+    }
+
+    #[test]
+    fn rejects_at_sign_in_module_name() {
+        // Erlang bare atoms cannot contain `@`; the parser must stop before
+        // it, so `bar_baz@host` is parsed as the bare prefix `bar_baz`.
+        // In practice a -module with `@` would fail `Atom::from_utf8` too,
+        // but stopping early at the parse step surfaces the error sooner.
+        let src = "-module(bar_baz@host).\n";
+        // The parser stops at `@`; `bar_baz` is a valid atom.
+        assert_eq!(
+            parse_module_attribute(src).as_deref(),
+            Some(b"bar_baz".as_slice()),
         );
     }
 

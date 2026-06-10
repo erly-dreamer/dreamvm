@@ -315,4 +315,64 @@ mod tests {
             "should not contain tlsv1.3 when only 1.2 requested: {rendered}"
         );
     }
+
+    /// Round-trip the rendered conf through `erly_erl_term::parse_terms` to
+    /// catch malformed bracket / comma issues that structural string-match
+    /// assertions miss. `file:consult/1` expects exactly one top-level term
+    /// per call; our renderer produces exactly one term (the outer list).
+    #[test]
+    fn render_parses_as_erlang_term() {
+        use erly_erl_term::parse_terms;
+        use erly_etf::Term;
+
+        let cfg = test_cfg();
+        let rendered = render_ssl_dist_conf(&cfg);
+
+        let terms = parse_terms(rendered.as_bytes()).unwrap_or_else(|e| {
+            panic!("ssl_dist.conf did not parse as Erlang terms: {e}\nRendered:\n{rendered}")
+        });
+
+        assert_eq!(
+            terms.len(),
+            1,
+            "expected exactly one top-level term; got {}: {rendered}",
+            terms.len()
+        );
+
+        // The top-level term must be a 2-element list.
+        let Term::List { elements, .. } = &terms[0] else {
+            panic!(
+                "top-level term is not a list: {:?}\nRendered:\n{rendered}",
+                terms[0]
+            );
+        };
+        assert_eq!(
+            elements.len(),
+            2,
+            "expected 2-element list (client + server); got {}: {rendered}",
+            elements.len()
+        );
+
+        // Each element must be a tuple whose first element is an atom.
+        for (i, elem) in elements.iter().enumerate() {
+            let Term::Tuple(tuple_elems) = elem else {
+                panic!("element {i} is not a tuple: {elem:?}\nRendered:\n{rendered}");
+            };
+            assert!(
+                !tuple_elems.is_empty(),
+                "element {i} is an empty tuple: {rendered}"
+            );
+            let Term::Atom(tag) = &tuple_elems[0] else {
+                panic!(
+                    "element {i} tag is not an atom: {:?}\nRendered:\n{rendered}",
+                    tuple_elems[0]
+                );
+            };
+            let tag_str = std::str::from_utf8(tag.as_bytes()).unwrap_or("<invalid utf8>");
+            assert!(
+                tag_str == "client" || tag_str == "server",
+                "element {i} tag is neither 'client' nor 'server': {tag_str:?}\nRendered:\n{rendered}"
+            );
+        }
+    }
 }

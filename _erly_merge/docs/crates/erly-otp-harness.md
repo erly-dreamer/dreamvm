@@ -161,6 +161,17 @@ pub struct OtpNodeSpec {
     /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
     /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
     pub otp_version: Option<String>,
+    /// When `true`, `OtpFixture::start` writes the OTP-major-matched
+    /// `erly_companion.beam` (from `erly-companion-beams`) into a
+    /// per-fixture tempdir and adds it as `-pa <path>` at boot.
+    /// Default: `false`. Set via `with_companion_library()`.
+    pub with_companion_library: bool,
+    /// When `true`, run a `code:coverage_support/0` probe before
+    /// starting the fixture. If `code:coverage_support()` returns
+    /// `false` (or the function is absent on pre-OTP-27 builds),
+    /// `OtpFixture::start` returns `None` (self-skip). Default:
+    /// `false`. Set via `with_coverage_support()`.
+    pub with_coverage_support: bool,
     /// When `Some`, boots the peer with `inet_tls_dist` enabled.
     /// `OtpFixture::start` renders `ssl_dist.conf` from the config
     /// and threads `-proto_dist inet_tls -ssl_dist_optfile <path>`
@@ -185,6 +196,15 @@ impl OtpNodeSpec {
     pub fn net_ticktime(self, secs: u32) -> Self;
     pub fn extra_pa(self, path: impl Into<String>) -> Self;
     pub fn otp_version(self, version: impl Into<String>) -> Self;
+    /// Set `with_companion_library = true`. `OtpFixture::start` will write
+    /// the OTP-major-matched `erly_companion.beam` into a per-fixture
+    /// tempdir and add it as `-pa <path>` before the peer's `-eval` runs.
+    /// Returns `None` when the OTP major is outside the bundled range.
+    pub fn with_companion_library(self) -> Self;
+    /// Set `with_coverage_support = true`. `OtpFixture::start` will run a
+    /// `code:coverage_support/0` probe; returns `None` (skip) when the
+    /// function is absent (pre-OTP-27) or returns `false`.
+    pub fn with_coverage_support(self) -> Self;
     /// Boot with `inet_tls_dist` enabled. Renders `ssl_dist.conf`,
     /// wires `-proto_dist inet_tls -ssl_dist_optfile <path>`, and
     /// auto-chains `skip_application_readiness` (TLS-only nodes reject
@@ -404,6 +424,63 @@ where
     P: Fn(&R) -> bool;
 ```
 
+### Cluster API surface
+
+```text
+/// Hard upper bound on cluster size.
+pub const MAX_CLUSTER_SIZE: usize = 10;
+
+/// Boot specification for a multi-node cluster.
+#[derive(Debug, Clone)]
+pub struct OtpClusterSpec {
+    /// Per-node specs. Length defines the cluster size.
+    pub node_specs: Vec<OtpNodeSpec>,
+    /// Cluster-wide cookie (uniform clusters). For heterogeneous
+    /// clusters via `from_specs`, this defaults to `node_specs[0].cookie`.
+    pub cookie: String,
+    /// Readiness timeout for cluster-level orchestration steps.
+    pub readiness_timeout: Duration,
+}
+
+impl OtpClusterSpec {
+    /// Uniform N-node cluster with default cookie and name prefix
+    /// `cluster_n`. Panics when `n` is 0 or > `MAX_CLUSTER_SIZE`.
+    pub fn new(n: usize) -> Self;
+    /// Heterogeneous cluster from explicit per-node specs.
+    /// Panics on an empty vec or when `specs.len() > MAX_CLUSTER_SIZE`.
+    pub fn from_specs(specs: Vec<OtpNodeSpec>) -> Self;
+    pub fn size(&self) -> usize;
+    /// Override the cookie on all nodes (uniform variant).
+    pub fn cookie(self, c: impl Into<String>) -> Self;
+    /// Override the cluster readiness timeout and propagate to all nodes.
+    pub fn readiness_timeout(self, d: Duration) -> Self;
+    /// Set `-kernel net_ticktime <secs>` on every node.
+    pub fn net_ticktime(self, secs: u32) -> Self;
+    /// Override the OTP version used for all nodes.
+    pub fn otp_version(self, version: impl Into<String>) -> Self;
+    /// Override the short-name prefix on a uniform cluster (`{prefix}{i}`).
+    pub fn short_name_prefix(self, prefix: impl Into<String>) -> Self;
+}
+
+/// A fully-booted, pre-connected cluster. All N nodes have been
+/// connected via `net_kernel:connect_node/1` RPCs from node 0.
+pub struct OtpClusterFixture { /* private */ }
+
+impl OtpClusterFixture {
+    /// Ordered slice of booted nodes. Index 0 is the connect driver.
+    pub fn nodes(&self) -> &[OtpFixture];
+    /// Port of the shared EPMD instance all nodes registered with.
+    pub fn epmd_port(&self) -> u16;
+}
+
+impl OtpFixture {
+    /// Boot and mesh-connect N nodes per `spec`. Returns `None` when the
+    /// toolchain is unavailable or any boot step fails. Delegates to
+    /// `OtpClusterFixture`.
+    pub fn start_cluster(spec: &OtpClusterSpec) -> Option<OtpClusterFixture>;
+}
+```
+
 ### `mock` module (feature-gated)
 
 Enabled via `features = ["mock"]` on the consumer's dev-dep
@@ -417,12 +494,12 @@ impl MockAdapter {
     /// Reply-driven mode: each `poll` pops one reply from the
     /// queue and delivers it as an `AliasSend` carrying the
     /// captured outgoing alias.
-    pub fn new(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn new(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Send-fail mode: every `send` returns
     /// `Err(MockError("send failure"))`. Use for tests of
     /// `XClientError::Adapter(_)` routing.
-    pub fn failing() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn failing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Close-after-send mode: records one outgoing send, then
     /// on the next `poll` emits `DistEvent::Closed` exactly
@@ -431,27 +508,27 @@ impl MockAdapter {
     /// `Rpc::poll(pending_id)` returns `Status::Unknown` and
     /// `drive_pending` surfaces `NodeDown`. Use for tests of
     /// the `Status::Unknown -> NodeDown` routing path.
-    pub fn dropping_after_send() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn dropping_after_send() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Unconditional-close mode: emits `DistEvent::Closed` on
     /// the first `poll` regardless of whether a prior `send`
     /// has occurred. Carries `NodeDownReason::ConnectionClosed`.
     /// Use for pool-style consumers that drive `poll` in their
     /// lifecycle loop without sending first.
-    pub fn closing() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn closing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Like `closing()` but the emitted `DistEvent::Closed`
     /// carries the supplied `reason`. Lets pool-style consumers
     /// assert that specific OTP nodedown reasons (e.g.
     /// `NetTickTimeout`) map onto the right consumer-facing
     /// down-reason.
-    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Tick mode: every `poll` emits a single `DistEvent::Tick`.
     /// Models a healthy idle peer sending periodic dist ticks
     /// without application traffic. Use to assert that inbound
     /// ticks count as liveness.
-    pub fn ticking() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn ticking() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Reply-then-drop mode: replies normally for the first
     /// `replies.len()` sends, then on the (N+1)th send records
@@ -459,7 +536,41 @@ impl MockAdapter {
     /// `poll` emits `DistEvent::Closed` exactly once. Use for
     /// testing the orphan-aware error path of multi-RPC install
     /// flows.
-    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+
+    /// One-shot inbound `'$gen_call'` delivery. The first `poll`
+    /// emits a `DistEvent::Message(RegSend)` carrying a
+    /// `{'$gen_call', {From, [alias | Tag]}, payload}` envelope
+    /// addressed to `target`. Subsequent polls return `[]`. Returns
+    /// a 4-tuple: `(adapter, sent, fabricated_from, fabricated_tag)`.
+    /// `send` silently records into `sent` -- use to capture the
+    /// consumer's reply (via `Node::reply_gen_call`).
+    pub fn with_inbound_call(
+        target: Atom,
+        payload: Term,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>, Pid, Term);
+
+    /// One-shot exit-signal delivery. The first `poll` emits a
+    /// `DistEvent::Message(Exit { from, to, reason })`. Subsequent
+    /// polls return `[]`. Use for `trap_exit` routing tests without
+    /// a real OTP peer.
+    pub fn with_exit(
+        from: Pid,
+        to: Pid,
+        reason: Term,
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+
+    /// One-shot multi-pid fanout delivery. The first `poll` emits
+    /// all `(to, message)` pairs as `DistEvent::Message(Send { .. })`
+    /// events; subsequent polls return `[]`. Use for mailbox-routing
+    /// tests that need an inbound batch.
+    pub fn with_fanout(pairs: Vec<(Pid, Term)>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
+
+    /// Slow-drain model. Each `send` increments an internal
+    /// `pending_polls` counter by `per_send_polls`; each `poll`
+    /// decrements it by 1 (saturating). `poll` never emits events.
+    /// Models latency without blocking `send` itself.
+    pub fn with_slow_drain(per_send_polls: u32) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 }
 
 impl erly_erldist::Adapter for MockAdapter { /* dispatch on internal Mode */ }
@@ -478,10 +589,11 @@ pub fn charlist(s: &str) -> Term;
 pub fn binary_str(s: &str) -> Term;
 ```
 
-The seven constructors back six internal `Mode` enum
-variants (`Replies`, `Failing`, `DroppingAfterSend`, `Closing`,
-`Ticking`, `RepliesThenDrop`); `closing` and `closing_with_reason`
-share the `Closing` variant. Adding a new mode adds an enum arm,
+The eleven constructors back nine internal `Mode` enum variants
+(`Replies`, `Failing`, `DroppingAfterSend`, `Closing`, `Ticking`,
+`RepliesThenDrop`, `InboundCall`, `WithExit`, `Fanout`, `SlowDrain`);
+`closing` and `closing_with_reason` share the `Closing` variant.
+Adding a new mode adds an enum arm,
 not a struct field with conditional invariants.
 
 Per-consumer test wiring shrinks to a thin `build_live`
@@ -519,7 +631,7 @@ impl MockAsyncAdapter {
     pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     pub fn inject_then_reply(
-        inject: Vec<Term>,
+        injected: Vec<DistEvent>,
         replies: Vec<Term>,
     ) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
     /// Override the negotiated `DFlags` returned by `flags()`.
@@ -651,7 +763,7 @@ for what the harness owes those consumers.
    `MultiMockAdapter::new(peers: Vec<PeerInfo>)` in
    `erly_otp_harness::multi_mock` (under the `mock` feature).
    Builds one `MockAdapter::new(vec![])` per peer and keeps a
-   parallel `HashMap<PeerInfo, Rc<RefCell<Vec<DistMessage>>>>`
+   parallel `HashMap<PeerInfo, Arc<Mutex<Vec<DistMessage>>>>`
    index pointing at the same buffers. `sent_for(&peer)` returns
    the per-peer `Rc` clone for keyed lookup. Each adapter
    defaults to record-only mode; re-wrap any slot via the
@@ -960,10 +1072,10 @@ completes within one or two iterations (50-100ms).
 
 I/O-allowed (test-only). Std + `erly-symbols`,
 `erly-erldist`, `erly-erldist-blocking`,
-`erly-epmd-blocking`, plus `erly-etf` and `erly-rpc`
-under the `mock` feature. No tokio, no async-std, no
-salsa, no logging. `Send`; not `Sync` (one fixture per
-test).
+`erly-epmd-blocking`, `erly-etf`, and `erly-rpc`.
+`tokio` is an optional feature dep via `mock-tokio`;
+without it: no tokio, no async-std. No salsa. No
+logging. `Send`; not `Sync` (one fixture per test).
 
 ## Open questions
 
