@@ -22,7 +22,7 @@ use erly_etf::Term;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
 };
-use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
 use crate::{ConformanceSubject, DownTarget, Observed};
 
@@ -250,6 +250,10 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     send_to_local_pid_delivers_message(subject);
     send_to_registered_name_delivers_to_pid(subject);
     send_to_unregistered_name_fails(subject);
+    send_to_remote_pid_records_attempt(subject);
+    send_to_remote_name_records_attempt(subject);
+    send_to_alias_ref_records_attempt(subject);
+    spawn_local_named_name_collision_returns_error(subject);
     reply_gen_call_returns_ok(subject);
     reply_spawn_request_returns_ok(subject);
 }
@@ -358,7 +362,7 @@ pub fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &m
 }
 
 /// `exit(Pid, kill)` rewrites the reason to `killed` before it reaches the
-/// target's monitors (`erl_proc_sig_queue.c:4767-4768`). A monitoring process
+/// target's monitors (`erl_proc_sig_queue.c:4768-4769`). A monitoring process
 /// observes `DOWN(killed)`, never `DOWN(kill)`.
 pub fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
@@ -654,6 +658,114 @@ pub fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
     assert!(
         result.is_err(),
         "send to an unregistered name must return an error, got {result:?}"
+    );
+}
+
+/// `send(RemotePid, Msg)` is accepted by the substrate: OTP routes
+/// `Pid ! Msg` to the peer's distribution connection regardless of whether it
+/// is currently up (`bif.c` `send_2` exits via `erts_send_message` /
+/// `dist.c` `erts_dsig_send`). If no connection exists the message is
+/// silently dropped and `Ok(())` is returned. The substrate-level contract is
+/// that the op itself does not fail -- only local name resolution can return
+/// an error from `send`.
+///
+/// The stub records the attempt and returns `Ok`; a real node routes it to
+/// the peer's dist connection (which drops silently if the peer is absent).
+pub fn send_to_remote_pid_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let remote_node = NodeName::parse("remote@127.0.0.1").expect("valid node name");
+    let remote_pid = Pid::new(
+        Atom::from_utf8(remote_node.as_str().as_bytes()).expect("valid atom"),
+        1,
+        0,
+        1,
+    );
+    let msg = Term::Atom(Atom::known("hello_remote"));
+    let result = s.send(SendTarget::RemotePid(remote_pid), msg);
+    assert!(
+        result.is_ok(),
+        "send(RemotePid, Msg) must return Ok (fire-and-forget; \
+         no-connection drop is silent)"
+    );
+}
+
+/// `send({Name, RemoteNode}, Msg)` is accepted by the substrate: OTP routes
+/// `{Name, Node} ! Msg` to the peer's distribution connection for remote name
+/// resolution (`bif.c` `send_2` via `erts_dsig_send`). If no peer connection
+/// exists the message is silently dropped and `Ok(())` is returned. Same
+/// fire-and-forget contract as `RemotePid`.
+///
+/// The stub records the attempt and returns `Ok`; a real node routes it to
+/// the peer's dist connection.
+pub fn send_to_remote_name_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let remote_node = NodeName::parse("remote@127.0.0.1").expect("valid node name");
+    let msg = Term::Atom(Atom::known("hello_remote_name"));
+    let result = s.send(
+        SendTarget::RemoteName {
+            node: remote_node,
+            name: Atom::known("some_server"),
+        },
+        msg,
+    );
+    assert!(
+        result.is_ok(),
+        "send(RemoteName, Msg) must return Ok (fire-and-forget; \
+         no-connection drop is silent)"
+    );
+}
+
+/// `send(AliasRef { peer_node, alias_ref }, Msg)` is accepted by the
+/// substrate: OTP 24+ alias sends use `DOP_ALIAS_SEND` (op 33) routed to the
+/// peer's dist connection; if no connection exists the message is dropped and
+/// `Ok(())` is returned (`dist.h:140-183`). Same fire-and-forget contract as
+/// the other remote send variants.
+///
+/// The stub records the attempt and returns `Ok`; a real node routes it via
+/// `DOP_ALIAS_SEND` to the peer connection.
+pub fn send_to_alias_ref_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let peer_node = NodeName::parse("peer@127.0.0.1").expect("valid node name");
+    let alias_ref = Ref::new(
+        Atom::from_utf8(peer_node.as_str().as_bytes()).expect("valid atom"),
+        1,
+        &[99, 0, 0],
+    )
+    .expect("valid ref");
+    let msg = Term::Atom(Atom::known("hello_alias"));
+    let result = s.send(
+        SendTarget::AliasRef {
+            peer_node,
+            alias_ref,
+        },
+        msg,
+    );
+    assert!(
+        result.is_ok(),
+        "send(AliasRef, Msg) must return Ok (fire-and-forget via DOP_ALIAS_SEND; \
+         no-connection drop is silent)"
+    );
+}
+
+/// A second `spawn_local_named("X", _)` call returns an error when "X" is
+/// already registered: OTP `register/2` rejects a collision atomically
+/// (`bif.c` `register_2`). The first pid remains alive and still resolves
+/// via `whereis`.
+pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let name = Atom::known("collision_test");
+    let (first_pid, _mb1) = s
+        .spawn_local_named(name.clone(), SpawnOptions::default())
+        .expect("first spawn_local_named must succeed");
+    let second = s.spawn_local_named(name.clone(), SpawnOptions::default());
+    assert!(
+        second.is_err(),
+        "spawn_local_named with an already-registered name must return an error"
+    );
+    assert_eq!(
+        s.whereis(&name),
+        Some(first_pid),
+        "the first pid must remain registered after the collision"
     );
 }
 

@@ -260,6 +260,26 @@ fn send_to_unregistered_name_fails() {
 }
 
 #[test]
+fn send_to_remote_pid_records_attempt() {
+    with_node(erly_node_substrate_conformance::send_to_remote_pid_records_attempt);
+}
+
+#[test]
+fn send_to_remote_name_records_attempt() {
+    with_node(erly_node_substrate_conformance::send_to_remote_name_records_attempt);
+}
+
+#[test]
+fn send_to_alias_ref_records_attempt() {
+    with_node(erly_node_substrate_conformance::send_to_alias_ref_records_attempt);
+}
+
+#[test]
+fn spawn_local_named_name_collision_returns_error() {
+    with_node(erly_node_substrate_conformance::spawn_local_named_name_collision_returns_error);
+}
+
+#[test]
 fn reply_gen_call_returns_ok() {
     with_node(erly_node_substrate_conformance::reply_gen_call_returns_ok);
 }

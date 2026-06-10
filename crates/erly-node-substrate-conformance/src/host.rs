@@ -2,7 +2,41 @@
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Pid, Ref};
+
+/// A recorded observation from `EchoHost::handle_event`.
+///
+/// The cross-substrate tests feed synthetic events into `EchoHost` and assert
+/// that the same event shape is observed regardless of which substrate drives
+/// the host. Identity fields (pids, refs) that are substrate-minted and
+/// legitimately differ between implementations are stripped; only the
+/// content the host observes is retained.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EchoObservation {
+    /// A plain message was delivered to the mailbox.
+    Message(Term),
+    /// A trapped exit signal was delivered (the host traps exits).
+    Exit {
+        /// The pid the exit came from.
+        from: Pid,
+        /// The exit reason.
+        reason: Term,
+    },
+    /// A monitor fired DOWN.
+    MonitorDown {
+        /// The monitor ref.
+        ref_: Ref,
+        /// The monitored target (pid or `{name, node}` tuple as a term).
+        target: Term,
+        /// The DOWN reason.
+        reason: Term,
+    },
+    /// A `'$gen_call'` was handled and the reply was dispatched.
+    GenCallReplied {
+        /// The reply payload echoed back.
+        reply: Term,
+    },
+}
 
 /// A trivial gen_server-style host: init, one `handle_call`, reply.
 ///
@@ -10,12 +44,18 @@ use erly_symbols::{Atom, Pid};
 /// fed-in [`SubstrateEvent::GenCall`] whose request is `{echo, X}` it replies
 /// `X` via [`NodeSubstrate::reply_gen_call`].
 ///
+/// Beyond `GenCall`, the host also records `Message`, `Exit`, and
+/// `MonitorDown` events in an observation log so the cross-substrate tests
+/// can assert the same event shape lands regardless of which substrate drives
+/// the host.
+///
 /// The host is the whole point of the spike: this code is generic over
 /// `S: NodeSubstrate` and compiles + runs identically against a real
 /// `erly-node-blocking` `Node` and the foreign-scheduler `StubSubstrate`.
 pub struct EchoHost<S: NodeSubstrate> {
     pid: Pid,
     mailbox: S::Mailbox,
+    observations: Vec<EchoObservation>,
 }
 
 impl<S: NodeSubstrate> EchoHost<S> {
@@ -23,7 +63,11 @@ impl<S: NodeSubstrate> EchoHost<S> {
     /// `init/1` analogue).
     pub fn start(substrate: &mut S, name: Atom) -> Result<Self, S::Error> {
         let (pid, mailbox) = substrate.spawn_local_named(name, SpawnOptions::default())?;
-        Ok(Self { pid, mailbox })
+        Ok(Self {
+            pid,
+            mailbox,
+            observations: Vec::new(),
+        })
     }
 
     /// The host's own pid (its registered process identity).
@@ -39,19 +83,59 @@ impl<S: NodeSubstrate> EchoHost<S> {
         &self.mailbox
     }
 
+    /// All observations recorded since the last call to
+    /// [`drain_observations`](Self::drain_observations).
+    pub fn observations(&self) -> &[EchoObservation] {
+        &self.observations
+    }
+
+    /// Drain and return all recorded observations, clearing the log.
+    pub fn drain_observations(&mut self) -> Vec<EchoObservation> {
+        std::mem::take(&mut self.observations)
+    }
+
     /// Handle one driver-fed event.
     ///
-    /// On `GenCall { {echo, X} }` it replies `X`. Other events / shapes are
-    /// ignored (this is a spike, not a complete gen_server).
+    /// On `GenCall { {echo, X} }` it replies `X` and records a
+    /// [`EchoObservation::GenCallReplied`]. `Message`, `Exit`, and
+    /// `MonitorDown` events are recorded directly. Other event shapes
+    /// (SysCall, SpawnRequest, NodeUp, NodeDown) are silently ignored.
     pub fn handle_event(
         &mut self,
         substrate: &mut S,
         event: SubstrateEvent,
     ) -> Result<(), S::Error> {
-        if let SubstrateEvent::GenCall { envelope } = event
-            && let Some(payload) = echo_payload(&envelope.request)
-        {
-            substrate.reply_gen_call(&envelope, payload)?;
+        match event {
+            SubstrateEvent::Message(term) => {
+                self.observations.push(EchoObservation::Message(term));
+            }
+            SubstrateEvent::Exit { from, reason } => {
+                self.observations
+                    .push(EchoObservation::Exit { from, reason });
+            }
+            SubstrateEvent::MonitorDown {
+                ref_,
+                target,
+                reason,
+            } => {
+                self.observations.push(EchoObservation::MonitorDown {
+                    ref_,
+                    target,
+                    reason,
+                });
+            }
+            SubstrateEvent::GenCall { envelope } => {
+                if let Some(payload) = echo_payload(&envelope.request) {
+                    substrate.reply_gen_call(&envelope, payload.clone())?;
+                    self.observations
+                        .push(EchoObservation::GenCallReplied { reply: payload });
+                }
+            }
+            // SysCall, SpawnRequest, NodeUp, NodeDown: not exercised in the
+            // spike -- they involve more substrate state and would balloon the
+            // test surface. Deferred for a follow-up sweep when their
+            // cross-substrate semantics need verification.
+            _ => {}
         }
         Ok(())
     }
