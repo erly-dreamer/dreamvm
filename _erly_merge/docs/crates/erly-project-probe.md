@@ -102,10 +102,12 @@ consumers that have a `Project` in hand.
 
 ```text
 pub struct DepTree {
-    /// The project's own root entry. For a single-app Mix or
-    /// Gleam project this is the project itself. For umbrella
-    /// Mix or multi-app rebar3, the root may be a synthetic
-    /// container with one child per app.
+    /// The project's own root entry, read verbatim from the first
+    /// line of the tool's output. Umbrella Mix and multi-app
+    /// rebar3 projects are reported as the umbrella / workspace
+    /// name (whatever the tool emits at the root line); the
+    /// per-app structure is reflected through the `children`
+    /// chain rather than a synthetic container.
     pub root: DepNode,
 }
 
@@ -154,9 +156,10 @@ pub enum SourceTag {
     /// Mercurial dep (rebar3 hg source). Distinct from Git so
     /// downstream consumers can dispatch on VCS kind.
     Hg { url: Option<String>, ref_: Option<String> },
-    /// Local path dep. The path is empty for Mix's literal
-    /// `(path repo)` tag, populated when Mix emits the path
-    /// directly.
+    /// Local path dep. The `PathBuf` is whatever the build tool
+    /// emits verbatim; for Mix's `(path repo)` tag the parser
+    /// stores the entire emitted string as-is rather than
+    /// special-casing the literal.
     Path(PathBuf),
     /// rebar3 `_checkouts` dep.
     CheckoutApp,
@@ -185,10 +188,12 @@ pub enum ProbeError {
     /// Could not spawn the build tool. Tool not on PATH, or
     /// underlying OS error.
     Spawn { tool: ToolKind, source: io::Error },
-    /// Build tool exited non-zero. Distinguishes mix and gleam's
-    /// "not a project here" exit-1 from genuine resolution
-    /// failures only via stderr content; callers wanting to
-    /// distinguish should check the message.
+    /// Build tool exited non-zero. The variant carries the raw
+    /// exit code and stderr verbatim and performs no
+    /// classification of its own. Mix and gleam emit exit 1 both
+    /// for "not a project here" and for genuine resolution
+    /// failures; callers needing to distinguish must match on the
+    /// stderr content themselves.
     NonZeroExit { tool: ToolKind, code: Option<i32>, stderr: String },
     /// rebar3 returned exit 0 but stdout was empty (its way of
     /// saying "this is not a rebar3 project"). Distinct from

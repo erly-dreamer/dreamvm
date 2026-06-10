@@ -8,9 +8,11 @@ use std::path::PathBuf;
 /// The resolved dependency tree returned by each build-tool wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepTree {
-    /// The project's own root entry. For a single-app Mix or Gleam project
-    /// this is the project itself. For umbrella Mix or multi-app rebar3,
-    /// the root may be a synthetic container with one child per app.
+    /// The project's own root entry, read verbatim from the first line of
+    /// the tool's output. Umbrella Mix and multi-app rebar3 projects are
+    /// reported as the umbrella / workspace name (whatever the tool emits
+    /// at the root line); the per-app structure is reflected through the
+    /// `children` chain rather than a synthetic container.
     pub root: DepNode,
 }
 
