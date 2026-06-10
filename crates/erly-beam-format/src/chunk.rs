@@ -107,8 +107,10 @@ pub struct LineEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineTable {
     /// Line-table layout version. OTP emits version `0` exclusively
-    /// (hardcoded in `build_line_table/2` in `beam_asm.erl`; the
-    /// second clause in `beam_disasm.erl` is dead). Versions `1`+
+    /// (hardcoded in `build_line_table/2` at
+    /// `lib/compiler/src/beam_asm.erl`; the second clause of
+    /// `beam_disasm_lines/3` at `lib/compiler/src/beam_disasm.erl`
+    /// uses the same `Ver =:= 0` guard and is dead). Versions `1`+
     /// are reserved and not emitted; this decoder rejects them.
     pub version: u32,
     /// Layout-specific flag bits.
