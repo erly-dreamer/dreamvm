@@ -249,6 +249,12 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
 /// the input list. The `ModuleStatus` atoms are the same set used by the
 /// single-module form: `not_loaded`, `loaded`, `modified`, `removed`.
 ///
+/// The list-of-modules form shares its reply shape with the no-arg bulk form
+/// (`parse_module_status_all_reply`), so the caller passes a distinct `call`
+/// label -- for example `"code:module_status/1[list]"` versus the no-arg
+/// form's `"code:module_status/0"`. The label flows into every error variant
+/// so consumers can distinguish which entry point produced the failure.
+///
 /// Returns `Ok(vec![])` for an empty list.
 /// Returns `Err(CodeError::BadRpc)` when OTP wraps the reply in a
 /// `{badrpc, Reason}` envelope (e.g. node down, remote exception).

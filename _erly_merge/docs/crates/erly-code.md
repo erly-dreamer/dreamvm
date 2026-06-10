@@ -151,7 +151,7 @@ code path, in search order. Each entry is a charlist decoded to a Rust
 
 **`get_mode`** -- `CodeMode` enum: `Interactive` or `Embedded`. Maps to
 the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
-`UnknownAtomValue`.
+`UnknownCodeMode`.
 
 ### Error type
 
@@ -166,9 +166,11 @@ the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
 - `WrongValueType { key, call, got }` -- a field value had an unexpected
   type for its position or key.
 - `UnknownAtomValue { what, value, call }` -- an atom was received where
-  a known status atom was expected (e.g. an unknown `module_status`
-  value). Includes the `what` label ("module_status") so the caller can
-  construct context-sensitive messages.
+  a known status atom was expected. In this crate it is `module_status`-
+  specific (the `module_status_atom` decoder); the `what` label
+  (`"module_status"`) lets callers construct context-sensitive messages.
+  `get_mode/0` uses the separate `UnknownCodeMode` variant below, not
+  this one.
 - `UnknownCodeMode { value: Atom, call }` -- an unrecognised atom was
   returned where `interactive` or `embedded` was expected from
   `code:get_mode/0`.
@@ -334,15 +336,15 @@ covering all distinct decoder branches:
 
 Runs by default; committed bytes need no live OTP at test time.
 
-**Inline decoder and badrpc routing tests (`src/decoding.rs`, 58 tests).**
+**Inline decoder and badrpc routing tests (`src/decoding.rs`, 59 tests).**
 Per-function unit cases at a lower abstraction level, plus per-BIF `nodedown`
-and `exit`-preserving badrpc routing for all eight BIFs (16 tests). These
+and `exit`-preserving badrpc routing for all nine BIFs (18 tests). These
 are the only systematic per-BIF badrpc coverage for `get_mode`, `get_path`,
 `purge`, `soft_purge`, and `module_status_all`; the external
 `tests/decoding.rs` does not carry the same 2-per-BIF badrpc grid.
 
 **Inline error tests (`src/error.rs`, 5 tests).** Per-variant `Display`
-and `From` impl coverage for `CodeError`.
+coverage for `CodeError`.
 
 Real-OTP integration test lives in `erly-code-blocking`.
 
