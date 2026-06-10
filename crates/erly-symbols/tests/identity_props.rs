@@ -550,3 +550,26 @@ fn ref_all_zero_padded_keeps_length() {
     assert_eq!(padded.ids(), &[0u32, 0, 0]);
     assert_ne!(single, padded);
 }
+
+// ---------------------------------------------------------------------------
+// Ref Display + FromStr round-trip (F-0012)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn ref_display_fromstr_roundtrip(
+        creation in arb_creation(),
+        ids in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
+    ) {
+        // creation is not preserved in the display form; the parsed Ref carries
+        // creation = 0. We verify node, ids, and len are preserved.
+        let node = Atom::known("test@host");
+        let r = Ref::new(node.clone(), creation, &ids)
+            .expect("valid len in 1..=5 must succeed");
+        let displayed = r.to_string();
+        let parsed: Ref = displayed.parse().expect("display form must parse");
+        // creation is zeroed by parse (not in the display form).
+        prop_assert_eq!(parsed.node(), &node);
+        prop_assert_eq!(parsed.ids(), ids.as_slice());
+    }
+}

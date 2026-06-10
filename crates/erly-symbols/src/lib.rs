@@ -40,5 +40,5 @@ pub use monitor_target::MonitorTarget;
 pub use node_name::{NodeName, NodeNameError};
 pub use pid::{Pid, PidParseError};
 pub use port::{Port, PortParseError};
-pub use reference::{REF_MAX_IDS, Ref};
+pub use reference::{REF_MAX_IDS, Ref, RefParseError};
 pub use type_ref::TypeRef;

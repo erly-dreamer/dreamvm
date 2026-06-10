@@ -2,9 +2,10 @@
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 
-use crate::Atom;
 use crate::ConstructionError;
+use crate::{Atom, AtomError};
 
 /// Maximum number of `id` words a [`Ref`] can carry.
 ///
@@ -200,5 +201,112 @@ impl fmt::Display for Ref {
             write!(f, ".{word}")?;
         }
         f.write_str(">")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse error
+// ---------------------------------------------------------------------------
+
+/// Errors returned when parsing a [`Ref`] from its display string.
+#[derive(Debug)]
+pub enum RefParseError {
+    /// The input does not match the `#Ref<node.id0[.id1...]>` shape.
+    Format,
+    /// The node atom string is not a valid [`Atom`].
+    InvalidNode(AtomError),
+    /// An id word is not a valid `u32`.
+    InvalidId(std::num::ParseIntError),
+    /// The ids slice does not satisfy `1..=REF_MAX_IDS`.
+    InvalidLen(ConstructionError),
+}
+
+impl fmt::Display for RefParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Format => f.write_str("ref string must have the form `#Ref<node.id0[.id1...]>`"),
+            Self::InvalidNode(e) => write!(f, "invalid node atom: {e}"),
+            Self::InvalidId(e) => write!(f, "id word is not a valid u32: {e}"),
+            Self::InvalidLen(e) => write!(f, "invalid ids length: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RefParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidNode(e) => Some(e),
+            Self::InvalidId(e) => Some(e),
+            Self::InvalidLen(e) => Some(e),
+            Self::Format => None,
+        }
+    }
+}
+
+/// Parse a [`Ref`] from the erly display form `#Ref<node.id0[.id1...]>`.
+///
+/// The `creation` field is not preserved in the display form; the parsed
+/// [`Ref`] carries `creation = 0`.
+///
+/// The id words are parsed from right to left: starting from the rightmost
+/// dot-separated segment, consecutive numeric segments (parseable as `u32`)
+/// are collected as ids. The first non-numeric segment (and everything to its
+/// left) is treated as the node atom string.
+impl FromStr for Ref {
+    type Err = RefParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Must start with `#Ref<` and end with `>`.
+        let inner = s
+            .strip_prefix("#Ref<")
+            .and_then(|t| t.strip_suffix('>'))
+            .ok_or(RefParseError::Format)?;
+
+        if inner.is_empty() {
+            return Err(RefParseError::Format);
+        }
+
+        // Split from the right into dot-segments. Collect trailing numeric
+        // segments as id words; stop at the first non-numeric segment (which
+        // is the rightmost part of the node atom).
+        let parts: Vec<&str> = inner.split('.').collect();
+        if parts.len() < 2 {
+            // Need at least node + one id segment.
+            return Err(RefParseError::Format);
+        }
+
+        // Identify the split point: work from the right, collecting numeric parts.
+        let mut ids: Vec<u32> = Vec::new();
+        let mut split = parts.len();
+        for i in (0..parts.len()).rev() {
+            let part = parts[i];
+            if ids.len() >= REF_MAX_IDS {
+                // Have the maximum number of ids; stop regardless.
+                break;
+            }
+            match part.parse::<u32>() {
+                Ok(v) => {
+                    ids.push(v);
+                    split = i;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if ids.is_empty() {
+            return Err(RefParseError::Format);
+        }
+
+        // Remaining left parts form the node atom string.
+        let node_str = parts[..split].join(".");
+        if node_str.is_empty() {
+            return Err(RefParseError::Format);
+        }
+
+        // ids were collected right-to-left; reverse to restore original order.
+        ids.reverse();
+
+        let node: Atom = node_str.parse().map_err(RefParseError::InvalidNode)?;
+        Ref::new(node, 0, &ids).map_err(RefParseError::InvalidLen)
     }
 }
