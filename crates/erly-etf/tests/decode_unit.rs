@@ -12,7 +12,7 @@
 use erly_etf::DecodeError;
 use erly_etf::{
     BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, decode_term,
-    decode_with_prefix,
+    decode_term_resolving_cache_refs, decode_with_prefix,
 };
 use erly_symbols::{Atom, Pid, Port, Ref};
 
@@ -1466,5 +1466,83 @@ fn new_fun_ext_non_pid_in_pid_position() {
         err,
         DecodeError::NewFunPidExpected { observed_tag: 106 },
         "expected NewFunPidExpected(106) for NIL_EXT in Pid position, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_term error surface (no prefix)
+//
+// The error paths through `decode_term` are shared with `decode_with_prefix`
+// (whose coverage is exhaustive above). These tests pin the entry-point
+// behaviour itself: a tag byte with no payload surfaces Truncated, an
+// unrecognised tag surfaces UnknownTag. The trailing-byte contract is
+// covered by `decode_term_returns_remainder` above.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_term_truncated_after_tag() {
+    // SMALL_INTEGER_EXT (tag 97) requires one payload byte; provide only
+    // the tag. decode_term must surface Truncated, not UnknownTag.
+    assert_eq!(decode_term(&[97]).unwrap_err(), DecodeError::Truncated);
+}
+
+#[test]
+fn decode_term_unknown_tag() {
+    // Tag 0 is unassigned by the ETF spec.
+    assert_eq!(decode_term(&[0]).unwrap_err(), DecodeError::UnknownTag(0));
+}
+
+// ---------------------------------------------------------------------------
+// decode_term_resolving_cache_refs
+//
+// `ATOM_CACHE_REF` (tag 82) at the top level is resolved against the
+// provided per-message attab. Out-of-range indices surface as
+// InvalidAtomCacheRef { tix } -- distinct from the AtomCacheRef error
+// returned when no attab is provided (decode_with_prefix path).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_term_resolving_cache_refs_valid_resolution() {
+    // attab has two atoms; encode a top-level ATOM_CACHE_REF for each
+    // index and confirm it resolves to the expected concrete Atom.
+    let foo = Atom::known("foo");
+    let bar = Atom::known("bar");
+    let attab = [foo.clone(), bar.clone()];
+
+    let (term0, rest0) = decode_term_resolving_cache_refs(&[82, 0], &attab).unwrap();
+    assert_eq!(term0, Term::Atom(foo));
+    assert!(rest0.is_empty());
+
+    let (term1, rest1) = decode_term_resolving_cache_refs(&[82, 1], &attab).unwrap();
+    assert_eq!(term1, Term::Atom(bar));
+    assert!(rest1.is_empty());
+}
+
+#[test]
+fn decode_term_resolving_cache_refs_tix_out_of_range() {
+    // attab has two entries (valid indices 0 and 1). Index 2 (== len) and
+    // index 3 (> len) must both surface InvalidAtomCacheRef { tix }.
+    let attab = [Atom::known("a"), Atom::known("b")];
+
+    assert_eq!(
+        decode_term_resolving_cache_refs(&[82, 2], &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 2 }
+    );
+    assert_eq!(
+        decode_term_resolving_cache_refs(&[82, 3], &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 3 }
+    );
+}
+
+#[test]
+fn decode_term_resolving_cache_refs_empty_attab() {
+    // An empty attab still resolves through the same path: any tix is
+    // out of range, including tix=0. The error shape is identical to
+    // the populated-attab out-of-range case -- distinct from the no-attab
+    // (decode_with_prefix) path which surfaces DecodeError::AtomCacheRef.
+    let attab: [Atom; 0] = [];
+    assert_eq!(
+        decode_term_resolving_cache_refs(&[82, 0], &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 0 }
     );
 }

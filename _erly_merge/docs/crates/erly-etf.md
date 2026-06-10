@@ -185,9 +185,11 @@ sites `.map_err` to their own error type. Helpers:
   or returns the actual shape.
 - `decode_string(&Term) -> Result<String, TermDescription>` -- decodes
   a string from a `Binary`, a charlist (`List` of codepoint integers),
-  or `Nil` (empty). Binary arm uses `from_utf8_lossy`. Charlist arm
-  validates each element strictly: non-integer element or out-of-range
-  codepoint surfaces as a shape error rather than silently truncating.
+  or `Nil` (empty). Binary arm uses strict `String::from_utf8`;
+  invalid UTF-8 bytes surface as `Err(TermDescription)` rather than
+  being silently replaced with U+FFFD. Charlist arm validates each
+  element strictly: non-integer element or out-of-range codepoint
+  surfaces as a shape error rather than silently truncating.
   This is the canonical string decoder for BIF replies; `Nil` as the
   empty charlist is explicitly handled.
 
