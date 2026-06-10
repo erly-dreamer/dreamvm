@@ -418,18 +418,23 @@ consumer surfaces the need). This submodule is the local
 ### `flag` submodule
 
 ```text
-pub fn set_flag(rpc: &mut Rpc, pid: Pid, flag: ProcessFlag)
+pub fn set_flag(rpc: &mut Rpc, flag: ProcessFlag)
     -> Result<(PendingId, DistMessage, ReplyParser<ProcessFlag>), MutateError>;
 
 pub fn set_save_calls(rpc: &mut Rpc, pid: Pid, n: u32)
     -> Result<(PendingId, DistMessage, ReplyParser<u32>), MutateError>;
 ```
 
-`set_flag` wraps `erlang:process_flag/2` (self-target form) called
-via RPC on the remote pid's node. The reply is the previous value
-of the flag, typed as `ProcessFlag`. OTP raises `badarg` on an
-unknown flag or bad value; the parser surfaces
-`MutateError::BadArg`.
+`set_flag` wraps `erlang:process_flag/2` (the self-targeting
+form -- it sets the flag on the calling process, which is `rex`
+when the call is routed via `rpc:call/4`). `set_flag` takes no
+`Pid` argument because `/2` has no per-pid targeting; the RPC
+routes to the peer node, the flag affects `rex` on that node.
+The reply is the previous value of the flag, typed as
+`ProcessFlag`. OTP raises `badarg` on an unknown flag or bad
+value; the parser surfaces `MutateError::BadArg`. For per-pid
+flag setting use [`set_save_calls`] which wraps the `/3` form
+(`save_calls` only).
 
 `set_save_calls` wraps `erlang:process_flag/3` (the only `/3`
 form; `erlang.erl:5517-5521`: `Pid, save_calls, N`). The reply
@@ -758,8 +763,14 @@ canonical type per the CLAUDE.md pitfall; no local copy).
   on the local process, no I/O.
 - The `ReplyParser` is total over the v0.1 OTP documented
   reply shapes for each verb: every documented return value
-  decodes; unexpected shapes return `ReplyParseError` with a
-  precise `context` string and a `TermDescription`.
+  decodes (including the `boolean()` `false` arm of
+  `suspend_process/2` and the structured-map form of the
+  `max_heap_size` flag old-value reply); unexpected shapes
+  return `ReplyParseError` with a precise `context` string and
+  a `TermDescription`. Delegated codec failures (`code`,
+  `supervisor`) surface as typed `CodeCodec` / `SupervisorCodec`
+  variants chaining via `source()` so the codec's diagnostic
+  context is preserved.
 - `is_badrpc` detection runs on every `parse_*_reply` before
   pattern-matching on the success shape (per the CLAUDE.md
   pitfall; canonical idiom from `erly-supervisor`).
