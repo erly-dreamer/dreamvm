@@ -123,8 +123,14 @@ impl DistConnection {
     /// Check that the connection is still alive by sending a tick frame.
     ///
     /// Enqueues a tick and flushes the write buffer to the TCP stream.
-    /// A live connection accepts the write without error; a dead or
-    /// half-closed connection surfaces a write error.
+    /// Returns `Ok(())` when every queued byte lands. On flush failure,
+    /// captures the typed write error into the close reason
+    /// (`NodeDownReason::SendNetTickFailed` when the buffer held only the
+    /// tick; `NodeDownReason::ConnectionClosed` when user data was also
+    /// queued), signals the connection closed, and returns
+    /// `Err(DistTokioError::Closed)`. The typed write error is delivered
+    /// to the consumer via the subsequent `NodeDown` event on the next
+    /// `poll` call.
     ///
     /// This method does NOT read inbound data and therefore does NOT
     /// consume or discard application messages (monitor DOWN, RPC
@@ -379,12 +385,14 @@ impl AsyncAdapter for DistConnection {
         flush_write_buf(stream, &mut self.state).await
     }
 
-    /// Receive available events, waiting until at least one arrives.
+    /// Drive the connection loop for up to one tick interval and return
+    /// whatever events arrived.
     ///
-    /// Drives the connection loop: sends pending ticks, reads inbound bytes,
-    /// feeds the codec, and returns any decoded events. Returns the empty vec
-    /// on a clean timeout slice (no data); returns `DistEvent::Closed` exactly
-    /// once when the transport closes.
+    /// Sends any overdue tick, reads inbound bytes (waiting up to
+    /// `tick_interval` for data to arrive), feeds the codec, and returns
+    /// decoded events. Returns `Ok(vec![])` when the read deadline elapses
+    /// with no data -- a quiet peer is not an error. Returns
+    /// `DistEvent::Closed` exactly once when the transport closes.
     ///
     /// Cancellation: dropping this future mid-read is safe for the socket but
     /// may lose bytes already received from the OS. Consumers should drive

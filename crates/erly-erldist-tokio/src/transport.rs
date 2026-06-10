@@ -347,10 +347,14 @@ impl AsyncDistState {
 // Async I/O helpers for TcpStream
 // ---------------------------------------------------------------------------
 
-/// Try to flush the state's write buffer to the stream.
+/// Flush the state's write buffer to the stream, returning only when every
+/// byte has landed or an error occurs.
 ///
-/// Best-effort: does not loop. Flushes what the OS accepts and leaves the
-/// rest for the next call.
+/// Uses `write_all`, which loops internally until all bytes are written.
+/// Returns `Ok(())` only when every byte in `state.write_buf` has been
+/// delivered to the OS. On failure the caller receives the typed
+/// `DistTokioError::Write(io::Error)` and is expected to map it to
+/// `Closed` and `SendNetTickFailed` as appropriate.
 pub(crate) async fn flush_write_buf(
     stream: &mut TcpStream,
     state: &mut AsyncDistState,
