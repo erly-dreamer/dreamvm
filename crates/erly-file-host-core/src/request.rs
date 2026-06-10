@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use erly_etf::Term;
+use erly_etf::{Term, term_to_u64};
 
 // ---------------------------------------------------------------------------
 // FileRequest
@@ -243,11 +243,13 @@ fn decode_path(t: &Term) -> Option<PathBuf> {
             }
             let mut s = String::with_capacity(elements.len());
             for elem in elements {
-                let n = match elem {
-                    Term::SmallInteger(b) => u32::from(*b),
-                    Term::Integer(n) if *n >= 0 => *n as u32,
-                    _ => return None,
-                };
+                // Accept any non-negative integer shape (SmallInteger,
+                // Integer, BigInt) -- BEAM's ETF spec permits BIG_INTEGER_EXT
+                // for charlist codepoints even though practical encoders
+                // emit SMALL_INTEGER_EXT / INTEGER_EXT for values that fit.
+                // Reject anything that does not fit in u32 (covers all
+                // codepoints, as Unicode tops out at U+10FFFF).
+                let n = u32::try_from(term_to_u64(elem)?).ok()?;
                 let ch = char::from_u32(n)?;
                 s.push(ch);
             }
@@ -264,6 +266,7 @@ fn decode_path(t: &Term) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_etf::{BigInt, Sign};
     use erly_symbols::Atom;
 
     fn atom(s: &'static [u8]) -> Term {
@@ -399,5 +402,64 @@ mod tests {
         let t = Term::Nil;
         let p = decode_path(&t).unwrap();
         assert_eq!(p, PathBuf::new());
+    }
+
+    #[test]
+    fn decode_path_charlist_accepts_bigint_codepoint() {
+        // Codepoint U+1F600 (GRINNING FACE, 128512) constructed as a BigInt
+        // even though it fits in i32 -- BEAM's ETF spec lets encoders emit
+        // BIG_INTEGER_EXT for any integer, and a peer reaching for a non-
+        // standard encoder must still produce a usable path.
+        // 128512 = 0x0001_F600 -> little-endian bytes [0x00, 0xF6, 0x01].
+        let cp = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0x00, 0xF6, 0x01],
+        });
+        let path = Term::List {
+            elements: vec![
+                Term::SmallInteger(b'/'),
+                cp,
+                Term::SmallInteger(b'.'),
+                Term::SmallInteger(b't'),
+                Term::SmallInteger(b'x'),
+                Term::SmallInteger(b't'),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let req = Term::Tuple(vec![atom(b"read_file"), path]);
+        let decoded = decode_request(&req).unwrap();
+        assert!(
+            matches!(decoded, FileRequest::ReadFile(p) if p == std::path::Path::new("/\u{1F600}.txt"))
+        );
+    }
+
+    #[test]
+    fn decode_path_charlist_rejects_too_large_bigint() {
+        // A BigInt magnitude exceeding u32::MAX cannot be a codepoint.
+        // 9 little-endian base-256 digits all 0xFF blow past 64 bits.
+        let cp = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xFF; 9],
+        });
+        let path = Term::List {
+            elements: vec![cp],
+            tail: Box::new(Term::Nil),
+        };
+        let req = Term::Tuple(vec![atom(b"read_file"), path]);
+        assert!(decode_request(&req).is_none());
+    }
+
+    #[test]
+    fn decode_path_charlist_rejects_negative_bigint() {
+        let cp = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0x01],
+        });
+        let path = Term::List {
+            elements: vec![cp],
+            tail: Box::new(Term::Nil),
+        };
+        let req = Term::Tuple(vec![atom(b"read_file"), path]);
+        assert!(decode_request(&req).is_none());
     }
 }
