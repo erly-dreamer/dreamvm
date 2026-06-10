@@ -184,6 +184,51 @@ async fn ping_noproc_surfaces_companion_peer_error() {
     );
 }
 
+/// `dismiss` returns `{error, noproc}` -> `CompanionError::PeerError`.
+///
+/// Mirrors `ping_noproc_surfaces_companion_peer_error` for the dismiss
+/// path. `dismiss_anchor` shares the `{error, Reason}` -> `PeerError`
+/// projection with ping; covering both keeps the per-call mapping
+/// matrix complete.
+#[tokio::test]
+async fn dismiss_noproc_surfaces_companion_peer_error() {
+    let client = installed_client(vec![error_tuple(atom_term("noproc"))]).await;
+    let err = client
+        .dismiss(TIMEOUT)
+        .await
+        .expect_err("expected PeerError");
+    assert!(
+        matches!(
+            err,
+            AnchorTokioClientError::Companion(CompanionError::PeerError { .. })
+        ),
+        "expected PeerError for dismiss, got {err:?}"
+    );
+}
+
+/// `update` returns `{error, timeout}` -> `CompanionError::PeerError`.
+///
+/// `update_anchor` does not run the action list, so its timeout does
+/// not scale with action count; `{error, timeout}` from the companion
+/// surfaces as the generic `PeerError`, not `CleanupTimeoutStillRunning`.
+/// Mirrors the blocking sibling at
+/// `crates/erly-anchor/tests/reply_unwrapping.rs::update_timeout_surfaces_peer_error`.
+#[tokio::test]
+async fn update_timeout_surfaces_peer_error() {
+    let mut client = installed_client(vec![error_tuple(atom_term("timeout"))]).await;
+    let err = client
+        .update(vec![], TIMEOUT)
+        .await
+        .expect_err("expected PeerError");
+    assert!(
+        matches!(
+            err,
+            AnchorTokioClientError::Companion(CompanionError::PeerError { .. })
+        ),
+        "expected PeerError for update, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn cleanup_now_timeout_still_running() {
     let client = installed_client(vec![error_tuple(atom_term("timeout"))]).await;
