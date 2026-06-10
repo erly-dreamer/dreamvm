@@ -81,44 +81,51 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Periodic-audit + consolidation sweep (2026-06).** Multi-axis
-sweep ran fresh, closing the bulk of axis-5's identity-duplication
-findings + axis-2/9 drift, plus the cross-cutting ADR 0025
-sweep that had been queued:
+**External audit-triage round (2026-06-10).** Processed an
+external automated-audit batch of 43 per-crate findings files
+in `~/audits/erly/findings/`, plus a follow-on cross-cutting
+sweep based on items surfaced during triage:
 
-- **Node::start_X_blocking sweep complete (ADR 0025).** All 17
-  owned-adapter `-blocking` capability families now have Node-
-  bound constructors on `erly-node-blocking::Node` over the
-  `NodePeerHandle` adapter-borrow primitive. Backlog entry
-  closed; ADR 0025 *Implementation status* section reflects the
-  shipped surface.
-- **Identity consolidation.** `PeerDirection` / `NodeDownCause` /
-  `node_down_reason_term` moved to `erly-node-substrate` (the
-  byte-duplicated copies in blocking/tokio carried derive drift).
-  `Atom::known(&str)` introduced in `erly-symbols`; ~26
-  production + ~200 test-module + ~146 variant-named (atom,
-  static_atom, atom_sym, atom_for, make_atom, test_atom, atom_of,
-  atom_val) helper sites swept to the canonical. Public test-
-  helper API (`erly_otp_harness::mock::atom`) preserved as
-  deliberate domain abbreviation.
-- **Capability-client constant unification.** `DEFAULT_RPC_TIMEOUT`
-  unified across cprof/eprof/trace blocking+tokio (pub use from
-  `erly-rpc-{blocking,tokio}`); `FPROF_RPC_TIMEOUT` renamed where
-  the 30s override is legitimately different.
-- **Doc-drift swept.** 11 scope docs corrected (stale "Wave 4 /
-  anticipated" framings, redundant Deferred entries pointing at
-  shipped siblings, BadRpc-vs-UnexpectedReply Open Q drift).
-  ADR 0030 Phase 2 status flipped to LANDED.
-- **Test-infra cleanups.** Conformance battery `find_name_for_pid`
-  is now O(1) (reverse Pid->Atom index) in both node crates;
-  battery scenarios exposed as discrete `#[test]`s per implementor
-  (29 tests per node crate; nextest reports per-scenario
-  pass/fail); `OtpClusterFixture::from_specs(Vec<OtpNodeSpec>)`
-  shipped + size cap lifted to 1..=10.
-- **MockAdapter consolidation.** `erly-trace-blocking/tests/
-  cleanup.rs` local mock dropped in favour of harness
-  `MockAdapter::failing()`. `erly-cluster-mutate::describe_term`
-  replaced with `pub(crate) use erly_etf::describe_term`.
+- **Per-crate audit fixes (43 files closed).** Mix of doc-drift
+  (scope-doc enum-block sync, ADR-citation refresh, signature
+  corrections, count-drift), real OTP-fidelity bugs
+  (`erly-fprof-{blocking,tokio}` atom-EXIT identity widening,
+  `erly-childspec` BigInt charlist codepoints, `erly-file-host-core`
+  BigInt codepoints + EFILE_MIN/MAX time clamping,
+  `erly-cluster-mutate` exit/3 OTP-28 version + max_heap_size map
+  + flag-encoding bignum, `erly-erldist` atom_cache decode
+  performance + handshake fail-loud), typed-error preservation
+  (`erly-erldist-blocking` cookie validation,
+  `erly-cluster-mutate` codec error wrapping), test-gap fills
+  (badrpc symmetry, antipattern sweeps), and a high-leverage
+  workspace-wide `with_adapter` doc/`#[doc(hidden)]` sweep (15
+  sibling crates).
+- **Substrate API additions.** `Node::exit_self(self_pid, reason)`
+  added to both `erly-node-blocking` and `erly-node-tokio`,
+  modeling OTP `exit/2` BIF self-suicide semantics
+  (`bif.c:1748-1763` + `erl_proc_sig_queue.c:4758-4763`).
+  `dispatch_exit_to_local` widened with `force_kill_on_normal: bool`.
+  `docs/by-design.md` carries the consumer-facing rationale for
+  the two-method shape. `#[doc(hidden)] Node::_test_inject_mailbox_event`
+  added on `erly-node-tokio` so genserver-tokio tests can drive
+  structured `MailboxEvent::GenCall` (the wire-decode path
+  bypassed by local `Node::send`).
+- **Antipattern sweeps.** `BindFailed` on `erly-node-blocking`
+  widened from `io: io::Error` to `source: Box<dyn Error>` to
+  stop stringifying TLS/EPMD typed errors;
+  `erly-instrument-blocking::integer_term` gained BigInt fallback
+  to match the cluster-mutate / `*_term`-helpers discipline; 11
+  stale `rizer-*` references in fixtures and oracle comments
+  swept to `erly-*`.
+- **Flake fixes.** `erly-cluster-strategy` scripted-emitter
+  half-closes on write then holds-open until client closes
+  (loopback ordering race under cgroup-pids pressure);
+  `erly-erldist-tls-tokio` test bind-with-retry helper resolves
+  the `free_port` TOCTOU AddrInUse.
+- **Audit hygiene.** All declines stanzaed in
+  `~/audits/erly/false-positives.md` (hard vs soft with
+  `Unlock:` lines). `needs-guidance.md` now empty (forward-only;
+  three prior items resolved).
 
 ## Recent discoveries
 
