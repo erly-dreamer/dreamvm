@@ -152,9 +152,14 @@ intake and `AsyncAdapter::poll().await`.
   **Trigger**: a consumer that needs cross-node `group_leader/2` setup
   observability. Mirrors `erly-node-blocking`'s `NodeEvent::IncomingGroupLeader`.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
-  DropNewest` is present; TCP-level backpressure analogous to the
-  blocking node's `Backpressure` variant requires a per-task
-  flow-control signal back to the drive loop).
+  DropNewest`): bounded-drop semantics require `AsyncMailbox` and
+  `MailboxSlot` to carry a bounded channel (`mpsc::Receiver` rather
+  than `mpsc::UnboundedReceiver`), plus a per-task flow-control
+  signal back to the drive loop to propagate backpressure to the
+  inbound TCP stream. The variant has been removed from
+  `MailboxOverflowPolicy` until that design lands; only `Unbounded`
+  is wired. **Trigger**: a consumer with a real bounded-mailbox
+  backpressure workload.
 - **Alias-targeted signal delivery** (alias registry / RPC-reply
   correlation): routing an alias-targeted signal to the local pid
   that minted the alias. node-tokio has no alias-minting API and no
@@ -203,12 +208,6 @@ intake and `AsyncAdapter::poll().await`.
   the handle has to first track the pid set a teardown should reclaim.
   The unsubscribe primitives stay so the cleanup path is a wiring
   step, not a new method, once that design lands.
-- **`MaxHeapSize` fold truncation**: `SpawnOption::MaxHeapSize(n: u64)`
-  folds into `SpawnOpts::other` as `Term::Integer(n as i32)`, which
-  truncates heap sizes greater than `i32::MAX`. This mirrors
-  `erly-node-blocking`'s handling. No consumer reads `SpawnOpts::other`
-  today; revisit when process-options passthrough is wired end-to-end.
-
 ## Design notes
 
 ### Ownership model (ADR 0028)
@@ -334,10 +333,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - `substrate.rs` drives the full `NodeSubstrate` surface
   (identity allocation, `spawn_local_named`, `send`, `reply_gen_call`,
   `reply_spawn_request` for unknown ref) against a guard.
-- `MailboxOverflowPolicy::Unbounded` and
-  `MailboxOverflowPolicy::DropNewest` both exercised in
-  `mode_a.rs` (subscribe / send round-trips).
-  TCP-backpressure-aware policy is deferred (see *Deferred*).
+- `MailboxOverflowPolicy::Unbounded` exercised in `mode_a.rs`
+  (subscribe / send round-trips). Bounded-drop policy deferred
+  (see *Deferred*).
 - `AltactSigSend` (op 37) Pid-targeted message and exit routed;
   covered by `mode_b_routes_altact_sig_send_message_to_local_pid`
   and `mode_b_routes_altact_sig_send_exit_to_local_pid`.
@@ -346,9 +344,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
   all covered in `mode_a.rs`. Variants tied to live I/O
-  (`BindFailed`, `ConnectFailed`, `HandshakeFailed`) surface
-  naturally through the realotp paths and are not
-  individually constructed in unit tests.
+  (`BindFailed`, `ConnectFailed`) surface naturally through
+  the realotp paths and are not individually constructed in
+  unit tests.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map` --
   confirmed at line 2410.
 - All five `just gate` gates green: `cargo fmt --check --all`,

@@ -16,15 +16,17 @@ use erly_symbols::Pid;
 // ---------------------------------------------------------------------------
 
 /// What to do when a mailbox fills up.
+///
+/// Currently only `Unbounded` is wired. Bounded drop semantics require a
+/// different channel type (`mpsc::Receiver` instead of
+/// `mpsc::UnboundedReceiver`) throughout `AsyncMailbox` and `MailboxSlot`,
+/// plus a per-task flow-control signal back to the drive loop. The variant
+/// is deferred until a consumer with a real backpressure workload anchors
+/// the design. See the *Deferred* section of the scope doc.
 #[derive(Clone)]
 pub enum MailboxOverflowPolicy {
     /// Unbounded mailbox. Matches OTP semantics: no bounds check on enqueue.
     Unbounded,
-    /// Drop the message when the channel is full.
-    DropNewest {
-        /// Channel capacity (number of messages buffered before dropping).
-        capacity: usize,
-    },
 }
 
 /// Per-pid mailbox configuration.
@@ -220,7 +222,9 @@ impl MailboxManager {
     /// Create a mailbox subscription for `pid`.
     ///
     /// Returns the `AsyncMailbox` consumer handle. The corresponding
-    /// `MailboxSlot` sender is stored internally.
+    /// `MailboxSlot` sender is stored internally. The `options.policy` field
+    /// is accepted but currently only `Unbounded` is wired; bounded-drop
+    /// semantics are deferred (see the scope doc *Deferred* section).
     pub(crate) fn subscribe(&mut self, pid: Pid, options: MailboxOptions) -> AsyncMailbox {
         let (tx, rx) = mpsc::unbounded_channel();
         self.slots.insert(

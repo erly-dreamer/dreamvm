@@ -465,7 +465,6 @@ mod decode_hook_tests {
         NodeCore::new(
             node_name,
             1,
-            crate::config::NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
             std::sync::Arc::new(tokio::sync::Notify::new()),
         )

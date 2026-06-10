@@ -94,7 +94,6 @@ impl Node {
         let core = NodeCore::new(
             config.name.clone(),
             config.creation,
-            config.mode,
             config.mailbox_overflow_default,
             Arc::clone(&events_notify),
         );
@@ -647,7 +646,6 @@ impl Node {
         let core = Arc::new(Mutex::new(NodeCore::new(
             config.name.clone(),
             config.creation,
-            config.mode,
             config.mailbox_overflow_default,
             Arc::clone(&events_notify),
         )));
@@ -721,11 +719,6 @@ pub struct NodePeerHandle {
 }
 
 impl NodePeerHandle {
-    /// The connected peer's node name.
-    pub fn peer(&self) -> &NodeName {
-        &self.peer_name
-    }
-
     /// Send a raw `DistMessage` to this peer.
     ///
     /// Returns `Err` if the peer's drive task has exited.

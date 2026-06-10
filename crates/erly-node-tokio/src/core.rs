@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use erly_erldist::{
     DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_node_substrate::{SendTarget, monitor_target_to_term};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -26,7 +26,6 @@ struct MonitorEntry {
     target: MonitorTarget,
 }
 
-use crate::config::NodeMode;
 use crate::error::NodeError;
 use crate::events::{NodeDownCause, NodeEvent, PeerDirection};
 use crate::identity::ProcessRegistry;
@@ -94,9 +93,6 @@ pub(crate) struct NodeCore {
     /// Creation counter. Retained for Mode B/C outbound message encoding.
     #[allow(dead_code)]
     pub(crate) creation: u32,
-    /// Node visibility mode. Retained for Mode B/C acceptor predicate.
-    #[allow(dead_code)]
-    pub(crate) mode: NodeMode,
     pub(crate) process_registry: ProcessRegistry,
     pub(crate) named_processes: NamedProcessRegistry,
     pub(crate) mailbox_manager: MailboxManager,
@@ -157,7 +153,6 @@ impl NodeCore {
     pub(crate) fn new(
         name: NodeName,
         creation: u32,
-        mode: NodeMode,
         mailbox_overflow_default: MailboxOverflowPolicy,
         events_notify: Arc<tokio::sync::Notify>,
     ) -> Self {
@@ -166,7 +161,6 @@ impl NodeCore {
         Self {
             name: name.clone(),
             creation,
-            mode,
             process_registry: ProcessRegistry::new(node_atom, creation),
             named_processes: NamedProcessRegistry::new(),
             mailbox_manager: MailboxManager::new(),
@@ -1410,11 +1404,11 @@ impl NodeCore {
     /// Local linked pids: if `trap_exit`, enqueue `MailboxEvent::Exit`; otherwise
     /// enqueue `MailboxEvent::Killed`, fire their monitors DOWN, and recurse.
     ///
-    /// Remote linked pids: send `DistMessage::Exit` to the peer (plain, not
-    /// Payload, matching `erly-node-blocking`'s `propagate_exit_from_kill`).
-    /// The dflag-unaware-ness of this plain-Exit path (sending `Exit` instead of
-    /// `PayloadExit` for dflag-ExitPayload peers) is a known open item shared
-    /// with `erly-node-blocking`; both nodes will be fixed together.
+    /// Remote linked pids: call `send_remote_link_exit`, which inspects the
+    /// peer's negotiated `DFlags` and sends `DistMessage::PayloadExit` (op 24)
+    /// when `DFlag::ExitPayload` is set, or plain `DistMessage::Exit` (op 3)
+    /// otherwise. Mirrors `send_remote_monitor_down`'s dflag dispatch and
+    /// `erly-node-blocking::propagate_exit_from_kill`'s remote branch.
     ///
     /// Mirrors `erly-node-blocking::Node::propagate_exit_from_kill` (link half).
     fn propagate_links_on_death(&mut self, dead: &Pid, reason: Term) {
@@ -1619,14 +1613,41 @@ impl Drop for NodeCore {
     }
 }
 
+/// Encode a `u64` as an ETF `Term`, choosing the smallest lossless
+/// representation.
+///
+/// - Values that fit in `i32::MAX` (31-bit signed) are emitted as
+///   `Term::Integer`, which the OTP wire encoder maps to `SMALL_INTEGER_EXT`
+///   or `INTEGER_EXT` depending on magnitude.
+/// - Larger values are emitted as `Term::BigInt` (little-endian base-256
+///   digits, positive sign), which the encoder maps to `SMALL_BIG_EXT` or
+///   `LARGE_BIG_EXT`. OTP accepts arbitrary-precision integers for
+///   `max_heap_size`, so both paths are valid on the peer.
+fn u64_to_term(n: u64) -> Term {
+    if n <= i32::MAX as u64 {
+        return Term::Integer(n as i32);
+    }
+    let mut digits = n.to_le_bytes().to_vec();
+    // Strip trailing zero bytes (most-significant end in LE representation)
+    // so the BigInt digits are in canonical form.
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}
+
 /// Decode `SpawnOption`s into `SpawnOpts`.
 ///
 /// Returns `(opts, link, monitor)` -- the link/monitor flags are extracted
 /// separately because `send_spawn_reply` and `SpawnRequestHandle` need them
 /// independently of the opts struct. Priority and MaxHeapSize are unknown to
-/// the substrate; fold them into `other` as `Term::Atom` / `Term::Integer`
+/// the substrate; fold them into `other` as `Term::Atom` / integer term
 /// per OTP wire semantics (mirrors `erly-node-blocking`'s inline decoding at
-/// node.rs:2318-2333).
+/// node.rs:2318-2333). `MaxHeapSize` uses `u64_to_term` so values above
+/// `i32::MAX` are encoded as `BigInt` rather than silently truncated.
 fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> (SpawnOpts, bool, bool) {
     let mut link = false;
     let mut monitor = false;
@@ -1639,7 +1660,7 @@ fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> (SpawnOpts
             SpawnOption::Monitor => monitor = true,
             SpawnOption::GroupLeader(p) => gl = Some(p),
             SpawnOption::Priority(atom) => other.push(Term::Atom(atom)),
-            SpawnOption::MaxHeapSize(n) => other.push(Term::Integer(n as i32)),
+            SpawnOption::MaxHeapSize(n) => other.push(u64_to_term(n)),
             SpawnOption::Other(t) => other.push(t),
             _ => {}
         }
@@ -1680,7 +1701,6 @@ mod tests {
         NodeCore::new(
             node_name("local@127.0.0.1"),
             1,
-            NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
             Arc::new(tokio::sync::Notify::new()),
         )
@@ -2329,6 +2349,67 @@ mod tests {
                 "expected plain Exit (op 3) for non-ExitPayload peer; got PayloadExit (op 24)"
             ),
             other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // MaxHeapSize u64 -> Term encoding
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn max_heap_size_small_fits_integer() {
+        // Values at or below i32::MAX must emit as Term::Integer (no BigInt).
+        assert_eq!(u64_to_term(0), Term::Integer(0));
+        assert_eq!(u64_to_term(1), Term::Integer(1));
+        assert_eq!(u64_to_term(i32::MAX as u64), Term::Integer(i32::MAX));
+    }
+
+    #[test]
+    fn max_heap_size_large_emits_bigint_not_truncated() {
+        // Values above i32::MAX must NOT truncate to a negative integer.
+        // u64::MAX folded as `n as i32` would wrap to -1; the fix emits BigInt.
+        let got = u64_to_term(u64::MAX);
+        match &got {
+            Term::BigInt(b) => {
+                assert_eq!(b.sign, Sign::Positive, "BigInt must be positive");
+                // Reconstruct the u64 from the LE digits and verify round-trip.
+                let mut bytes = [0u8; 8];
+                let len = b.digits.len().min(8);
+                bytes[..len].copy_from_slice(&b.digits[..len]);
+                assert_eq!(
+                    u64::from_le_bytes(bytes),
+                    u64::MAX,
+                    "BigInt digits must round-trip to u64::MAX"
+                );
+            }
+            Term::Integer(n) => {
+                panic!("u64::MAX must not truncate to Term::Integer({n}); expected BigInt")
+            }
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_spawn_opts_max_heap_size_u64_max_does_not_truncate() {
+        // Regression: SpawnOption::MaxHeapSize(u64::MAX) must fold to a BigInt
+        // term in SpawnOpts::other, not to a small negative integer.
+        let gl_atom = Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        let gl = Pid::new(gl_atom, 0, 0, 1);
+        let opts = vec![SpawnOption::MaxHeapSize(u64::MAX)];
+        let (spawn_opts, _link, _monitor) = decode_spawn_opts(gl, opts);
+        assert_eq!(
+            spawn_opts.other.len(),
+            1,
+            "expected exactly one other option"
+        );
+        match &spawn_opts.other[0] {
+            Term::BigInt(b) => {
+                assert_eq!(b.sign, Sign::Positive, "BigInt must be positive");
+            }
+            Term::Integer(n) => {
+                panic!("MaxHeapSize(u64::MAX) must not truncate to Term::Integer({n})")
+            }
+            other => panic!("expected BigInt term, got {other:?}"),
         }
     }
 }

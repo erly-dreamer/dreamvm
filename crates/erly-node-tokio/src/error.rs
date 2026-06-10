@@ -100,26 +100,4 @@ pub enum NodeError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
-
-    /// A message could not be dispatched (adapter send error).
-    #[error("dispatch failed: {reason}")]
-    DispatchFailed {
-        /// Description of the failure.
-        reason: String,
-    },
-
-    /// Dist handshake failed.
-    #[error("handshake failed: {reason}")]
-    HandshakeFailed {
-        /// Description of the failure.
-        reason: String,
-    },
-
-    /// Node has been shut down.
-    #[error("node shut down")]
-    Shutdown,
-
-    /// The lock on the shared NodeCore was poisoned.
-    #[error("node core lock poisoned")]
-    LockPoisoned,
 }
