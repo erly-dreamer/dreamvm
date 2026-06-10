@@ -64,7 +64,8 @@ pub mod _internals {
     pub mod native {
         pub use crate::native::{
             args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
-            is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
+            args_set_coverage_mode_none, is_instrumentation_invariant_skip, is_stdlib_module,
+            parse_coverage_support, parse_get_coverage, parse_loaded_modules, parse_reset_coverage,
             parse_set_coverage_mode,
         };
     }

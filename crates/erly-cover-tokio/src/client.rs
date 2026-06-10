@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use erly_cover_blocking::_internals::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
-    is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
+    args_set_coverage_mode_none, is_instrumentation_invariant_skip, is_stdlib_module,
+    parse_coverage_support, parse_get_coverage,
+    parse_loaded_modules as blocking_parse_loaded_modules, parse_reset_coverage,
     parse_set_coverage_mode,
 };
 use erly_cover_blocking::_internals::path::resolve_path;
@@ -140,6 +142,17 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         &self.peer_info
     }
 
+    /// The resolved instrumentation path for the current session.
+    ///
+    /// Returns the path resolved during [`begin`] (`Native` or `FormPatch`).
+    /// Before `begin` is called (or after `end` clears the session state),
+    /// returns `CoverPath::Auto` as the unresolved-path sentinel.
+    ///
+    /// [`begin`]: CoverTokioClient::begin
+    pub fn path(&self) -> CoverPath {
+        self.resolved_path.unwrap_or(CoverPath::Auto)
+    }
+
     /// Graceful shutdown of the async driver task.
     ///
     /// Equivalent to dropping the client; surfaced explicitly so callers
@@ -246,17 +259,30 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         Ok(snap)
     }
 
-    /// End the session: take a final snapshot, stop coverage mode, return the
-    /// snapshot.
+    /// End the session: take a final snapshot, stop coverage mode on the peer,
+    /// and return the snapshot.
     ///
-    /// After `end()`, the client can be used to start a fresh session with
-    /// `begin()` again.
+    /// Issues `code:set_coverage_mode(none)` on the peer to stop coverage
+    /// tracking and free per-module counter arrays. If that RPC fails, the
+    /// error is returned and local state is NOT cleared (the session can be
+    /// retried). On success, the session state is cleared and the client can
+    /// be reused for a fresh `begin()`.
     ///
     /// `begin` must have been called first.
     pub async fn end(&mut self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("end")?;
         let snap = self.native_snapshot(mode).await?;
-        // Mark session as ended before any fallible cleanup.
+        // Stop coverage mode on the peer before clearing local state.
+        // This frees the peer's per-module counter arrays.
+        let stop_env = RpcEnvelope {
+            module: Atom::known("code"),
+            function: Atom::known("set_coverage_mode"),
+            args: args_set_coverage_mode_none(),
+            label: "code:set_coverage_mode/1 (none)",
+        };
+        let stop_reply = self.inner.run_rpc(stop_env).await?;
+        parse_set_coverage_mode(stop_reply).map_err(blocking_to_tokio_err)?;
+        // Clear local state only after successful peer cleanup.
         self.ended = true;
         self.resolved_path = None;
         self.mode = None;
@@ -264,16 +290,17 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         Ok(snap)
     }
 
-    /// Run an async closure and return coverage data collected during its
-    /// execution.
-    ///
-    /// Sequence: `begin` -> run `f` -> `snapshot` -> `end`. Calls `end`
-    /// regardless of whether `f` panics (but async panic handling in Rust
-    /// propagates to the runtime; the `end` call is not guaranteed if the
-    /// runtime is torn down by the panic).
+    /// Convenience wrapper: `begin` -> run `f` -> `end`, returning the
+    /// closure result and the final snapshot.
     ///
     /// This is the ergonomic entry point for the common
     /// "what executed during this async operation?" pattern.
+    ///
+    /// **Panic behaviour.** If `f()` panics, the panic propagates and the
+    /// `end` call is NOT executed. The peer's coverage mode remains active
+    /// until the consumer recovers (via a subsequent `begin`/`end` cycle or
+    /// a peer restart). The v0.1 API does not provide a panic-safe wrapper;
+    /// that would require a drop guard or async unwind support.
     pub async fn between<F, Fut, R>(
         &mut self,
         config: CoverConfig,
@@ -294,14 +321,11 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     // -------------------------------------------------------------------------
 
     /// Verify a session is active. Returns the mode on success or
-    /// `UnexpectedReply` as the closest available error if not.
+    /// `SessionNotBegun` if `begin` has not been called yet.
     fn require_begun(&self, call: &'static str) -> Result<CoverageMode, CoverTokioClientError> {
         match self.mode {
             Some(mode) => Ok(mode),
-            None => Err(CoverTokioClientError::UnexpectedReply {
-                context: call,
-                term: erly_etf::describe_term(&Term::Atom(Atom::known("session_not_begun"))),
-            }),
+            None => Err(CoverTokioClientError::SessionNotBegun { call }),
         }
     }
 
@@ -320,7 +344,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
                 term: erly_etf::describe_term(reason),
             });
         }
-        parse_loaded_modules(reply)
+        blocking_parse_loaded_modules(reply).map_err(blocking_to_tokio_err)
     }
 
     /// Issue `code:get_coverage/2` for each instrumented module and collect
@@ -395,31 +419,20 @@ fn blocking_to_tokio_err(e: erly_cover_blocking::CoverClientError) -> CoverTokio
         BE::NotCovered { module } => CoverTokioClientError::NotCovered { module },
         BE::SpawnNotNegotiated(s) => CoverTokioClientError::SpawnNotNegotiated(s),
         BE::FormPatchDeferred { reason } => CoverTokioClientError::FormPatchDeferred { reason },
-        // These blocking-only variants should not arise from native-path parse helpers,
-        // but map defensively rather than silently discarding.
-        BE::Adapter { source } => CoverTokioClientError::UnexpectedReply {
-            context: "adapter (unexpected in tokio path)",
-            term: erly_etf::TermDescription::Atom(source.to_string()),
+        BE::CoverageSupportUndef => CoverTokioClientError::CoverageSupportUndef,
+        // These blocking-only variants should not arise from native-path parse helpers
+        // (they are specific to the form-patch / anchor code paths), but map to Backend
+        // to preserve the typed source for downcasting rather than discarding the
+        // information or conflating them with FormPatchDeferred.
+        BE::InstrumentationFailed { .. }
+        | BE::CompanionRequired { .. }
+        | BE::AnchorRequired { .. }
+        | BE::AlreadyCovered { .. }
+        | BE::ActionCountOverflow(_) => CoverTokioClientError::Backend {
+            source: Box::new(e),
         },
-        BE::InstrumentationFailed { .. } => CoverTokioClientError::FormPatchDeferred {
-            reason: "instrumentation-failed in tokio path (unexpected)",
-        },
-        BE::CompanionRequired { .. } => CoverTokioClientError::FormPatchDeferred {
-            reason: "companion-required in tokio path (unexpected)",
-        },
-        BE::AnchorRequired { .. } => CoverTokioClientError::FormPatchDeferred {
-            reason: "anchor-required in tokio path (unexpected)",
-        },
-        BE::AlreadyCovered { .. } => CoverTokioClientError::FormPatchDeferred {
-            reason: "already-covered in tokio path (unexpected)",
-        },
-        BE::Cluster { source } => CoverTokioClientError::UnexpectedReply {
-            context: "cluster (unexpected in single-peer tokio path)",
-            term: erly_etf::TermDescription::Atom(source.to_string()),
-        },
-        BE::ActionCountOverflow(_) => CoverTokioClientError::FormPatchDeferred {
-            reason: "action-count-overflow in tokio path (unexpected)",
-        },
+        BE::Adapter { source } => CoverTokioClientError::Backend { source },
+        BE::Cluster { source } => CoverTokioClientError::Backend { source },
     }
 }
 
@@ -428,49 +441,18 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
     match filter {
         ModuleFilter::All => loaded
             .iter()
-            .filter(|m| !is_stdlib_module(m))
+            .filter(|m| !is_stdlib_module(m)) // already excludes cover_* prefix
             .cloned()
             .collect(),
-        ModuleFilter::Include(modules) => modules.clone(),
+        ModuleFilter::Include(modules) => modules
+            .iter()
+            .filter(|m| !is_instrumentation_invariant_skip(m))
+            .cloned()
+            .collect(),
         ModuleFilter::Exclude(excluded) => loaded
             .iter()
-            .filter(|m| !excluded.contains(m))
+            .filter(|m| !excluded.contains(m) && !is_instrumentation_invariant_skip(m))
             .cloned()
             .collect(),
     }
-}
-
-/// Parse `erlang:loaded/0` reply into module atoms.
-fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverTokioClientError> {
-    let items = match &reply {
-        Term::Nil => vec![],
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return Err(CoverTokioClientError::UnexpectedReply {
-                    context: "erlang:loaded/0",
-                    term: erly_etf::describe_term(&reply),
-                });
-            }
-            elements.clone()
-        }
-        _ => {
-            return Err(CoverTokioClientError::UnexpectedReply {
-                context: "erlang:loaded/0",
-                term: erly_etf::describe_term(&reply),
-            });
-        }
-    };
-    let mut modules = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Term::Atom(a) => modules.push(a),
-            other => {
-                return Err(CoverTokioClientError::UnexpectedReply {
-                    context: "erlang:loaded/0 atom",
-                    term: erly_etf::describe_term(&other),
-                });
-            }
-        }
-    }
-    Ok(modules)
 }

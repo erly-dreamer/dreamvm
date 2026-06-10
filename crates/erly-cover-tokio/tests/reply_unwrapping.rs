@@ -110,16 +110,21 @@ async fn coverage_support_false_reply() {
 }
 
 #[tokio::test]
-async fn coverage_support_undef_badrpc_returns_false() {
-    // OTP < 27: coverage_support/0 is undefined; the badrpc EXIT undef maps to false.
+async fn coverage_support_undef_badrpc_returns_coverage_support_undef() {
+    // OTP < 27: coverage_support/0 is undefined.
+    // Per ecosystem-citizenship discipline, this surfaces as a typed error
+    // (CoverageSupportUndef) rather than silently returning false.
     let undef_reason = Term::Tuple(vec![
         atom_term("EXIT"),
         Term::Tuple(vec![atom_term("undef"), Term::Nil]),
     ]);
     let reply = badrpc(undef_reason);
     let client = build_client(vec![reply]);
-    let result = client.coverage_support().await;
-    assert!(!result.unwrap(), "undef should map to false");
+    let err = client.coverage_support().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::CoverageSupportUndef),
+        "expected CoverageSupportUndef for undef badrpc, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -220,12 +225,12 @@ async fn begin_coverage_support_badrpc_surfaces_as_unexpected_reply() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn snapshot_not_begun_returns_unexpected_reply() {
+async fn snapshot_not_begun_returns_session_not_begun() {
     let client = build_client(vec![]);
     let err = client.snapshot().await.unwrap_err();
     assert!(
-        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply when session not begun, got {err:?}"
+        matches!(err, CoverTokioClientError::SessionNotBegun { .. }),
+        "expected SessionNotBegun when session not begun, got {err:?}"
     );
 }
 
@@ -283,12 +288,12 @@ async fn snapshot_not_covered_module_skipped() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn reset_not_begun_returns_unexpected_reply() {
+async fn reset_not_begun_returns_session_not_begun() {
     let client = build_client(vec![]);
     let err = client.reset().await.unwrap_err();
     assert!(
-        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply when session not begun, got {err:?}"
+        matches!(err, CoverTokioClientError::SessionNotBegun { .. }),
+        "expected SessionNotBegun when session not begun, got {err:?}"
     );
 }
 
@@ -358,12 +363,12 @@ async fn snapshot_and_reset_returns_snapshot_and_zeroes() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn end_not_begun_returns_unexpected_reply() {
+async fn end_not_begun_returns_session_not_begun() {
     let mut client = build_client(vec![]);
     let err = client.end().await.unwrap_err();
     assert!(
-        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply when session not begun, got {err:?}"
+        matches!(err, CoverTokioClientError::SessionNotBegun { .. }),
+        "expected SessionNotBegun when session not begun, got {err:?}"
     );
 }
 
@@ -371,10 +376,11 @@ async fn end_not_begun_returns_unexpected_reply() {
 async fn end_returns_final_snapshot() {
     let fn_entry = fn_coverage_entry("run", 1, false);
     let replies = vec![
-        atom_term("true"),
-        atom_term("function"),
-        atom_list(&["my_mod"]),
-        proper_list(vec![fn_entry]),
+        atom_term("true"),           // coverage_support
+        atom_term("function"),       // set_coverage_mode (begin)
+        atom_list(&["my_mod"]),      // erlang:loaded
+        proper_list(vec![fn_entry]), // get_coverage (snapshot in end)
+        atom_term("none"),           // set_coverage_mode(none) in end
     ];
     let mut client = build_client(replies);
     let config = native_config_include("my_mod");
@@ -395,8 +401,9 @@ async fn end_then_begin_again_is_allowed() {
         atom_term("true"),
         atom_term("function"),
         atom_list(&["my_mod"]),
-        // first end snapshot
+        // first end: snapshot + set_coverage_mode(none)
         proper_list(vec![fn_entry.clone()]),
+        atom_term("none"), // set_coverage_mode(none) reply
         // second begin
         atom_term("true"),
         atom_term("function"),
@@ -485,4 +492,172 @@ async fn rpc_timeout_is_configurable() {
     client.set_rpc_timeout(Duration::from_secs(30));
     assert_eq!(client.rpc_timeout(), Duration::from_secs(30));
     assert_ne!(client.rpc_timeout(), default_timeout);
+}
+
+// ---------------------------------------------------------------------------
+// FunctionCounters mode (audit item 10a)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_native_success_function_counters_mode() {
+    // FunctionCounters mode: get_coverage replies with integer counts.
+    let key = Term::Tuple(vec![atom_term("my_fun"), Term::Integer(0)]);
+    let item = Term::Tuple(vec![key, Term::Integer(5)]); // count=5
+    let replies = vec![
+        atom_term("true"),              // coverage_support
+        atom_term("function_counters"), // set_coverage_mode returns previous mode
+        atom_list(&["my_mod"]),         // erlang:loaded
+        proper_list(vec![item]),        // get_coverage (in end)
+        atom_term("none"),              // set_coverage_mode(none) in end
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::FunctionCounters,
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![Atom::known("my_mod")]),
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.function.as_str(), "my_fun");
+    assert_eq!(f.arity, 0);
+    assert_eq!(f.hit, Some(true), "count=5 => hit");
+    assert_eq!(f.call_count, Some(5));
+}
+
+// ---------------------------------------------------------------------------
+// LineCounters mode (audit item 10b)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_native_success_line_counters_mode() {
+    // LineCounters mode: get_coverage replies with {Line, Count} entries.
+    let item1 = Term::Tuple(vec![Term::Integer(10), Term::Integer(3)]);
+    let item2 = Term::Tuple(vec![Term::Integer(15), Term::Integer(0)]);
+    let replies = vec![
+        atom_term("true"),               // coverage_support
+        atom_term("line_counters"),      // set_coverage_mode returns previous mode
+        atom_list(&["my_mod"]),          // erlang:loaded
+        proper_list(vec![item1, item2]), // get_coverage (in end)
+        atom_term("none"),               // set_coverage_mode(none) in end
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::LineCounters,
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![Atom::known("my_mod")]),
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    let placeholder = &snap.modules[0].functions[0];
+    let lines = &placeholder.line_coverage;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].line, 10);
+    assert!(lines[0].hit, "count=3 => hit");
+    assert_eq!(lines[0].call_count, Some(3));
+    assert_eq!(lines[1].line, 15);
+    assert!(!lines[1].hit, "count=0 => not hit");
+    assert_eq!(lines[1].call_count, Some(0));
+}
+
+// ---------------------------------------------------------------------------
+// ModuleFilter::All strips stdlib (audit item 10c)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_with_module_filter_all() {
+    // ModuleFilter::All: loaded includes my_mod and kernel (stdlib).
+    // resolve_module_filter must drop kernel but keep my_mod.
+    // The instrument set passed to set_coverage_mode/get_coverage is [my_mod].
+    let fn_entry = fn_coverage_entry("go", 0, true);
+    let replies = vec![
+        atom_term("true"),                // coverage_support
+        atom_term("function"),            // set_coverage_mode
+        atom_list(&["my_mod", "kernel"]), // erlang:loaded (includes stdlib)
+        proper_list(vec![fn_entry]),      // get_coverage for my_mod
+        atom_term("none"),                // set_coverage_mode(none) in end
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        module_filter: erly_cover_tokio::ModuleFilter::All,
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    // end() issues get_coverage only for my_mod (kernel was filtered out)
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    assert_eq!(snap.modules[0].module.as_str(), "my_mod");
+}
+
+// ---------------------------------------------------------------------------
+// ModuleFilter::Exclude strips user choice and cover_* (audit item 10d)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_with_module_filter_exclude() {
+    // ModuleFilter::Exclude([my_other_mod, cover_server]): loaded includes
+    // my_mod, my_other_mod, cover_server.
+    // resolve_module_filter must:
+    //   - drop my_other_mod (user exclusion)
+    //   - drop cover_server (is_instrumentation_invariant_skip, cover_* prefix)
+    //   - keep my_mod
+    let fn_entry = fn_coverage_entry("go", 0, true);
+    let replies = vec![
+        atom_term("true"),                                      // coverage_support
+        atom_term("function"),                                  // set_coverage_mode
+        atom_list(&["my_mod", "my_other_mod", "cover_server"]), // erlang:loaded
+        proper_list(vec![fn_entry]),                            // get_coverage my_mod
+        atom_term("none"),                                      // set_coverage_mode(none)
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        module_filter: erly_cover_tokio::ModuleFilter::Exclude(vec![Atom::known("my_other_mod")]),
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    // end() issues get_coverage only for my_mod; my_other_mod + cover_server filtered.
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1, "only my_mod should be instrumented");
+    assert_eq!(snap.modules[0].module.as_str(), "my_mod");
+}
+
+// ---------------------------------------------------------------------------
+// CoverPath::Auto resolves to Native (audit item 10e)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_auto_path_resolves_to_native() {
+    // CoverPath::Auto with coverage_support=true + Function mode -> Native.
+    let fn_entry = fn_coverage_entry("go", 0, true);
+    let replies = vec![
+        atom_term("true"),           // coverage_support -> true
+        atom_term("function"),       // set_coverage_mode
+        atom_list(&["my_mod"]),      // erlang:loaded
+        proper_list(vec![fn_entry]), // get_coverage in end
+        atom_term("none"),           // set_coverage_mode(none) in end
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Auto,
+        mode: CoverageMode::Function,
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![Atom::known("my_mod")]),
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    // Auto resolved to Native; path() accessor should reflect this.
+    assert_eq!(
+        client.path(),
+        CoverPath::Native,
+        "Auto with coverage_support=true should resolve to Native"
+    );
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
 }

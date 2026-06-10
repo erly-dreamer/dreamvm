@@ -84,6 +84,15 @@ pub enum CoverTokioClientError {
         module: Atom,
     },
 
+    /// `end`, `snapshot`, `reset`, `snapshot_and_reset`, etc. called before
+    /// `begin`. This is a client-side precondition violation, not a
+    /// wire-level error.
+    #[error("cover session has not been begun (call begin first): {call}")]
+    SessionNotBegun {
+        /// Static call name describing which method was rejected.
+        call: &'static str,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -115,6 +124,29 @@ pub enum CoverTokioClientError {
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(erly_rpc::ZeroCreation),
+
+    /// `code:coverage_support/0` is not exported on the peer, indicating the
+    /// peer runs an OTP version older than 27. The minimum supported peer OTP
+    /// version for the native path is 27.0 (see `mise.toml`). Surfaced via a
+    /// `{badrpc, {'EXIT', {undef, _}}}` reply. Callers should inspect the peer
+    /// version or switch to `CoverPath::FormPatch`.
+    #[error(
+        "code:coverage_support/0 is undefined on peer (OTP < 27?); \
+         native path requires OTP 27+"
+    )]
+    CoverageSupportUndef,
+
+    /// Surfaces an `erly-cover-blocking` typed error that does not map to
+    /// a tokio-specific variant. Use cases: blocking-only error variants
+    /// (`InstrumentationFailed`, `CompanionRequired`, `AnchorRequired`,
+    /// `AlreadyCovered`, `ActionCountOverflow`) that the tokio surface does
+    /// not separately model. The typed source is preserved for downcasting.
+    #[error("backend error: {source}")]
+    Backend {
+        /// The original typed blocking-side error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -268,5 +300,37 @@ mod tests {
 
         let err = CoverTokioClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
+    }
+
+    #[test]
+    fn session_not_begun_displays_call() {
+        let err = CoverTokioClientError::SessionNotBegun { call: "snapshot" };
+        let msg = err.to_string();
+        assert!(msg.contains("snapshot"), "{msg}");
+        assert!(msg.contains("begin"), "{msg}");
+    }
+
+    #[test]
+    fn coverage_support_undef_displays() {
+        let err = CoverTokioClientError::CoverageSupportUndef;
+        let msg = err.to_string();
+        assert!(msg.contains("OTP 27"), "{msg}");
+    }
+
+    #[test]
+    fn backend_wraps_typed_source() {
+        #[derive(Debug)]
+        struct BackendErr;
+        impl std::fmt::Display for BackendErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "backend err detail")
+            }
+        }
+        impl std::error::Error for BackendErr {}
+
+        let err = CoverTokioClientError::Backend {
+            source: Box::new(BackendErr),
+        };
+        assert!(err.to_string().contains("backend err detail"), "{err}");
     }
 }

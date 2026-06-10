@@ -59,6 +59,17 @@ pub fn is_stdlib_module(module: &Atom) -> bool {
     false
 }
 
+/// Returns `true` for modules that MUST NOT be instrumented regardless of
+/// user filter choice -- instrumenting them breaks the cover server itself
+/// (counter feedback loop, instrumentation machinery owner, etc.).
+///
+/// Currently: `cover_` prefix (matches `cover_server` and any future
+/// cover-side helpers). Does NOT include general stdlib apps; that is
+/// `is_stdlib_module`'s job (used only for `ModuleFilter::All`).
+pub fn is_instrumentation_invariant_skip(module: &Atom) -> bool {
+    module.as_str().starts_with("cover_")
+}
+
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------
@@ -87,12 +98,15 @@ pub fn args_coverage_support() -> Term {
 
 /// Parse the reply from `code:coverage_support/0`.
 ///
-/// Returns `true` when the peer replied `true`, `false` for `false` or an OTP
-/// release old enough that `code:coverage_support/0` is undefined.
-/// Any other reply shape is `CoverClientError::UnexpectedReply`.
+/// Returns `true` when the peer replied `true`; `false` when the peer
+/// replied `false`. A `{badrpc, {'EXIT', {undef, _}}}` reply -- indicating
+/// the peer is pre-OTP 27 and does not export `code:coverage_support/0` --
+/// surfaces as `CoverClientError::CoverageSupportUndef` rather than silently
+/// returning `false`. Any other unexpected reply shape is
+/// `CoverClientError::UnexpectedReply`.
 pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
     if is_badrpc_undef(&reply) {
-        return Ok(false);
+        return Err(CoverClientError::CoverageSupportUndef);
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
@@ -174,6 +188,15 @@ pub fn level_atom(mode: CoverageMode) -> Atom {
 /// Build the RPC args for `code:set_coverage_mode(Mode)`.
 pub fn args_set_coverage_mode(mode: CoverageMode) -> Term {
     proper_list(vec![Term::Atom(mode_to_atom(mode))])
+}
+
+/// Build the RPC args for `code:set_coverage_mode(none)`.
+///
+/// Calling `set_coverage_mode(none)` on the peer stops coverage tracking
+/// and frees the per-module counter arrays. Called by session `end()` on
+/// the native path to stop coverage mode on the peer.
+pub fn args_set_coverage_mode_none() -> Term {
+    proper_list(vec![Term::Atom(Atom::known("none"))])
 }
 
 /// Parse the reply from `code:set_coverage_mode/1`.
@@ -277,11 +300,21 @@ pub fn parse_get_coverage(
         // Direct-call path: {'EXIT', {badarg, _}}.
         // `code:get_coverage/2` raises `badarg` when the module was not
         // instrumented. On a direct-call path (not via rpc:call) this
-        // surfaces as `{'EXIT', {badarg, _}}`. Map it to NotCovered so
-        // the survey caller can skip the module rather than aborting.
+        // surfaces as `{'EXIT', {badarg, _}}`. Only map to NotCovered when
+        // the inner reason is badarg -- matching the rex-path's
+        // is_exit_badarg discipline. A non-badarg EXIT (e.g.
+        // {'EXIT', killed}) is not a not-covered signal and stays
+        // UnexpectedReply.
         let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
         if is_exit {
-            return Err(CoverClientError::NotCovered { module });
+            if is_exit_badarg(&reply) {
+                return Err(CoverClientError::NotCovered { module });
+            }
+            // {'EXIT', <something-else>} -- not a not-covered signal.
+            return Err(CoverClientError::UnexpectedReply {
+                context: "code:get_coverage/2",
+                term: shape,
+            });
         }
     }
 
@@ -545,6 +578,35 @@ fn collect_list(t: &Term) -> Option<Vec<Term>> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:loaded/0
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `erlang:loaded/0` into a list of module atoms.
+///
+/// The caller is responsible for issuing the RPC and checking for `{badrpc, _}`
+/// before calling this function. Returns the list of loaded module atoms on
+/// success; `UnexpectedReply` if the reply is not a proper list of atoms.
+pub fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
+    let items = collect_list(&reply).ok_or_else(|| CoverClientError::UnexpectedReply {
+        context: "erlang:loaded/0",
+        term: erly_etf::describe_term(&reply),
+    })?;
+    let mut modules = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Atom(a) => modules.push(a),
+            other => {
+                return Err(CoverClientError::UnexpectedReply {
+                    context: "erlang:loaded/0 atom",
+                    term: erly_etf::describe_term(&other),
+                });
+            }
+        }
+    }
+    Ok(modules)
+}
+
+// ---------------------------------------------------------------------------
 // code:reset_coverage/1
 // ---------------------------------------------------------------------------
 
@@ -593,7 +655,11 @@ mod tests {
     }
 
     #[test]
-    fn coverage_support_undef_means_no_native_coverage() {
+    fn coverage_support_undef_surfaces_as_coverage_support_undef_error() {
+        // Pre-OTP 27: code:coverage_support/0 is undefined.
+        // Must surface loudly (CoverageSupportUndef) rather than silently
+        // returning false -- per ecosystem-citizenship discipline (fail loud
+        // on unsupported OTP version, don't lie about capability).
         let reply = Term::Tuple(vec![
             Term::Atom(Atom::known("badrpc")),
             Term::Tuple(vec![
@@ -601,7 +667,10 @@ mod tests {
                 Term::Tuple(vec![Term::Atom(Atom::known("undef")), Term::Nil]),
             ]),
         ]);
-        assert!(!parse_coverage_support(reply).unwrap());
+        assert!(matches!(
+            parse_coverage_support(reply),
+            Err(CoverClientError::CoverageSupportUndef)
+        ));
     }
 
     #[test]
@@ -829,5 +898,19 @@ mod tests {
     #[test]
     fn is_stdlib_module_user_module() {
         assert!(!is_stdlib_module(&Atom::known("my_worker")));
+    }
+
+    #[test]
+    fn is_instrumentation_invariant_skip_matches_cover_prefix() {
+        // cover_server and future cover_* helpers must never be instrumented.
+        assert!(is_instrumentation_invariant_skip(&Atom::known(
+            "cover_server"
+        )));
+        // "cover" without underscore suffix is NOT in the invariant set.
+        assert!(!is_instrumentation_invariant_skip(&Atom::known("cover")));
+        // Modules with "cover_" in the middle are not affected.
+        assert!(!is_instrumentation_invariant_skip(&Atom::known(
+            "my_cover_thing"
+        )));
     }
 }

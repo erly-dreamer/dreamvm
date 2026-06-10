@@ -128,4 +128,15 @@ pub enum CoverClientError {
         /// Static description of why form-patch was needed but not available.
         reason: &'static str,
     },
+
+    /// `code:coverage_support/0` is not exported on the peer, indicating the
+    /// peer runs an OTP version older than 27. The minimum supported peer OTP
+    /// version for the native path is 27.0 (see `mise.toml`). Surfaced via a
+    /// `{badrpc, {'EXIT', {undef, _}}}` reply. Callers should inspect the peer
+    /// version or switch to `CoverPath::FormPatch`.
+    #[error(
+        "code:coverage_support/0 is undefined on peer (OTP < 27?); \
+         native path requires OTP 27+"
+    )]
+    CoverageSupportUndef,
 }

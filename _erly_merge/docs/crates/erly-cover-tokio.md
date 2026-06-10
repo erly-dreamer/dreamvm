@@ -130,6 +130,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
     pub fn peer(&self) -> &PeerInfo;
+    /// Resolved path (Native/FormPatch); CoverPath::Auto if session not begun.
+    pub fn path(&self) -> CoverPath;
 
     // -- Shutdown --
 
@@ -157,7 +159,9 @@ pub enum CoverTokioClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     UnexpectedReply { context: &'static str, term: TermDescription },
     NotCovered { module: Atom },
-    ResetFailed { reason: String },
+    SessionNotBegun { call: &'static str },
+    CoverageSupportUndef,
+    Backend { source: Box<dyn Error + Send + Sync + 'static> },
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
     DriverGone { call: &'static str },

@@ -15,8 +15,8 @@ use crate::form_patch::{
 };
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
-    is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
-    parse_set_coverage_mode,
+    is_instrumentation_invariant_skip, is_stdlib_module, parse_coverage_support,
+    parse_get_coverage, parse_loaded_modules, parse_reset_coverage, parse_set_coverage_mode,
 };
 use crate::path::resolve_path;
 use crate::types::{
@@ -106,52 +106,22 @@ fn query_loaded_modules<A: Adapter>(
     parse_loaded_modules(reply)
 }
 
-fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
-    let items = collect_list(&reply).ok_or_else(|| CoverClientError::UnexpectedReply {
-        context: "erlang:loaded/0",
-        term: erly_etf::describe_term(&reply),
-    })?;
-    let mut modules = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Term::Atom(a) => modules.push(a),
-            other => {
-                return Err(CoverClientError::UnexpectedReply {
-                    context: "erlang:loaded/0 atom",
-                    term: erly_etf::describe_term(&other),
-                });
-            }
-        }
-    }
-    Ok(modules)
-}
-
-fn collect_list(t: &Term) -> Option<Vec<Term>> {
-    match t {
-        Term::Nil => Some(Vec::new()),
-        Term::List { elements, tail } => {
-            if matches!(tail.as_ref(), Term::Nil) {
-                Some(elements.clone())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Resolve `ModuleFilter` against the loaded module set.
 fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
     match filter {
         ModuleFilter::All => loaded
             .iter()
-            .filter(|m| !is_stdlib_module(m))
+            .filter(|m| !is_stdlib_module(m)) // already excludes cover_* prefix
             .cloned()
             .collect(),
-        ModuleFilter::Include(modules) => modules.clone(),
+        ModuleFilter::Include(modules) => modules
+            .iter()
+            .filter(|m| !is_instrumentation_invariant_skip(m))
+            .cloned()
+            .collect(),
         ModuleFilter::Exclude(excluded) => loaded
             .iter()
-            .filter(|m| !excluded.contains(m))
+            .filter(|m| !excluded.contains(m) && !is_instrumentation_invariant_skip(m))
             .cloned()
             .collect(),
     }
