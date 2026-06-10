@@ -447,7 +447,7 @@ Same-access caveat: a user walking their own release.
 - **`tests/unit_rel_term.rs`** (17 tests). Hand-constructed
   `Term` values for per-`RelApplication`-arity shapes; asserts
   the produced `RelSpec`.
-- **`tests/unit_walk_errors.rs`** (18 tests). Per-`ReleaseError`-
+- **`tests/unit_walk_errors.rs`** (21 tests). Per-`ReleaseError`-
   variant paths from hand-constructed malformed tarballs.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
   rejection tests (`../`, absolute paths).
