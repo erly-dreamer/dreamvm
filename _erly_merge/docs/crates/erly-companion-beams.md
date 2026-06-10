@@ -332,8 +332,8 @@ Three load-bearing decisions:
   .beam.** Rejected the "compile against the oldest, rely on
   forward compat" shape -- BEAM `.beam` files do not promise
   forward compat across major releases. The matrix is small
-  (3 .beams at v0.1; one per major OTP in the supported
-  range) and the cost is mechanical.
+  (one .beam per major OTP in the supported range) and the
+  cost is mechanical.
 
 - **Layer 2 placement.** This crate is data + a picker
   function; it does not orchestrate anything. The `Atom`
