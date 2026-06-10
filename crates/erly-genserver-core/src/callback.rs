@@ -38,6 +38,21 @@ pub enum CallReply<S> {
         /// The final state, delivered to [`GenServer::terminate`].
         state: S,
     },
+    /// Stop the server without replying to the caller.
+    ///
+    /// The caller hangs waiting for a reply until its timeout fires. Use this
+    /// when the server must stop but the design intends no reply to be sent --
+    /// for example, when the call itself triggered an unrecoverable error and
+    /// the caller is expected to handle the timeout.
+    ///
+    /// OTP reference: `gen_server.erl:2561-2562` -- `{ok, {stop, Reason, NState}}`
+    /// terminates without sending a reply.
+    StopNoReply {
+        /// The exit reason, delivered to [`GenServer::terminate`].
+        reason: Term,
+        /// The final state, delivered to [`GenServer::terminate`].
+        state: S,
+    },
 }
 
 /// The reply returned by [`GenServer::handle_cast`].
@@ -154,6 +169,21 @@ pub trait GenServer: Send + 'static {
     /// Override to answer `sys:get_state`, `sys:get_status`, etc.
     fn handle_sys(state: Self::State, _message: SystemMessage) -> SysReply<Self::State> {
         SysReply::Ignore { state }
+    }
+
+    /// Whether the process should trap EXIT signals.
+    ///
+    /// When `true` (the default), EXIT signals from linked processes are
+    /// converted to `{'EXIT', From, Reason}` messages and delivered via
+    /// [`GenServer::handle_info`], matching OTP's `gen_server` behaviour:
+    /// OTP spawns gen_server processes via `proc_lib`, which sets
+    /// `process_flag(trap_exit, true)` before calling `init` so the
+    /// supervisor link does not kill the gen_server on a linked-process exit.
+    ///
+    /// Override to return `false` if the process should propagate EXIT signals
+    /// instead of converting them to messages.
+    fn trap_exit() -> bool {
+        true
     }
 
     /// Called when the server is stopping. `reason` is the stop reason

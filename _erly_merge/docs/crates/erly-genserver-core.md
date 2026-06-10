@@ -60,9 +60,11 @@ sync/async split forces them to:
     (`NodeSubstrate::reply_gen_call`, fire-and-forget) and reports loop
     continuation. **Generic over the state type `St`, not over a
     callback trait**, so both runtimes call it.
-  - The sync `GenServer` trait, `spawn_genserver<G: GenServer, S>` (the
-    OTP `gen_server:init_it/6` sequence over the substrate), and the
-    sync `dispatch_event<G>(SubstrateEvent, G::State) -> Outcome` -- the
+  - The sync `GenServer` trait, `spawn_genserver<G: GenServer, S>` (an
+    init+spawn sequence inspired by OTP's `gen_server:init_it/6` over the
+    substrate, with `init` kept synchronous on the caller's thread and
+    `init` return collapsed to `Result<State, Term>`), and the sync
+    `dispatch_event<G>(SubstrateEvent, G::State) -> Outcome` -- the
     ready-made sync surface a synchronous BYO runtime drives directly.
 
 - **Per-runtime (the bridge crates):** the callback trait flavour (sync
@@ -90,8 +92,9 @@ model ("which callback, with what").
 ```text
 // callback.rs
 trait GenServer { type State; init; handle_call; handle_cast;
-                  handle_info; handle_sys (default ignore); terminate }
-enum CallReply<S> { Reply, Defer, Stop }
+                  handle_info; handle_sys (default ignore);
+                  trap_exit (default true); terminate }
+enum CallReply<S> { Reply, Defer, Stop, StopNoReply }
 enum CastReply<S> { Continue, Stop }
 enum InfoReply<S> { Continue, Stop }
 enum SysReply<S>  { Reply, Ignore }
@@ -101,8 +104,17 @@ enum Dispatch { Call(GenCallEnvelope), Cast(Term), Info(Term),
                 Sys { from_pid: Pid, tag: GenCallTag, message: SystemMessage },
                 Ignore }
 fn classify(SubstrateEvent) -> Dispatch
-enum Outcome<S> { Continue, Stop, Reply, StopWithReply, SysReply }
-enum ApplyResult<S> { Continue, Stop }
+enum Outcome<S> { Continue(S), Stop { reason, state },
+                  Reply { envelope, reply_term, state },
+                  StopNoReply { reason, state },
+                  StopWithReply { envelope, reply_term, reason, state },
+                  SysReply { envelope, reply_term, state } }
+enum ApplyResult<S> {
+    Continue(S),
+    Stop { reason: Term, state: S },
+    StopWithReply { envelope: Box<GenCallEnvelope>, reply_term: Term,
+                    reason: Term, state: S },
+}
 fn outcome_from_call_reply<St>(CallReply<St>, GenCallEnvelope) -> Outcome<St>
 fn outcome_from_cast_reply<St>(CastReply<St>) -> Outcome<St>
 fn outcome_from_info_reply<St>(InfoReply<St>) -> Outcome<St>
@@ -137,6 +149,35 @@ enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
   pump node events. A proper fix needs the tokio awaitable node-event
   primitive (a node-tier change); tracked in `backlog.md` (latent bugs
   #1/#2).
+
+- **`handle_continue` support.** OTP's `gen_server` supports returning
+  `{continue, Continue}` from any callback to trigger `handle_continue/2`
+  before the next external message is processed (`gen_server.erl:439-442`,
+  `:2290-2299`). This requires a new `HandleContinueReply` variant, a new
+  callback, new `Outcome` plumbing through `apply_outcome`, and new drive
+  loop integration in the blocking and tokio bridges. None of this exists
+  yet. Trigger: a consumer building a stateful protocol gen_server where
+  init-time work must yield to the message loop quickly without blocking
+  the mailbox.
+
+- **Action support (timeout, hibernate, `{timeout, T, Msg}`).** OTP
+  callbacks can return a timeout or hibernate action alongside any reply
+  variant (`gen_server.erl:678-744` action type, `:2596-2626` handling).
+  The current `CallReply` / `CastReply` / `InfoReply` enums carry only
+  state; they have no action slot. Adding actions requires widening every
+  reply enum and threading action dispatch through the drive loops.
+  Trigger: a consumer needing timeout-driven retries or hibernation that
+  today must drive its own deadline tracking through the message loop.
+
+- **Extended `init` return shapes.** OTP's `gen_server:init/1` can return
+  `{ok, State}`, `{ok, State, Action}`, `{stop, Reason}`, `{stop, Reason,
+  State}`, or `{error, Reason}` (`gen_server.erl:394-400`). The current
+  `init` return is `Result<State, Term>`, which collapses all five into two
+  branches: `Ok(State)` (treated as `{ok, State}`, no init-time action)
+  and `Err(reason)` (treated as `{stop, Reason}`). The distinction between
+  `{stop, Reason}` and `{error, Reason}` matters for supervisor restart
+  accounting. Trigger: a consumer needing to distinguish init-time stop
+  from init-time error for correct supervisor restart semantics.
 
 ## ADR-0008 oracle posture
 
@@ -194,9 +235,14 @@ this crate; neither requires that this crate know about their runtimes.
       `erly-node-substrate-conformance` driving `dispatch_event` +
       `apply_outcome`) live here (`tests/cross_substrate.rs`).
 - [x] Callback-dispatch unit tests (`tests/callback_dispatch.rs`,
-      11 tests): `GenServer` trait dispatch without node I/O --
-      call/cast/info/sys routing, `terminate` lifecycle, init teardown,
-      and `Killed`-mailbox forwarding.
+      15 tests): `GenServer` trait dispatch without node I/O --
+      call/cast/info/sys routing, all reply variants including
+      `StopNoReply` and `Defer`.
+- [x] Dispatch-internals unit tests (`tests/dispatch_internals.rs`,
+      12 tests): direct coverage of `outcome_from_*` mappers and
+      `classify` -- each `SubstrateEvent` variant mapped to the
+      expected `Dispatch`, each reply variant mapped to the expected
+      `Outcome`.
 - [x] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
 - [x] `just preflight` green.
 

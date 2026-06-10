@@ -15,8 +15,10 @@
 //!   with what argument), plus the `outcome_from_*` mappers. Pure; no I/O.
 //! - [`dispatch_event`] -- the ready-made sync dispatch surface over
 //!   [`classify`] + the mappers.
-//! - [`spawn_genserver`] -- the OTP-faithful `gen_server:init_it/6` sequence
-//!   over any [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
+//! - [`spawn_genserver`] -- an init+spawn sequence inspired by OTP's
+//!   `gen_server:init_it/6` over any
+//!   [`NodeSubstrate`](erly_node_substrate::NodeSubstrate); see the function
+//!   doc for simplifications relative to OTP.
 //! - [`apply_outcome`] -- performs reply I/O via the substrate seam and
 //!   reports loop continuation. Generic over `St` (not a callback trait) so
 //!   both runtimes call it.

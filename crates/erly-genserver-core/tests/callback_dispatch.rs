@@ -289,3 +289,228 @@ fn gen_call_envelope_clones() {
     assert_eq!(env.from_pid, cloned.from_pid);
     assert_eq!(env.request, cloned.request);
 }
+
+// ---------------------------------------------------------------------------
+// Additional dispatch tests: stop/defer/StopNoReply through dispatch_event +
+// apply_outcome, exercising the full callback->outcome->apply chain.
+// ---------------------------------------------------------------------------
+
+/// handle_info returning Stop terminates the loop: apply_outcome returns Stop.
+#[test]
+fn handle_info_returning_stop_terminates_loop() {
+    use erly_genserver_core::{ApplyResult, InfoReply, apply_outcome, dispatch_event};
+    use erly_node_substrate::SubstrateEvent;
+    use erly_node_substrate_conformance::StubSubstrate;
+
+    struct InfoStopper;
+    impl GenServer for InfoStopper {
+        type State = u32;
+        fn init(_args: Term) -> Result<u32, Term> {
+            Ok(0)
+        }
+        fn handle_call(state: u32, _e: GenCallEnvelope) -> CallReply<u32> {
+            CallReply::Reply {
+                reply_term: Term::Nil,
+                state,
+            }
+        }
+        fn handle_cast(state: u32, _m: Term) -> CastReply<u32> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: u32, _m: Term) -> InfoReply<u32> {
+            InfoReply::Stop {
+                reason: Term::Atom(Atom::known("stop_now")),
+                state,
+            }
+        }
+    }
+
+    let mut stub = StubSubstrate::new("host@stub");
+    let event = SubstrateEvent::Message(Term::Atom(Atom::known("any")));
+    let outcome = dispatch_event::<InfoStopper>(event, 42u32);
+    let result = apply_outcome(&mut stub, outcome);
+    match result {
+        ApplyResult::Stop { reason, state } => {
+            assert_eq!(reason, Term::Atom(Atom::known("stop_now")));
+            assert_eq!(state, 42u32);
+        }
+        _ => panic!("expected ApplyResult::Stop"),
+    }
+}
+
+/// handle_cast returning Stop terminates the loop: apply_outcome returns Stop.
+#[test]
+fn handle_cast_returning_stop_terminates_loop() {
+    use erly_genserver_core::{ApplyResult, apply_outcome, dispatch_event};
+    use erly_node_substrate::SubstrateEvent;
+    use erly_node_substrate_conformance::StubSubstrate;
+
+    struct CastStopper;
+    impl GenServer for CastStopper {
+        type State = u32;
+        fn init(_args: Term) -> Result<u32, Term> {
+            Ok(0)
+        }
+        fn handle_call(state: u32, _e: GenCallEnvelope) -> CallReply<u32> {
+            CallReply::Reply {
+                reply_term: Term::Nil,
+                state,
+            }
+        }
+        fn handle_cast(state: u32, _m: Term) -> CastReply<u32> {
+            CastReply::Stop {
+                reason: Term::Atom(Atom::known("cast_stop")),
+                state,
+            }
+        }
+        fn handle_info(state: u32, _m: Term) -> InfoReply<u32> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let mut stub = StubSubstrate::new("host@stub");
+    // Deliver as a `{'$gen_cast', msg}` message so classify routes it to handle_cast.
+    let cast_event = SubstrateEvent::Message(Term::Tuple(vec![
+        Term::Atom(Atom::known("$gen_cast")),
+        Term::Atom(Atom::known("stop_please")),
+    ]));
+    let outcome = dispatch_event::<CastStopper>(cast_event, 7u32);
+    let result = apply_outcome(&mut stub, outcome);
+    match result {
+        ApplyResult::Stop { reason, state } => {
+            assert_eq!(reason, Term::Atom(Atom::known("cast_stop")));
+            assert_eq!(state, 7u32);
+        }
+        _ => panic!("expected ApplyResult::Stop"),
+    }
+}
+
+/// handle_call returning Defer does not send a reply immediately.
+///
+/// The consumer holds the envelope and replies later via
+/// `Node::reply_gen_call`. No reply op should appear in the substrate after
+/// apply_outcome.
+#[test]
+fn handle_call_returning_defer_does_not_reply_until_explicit_call() {
+    use erly_genserver_core::{ApplyResult, apply_outcome, dispatch_event};
+    use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+    use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
+
+    struct DeferServer;
+    impl GenServer for DeferServer {
+        type State = Option<GenCallEnvelope>;
+        fn init(_args: Term) -> Result<Self::State, Term> {
+            Ok(None)
+        }
+        fn handle_call(_state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+            // Hold on to the envelope for a deferred reply.
+            CallReply::Defer {
+                envelope: envelope.clone(),
+                state: Some(envelope),
+            }
+        }
+        fn handle_cast(state: Self::State, _m: Term) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: Self::State, _m: Term) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let mut stub = StubSubstrate::new("host@stub");
+    let envelope = GenCallEnvelope {
+        from_pid: test_pid(),
+        tag: GenCallTag::Mref(test_ref()),
+        request: Term::Atom(Atom::known("work")),
+    };
+    let event = SubstrateEvent::GenCall {
+        envelope: envelope.clone(),
+    };
+    let outcome = dispatch_event::<DeferServer>(event, None);
+    let result = apply_outcome(&mut stub, outcome);
+
+    // No reply must have been sent yet.
+    let ops_so_far = stub.ops();
+    let reply_ops: Vec<_> = ops_so_far
+        .iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert!(
+        reply_ops.is_empty(),
+        "Defer must not send a reply immediately; ops: {ops_so_far:?}"
+    );
+
+    // The loop should still be running (Continue).
+    assert!(
+        matches!(result, ApplyResult::Continue(_)),
+        "expected Continue after Defer"
+    );
+
+    // Explicit deferred reply via the substrate.
+    stub.reply_gen_call(&envelope, Term::Atom(Atom::known("deferred_ok")))
+        .expect("reply succeeds");
+
+    let ops_after = stub.ops();
+    let reply_ops: Vec<_> = ops_after
+        .iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert_eq!(reply_ops.len(), 1, "exactly one reply after explicit call");
+}
+
+/// handle_call returning StopNoReply terminates the loop with no reply sent.
+#[test]
+fn handle_call_stop_noreply_terminates_without_reply() {
+    use erly_genserver_core::{ApplyResult, apply_outcome, dispatch_event};
+    use erly_node_substrate::SubstrateEvent;
+    use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
+
+    struct StopNoReplyServer;
+    impl GenServer for StopNoReplyServer {
+        type State = u32;
+        fn init(_args: Term) -> Result<u32, Term> {
+            Ok(0)
+        }
+        fn handle_call(state: u32, _env: GenCallEnvelope) -> CallReply<u32> {
+            CallReply::StopNoReply {
+                reason: Term::Atom(Atom::known("fatal")),
+                state,
+            }
+        }
+        fn handle_cast(state: u32, _m: Term) -> CastReply<u32> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: u32, _m: Term) -> InfoReply<u32> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let mut stub = StubSubstrate::new("host@stub");
+    let envelope = GenCallEnvelope {
+        from_pid: test_pid(),
+        tag: GenCallTag::Mref(test_ref()),
+        request: Term::Atom(Atom::known("trigger")),
+    };
+    let event = SubstrateEvent::GenCall { envelope };
+    let outcome = dispatch_event::<StopNoReplyServer>(event, 9u32);
+    let result = apply_outcome(&mut stub, outcome);
+
+    // No reply must have been sent.
+    let reply_ops: Vec<_> = stub
+        .ops()
+        .into_iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert!(
+        reply_ops.is_empty(),
+        "StopNoReply must not send a reply; ops: {reply_ops:?}"
+    );
+
+    match result {
+        ApplyResult::Stop { reason, state } => {
+            assert_eq!(reason, Term::Atom(Atom::known("fatal")));
+            assert_eq!(state, 9u32);
+        }
+        _ => panic!("expected ApplyResult::Stop"),
+    }
+}

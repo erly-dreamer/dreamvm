@@ -1,0 +1,323 @@
+//! Direct unit tests for `outcome_from_*` mappers and `classify`.
+//!
+//! These tests exercise the pure routing and reply-mapping primitives in
+//! isolation, without a full GenServer impl or drive loop. They serve as
+//! executable documentation of the expected mapping from each reply variant
+//! to its Outcome, and from each SubstrateEvent to its Dispatch.
+
+use erly_etf::Term;
+use erly_genserver_core::{
+    ApplyResult, CallReply, CastReply, Dispatch, InfoReply, Outcome, SysReply, apply_outcome,
+    classify, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
+    outcome_from_sys_reply,
+};
+use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SpawnRequest, SubstrateEvent,
+};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn caller_pid() -> Pid {
+    Pid::new(Atom::known("caller@stub"), 9, 0, 1)
+}
+
+fn tag_ref() -> Ref {
+    Ref::new(Atom::known("caller@stub"), 1, &[42, 0, 0]).expect("valid ref")
+}
+
+fn test_envelope() -> GenCallEnvelope {
+    GenCallEnvelope {
+        from_pid: caller_pid(),
+        tag: GenCallTag::Mref(tag_ref()),
+        request: Term::Atom(Atom::known("ping")),
+    }
+}
+
+fn normal() -> Term {
+    Term::Atom(Atom::known("normal"))
+}
+
+fn ok() -> Term {
+    Term::Atom(Atom::known("ok"))
+}
+
+// ---------------------------------------------------------------------------
+// outcome_from_call_reply tests
+// ---------------------------------------------------------------------------
+
+/// CallReply::Stop propagates reply, reason, and state into StopWithReply.
+#[test]
+fn outcome_from_call_reply_stop_carries_envelope_and_reply() {
+    let envelope = test_envelope();
+    let reply = CallReply::Stop {
+        reply_term: ok(),
+        reason: normal(),
+        state: 42u32,
+    };
+    let outcome = outcome_from_call_reply(reply, envelope.clone());
+    match outcome {
+        Outcome::StopWithReply {
+            envelope: env,
+            reply_term,
+            reason,
+            state,
+        } => {
+            assert_eq!(env.from_pid, envelope.from_pid, "envelope propagated");
+            assert_eq!(reply_term, ok());
+            assert_eq!(reason, normal());
+            assert_eq!(state, 42u32);
+        }
+        _ => panic!("expected Outcome::StopWithReply"),
+    }
+}
+
+/// CallReply::StopNoReply produces Outcome::StopNoReply -- no reply envelope.
+#[test]
+fn outcome_from_call_reply_stop_noreply_drops_envelope() {
+    let envelope = test_envelope();
+    let reply = CallReply::StopNoReply {
+        reason: normal(),
+        state: 99u32,
+    };
+    let outcome = outcome_from_call_reply(reply, envelope);
+    match outcome {
+        Outcome::StopNoReply { reason, state } => {
+            assert_eq!(reason, normal());
+            assert_eq!(state, 99u32);
+        }
+        _ => panic!("expected Outcome::StopNoReply"),
+    }
+}
+
+/// CallReply::Defer produces Outcome::Continue; no reply is attached.
+#[test]
+fn outcome_from_call_reply_defer_drops_envelope() {
+    let deferred_envelope = test_envelope();
+    let reply_envelope = test_envelope();
+    let reply = CallReply::Defer {
+        envelope: deferred_envelope,
+        state: 7u32,
+    };
+    let outcome = outcome_from_call_reply(reply, reply_envelope);
+    match outcome {
+        Outcome::Continue(state) => assert_eq!(state, 7u32),
+        _ => panic!("expected Outcome::Continue for Defer"),
+    }
+}
+
+/// CastReply::Stop produces Outcome::Stop -- no envelope.
+#[test]
+fn outcome_from_cast_reply_stop_terminates_no_envelope() {
+    let reply = CastReply::Stop {
+        reason: normal(),
+        state: 5u32,
+    };
+    let outcome = outcome_from_cast_reply(reply);
+    match outcome {
+        Outcome::Stop { reason, state } => {
+            assert_eq!(reason, normal());
+            assert_eq!(state, 5u32);
+        }
+        _ => panic!("expected Outcome::Stop"),
+    }
+}
+
+/// InfoReply::Stop produces Outcome::Stop -- no envelope.
+#[test]
+fn outcome_from_info_reply_stop_terminates_no_envelope() {
+    let reply = InfoReply::Stop {
+        reason: normal(),
+        state: 3u32,
+    };
+    let outcome = outcome_from_info_reply(reply);
+    match outcome {
+        Outcome::Stop { reason, state } => {
+            assert_eq!(reason, normal());
+            assert_eq!(state, 3u32);
+        }
+        _ => panic!("expected Outcome::Stop"),
+    }
+}
+
+/// SysReply::Ignore produces Outcome::Continue -- no reply is sent.
+#[test]
+fn outcome_from_sys_reply_ignore_no_envelope() {
+    let reply = SysReply::Ignore { state: 0u32 };
+    let pid = caller_pid();
+    let tag = GenCallTag::Mref(tag_ref());
+    let outcome = outcome_from_sys_reply(reply, pid, tag);
+    assert!(matches!(outcome, Outcome::Continue(0u32)));
+}
+
+// ---------------------------------------------------------------------------
+// classify tests
+// ---------------------------------------------------------------------------
+
+/// classify(Exit) synthesises `{'EXIT', from_pid, reason}` and routes to Info.
+#[test]
+fn classify_exit_synthesizes_exit_tuple() {
+    let from = Pid::new(Atom::known("other@host"), 2, 0, 1);
+    let reason = Term::Atom(Atom::known("killed"));
+    let event = SubstrateEvent::Exit {
+        from: from.clone(),
+        reason: reason.clone(),
+    };
+    let dispatch = classify(event);
+    match dispatch {
+        Dispatch::Info(msg) => match msg {
+            Term::Tuple(els) => {
+                assert_eq!(els.len(), 3);
+                assert_eq!(els[0], Term::Atom(Atom::known("EXIT")));
+                assert_eq!(els[1], Term::Pid(from));
+                assert_eq!(els[2], reason);
+            }
+            _ => panic!("expected Tuple for EXIT info message"),
+        },
+        _ => panic!("expected Dispatch::Info for Exit event"),
+    }
+}
+
+/// classify(MonitorDown) synthesises `{'DOWN', Ref, process, Object, Reason}`.
+#[test]
+fn classify_monitor_down_synthesizes_down_tuple() {
+    let ref_ = Ref::new(Atom::known("mon@host"), 1, &[1, 0, 0]).expect("valid ref");
+    let target = Term::Pid(Pid::new(Atom::known("target@host"), 3, 0, 1));
+    let reason = Term::Atom(Atom::known("noproc"));
+    let event = SubstrateEvent::MonitorDown {
+        ref_: ref_.clone(),
+        target: target.clone(),
+        reason: reason.clone(),
+    };
+    let dispatch = classify(event);
+    match dispatch {
+        Dispatch::Info(msg) => match msg {
+            Term::Tuple(els) => {
+                assert_eq!(els.len(), 5);
+                assert_eq!(els[0], Term::Atom(Atom::known("DOWN")));
+                assert_eq!(els[1], Term::Reference(ref_));
+                assert_eq!(els[2], Term::Atom(Atom::known("process")));
+                assert_eq!(els[3], target);
+                assert_eq!(els[4], reason);
+            }
+            _ => panic!("expected Tuple for DOWN info message"),
+        },
+        _ => panic!("expected Dispatch::Info for MonitorDown event"),
+    }
+}
+
+/// classify(NodeUp) synthesises `{nodeup, Node}`.
+#[test]
+fn classify_node_up_synthesizes_nodeup() {
+    let node = NodeName::parse("peer@host").expect("valid node name");
+    let event = SubstrateEvent::NodeUp(node);
+    let dispatch = classify(event);
+    match dispatch {
+        Dispatch::Info(msg) => match msg {
+            Term::Tuple(els) => {
+                assert_eq!(els.len(), 2);
+                assert_eq!(els[0], Term::Atom(Atom::known("nodeup")));
+                assert_eq!(els[1], Term::Atom(Atom::known("peer@host")));
+            }
+            _ => panic!("expected Tuple for nodeup message"),
+        },
+        _ => panic!("expected Dispatch::Info for NodeUp event"),
+    }
+}
+
+/// classify(NodeDown) synthesises `{nodedown, Node}`; reason is intentionally discarded.
+///
+/// The canonical OTP `{nodedown, Node}` two-tuple shape matches all standard
+/// OTP receivers. Preserving `reason` would diverge from OTP's standard
+/// gen_server nodedown message shape.
+#[test]
+fn classify_node_down_synthesizes_nodedown_dropping_reason() {
+    let node = NodeName::parse("peer@host").expect("valid node name");
+    let reason = Term::Atom(Atom::known("net_tick_timeout"));
+    let event = SubstrateEvent::NodeDown { node, reason };
+    let dispatch = classify(event);
+    match dispatch {
+        Dispatch::Info(msg) => match msg {
+            Term::Tuple(els) => {
+                // canonical {nodedown, Node} is a 2-tuple; reason is not present
+                assert_eq!(els.len(), 2);
+                assert_eq!(els[0], Term::Atom(Atom::known("nodedown")));
+                assert_eq!(els[1], Term::Atom(Atom::known("peer@host")));
+            }
+            _ => panic!("expected Tuple for nodedown message"),
+        },
+        _ => panic!("expected Dispatch::Info for NodeDown event"),
+    }
+}
+
+/// classify(SpawnRequest) returns Dispatch::Ignore.
+///
+/// A gen_server is not a spawn host; inbound SPAWN_REQUEST has no reply path
+/// in the gen_server model and must not be forwarded to handle_info.
+#[test]
+fn classify_spawn_request_returns_ignore() {
+    use erly_node_substrate::{SpawnMfa, SpawnOpts};
+    let request = SpawnRequest {
+        from: Pid::new(Atom::known("caller@host"), 1, 0, 1),
+        ref_: Ref::new(Atom::known("req@host"), 1, &[1, 0, 0]).expect("valid ref"),
+        mfa: SpawnMfa {
+            module: Atom::known("mod"),
+            function: Atom::known("fun"),
+            arity: 0,
+        },
+        args: Term::Nil,
+        opts: SpawnOpts {
+            link: false,
+            monitor: false,
+            group_leader: None,
+            other: vec![],
+        },
+        trace_token: None,
+    };
+    let event = SubstrateEvent::SpawnRequest { request };
+    assert!(matches!(classify(event), Dispatch::Ignore));
+}
+
+// ---------------------------------------------------------------------------
+// apply_outcome tests for StopNoReply
+// ---------------------------------------------------------------------------
+
+/// apply_outcome(StopNoReply) returns ApplyResult::Stop with no reply sent.
+#[test]
+fn apply_outcome_stop_noreply_no_reply_sent() {
+    let mut stub = StubSubstrate::new("host@stub");
+    let opts = SpawnOptions { trap_exit: true };
+    let (pid, _mb) = stub
+        .spawn_local_named(Atom::known("gs"), opts)
+        .expect("spawn");
+
+    let outcome = Outcome::<u32>::StopNoReply {
+        reason: normal(),
+        state: 55u32,
+    };
+    let result = apply_outcome(&mut stub, outcome);
+
+    // No GenCallReply ops must have been recorded.
+    let reply_ops: Vec<_> = stub
+        .ops()
+        .into_iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert!(
+        reply_ops.is_empty(),
+        "StopNoReply must not send a reply; got ops: {reply_ops:?}"
+    );
+
+    match result {
+        ApplyResult::Stop { reason, state } => {
+            assert_eq!(reason, normal());
+            assert_eq!(state, 55u32);
+        }
+        _ => panic!("expected ApplyResult::Stop"),
+    }
+
+    stub.terminate_local(&pid);
+}

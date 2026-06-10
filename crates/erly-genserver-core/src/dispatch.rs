@@ -4,9 +4,10 @@
 //! (ADR 0034). Three pieces compose the substrate-neutral surface a foreign
 //! driver (DREAM) reuses unchanged:
 //!
-//! - [`spawn_genserver`] -- run the OTP-faithful `gen_server:init_it/6`
-//!   sequence (spawn the named pid, `G::init`, tear down via
+//! - [`spawn_genserver`] -- run an init+spawn sequence inspired by OTP's
+//!   `gen_server:init_it/6` (spawn the named pid, `G::init`, tear down via
 //!   [`NodeSubstrate::terminate_local`] on init failure) over the substrate.
+//!   See the function doc for the two simplifications relative to OTP.
 //! - [`dispatch_event`] -- map one [`SubstrateEvent`] through the
 //!   [`GenServer`] callbacks into an [`Outcome`].
 //! - [`apply_outcome`] -- perform the reply I/O an [`Outcome`] carries and
@@ -28,7 +29,7 @@ use crate::callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
 use crate::error::GenServerError;
 
 fn gen_cast_atom() -> Atom {
-    Atom::from_utf8(b"$gen_cast").expect("static atom")
+    Atom::known("$gen_cast")
 }
 
 /// Attempt to decode a `{'$gen_cast', Msg}` envelope.
@@ -101,7 +102,7 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
         // react (e.g., a linked child exited; the genserver decides to stop).
         SubstrateEvent::Exit { from, reason } => {
             let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"EXIT").expect("static")),
+                Term::Atom(Atom::known("EXIT")),
                 Term::Pid(from),
                 reason,
             ]);
@@ -121,9 +122,9 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
             // `process` at v0.1 (port / time_offset monitors are not
             // yet wired through).
             let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"DOWN").expect("static")),
+                Term::Atom(Atom::known("DOWN")),
                 Term::Reference(ref_),
-                Term::Atom(Atom::from_utf8(b"process").expect("static")),
+                Term::Atom(Atom::known("process")),
                 target,
                 reason,
             ]);
@@ -134,17 +135,21 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
             let name_atom =
                 Atom::from_utf8(node_name.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"nodeup").expect("static")),
+                Term::Atom(Atom::known("nodeup")),
                 Term::Atom(name_atom),
             ]);
             Dispatch::Info(msg)
         }
 
         SubstrateEvent::NodeDown { node, reason: _ } => {
+            // The canonical OTP `{nodedown, Node}` shape per net_kernel's
+            // nodedown notification. The `reason` field is intentionally
+            // discarded here: standard OTP receivers pattern-match on the
+            // two-tuple and do not see the reason at this level.
             let name_atom =
                 Atom::from_utf8(node.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"nodedown").expect("static")),
+                Term::Atom(Atom::known("nodedown")),
                 Term::Atom(name_atom),
             ]);
             Dispatch::Info(msg)
@@ -183,6 +188,12 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             reason,
             state,
         },
+        CallReply::StopNoReply { reason, state } => {
+            // Envelope is dropped; no reply is sent to the caller. The caller
+            // hangs until its timeout fires. OTP reference: gen_server.erl:2561-2562.
+            let _ = envelope;
+            Outcome::StopNoReply { reason, state }
+        }
     }
 }
 
@@ -259,18 +270,30 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
 
 /// Spawn a hosted gen_server process, generic over the substrate.
 ///
-/// Runs the OTP-faithful `gen_server:init_it/6` sequence
-/// (gen_server.erl:2249-2272) over any [`NodeSubstrate`]:
+/// Runs an init+spawn sequence inspired by OTP's `gen_server:init_it/6`
+/// (gen_server.erl:2249-2272) with two deliberate simplifications:
 ///
 /// 1. Allocate a fresh local pid and register it under `name` atomically via
 ///    [`NodeSubstrate::spawn_local_named`], so no peer can race a
-///    `gen_server:call` to the name before the mailbox is live.
-/// 2. Call `G::init(init_args)` on the current thread. On failure, tear the
+///    `gen_server:call` to the name before the mailbox is live. The
+///    `trap_exit` flag is taken from [`GenServer::trap_exit`] (default `true`,
+///    matching OTP's `proc_lib`-based spawn semantics).
+/// 2. Call `G::init(init_args)` on the caller's thread. On failure, tear the
 ///    process down via [`NodeSubstrate::terminate_local`] -- which unregisters
 ///    the name AND frees the mailbox slot, exactly as OTP's `init_it/6` does --
 ///    and return [`GenServerError::InitFailed`]. A bare `unregister` would leak
 ///    one process slot per failed init under a supervisor restart loop.
+///    **Simplification:** `init` runs on the caller's thread before step 3's
+///    `thread_fn` call; OTP runs `init` inside the spawned `proc_lib` process.
+///    Substrate-generic init has no equivalent of `proc_lib`'s pid handshake,
+///    so init is kept synchronous.
 /// 3. Hand `(mailbox, state, pid)` to `thread_fn` for the consumer to drive.
+///
+/// **`init` return shape:** `Result<State, Term>` collapses OTP's five init
+/// shapes into two: `Ok(State)` (= `{ok, State}`, no init-time action) and
+/// `Err(reason)` (= `{stop, Reason}` semantics; the distinction from OTP's
+/// `{error, Reason}` is not currently surfaced; see the scope doc's Deferred
+/// section for init-shape completeness).
 ///
 /// # Threading model
 ///
@@ -294,7 +317,9 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
     init_args: Term,
     thread_fn: impl FnOnce(S::Mailbox, G::State, Pid),
 ) -> Result<Pid, GenServerError<S::Error>> {
-    let options = SpawnOptions { trap_exit: false };
+    let options = SpawnOptions {
+        trap_exit: G::trap_exit(),
+    };
     let (pid, mailbox) = substrate
         .spawn_local_named(name, options)
         .map_err(GenServerError::Substrate)?;
@@ -338,6 +363,17 @@ pub enum Outcome<S> {
         /// The reply term.
         reply_term: Term,
         /// The next state.
+        state: S,
+    },
+    /// Stop the server without sending a reply to the `'$gen_call'` caller.
+    ///
+    /// The caller hangs waiting for a reply until its timeout fires.
+    /// OTP reference: `gen_server.erl:2561-2562` -- `{ok, {stop, Reason, NState}}`
+    /// terminates without sending a reply to the caller.
+    StopNoReply {
+        /// The exit reason.
+        reason: Term,
+        /// The final state.
         state: S,
     },
     /// Reply to a `'$gen_call'`, then stop.
@@ -437,6 +473,7 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
     match outcome {
         Outcome::Continue(state) => ApplyResult::Continue(state),
         Outcome::Stop { reason, state } => ApplyResult::Stop { reason, state },
+        Outcome::StopNoReply { reason, state } => ApplyResult::Stop { reason, state },
         Outcome::Reply {
             envelope,
             reply_term,
