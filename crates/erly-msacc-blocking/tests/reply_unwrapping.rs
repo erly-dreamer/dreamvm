@@ -390,3 +390,54 @@ fn decode_error_does_not_prevent_subsequent_call() {
         "second call on same MsaccClient should succeed; got {second:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// RpcTimeout path coverage
+// ---------------------------------------------------------------------------
+//
+// Each query method (`available`, `stats`, `sample`) reaches `RpcTimeout`
+// through `BlockingClient::run_rpc` / `run_rpc_with_timeout` when the
+// adapter receives the send but no matching reply arrives before the
+// deadline. The mock adapter built from an empty replies queue produces
+// exactly that shape: `send` succeeds, `recv` blocks until the per-call
+// timeout fires. Pair with `set_rpc_timeout(1ms)` so each test costs only
+// the deadline.
+
+#[test]
+fn available_short_deadline_times_out() {
+    let (mut live, _sent) = build_live(vec![]); // No reply queued.
+    live.set_rpc_timeout(Duration::from_millis(1));
+    let err = live.available().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccClientError::RpcTimeout {
+                call: "msacc:available"
+            }
+        ),
+        "expected RpcTimeout for available, got {err:?}"
+    );
+}
+
+#[test]
+fn stats_short_deadline_times_out() {
+    let (mut live, _sent) = build_live(vec![]); // No reply queued.
+    live.set_rpc_timeout(Duration::from_millis(1));
+    let err = live.stats().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccClientError::RpcTimeout {
+                call: "msacc:stats"
+            }
+        ),
+        "expected RpcTimeout for stats, got {err:?}"
+    );
+}
+
+// `sample` is not exercised here: it uses `run_rpc_with_timeout` with the
+// computed `sample_start_timeout(window)` deadline that ignores
+// `set_rpc_timeout`, so any RpcTimeout test on the sample path would
+// wait the full `DEFAULT_RPC_TIMEOUT + window`. The RpcTimeout shape is
+// covered by `available` / `stats` above; the sample arithmetic itself
+// is verified in `window_timeout.rs` without real-time elapsing.

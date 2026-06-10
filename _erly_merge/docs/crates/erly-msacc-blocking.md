@@ -217,7 +217,7 @@ pub enum MsaccClientError {
     /// Dist channel closed before the reply arrived.
     NodeDown { call: &'static str },
     /// The caller-supplied `HandshakeIdentity` carried `creation == 0`.
-    ZeroCreation(ZeroCreation),
+    ZeroCreation(erly_rpc::ZeroCreation),
 }
 ```
 
@@ -388,8 +388,17 @@ pub enum MsaccClientError {
   - `InvalidWindow` rejection: `sample(Duration::ZERO)`
     short-circuits client-side without sending an RPC.
   - Per-error-variant unit tests (`UnexpectedReply`, `Decode`,
-    `InvalidWindow`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
-    `Adapter`).
+    `InvalidWindow`, `RpcTimeout`, `NodeDown`, `Adapter`,
+    `ZeroCreation`, `Connect`) as path tests through the public
+    API or, where the variant is not reachable from any public
+    method, as a `From`-impl / variant-shape test. The
+    `SpawnNotNegotiated` variant is covered by a `From`-impl
+    test only: every public query method on `MsaccClient`
+    routes through `BlockingClient::run_rpc`, which never
+    invokes erpc; the variant is preserved on the error type
+    for sibling-crate uniformity and so a future `msacc:*`
+    method that needs spawn (none documented today) can be
+    added without widening the error surface.
   - Mock-adapter test: `available -> sample -> stats`
     sequence on one `MsaccClient` records four RPC envelopes
     in order (available, start, stats-from-sample, stats);
