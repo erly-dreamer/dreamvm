@@ -125,7 +125,7 @@ pub struct SysStatus {
 pub enum SysState { Running, Suspended }
 
 pub enum LogReply {
-    Ok,                      // ok atom (true/{true,N}/false/print/log_to_file)
+    Ok,                      // ok atom (true/{true,N}/false/print)
     Events(Vec<Term>),       // {ok, [system_event()]} (get flag)
 }
 

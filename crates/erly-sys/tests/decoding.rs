@@ -230,6 +230,20 @@ fn get_status_empty_items_list_is_decode_status() {
 }
 
 #[test]
+fn get_status_outer3_non_list_is_decode_status() {
+    // outer[3] is neither List nor Nil -- e.g. an integer. The catch-all
+    // arm must surface DecodeStatus rather than panicking or coercing.
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        Term::SmallInteger(42),
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("non-list outer[3] should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
 fn get_status_unknown_sys_state_atom_is_decode_status() {
     let items = proper_list(vec![
         Term::Nil,
@@ -992,6 +1006,26 @@ fn resume_badrpc_nodedown_returns_bad_rpc() {
         ),
         "{err:?}"
     );
+}
+
+#[test]
+fn suspend_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_suspend_reply(badrpc(reason.clone()), SUSPEND).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn resume_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let err = parse_resume_reply(badrpc(reason.clone()), RESUME).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }
 
 #[test]
