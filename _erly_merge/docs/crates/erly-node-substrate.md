@@ -16,8 +16,12 @@ graph in `crates/xtask/src/main.rs::layer_map` at build time).
 
 **Dependencies:** `erly-symbols` (identity types: `Pid`, `Ref`,
 `Atom`, `NodeName`, `MonitorTarget`), `erly-etf` (`Term` for message /
-reason payloads). No `erly-node-*`, no `erly-erldist`, no runtime
-(`tokio` / threads / `nix`). Sans-io per ADR 0002.
+reason payloads), and `erly-erldist` -- the wire-level `NodeDownReason`
+maps into [`NodeDownCause`](src/events.rs) via `From` so the node-tier
+boundary lowers the wire reason to the consumer-facing event without
+forcing each Node crate to duplicate the mapping. (`erly-erldist`
+itself is sans-io; no runtime crosses this seam.) No `erly-node-*`, no
+runtime (`tokio` / threads / `nix`). Sans-io per ADR 0002.
 
 **Peer-OTP:** n/a (no wire surface; this crate is a pure abstraction
 boundary).
