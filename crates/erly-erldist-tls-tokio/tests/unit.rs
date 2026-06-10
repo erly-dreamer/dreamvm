@@ -19,8 +19,8 @@ use erly_erldist::{
     HandshakeRole,
 };
 use erly_erldist_tls_tokio::{
-    ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsDistTokioError,
-    TlsServerConfig, TlsServerMode, VerifyError, bind_without_epmd, connect_at,
+    ClientCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsDistListenerNoEpmd,
+    TlsDistTokioError, TlsServerConfig, TlsServerMode, VerifyError, bind_without_epmd, connect_at,
 };
 use erly_symbols::NodeName;
 
@@ -35,6 +35,49 @@ async fn free_port() -> u16 {
         .await
         .expect("bind 0");
     l.local_addr().expect("local_addr").port()
+}
+
+/// `TlsDistTokioError::Bind` carrying an `io::Error` with kind `AddrInUse`.
+///
+/// The TOCTOU race between `free_port` (which closes a probe listener to read
+/// its ephemeral port) and `bind_without_epmd` (which rebinds) can lose the
+/// port to a concurrent test or process. Detect that specific failure mode so
+/// the retry helper does not paper over a real bind misconfiguration.
+fn is_addr_in_use(err: &TlsDistTokioError) -> bool {
+    match err {
+        TlsDistTokioError::Bind { source, .. } => source.kind() == std::io::ErrorKind::AddrInUse,
+        _ => false,
+    }
+}
+
+/// Bind a no-epmd TLS listener on a fresh ephemeral port, retrying when the
+/// probe-and-rebind race in `free_port` loses the port to another process.
+///
+/// `build_opts` is called once per attempt with the candidate `SocketAddr`;
+/// it must rebuild a fresh `TlsAcceptOptions` because the type is not `Clone`
+/// (it contains rustls trait objects). Five attempts with a 20 ms backoff is
+/// plenty in practice -- the race window is sub-millisecond, so a single
+/// retry typically succeeds.
+async fn bind_test_listener_retry<F>(
+    acceptor_id: &HandshakeIdentity,
+    mut build_opts: F,
+) -> (SocketAddr, TlsDistListenerNoEpmd)
+where
+    F: FnMut(SocketAddr) -> TlsAcceptOptions,
+{
+    for attempt in 0..5 {
+        let port = free_port().await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let opts = build_opts(addr);
+        match bind_without_epmd(acceptor_id, COOKIE, addr, opts).await {
+            Ok(listener) => return (addr, listener),
+            Err(e) if is_addr_in_use(&e) && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("bind_without_epmd: {e:?}"),
+        }
+    }
+    unreachable!("loop returns on success or panics on the final attempt")
 }
 
 fn local_identity(name: &str) -> HandshakeIdentity {
@@ -138,20 +181,15 @@ const COOKIE: &str = "test_cookie";
 
 async fn connect_and_accept(
     client_tls: TlsConfig,
-    server_tls: TlsServerConfig,
+    mut build_server_tls: impl FnMut() -> TlsServerConfig,
 ) -> (
     erly_erldist_tls_tokio::TlsDistConnection,
     erly_erldist_tls_tokio::TlsDistConnection,
 ) {
-    let port = free_port().await;
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
     let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = accept_opts(server_tls);
 
-    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
-        .await
-        .expect("bind_without_epmd");
+    let (addr, mut listener) =
+        bind_test_listener_retry(&acceptor_id, |_addr| accept_opts(build_server_tls())).await;
 
     // Accept in a background task.
     let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
@@ -189,8 +227,8 @@ async fn connect_and_accept(
 #[tokio::test]
 async fn insecure_mode_connect_accept() {
     let certs = generate_test_certs();
-    let (client_tls, server_tls) = (insecure_tls_config(), insecure_server_config(&certs));
-    let (client_conn, server_conn) = connect_and_accept(client_tls, server_tls).await;
+    let (client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
@@ -206,11 +244,10 @@ async fn insecure_mode_connect_accept() {
 #[tokio::test]
 async fn server_auth_mode_connect_accept() {
     let certs = generate_test_certs();
-    let (client_tls, server_tls) = (
-        server_auth_tls_config(&certs),
-        server_auth_server_config(&certs),
-    );
-    let (client_conn, server_conn) = connect_and_accept(client_tls, server_tls).await;
+    let (client_conn, server_conn) = connect_and_accept(server_auth_tls_config(&certs), || {
+        server_auth_server_config(&certs)
+    })
+    .await;
 
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
@@ -219,8 +256,8 @@ async fn server_auth_mode_connect_accept() {
 #[tokio::test]
 async fn tls_stats_populated_after_handshake() {
     let certs = generate_test_certs();
-    let (client_tls, server_tls) = (insecure_tls_config(), insecure_server_config(&certs));
-    let (client_conn, _server_conn) = connect_and_accept(client_tls, server_tls).await;
+    let (client_conn, _server_conn) =
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     let version = client_conn.negotiated_tls_version();
     // TLS 1.2 or 1.3; both are valid for this test harness.
@@ -235,7 +272,7 @@ async fn tls_stats_populated_after_handshake() {
 async fn peer_info_is_correct() {
     let certs = generate_test_certs();
     let (client_conn, server_conn) =
-        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     // From the initiator's perspective, the peer is the server.
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
@@ -253,11 +290,8 @@ async fn enqueue_tick_rejected_when_buffer_full() {
     // The tick wire encoding is 4 bytes (Packet4 prefix 0x00000000); set cap
     // to 3 so there is no room for any tick at all.
     let certs = generate_test_certs();
-    let port = free_port().await;
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
     let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = TlsAcceptOptions {
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |addr| TlsAcceptOptions {
         epmd_address: addr,
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
@@ -269,10 +303,8 @@ async fn enqueue_tick_rejected_when_buffer_full() {
         check_ip: false,
         iface_provider: erly_erldist_tls_tokio::system_iface_provider(),
         dynamic_name_assigner: None,
-    };
-    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
-        .await
-        .expect("bind_without_epmd");
+    })
+    .await;
 
     let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
 
@@ -325,7 +357,7 @@ async fn health_check_does_not_lose_application_messages() {
 
     let certs = generate_test_certs();
     let (mut client_conn, mut server_conn) =
-        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     // Send a RegSend from the server to the client -- a real application
     // message.  The destination name does not need to exist; we only care
@@ -378,10 +410,9 @@ async fn health_check_does_not_lose_application_messages() {
 #[tokio::test]
 async fn peer_certificate_returns_server_cert_in_server_auth_mode() {
     let certs = generate_test_certs();
-    let (client_conn, server_conn) = connect_and_accept(
-        server_auth_tls_config(&certs),
-        server_auth_server_config(&certs),
-    )
+    let (client_conn, server_conn) = connect_and_accept(server_auth_tls_config(&certs), || {
+        server_auth_server_config(&certs)
+    })
     .await;
 
     // Initiator side: verified the server cert; rustls retains the chain.
@@ -433,11 +464,8 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
     use std::sync::Arc;
 
     let certs = generate_test_certs();
-    let port = free_port().await;
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
     let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = TlsAcceptOptions {
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |addr| TlsAcceptOptions {
         epmd_address: addr,
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
@@ -450,11 +478,8 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
         check_ip: true,
         iface_provider: Arc::new(SubnetOnlyProvider),
         dynamic_name_assigner: None,
-    };
-
-    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
-        .await
-        .expect("bind_without_epmd");
+    })
+    .await;
 
     // Initiate a TCP connection from loopback (127.0.0.1).
     // The listener should reject it with PeerOutsideLocalSubnet BEFORE
@@ -681,7 +706,7 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
 
     let certs = generate_test_certs();
     let (mut client_conn, server_conn) =
-        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     drop(server_conn);
 
@@ -793,8 +818,6 @@ async fn dynamic_peer_name_accepted_by_tokio_acceptor() {
     use erly_erldist_tls_tokio::{AliveResolution, DynamicNameAssigner, TlsConnectOptions};
 
     let certs = generate_test_certs();
-    let port = free_port().await;
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
 
     let assigned_name = NodeName::parse("dyn1@127.0.0.1").expect("valid");
     let assigned_creation = 42u32;
@@ -805,14 +828,11 @@ async fn dynamic_peer_name_accepted_by_tokio_acceptor() {
         Arc::new(move |_host| Some((assigner_name.clone(), assigned_creation)));
 
     let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = TlsAcceptOptions {
-        dynamic_name_assigner: Some(assigner),
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| TlsAcceptOptions {
+        dynamic_name_assigner: Some(Arc::clone(&assigner)),
         ..accept_opts(insecure_server_config(&certs))
-    };
-
-    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
-        .await
-        .expect("bind_without_epmd");
+    })
+    .await;
 
     // Accept in a background task.
     let server_handle = tokio::spawn(async move { listener.accept().await });
@@ -886,17 +906,13 @@ async fn dynamic_peer_name_rejected_without_assigner() {
     use erly_erldist_tls_tokio::{AliveResolution, TlsConnectOptions};
 
     let certs = generate_test_certs();
-    let port = free_port().await;
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
 
-    // Acceptor with NO dynamic_name_assigner (default None).
+    // Acceptor with NO dynamic_name_assigner (default None in accept_opts).
     let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = accept_opts(insecure_server_config(&certs));
-    // dynamic_name_assigner is already None in accept_opts.
-
-    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
-        .await
-        .expect("bind_without_epmd");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
 
     let server_handle = tokio::spawn(async move { listener.accept().await });
 
@@ -1060,7 +1076,7 @@ async fn send_flush_failure_signals_closed() {
 
     let certs = generate_test_certs();
     let (mut client_conn, server_conn) =
-        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     // Drop the server side to force TCP reset on the client's next write.
     drop(server_conn);
@@ -1159,7 +1175,7 @@ async fn poll_eof_returns_ok_closed() {
 
     let certs = generate_test_certs();
     let (mut client_conn, server_conn) =
-        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
 
     // Graceful close: server sends TLS close_notify, client sees n == 0.
     let close_handle = tokio::spawn(async move { server_conn.close().await });
