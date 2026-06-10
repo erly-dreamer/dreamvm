@@ -409,6 +409,49 @@ async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
     );
 }
 
+/// Mid-install driver panic surfaces as `OrphanedInstall { DisconnectFired }`.
+///
+/// Scenario: system_info + version replies arrive normally; before the
+/// `install_anchor` reply can be polled, the underlying adapter's `poll()`
+/// panics. The panic aborts the AsyncClient driver task, causing the install
+/// RPC's reply oneshot to surface as `DriveError::DriverGone` -- which the
+/// anchor-tokio install mid-zone projects to
+/// `OrphanedInstall { DisconnectFired }` alongside the `NodeDown` path. This
+/// covers the `DriverGone` arm of that projection (see `install` in
+/// client.rs), parallel to `install_node_down_mid_install_is_orphaned_disconnect_fired`
+/// for the `NodeDown` arm.
+#[tokio::test]
+async fn install_driver_gone_mid_install_is_orphaned_disconnect_fired() {
+    // The "already loaded" install path issues 3 RPCs:
+    //   1. erlang:system_info(otp_release)
+    //   2. erly_companion:version
+    //   3. erly_companion:install_anchor
+    // panic_after_n_replies(2, _) delivers the first two replies, then the
+    // next poll() (which would deliver the install_anchor reply) panics.
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+    ];
+    let (adapter, _sent) = MockAsyncAdapter::panic_after_n_replies(2, replies);
+    let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
+
+    let err = client
+        .install(local_node, vec![], TIMEOUT)
+        .await
+        .expect_err("expected OrphanedInstall");
+
+    assert!(
+        matches!(
+            err,
+            AnchorTokioClientError::OrphanedInstall {
+                last_known_state: OrphanState::DisconnectFired
+            }
+        ),
+        "expected OrphanedInstall(DisconnectFired) from DriverGone-mid-install, got {err:?}"
+    );
+}
+
 /// Mid-install NodeDown surfaces as `OrphanedInstall { DisconnectFired }`.
 ///
 /// Scenario: system_info + version replies arrive, load is skipped, but the
