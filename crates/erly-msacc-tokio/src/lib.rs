@@ -34,9 +34,10 @@ pub use erly_msacc::{
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` so consumers of `close()` can name the type
-// without adding `erly-rpc-tokio` as a direct dep.
-pub use erly_rpc_tokio::ShutdownResult;
+// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// as a direct dep.
+pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///

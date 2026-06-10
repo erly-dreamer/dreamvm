@@ -13,5 +13,5 @@ pub mod client;
 pub mod error;
 
 pub use client::PgClient;
-pub use erly_rpc_tokio::ShutdownResult;
+pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use error::PgClientError;

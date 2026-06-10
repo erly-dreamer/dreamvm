@@ -14,7 +14,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
-use erly_pg_tokio::{PgClient, PgClientError};
+use erly_pg_tokio::{ClosedReason, PgClient, PgClientError};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -196,6 +196,7 @@ async fn adapter_send_error_surfaces_as_node_down() {
 async fn node_down_error_displays_call_name() {
     let err = PgClientError::NodeDown {
         call: "pg:which_groups",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

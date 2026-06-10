@@ -15,7 +15,7 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
 use erly_system_info_tokio::{
-    StatisticsKey, SystemInfoKey, SystemInfoTokioClient, SystemInfoTokioClientError,
+    ClosedReason, StatisticsKey, SystemInfoKey, SystemInfoTokioClient, SystemInfoTokioClientError,
 };
 
 fn atom_term(s: &str) -> Term {
@@ -174,6 +174,7 @@ async fn memory_garbage_reply_is_unexpected_reply() {
 async fn node_down_error_displays_call_name() {
     let err = SystemInfoTokioClientError::NodeDown {
         call: "erlang:system_info",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

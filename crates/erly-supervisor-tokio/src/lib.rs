@@ -23,6 +23,7 @@ pub use erly_supervisor::{
     StartChildResult,
 };
 
-// Re-export `ShutdownResult` so consumers of `close()` can name the type
-// without adding `erly-rpc-tokio` as a direct dep.
-pub use erly_rpc_tokio::ShutdownResult;
+// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// as a direct dep.
+pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

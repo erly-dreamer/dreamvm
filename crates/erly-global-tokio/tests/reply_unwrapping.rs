@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
-use erly_global_tokio::{GlobalClient, GlobalClientError};
+use erly_global_tokio::{ClosedReason, GlobalClient, GlobalClientError};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -184,6 +184,7 @@ async fn adapter_send_error_surfaces_as_node_down() {
 async fn node_down_error_displays_call_name() {
     let err = GlobalClientError::NodeDown {
         call: "global:registered_names",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

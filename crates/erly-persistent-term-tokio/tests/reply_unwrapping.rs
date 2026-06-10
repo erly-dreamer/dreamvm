@@ -15,7 +15,7 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
 use erly_persistent_term_tokio::{
-    PersistentTermInfo, PersistentTermTokioClient, PersistentTermTokioClientError,
+    ClosedReason, PersistentTermInfo, PersistentTermTokioClient, PersistentTermTokioClientError,
 };
 
 fn atom_term(s: &str) -> Term {
@@ -222,6 +222,7 @@ async fn adapter_send_error_surfaces_as_node_down() {
 async fn node_down_error_displays_call_name() {
     let err = PersistentTermTokioClientError::NodeDown {
         call: "persistent_term:get/0",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

@@ -8,7 +8,7 @@ use std::error::Error as StdError;
 
 use erly_etf::Term;
 use erly_net_kernel::NetKernelError;
-use erly_rpc_tokio::DriveError;
+use erly_rpc_tokio::{ClosedReason, DriveError};
 
 pub use erly_etf::TermDescription;
 
@@ -80,10 +80,12 @@ pub enum NetKernelClientError {
     },
 
     /// Dist channel closed before the reply arrived.
-    #[error("dist channel went down before {call} completed")]
+    #[error("dist channel went down before {call} completed ({reason:?})")]
     NodeDown {
         /// The remote call we were waiting for.
         call: &'static str,
+        /// The dist-layer close reason captured by the drive loop.
+        reason: ClosedReason,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -112,7 +114,10 @@ where
     fn from(e: DriveError<E>) -> Self {
         match e {
             DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
-            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::NodeDown { label, reason } => Self::NodeDown {
+                call: label,
+                reason,
+            },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
         }
@@ -158,6 +163,7 @@ mod tests {
     fn node_down_displays_call_name() {
         let err = NetKernelClientError::NodeDown {
             call: "net_kernel:get_state",
+            reason: ClosedReason::ConnectionClosed,
         };
         assert!(err.to_string().contains("net_kernel:get_state"));
     }

@@ -14,7 +14,7 @@ use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_file::encode_read_file_call;
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
+use erly_rpc_tokio::{AsyncClient, ClosedReason, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofTokioClientError;
@@ -744,13 +744,21 @@ async fn drive_one_rpc<A: AsyncAdapter>(
             .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
         for event in &events {
             rpc.on_event(event);
-            if let DistEvent::Closed { .. } = event {
-                return Err(EprofTokioClientError::NodeDown { call: label });
+            if let DistEvent::Closed { reason } = event {
+                return Err(EprofTokioClientError::NodeDown {
+                    call: label,
+                    reason: ClosedReason::from(reason.clone()),
+                });
             }
         }
         match rpc.poll(pending_id) {
             Status::Ready(term) => return Ok(term),
-            Status::Unknown => return Err(EprofTokioClientError::NodeDown { call: label }),
+            Status::Unknown => {
+                return Err(EprofTokioClientError::NodeDown {
+                    call: label,
+                    reason: ClosedReason::ConnectionClosed,
+                });
+            }
             Status::Pending => continue,
         }
     }

@@ -10,7 +10,7 @@ use erly_fprof_blocking::_internals::{
 };
 use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
+use erly_rpc_tokio::{AsyncClient, ClosedReason, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::FprofTokioClientError;
@@ -376,13 +376,21 @@ async fn drive_one_rpc<A: AsyncAdapter>(
             .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
         for event in &events {
             rpc.on_event(event);
-            if let DistEvent::Closed { .. } = event {
-                return Err(FprofTokioClientError::NodeDown { call: label });
+            if let DistEvent::Closed { reason } = event {
+                return Err(FprofTokioClientError::NodeDown {
+                    call: label,
+                    reason: ClosedReason::from(reason.clone()),
+                });
             }
         }
         match rpc.poll(pending_id) {
             Status::Ready(term) => return Ok(term),
-            Status::Unknown => return Err(FprofTokioClientError::NodeDown { call: label }),
+            Status::Unknown => {
+                return Err(FprofTokioClientError::NodeDown {
+                    call: label,
+                    reason: ClosedReason::ConnectionClosed,
+                });
+            }
             Status::Pending => continue,
         }
     }

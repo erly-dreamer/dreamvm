@@ -13,7 +13,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
-use erly_app_runtime_tokio::{AppRuntimeClient, AppRuntimeClientError};
+use erly_app_runtime_tokio::{AppRuntimeClient, AppRuntimeClientError, ClosedReason};
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -249,6 +249,7 @@ async fn adapter_send_error_surfaces_as_node_down() {
 async fn node_down_error_displays_call_name() {
     let err = AppRuntimeClientError::NodeDown {
         call: "application:which_applications",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

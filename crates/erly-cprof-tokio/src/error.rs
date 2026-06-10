@@ -9,7 +9,7 @@ use std::error::Error as StdError;
 use erly_cprof::CprofError;
 use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::DriveError;
+use erly_rpc_tokio::{ClosedReason, DriveError};
 
 // ---------------------------------------------------------------------------
 // CprofTokioClientError
@@ -98,10 +98,12 @@ pub enum CprofTokioClientError {
     /// with `Status::Unknown` before the driver exits, so transport-level
     /// errors surface as `NodeDown` rather than `Adapter` (unlike the blocking
     /// sibling, which surfaces them as `Adapter`).
-    #[error("dist channel went down before {call} completed")]
+    #[error("dist channel went down before {call} completed ({reason:?})")]
     NodeDown {
         /// The remote function whose reply we were waiting for.
         call: &'static str,
+        /// The dist-layer close reason captured by the drive loop.
+        reason: ClosedReason,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -130,7 +132,10 @@ where
     fn from(e: DriveError<E>) -> Self {
         match e {
             DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
-            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::NodeDown { label, reason } => Self::NodeDown {
+                call: label,
+                reason,
+            },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
         }
@@ -189,6 +194,7 @@ mod tests {
     fn node_down_displays_call_name() {
         let err = CprofTokioClientError::NodeDown {
             call: "cprof:stop/0",
+            reason: ClosedReason::ConnectionClosed,
         };
         assert!(err.to_string().contains("cprof:stop/0"));
     }

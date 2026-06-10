@@ -14,8 +14,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_tokio::{
-    AllowedNodes, DistState, NetKernelClient, NetKernelClientError, NetTicktime, NodeName,
-    StartedKind,
+    AllowedNodes, ClosedReason, DistState, NetKernelClient, NetKernelClientError, NetTicktime,
+    NodeName, StartedKind,
 };
 
 fn atom_term(s: &str) -> Term {
@@ -245,6 +245,7 @@ async fn adapter_send_error_surfaces_as_node_down() {
 async fn node_down_error_displays_call_name() {
     let err = NetKernelClientError::NodeDown {
         call: "net_kernel:nodename",
+        reason: ClosedReason::ConnectionClosed,
     };
     let msg = err.to_string();
     assert!(

@@ -16,7 +16,7 @@ use std::error::Error as StdError;
 
 use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::DriveError;
+use erly_rpc_tokio::{ClosedReason, DriveError};
 
 // Re-export so consumers see the full anchor error vocabulary from one crate.
 pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
@@ -140,13 +140,17 @@ pub enum AnchorTokioClientError {
     /// the overall enum size; in practice only `Pending` and `Unknown`
     /// appear here (a `Ready` status would have been consumed as a
     /// successful reply and not surfaced as an error).
-    #[error("dist channel went down before {call} completed (rpc status: {status:?})")]
+    #[error(
+        "dist channel went down before {call} completed (rpc status: {status:?}, reason: {reason:?})"
+    )]
     NodeDown {
         /// The companion function whose reply we were waiting for.
         call: &'static str,
         /// The `erly_rpc::Status` at the point the channel was observed
         /// closed. Boxed to keep the variant size even.
         status: Box<Status>,
+        /// The dist-layer close reason captured by the drive loop.
+        reason: ClosedReason,
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
@@ -178,9 +182,10 @@ where
             // Transport-level nodedown: the async driver drained all pending
             // wakers with Status::Unknown before the driver exited, so the
             // rpc::Status at the point of closure is Unknown.
-            DriveError::NodeDown { label, .. } => Self::NodeDown {
+            DriveError::NodeDown { label, reason } => Self::NodeDown {
                 call: label,
                 status: Box::new(Status::Unknown),
+                reason,
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
@@ -296,6 +301,7 @@ mod tests {
         let err = AnchorTokioClientError::NodeDown {
             call: "erly_companion:ping_anchor",
             status: Box::new(Status::Unknown),
+            reason: ClosedReason::ConnectionClosed,
         };
         assert!(err.to_string().contains("erly_companion:ping_anchor"));
     }
@@ -305,6 +311,7 @@ mod tests {
         let err = AnchorTokioClientError::NodeDown {
             call: "erly_companion:ping_anchor",
             status: Box::new(Status::Pending),
+            reason: ClosedReason::ConnectionClosed,
         };
         let msg = err.to_string();
         assert!(msg.contains("Pending"), "{msg}");
