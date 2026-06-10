@@ -86,7 +86,5 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {
-    pub use crate::client::{
-        DEFAULT_TRACE_FILE, FPROF_RPC_TIMEOUT, bootstrap_gleader_on_rpc, fprof_sample_sleep_timeout,
-    };
+    pub use crate::client::{DEFAULT_TRACE_FILE, FPROF_RPC_TIMEOUT, bootstrap_gleader_on_rpc};
 }

@@ -497,13 +497,3 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
         }),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Timing helpers
-// ---------------------------------------------------------------------------
-
-/// Compute the per-call `run_rpc_with_timeout` deadline for the sleep leg
-/// of `sample`.
-pub fn fprof_sample_sleep_timeout(duration: Duration) -> Duration {
-    FPROF_RPC_TIMEOUT + duration
-}
