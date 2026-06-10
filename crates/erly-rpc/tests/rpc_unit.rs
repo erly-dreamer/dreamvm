@@ -1585,6 +1585,100 @@ fn erpc_call_with_group_leader_does_not_add_opts_tuple() {
 }
 
 #[test]
+fn erpc_call_with_link_adds_link_option() {
+    // `ErpcOptions::link = true` must place `SpawnOption::Link` in the wire
+    // options list. OTP's `erts_parse_spawn_opts` recognises `link` as a bare
+    // atom and sets up the link on spawn (`erl_process.c:12270-12271`).
+    let mut r = rpc_with_spawn();
+    let options = erly_rpc::ErpcOptions {
+        link: true,
+        ..erly_rpc::ErpcOptions::default()
+    };
+    let (_id, msg) = r
+        .erpc_call_with_options(Atom::known("erlang"), Atom::known("node"), vec![], &options)
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        options: spawn_opts,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest, got {msg:?}");
+    };
+
+    use erly_erldist::SpawnOption;
+    let has_link = spawn_opts.iter().any(|o| matches!(o, SpawnOption::Link));
+    assert!(
+        has_link,
+        "SpawnOption::Link must appear in opts when ErpcOptions::link is true; got: {spawn_opts:?}"
+    );
+}
+
+#[test]
+fn erpc_call_with_priority_adds_priority_option() {
+    // `ErpcOptions::priority = Some(Atom)` must place `SpawnOption::Priority`
+    // in the wire options list. OTP recognises `{priority, Atom}` as a valid
+    // spawn-option 2-tuple (`erl_process.c:12280-12289`).
+    let mut r = rpc_with_spawn();
+    let options = erly_rpc::ErpcOptions {
+        priority: Some(Atom::known("low")),
+        ..erly_rpc::ErpcOptions::default()
+    };
+    let (_id, msg) = r
+        .erpc_call_with_options(Atom::known("erlang"), Atom::known("node"), vec![], &options)
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        options: spawn_opts,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest, got {msg:?}");
+    };
+
+    use erly_erldist::SpawnOption;
+    let has_priority = spawn_opts
+        .iter()
+        .any(|o| matches!(o, SpawnOption::Priority(_)));
+    assert!(
+        has_priority,
+        "SpawnOption::Priority(_) must appear in opts when ErpcOptions::priority is Some; got: {spawn_opts:?}"
+    );
+}
+
+#[test]
+fn erpc_call_with_max_heap_size_adds_max_heap_size_option() {
+    // `ErpcOptions::max_heap_size = Some(n)` must place `SpawnOption::MaxHeapSize(n)`
+    // in the wire options list. OTP recognises `{max_heap_size, N}` as a valid
+    // spawn-option 2-tuple (`erl_process.c:12292-12303`).
+    let mut r = rpc_with_spawn();
+    let options = erly_rpc::ErpcOptions {
+        max_heap_size: Some(1024),
+        ..erly_rpc::ErpcOptions::default()
+    };
+    let (_id, msg) = r
+        .erpc_call_with_options(Atom::known("erlang"), Atom::known("node"), vec![], &options)
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        options: spawn_opts,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest, got {msg:?}");
+    };
+
+    use erly_erldist::SpawnOption;
+    let has_mhs = spawn_opts
+        .iter()
+        .any(|o| matches!(o, SpawnOption::MaxHeapSize(1024)));
+    assert!(
+        has_mhs,
+        "SpawnOption::MaxHeapSize(1024) must appear in opts when ErpcOptions::max_heap_size is Some(1024); got: {spawn_opts:?}"
+    );
+}
+
+#[test]
 fn erpc_call_request_id_and_result_ref_are_distinct_refs() {
     let mut r = rpc_with_spawn();
     let (_id, msg) = r

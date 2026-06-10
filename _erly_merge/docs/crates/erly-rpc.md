@@ -378,17 +378,34 @@ on which constructor was used.
   concurrent observer.
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
-  and matches against pending calls. Five event shapes are
-  recognised:
-  1. `DistMessage::AliasSend { alias, message: {[alias|Mref],
+  and matches against pending calls. Seven event shapes are
+  recognised (see `state.rs` `Rpc::on_event`):
+  1. `DistEvent::Closed` -- the dist channel has closed. The
+     handler calls `self.on_disconnect()` internally, draining
+     all pending state. Returns `None` (no specific pending id
+     matched; all of them are now drained). Consumers driving
+     `Rpc` through generic `drive_pending`-style loops surface
+     this as `Status::Unknown` on subsequent `poll(id)` calls
+     -- the natural "peer went down" signal.
+  2. `DistMessage::AliasSend { alias, message: {[alias|Mref],
      Reply}, .. }` -- the canonical OTP path. `gen:reply/2` for
      an alias-tagged `From` does `Alias ! {Tag, Reply}` (`gen.
      erl:549-550`); on the wire that is `DOP_ALIAS_SEND` (op 33),
      gated on `DFLAG_ALIAS`.
-  2. `DistMessage::Send { to: SelfPid, message: {[alias|Mref],
-     Reply} }` -- the legacy path used by older OTP releases or
-     tooling that lacks `DFLAG_ALIAS`. Kept for compatibility.
-  3. `DistMessage::SpawnReply { request_id, result, .. }` --
+  3. `DistMessage::AltactSigSend { to: Alias(alias), is_exit:
+     false, payload, .. }` -- the modern OTP-28+ path
+     (`DOP_ALTACT_SIG_SEND`, op 37). When `DFLAG_ALTACT_SIG` is
+     negotiated a peer delivers alias-targeted message signals as
+     op 37 instead of op 33. Correlation is identical to the
+     op-33 path; exit signals (`is_exit: true`) fall through to
+     `None`.
+  4. `DistMessage::Send { to: SelfPid, message }` -- the legacy
+     path used by older OTP releases or tooling that lacks
+     `DFLAG_ALIAS`. Handles two message shapes: `{[alias|Mref],
+     Reply}` (alias-mref reply) and `{reply_wrapper, Node,
+     Reply}` (three-tuple server_call reply). Falls through on
+     any other shape.
+  5. `DistMessage::SpawnReply { request_id, result, .. }` --
      the spawn-side resolution of an `erpc_call` / `erpc_cast`.
      Two cases: `SpawnReply::Spawned` advances the entry from
      `AwaitingSpawn` to `AwaitingExecute` (the worker pid is
@@ -399,9 +416,17 @@ on which constructor was used.
      the `{erpc, Reason}` shape erpc surfaces for spawn failures).
      The successful spawn is observed instead via the
      monitor-down arm below.
-  4. `DistMessage::MonitorPExit { ref: request_id, reason }`
-     or `DistMessage::PayloadMonitorPExit { ref: request_id,
-     reason }` -- the worker has exited; `reason` carries the
+  6. `DistMessage::MonitorP { to: Pid(SelfPid), .. }` -- a peer
+     monitors our synthesised self_pid. Because self_pid has no
+     real mailbox, OTP's `noproc` behaviour is mirrored: a
+     `MonitorPExit { reason: noproc }` is immediately queued to
+     the outbound channel so callers like `io:format` that monitor
+     the group-leader pid receive their `'DOWN'` promptly. Returns
+     `None` (no pending id resolved; the auto-reply is queued via
+     `take_outbound`).
+  7. `DistMessage::MonitorPExit { ref: request_id, reason }` or
+     `DistMessage::PayloadMonitorPExit { ref: request_id, reason
+     }` -- the worker has exited; `reason` carries the
      `{result_ref, ResultTag, Reply}` (or 4-element error+stack)
      tuple the worker's `exit(Reply)` produced. Matches an
      `AwaitingExecute` (or `AwaitingSpawn` when `{reply,
@@ -417,13 +442,6 @@ on which constructor was used.
      `MONITOR_P_EXIT` with the reason in the control tuple) or
      op 28 (`PAYLOAD_MONITOR_P_EXIT` with the reason in a
      separate payload term); both are handled identically here.
-  5. `DistEvent::Closed` -- the dist channel has closed. The
-     handler calls `self.on_disconnect()` internally, draining
-     all pending state. Returns `None` (no specific pending id
-     matched; all of them are now drained). Consumers driving
-     `Rpc` through generic `drive_pending`-style loops surface
-     this as `Status::Unknown` on subsequent `poll(id)` calls
-     -- the natural "peer went down" signal.
   Other event shapes are ignored (returns `None`); they belong
   to the consumer.
 - `pub fn Rpc::poll(&mut self, id: PendingId) -> Status`

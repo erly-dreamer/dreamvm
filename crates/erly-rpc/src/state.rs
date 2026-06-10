@@ -225,7 +225,6 @@ enum PendingEntry {
     /// for the `MonitorPExit` carrying the worker's exit reason.
     AwaitingExecute {
         /// The spawn correlation reference (matches the `MonitorPExit` ref).
-        #[allow(dead_code)]
         request_id: Ref,
         /// The erpc result correlation reference.
         result_ref: Ref,
