@@ -138,7 +138,7 @@ v0.1 ships:
 - **`is_loaded`**: `{file, Filename}` on hit, `false` on miss, as a direct
   API only (not wired on code_call / gen_call paths per OTP's design).
 - **No-reply on unrecognised requests**: faithful to `code_server:handle_call/3`
-  catch-all (`code_server.erl:383-385`).
+  catch-all (`code_server.erl:373-375`).
 - **`ModuleEntry`**, **`CodeHostEvent`**, **`CodeHostError<E>`** as specified.
 - **Unit tests via `StubSubstrate`** in `tests/dispatch.rs`: 14 tests covering
   all dispatch shapes (happy paths, no-reply paths, miss paths) without any
@@ -202,7 +202,7 @@ keeps the host long-lived. This is the same pattern as `erly-file-host-core`'s
 Both the `{code_call, Pid, Req}` message path and the `GenCall { envelope }`
 path funnel through the same `dispatch_request(&Term) -> Option<Term>` helper.
 `None` means no reply, matching OTP's `code_server:handle_call/3` catch-all
-(`code_server.erl:383-385`). On `Some(reply)`, the message path wraps it in
+(`code_server.erl:373-375`). On `Some(reply)`, the message path wraps it in
 `{code_server, Reply}` per `code_server.erl:162-171`; the gen_call path
 passes the bare reply term to `substrate.reply_gen_call` for tag wrapping.
 
@@ -216,10 +216,13 @@ host stays faithful. Consumers query loaded status via `CodeHost::is_loaded`.
 
 ### Charlist filename encoding
 
-OTP's `file:filename()` is a charlist (list of codepoint integers) on the wire.
-`path_to_charlist` walks the path string, emits `SmallInteger` for codepoints
-in `0..=255` and `Integer` otherwise. Empty paths emit `Nil`. The inverse
-decode lives in `erly-code` (`decode_charlist_path`).
+OTP's `file:filename()` is a charlist of raw filesystem bytes, not Unicode
+codepoints (`code_server.erl` paths flow through `filename:absname/1` and
+`filename:join/1` as byte sequences). `path_to_charlist` walks the path's
+OS-encoded bytes via `OsStr::as_encoded_bytes` and emits one `SmallInteger`
+per byte. No `Integer` branch is needed: every element is in `0..=255` by
+construction. Empty paths emit `Nil`. The inverse decode lives in `erly-code`
+(`decode_charlist_path`).
 
 ### Single host per node
 
