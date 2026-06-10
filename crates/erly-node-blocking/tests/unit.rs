@@ -2552,6 +2552,30 @@ fn process_info_monitors_remote_named_target_uses_remote_node() {
     node.shutdown().unwrap();
 }
 
+/// `process_info(Pid, message_queue_len)` routes the queue length through
+/// the `BigInt`-fallback helper so a queue larger than `i32::MAX` is not
+/// silently truncated. For a small queue the result is a small integer.
+/// The cross-u64 path is exercised in the helper's own tokio sibling and is
+/// impractical to drive end-to-end here (i32::MAX messages).
+#[test]
+fn process_info_message_queue_len_is_small_integer_for_typical_queues() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+
+    let key = Term::Atom(Atom::known("message_queue_len"));
+    let reply = node._test_process_info_reply(&pid, &key);
+    match &reply {
+        Term::Tuple(t) if t.len() == 2 => match &t[1] {
+            Term::Integer(0) => {}
+            other => panic!("expected message_queue_len Integer(0); got {other:?}"),
+        },
+        _ => panic!("unexpected reply shape: {reply:?}"),
+    }
+
+    node.shutdown().unwrap();
+}
+
 /// OTP-rule: `process_info(Pid, Item)` on an unsubscribed local pid that is
 /// known to the substrate (e.g. erpc-hosted via SPAWN_REQUEST and tracked via
 /// links) must return data, NOT `undefined`. OTP returns `undefined` only

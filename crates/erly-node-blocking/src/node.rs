@@ -3473,7 +3473,10 @@ impl NodeCore {
                 } else {
                     0
                 };
-                Some(Term::Integer(len as i32))
+                // `len` is `usize`; route through `u64_to_term` so a
+                // queue larger than i32::MAX serialises as `BigInt`
+                // rather than silently truncating to a small int.
+                Some(u64_to_term(len as u64))
             }
             "status" => {
                 let waiting = Atom::from_utf8(b"waiting").expect("valid atom");
