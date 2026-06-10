@@ -270,16 +270,15 @@ async fn enable_peer_broadcast_registers_and_returns_ok() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: handle_node_event PeerConnected sends discover when enabled
+// Test 5a: handle_node_event PeerConnected is robust against a fabricated peer
 // ---------------------------------------------------------------------------
 
-/// `handle_node_event` with `NodeEvent::PeerConnected` results in `Ok` when
-/// peer broadcast is enabled. Since the peer is fabricated (not a real dist
-/// peer), the outbound `discover` send will fail or silently drop; what we
-/// verify is that the bridge does not panic and the peer-connected path wires
-/// through. Error from the send is surfaced as `PgHostError::Substrate`.
+/// `handle_node_event` with `NodeEvent::PeerConnected` does not panic when the
+/// peer is fabricated (no real dist connection). The bridge wires through to the
+/// host without panicking; the outbound discover send either silently drops or
+/// surfaces as a `Substrate` error -- both are acceptable outcomes here.
 #[tokio::test]
-async fn handle_node_event_peer_connected_forwards_to_host() {
+async fn handle_node_event_peer_connected_is_robust_against_fabricated_peer() {
     let node = test_node();
     let mut host = {
         let mut sub = node.substrate().await;
@@ -291,19 +290,47 @@ async fn handle_node_event_peer_connected_forwards_to_host() {
         .await
         .expect("enable ok");
 
-    // A PeerConnected event: the host will attempt to send discover to the
-    // peer's scope. The send may fail (no real dist connection) but the bridge
-    // itself must not panic and the error shape must be Substrate if it fails.
     let connected = NodeEvent::PeerConnected {
         node: NodeName::parse("newpeer@h").expect("valid node name"),
         direction: PeerDirection::Outbound,
     };
     let result = handle_node_event(&mut host, &node, connected).await;
-    // Accept Ok or Substrate error -- the only requirement is no panic and
-    // no unexpected variant.
     match result {
         Ok(()) => {}
         Err(PgHostError::Substrate(_)) => {}
         Err(other) => panic!("unexpected error variant: {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5b: handle_node_event PeerConnected is a no-op without broadcast enabled
+// ---------------------------------------------------------------------------
+
+/// Without `enable_peer_broadcast`, `NodeUp` is silently ignored by the host
+/// state machine. This verifies the bridge's `NodeEvent::PeerConnected` ->
+/// `SubstrateEvent::NodeUp` mapping reaches the host without error and that
+/// the host does not fabricate a peer entry from thin air -- `host.peers()` is
+/// empty after the event because the core only tracks peers discovered via the
+/// `discover` handshake.
+#[tokio::test]
+async fn handle_node_event_peer_connected_without_broadcast_is_noop() {
+    let node = test_node();
+    let mut host = {
+        let mut sub = node.substrate().await;
+        PgHost::with_substrate(&mut sub, scope()).expect("construct ok")
+    };
+
+    // Do NOT call enable_peer_broadcast: NodeUp will be silently ignored.
+    let connected = NodeEvent::PeerConnected {
+        node: NodeName::parse("newpeer@h").expect("valid node name"),
+        direction: PeerDirection::Outbound,
+    };
+    handle_node_event(&mut host, &node, connected)
+        .await
+        .expect("NodeUp without broadcast must return Ok");
+
+    assert!(
+        host.peers().is_empty(),
+        "no peer must be recorded without broadcast enabled"
+    );
 }

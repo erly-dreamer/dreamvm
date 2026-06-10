@@ -73,6 +73,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub use erly_node_tokio::NodeError;
 pub use erly_pg_host_core::{
     GroupDelta, PeerMessage, PeerVersion, PgHostError, decode_peer_message,
 };
@@ -86,7 +87,7 @@ pub use erly_pg_host_core::{
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term};
+use erly_node_tokio::{MailboxEvent, Node, NodeEvent, node_down_reason_term};
 
 /// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
 ///
@@ -99,8 +100,9 @@ use erly_node_tokio::{MailboxEvent, Node, NodeError, NodeEvent, node_down_reason
 /// - `MailboxEvent::MonitorDown { ref_, target, reason }` ->
 ///   `SubstrateEvent::MonitorDown { .. }`: local member pids monitored by
 ///   the host fire here on exit; the host auto-removes them from all groups.
-/// - `MailboxEvent::Exit` / `MailboxEvent::Killed` are silently ignored --
-///   the pg host does not use exit signals.
+/// - `MailboxEvent::Exit`, `MailboxEvent::Killed`, `MailboxEvent::GenCall`,
+///   and `MailboxEvent::SysCall` are silently ignored -- the pg host does not
+///   use exit signals, gen_call, or the sys protocol.
 ///
 /// # Errors
 ///

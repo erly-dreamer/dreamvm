@@ -14,8 +14,10 @@ notes.
 **Dependencies:** `erly-pg-host-core` (the host machinery), `erly-node-tokio`
 (concrete `Node`, `AsyncMailbox`, `NodeSubstrateGuard`, `MailboxEvent`,
 `NodeEvent`, `NodeError`, `NodeDownCause`), `erly-node-substrate`
-(`SubstrateEvent`), `erly-etf` (`Term` for the `NodeDownCause` lowering),
-`erly-symbols` (`Atom`).
+(`SubstrateEvent`; also provides the `node_down_reason_term` lowering for
+`NodeDownCause` per ADR 0026, re-exported through `erly-node-tokio`).
+`Term` and `Atom` reach the crate transitively through `erly-node-tokio` and
+`erly-node-substrate`; `erly-etf` and `erly-symbols` are test-only deps.
 
 ## What this crate is
 
@@ -60,15 +62,17 @@ dedicated `handle_node_event` is required. It maps:
 - `NodeEvent::PeerDisconnected { node: peer, reason }` ->
   `SubstrateEvent::NodeDown { node: peer, reason: <otp_atom_term> }`: the core
   drops that peer and removes its contribution from the overlay. The
-  `NodeDownCause` is lowered to its OTP `nodedown_reason` atom term (ADR 0026:
-  `ConnectionClosed` -> `connection_closed`, `NetTickTimeout` /
-  `PeerNotResponding` -> `net_tick_timeout`, `Error` ->
-  `send_net_tick_failed`). The pg core ignores the reason payload, but it is
-  lowered faithfully so any consumer forwarding the raw `SubstrateEvent` gets
-  the OTP-correct atom.
+  `NodeDownCause` is lowered to its OTP `nodedown_reason` atom term via
+  `node_down_reason_term` (ADR 0026: `Closed` -> `connection_closed`,
+  `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`, `Error` ->
+  `send_net_tick_failed`). The lowering lives in `erly-node-substrate`
+  (`events.rs`) and is re-exported through `erly-node-tokio`. The pg core
+  ignores the reason payload, but it is lowered faithfully so any consumer
+  forwarding the raw `SubstrateEvent` gets the OTP-correct atom.
 
-`MailboxEvent::Exit` / `MailboxEvent::Killed` are silently ignored -- the pg
-host does not use exit signals.
+`MailboxEvent::Exit`, `MailboxEvent::Killed`, `MailboxEvent::GenCall`, and
+`MailboxEvent::SysCall` are silently ignored -- the pg host does not use exit
+signals, gen_call, or the sys protocol.
 
 ## Out of scope
 
@@ -118,7 +122,7 @@ without a polling tick.
 
 ## Test strategy
 
-`tests/bridge.rs` -- 5 async integration tests (`#[tokio::test]`) against a
+`tests/bridge.rs` -- 6 async integration tests (`#[tokio::test]`) against a
 real `erly-node-tokio` node:
 
 - `handle_mailbox_event_routes_protocol_message_into_host` -- a `discover`
@@ -132,9 +136,13 @@ real `erly-node-tokio` node:
   assert the overlay contribution is removed.
 - `enable_peer_broadcast_registers_and_returns_ok` -- sanity: `enable_peer_broadcast`
   completes without error on a live node.
-- `handle_node_event_peer_connected_forwards_to_host` -- `PeerConnected`
-  triggers a `NodeUp` path through the host (no error; the discover send is
-  a best-effort no-op when no real peer is listening).
+- `handle_node_event_peer_connected_is_robust_against_fabricated_peer` --
+  `PeerConnected` with a fabricated peer does not panic; the bridge handles
+  the best-effort discover-send gracefully (ok or `Substrate` error only).
+- `handle_node_event_peer_connected_without_broadcast_is_noop` -- without
+  `enable_peer_broadcast`, `NodeUp` is silently ignored; `host.peers()` is
+  empty after the event, confirming the bridge reaches the host's state
+  machine and that no phantom peer entry is fabricated.
 
 Logic-level tests (node-agnostic, via `StubSubstrate`) live in
 `erly-pg-host-core/tests/`.
