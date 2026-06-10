@@ -385,7 +385,7 @@ pub enum Constant {
     Record { args: Vec<Constant>, tag: String, type_: Type },
     BitArray(Vec<BitArraySegment>),
     Var {
-        module: String,
+        module: Option<String>,
         name: String,
         type_: Type,
         constructor: Box<ValueConstructor>,
