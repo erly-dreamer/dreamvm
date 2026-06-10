@@ -326,13 +326,18 @@ pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope {
     }
 }
 
-/// Encode the `dbg:stop_clear()` cleanup call.
-pub fn encode_stop_clear_call() -> RpcEnvelope {
+/// Encode the `dbg:stop()` cleanup call.
+///
+/// OTP deprecated `stop_clear/0` (which was a thin wrapper around
+/// `stop/0`) and `stop/0` now clears all tracing as expected.
+/// References: `dbg.erl:1723` (`stop/0`), `dbg.erl:1756-1757`
+/// (`stop_clear/0` delegating to `stop/0`).
+pub fn encode_stop_call() -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("dbg"),
-        function: Atom::known("stop_clear"),
+        function: Atom::known("stop"),
         args: Term::Nil,
-        label: "dbg:stop_clear",
+        label: "dbg:stop",
     }
 }
 

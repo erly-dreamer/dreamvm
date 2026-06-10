@@ -4,7 +4,7 @@
 //! tool builder can say "trace these MFA patterns on these processes
 //! for this long, emit events to me, then stop and clean up" without
 //! hand-assembling RPC calls, running a TCP listener, managing a
-//! tracer process, and remembering to `dbg:stop_clear()` on every
+//! tracer process, and remembering to `dbg:stop()` on every
 //! exit path.
 //!
 //! See `docs/crates/erly-trace-blocking.md` for full scope, behavioural
@@ -80,9 +80,8 @@ pub use session::{StopReason, TraceClient, TraceSession, TraceSummary};
 #[doc(hidden)]
 pub mod _recipe_internals {
     pub use crate::recipe::{
-        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
-        encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
-        encode_tracer_call,
+        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
+        encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
     };
 }
 

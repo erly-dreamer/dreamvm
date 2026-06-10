@@ -16,7 +16,7 @@ OTP `dbg` API and `erlang:trace/3` so a tool builder can say
 "trace these MFA patterns on these processes for this long,
 emit events to me, then stop and clean up" without having to
 hand-assemble RPC calls, run a TCP listener, manage a tracer
-process, and remember to `dbg:stop_clear()` on every exit
+process, and remember to `dbg:stop()` on every exit
 path.
 
 The component pieces already exist in the toolbox:
@@ -62,7 +62,7 @@ References:
   - `tp/2,3,4`, `tpl/2,3,4` (lines 534, 631), call-trace
     pattern setup
   - `p/1,2` (lines 1554, 1647), per-process flags
-  - `stop/0`, `stop_clear/0` (lines 1723, 1756)
+  - `stop/0` (line 1723); `stop_clear/0` (line 1756, deprecated alias)
   - `trace_port/2` (file / ip / port tracers)
   - `read_term/2` (line 2667), wire framing covered by
     `erly-trace-events`.
@@ -161,7 +161,7 @@ impl<'a> Iterator for TraceSession<'a> {
 }
 
 impl<'a> Drop for TraceSession<'a> {
-    /// Best-effort cleanup: RPC `dbg:stop_clear()`, close the
+    /// Best-effort cleanup: RPC `dbg:stop()`, close the
     /// TCP tracer connection, log nothing (foundation rule).
     /// Errors during Drop are swallowed; explicit `stop()`
     /// is the way to surface them.
@@ -179,7 +179,7 @@ pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, Trac
 pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope;
 pub fn encode_trace_port_spec_call() -> RpcEnvelope;
 pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope;
-pub fn encode_stop_clear_call() -> RpcEnvelope;
+pub fn encode_stop_call() -> RpcEnvelope;
 pub fn encode_receive_match_spec_call() -> RpcEnvelope;
 ```
 
@@ -455,7 +455,7 @@ disambiguation).
    `Drop` of `TraceSession` -- whether the consumer ran
    to a limit-hit, called `stop()`, panicked with the
    session live, or just let it fall out of scope -- the
-   destructor issues `dbg:stop_clear()` over RPC and
+   destructor issues `dbg:stop()` over RPC and
    closes the tracer-port TCP. On `Drop` of `TraceClient`,
    the dist socket closes. Naive RPC drives `dbg:tracer`
    / `dbg:tp` / `dbg:p` directly: the legacy `dbg:start/1`
@@ -484,10 +484,10 @@ disambiguation).
    meantime queue in a bounded driver-side ring (default
    200 slots, drop-oldest mode); memory growth is bounded,
    but the trace patterns themselves persist until any
-   operator runs `dbg:stop_clear()`. This falls under the
+   operator runs `dbg:stop()`. This falls under the
    trust model's same-access caveat. A linked-anchor
    pattern that would propagate a dist-EXIT signal into a
-   remote `dbg:stop_clear()` is queued (see *Out of scope
+   remote `dbg:stop()` is queued (see *Out of scope
    - Deferred*); the reconnect-and-drain shape is queued
    separately as a recovery primitive.
 3. **`TraceClient` survives `TraceSession` errors.** A
@@ -631,7 +631,7 @@ disambiguation).
 - **Linked-anchor cleanup for `kill -9` recovery.** A
   long-lived process spawned on the remote (`rpc:call(Node,
   erlang, spawn, [Fun])`), linked over dist from local, that
-  traps EXIT and runs `dbg:stop_clear()` when the dist channel
+  traps EXIT and runs `dbg:stop()` when the dist channel
   drops. Closes the kill-9 leak documented in Behavioural
   guarantee #2 within `net_ticktime` (~60s default).
   *Engineering reason:* the v0.1 same-access caveat already
@@ -733,7 +733,7 @@ disambiguation).
   `erlang:trace_info/2` blind to dbg's session; the
   post-condition probe uses `trace:session_info/1` plus
   `dbg:get_tracer/0` (returns `undefined` after
-  `dbg:stop_clear()`). Second scenario: explicit `stop()`
+  `dbg:stop()`). Second scenario: explicit `stop()`
   mid-session clears trace state within one RPC
   round-trip (graceful path). Reference experiments at
   `crates/xtask/oracles/trace-blocking/dbg-lifecycle-*.erl`.
@@ -803,7 +803,7 @@ opportunity, but per the trust model that is out of scope.
   `ProcessSelector` variant, limits encoding, and
   `Pattern::Raw(Term)` validation.
 - **Cleanup** (`tests/cleanup.rs`, 3 tests): `Drop`
-  issues the `dbg:stop_clear` RPC; explicit `stop()` issues
+  issues the `dbg:stop` RPC; explicit `stop()` issues
   it immediately; double-cleanup is harmless (no extra RPC
   envelope).
 - **BadRpc routing** (`tests/badrpc_routing.rs`, 2 tests):
@@ -1025,7 +1025,7 @@ Foundation primitives this live crate composes with:
   outlives a hard-killed consumer (see Behavioural guarantee
   #2). `erly-anchor` is the foundation primitive for this:
   spawn a remote anchor process linked over dist that runs
-  `dbg:stop_clear()` on EXIT, and the kill-9 leak window
+  `dbg:stop()` on EXIT, and the kill-9 leak window
   shrinks to `net_ticktime`. This is the same shape called
   out under *Out of scope - Deferred* as "linked-anchor
   cleanup for kill -9 recovery"; the building block now

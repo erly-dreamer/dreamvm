@@ -15,7 +15,7 @@ use std::time::Duration;
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 use erly_trace_blocking::_recipe_internals::{
-    encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_clear_call,
+    encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
     encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
 use erly_trace_blocking::{
@@ -512,10 +512,10 @@ fn encodes_tracer_call_carries_port_fun_verbatim() {
 }
 
 #[test]
-fn encodes_stop_clear_call() {
-    let env = encode_stop_clear_call();
+fn encodes_stop_call() {
+    let env = encode_stop_call();
     assert_eq!(env.module.as_str(), "dbg");
-    assert_eq!(env.function.as_str(), "stop_clear");
+    assert_eq!(env.function.as_str(), "stop");
     assert_eq!(env.args, Term::Nil);
 }
 

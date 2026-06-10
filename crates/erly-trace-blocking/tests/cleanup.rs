@@ -59,7 +59,7 @@ fn extract_call_args(msg: &DistMessage) -> (String, String, Term) {
 }
 
 #[test]
-fn drop_session_sends_stop_clear_envelope() {
+fn drop_session_sends_stop_envelope() {
     let (mut trace_live, sent) = build_test_trace_live();
     {
         let session = trace_live._test_session(Limits {
@@ -79,7 +79,7 @@ fn drop_session_sends_stop_clear_envelope() {
     );
     let (m, f, args) = extract_call_args(&messages[0]);
     assert_eq!(m, "dbg");
-    assert_eq!(f, "stop_clear");
+    assert_eq!(f, "stop");
     assert_eq!(args, Term::Nil);
 }
 
@@ -108,7 +108,7 @@ fn dropping_after_stop_does_not_resend() {
     );
     let (m, f, _) = extract_call_args(&messages[0]);
     assert_eq!(m, "dbg");
-    assert_eq!(f, "stop_clear");
+    assert_eq!(f, "stop");
 }
 
 #[test]

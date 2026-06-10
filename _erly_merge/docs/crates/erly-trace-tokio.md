@@ -35,7 +35,7 @@ References:
 - `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`:
   `trace_port/2` (line ~320), `tracer/2` (line ~241),
   `tp/4`, `tpl/4` (lines ~534, ~631), `p/2` (line ~1647),
-  `stop_clear/0` (line ~1750).
+  `stop/0` (line 1723); `stop_clear/0` (line 1756, deprecated alias).
 
 ## In scope
 
@@ -78,7 +78,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// closed or `stop()` called).
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError>;
 
-    /// Stop early. Issues `dbg:stop_clear()` RPC and closes the
+    /// Stop early. Issues `dbg:stop()` RPC and closes the
     /// tracer-port TCP connection. Returns a `TraceSummary`.
     pub async fn stop(self) -> Result<TraceSummary, TraceTokioClientError>;
 }

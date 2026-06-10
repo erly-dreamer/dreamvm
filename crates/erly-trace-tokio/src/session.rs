@@ -167,7 +167,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             }),
             Err(setup_err) => {
                 // Best-effort cleanup; discard result.
-                let _ = self.inner.run_rpc(recipe::encode_stop_clear_call()).await;
+                let _ = self.inner.run_rpc(recipe::encode_stop_call()).await;
                 Err(setup_err)
             }
         }
@@ -220,7 +220,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 /// blocked on the read.
 ///
 /// **Cleanup**: call [`stop`](TraceTokioSession::stop) for a clean shutdown
-/// with `dbg:stop_clear()`. Dropping the session without calling `stop`
+/// with `dbg:stop()`. Dropping the session without calling `stop`
 /// is safe (the Drop impl is a no-op); however, the remote tracer process
 /// will persist until OTP's `dbg` server detects the broken TCP connection
 /// or the peer node restarts.
@@ -284,7 +284,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         }
     }
 
-    /// Stop the session early, issuing `dbg:stop_clear()` and returning a
+    /// Stop the session early, issuing `dbg:stop()` and returning a
     /// [`TraceSummary`].
     pub async fn stop(mut self) -> Result<TraceSummary, TraceTokioClientError> {
         let prior_stopped = self.stopped;
@@ -301,13 +301,10 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         result.map(|()| summary)
     }
 
-    /// Send `dbg:stop_clear()` and wait for the reply.
+    /// Send `dbg:stop()` and wait for the reply.
     async fn run_cleanup_rpc(&self) -> Result<(), TraceTokioClientError> {
-        const LABEL: &str = "dbg:stop_clear";
-        let reply = self
-            .client
-            .run_rpc(recipe::encode_stop_clear_call())
-            .await?;
+        const LABEL: &str = "dbg:stop";
+        let reply = self.client.run_rpc(recipe::encode_stop_call()).await?;
         if let Some(reason) = is_badrpc(&reply) {
             return Err(TraceTokioClientError::BadRpc {
                 call: LABEL,

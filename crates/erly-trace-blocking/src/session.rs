@@ -16,9 +16,8 @@ use erly_erldist_blocking::Adapter;
 use crate::error::TraceClientError;
 use crate::limits::{LimitDecision, LimitTracker};
 use crate::recipe::{
-    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
-    encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
-    encode_tracer_call,
+    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
+    encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
 
 /// A live tracer attached to a remote BEAM node.
@@ -230,7 +229,7 @@ impl<A: Adapter> TraceClient<A> {
                 cleanup_done: false,
             }),
             Err(setup_err) => {
-                // Best-effort: send dbg:stop_clear() and discard the result.
+                // Best-effort: send dbg:stop() and discard the result.
                 // The original setup error is what the caller needs to see.
                 let _ = self.run_one_shot_cleanup();
                 Err(setup_err)
@@ -282,14 +281,14 @@ impl<A: Adapter> TraceClient<A> {
         connect_tracer_port(host, listen_port)
     }
 
-    /// Send `dbg:stop_clear()` and drive it to completion, ignoring the
+    /// Send `dbg:stop()` and drive it to completion, ignoring the
     /// reply.
     ///
     /// Used as best-effort cleanup when setup fails after the remote
     /// tracer is already running. Errors are swallowed -- the caller
     /// holds the real error to surface.
     fn run_one_shot_cleanup(&mut self) -> Result<(), TraceClientError> {
-        let env = encode_stop_clear_call();
+        let env = encode_stop_call();
         let RpcEnvelope {
             module,
             function,
@@ -325,7 +324,7 @@ impl<A: Adapter> TraceClient<A> {
 /// Yields typed events from the remote tracer port until a limit is
 /// reached, the consumer calls [`TraceSession::stop`], or the remote
 /// closes. Dropping the session issues a best-effort
-/// `dbg:stop_clear()` cleanup RPC.
+/// `dbg:stop()` cleanup RPC.
 pub struct TraceSession<'a, A: Adapter = DistConnection> {
     parent: &'a mut TraceClient<A>,
     tracer: Option<TracerClient<TcpStream>>,
@@ -410,7 +409,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
 
     /// Stop the session early, surfacing the cleanup result.
     ///
-    /// Sends `dbg:stop_clear()` over RPC, waits for the reply, and
+    /// Sends `dbg:stop()` over RPC, waits for the reply, and
     /// returns a [`TraceSummary`]. The [`Drop`] impl then runs as a
     /// no-op because `cleanup_done` is set on success.
     pub fn stop(mut self) -> Result<TraceSummary, TraceClientError> {
@@ -432,7 +431,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
         result.map(|()| summary)
     }
 
-    /// Send `dbg:stop_clear()` and drive the round-trip to
+    /// Send `dbg:stop()` and drive the round-trip to
     /// completion. Used by [`TraceSession::stop`] which surfaces
     /// errors.
     fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceClientError> {
@@ -449,7 +448,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 reason: Box::new(reason.clone()),
             });
         }
-        // dbg:stop_clear/0 returns `ok` on success.
+        // dbg:stop/0 returns `ok` on success.
         match &reply {
             Term::Atom(a) if a.as_str() == "ok" => Ok(()),
             _ => Err(TraceClientError::UnexpectedReply {
@@ -459,7 +458,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
         }
     }
 
-    /// Send `dbg:stop_clear()` without waiting for the reply.
+    /// Send `dbg:stop()` without waiting for the reply.
     ///
     /// Used by [`Drop`]: a destructor cannot block on a peer that
     /// may already be unhealthy. The sent bytes still drain to the
@@ -467,7 +466,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
     /// server processes the request even if our process exits
     /// immediately afterwards.
     fn send_cleanup_rpc(&mut self) -> Result<(PendingId, &'static str), TraceClientError> {
-        let env = encode_stop_clear_call();
+        let env = encode_stop_call();
         let RpcEnvelope {
             module,
             function,
