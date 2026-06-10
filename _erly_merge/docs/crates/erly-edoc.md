@@ -87,10 +87,8 @@ pub struct DocSection {
     /// sections.
     pub end_line: u32,
     /// Free-form prose preceding the first tag in the
-    /// section (typically the `@doc` text when written
-    /// without an explicit `@doc` marker, or the body of
-    /// a single-tag block). Empty for sections that start
-    /// with a tag marker.
+    /// section. Empty for sections that start with a tag
+    /// marker.
     pub leading_body: String,
     /// Tags found within the section, in source order.
     pub tags: Vec<EdocTag>,

@@ -31,12 +31,22 @@
 //!
 //! ## Continuation context (per `edoc_tags.erl` lines 196-211)
 //!
-//! Once a tag is open, OTP switches to `scan_tag_lines`, which has STRICTER
-//! new-tag rules: a new tag opens only on `@`+LETTER (a-z/A-Z/Latin1) or a
-//! `TODO:` line. There is no `_` arm and no digit arm, so `@_foo`, `@9x`,
-//! bare `@`, and `@@` are appended as body text. The catch-all also preserves
-//! the original (percent-removed) line's leading whitespace, where each
-//! leading `%` was converted to a space by `remove_percent_chars`.
+//! Once a tag is open, OTP switches to `scan_tag_lines`. Two independent
+//! mechanisms can close the current tag and start a new one:
+//!
+//! 1. `@`+LETTER (a-z/A-Z/Latin1) per lines 201-208. STRICTER than the
+//!    block-start rule: no `_` arm and no digit arm, so `@_foo`, `@9x`,
+//!    bare `@`, and `@@` fall through to the catch-all and become body
+//!    text.
+//! 2. A line beginning with `TODO:` per line 210. Distinct from the
+//!    `@`+LETTER mechanism; the block-start counterpart at line 142
+//!    behaves the same. erly synthesises an `@` prefix upstream of
+//!    `parse_continuation_tag_marker` (see `extract_docs` near the
+//!    `TODO:` check) so a single parser handles both shapes.
+//!
+//! The catch-all preserves the original (percent-removed) line's leading
+//! whitespace, where each leading `%` was converted to a space by
+//! `remove_percent_chars`.
 
 use crate::types::{DocSection, DocSections, EdocTag, TagName};
 
