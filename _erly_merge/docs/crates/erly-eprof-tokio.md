@@ -274,22 +274,26 @@ async-specific notes:
 - Analysis output types re-exported from `erly-eprof`.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
-- Unit tests (20 in `src/`, 29 in `tests/reply_unwrapping.rs`):
-  - `src/error.rs` inline (16): per-variant display, From impls,
+- Unit tests (21 in `src/`, 40 in `tests/reply_unwrapping.rs`):
+  - `src/error.rs` inline (18): per-variant display, From impls,
     `From<DriveError>` for Timeout / NodeDown / Adapter / DriverGone;
     FileRead, FileReadUtf8, NothingToAnalyze, AlreadyProfiling,
     SetProcessTraceFailed variant coverage.
   - `src/client.rs` inline (3): log path per-peer uniqueness,
     sanitize_for_path character mapping, stable mock-peer path.
-  - `tests/reply_unwrapping.rs` (29): start happy/already_started/badrpc/
+  - `tests/reply_unwrapping.rs` (40): start happy/already_started/badrpc/
     unexpected; stop happy/badrpc/unexpected; log ok/posix-error/badrpc;
-    start_profiling happy/already_profiling/set_process_trace_failed;
-    start_profiling AllProcesses two-step expansion (pid-list reply then
-    profiling_started reply); stop_profiling profiling_stopped/
-    already_stopped/badrpc; analyze ok+file+parse/nothing_to_analyze/badrpc;
-    analyze_procs ok/nothing_to_analyze; probe happy/badrpc; sample
-    zero-duration (InvalidWindow) / happy flow / sleep-badrpc cleanup;
-    failing adapter surfaces as NodeDown; peer() roundtrip.
+    start_profiling happy/already_profiling/set_process_trace_failed/
+    badrpc; start_profiling AllProcesses two-step expansion (pid-list
+    reply then profiling_started reply); stop_profiling
+    profiling_stopped/already_stopped/badrpc; analyze ok+file+parse
+    (mode + totals)/nothing_to_analyze/badrpc/file-read-error/
+    invalid-utf8/malformed-text; analyze_procs ok (mode + processes
+    len)/nothing_to_analyze; probe happy/badrpc; sample zero-duration
+    (InvalidWindow) / happy flow / sleep-badrpc cleanup; UnexpectedReply
+    does not invalidate the connection; failing adapter surfaces as
+    NodeDown; peer() roundtrip; `_with_timeout` variants (ok + short-
+    deadline) for stop_profiling / analyze / analyze_procs.
 - All five preflight gates green.
 - Roadmap row added as `ready (v0.1)`.
 
