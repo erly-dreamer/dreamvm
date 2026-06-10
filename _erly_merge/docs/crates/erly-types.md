@@ -68,7 +68,7 @@ the kinds below.
 ### Public API (as shipped)
 
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq, Hash)] pub struct Type(u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)] pub struct Type(u32);
 
 impl TypeCtx {
     pub fn new() -> Self;

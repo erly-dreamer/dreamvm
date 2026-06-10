@@ -28,7 +28,11 @@
 //!
 //! A [`Type`] index is only meaningful against the
 //! [`TypeCtx`] that minted it. Mixing indices from two
-//! contexts is a construction bug; debug builds assert against it.
+//! contexts is a construction bug. [`Type`] does NOT tag
+//! itself with a ctx id; debug builds do not assert against
+//! cross-ctx misuse. Out-of-bounds index access panics on arena
+//! `Vec` lookup. A future revision may add ctx-id tagging if a
+//! consumer surfaces the misuse class.
 
 #![forbid(unsafe_code)]
 

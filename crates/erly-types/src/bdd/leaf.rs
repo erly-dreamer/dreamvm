@@ -1348,16 +1348,19 @@ fn bitstring_intersection(u1: u32, b1: u32, u2: u32, b2: u32) -> Option<(u32, u3
     if t < 0 {
         t += m128;
     }
-    let t = t as i64;
-    let lcm_i = lcm as i64;
-    let mut bs = b1 as i64 + t * (u1 as i64);
-    let start = b1.max(b2) as i64;
+    // Keep intermediate arithmetic in i128: t can be up to m-1 (bounded
+    // by u32::MAX) and u1 is u32, so t * u1 can reach ~(u32::MAX)^2
+    // (~1.8e19), which overflows i64. The final bounds check on bs
+    // brings us back to u32 range.
+    let lcm_i = lcm as i128;
+    let mut bs = b1 as i128 + t * (u1 as i128);
+    let start = b1.max(b2) as i128;
     if bs < start {
         let delta = start - bs;
         let bump = (delta + lcm_i - 1) / lcm_i;
         bs += bump * lcm_i;
     }
-    if bs < 0 || bs > u32::MAX as i64 {
+    if bs < 0 || bs > u32::MAX as i128 {
         return None;
     }
     Some((lcm, bs as u32))

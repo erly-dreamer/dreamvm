@@ -281,7 +281,8 @@ impl TypeCtx {
         })
     }
 
-    /// A specific atom literal.
+    /// Singleton type for a specific atom literal (e.g. the `Type`
+    /// representing only `'ok'`).
     pub fn atom_lit(&self, name: Atom) -> Type {
         self.positive_atom(AtomKind::AtomLit(name))
     }
@@ -516,12 +517,18 @@ impl TypeCtx {
         self.positive_atom(AtomKind::Param(ParamId(idx)))
     }
 
-    /// A reference to a user-defined named type with type arguments.
+    /// Reference to a user-defined named type (a type declared via
+    /// `-type` or `-spec`'s scaffolding). `r` identifies the declaration;
+    /// `args` are the parametric arguments. The body is resolved later via
+    /// the `LoweredTypeBody` mapping passed to lattice ops.
     pub fn user_type(&self, r: TypeRef, args: Vec<Type>) -> Type {
         self.positive_atom(AtomKind::UserType(r, args))
     }
 
-    /// A reference to an opaque user-defined type with type arguments.
+    /// Reference to an opaque user-defined type. Unlike `user_type`,
+    /// opaque types preserve their `TypeRef` identity across subtype /
+    /// intersection checks; downstream consumers cannot peek inside the
+    /// body.
     pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type {
         self.positive_atom(AtomKind::Opaque(r, args))
     }
@@ -530,25 +537,31 @@ impl TypeCtx {
     // Lattice operations (thin methods over the free ops in `ops`)
     // -----------------------------------------------------------------
 
-    /// Union of types. `ctx.union(vec![])` is `none()`.
+    /// Union of types via `balanced_reduce` (pairs inputs in a tree).
+    /// The reduction tree depth is O(log N) instead of O(N) for a
+    /// left-fold, which keeps stack-recursion bounded for large N. The
+    /// resulting BDD depth depends on the atom ordering and the specific
+    /// types being unioned, not on N -- two unions of the same N types
+    /// can produce BDDs of very different depths.
     ///
-    /// Reduces by pairing rather than a left-fold; `sup` is associative
-    /// and commutative, so the balanced reduction keeps the BDD shallow
-    /// (O(log N) recursion for a union of N values). Pre-reduces under the
-    /// ctx's [`WideningParams`] when convergence knobs are non-zero.
+    /// `ctx.union(vec![])` is `none()`. Pre-reduces under the ctx's
+    /// [`WideningParams`] when convergence knobs are non-zero.
     pub fn union(&self, types: Vec<Type>) -> Type {
         let widened = crate::widening::widen_union_inputs(self, types);
         let none = self.none();
         balanced_reduce(widened, none, |a, b| crate::ops::sup(self, a, b))
     }
 
-    /// Intersection of types. Empty intersection is `any()`.
+    /// Intersection of types. Intersection of zero types (the identity
+    /// element for intersection) is `any()`. (Not to be confused with the
+    /// set-theoretic "empty intersection" which would be `none()`.)
     pub fn intersection(&self, types: Vec<Type>) -> Type {
         let any = self.any();
         balanced_reduce(types, any, |a, b| crate::ops::inf(self, a, b))
     }
 
-    /// Negation of a type.
+    /// Negation of a type. Equivalent to `any() \ ty` (the
+    /// set-theoretic complement).
     pub fn negation(&self, ty: Type) -> Type {
         crate::ops::negate(self, ty)
     }
@@ -558,7 +571,14 @@ impl TypeCtx {
         crate::bdd::view::to_kind(self, t)
     }
 
-    /// Build a type from a [`TypeKind`] view.
+    /// Reconstruct a [`Type`] from a [`TypeKind`] view. Structural --
+    /// NOT a round-trip inverse of [`kind`](Self::kind). A consumer that
+    /// does `ctx.from_kind(ctx.kind(t))` may get a `Type` index
+    /// different from `t` because reconstruction goes through `union` /
+    /// `intersection` / `negation` (which intern through the
+    /// unique-table); the resulting BDD may not match the original even
+    /// though the represented set is the same. Use for building types
+    /// from a structural description, not as a true identity round-trip.
     pub fn from_kind(&self, kind: TypeKind) -> Type {
         match kind {
             TypeKind::Any => self.any(),
