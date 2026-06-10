@@ -67,12 +67,12 @@ pub enum GlobalHostError<E> {
     /// [`GlobalHost::new_allowing_multi_name`]: crate::GlobalHost::new_allowing_multi_name
     ///
     /// Reference: `global.erl:468-482` (`check_dupname`).
-    #[error("pid {pid:?} already registered under name {name:?}")]
+    #[error("pid {pid:?} already registered under name {existing_name:?}")]
     PidAlreadyRegistered {
         /// The pid that is already registered.
         pid: Pid,
         /// The existing name the pid is registered under. Boxed for the same
         /// reason as `AlreadyRegistered::name`.
-        name: Box<Term>,
+        existing_name: Box<Term>,
     },
 }

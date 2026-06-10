@@ -138,7 +138,7 @@ impl GlobalHost {
         {
             return Err(GlobalHostError::PidAlreadyRegistered {
                 pid,
-                name: Box::new(existing_name.clone()),
+                existing_name: Box::new(existing_name.clone()),
             });
         }
         self.registry.insert(name, pid);

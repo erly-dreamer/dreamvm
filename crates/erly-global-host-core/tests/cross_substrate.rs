@@ -161,7 +161,7 @@ fn pid_already_registered_is_rejected_by_default() {
     assert!(
         matches!(
             err,
-            GlobalHostError::PidAlreadyRegistered { name: ref held, .. } if **held == name("first")
+            GlobalHostError::PidAlreadyRegistered { existing_name: ref held, .. } if **held == name("first")
         ),
         "error carries the already-held name; got: {:?}",
         err

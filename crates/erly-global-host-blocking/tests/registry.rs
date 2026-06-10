@@ -217,7 +217,7 @@ fn register_same_pid_under_second_name_fails_with_pid_already_registered() {
     match result {
         Err(erly_global_host_blocking::GlobalHostError::PidAlreadyRegistered {
             pid: got_pid,
-            name: got_name,
+            existing_name: got_name,
         }) => {
             assert_eq!(got_pid, pid);
             assert_eq!(*got_name, name_a);
