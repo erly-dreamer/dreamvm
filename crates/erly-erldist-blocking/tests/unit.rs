@@ -4777,3 +4777,180 @@ fn health_check_preserves_application_messages_during_probe_window() {
 
     server_handle.join().expect("server thread");
 }
+
+// ---------------------------------------------------------------------------
+// F-0010: cookie validation surfaces CookieNotLatin1, distinct from AuthFailed
+// ---------------------------------------------------------------------------
+
+/// A cookie containing a codepoint above U+00FF cannot be encoded as Latin-1.
+/// OTP's `gen_digest/2` (`dist_util.erl:546-547`) feeds the cookie's bytes
+/// one at a time into MD5; codepoints above 0xFF cannot be represented as a
+/// single Latin-1 byte and would silently produce a wrong digest.
+///
+/// `connect_at` must reject such cookies up-front with `CookieNotLatin1`,
+/// distinct from `AuthFailed` (which is a *digest mismatch*, i.e. a
+/// successfully-computed digest disagreed with the peer's). This separation
+/// mirrors OTP's `{error, bad_cookie}` envelope vs `recv_challenge_reply_failed`.
+///
+/// Fail-when-reverted: folding the check back into `compute_digest` would
+/// resurface this as `AuthFailed`, breaking the distinction.
+#[test]
+fn connect_at_rejects_non_latin1_cookie_with_distinct_variant() {
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid addr");
+    let opts = ConnectOptions {
+        connect_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    // Codepoint U+0100 (Latin Extended-A "A with macron") is above 0xFF.
+    let err = connect_at(addr, &local_identity(), &peer_name(), "ba\u{0100}d", &opts)
+        .expect_err("non-Latin-1 cookie must be rejected before any I/O");
+
+    match err {
+        DistBlockingError::CookieNotLatin1 { codepoint } => {
+            assert_eq!(
+                codepoint, 0x0100,
+                "expected first offending codepoint U+0100, got U+{codepoint:04X}"
+            );
+        }
+        other => panic!("expected CookieNotLatin1, got {other:?}"),
+    }
+}
+
+/// Pure-Latin-1 cookies (codepoints <= U+00FF) must pass `validate_cookie` and
+/// reach the network path. The connection itself fails because the target is
+/// unreachable; what matters is that `CookieNotLatin1` is NOT the error.
+#[test]
+fn connect_at_accepts_latin1_cookie() {
+    // Closed port -- whatever error surfaces here is downstream of cookie
+    // validation; what matters is it is not CookieNotLatin1.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    drop(listener);
+
+    let opts = ConnectOptions {
+        connect_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    let err = connect_at(addr, &local_identity(), &peer_name(), "ok\u{00E9}", &opts)
+        .expect_err("connect must fail (closed port) -- but not on cookie validation");
+    assert!(
+        !matches!(err, DistBlockingError::CookieNotLatin1 { .. }),
+        "Latin-1 cookie wrongly rejected: {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: malformed send_name surfaces HandshakeFrameMalformed, not fabrication
+// ---------------------------------------------------------------------------
+
+/// A malformed send_name on the AllowSimultaneous path must NOT continue under
+/// a synthetic `unknown@unknown` peer identity. Mirrors OTP `dist_util.erl:
+/// 773-794` which shuts down the connection with `?shutdown({name, Data})` on
+/// a malformed `recv_name_new`.
+///
+/// In the listener-dispatched path the malformed-name check happens upstream
+/// of `run_manual_acceptor_handshake_inner` (in
+/// `run_acceptor_handshake_inner`): `peer_name_parsed = None` routes to the
+/// state-machine path which surfaces `ClosedDuringHandshake(Truncated)` or
+/// `ClosedDuringHandshake(BadFrame)`. Either way the connection is rejected
+/// loudly. What was load-bearing is that the manual handshake itself never
+/// fabricates `unknown@unknown` for a directly-supplied malformed body --
+/// the fabrication is gone; future direct callers of
+/// `run_manual_acceptor_handshake_inner` would now hit
+/// `HandshakeFrameMalformed`.
+///
+/// Fail-when-reverted (functional half): a peer sending a truncated send_name
+/// over AllowSimultaneous must not produce a successful DistConnection under a
+/// fake name -- the connection must error out (Truncated / BadFrame /
+/// HandshakeFrameMalformed are all acceptable; `Ok(_)` is not).
+#[test]
+fn malformed_send_name_does_not_produce_synthetic_peer() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    // Truncated 'N' frame: declares 4-byte body where a real send_name is at
+    // least 15 bytes long (`'N' + 8 flags + 4 creation + 2 name_len`).
+    let truncated_frame = {
+        let body: Vec<u8> = vec![b'N', 0x00, 0x00, 0x00];
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    };
+
+    let _peer = thread::spawn(move || {
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let _ = stream.write_all(&truncated_frame);
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let result = listener.accept_with_timeout(Duration::from_secs(5));
+    let err = result.expect_err(
+        "malformed send_name must surface as an error, not a synthesised DistConnection",
+    );
+
+    // The dispatcher's `Accept` fallback routes through the state machine
+    // (Truncated / BadFrame), or a future direct caller hits
+    // HandshakeFrameMalformed. All three preserve the load-bearing property:
+    // no synthetic `unknown@unknown` peer escapes the boundary.
+    match err {
+        DistBlockingError::ClosedDuringHandshake { .. }
+        | DistBlockingError::HandshakeFrameMalformed { .. } => {}
+        DistBlockingError::Read { .. } => {} // peer closed mid-handshake also acceptable
+        other => panic!("unexpected error shape for malformed send_name: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: NodeName roundtrips through Atom by construction
+// ---------------------------------------------------------------------------
+
+/// `NodeName::parse` caps total length at 255 codepoints (matching OTP's atom
+/// cap), and `Atom::from_str` only rejects > 255 codepoints. Any
+/// `NodeName::to_string()` must therefore parse cleanly back into an `Atom`.
+///
+/// This guards the `.expect(...)` in `driver::health_check` which builds a
+/// local atom from `state.local_node_name.to_string()`: if the round-trip
+/// were ever to break, the expect would panic loudly rather than fabricate a
+/// wrong identity via a fallback. The previous `unwrap_or_else(...)
+/// "nonode@nohost"` shape masked this by silently breaking legacy-peer reply
+/// matching.
+#[test]
+fn node_name_to_string_roundtrips_through_atom() {
+    use erly_symbols::Atom;
+
+    // Cover several shapes a real NodeName may carry: ASCII, IPv6 literal,
+    // IDN-style, plus the longest 255-codepoint name the cap permits.
+    let names: Vec<NodeName> = vec![
+        NodeName::parse("foo@bar").expect("valid"),
+        NodeName::parse("node@[::1]").expect("valid"),
+        NodeName::parse("node@xn--example.com").expect("valid"),
+        {
+            // Exactly 255 codepoints total: "n@" + 253 'h's.
+            let host: String = std::iter::repeat_n('h', 253).collect();
+            NodeName::parse(&format!("n@{host}")).expect("valid at cap")
+        },
+    ];
+
+    for nn in names {
+        let s = nn.to_string();
+        let atom: Atom = s.parse().expect("NodeName -> Atom roundtrip");
+        assert_eq!(atom.as_str(), s);
+    }
+}

@@ -1103,11 +1103,18 @@ pub fn health_check<T: BlockingTransport>(
 
     // Build a local atom for our node name so the reply is addressed back to
     // us over the dist connection, not to the peer's own node.
+    //
+    // `NodeName::parse` (erly-symbols) caps total length at 255 codepoints
+    // (`node_name.rs:122-124`), and `Atom::from_str` only rejects > 255
+    // codepoints (`atom.rs:142-149`). A `NodeName` therefore round-trips
+    // through `Atom` by construction; this expect documents the invariant
+    // rather than masking it with a fabricated `nonode@nohost` fallback
+    // that would break legacy-peer reply matching at `Send { to: self_pid }`.
     let local_atom: Atom = state
         .local_node_name
         .to_string()
         .parse()
-        .unwrap_or_else(|_| "nonode@nohost".parse().expect("static valid atom"));
+        .expect("NodeName roundtrips through Atom by construction (255-codepoint cap)");
     let creation = state.local_creation;
     // Synthesise a from-pid / tag-ref unique across connections (this
     // connection's incarnation slice) and across calls (the message counter),

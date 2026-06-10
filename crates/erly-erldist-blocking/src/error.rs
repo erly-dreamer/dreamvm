@@ -85,6 +85,24 @@ pub enum DistBlockingError {
         /// Which handshake stage produced the failure.
         stage: AuthStage,
     },
+    /// The configured cookie contains codepoints above U+00FF and cannot be
+    /// encoded as Latin-1.
+    ///
+    /// OTP's `dist_util.erl:gen_digest/2` builds the digest from the
+    /// atom's byte list (one byte per codepoint); codepoints above
+    /// `0xFF` cannot be represented as a single Latin-1 byte. Mirrors
+    /// the `{error, bad_cookie}` envelope OTP raises before any digest
+    /// is computed, distinct from `AuthFailed` (which is a digest
+    /// mismatch -- a successfully-computed digest disagreed with the
+    /// peer's).
+    ///
+    /// Validated once at handshake entry rather than each `compute_digest`
+    /// call so the digest function can trust a validated cookie and be
+    /// infallible w.r.t. encoding.
+    CookieNotLatin1 {
+        /// The first offending codepoint (above U+00FF).
+        codepoint: u32,
+    },
     /// The peer uses an older dist protocol version than v0.1 supports.
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
@@ -226,6 +244,22 @@ pub enum DistBlockingError {
         source: std::io::Error,
     },
 
+    /// A handshake frame from the peer was structurally malformed.
+    ///
+    /// Raised on the up-front AllowSimultaneous send_name parse when the
+    /// frame is truncated, declares an out-of-range name length, or carries
+    /// non-UTF-8 bytes where a node name is expected. Mirrors OTP's
+    /// `dist_util.erl:recv_name_new` clause failure, which shuts down the
+    /// connection with `?shutdown({name, Data})` (lines 773-794). The peer
+    /// identity is NOT fabricated -- a malformed send_name closes the
+    /// connection rather than continuing under a synthetic name.
+    HandshakeFrameMalformed {
+        /// Which frame failed to parse (e.g. `"send_name"`).
+        frame: &'static str,
+        /// Human-readable reason (e.g. `"truncated body"`, `"non-UTF-8 name"`).
+        reason: &'static str,
+    },
+
     /// The peer's IP address is outside the listener's local subnet.
     ///
     /// Only produced when [`crate::AcceptOptions::check_ip`] is `true`.
@@ -272,6 +306,14 @@ impl fmt::Display for DistBlockingError {
             }
             Self::AuthFailed { stage } => {
                 write!(f, "authentication failed at {stage} stage (bad cookie)")
+            }
+            Self::CookieNotLatin1 { codepoint } => write!(
+                f,
+                "cookie contains codepoint U+{codepoint:04X} (> U+00FF); \
+                 dist cookies must be representable as Latin-1"
+            ),
+            Self::HandshakeFrameMalformed { frame, reason } => {
+                write!(f, "handshake frame {frame:?} malformed: {reason}")
             }
             Self::PeerVersionTooOld { peer_supports } => match peer_supports {
                 Some(v) => {

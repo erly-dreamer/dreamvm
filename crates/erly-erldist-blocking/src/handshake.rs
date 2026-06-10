@@ -16,7 +16,7 @@ use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
 use crate::internal::{
     build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
-    handshake_write_err, is_timeout_error,
+    handshake_write_err, is_timeout_error, validate_cookie,
 };
 use crate::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::tick::TickConfig;
@@ -41,6 +41,7 @@ pub fn connect(
     options: &ConnectOptions,
 ) -> Result<DistConnection, DistBlockingError> {
     options.validate()?;
+    validate_cookie(cookie)?;
 
     // Step 1: EPMD lookup.
     let port_response = erly_epmd_blocking::port_please(peer.name(), peer.host(), &options.epmd)
@@ -102,6 +103,7 @@ pub fn connect_at(
     options: &ConnectOptions,
 ) -> Result<DistConnection, DistBlockingError> {
     options.validate()?;
+    validate_cookie(cookie)?;
 
     let socket = TcpStream::connect_timeout(&addr, options.connect_timeout).map_err(|e| {
         if is_timeout_error(&e) {
@@ -388,6 +390,7 @@ pub(crate) fn run_acceptor_handshake_inner(
     options: &AcceptOptions,
     accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
 ) -> Result<DistConnection, DistBlockingError> {
+    validate_cookie(cookie)?;
     // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
     // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
     stream.set_nodelay(true).ok();
@@ -1132,8 +1135,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
             .map_err(|_| DistBlockingError::AuthFailed {
                 stage: erly_erldist::AuthStage::ChallengeReply,
             })?;
-    let expected_digest =
-        compute_digest(cookie, challenge, erly_erldist::AuthStage::ChallengeReply)?;
+    let expected_digest = compute_digest(cookie, challenge);
     if received_digest != expected_digest {
         return Err(DistBlockingError::AuthFailed {
             stage: erly_erldist::AuthStage::ChallengeReply,
@@ -1142,11 +1144,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
 
     let initiator_challenge = u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
 
-    let ack_digest = compute_digest(
-        cookie,
-        initiator_challenge,
-        erly_erldist::AuthStage::ChallengeAck,
-    )?;
+    let ack_digest = compute_digest(cookie, initiator_challenge);
     let ack_frame = build_challenge_ack_frame(&ack_digest);
     stream.write_all(&ack_frame).map_err(|e| {
         if is_timeout_error(&e) {
@@ -1158,25 +1156,38 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         }
     })?;
 
-    let peer_creation = if frame_body.len() >= 13 {
-        u32::from_be_bytes(frame_body[9..13].try_into().unwrap_or([0u8; 4]))
-    } else {
-        0
-    };
-
-    let peer_node_name = if frame_body.len() >= 15 {
-        let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
-        if frame_body.len() >= 15 + name_len {
-            std::str::from_utf8(&frame_body[15..15 + name_len])
-                .ok()
-                .and_then(|s| NodeName::parse(s).ok())
-        } else {
-            None
-        }
-    } else {
-        None
+    // Parse send_name fields. OTP's `recv_name_new`
+    // (`dist_util.erl:773-794`) shuts down the connection on a malformed
+    // frame -- it never fabricates a synthetic peer name to keep going.
+    // Mirror that here: surface `HandshakeFrameMalformed` rather than
+    // continue under a fake `unknown@unknown` identity (which would
+    // also break legacy-peer reply matching downstream).
+    if frame_body.len() < 15 {
+        return Err(DistBlockingError::HandshakeFrameMalformed {
+            frame: "send_name",
+            reason: "truncated body (expected >= 15 bytes for 'N' frame)",
+        });
     }
-    .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
+    let peer_creation = u32::from_be_bytes(frame_body[9..13].try_into().expect("4-byte slice"));
+    let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
+    if frame_body.len() < 15 + name_len {
+        return Err(DistBlockingError::HandshakeFrameMalformed {
+            frame: "send_name",
+            reason: "declared name length exceeds frame body",
+        });
+    }
+    let name_bytes = &frame_body[15..15 + name_len];
+    let name_str = std::str::from_utf8(name_bytes).map_err(|_| {
+        DistBlockingError::HandshakeFrameMalformed {
+            frame: "send_name",
+            reason: "non-UTF-8 bytes in peer node name",
+        }
+    })?;
+    let peer_node_name =
+        NodeName::parse(name_str).map_err(|_| DistBlockingError::HandshakeFrameMalformed {
+            frame: "send_name",
+            reason: "peer node name is not a valid `name@host`",
+        })?;
 
     let peer_info = PeerInfo {
         name: peer_node_name,

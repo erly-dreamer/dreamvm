@@ -82,6 +82,25 @@ pub(crate) fn build_challenge_ack_frame(digest: &[u8; 16]) -> Vec<u8> {
     buf
 }
 
+/// Validate that every codepoint in `cookie` fits in a single Latin-1 byte.
+///
+/// OTP's `gen_digest/2` (`dist_util.erl:546-547`) feeds the cookie atom's
+/// byte list into MD5, one byte per codepoint. A codepoint above `0xFF`
+/// cannot be represented as one Latin-1 byte; OTP would surface this as
+/// `{error, bad_cookie}` before any digest is computed, distinct from the
+/// digest-mismatch case (`recv_challenge_reply_failed`).
+///
+/// Call this once at handshake entry; afterwards [`compute_digest`] is
+/// infallible w.r.t. encoding.
+pub(crate) fn validate_cookie(cookie: &str) -> Result<(), crate::error::DistBlockingError> {
+    if let Some(ch) = cookie.chars().find(|ch| (*ch as u32) > 0xFF) {
+        return Err(crate::error::DistBlockingError::CookieNotLatin1 {
+            codepoint: ch as u32,
+        });
+    }
+    Ok(())
+}
+
 /// Compute `MD5(Latin-1(cookie) ++ challenge_decimal_string)`.
 ///
 /// OTP formula: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`.
@@ -91,32 +110,25 @@ pub(crate) fn build_challenge_ack_frame(digest: &[u8; 16]) -> Vec<u8> {
 /// OTP feeds one byte per codepoint. Using `cookie.as_bytes()` (UTF-8) produces
 /// a wrong digest for such cookies.
 ///
-/// Returns `Err(AuthFailed { stage })` if the cookie contains a codepoint
-/// above U+00FF; such a cookie cannot be represented as a single Latin-1 byte and
-/// would produce a different digest than OTP. Mirrors `erly-erldist`'s
-/// `gen_digest` (`handshake.rs`) which returns `Err(DistError::BadCookieDigest)`.
+/// # Precondition
 ///
-/// The bad-cookie condition is stage-agnostic, so the failing handshake stage
-/// is supplied by the caller: the challenge-reply verification reports
-/// `ChallengeReply`, the challenge-ack computation reports `ChallengeAck`.
-/// OTP makes the same distinction (`recv_challenge_reply_failed` at
-/// `dist_util.erl:1004` vs `recv_challenge_ack_failed` at `dist_util.erl:1026`).
+/// `cookie` must contain only codepoints <= U+00FF. Call
+/// [`validate_cookie`] once at handshake entry; codepoints above the cap
+/// are wrapped via `as u8` here, which would produce a wrong digest
+/// silently. The validation is moved out so this function is infallible
+/// in the hot handshake path.
 ///
 /// Reference: `dist_util.erl:gen_digest/2` lines 546-547.
-pub(crate) fn compute_digest(
-    cookie: &str,
-    challenge: u32,
-    stage: erly_erldist::AuthStage,
-) -> Result<[u8; 16], crate::error::DistBlockingError> {
+pub(crate) fn compute_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
+    debug_assert!(
+        cookie.chars().all(|ch| (ch as u32) <= 0xFF),
+        "compute_digest called with non-Latin-1 cookie; validate_cookie missed"
+    );
     let mut h = Md5::new();
     for ch in cookie.chars() {
-        let cp = ch as u32;
-        if cp > 0xFF {
-            return Err(crate::error::DistBlockingError::AuthFailed { stage });
-        }
-        h.update([cp as u8]);
+        h.update([ch as u8]);
     }
     h.update(challenge.to_string().as_bytes());
-    Ok(h.finalize().into())
+    h.finalize().into()
 }
