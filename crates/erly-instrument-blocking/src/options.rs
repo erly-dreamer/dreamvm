@@ -177,8 +177,21 @@ fn atom_list(atoms: &[Atom]) -> Term {
 fn integer_term(n: u32) -> Term {
     if n <= 255 {
         Term::SmallInteger(n as u8)
-    } else {
+    } else if n <= i32::MAX as u32 {
         Term::Integer(n as i32)
+    } else {
+        // n > i32::MAX: encode as BigInt rather than wrapping into a
+        // negative integer the peer would reject with badarg. Matches
+        // the discipline applied in erly-cluster-mutate flag encoding
+        // and erly-{eprof,fprof,cprof}-blocking ms-term helpers.
+        let mut digits = (n as u64).to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits,
+        })
     }
 }
 
@@ -469,5 +482,27 @@ mod tests {
                 panic!("flags key must be absent when all flags are false");
             }
         }
+    }
+
+    #[test]
+    fn integer_term_emits_bigint_for_values_above_i32_max() {
+        // u32::MAX is well above i32::MAX (about 2.1 billion). Without the
+        // BigInt fallback this would wrap to a negative i32 and OTP would
+        // reject the option with badarg; the wire would be silently wrong.
+        let term = integer_term(u32::MAX);
+        match term {
+            Term::BigInt(bi) => {
+                assert_eq!(bi.sign, erly_etf::Sign::Positive);
+                // u32::MAX = 0xFFFF_FFFF -> little-endian 4 bytes of 0xFF.
+                assert_eq!(bi.digits, vec![0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+            other => panic!("expected BigInt for u32::MAX, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn integer_term_uses_integer_for_i32_max_boundary() {
+        let term = integer_term(i32::MAX as u32);
+        assert_eq!(term, Term::Integer(i32::MAX));
     }
 }
