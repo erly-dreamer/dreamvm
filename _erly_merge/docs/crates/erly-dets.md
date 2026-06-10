@@ -69,8 +69,8 @@ pub fn parse(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError>;
 /// are iterated lazily on demand.
 #[derive(Debug, Clone)]
 pub struct DetsFile<'a> {
-    bytes: &'a [u8],
-    header: DetsHeader,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) header: DetsHeader,
 }
 
 impl<'a> DetsFile<'a> {
@@ -94,10 +94,14 @@ impl<'a> DetsFile<'a> {
     ///   with the next slot. Consumers decide whether to halt.
     /// - *Collection-level errors* (`PointerOutOfRange`,
     ///   `CollectionOverflow`, and other framing failures from
-    ///   `decode_collection`) yield a single `Err` and stop the
-    ///   iterator. The on-disk pointer chain is unreliable past
-    ///   that point, so continuing would surface fabricated
-    ///   data.
+    ///   `decode_collection`) yield an `Err` for the offending
+    ///   slot's collection and iteration continues with the next
+    ///   slot. Each slot has its own independent framing pointer,
+    ///   so one bad pointer does not implicate later slots. This
+    ///   mirrors OTP `dets_v9.erl::bin2objs2`, which processes
+    ///   each slot's chain to exhaustion regardless of failures
+    ///   in other slots. Consumers that prefer to halt on the
+    ///   first error can `take_while(Result::is_ok)` or similar.
     pub fn objects(&self)
         -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_;
 
@@ -205,10 +209,14 @@ pub enum HashMethod {
 }
 
 /// Permissive variant of [`parse`] that accepts headers with
-/// `closed_properly = NotProperlyClosed` and trailer-mismatch
-/// conditions. Returns the same [`DetsFile`] shape; consumer
-/// inspects `header().closed_properly` to discover the
-/// condition. Iteration may surface partial collections at
+/// `closed_properly = NotProperlyClosed`, trailer-mismatch
+/// conditions, AND silently bypasses the MD5 digest check on the
+/// 156-byte digested header span (OTP's `has_md5` validation in
+/// `dets_v9.erl:515-534`). Returns the same [`DetsFile`] shape;
+/// consumer inspects `header().closed_properly` to discover the
+/// `NotProperlyClosed` condition and can re-run
+/// [`DetsFile::verify_header_md5`] manually if a deferred MD5
+/// check is wanted. Iteration may surface partial collections at
 /// the tail.
 pub fn parse_permissive(bytes: &[u8])
     -> Result<DetsFile<'_>, DetsError>;
@@ -571,10 +579,11 @@ is bounded by declared sizes; ETF decode inherits
   DetsError>` without panicking).
 - **ADR 0018 probe tests.** `tests/probe.rs` (16 tests):
   positive cases for the three committed DETS fixture types;
-  negative cases for 13 foreign formats (fprof trace, eprof
-  text, ETS snapshot, disk-log halt-log, BEAM IFF, ETF nil,
-  crash dump, Gleam cache, msacc ETF, boot script, empty
-  bytes, all-zeros, 7-byte truncation).
+  negative cases for seven foreign-format fixtures (BEAM IFF,
+  cprof ETF, msacc ETF, boot script, disk-log halt-log,
+  ETS snapshot, Gleam cache); and six constructed-input edge
+  cases (empty bytes, all-zeros, 7-byte truncation, wrong
+  offset, plain text, exact 8-byte magic prefix).
 
 ## Runtime stance
 
