@@ -421,11 +421,15 @@ run_actions(Actions) ->
 %%   - the action exceeded the per-action cap (`Reason` is
 %%     `timeout`).
 %%
-%% "Name already gone" / "table already gone" is the success state
-%% for a cleanup action; the Erlang standard library does not throw
-%% for missing-but-expected-absent resources in our action set, so
-%% those show up as `ok`. Genuine failures (wrong type, bad module
-%% name, unanticipated exits) surface as `{error, Reason}`.
+%% OTP raises `error:badarg` from `erlang:unregister/1` for an
+%% already-gone name and from `ets:delete/1` for an already-gone
+%% table; `do_action/1` calls those BIFs without a local catch, so
+%% the `try` here turns each into `{error, badarg}`. Callers that
+%% treat "name / table already gone" as success therefore have to
+%% filter `{error, badarg}` themselves -- this function does not
+%% coerce the absent-resource case to `ok`. Genuine failures (wrong
+%% type, bad module name, unanticipated exits) surface as
+%% `{error, Reason}` the same way.
 run_one_result(Action) ->
     Self = self(),
     Ref = make_ref(),
