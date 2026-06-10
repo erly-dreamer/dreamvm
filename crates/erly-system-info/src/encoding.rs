@@ -127,7 +127,7 @@ pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> Result<RpcEnvelope, Sy
 /// Returns `Err(SystemInfoError::NestedMultiFilter)` if `filter` is a
 /// `Multi` that contains another `Multi` -- see `encode_nodes_filtered_call`.
 ///
-/// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11530-11639.
+/// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11625-11639.
 pub fn encode_nodes_with_info_call(
     filter: &NodeFilter,
     opts: &NodesInfoOptions,

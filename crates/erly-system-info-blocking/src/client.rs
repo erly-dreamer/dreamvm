@@ -184,7 +184,7 @@ impl<A: Adapter> SystemInfoClient<A> {
 
     /// Query `erlang:nodes(Filters, Options)` -- filtered node list with per-node info.
     ///
-    /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11530-11639.
+    /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11625-11639.
     pub fn nodes_with_info(
         &mut self,
         filter: NodeFilter,
@@ -226,7 +226,7 @@ impl<A: Adapter> SystemInfoClient<A> {
     ///
     /// [`nodes_with_info`]: SystemInfoClient::nodes_with_info
     ///
-    /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11530-11639.
+    /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11625-11639.
     pub fn nodes_with_info_iter(
         &mut self,
         filter: NodeFilter,

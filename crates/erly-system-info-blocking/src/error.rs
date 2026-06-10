@@ -1,7 +1,7 @@
 //! Error type for the blocking system-info client.
 //!
 //! Wraps `erly_system_info::SystemInfoError` (the sans-io codec
-//! error) and adds the four blocking-drive-loop failure modes.
+//! error) and adds the five blocking-drive-loop failure modes.
 
 use std::error::Error as StdError;
 

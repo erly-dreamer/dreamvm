@@ -117,7 +117,7 @@ What this crate adds on top of the codec:
   from an in-memory `Vec`. Callers that need explicit type
   annotation (e.g. storing the iterator in a struct field) use
   this name.
-- The four blocking-only `SystemInfoClientError` variants.
+- The five blocking-only `SystemInfoClientError` variants.
 - `From<SystemInfoError> for SystemInfoClientError`.
 
 ## Out of scope
