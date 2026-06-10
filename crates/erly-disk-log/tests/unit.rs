@@ -579,3 +579,213 @@ fn siz_v2_wrong_version_byte_returns_otp_default() {
     assert_eq!(siz.max_size, 0);
     assert_eq!(siz.max_files, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Per-error-variant segment-scanner gaps (OTP disk_log_1.erl:230-310)
+// ---------------------------------------------------------------------------
+
+const BIGMAGIC_U32: u32 = 1_649_888_321;
+const LEGACY_MAGIC_U32: u32 = 203_500_599;
+
+/// A small-entry frame whose payload bytes do not form a valid ETF
+/// term must surface `DiskLogError::Etf { offset, .. }` at the payload
+/// offset, and iteration must continue past it (a trailing valid `nil`
+/// entry is recovered as `Ok`).
+#[test]
+fn entry_etf_decode_failure_surfaces_etf_variant() {
+    // File header: LOGMAGIC + CLOSED.
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    let bad_payload: &[u8] = &[0xff, 0xff, 0xff]; // not valid ETF (no 131 version tag)
+    let bad_size = bad_payload.len() as u32;
+    file.extend_from_slice(&bad_size.to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_U32.to_be_bytes());
+    let bad_payload_offset = file.len() as u64;
+    file.extend_from_slice(bad_payload);
+
+    // Trailing valid {nil} entry to prove iteration continues.
+    let nil_etf: &[u8] = &[131, 106];
+    file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_U32.to_be_bytes());
+    file.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let results: Vec<_> = seg.entries().collect();
+
+    let first = &results[0];
+    assert!(
+        matches!(
+            first,
+            Err(DiskLogError::Etf { offset, .. }) if *offset == bad_payload_offset
+        ),
+        "bad ETF payload at offset {bad_payload_offset} must surface Etf, got: {first:?}"
+    );
+
+    let recovered = results
+        .iter()
+        .find_map(|r| r.as_ref().ok())
+        .expect("trailing valid nil entry must be recovered");
+    assert_eq!(recovered.payload_size, nil_etf.len() as u32);
+}
+
+/// A large entry whose frame is truncated mid-MD5 (some, but not all,
+/// of the 16 MD5 bytes follow the size+magic header) cannot have its
+/// digest verified. The scanner must surface
+/// `EntrySizeOverflow { remaining, declared, .. }` where `remaining`
+/// is the number of bytes actually present after the frame header.
+#[test]
+fn large_entry_truncated_md5_surfaces_size_overflow() {
+    let size = MIN_MD5_TERM_U32;
+    let partial_md5: [u8; 7] = [0xaa; 7]; // less than 16 bytes of MD5
+
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    let entry_offset = file.len() as u64;
+    file.extend_from_slice(&size.to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_U32.to_be_bytes());
+    file.extend_from_slice(&partial_md5);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let first = seg.entries().next().expect("one item");
+
+    assert!(
+        matches!(
+            first,
+            Err(DiskLogError::EntrySizeOverflow { offset, declared, remaining })
+                if offset == entry_offset
+                    && declared == size
+                    && remaining == partial_md5.len() as u64
+        ),
+        "truncated MD5 must surface EntrySizeOverflow with remaining = {}, got: {first:?}",
+        partial_md5.len(),
+    );
+}
+
+/// A large entry with a fully-present valid MD5 but a truncated
+/// payload (fewer than `size` bytes follow) must surface
+/// `EntrySizeOverflow { declared: MIN_MD5_TERM, .. }`.
+#[test]
+fn large_entry_truncated_payload_after_valid_md5_surfaces_size_overflow() {
+    let size = MIN_MD5_TERM_U32;
+    let md5_bytes = correct_md5_for_size(size);
+    // Provide only a handful of payload bytes -- far fewer than `size`.
+    let payload_present: [u8; 4] = [0; 4];
+
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    let entry_offset = file.len() as u64;
+    file.extend_from_slice(&size.to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_U32.to_be_bytes());
+    file.extend_from_slice(&md5_bytes);
+    file.extend_from_slice(&payload_present);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let first = seg.entries().next().expect("one item");
+
+    assert!(
+        matches!(
+            first,
+            Err(DiskLogError::EntrySizeOverflow { offset, declared, remaining })
+                if offset == entry_offset
+                    && declared == MIN_MD5_TERM_U32
+                    && remaining == payload_present.len() as u64
+        ),
+        "truncated payload after valid MD5 must surface EntrySizeOverflow, got: {first:?}"
+    );
+}
+
+/// OTP's `handle_chunk_ro` (`disk_log_1.erl:286-290`) advances 25 bytes on
+/// a wrong MD5 only when at least one byte follows the MD5
+/// (`<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>`). When nothing
+/// follows the MD5 the entry is a truncated tail; erly's catch-all
+/// advances one byte instead (matching the bad-magic posture). The first
+/// emitted item is `EntryBadMd5` at the entry offset, and no `Ok` entry
+/// is ever produced from the corrupt frame: the size word is
+/// untrustworthy, so the scanner must NOT consume `size` bytes of fake
+/// payload.
+#[test]
+fn large_entry_wrong_md5_at_tail_advances_one_byte() {
+    let size = MIN_MD5_TERM_U32;
+    let mut wrong_md5 = correct_md5_for_size(size);
+    wrong_md5[0] ^= 0xff;
+
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    let entry_offset = file.len() as u64;
+    file.extend_from_slice(&size.to_be_bytes()); // 4
+    file.extend_from_slice(&BIGMAGIC_U32.to_be_bytes()); // 4
+    file.extend_from_slice(&wrong_md5); // 16
+    // No trailing byte -- file ends exactly at entry_offset + 24.
+    assert_eq!(file.len() as u64, entry_offset + 24);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let results: Vec<_> = seg.entries().collect();
+
+    // First item must be EntryBadMd5 at the entry offset.
+    assert!(
+        matches!(
+            &results[0],
+            Err(DiskLogError::EntryBadMd5 { offset, declared })
+                if *offset == entry_offset && *declared == size
+        ),
+        "first item must be EntryBadMd5 at entry_offset, got: {:?}",
+        &results[0]
+    );
+    // Subsequent items (from the 1-byte advance) must all be EntryBadMagic.
+    // Critically: no Ok entry, no EntrySizeOverflow, no Etf -- the size word
+    // is untrusted so the scanner must NOT consume `size` bytes of fake
+    // payload.
+    for r in &results[1..] {
+        assert!(
+            matches!(r, Err(DiskLogError::EntryBadMagic { .. })),
+            "post-BadMd5 items must be EntryBadMagic only, got: {r:?}"
+        );
+    }
+}
+
+/// `segment.rs:132-135` documents that legacy-magic frames are parsed
+/// as small entries "no MD5 regardless of size" -- pre-2a OTP predates
+/// the MD5 trailer. Verify both a small legacy entry and a large
+/// legacy entry (size >= MIN_MD5_TERM) parse as `Ok` with
+/// `stored_md5 = None`.
+#[test]
+fn legacy_magic_entry_parses_with_no_md5_regardless_of_size() {
+    // --- Sub-case A: small legacy entry (size < MIN_MD5_TERM). ---
+    let small_payload = etf_binary_payload(32).expect("large enough");
+    let small_size = small_payload.len() as u32;
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    file.extend_from_slice(&small_size.to_be_bytes());
+    file.extend_from_slice(&LEGACY_MAGIC_U32.to_be_bytes());
+    file.extend_from_slice(&small_payload);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let entry = seg
+        .entries()
+        .next()
+        .expect("one entry")
+        .expect("legacy-magic small entry must parse Ok");
+    assert!(
+        entry.stored_md5.is_none(),
+        "small legacy entry must have stored_md5 = None"
+    );
+    assert_eq!(entry.payload_size, small_size);
+
+    // --- Sub-case B: large-size legacy entry (size >= MIN_MD5_TERM). ---
+    // No MD5 follows the frame header even though `size >= MIN_MD5_TERM`,
+    // proving the legacy arm bypasses the MD5 path entirely.
+    let large_payload = etf_binary_payload(MIN_MD5_PAYLOAD_LEN).expect("large enough");
+    let large_size = large_payload.len() as u32;
+    let mut file_b: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    file_b.extend_from_slice(&large_size.to_be_bytes());
+    file_b.extend_from_slice(&LEGACY_MAGIC_U32.to_be_bytes());
+    file_b.extend_from_slice(&large_payload);
+
+    let seg_b = parse_segment(&file_b).expect("valid segment");
+    let entry_b = seg_b
+        .entries()
+        .next()
+        .expect("one entry")
+        .expect("legacy-magic large-size entry must parse Ok");
+    assert!(
+        entry_b.stored_md5.is_none(),
+        "large-size legacy entry must have stored_md5 = None (no MD5 \
+         regardless of size, per segment.rs:132-135)"
+    );
+    assert_eq!(entry_b.payload_size, large_size);
+}
