@@ -188,6 +188,17 @@ fn is_badarg_exit(term: &Term) -> bool {
 /// were the stored value or default, silently fabricating a typed reply
 /// from an error tuple.
 ///
+/// **False-positive caveat.** Unlike [`parse_get_reply`] -- which gates a
+/// narrower `is_badarg_exit` check before the broad `is_badrpc` -- this
+/// decoder uses `is_badrpc` directly because `get/2` has no `{badarg, _}`
+/// EXIT envelope to distinguish (the BIF never raises `badarg`). A user-
+/// stored value whose shape happens to be `{badrpc, _}` (a 2-tuple whose
+/// first element is the atom `badrpc`) would be misclassified as an RPC
+/// error. The risk is narrow because no production persistent_term value
+/// is plausibly that shape, but consumers storing arbitrary user data
+/// should be aware that the badrpc envelope is structurally
+/// indistinguishable from a stored value that happens to share it.
+///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
 pub fn parse_get_default_reply(
