@@ -1,4 +1,4 @@
-//! Real-OTP integration tests for `erly-node-blocking-blocking`.
+//! Real-OTP integration tests for `erly-node-blocking`.
 //!
 //! Tests self-skip when `epmd`/`erl` are absent:
 //!   cargo test -p erly-node-blocking --test realotp
@@ -1846,7 +1846,7 @@ fn block_call_reaches_process_info_responder() {
 
 /// Outbound REG_SEND over an INBOUND (peer-initiated) dist connection.
 ///
-/// Diagnostic for `docs/crates/erly-node-blocking-blocking.md` Open Q 17: during the
+/// Diagnostic for `docs/crates/erly-node-blocking.md` Open Q 17: during the
 /// `process_info_responder_supported_key` rewrite, a hypothesis emerged
 /// that `SendTarget::RemoteName` over an inbound connection might drop
 /// messages silently (where the same call over an outbound connection

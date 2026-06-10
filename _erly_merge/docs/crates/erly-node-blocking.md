@@ -766,11 +766,17 @@ pub enum MailboxError {
 
 pub enum MailboxEvent {
     Message(Term),
-    Exit { from: Pid, reason: Term },              // link broken
+    Exit { from: Pid, reason: Term },
     MonitorDown { ref_: Ref, target: Term, reason: Term },
-    NodeUp(NodeName),                              // if subscribed
-    NodeDown { node: NodeName, reason: NodeDownCause },
+    GenCall { envelope: GenCallEnvelope },
+    SysCall { from_pid: Pid, tag: GenCallTag, message: SystemMessage },
 }
+// Peer-lifecycle events (NodeUp / NodeDown) flow through `NodeEvent` from
+// `Node::poll`, not through the mailbox. The blocking node never enqueues
+// NodeUp or NodeDown into a pid's mailbox; those events can be added later
+// if/when `net_kernel:monitor_nodes` delivery is designed for this substrate.
+// See `substrate_event.rs` for the `From<MailboxEvent> for SubstrateEvent`
+// bridge and the rationale comment.
 
 pub enum NodeEvent {
     PeerConnected { node: NodeName, direction: PeerDirection },
@@ -1024,21 +1030,25 @@ pub enum GlobalResponse {
 pub enum NetKernelQueryKind {
     Nodes,
     MonitorNodes { enabled: bool, options: Term },
-    GetStatus,
+    GetState,
     Other(Term),
 }
 
 pub enum NodeError {
-    BindFailed { addr: SocketAddr, io: io::Error },
-    InvalidConfig { reason: String },              // creation == 0, etc.
+    BindFailed { addr: SocketAddr, io: std::io::Error },
+    InvalidConfig { reason: String },
     UnknownPid { pid: Pid },
     PidNotLocal { pid: Pid },
+    AlreadySubscribed { pid: Pid },
+    InvalidName,
     NameAlreadyRegistered { name: Atom, current: Pid },
     NameNotRegistered { name: Atom },
+    ProcessNotAlive { pid: Pid },
+    PidAlreadyRegistered { pid: Pid, existing: Atom },
     PeerNotConnected { node: NodeName },
-    ConnectFailed { node: NodeName, reason: String },
-    DispatchFailed { reason: String },
-    HandshakeFailed { reason: String },
+    ConnectFailed { node: NodeName, source: Box<dyn Error + Send + Sync + 'static> },
+    DispatchFailed { reason: PeerConnError },
+    HandshakeFailed { source: DistBlockingError },
     Shutdown,
 }
 ```

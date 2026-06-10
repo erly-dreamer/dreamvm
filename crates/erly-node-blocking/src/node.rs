@@ -161,7 +161,7 @@ impl NodeListener {
             // For any other caller: DO NOT rely on `set_accept_predicate` for a
             // TLS listener -- arbitrary post-accept predicates would require
             // restructuring the TLS accept path; see
-            // docs/crates/erly-node-blocking-blocking.md.
+            // docs/crates/erly-node-blocking.md.
             Self::Tls(_, _) => {
                 let _ = predicate;
             }
@@ -233,7 +233,7 @@ fn accept_tls_with_timeout(
 /// borrowing the whole `Node`. The `Rc<RefCell<>>` makes `Node` `!Send`,
 /// matching BEAM's single-threaded-per-node model (ADR 0025 amendment).
 ///
-/// See `docs/crates/erly-node-blocking-blocking.md` for full scope and design notes.
+/// See `docs/crates/erly-node-blocking.md` for full scope and design notes.
 pub struct Node {
     /// Cached for the [`Node::name`] accessor; the authoritative copy used by
     /// routing lives on [`NodeCore`]. Immutable after construction.
@@ -257,14 +257,14 @@ pub struct Node {
     /// simultaneous-connect tiebreak rather than a blind "second arrival
     /// displaces first."
     ///
-    /// See `docs/crates/erly-node-blocking-blocking.md` Open Q 5 and
+    /// See `docs/crates/erly-node-blocking.md` Open Q 5 and
     /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
     pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
     /// TLS outbound connect configuration. `Some` when the node uses TLS
     /// distribution; `None` for plaintext. Held behind `Arc` because
     /// `TlsConnectOptions` contains `Arc<dyn ...>` fields and is not `Clone`.
     /// All `connect` / `connect_at_addr` calls share the same config via the
-    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/erly-node-blocking-blocking.md`.
+    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/erly-node-blocking.md`.
     tls_connect: Option<Arc<erly_erldist_tls_blocking::TlsConnectOptions>>,
     /// Auto-refuse timeout from `NodeConfig::spawn_defer_timeout`. `None`
     /// preserves the historic "hang the peer" behaviour (no auto-refuse).
@@ -334,7 +334,7 @@ impl Node {
     /// When `config.tls` is `Some`, a TLS listener is bound instead of a
     /// plaintext listener. All inbound connections use TLS; the node registers
     /// with EPMD exactly as in the plaintext path (OTP's `proto_dist` is
-    /// node-wide and homogeneous). See `docs/crates/erly-node-blocking-blocking.md` for the
+    /// node-wide and homogeneous). See `docs/crates/erly-node-blocking.md` for the
     /// design decision (enum-over-generics, node-side EPMD registration).
     pub fn start(mut config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
@@ -2216,7 +2216,7 @@ impl Node {
     /// Start a Node-bound `erly-process-info-blocking` client targeting `peer`
     /// (ADR 0025). The representative phase-9.5 `-blocking` family hosted on the
     /// Node; the remaining families ship per-family on demand under the same
-    /// pattern (see `docs/crates/erly-node-blocking-blocking.md`).
+    /// pattern (see `docs/crates/erly-node-blocking.md`).
     ///
     /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
     /// family's typed client via its `with_adapter` entry point, so the

@@ -1,4 +1,4 @@
-//! Unit tests for `erly-node-blocking-blocking`.
+//! Unit tests for `erly-node-blocking`.
 //!
 //! No external EPMD required (except where noted). These run in every
 //! `cargo test` invocation.
