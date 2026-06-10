@@ -55,9 +55,17 @@ pub struct CrashDump<'a> {
     /// Persistent-term entries from the `=persistent_terms` section.
     /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub persistent_terms: Vec<PersistentTermEntry>,
+    /// Parse warnings recorded while decoding the persistent-terms section.
+    /// Populated by [`CrashDump::load_all_terms`]; returned alongside entries
+    /// by [`CrashDump::parse_persistent_terms`] after that call.
+    pub(crate) persistent_terms_warnings: Vec<ParseWarning>,
     /// Literal area from the `=literals` section, when present.
     /// `None` after [`crate::from_bytes`]; see `proc_heaps`.
     pub literals: Option<LiteralArea>,
+    /// Parse warnings recorded while decoding the literals section.
+    /// Populated by [`CrashDump::load_all_terms`]; returned alongside the
+    /// literal area by [`CrashDump::parse_literals`] after that call.
+    pub(crate) literals_warnings: Vec<ParseWarning>,
     /// Refc binary data from `=binary:HexAddr` sections.
     /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub binaries: Vec<BinaryData>,
@@ -136,6 +144,12 @@ pub enum WarningTag {
     ProcMessages,
     /// `=proc_dictionary:<Pid>` -- a dictionary entry line failed to parse.
     ProcDictionary,
+    /// `=persistent_terms` -- a persistent-term entry line failed to parse.
+    PersistentTerms,
+    /// `=literals` -- a literal area heap entry line failed to parse.
+    Literals,
+    /// `=binary:<HexAddr>` -- a binary section body failed to decode.
+    Binary,
 }
 
 impl WarningTag {
@@ -155,6 +169,9 @@ impl WarningTag {
             WarningTag::ProcHeap => "proc_heap",
             WarningTag::ProcMessages => "proc_messages",
             WarningTag::ProcDictionary => "proc_dictionary",
+            WarningTag::PersistentTerms => "persistent_terms",
+            WarningTag::Literals => "literals",
+            WarningTag::Binary => "binary",
         }
     }
 }
@@ -340,12 +357,18 @@ impl<'a> CrashDump<'a> {
 
     /// Decode the persistent-terms section on demand.
     ///
-    /// Returns an empty vec when no `=persistent_terms` section is
-    /// present. If [`CrashDump::load_all_terms`] has been called, returns
-    /// a clone of the cached result without re-parsing.
-    pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry> {
+    /// Returns `(entries, warnings)`. `entries` is empty when no
+    /// `=persistent_terms` section is present; `warnings` records lines that
+    /// could not be parsed as `key | value` pairs.
+    ///
+    /// If [`CrashDump::load_all_terms`] has been called, returns clones of
+    /// the cached results without re-parsing.
+    pub fn parse_persistent_terms(&self) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>) {
         if !self.persistent_terms.is_empty() {
-            return self.persistent_terms.clone();
+            return (
+                self.persistent_terms.clone(),
+                self.persistent_terms_warnings.clone(),
+            );
         }
         crate::parse::persistent_terms::parse_persistent_terms(
             &self.sections.sections,
@@ -355,12 +378,18 @@ impl<'a> CrashDump<'a> {
 
     /// Decode the literals section on demand.
     ///
-    /// Returns `None` when no `=literals` section is present. If
-    /// [`CrashDump::load_all_terms`] has been called, returns a clone of
-    /// the cached result without re-parsing.
-    pub fn parse_literals(&self) -> Option<LiteralArea> {
+    /// Returns `Some((area, warnings))` when the section is present.
+    /// `warnings` records lines that could not be parsed as heap entries.
+    /// Returns `None` when no `=literals` section is present.
+    ///
+    /// If [`CrashDump::load_all_terms`] has been called, returns clones of
+    /// the cached results without re-parsing.
+    pub fn parse_literals(&self) -> Option<(LiteralArea, Vec<ParseWarning>)> {
         if self.literals.is_some() {
-            return self.literals.clone();
+            return self
+                .literals
+                .clone()
+                .map(|lit| (lit, self.literals_warnings.clone()));
         }
         crate::parse::proc_heap::parse_literals(&self.sections.sections, self.sections.source)
     }
@@ -380,9 +409,17 @@ impl<'a> CrashDump<'a> {
     }
 
     /// Stream every `=binary:HexAddr` section.
+    ///
+    /// The callback receives `(data, warnings)` for each section. `data` is
+    /// `Some` for a successfully decoded section; `None` when the body could
+    /// not be decoded (malformed size header, base64 decode failure). The
+    /// `warnings` vec is non-empty when `data` is `None`, describing the
+    /// decode failure so consumers can observe the malformed section without
+    /// inspecting it themselves. Well-formed sections produce `Some(data)` and
+    /// an empty warnings vec.
     pub fn iter_binaries<F>(&self, mut f: F)
     where
-        F: FnMut(BinaryData),
+        F: FnMut(Option<BinaryData>, Vec<ParseWarning>),
     {
         for section in self.sections.sections.iter().filter(|s| s.tag == "binary") {
             let Some(addr_str) = section.id else {
@@ -395,9 +432,17 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            if let Some(b) = crate::parse::binary::decode_binary_body(body_str, address) {
-                f(b);
-            }
+            let result = crate::parse::binary::decode_binary_body(body_str, address);
+            let warnings = if result.is_none() {
+                vec![ParseWarning {
+                    tag: WarningTag::Binary,
+                    line: 0,
+                    detail: format!("failed to decode binary section at address {:x}", address),
+                }]
+            } else {
+                Vec::new()
+            };
+            f(result, warnings);
         }
     }
 
@@ -438,14 +483,25 @@ impl<'a> CrashDump<'a> {
             self.parse_warnings.extend(dict_warnings);
         }
         if self.persistent_terms.is_empty() {
-            self.persistent_terms = self.parse_persistent_terms();
+            let (pt, pt_warnings) = self.parse_persistent_terms();
+            self.persistent_terms = pt;
+            self.persistent_terms_warnings = pt_warnings.clone();
+            self.parse_warnings.extend(pt_warnings);
         }
-        if self.literals.is_none() {
-            self.literals = self.parse_literals();
+        if self.literals.is_none()
+            && let Some((lit, lit_warnings)) = self.parse_literals()
+        {
+            self.literals = Some(lit);
+            self.literals_warnings = lit_warnings.clone();
+            self.parse_warnings.extend(lit_warnings);
         }
         if self.binaries.is_empty() {
             let mut bins = Vec::new();
-            self.iter_binaries(|b| bins.push(b));
+            self.iter_binaries(|b, _| {
+                if let Some(data) = b {
+                    bins.push(data);
+                }
+            });
             self.binaries = bins;
         }
     }

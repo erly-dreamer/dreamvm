@@ -6,31 +6,40 @@
 
 use super::term::parse_inline_term;
 use crate::index::SectionRef;
-use crate::types::PersistentTermEntry;
+use crate::types::{ParseWarning, PersistentTermEntry, WarningTag};
 
 /// Parse the `=persistent_terms` section.
 ///
-/// Returns an empty vec when no `=persistent_terms` section is present.
+/// Returns `(entries, warnings)`. `entries` is empty when no
+/// `=persistent_terms` section is present; `warnings` records lines that
+/// could not be parsed as `key | value` pairs.
 pub fn parse_persistent_terms(
     sections: &[SectionRef<'_>],
     source: &[u8],
-) -> Vec<PersistentTermEntry> {
+) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>) {
     let mut result = Vec::new();
+    let mut warnings = Vec::new();
     for section in sections.iter().filter(|s| s.tag == "persistent_terms") {
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        for line in body.lines() {
+        for (line_idx, line) in body.lines().enumerate() {
             let line = line.trim_end_matches('\r');
             if line.starts_with('=') || line.is_empty() {
                 break;
             }
             if let Some(entry) = parse_persistent_term_line(line) {
                 result.push(entry);
+            } else {
+                warnings.push(ParseWarning {
+                    tag: WarningTag::PersistentTerms,
+                    line: line_idx as u32,
+                    detail: format!("unparseable persistent_term entry: {line}"),
+                });
             }
         }
     }
-    result
+    (result, warnings)
 }
 
 fn parse_persistent_term_line(line: &str) -> Option<PersistentTermEntry> {

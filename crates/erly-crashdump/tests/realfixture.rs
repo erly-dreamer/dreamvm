@@ -227,7 +227,7 @@ fn minimal_dump_lazy_literals() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
     assert!(cd.literals.is_none(), "literals empty by default");
-    let lit = cd
+    let (lit, _warnings) = cd
         .parse_literals()
         .expect("minimal.dump should have literals");
     assert!(!lit.entries.is_empty(), "literals should have entries");
@@ -246,7 +246,9 @@ fn minimal_dump_lazy_binaries_decode_correctly() {
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
     assert!(cd.binaries.is_empty(), "binaries empty by default");
     let mut count = 0;
-    cd.iter_binaries(|b| {
+    cd.iter_binaries(|b, _warnings| {
+        // All sections in the fixture should decode successfully.
+        let b = b.expect("binary section should decode");
         // Decoded data should match the size header (catches a
         // base64-decode regression).
         assert_eq!(
@@ -264,7 +266,7 @@ fn minimal_dump_lazy_binaries_decode_correctly() {
 fn minimal_dump_lazy_persistent_terms() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
-    let pt = cd.parse_persistent_terms();
+    let (pt, _warnings) = cd.parse_persistent_terms();
     assert!(!pt.is_empty(), "minimal.dump should have persistent terms");
     // Content-level: at least one entry must have a non-empty key.
     // The fixture has entries like `H<addr>|H<addr>` (heap-pointer pairs)
@@ -448,14 +450,14 @@ fn parse_persistent_terms_returns_cached_after_load_all_terms() {
     );
 
     // parse_persistent_terms should return the same result as the cache.
-    let first_call = cd.parse_persistent_terms();
-    let second_call = cd.parse_persistent_terms();
+    let (first_entries, _) = cd.parse_persistent_terms();
+    let (second_entries, _) = cd.parse_persistent_terms();
     assert_eq!(
-        first_call, second_call,
+        first_entries, second_entries,
         "parse_persistent_terms should return consistent results"
     );
     assert_eq!(
-        first_call, cd.persistent_terms,
+        first_entries, cd.persistent_terms,
         "parse_persistent_terms should return the cached value after load_all_terms"
     );
 }
@@ -482,9 +484,10 @@ fn parse_literals_returns_cached_after_load_all_terms() {
     );
     // The cached literal area and the on-demand parse should have the same entry count.
     let cached_len = cd.literals.as_ref().unwrap().entries.len();
-    let parsed_len = first_call.unwrap().entries.len();
+    let (parsed_lit, _) = first_call.unwrap();
     assert_eq!(
-        cached_len, parsed_len,
+        cached_len,
+        parsed_lit.entries.len(),
         "parse_literals should return the cached value after load_all_terms"
     );
 }

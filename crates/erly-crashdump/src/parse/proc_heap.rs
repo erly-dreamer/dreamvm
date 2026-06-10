@@ -6,30 +6,44 @@
 
 use crate::index::SectionRef;
 use crate::parse::term::parse_heap_entry;
-use crate::types::{HeapEntry, LiteralArea};
+use crate::types::{HeapEntry, LiteralArea, ParseWarning, WarningTag};
 
 /// Parse the `=literals` section, when present.
-pub fn parse_literals(sections: &[SectionRef<'_>], source: &[u8]) -> Option<LiteralArea> {
+///
+/// Returns `Some((area, warnings))` when the section is present.
+/// `warnings` records lines that could not be parsed as heap entries.
+/// Returns `None` when no `=literals` section is present.
+pub fn parse_literals(
+    sections: &[SectionRef<'_>],
+    source: &[u8],
+) -> Option<(LiteralArea, Vec<ParseWarning>)> {
     let section = sections.iter().find(|s| s.tag == "literals")?;
     let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
     let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-    let entries = decode_heap_entries(body);
-    Some(LiteralArea { entries })
+    let (entries, warnings) = decode_heap_entries(body);
+    Some((LiteralArea { entries }, warnings))
 }
 
-fn decode_heap_entries(body: &str) -> Vec<(u64, HeapEntry)> {
+fn decode_heap_entries(body: &str) -> (Vec<(u64, HeapEntry)>, Vec<ParseWarning>) {
     let mut entries = Vec::new();
-    for line in body.lines() {
+    let mut warnings = Vec::new();
+    for (line_idx, line) in body.lines().enumerate() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
         }
         if let Some((addr, entry)) = parse_heap_entry(line) {
             entries.push((addr, entry));
+        } else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::Literals,
+                line: line_idx as u32,
+                detail: format!("unparseable literals entry: {line}"),
+            });
         }
     }
-    entries
+    (entries, warnings)
 }
 
 #[cfg(test)]
@@ -40,15 +54,16 @@ mod tests {
     fn parses_two_heap_entries() {
         let body = "7F98C2A213D0:t3:A5:state,H7F98C2A19038,N\n\
                     7F98C2A19098:t2:H7F98C2A19160,H7F98C2A19170\n";
-        let entries = decode_heap_entries(body);
+        let (entries, warnings) = decode_heap_entries(body);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, 0x7F98C2A213D0);
+        assert!(warnings.is_empty());
     }
 
     #[test]
     fn next_section_marker_terminates() {
         let body = "AAAA:t0:\n=proc_dictionary:<0.1.0>\nignored\n";
-        let entries = decode_heap_entries(body);
+        let (entries, _) = decode_heap_entries(body);
         assert_eq!(entries.len(), 1);
     }
 }

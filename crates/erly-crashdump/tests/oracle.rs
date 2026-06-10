@@ -450,7 +450,7 @@ fn check_entry(entry: &OracleEntry) {
             entry.fixture
         );
     }
-    let persistent_terms = cd.parse_persistent_terms();
+    let (persistent_terms, _) = cd.parse_persistent_terms();
     assert_eq!(
         !persistent_terms.is_empty()
             || cd
@@ -470,7 +470,11 @@ fn check_entry(entry: &OracleEntry) {
     );
     if entry.binary_count >= 0 {
         let mut count: i64 = 0;
-        cd.iter_binaries(|_| count += 1);
+        cd.iter_binaries(|b, _| {
+            if b.is_some() {
+                count += 1;
+            }
+        });
         assert_eq!(
             count, entry.binary_count,
             "fixture {:?}: binary_count mismatch",

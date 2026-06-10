@@ -1094,3 +1094,88 @@ fn error_display_is_non_empty() {
         assert!(!msg.is_empty(), "Display for {:?} should be non-empty", err);
     }
 }
+
+// ===========================================================================
+// ParseWarning: persistent_terms malformed line
+// ===========================================================================
+
+#[test]
+fn parse_persistent_terms_warns_on_malformed_line() {
+    // Construct a minimal dump with a =persistent_terms section that contains
+    // one valid entry and one malformed line (not a parseable key|value pair).
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test crash\n\
+                 System version: Erlang/OTP 28 [erts-16.2]\n\
+                 Taints: \n\
+                 Atoms: 3\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 ok\n\
+                 crash\n\
+                 =persistent_terms\n\
+                 I5|I10\n\
+                 not-a-valid-term-entry\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("dump with malformed persistent_term line should parse");
+    let (entries, warnings) = cd.parse_persistent_terms();
+    // The valid line should have been parsed.
+    assert_eq!(entries.len(), 1, "one valid persistent_term entry expected");
+    // The malformed line should have produced a warning.
+    assert!(
+        !warnings.is_empty(),
+        "malformed line should produce a ParseWarning"
+    );
+    assert_eq!(
+        warnings[0].tag,
+        WarningTag::PersistentTerms,
+        "warning tag should be PersistentTerms"
+    );
+}
+
+// ===========================================================================
+// ParseWarning: binary malformed body
+// ===========================================================================
+
+#[test]
+fn iter_binaries_warns_on_malformed_section() {
+    // Construct a minimal dump with a =binary:addr section whose body
+    // is not the expected <hex_size>:<base64> format.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test crash\n\
+                 System version: Erlang/OTP 28 [erts-16.2]\n\
+                 Taints: \n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 ok\n\
+                 =binary:DEADBEEF\n\
+                 this-is-not-valid-binary-body\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("dump with malformed binary section should parse");
+    let mut seen_none = false;
+    let mut seen_warning = false;
+    cd.iter_binaries(|data, warnings| {
+        if data.is_none() {
+            seen_none = true;
+        }
+        if !warnings.is_empty() {
+            seen_warning = true;
+            assert_eq!(
+                warnings[0].tag,
+                WarningTag::Binary,
+                "warning tag should be Binary"
+            );
+        }
+    });
+    assert!(seen_none, "malformed binary section should yield None data");
+    assert!(
+        seen_warning,
+        "malformed binary section should yield a warning"
+    );
+}
