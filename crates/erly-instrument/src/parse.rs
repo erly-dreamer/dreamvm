@@ -23,7 +23,8 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
         return Err(InstrumentError::InvalidInteger {
             field: "histogram_start",
             detail: format!(
-                "value {histogram_start} is outside OTP-documented range [1, {}]",
+                "value {histogram_start} is outside OTP-documented range 1..={} \
+                 (1 to 2^28 inclusive)",
                 1u64 << 28
             ),
         });
@@ -81,7 +82,8 @@ pub(crate) fn parse_carriers_inner(term: Term) -> Result<Carriers, InstrumentErr
         return Err(InstrumentError::InvalidInteger {
             field: "histogram_start",
             detail: format!(
-                "value {histogram_start} is outside OTP-documented range [1, {}]",
+                "value {histogram_start} is outside OTP-documented range 1..={} \
+                 (1 to 2^28 inclusive)",
                 1u64 << 28
             ),
         });

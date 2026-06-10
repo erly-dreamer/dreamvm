@@ -1,6 +1,6 @@
 //! Unit tests for erly-instrument.
 
-use erly_etf::{Term, encode_with_prefix};
+use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
 use erly_instrument::{AllocationOrigin, InstrumentError};
 use erly_symbols::{Atom, Pid, Port};
 
@@ -23,11 +23,34 @@ fn small_int(n: i32) -> Term {
     Term::Integer(n)
 }
 
+fn u64_to_bigint_digits(mut v: u64) -> Vec<u8> {
+    let mut digits = Vec::new();
+    while v > 0 {
+        digits.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    digits
+}
+
 fn histogram_tuple(values: Vec<u64>) -> Term {
     Term::Tuple(
         values
             .into_iter()
-            .map(|v| Term::Integer(i32::try_from(v).unwrap()))
+            .map(|v| {
+                if v <= u8::MAX as u64 {
+                    Term::SmallInteger(v as u8)
+                } else if let Ok(i) = i32::try_from(v) {
+                    Term::Integer(i)
+                } else {
+                    Term::BigInt(BigInt {
+                        sign: Sign::Positive,
+                        digits: u64_to_bigint_digits(v),
+                    })
+                }
+            })
             .collect(),
     )
 }
@@ -486,6 +509,12 @@ fn carriers_top_list_not_list() {
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
 
+#[test]
+fn carriers_envelope_not_tuple() {
+    let err = erly_instrument::parse_carriers_term(Term::Nil).unwrap_err();
+    assert!(matches!(err, InstrumentError::InvalidShape { .. }));
+}
+
 // ===========================================================================
 // histogram_start bounds (Fix 1): OTP enforces 1 <= HistStart <= (1 bsl 28)
 // ===========================================================================
@@ -563,6 +592,81 @@ fn histogram_tuple_arity_33_rejected() {
         ),
         "expected InvalidInteger for carrier.free_blocks arity, got {err:?}"
     );
+}
+
+// ===========================================================================
+// histogram BigInt bucket values (Fix 4): values > i32::MAX round-trip
+// ===========================================================================
+
+#[test]
+fn histogram_with_value_exceeding_i32_max_decodes() {
+    // A bucket count just above i32::MAX exercises the BigInt encoding path
+    // through histogram_tuple and the term_to_u64 BigInt branch in the decoder.
+    let large: u64 = i32::MAX as u64 + 1;
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(128),
+        small_int(0),
+        Term::Map(vec![(
+            Term::Atom(Atom::known("system")),
+            Term::Map(vec![(
+                Term::Atom(Atom::known("heap")),
+                histogram_tuple(vec![large]),
+            )]),
+        )]),
+    ]));
+    let allocs = erly_instrument::parse_allocations_term(term).unwrap();
+    assert_eq!(allocs.origins()[0].types[0].buckets, vec![large]);
+}
+
+#[test]
+fn histogram_with_bigint_bucket_decodes() {
+    // A u64::MAX bucket exercises the multi-byte BigInt path.
+    let very_large: u64 = u64::MAX;
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(128),
+        small_int(0),
+        Term::Map(vec![(
+            Term::Atom(Atom::known("system")),
+            Term::Map(vec![(
+                Term::Atom(Atom::known("heap")),
+                histogram_tuple(vec![very_large]),
+            )]),
+        )]),
+    ]));
+    let allocs = erly_instrument::parse_allocations_term(term).unwrap();
+    assert_eq!(allocs.origins()[0].types[0].buckets, vec![very_large]);
+}
+
+// ===========================================================================
+// histogram-arity preservation (Fix 5): decoded length matches encoded arity
+// ===========================================================================
+
+#[test]
+fn histogram_decoded_arity_equals_encoded_arity() {
+    // Construct histograms of varying widths and assert decoded length matches.
+    // Uses the allocations path through a single named origin.
+    for n in 0u64..=32 {
+        let values: Vec<u64> = (0..n).collect();
+        let term = ok_envelope(Term::Tuple(vec![
+            small_int(128),
+            small_int(0),
+            Term::Map(vec![(
+                Term::Atom(Atom::known("system")),
+                Term::Map(vec![(
+                    Term::Atom(Atom::known("heap")),
+                    histogram_tuple(values),
+                )]),
+            )]),
+        ]));
+        let allocs = erly_instrument::parse_allocations_term(term).unwrap();
+        assert_eq!(
+            allocs.origins()[0].types[0].buckets.len(),
+            n as usize,
+            "width {} should round-trip with decoded len {}",
+            n,
+            n
+        );
+    }
 }
 
 // ===========================================================================

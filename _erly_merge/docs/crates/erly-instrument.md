@@ -412,8 +412,8 @@ benchmarks deferred.
 
 ## Test strategy
 
-- **Unit tests** (`tests/unit.rs`, 32 tests + 2 proptest!
-  blocks): per-error-variant tests using hand-built
+- **Unit tests** (`tests/unit.rs`, 34 standalone tests + 1
+  `proptest!` block containing 2 proptests, 36 total): per-error-variant tests using hand-built
   `erly_etf::Term` values; `NotEnabled` envelope recognition;
   mfa-origin / pid-origin / port-origin shape decoding;
   empty-list carrier `allocations` field acceptance;
