@@ -62,6 +62,15 @@ removed entirely; git log carries the history.
     (only `erly-cover-tokio` is a candidate consumer) and demote to
     `pub(crate)` if not. Mechanical 1-line change. Trigger: an
     opportunistic touch of `erly-cover-blocking/src/native.rs`.
+  - *`erly-node-blocking` symmetric `_test_inject_mailbox_event`.*
+    The tokio sibling has `#[doc(hidden)] Node::_test_inject_mailbox_event`
+    (added to drive structured `MailboxEvent::GenCall` etc. in
+    tests after the genserver-tokio routing-test gap). The blocking
+    Node has no analogue because no current test class needs it.
+    Trigger: a `-blocking` test (genserver-blocking routing,
+    supervisor-host-blocking event dispatch) wants to inject a
+    structured event the wire-decode path produces but `Node::send`
+    does not.
 
 - **`erly-otp-harness` `MockAdapter` modes 5, 7, 8 (design-blocked).**
   Layering rationale recorded in `docs/by-design.md`:
@@ -198,6 +207,27 @@ removed entirely; git log carries the history.
   decision: commit to the shape, or refactor (separate `DistTerm` /
   cache-resolving decoder) before 1.0 stabilises it as a backcompat
   hazard. **Trigger:** 1.0 readiness review.
+- **`erly-node-{blocking,tokio}`:** `Node::exit_self` lives on the
+  concrete `Node` types, not on the `NodeSubstrate` trait. Models OTP
+  `exit/2` BIF self-suicide semantics (rationale in
+  `docs/by-design.md` "Why does `Node` have both `exit` and
+  `exit_self`?"). **Trigger:** a foreign `NodeSubstrate` impl
+  (DREAM-VM or otherwise) arrives and needs to express the same
+  OTP-faithful semantics; cheap to hoist to the trait then. The
+  `erly-node-substrate-conformance` battery should grow a scenario
+  asserting exit-self observable behaviour on both backends at the
+  same time.
+- **`erly-node-{blocking,tokio}`:** per-exit-signal
+  `ERTS_SIG_LNK_X_FLAG_CONNECTION_LOST` is not yet modelled. OTP sets
+  this flag on exit signals arising from a lost dist connection
+  (`erts/emulator/beam/erl_proc_sig_queue.c:1810`); erly currently
+  conflates connection-lost exits with regular exit propagation. The
+  per-signal flag plumbing in `dispatch_exit_to_local`
+  (`force_kill_on_normal: bool`) is the obvious extension point if a
+  consumer needs to distinguish. **Trigger:** a consumer surfaces who
+  needs to differentiate connection-lost exits from peer-side
+  `exit/2`-originated exits (a partition-resilience or audit-trail
+  workload).
 
 ## Standing background threads
 
