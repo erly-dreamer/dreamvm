@@ -4815,3 +4815,169 @@ fn fragment_reassembly_with_interleaved_small_message() {
     }
     assert!(!recv_conn.is_failed());
 }
+
+// ---------------------------------------------------------------------------
+// Tests: under-tested DistError variants
+//
+// These exercise the connection-level error variants that the rest of the
+// suite reaches only incidentally. Each test pins the variant identity and
+// the failure side-effects (BadFrame event + Connection marked failed).
+// ---------------------------------------------------------------------------
+
+/// `UnsupportedDistributionHeader` fires when a `'D'`-tagged header advertises
+/// atom-cache entries (`N > 0`) but `DFLAG_DIST_HDR_ATOM_CACHE` was not
+/// negotiated, so no per-connection cache exists to interpret them
+/// (connection.rs:853-858).
+#[test]
+fn unsupported_distribution_header_when_cache_not_negotiated() {
+    use erly_erldist::{DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole};
+
+    // Build a connection without DFLAG_DIST_HDR_ATOM_CACHE on either side.
+    fn make_no_cache_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+        let flags = DFlags::default().clear(DFlag::DistHdrAtomCache);
+        HandshakeIdentity::new(
+            erly_symbols::NodeName::parse(name).expect("valid"),
+            creation,
+            role,
+            flags,
+        )
+    }
+    let init_id = make_no_cache_identity("a@localhost", 1, HandshakeRole::Initiator);
+    let peer_name = erly_symbols::NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
+    let acc_id = make_no_cache_identity("b@localhost", 2, HandshakeRole::Acceptor);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let acc_write: Vec<u8> = acc_events
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+    let init_events = initiator.feed_bytes(&acc_write);
+    let init_write: Vec<u8> = init_events
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let acc_write2: Vec<u8> = acc_events2
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+    let _ = initiator.feed_bytes(&acc_write2);
+    let mut conn = initiator.into_connection().expect("handshake complete");
+
+    assert!(
+        conn.atom_cache_stats().is_none(),
+        "test precondition: cache must be inactive"
+    );
+
+    // Feed a frame whose body is [131, 'D', N=1, ...]: a canonical
+    // atom-cache header advertising one entry, on a connection that has no
+    // cache. Body byte after N is filler; the decoder rejects before
+    // touching the body content.
+    let body: Vec<u8> = vec![131, b'D', 1, 0x88, 0x00, 0x00];
+    let frame = dist_frame(&body);
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::UnsupportedDistributionHeader { reason },
+        } => {
+            assert!(
+                reason.contains("DFLAG_DIST_HDR_ATOM_CACHE"),
+                "reason must mention the missing flag; got {reason:?}"
+            );
+        }
+        other => panic!("expected BadFrame(UnsupportedDistributionHeader); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after UnsupportedDistributionHeader"
+    );
+}
+
+/// `FrameLengthExceedsCap` fires when an inbound frame's 4-byte length prefix
+/// declares more than `MAX_FRAME_LEN` (64 MiB) bytes -- a guard against
+/// runaway allocation on malformed input (connection.rs:412-428). The body
+/// bytes are never read; we feed only the length prefix.
+#[test]
+fn frame_length_exceeds_cap_rejects_oversize_declaration() {
+    use erly_erldist::DistError;
+
+    let mut conn = make_connection_via_handshake();
+
+    // Declared length = 64 MiB + 1; one byte past the cap.
+    let declared: u32 = (64 * 1024 * 1024) + 1;
+    let frame = declared.to_be_bytes();
+
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::FrameLengthExceedsCap { declared: got, cap },
+        } => {
+            assert_eq!(*got, declared as usize, "declared length round-trips");
+            assert_eq!(*cap, 64 * 1024 * 1024, "cap is MAX_FRAME_LEN");
+        }
+        other => panic!("expected BadFrame(FrameLengthExceedsCap); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after FrameLengthExceedsCap"
+    );
+}
+
+/// `FrameTooLarge` is a correctness bound on the encoder: a body whose length
+/// exceeds `u32::MAX` cannot be expressed in the 4-byte length prefix
+/// (connection.rs:619, 647, 692, 707). It is unreachable from well-formed
+/// Erlang terms in practice; this test only pins the variant identity and
+/// `Display` text so a renaming or field-shape change is caught.
+#[test]
+fn frame_too_large_variant_shape() {
+    use erly_erldist::DistError;
+
+    let err = DistError::FrameTooLarge {
+        len: (u32::MAX as usize) + 1,
+    };
+    assert!(
+        err.to_string().contains("u32::MAX length-prefix capacity"),
+        "Display must explain the length-prefix bound; got {err}"
+    );
+    match err {
+        DistError::FrameTooLarge { len } => {
+            assert_eq!(len, (u32::MAX as usize) + 1);
+        }
+        other => panic!("expected FrameTooLarge; got {other:?}"),
+    }
+}

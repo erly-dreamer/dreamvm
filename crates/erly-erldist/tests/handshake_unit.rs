@@ -1326,6 +1326,55 @@ fn initiator_truncated_challenge_frame() {
     );
 }
 
+/// `DistError::Truncated` fires when a *complete* frame (length-prefix matches
+/// its body) carries a body shorter than the inner semantic minimum.
+/// `parse_send_challenge` requires the post-tag body to hold at least
+/// Flags(8) + Challenge(4) + Creation(4) + NameLen(2) = 18 bytes
+/// (handshake.rs:1260-1263); we feed a complete 5-byte body (just the `'N'`
+/// tag plus 4 bytes of flag prefix) so the framer hands a 4-byte post-tag
+/// body to the inner parser.
+#[test]
+fn initiator_recv_challenge_short_body_emits_truncated() {
+    let cookie = "cookie";
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        42,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Complete frame: length = 5 bytes (tag + 4 bytes), body has 4 bytes
+    // after the `'N'` tag -- well under the 18-byte minimum.
+    let body: Vec<u8> = vec![b'N', 0, 0, 0, 0];
+    let mut wire: Vec<u8> = (body.len() as u16).to_be_bytes().to_vec();
+    wire.extend_from_slice(&body);
+
+    let events = hs.feed_bytes(&wire);
+
+    let mut saw_truncated = false;
+    for evt in &events {
+        if let HandshakeEvent::Closed {
+            reason: CloseReason::ProtocolError(err),
+        } = evt
+            && matches!(err.as_ref(), DistError::Truncated { needed: 18, got: 4 })
+        {
+            saw_truncated = true;
+            break;
+        }
+    }
+    assert!(
+        saw_truncated,
+        "expected Closed(ProtocolError(Truncated {{ needed: 18, got: 4 }})); got {events:?}"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "state must be Failed; got {:?}",
+        hs.state()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Status: alive -- pause-and-resume
 // ---------------------------------------------------------------------------
