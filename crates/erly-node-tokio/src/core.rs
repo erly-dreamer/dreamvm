@@ -431,6 +431,19 @@ impl NodeCore {
         self.links.tracked_pid_count()
     }
 
+    /// Test seam: deliver a structured [`MailboxEvent`] directly to `pid`'s
+    /// mailbox. See `Node::_test_inject_mailbox_event`.
+    ///
+    /// Wraps [`Self::deliver_local`] (the same path used by
+    /// `conn.rs::route_pid_message` for wire-decoded events) and returns
+    /// whether `pid` had a live mailbox subscription. Tests use this to
+    /// inject `MailboxEvent::GenCall { envelope }` and
+    /// `MailboxEvent::SysCall { .. }` -- the variants produced only by the
+    /// wire-decode path -- without standing up a live peer.
+    pub(crate) fn test_inject_mailbox_event(&self, pid: &Pid, event: MailboxEvent) -> bool {
+        self.mailbox_manager.enqueue(pid, event)
+    }
+
     /// Record a name-targeted monitor with a resolved local pid.
     ///
     /// Two call sites:

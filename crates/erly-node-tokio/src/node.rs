@@ -29,7 +29,7 @@ use crate::core::{NodeCore, PeerSender, RegisterPeer, next_peer_token};
 use crate::error::NodeError;
 use crate::events::{NodeEvent, PeerDirection};
 use crate::gen_call::GenCallEnvelope;
-use crate::mailbox::{AsyncMailbox, MailboxOptions};
+use crate::mailbox::{AsyncMailbox, MailboxEvent, MailboxOptions};
 use erly_node_substrate::{LinkTarget, SendTarget};
 
 // ---------------------------------------------------------------------------
@@ -461,6 +461,24 @@ impl Node {
     #[doc(hidden)]
     pub async fn _test_link_tracked_pid_count(&self) -> usize {
         self.core.lock().await.link_tracked_pid_count()
+    }
+
+    /// Test seam: deliver a structured [`MailboxEvent`] directly to `pid`'s
+    /// mailbox, bypassing the wire-decode path.
+    ///
+    /// `Node::send` for a local pid always enqueues `MailboxEvent::Message`;
+    /// the structured `MailboxEvent::GenCall` and `MailboxEvent::SysCall`
+    /// variants are only produced by the peer-side wire decoder in
+    /// `conn.rs::route_pid_message`. Tests that want to exercise the host's
+    /// structured-event routing without standing up a live peer use this
+    /// seam to inject the variants the decoder would produce.
+    ///
+    /// Returns `true` if `pid` had a live mailbox subscription (the event was
+    /// enqueued), `false` otherwise. Mirrors `MailboxManager::enqueue` which
+    /// silently drops to match OTP `!` semantics.
+    #[doc(hidden)]
+    pub async fn _test_inject_mailbox_event(&self, pid: &Pid, event: MailboxEvent) -> bool {
+        self.core.lock().await.test_inject_mailbox_event(pid, event)
     }
 
     /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
