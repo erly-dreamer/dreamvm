@@ -56,7 +56,7 @@ pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Te
     }
     match term {
         Term::Nil => Ok(vec![]),
-        Term::List { elements, .. } => Ok(elements),
+        Term::List { elements, tail } if matches!(*tail, Term::Nil) => Ok(elements),
         other => Err(PgError::UnexpectedReply {
             call,
             term: Box::new(other),
@@ -92,7 +92,7 @@ pub fn parse_get_members_reply(term: Term, call: &'static str) -> Result<Vec<Pid
     }
     let elements: Vec<Term> = match term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(*tail, Term::Nil) => elements,
         other => {
             return Err(PgError::UnexpectedReply {
                 call,

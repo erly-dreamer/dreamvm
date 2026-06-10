@@ -312,3 +312,41 @@ fn get_local_members_badrpc_nodedown_surfaces_bad_rpc() {
         "expected BadRpc, got {err:?}"
     );
 }
+
+#[test]
+fn get_local_members_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_get_local_members_reply(badrpc(reason.clone()), GET_LOCAL_MEMBERS).unwrap_err();
+    let PgError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn which_groups_improper_list_surfaces_unexpected_reply() {
+    // OTP never sends improper lists for this BIF, but the decoder must
+    // reject the shape rather than silently dropping the tail.
+    let reply = Term::List {
+        elements: vec![atom_term("a"), atom_term("b")],
+        tail: Box::new(atom_term("not_nil")),
+    };
+    let err = parse_which_groups_reply(reply, WHICH_GROUPS).unwrap_err();
+    assert!(
+        matches!(err, PgError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn get_members_improper_list_surfaces_unexpected_reply() {
+    let reply = Term::List {
+        elements: vec![],
+        tail: Box::new(atom_term("not_nil")),
+    };
+    let err = parse_get_members_reply(reply, GET_MEMBERS).unwrap_err();
+    assert!(
+        matches!(err, PgError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
