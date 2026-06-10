@@ -5,6 +5,7 @@
 //! `send` work, but no outbound TCP connections are made.
 
 use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
 
 use erly_etf::Term;
 use erly_genserver_tokio::{
@@ -101,8 +102,24 @@ impl AsyncGenServer for EchoServer {
 }
 
 // ---------------------------------------------------------------------------
-// StopServer: stops on the atom 'stop'.
+// StopServer: stops on the atom 'stop' and records the terminate reason.
+//
+// `STOP_TERMINATE_REASON` is written from `terminate(reason, _)`; the
+// `stop_server_*` test reads it back to assert the drive loop ran the
+// `Stop` arm through to `G::terminate`, rather than only checking "no
+// panic occurred." The stop signal arrives as a plain `MailboxEvent::Message`
+// from `node.send(LocalPid, Term::Atom('stop'))` and routes to handle_info;
+// the raw `'$gen_call'` envelope shape would not exercise the call dispatch
+// here because `node.send` on a local pid delivers `MailboxEvent::Message`
+// rather than the structured `MailboxEvent::GenCall` produced by the peer-
+// side wire decoder. Stopping from handle_info exercises the drive loop's
+// `Stop` arm without depending on local gen_call decoding semantics.
 // ---------------------------------------------------------------------------
+
+fn stop_terminate_reason() -> &'static Mutex<Option<Term>> {
+    static SLOT: OnceLock<Mutex<Option<Term>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
 
 struct StopServer;
 
@@ -114,17 +131,57 @@ impl AsyncGenServer for StopServer {
     }
 
     async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        if matches!(&envelope.request, Term::Atom(a) if a.as_str() == "stop") {
-            CallReply::Stop {
-                reply_term: Term::Atom(Atom::known("ok")),
+        CallReply::Reply {
+            reply_term: envelope.request.clone(),
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
+            InfoReply::Stop {
                 reason: Term::Atom(Atom::known("normal")),
                 state,
             }
         } else {
-            CallReply::Reply {
-                reply_term: envelope.request.clone(),
-                state,
-            }
+            InfoReply::Continue { state }
+        }
+    }
+
+    async fn terminate(reason: Term, _state: Self::State) {
+        *stop_terminate_reason().lock().unwrap() = Some(reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IdleProbeServer: never stops on its own. Records the terminate reason so
+// tests can assert the drive loop's mailbox-closed (`Err(Closed)`) arm
+// at `src/drive.rs` ran `G::terminate(normal, _)` after the substrate
+// dropped the mailbox slot.
+// ---------------------------------------------------------------------------
+
+fn idle_terminate_reason() -> &'static Mutex<Option<Term>> {
+    static SLOT: OnceLock<Mutex<Option<Term>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+struct IdleProbeServer;
+
+impl AsyncGenServer for IdleProbeServer {
+    type State = ();
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request.clone(),
+            state,
         }
     }
 
@@ -134,6 +191,10 @@ impl AsyncGenServer for StopServer {
 
     async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
+    }
+
+    async fn terminate(reason: Term, _state: Self::State) {
+        *idle_terminate_reason().lock().unwrap() = Some(reason);
     }
 }
 
@@ -368,28 +429,79 @@ async fn stop_server_exits_on_stop_reply() {
     let node = test_node();
     let name = Atom::known("stop_server");
 
+    // Clear the probe so prior tests can't leak into this one.
+    *stop_terminate_reason().lock().unwrap() = None;
+
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<StopServer>(&node, name.clone(), Term::Nil)
             .await
             .expect("spawn succeeds");
 
-    // Send a 'stop' gen_call: the server should stop and unregister.
-    // Note: we send the raw term; the drive loop will detect the gen_call
-    // and route to handle_call. After Stop, the task exits.
-    let caller_pid = test_pid(&node);
-    let tag_ref = test_ref();
-    let msg = gen_call_term(Term::Atom(Atom::known("stop")), caller_pid, tag_ref);
-    node.send(SendTarget::LocalPid(server_pid), msg)
-        .await
-        .expect("send succeeds");
+    // Send the `'stop'` atom as a plain info message. handle_info returns
+    // `InfoReply::Stop`, which the drive loop's `Stop` arm routes through
+    // `G::terminate` before the task returns.
+    node.send(
+        SendTarget::LocalPid(server_pid),
+        Term::Atom(Atom::known("stop")),
+    )
+    .await
+    .expect("send succeeds");
 
-    // Give the task time to stop.
+    // Give the spawned task time to run terminate and exit. The drive loop
+    // is on a different tokio task than this test, so `yield_now` alone is
+    // not enough -- the scheduler needs wallclock for the task to wake on
+    // the mailbox send, dispatch the info, and return.
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-    // The server task exited but name deregistration is the callback's responsibility
-    // (drive loop does not auto-unregister on stop). This test verifies the task
-    // completes without panic; name may still be registered.
-    // What we can verify: no panic occurred and the test terminates cleanly.
+    let recorded = stop_terminate_reason().lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        Some(Term::Atom(Atom::known("normal"))),
+        "terminate must run with the InfoReply::Stop reason before the drive loop exits"
+    );
+
+    // Name registration survives `Stop`: the drive loop does not call
+    // unregister (deferred per scope-doc; consumers wanting auto-unregister
+    // do it from `terminate`). This pins the documented behaviour so a
+    // future deferral closure updates the test alongside the code.
+    assert!(
+        node.whereis(&name).await.is_some(),
+        "name stays registered after Stop (scope-doc deferred item)"
+    );
+}
+
+#[tokio::test]
+async fn mailbox_closed_terminates_with_normal() {
+    // The drive loop's `Err(Closed)` arm at `src/drive.rs` runs
+    // `G::terminate(atom('normal'), state)` and returns when the mailbox
+    // channel closes underneath it -- the path is reached by having the
+    // substrate drop the slot (here via `Node::terminate_local`, which
+    // unsubscribes the mailbox and propagates the sender drop).
+    let node = test_node();
+    let name = Atom::known("idle_probe_server");
+
+    *idle_terminate_reason().lock().unwrap() = None;
+
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<IdleProbeServer>(&node, name.clone(), Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    // Close the mailbox by terminating the pid on the substrate. This
+    // removes the MailboxSlot, dropping the sender; the drive loop's
+    // `mailbox.recv().await` then returns `Err(Closed)`.
+    node.terminate_local(&server_pid).await;
+
+    // Wait for the drive task to wake, hit the Err arm, run terminate,
+    // and return.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let recorded = idle_terminate_reason().lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        Some(Term::Atom(Atom::known("normal"))),
+        "mailbox-closed arm must call terminate(normal, state)"
+    );
 }
 
 #[tokio::test]
