@@ -79,9 +79,12 @@ where drive-thread file I/O is measurable.
 v0.1 ships:
 
 - **`FileHost` type alias** bound to `erly_node_tokio::AsyncMailbox`.
-- **`handle_mailbox_event`**: decodes raw `MailboxEvent::Message` terms via
-  `decode_gen_call`, acquires `NodeSubstrateGuard`, dispatches; ignores
-  non-gen_call messages (no reply produced).
+- **`handle_mailbox_event`**: acquires `NodeSubstrateGuard`, converts the
+  pre-decoded `MailboxEvent` to a `SubstrateEvent`, and dispatches via
+  `FileHost::handle_event`. The tokio node pre-decodes `'$gen_call'` wire
+  envelopes into `MailboxEvent::GenCall` upstream of mailbox delivery, so
+  the bridge never re-parses the term; non-gen_call messages flow through
+  the same path and are ignored by the host (no reply produced).
 - **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from
   `erly-file-host-core`.
 - **Integration tests** against a real `erly-node-tokio` `Node`, exercising
