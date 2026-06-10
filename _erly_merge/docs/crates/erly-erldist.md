@@ -251,9 +251,45 @@ post-handshake state machine.
   byte when both cache and fragments are off (per
   `external.c:407-411`) -- the encoded control tuple, and
   (where applicable) the encoded message payload. The decoder
-  accepts all three pass-through-equivalent shapes: `'D'` with
-  zero cache entries (`'D' 0x00`), `'D'` with non-zero cache
-  entries (atom-cache path), and the legacy `'p'` byte.
+  accepts the following inbound shapes (`body[0]` after the
+  4-byte length prefix):
+  - `[131, 'D', ...]` -- canonical atom-cache header
+    (VERSION_MAGIC + `DIST_HEADER`); `N == 0` yields no
+    translation table, `N > 0` walks the atom-cache flag and
+    new-entry fields per `erl_ext_dist.md:108-189`. This is
+    what real OTP nodes emit when
+    `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated.
+  - `['p', 131, ...]` -- legacy `PASS_THROUGH` header. What
+    real OTP nodes emit when neither atom cache nor fragments
+    are negotiated, per `external.c:407-411`.
+  - `[131, 'E', ...]` / `[131, 'F', ...]` -- canonical
+    `DIST_FRAG_HEADER` / `DIST_FRAG_CONT` shapes. Consumed by
+    the in-`feed_bytes` reassembler when `DFLAG_FRAGMENTS`
+    was negotiated; routed through `DistEvent::FragmentFrame`
+    otherwise (safety-valve path -- see
+    `DistEvent::FragmentFrame` docs).
+  - `['D', 0x00, ...]` -- bare `DIST_HEADER` with `N == 0` and
+    no preceding VERSION_MAGIC. Treated as equivalent to
+    `[131, 'D', 0x00, ...]`; the decoder skips the version
+    prefix since the header path strips it (per
+    `erl_ext_dist.md:108-114`). Forward-compatibility hook
+    for implementations that omit VERSION_MAGIC on the
+    zero-entry header; real OTP nodes do not emit this shape,
+    but our decoder accepts it.
+  - `['D', N, ...]` with `N > 0` -- bare `DIST_HEADER` with
+    non-zero cache entries and no preceding VERSION_MAGIC.
+    Routes through the normal atom-cache header path; only
+    valid when `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated.
+    Same forward-compat posture as the zero-entry bare shape.
+  - `['E', ...]` / `['F', ...]` -- bare fragment tags with no
+    preceding VERSION_MAGIC. Emitted as
+    `DistEvent::FragmentFrame` (skip path); not reassembled.
+    Real OTP nodes do not emit this shape; the decoder accepts
+    it for the same forward-compat reason as the bare `'D'`
+    shapes.
+  Encoder side: the `send()` path always emits the canonical
+  `[131, 'D', ...]` / `['p', 131, ...]` shape per the
+  negotiated flag set; the bare-tag shapes are decoder-only.
 - `pub fn Connection::send_tick(&mut self) -> Vec<u8>`
   -- emits a keepalive tick frame (4 bytes of zero;
   `dist_util.erl`'s tick convention). The adapter's timer
