@@ -531,9 +531,10 @@ succeeds and every inner returns `steady = true`.
   path the strategy surfaces (EPMD unreachable / connection
   refused / family mismatch -> `DiscoveryError::Io`; malformed
   EPMD reply / daemon-side rejection -> `DiscoveryError::
-  Resolution`). Empty EPMD response after a populated state
-  is covered by the in-crate diff-logic tests, not the error-
-  variant tests.
+  Resolution`; empty prefix or prefix/suffix containing `@`
+  in `DnsStrategy::new` -> `DiscoveryError::Configuration`).
+  Empty EPMD response after a populated state is covered by
+  the in-crate diff-logic tests, not the error-variant tests.
 - Integration test against a real EPMD daemon
   (`tests/realepmd.rs`, self-skipping when `epmd` is absent):
   starts `epmd` directly via `std::process::Command`, registers
