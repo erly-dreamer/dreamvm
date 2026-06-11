@@ -3,23 +3,37 @@
 //! ## What this crate is
 //!
 //! Provides the BIF surface consumed by OTP's `:ssl` application. Backed by
-//! `rustls` (no OpenSSL dependency) for TLS 1.2 and TLS 1.3.  `tokio-rustls`
-//! drives the async TLS handshake; `rustls-pemfile` parses PEM cert/key files.
+//! `rustls` 0.23 (no OpenSSL dependency) for TLS 1.2 and TLS 1.3.
+//! `tokio-rustls` 0.26 drives the async TLS handshake; `rustls-pemfile` 2.x
+//! parses PEM cert/key files; `socket2` applies kernel socket options on a
+//! dup fd.
 //!
-//! The v0.4 target is the subset of `:ssl` needed by Phoenix's HTTPS transport
-//! and its WebSocket upgrade path:
+//! The shipped surface covers server-side and client-side TLS for Phoenix's
+//! HTTPS transport, its WebSocket upgrade path, and the Bandit /
+//! ThousandIsland socket lifecycle:
 //!
-//! - `ssl:listen/2` -- bind a TLS listening socket (cert + key from file).
-//! - `ssl:transport_accept/1` -- accept TCP + drive TLS handshake.
-//! - `ssl:handshake/1,2` -- no-op passthrough (handshake done in transport_accept).
-//! - `ssl:accept/1,2` -- OTP compatibility alias for transport_accept.
-//! - `ssl:send/2` -- write bytes over TLS.
-//! - `ssl:recv/2,3` -- read bytes from TLS (with optional timeout).
+//! - `ssl:listen/2` -- bind a TLS listening socket (cert + key, or
+//!   `{sni_hosts, [...]}` for server-side SNI dispatch).
+//! - `ssl:transport_accept/1`, `ssl:accept/1,2` -- accept TCP + drive the TLS
+//!   handshake (the OTP `accept` aliases route here).
+//! - `ssl:handshake/1,2` -- no-op passthrough (handshake done in accept).
+//! - `ssl:connect/3,4` -- client-side outbound TLS (`verify_none` /
+//!   `verify_peer` + `cacertfile`, SNI, ALPN).
+//! - `ssl:send/2`, `ssl:recv/2,3` -- TLS write / read (with optional timeout).
 //! - `ssl:close/1` -- send TLS close_notify + drop.
 //! - `ssl:peercert/1` -- DER-encoded peer certificate.
-//! - `ssl:controlling_process/2` -- ownership transfer (no-op at v0.4).
-//! - `ssl:setopts/2` -- accept-and-ignore socket options.
-//! - `ssl:getopts/2` -- placeholder option values.
+//! - `ssl:sockname/1`, `ssl:peername/1` -- local / peer address + port.
+//! - `ssl:negotiated_protocol/1` -- the ALPN-negotiated protocol.
+//! - `ssl:connection_information/1,2` -- negotiated TLS session metadata.
+//! - `ssl:cipher_suites/2,3`, `ssl:filter_cipher_suites/2` -- rustls-backed
+//!   cipher suite discovery.
+//! - `ssl:getstat/1,2` -- real byte / packet counters.
+//! - `ssl:controlling_process/2` -- re-targets the controlling pid and the
+//!   active-mode delivery loop (mailbox-flush path in [`PROCESS_BIF_REGISTRY`]
+//!   awaits cross-crate interpreter wiring; see the scope doc).
+//! - `ssl:setopts/2`, `ssl:getopts/2` -- real kernel socket options
+//!   (`nodelay`, `keepalive`, `recbuf`, `sndbuf` via `setsockopt`/`getsockopt`)
+//!   plus active-mode `{ssl, Socket, Data}` delivery arming.
 //!
 //! ## Backing crate choice
 //!
@@ -28,40 +42,35 @@
 //! 0.26 is the async integration layer that pairs with `rustls` 0.23.
 //! `rustls-pemfile` 2.x is the companion PEM parser.
 //!
-//! ## Blocking stance (v0.4)
+//! ## Concurrency stance
 //!
-//! TLS handshake, send, and recv all use
-//! `tokio::runtime::Handle::current().block_on(...)` synchronously, blocking
-//! the scheduler thread.  This is the same stance as `dreamvm-bif-inet` (A6)
-//! and `dreamvm-port`.  Trap-resume deferred to v0.5 when the interpreter's
-//! async-yield machinery is wired.  Engineering consequence: in a
-//! single-threaded scheduler the `accept` + `recv` calls will stall all BEAM
-//! processes until the operation completes.  Acceptable at v0.4 for
-//! Phoenix acceptance loop testing; must be replaced before multi-process
-//! Phoenix workloads land at v0.5.
+//! The wait-for-peer BIFs (`transport_accept/1`, `accept/1,2`, `recv/2,3`,
+//! `send/2`, `connect/3,4`) trap via the shared `dreamvm_bif_inet::trap_io`:
+//! the TLS handshake / read / write is driven on a tokio worker task and the
+//! scheduler parks the caller, resuming it with the result, rather than
+//! blocking the scheduler thread.  The non-waiting BIFs (`close`, `peercert`,
+//! `sockname`, `peername`, `setopts`, `getopts`, `handshake`,
+//! `connection_information`, `cipher_suites`, `getstat`) stay synchronous; the
+//! sync syscalls they make (`getsockopt`/`setsockopt`, local-addr reads) use
+//! `std`/`socket2` types directly rather than blocking on a tokio future.  The
+//! TLS resource tables are global (`OnceLock<Mutex<HashMap>>`) so a worker
+//! thread can resolve a socket handle.  See
+//! `docs/design/03-concurrency-run-loop.md`.
 //!
 //! ## Layer
 //!
-//! Layer 7.  Depends on `dreamvm-bif-traits` (layer 5), `dreamvm-error`
-//! (layer 5), `dreamvm-term` (layer 4), `dreamvm-resources` (layer 5).
-//! External crates (`rustls`, `tokio-rustls`, `rustls-pemfile`, `tokio`,
-//! `erly-symbols`) are not workspace crates and are not subject to layer
-//! enforcement.  Layer 7 is correct: this crate sits above the pure-BIF
-//! layer (6) and composes non-trivial async I/O.
+//! Layer 7.  Depends on `dreamvm-bif-inet` (layer 6, the shared `trap_io`
+//! helper), `dreamvm-bif-traits` / `dreamvm-error` / `dreamvm-resources`
+//! (layer 5), `dreamvm-term` (layer 4).  External crates (`rustls`,
+//! `tokio-rustls`, `rustls-pemfile`, `socket2`, `tokio`, `erly-symbols`) are
+//! not workspace crates and are not subject to layer enforcement.  Layer 7 is
+//! correct: this crate sits above the pure-BIF layer (6) and composes
+//! non-trivial async I/O.
 //!
 //! ## OTP citations
 //!
-//! - `ssl:listen/2`:              `lib/ssl/src/ssl.erl:listen/2`
-//! - `ssl:transport_accept/1`:    `lib/ssl/src/ssl.erl:transport_accept/1`
-//! - `ssl:handshake/1,2`:         `lib/ssl/src/ssl.erl:handshake/1,2`
-//! - `ssl:accept/1,2`:            `lib/ssl/src/ssl.erl:accept/1,2`
-//! - `ssl:send/2`:                `lib/ssl/src/ssl.erl:send/2`
-//! - `ssl:recv/2,3`:              `lib/ssl/src/ssl.erl:recv/2,3`
-//! - `ssl:close/1`:               `lib/ssl/src/ssl.erl:close/1`
-//! - `ssl:peercert/1`:            `lib/ssl/src/ssl.erl:peercert/1`
-//! - `ssl:controlling_process/2`: `lib/ssl/src/ssl.erl:controlling_process/2`
-//! - `ssl:setopts/2`:             `lib/ssl/src/ssl.erl:setopts/2`
-//! - `ssl:getopts/2`:             `lib/ssl/src/ssl.erl:getopts/2`
+//! See the per-BIF citation block in `docs/crates/dreamvm-bif-ssl.md`; each
+//! BIF body in `tls.rs` carries the precise `lib/ssl/src/ssl.erl` line ref.
 //!
 //! ## Scope doc
 //!
@@ -75,7 +84,6 @@ mod resource;
 mod tls;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-pub use resource::{TlsListenerState, TlsSocketState};
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
