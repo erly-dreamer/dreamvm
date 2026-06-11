@@ -581,6 +581,103 @@ fn malformed_absform_line_returns_unexpected_shape() {
 }
 
 // ---------------------------------------------------------------------------
+// Fail-loud on malformed export_type / optional_callbacks payloads.
+//
+// These forms feed the public/private @type split and the optional-callback
+// marking; silently dropping a malformed entry would mis-classify a public
+// type as `typep` or leave an optional callback marked required. They must
+// fail loud like the sibling spec/type/callback/line forms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn export_type_non_list_payload_returns_unexpected_shape() {
+    // Payload is an atom, not the expected [{name, arity}, ...] list.
+    let bad = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("export_type"),
+        atom("not_a_list"),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad]), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "non-list export_type payload should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn export_type_bad_arity_returns_unexpected_shape() {
+    // Entry has a non-integer arity.
+    let bad = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("export_type"),
+        list(vec![tuple(vec![atom("my_type"), atom("not_an_arity")])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad]), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "export_type entry with bad arity should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn export_type_improper_list_tail_returns_unexpected_shape() {
+    // A list whose tail is not Nil (improper list).
+    let improper = Term::List {
+        elements: vec![tuple(vec![atom("my_type"), u32_term(0)])],
+        tail: Box::new(atom("junk_tail")),
+    };
+    let bad = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("export_type"),
+        improper,
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad]), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "improper-tail export_type list should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn optional_callbacks_non_list_payload_returns_unexpected_shape() {
+    let bad = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("optional_callbacks"),
+        atom("not_a_list"),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad]), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "non-list optional_callbacks payload should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn optional_callbacks_malformed_entry_returns_unexpected_shape() {
+    // Entry is a 2-tuple but the name is not an atom.
+    let bad = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("optional_callbacks"),
+        list(vec![tuple(vec![u32_term(7), u32_term(0)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad]), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "malformed optional_callbacks entry should return UnexpectedShape, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // NIT 3: struct field missing :default key -> MissingKey
 // ---------------------------------------------------------------------------
 

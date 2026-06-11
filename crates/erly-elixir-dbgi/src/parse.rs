@@ -461,13 +461,20 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
         {
             match kind.as_str() {
                 "export_type" => {
-                    collect_export_type_names(&elems[3], &mut exported_types);
+                    collect_export_type_names(
+                        &elems[3],
+                        "export_type payload",
+                        &mut exported_types,
+                    )?;
                 }
                 "optional_callbacks" => {
-                    // Per elixir_erl.erl:484-487:
                     // {attribute, Line, optional_callbacks, [{Name, Arity}, ...]}
                     // Same list-of-{name,arity} shape as export_type.
-                    collect_export_type_names(&elems[3], &mut optional_callbacks);
+                    collect_export_type_names(
+                        &elems[3],
+                        "optional_callbacks payload",
+                        &mut optional_callbacks,
+                    )?;
                 }
                 _ => {}
             }
@@ -538,32 +545,75 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
     Ok((specs, types, callbacks, optional_callbacks))
 }
 
-/// Collect `{name, arity}` pairs from an `export_type` payload.
+/// Collect `{name, arity}` pairs from an `export_type` (or
+/// `optional_callbacks`) payload.
 ///
 /// The payload is a keyword list `[name: arity, ...]` which in ETF is a
-/// list of 2-tuples `[{name_atom, arity_int}, ...]`.
-fn collect_export_type_names(payload: &Term, out: &mut std::collections::HashSet<(String, u32)>) {
-    let items = match payload {
-        Term::List { elements, .. } => elements.as_slice(),
-        Term::Nil => return,
-        _ => return,
-    };
-    for item in items {
-        if let Term::Tuple(kv) = item
-            && kv.len() == 2
-            && let Term::Atom(name) = &kv[0]
-        {
-            let arity = match &kv[1] {
-                Term::SmallInteger(n) => u32::from(*n),
-                Term::Integer(n) if *n >= 0 => match u32::try_from(*n) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-                _ => continue,
-            };
-            out.insert((name.as_str().to_owned(), arity));
+/// proper list of 2-tuples `[{name_atom, arity_int}, ...]`.
+///
+/// Fails loud on any malformed shape, matching the sibling spec/type/
+/// callback/line forms. Silently dropping a malformed entry would
+/// mis-classify a public `@type` as private `@typep`, or leave an optional
+/// callback marked required -- the "coerce malformed input at a format
+/// boundary" anti-pattern the resilience discipline rejects.
+fn collect_export_type_names(
+    payload: &Term,
+    context: &'static str,
+    out: &mut std::collections::HashSet<(String, u32)>,
+) -> Result<(), DbgiError> {
+    let (elements, tail) = match payload {
+        Term::List { elements, tail } => (elements.as_slice(), tail.as_ref()),
+        Term::Nil => return Ok(()),
+        other => {
+            return Err(DbgiError::UnexpectedShape {
+                reason: context,
+                payload: describe(other),
+            });
         }
+    };
+    if !matches!(tail, Term::Nil) {
+        return Err(DbgiError::UnexpectedShape {
+            reason: context,
+            payload: describe(tail),
+        });
     }
+    for item in elements {
+        let Term::Tuple(kv) = item else {
+            return Err(DbgiError::UnexpectedShape {
+                reason: context,
+                payload: describe(item),
+            });
+        };
+        if kv.len() != 2 {
+            return Err(DbgiError::UnexpectedShape {
+                reason: context,
+                payload: describe(item),
+            });
+        }
+        let Term::Atom(name) = &kv[0] else {
+            return Err(DbgiError::UnexpectedShape {
+                reason: context,
+                payload: describe(&kv[0]),
+            });
+        };
+        let arity = match &kv[1] {
+            Term::SmallInteger(n) => u32::from(*n),
+            Term::Integer(n) if *n >= 0 => {
+                u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                    reason: context,
+                    payload: TermDescription::Integer((*n).into()),
+                })?
+            }
+            other => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: context,
+                    payload: describe(other),
+                });
+            }
+        };
+        out.insert((name.as_str().to_owned(), arity));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
