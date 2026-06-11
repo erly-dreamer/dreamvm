@@ -156,10 +156,18 @@ impl Timestamp {
     ///
     /// ## NowStyle overflow note
     ///
-    /// `mega_seconds * 1_000_000_000_000` as `i64` is safe for any `u32`
-    /// mega-seconds value: the maximum representable mega-seconds for an `i64`
-    /// microsecond epoch is ~9_223_372 (year ~2262); real OTP traces are far
-    /// below that. Overflow would only occur for timestamps beyond year 2262.
+    /// The parser accepts the full `u32` range for each component (it does
+    /// not bound mega-seconds to a plausible epoch). A single absolute
+    /// microsecond value `mega * 1_000_000_000_000 + sec * 1_000_000 + micro`
+    /// can therefore reach `~4.29e21` (`u32::MAX` mega-seconds), which
+    /// overflows both `i64` and `u64`. The intermediate is computed in
+    /// `i128` so no accepted `u32` input overflows. The returned `i64` is
+    /// the *delta*, which fits whenever the two timestamps are within
+    /// `i64::MAX` microseconds of each other (~292_471 years); the delta is
+    /// the value a caller actually consumes, and any real pair of trace
+    /// timestamps is far inside that bound. The conversion to `i64` is
+    /// saturating: a delta exceeding the `i64` range clamps to
+    /// `i64::MIN`/`i64::MAX` rather than panicking or wrapping.
     pub fn delta_to(&self, later: &Timestamp) -> Option<i64> {
         match (self, later) {
             (
@@ -174,12 +182,13 @@ impl Timestamp {
                     micro_seconds: ub,
                 },
             ) => {
-                let to_us = |mega: u32, sec: u32, micro: u32| -> i64 {
-                    (mega as i64) * 1_000_000_000_000_i64
-                        + (sec as i64) * 1_000_000_i64
-                        + (micro as i64)
+                let to_us = |mega: u32, sec: u32, micro: u32| -> i128 {
+                    (mega as i128) * 1_000_000_000_000_i128
+                        + (sec as i128) * 1_000_000_i128
+                        + (micro as i128)
                 };
-                Some(to_us(*mb, *sb, *ub) - to_us(*ma, *sa, *ua))
+                let delta = to_us(*mb, *sb, *ub) - to_us(*ma, *sa, *ua);
+                Some(delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
             }
             (Timestamp::Monotonic(a), Timestamp::Monotonic(b)) => Some(b - a),
             (
@@ -854,9 +863,13 @@ impl fmt::Display for Timestamp {
                 seconds,
                 micro_seconds,
             } => {
-                let total_us: u64 = (*mega_seconds as u64) * 1_000_000_000_000
-                    + (*seconds as u64) * 1_000_000
-                    + (*micro_seconds as u64);
+                // The parser accepts the full u32 range; mega_seconds at
+                // u32::MAX scales to ~4.29e21 us, which overflows u64
+                // (~1.84e19). Compute the intermediate in u128 so no
+                // accepted u32 input overflows.
+                let total_us: u128 = (*mega_seconds as u128) * 1_000_000_000_000
+                    + (*seconds as u128) * 1_000_000
+                    + (*micro_seconds as u128);
                 let secs = total_us / 1_000_000;
                 let frac = total_us % 1_000_000;
                 write!(f, "{secs}.{frac:06}")

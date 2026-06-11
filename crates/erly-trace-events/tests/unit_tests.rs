@@ -815,6 +815,32 @@ fn delta_to_now_style_mega_seconds_boundary() {
 }
 
 #[test]
+fn delta_to_now_style_max_mega_seconds_does_not_overflow() {
+    // The parser accepts full u32 components for NowStyle (parse_timestamp
+    // decodes all three tuple elements through term_to_u32_with_context).
+    // u32::MAX mega-seconds scales to ~4.29e21 microseconds, which exceeds
+    // i64::MAX. The delta arithmetic must not overflow (panic in debug,
+    // wrap in release) for any accepted u32 input; widen the intermediate.
+    let a = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    // A neighbour one microsecond later, sharing the same huge mega-seconds.
+    let b = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: 0,
+        micro_seconds: 1,
+    };
+    // The delta itself is tiny (1 us) and fits i64 comfortably even though
+    // the absolute values do not. Without a widened intermediate this
+    // panics in debug builds and wraps in release builds.
+    assert_eq!(a.delta_to(&b), Some(1));
+    assert_eq!(b.delta_to(&a), Some(-1));
+    assert_eq!(a.delta_to(&a), Some(0));
+}
+
+#[test]
 fn delta_to_monotonic_positive() {
     let a = Timestamp::Monotonic(1000);
     let b = Timestamp::Monotonic(2500);
@@ -2123,6 +2149,37 @@ fn gc_info_heap_size_non_integer_goes_to_extra() {
         },
         other => panic!("expected Trace, got {other:?}"),
     }
+}
+
+// Timestamp Display (NowStyle overflow bound)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_now_style_display_does_not_overflow_at_u32_max() {
+    // Display multiplies mega_seconds by 1e12 in a fixed-width integer.
+    // u32::MAX mega-seconds scales to ~4.29e21 microseconds, which exceeds
+    // u64::MAX (~1.84e19). The render must not overflow for any accepted
+    // u32 input; widen the intermediate.
+    let ts = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    // 4_294_967_295 * 1_000_000_000_000 us = 4_294_967_295_000_000_000_000 us
+    // secs = total_us / 1_000_000 = 4_294_967_295_000_000
+    // frac = total_us % 1_000_000 = 0
+    assert_eq!(ts.to_string(), "4294967295000000.000000");
+
+    // With a fractional and seconds component to exercise the frac path.
+    let ts2 = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: 7,
+        micro_seconds: 123_456,
+    };
+    // total_us = 4_294_967_295_000_000_000_000 + 7_000_000 + 123_456
+    //          = 4_294_967_295_000_007_123_456
+    // secs = 4_294_967_295_000_007, frac = 123_456
+    assert_eq!(ts2.to_string(), "4294967295000007.123456");
 }
 
 // SeqLabel Display

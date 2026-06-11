@@ -964,8 +964,13 @@ returns the signed delta in the same units as the source variant
 (microseconds for `NowStyle`, native time units for `Monotonic` and
 `StrictMonotonic`). Returns `None` when `self` and `later` are
 different variants. Negative results are valid when `later` is before
-`self`. See `TimestampUnit` for the conversion helpers that turn a
-delta into a portable unit.
+`self`. `NowStyle` deltas compute the intermediate in `i128` so no
+accepted `u32` component overflows (a single absolute value can reach
+`~4.29e21` us at `u32::MAX` mega-seconds, beyond `i64`); the `i64`
+result is saturating, clamping to `i64::MIN`/`i64::MAX` for the
+degenerate case of timestamps more than `~292_471` years apart. The
+`Display` impl likewise renders in `u128`. See `TimestampUnit` for the
+conversion helpers that turn a delta into a portable unit.
 
 `TimestampUnit` enum (`Microsecond`, `Nanosecond`, `NativeMonotonic`):
 names the unit associated with a `delta_to` result. Tools attach it
