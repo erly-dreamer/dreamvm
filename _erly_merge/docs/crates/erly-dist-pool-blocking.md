@@ -126,8 +126,6 @@ pub enum FanOutError {
 pub enum PoolError {
     NoSuchPeer { node: NodeName },
     PeerExited { node: NodeName },
-    Connect { source: ConnectError },
-    Timeout,
 }
 
 pub enum ConnectError {
