@@ -836,14 +836,11 @@ specific v0.6 use case + wire-up location.
 
 ## Audit round 2 (2026-06-11): cross-crate items with fix locations + decisions
 
-The two-round independent audit (`~/audits/dreamvm/findings*/`) landed
-dozens of in-crate fixes plus a build wave (see *Shipped* below). These
-are the remaining items whose fix spans crates a single-crate agent
-could not touch. Full auditor-side detail (OTP cites, exact line refs)
-is in `~/audits/dreamvm/cross-crate-todo.md`; open stewardship questions
-are in `~/audits/dreamvm/needs-guidance.md`. `DECISION:` marks a
-direction the PM has already settled; `NEEDS DANIEL:` marks a
-stewardship/ADR call.
+An independent two-round audit landed dozens of in-crate fixes plus a
+build wave (see *Shipped* below). These are the remaining items whose
+fix spans crates a single-crate agent could not touch; each carries its
+OTP citation, fix location, and decision inline. `DECISION:` marks a
+direction already settled.
 
 ### Critical (corrupts running processes / production paths)
 
@@ -1052,8 +1049,8 @@ stewardship/ADR call.
 - interp tail-call now charges 1 reduction (`Deallocate` zero-cost); `Allocate`
   correctly left at 1. `erlang:system_flag(schedulers_online)` rejects N>count.
   `SpawnDefaults` and `tcp_client_active_probe` test flakes fixed.
-- (The crypto `supports/1`-vs-implementation needs-guidance item is RESOLVED by
-  backing the primitives, per the decision above.)
+- (The crypto `supports/1`-vs-implementation question is resolved by backing the
+  primitives, per the decision above -- no open guidance item remains.)
 
 # Cross-cutting design observations
 
