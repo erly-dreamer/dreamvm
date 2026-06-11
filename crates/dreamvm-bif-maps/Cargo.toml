@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "BIFs from the maps: module -- v0.3 covers the load-bearing subset for OTP behaviours and Phoenix-readiness"
+description = "BIFs from the maps: module (plus the erts_internal map iterator-protocol primitives) for OTP behaviours and Phoenix-readiness"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

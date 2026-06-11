@@ -6,10 +6,14 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-Native Rust implementations of the `maps:` module BIFs needed for OTP
-behaviours and Phoenix-readiness. All BIF bodies are written via
-`#[dreamvm_bif_macro::bif]` (ADR 0003). Pure functional BIFs; no process
-context required.
+Native Rust implementations of the `maps:` module BIFs (plus the
+`erts_internal:*` map iterator-protocol primitives that back them) needed for
+OTP behaviours and Phoenix-readiness. Most BIF bodies are pure functional
+BIFs written via `#[dreamvm_bif_macro::bif]` (ADR 0003) and need no process
+context. The higher-order BIFs that take a `Fun` argument
+(`update_with/{3,4}`, `merge_with/3`, `intersect_with/3`, and the
+fun-comparator form of `iterator/2`) live in a separate `HO_BIF_REGISTRY` and
+call the fun via `BifProcess::apply_fun`.
 
 ## Map representation decision
 
@@ -28,8 +32,7 @@ to a sorted Vec.
 `Vec<(Term, Term)>` to `BTreeMap<Term, Term>` would break `Term`'s `Hash`
 impl, which must remain consistent with `Eq` per the Rust contract. The sorted
 Vec delivers identical O(log n) lookup performance via binary search while
-preserving the `Hash` impl. This is documented as a v0.3 decision;
-`Repr::Map` remains unchanged in `dreamvm-term`.
+preserving the `Hash` impl. `Repr::Map` remains unchanged in `dreamvm-term`.
 
 ### HAMT transition
 
@@ -71,15 +74,46 @@ Access + update (cost = 1-2):
 - `maps:with/2` -- keep only listed keys; raises `badarg` on non-list map,
   raises `{badmap, M}` on non-map second arg.
 
-Iteration (cost = 2):
-- `maps:keys/1` -- list of keys in sorted term order; raises `{badmap, M}`.
-- `maps:values/1` -- list of values in key-sorted order; raises `{badmap, M}`.
+Iteration:
+- `maps:keys/1` (cost = 2) -- list of keys in *any* order per the OTP spec.
+  DREAM's `Repr::Map` Vec is sorted, so the keys come out in sorted BEAM term
+  order -- a valid "any order" result, not a guaranteed contract. Raises
+  `{badmap, M}`.
+- `maps:values/1` (cost = 2) -- list of values in the same (key) order; raises
+  `{badmap, M}`.
+- `maps:iterator/1` (cost = 2) -- undefined-order iterator; returns `[0 | Map]`.
+  Raises `{badmap, M}`.
+- `maps:iterator/2` (cost = 3 atom-order / 5 fun-order) -- ordered iterator.
+  `undefined` -> `[0 | Map]`; `ordered`/`reversed` -> `[Keys | Map]` (the
+  ascending/descending key list); a 2-arity `Fun` comparator -> `[SortedKeys |
+  Map]` (HO path). The iterator term is observable from Erlang, so the key
+  list is materialised. Raises `badarg` (NOT `{badmap, M}`) on a non-map or an
+  invalid `Order` -- every OTP `iterator/2` clause guards on `is_map(M)`.
+- `maps:next/1` (cost = 2) -- advance an iterator one step; accepts `{K,V,I}`,
+  `[Path | Map]`, or `none`. Raises `badarg` on any other shape or a malformed
+  ordered path (missing key / improper tail).
 
 Combination (cost = 3):
 - `maps:merge/2` -- merge two maps; right (`Map2`) wins on duplicate keys;
   raises `{badmap, M}` for first non-map arg.
 
-Total: **18 BIFs**.
+`maps:to_list/1` accepts a map *or* an iterator (OTP's `map() | iterator()`):
+`to_list(none) -> []`, `to_list(Iter) -> [{K,V}, ...]`, and a non-map
+non-iterator raises `{badmap, Iter}`.
+
+### erts_internal iterator protocol
+
+`erts_internal:map_next/3`, `erts_internal:mc_iterator/1`, and
+`erts_internal:mc_refill/1` back `maps.beam`'s iterator/next/to_list bodies and
+the OTP-26+ map-comprehension lowering. They are registered in `BIF_REGISTRY`
+alongside the `maps:*` entries.
+
+### Higher-order BIFs (`HO_BIF_REGISTRY`)
+
+`update_with/{3,4}`, `merge_with/3`, `intersect_with/3`, and fun-comparator
+`iterator/2`. Each validates `is_function(Fun, N)` up front (matching OTP's
+head guards) before any map work, so an invalid callback is rejected even in
+empty/disjoint/missing-key cases.
 
 ### Dispatcher
 
@@ -98,11 +132,18 @@ instance but re-resolved on restart (same contract as `dreamvm-bif-erlang`).
 Cost values per `#[bif(cost = N)]`:
 - `new/0`, `size/1`, `is_key/2`: `cost = 1` (O(1) operations).
 - `get/2`, `get/3`, `find/2`: `cost = 1` (binary search O(log n)).
-- `put/3`, `update/3`, `remove/2`, `take/2`, `without/2`, `with/2`:
-  `cost = 2` (O(log n) with allocation).
-- `from_list/1`, `to_list/1`, `from_keys/2`: `cost = 3` (O(n log n) sort).
+- `put/3`, `update/3`, `remove/2`, `take/2`, `without/2`, `with/2`,
+  `to_list/1`: `cost = 2` (O(n) walk / O(log n) with allocation; the Vec is
+  already sorted, so `to_list/1` does no sort).
+- `from_list/1`, `from_keys/2`: `cost = 3` (O(n log n) sort).
 - `keys/1`, `values/1`: `cost = 2` (O(n) allocation).
+- `iterator/1`: `cost = 2`. `iterator/2`: `cost = 3` (atom Order) / `cost = 5`
+  (fun Order, HO path). `next/1`: `cost = 2`.
 - `merge/2`: `cost = 3` (O(n+m) sorted merge).
+- HO BIFs: `update_with/{3,4}`: `cost = 3`; `merge_with/3`,
+  `intersect_with/3`: `cost = 5`.
+- `erts_internal:map_next/3`: `cost = 2`; `mc_iterator/1`, `mc_refill/1`:
+  `cost = 1`.
 
 ### Exception integration
 
@@ -130,12 +171,15 @@ matching the pattern established in `dreamvm-bif-erlang`.
   `intersect_with/3` ship with unit tests via `StubProcess`; differential
   oracle entries require `.beam` fixtures with real funs. v0.6-IN (BEAM
   parity; oracle test driver needs HoBifTable dispatch support).
-- **`maps:iterator/2` with fun-order** -- the pure-BIF `iterator/2` handles
-  `undefined`, `ordered`, `reversed`. The fun-comparator form is implemented
-  as a HO BIF (`maps_iterator_2_fun_ho` in `higher_order.rs`) but is NOT
-  routed by the pure-BIF path; the interpreter must check if Order is a fun
-  and dispatch via HoBifTable. This routing is v0.6-IN (same apply_fun trap
-  sweep that affects merge_with/update_with).
+- **`maps:iterator/2` with fun-order routing** -- the fun-comparator form is
+  implemented and OTP-faithful as a HO BIF (`maps_iterator_2_fun_ho` in
+  `higher_order.rs`), but it is **not reachable** under the current interpreter
+  dispatch: `dreamvm-interp` consults the regular `BifTable` before the
+  `HoBifTable`, so `maps:iterator/2` always resolves to the non-fun pure BIF,
+  which raises `badarg` on a `Fun` Order. Routing a fun `Order` to the HO table
+  requires an interpreter change (a CROSS-CRATE fix in `dreamvm-interp`'s
+  CallExt/CallExtOnly dispatch), not a maps-crate change. Tracked as a
+  cross-crate item; the maps-side implementation is ready.
 - **HAMT-path ordered iterator** -- `erts_internal:map_next` now handles list
   paths (for ordered/reversed iterators), but only in DREAM's sorted-Vec
   layout. If the HAMT transition ever lands (>32 keys), ordered-iterator
@@ -144,10 +188,12 @@ matching the pattern established in `dreamvm-bif-erlang`.
 ## Definition of done
 
 v0.3:
-- [x] All 18 BIFs implemented; dispatch via `BifTable`; each reachable via `BIF_REGISTRY`.
-- [x] Unit tests for all 18 BIFs via the oracle test (38 oracle entries).
+- [x] The pure construction/access/iteration/combination BIFs implemented;
+      dispatch via `BifTable`; each reachable via `BIF_REGISTRY`.
+- [x] Oracle-driven unit tests via the oracle test.
 - [x] Differential oracle: `cargo xtask gen-maps-oracle` spot-checks pass against
-      OTP 28.3; `tests/oracle.rs` asserts DREAM's BIF table matches every entry.
+      the `mise.toml`-pinned OTP (29.0.1); `tests/oracle.rs` asserts DREAM's BIF
+      table matches every entry.
 - [x] Scope doc at `Status: ready`.
 - [x] All gates green.
 
@@ -161,31 +207,42 @@ v0.4 A4:
 
 v0.6:
 - [x] `iterator/1`, `iterator/2` (non-fun order), `next/1` implemented as
-      pure BIFs; 11 unit tests pass; oracle entries for error paths and shape
-      checks added (9 new oracle entries in `maps_oracle.toml`).
-- [x] `merge_with/3`, `intersect_with/3` implemented as HO BIFs; 6 unit tests
-      pass.
-- [x] `erts_internal:map_next/3` extended to handle list-path form (for
-      ordered/reversed iterators).
-- [ ] HO BIF oracle entries (v0.6-IN; oracle test driver needs HoBifTable
-      dispatch support).
+      pure BIFs; unit tests + oracle entries for error paths and shape checks.
+- [x] `iterator/2 ordered` returns the OTP-observable `[Keys | Map]` key-list
+      form (not `[0 | Map]`); non-map / invalid-order raise `badarg` (not
+      `{badmap, M}`), matching OTP's `is_map(M)`-guarded clauses.
+- [x] `to_list/1` accepts a map *or* an iterator (`map() | iterator()`).
+- [x] `erts_internal:map_next/3` list-path raises `badarg` on a missing key or
+      improper tail (OTP `ordered_badarg`), not a silent skip/truncate.
+- [x] `merge_with/3`, `intersect_with/3` implemented as HO BIFs.
+- [x] HO BIFs validate `is_function(Fun, N)` up front (OTP guard order):
+      `update_with` -> badmap-then-badarg-then-badkey; `merge_with` /
+      `intersect_with` -> badarg-before-badmap; fun `iterator/2` -> badarg.
+- [ ] HO BIF differential oracle entries (require `.beam` fixtures with real
+      funs + HoBifTable dispatch in the oracle driver). v0.6-IN.
 
 ## Test strategy
 
-- **Differential oracle**: 34 + 9 = 43 entries in `tests/oracles/maps_oracle.toml`
-  against OTP 28.3. The 9 new entries cover `iterator/1` (badmap, is_cons
-  shape), `iterator/2` (ordered, badmap, badarg), and `next/1` (none returns
-  none; first-key extraction; full-traversal count). Coverage: all 21 pure BIFs
-  (18 original + iterator/1,2 + next/1) have at least one entry.
+- **Differential oracle**: `tests/oracles/maps_oracle.toml` carries the curated
+  input set verified against the pinned OTP 29.0.1 (provenance pin enforced by
+  `tests/oracle.rs`). Coverage spans every pure `maps:*` BIF plus the iterator
+  protocol: `iterator/1`, `iterator/2` (ordered key-list shape, empty-map
+  `[[]|#{}]`, non-map `badarg`, invalid-order `badarg`), `next/1`, and
+  `to_list/1` (direct map, ordered-iterator, `none`, non-map `{badmap, _}`).
+  Exception rows that set `expected_reason` assert the exact reason term
+  (badmap / badkey / badarg), so a wrong-reason regression is caught -- the
+  class-only check is not sufficient.
 - **Oracle gap (HO BIFs)**: `update_with/{3,4}`, `merge_with/3`,
-  `intersect_with/3` have no oracle entries; covered by unit tests. HO oracle
-  entries need HoBifTable dispatch support in the oracle test driver (v0.6-IN).
+  `intersect_with/3`, and fun-order `iterator/2` have no differential oracle
+  entries; covered by unit tests with a `StubProcess`. HO oracle entries need
+  `.beam` fixtures with real funs and HoBifTable dispatch in the oracle driver
+  (v0.6-IN).
 - **Oracle-driven unit tests** via `tests/oracle.rs`: map arguments constructed
-  directly as `Term(Repr::Map(...))`; no `.beam` fixture needed for pure-BIF
-  tests.
-- No `.beam` integration fixture: maps BIFs are consumed by gen_server/Phoenix.
-  gen_server and Phoenix, not by the factorial path. Integration-level tests
-  land with the gen_server fixture at v0.4.
+  directly via `Term::map_from_pairs(...)`; no `.beam` fixture needed for the
+  pure-BIF tests.
+- Integration-level coverage of the iterator protocol comes through the
+  gen_server / Phoenix `.beam` fixtures that drive `maps.beam`'s
+  iterator/next/to_list bodies (e.g. `maps_fold_throw_probe`).
 
 ## Runtime stance
 
@@ -198,10 +255,17 @@ Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 - `dreamvm-bif-macro` (proc-macro, exempt from layer rule). `#[bif]` attribute.
 - `dreamvm-bif-traits` (workspace dep, layer 5). `SchedulingPolicy`, `BifProcess`.
 - `erly-symbols` (workspace dep). `Atom` (for interner-free exception constructors).
+- `imbl` (workspace dep). `HamtMap` (persistent hash-trie) for the large-map
+  representation helpers.
+- `inventory` (workspace dep). BIF registration plumbing per ADR 0003.
 
 Does not depend on `dreamvm-interp` or `dreamvm-bif-erlang`. Layer 6; the
 dependency flows upward from the interpreter to this crate, not the other way.
 
 ## Open questions
 
-None at v0.3 ship.
+- **Fun-order `iterator/2` routing** is a cross-crate item: the maps-side HO
+  implementation is OTP-faithful, but `dreamvm-interp` resolves the regular
+  `BifTable` before the `HoBifTable`, so a `Fun` `Order` never reaches it.
+  Resolution lives in the interpreter's CallExt/CallExtOnly dispatch, not in
+  this crate.

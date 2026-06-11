@@ -2,14 +2,22 @@
 //!
 //! ## What this crate is
 //!
-//! Native Rust implementations of the `maps:` BIFs needed for OTP behaviours
-//! and Phoenix-readiness. All pure BIF bodies are written via
+//! Native Rust implementations of the `maps:` BIFs (plus the
+//! `erts_internal:*` map iterator-protocol primitives that back them) needed
+//! for OTP behaviours and Phoenix-readiness. Pure BIF bodies are written via
 //! `#[dreamvm_bif_macro::bif]` (ADR 0003).
 //!
-//! v0.3: 18 pure BIFs.
-//! v0.4 A4: 5 higher-order BIFs (`map/2`, `filter/2`, `fold/3`, `foreach/2`,
-//! `filtermap/2`) that call user-supplied `Fun` terms via
-//! `BifProcess::apply_fun`.
+//! The pure surface covers construction/sizing, access/update, iteration
+//! (`keys/1`, `values/1`, `iterator/1`, `iterator/2` non-fun order, `next/1`),
+//! and combination (`merge/2`), alongside the `erts_internal:map_next/3`,
+//! `mc_iterator/1`, and `mc_refill/1` primitives.
+//!
+//! The higher-order BIFs (`HO_BIF_REGISTRY`) take a `Fun` and call it via
+//! `BifProcess::apply_fun`: `update_with/{3,4}`, `merge_with/3`,
+//! `intersect_with/3`, and the fun-comparator form of `iterator/2`. The
+//! earlier `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`
+//! intercepts were dropped -- they run through `maps.beam`'s user-module body
+//! via the `erts_internal:map_next/3` iterator protocol.
 //!
 //! ## Map representation
 //!
@@ -20,10 +28,11 @@
 //! that merge two sorted sequences; the final result is always stored as a
 //! sorted Vec.
 //!
-//! HAMT-transition (maps larger than MAP_SMALL_MAP_LIMIT = 32) and iterator
-//! BIFs (`iterator/1`, `iterator/2`, `next/1`) are deferred: they require
-//! `erts_internal:map_next` which has no layer-6 equivalent. The interp
-//! returns `undef` for those MFAs.
+//! `iterator/2 ordered` materialises the observable `[Keys | Map]` key-list
+//! form (not `[0 | Map]`), since the iterator term is pattern-matchable from
+//! Erlang. The HAMT transition (maps larger than `MAP_SMALL_MAP_LIMIT` = 32)
+//! is not yet a distinct representation; large maps use the same sorted-Vec
+//! layout.
 //!
 //! ## BIF table
 //!
