@@ -72,6 +72,7 @@ mod system_info;
 mod trace_events;
 mod ttb;
 mod types_stdlib;
+mod vm_args;
 
 pub use app_resource::*;
 pub use app_runtime::*;
@@ -126,3 +127,4 @@ pub use system_info::*;
 pub use trace_events::*;
 pub use ttb::*;
 pub use types_stdlib::*;
+pub use vm_args::*;

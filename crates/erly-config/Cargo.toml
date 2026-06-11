@@ -17,3 +17,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"
+# The vm.args differential oracle (tests/oracle.rs) deserializes the
+# committed oracle TOML and decodes the captured init:get_arguments/0
+# reply via erly-etf. See ADR 0008.
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }

@@ -942,7 +942,9 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -4796,6 +4798,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "cargo_metadata",
  "erly-beam-format",
  "erly-erl-ast",

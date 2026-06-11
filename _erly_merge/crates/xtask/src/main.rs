@@ -448,6 +448,16 @@
 //!                              `process_info_oracle.toml` under
 //!                              `crates/erly-process-info/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-vm-args-oracle         Regenerate the erly-config vm.args oracle by driving
+//!                              `oracles/vm-args/probe.erl`: for each curated vm.args
+//!                              fixture, boots a child `erl -args_file <file> -boot
+//!                              start_clean -noshell` and captures that node's
+//!                              `init:get_arguments/0` -- OTP's authoritative parse --
+//!                              as `term_to_binary` hex. The test compares
+//!                              `parse_vm_args` against the init-visible flag subset.
+//!                              Writes `vm_args_oracle.toml` under
+//!                              `crates/erly-config/tests/fixtures/`. Requires `mise`.
+//!                              See ADR 0008.
 //!   gen-cluster-mutate-oracle  Regenerate the erly-cluster-mutate inline verb reply-
 //!                              parser oracle by driving
 //!                              `oracles/cluster-mutate/probe.erl`: starts one real
@@ -662,6 +672,7 @@ fn main() {
         Some("gen-net-kernel-oracle") => exit_on_err(oracle::gen_net_kernel_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-process-info-oracle") => exit_on_err(oracle::gen_process_info_oracle()),
+        Some("gen-vm-args-oracle") => exit_on_err(oracle::gen_vm_args_oracle()),
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
@@ -725,6 +736,7 @@ fn usage() {
          gen-net-kernel-oracle, \
          gen-persistent-term-oracle, \
          gen-process-info-oracle, \
+         gen-vm-args-oracle, \
          gen-pg-oracle, \
          gen-pg-host-oracle, \
          gen-cluster-mutate-oracle, \

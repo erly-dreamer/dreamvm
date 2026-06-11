@@ -1,0 +1,157 @@
+# inputs.toml -- curated oracle scenarios for erly-config's vm.args parser.
+#
+# Each [[input]] is a complete vm.args fixture. The probe writes the
+# fixture to a temp file, boots OTP with `erl -args_file <file> -boot
+# start_clean -noshell` and captures `init:get_arguments/0` -- OTP's
+# authoritative parse of the args-file flags. The Rust oracle test
+# (`crates/erly-config/tests/oracle.rs`) compares `parse_vm_args`
+# output against that capture.
+#
+# Differential boundary: `init:get_arguments/0` reports the
+# `-`-prefixed flags an args file contributes, with the leading `-`
+# stripped and the per-flag argument list grouped. It does NOT report
+# `+`-prefixed emulator flags (those go to the emulator), nor
+# erlexec-consumed flags such as `-env` (which sets an OS environment
+# variable). The oracle therefore compares the init-visible subset of
+# our parse against OTP; `+`-flags and `-env` appear in fixtures to
+# exercise our tokenizer, and the test asserts our parse still recovers
+# them while excluding them from the OTP subset comparison. See the
+# probe header and the test module for the exact contract.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   content      -- the literal vm.args file bytes (TOML multiline string)
+#
+# OTP source: erts/etc/common/erlexec.c (build_args_from_string,
+# read_args_file); erts/preloaded/src/init.erl (get_arguments/0).
+
+# ---------------------------------------------------------------------------
+# Plain flags: -name / -setcookie (the distribution essentials)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "name and setcookie"
+content = """
+-name myapp@localhost
+-setcookie a_secret_cookie
+"""
+
+# ---------------------------------------------------------------------------
+# -sname (short-name distribution)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "sname short-name node"
+content = """
+-sname shortnode
+-setcookie cookie_val
+"""
+
+# ---------------------------------------------------------------------------
+# Multi-value flag: a user flag carrying several arguments
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "multi-value user flag"
+content = """
+-name n@h
+-myapp_flag alpha beta gamma
+"""
+
+# ---------------------------------------------------------------------------
+# Repeated same-name flag: two -pa entries stay distinct, source-ordered
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "repeated -pa code-path flags"
+content = """
+-pa lib/myapp-1.0.0/ebin
+-pa lib/sasl-4.2/ebin
+"""
+
+# ---------------------------------------------------------------------------
+# No-argument flags: -noinput / -hidden
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "argument-less boot flags"
+content = """
+-name n@h
+-noinput
+-hidden
+"""
+
+# ---------------------------------------------------------------------------
+# -proto_dist / -kernel (kernel-config flags with arguments)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "proto_dist and kernel config flags"
+content = """
+-name n@h
+-proto_dist inet_tls
+-kernel inet_dist_listen_min 9100
+"""
+
+# ---------------------------------------------------------------------------
+# Comments and blank lines interleaved with flags
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "comments and blank lines elided"
+content = """
+# distribution
+-name commented@host
+
+# cookie
+-setcookie cookie123
+# trailing comment line
+"""
+
+# ---------------------------------------------------------------------------
+# +-prefixed emulator flags: parsed by us, NOT reported by init
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "emulator + flags alongside -flags"
+content = """
+-name n@h
++K true
++P 1048576
++W warn
+"""
+
+# ---------------------------------------------------------------------------
+# -env: parsed by us as an ordinary flag, consumed by erlexec (not in init)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "env flag consumed by erlexec"
+content = """
+-name n@h
+-env DISPLAY :0
+-setcookie c
+"""
+
+# ---------------------------------------------------------------------------
+# Representative real-world vm.args mixing all the shapes
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "representative mixed vm.args"
+content = """
+# Representative vm.args: distribution, cookie, kernel-tuning, code-paths.
+-name myapp@localhost
+-setcookie a_secret_cookie
+
+# Kernel tuning
++K true
++P 1048576
+
+# Code paths (multiple -pa entries are legitimate)
+-pa lib/myapp-1.0.0/ebin
+-pa lib/sasl-4.2/ebin
+
+# Boot-time flags
+-noshell
+"""

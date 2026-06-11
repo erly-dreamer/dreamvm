@@ -21,6 +21,10 @@ tempfile = "3"
 # md-5 is used by the erldist oracle canonicalizer to recompute the
 # challenge_ack digest after substituting the canonical OTP challenge.
 md-5 = { workspace = true }
+# base64 encodes each multi-line vm.args fixture into a single stdin
+# line for the vm-args oracle probe (keeps the line-oriented harness
+# contract intact). Build-time only; never reaches runtime crates.
+base64 = { workspace = true }
 
 # The gen-types-stdlib generator runs the full spec-lowering pipeline
 # in-process (beam -> abstract code -> SpecDb -> lattice types) and emits
