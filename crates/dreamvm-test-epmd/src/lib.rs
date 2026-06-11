@@ -194,7 +194,7 @@ pub fn initiator_dflags() -> DFlags {
             | DFlag::ExitPayload.bits()
             | DFlag::UnlinkId.bits()
             | DFlag::SendSender.bits()
-            | DFlag::Spawn.bits(), // task #115: DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY
+            | DFlag::Spawn.bits(), // advertises DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY support
     )
 }
 
