@@ -2361,7 +2361,6 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-otp-harness",
  "erly-supervisor-host-core",
  "erly-symbols",
 ]

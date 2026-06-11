@@ -16,7 +16,9 @@ behaviour, design notes, and event surface.
 **Dependencies:** `erly-supervisor-host-core` (the host machinery),
 `erly-node-blocking` (concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeError`),
 `erly-node-substrate` (`NodeSubstrate` trait, `SubstrateEvent`),
-`erly-symbols` (`Atom`, `Pid`, `Ref`), `erly-etf` (`Term`).
+`erly-symbols` (`Atom`, `Pid`, `Ref`). `Term` reaches the public
+surface re-exported through `erly-supervisor-host-core`; this crate
+takes no direct `erly-etf` runtime dependency.
 
 `erly-supervisor-host-blocking` is a thin convenience layer. It wraps
 `erly_supervisor_host_core::SupervisorHost<S::Mailbox>` and adds:
@@ -236,10 +238,13 @@ the `Node`-specific synchronous shutdown pump.
 | `erly-node-substrate` | 6 | `NodeSubstrate` trait, `SubstrateEvent`, `SpawnOptions` |
 | `erly-node-blocking` | 7 | Concrete blocking driver: `Mailbox`, `MailboxEvent`, `MailboxError`, `Node`, `NodeError` |
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref` |
-| `erly-etf` | 2 | `Term` (exit reasons) |
 
-Dev: `erly-otp-harness` (features: `["mock"]` for `MockAdapter`),
-`erly-epmd-blocking` (test `NodeConfig` construction).
+`Term` appears on the public surface re-exported via
+`erly-supervisor-host-core`; this crate has no direct runtime
+`erly-etf` dependency.
+
+Dev: `erly-etf` (`Term` construction in `events.rs` / `strategies.rs`
+tests), `erly-epmd-blocking` (test `NodeConfig` construction).
 
 ---
 

@@ -20,5 +20,4 @@ erly-symbols = { path = "../erly-symbols" }
 
 [dev-dependencies]
 erly-etf = { path = "../erly-etf" }
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
