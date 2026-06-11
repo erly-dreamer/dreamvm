@@ -214,10 +214,11 @@ impl PurgerState {
         match &result {
             OnLoadResult::Ok => {
                 // Module is kept; nothing to do here.
-                // Clear repr_old since the on_load succeeded and old generation
-                // will be purged in normal course.
+                // Clear repr_old / source_path_old since the on_load succeeded
+                // and the old generation will be purged in normal course.
                 if let Some(entry) = code_server.entry_mut(module_name) {
                     entry.repr_old = None;
+                    entry.source_path_old = None;
                 }
             }
             OnLoadResult::Fail(_) => {
@@ -233,11 +234,15 @@ impl PurgerState {
                 if let Some(entry) = code_server.entry_mut(module_name) {
                     entry.curr = None;
                     entry.repr = None;
+                    entry.source_path = None;
                     if entry.old.is_some() {
                         // Restore old -> curr. The module remains callable.
                         entry.curr = entry.old.take();
-                        // Restore the repr for the old (now current) version.
+                        // Restore the repr and source_path for the old (now
+                        // current) version so module_info / is_loaded report the
+                        // restored generation, not the rejected one.
                         entry.repr = entry.repr_old.take();
+                        entry.source_path = entry.source_path_old.take();
                     }
                 }
             }

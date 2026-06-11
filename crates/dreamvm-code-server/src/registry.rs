@@ -100,6 +100,16 @@ pub struct ModuleEntry {
     /// OTP: stored in the `?moddb` ETS table as `{Mod, File}` where `File` is
     /// the absolute path, `preloaded`, or `cover_compiled`.
     pub source_path: Option<PathBuf>,
+    /// The filesystem path recorded for the `old` generation.
+    ///
+    /// Symmetric with `source_path` the way `repr_old` is symmetric with `repr`:
+    /// set when `curr` is promoted to `old` (carrying that generation's recorded
+    /// path), cleared when `old` is purged, and restored to `source_path` on a
+    /// rollback (`on_load` Keep=false or `rollback_to_old`). Without this, a
+    /// rolled-back module reports the *newer* file path through `code:is_loaded/1`
+    /// while running the older code -- the active generation and the reported
+    /// path diverge.
+    pub source_path_old: Option<PathBuf>,
 }
 
 impl ModuleEntry {
@@ -111,6 +121,7 @@ impl ModuleEntry {
             repr: None,
             repr_old: None,
             source_path: None,
+            source_path_old: None,
         }
     }
 }
@@ -329,9 +340,12 @@ impl CodeServer {
             (Some(_), None) => {
                 // curr exists, old slot is free -- promote curr -> old.
                 // Mirror repr into repr_old so module_info queries against
-                // the old generation work after rollback (post-mortem #2).
+                // the old generation work after rollback (post-mortem #2), and
+                // mirror source_path into source_path_old so is_loaded reports
+                // the right path after a rollback (no path/generation skew).
                 entry.old = entry.curr.take();
                 entry.repr_old = entry.repr.clone();
+                entry.source_path_old = entry.source_path.take();
                 entry.curr = Some(module);
                 entry.repr = Some(repr);
                 LoadResult::Upgraded
@@ -395,9 +409,11 @@ impl CodeServer {
             return RollbackResult::NoPriorGeneration;
         }
         // Re-promote old -> curr, discarding the current (rolled-back) version.
-        // Symmetric with the on_load Keep=false restore: repr follows curr.
+        // Symmetric with the on_load Keep=false restore: repr and source_path
+        // both follow curr so is_loaded reports the restored generation's path.
         entry.curr = entry.old.take();
         entry.repr = entry.repr_old.take();
+        entry.source_path = entry.source_path_old.take();
         RollbackResult::RolledBack
     }
 
@@ -663,6 +679,7 @@ impl CodeServer {
 
         entry.old = None;
         entry.repr_old = None;
+        entry.source_path_old = None;
         true
     }
 
@@ -688,6 +705,7 @@ impl CodeServer {
         if let Some(e) = self.modules.get_mut(name) {
             e.old = None;
             e.repr_old = None;
+            e.source_path_old = None;
         }
         killed
     }
@@ -971,6 +989,36 @@ mod tests {
             "curr must be v1 again after rollback"
         );
         assert!(entry.old.is_none(), "old slot empty after re-promotion");
+    }
+
+    #[test]
+    fn rollback_restores_old_generations_source_path() {
+        // v1 loaded from /old/m.beam, upgraded to v2 from /new/m.beam.
+        // After a rollback to v1, is_loaded must report /old/m.beam, not /new.
+        let mut cs = CodeServer::new();
+        let m = make_atom("m");
+        let old_path = PathBuf::from("/old/m.beam");
+        let new_path = PathBuf::from("/new/m.beam");
+
+        let (dm1, repr1) = make_module("m");
+        cs.load_module(dm1, repr1);
+        cs.set_source_path(&m, old_path.clone());
+
+        let (dm2, repr2) = make_module("m");
+        assert_eq!(cs.load_module(dm2, repr2), LoadResult::Upgraded);
+        cs.set_source_path(&m, new_path.clone());
+        assert_eq!(
+            cs.source_path(&m),
+            Some(&new_path),
+            "v2 path before rollback"
+        );
+
+        assert_eq!(cs.rollback_to_old(&m), RollbackResult::RolledBack);
+        assert_eq!(
+            cs.source_path(&m),
+            Some(&old_path),
+            "after rollback, is_loaded must report v1's recorded path, not v2's"
+        );
     }
 
     #[test]
