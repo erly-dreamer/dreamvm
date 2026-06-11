@@ -40,7 +40,14 @@ It carries two roles plus a worked example:
 3. **`EchoHost` -- a minimal worked example** of a
    substrate-generic gen_server-style host (init, one
    `handle_call`, reply): on a `$gen_call` carrying `{echo, X}`
-   it replies `X`. It is the smallest thing that exercises the
+   it replies `X`. It also handles every other `SubstrateEvent`
+   shape -- `Message`, `Cast`, `Exit`, `MonitorDown`, `SysCall`
+   (answered via `reply_gen_call`, since the sys reply shares the
+   gen_call reply wire shape), `SpawnRequest` (accepted with a
+   freshly-spawned child via `reply_spawn_request`), and `NodeUp`
+   / `NodeDown` -- recording an observation for each, so the
+   `cross_substrate` suite can assert the same event shape lands
+   on both substrates. It is the smallest thing that exercises the
    seam end to end, and the example the `cross_substrate` suites
    drive.
 
@@ -172,10 +179,15 @@ exit / link / monitor / `exit` ops are recorded no-ops:
 delivering real signals is the real nodes' job.
 
 `EchoHost` is generic over `S: NodeSubstrate`. The
-`cross_substrate` test drives one `drive_echo` function -- itself
+`cross_substrate` test drives one generic host function -- itself
 generic, never naming a concrete substrate -- through both the
 real `Node` and `StubSubstrate`, which is the seam's whole claim
-made executable.
+made executable. Every `SubstrateEvent` variant is exercised: the
+reply-bearing shapes (`GenCall`, `SysCall`, `SpawnRequest`) drive
+the real reply seam (`reply_gen_call` / `reply_spawn_request`) and
+both substrates observe the recorded reply op; the record-only
+shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
+`NodeDown`) assert the same observation lands on both.
 
 ## Out of scope
 
@@ -251,9 +263,12 @@ the consumers, not by the battery itself.
   same identity / registry spec the real nodes run rather than to
   whatever the nodes happen to do.
 - `tests/cross_substrate.rs` runs `EchoHost` over both a real
-  `Node` and the stub through one generic host function,
-  asserting the reply was produced (the stub via its recorded op
-  log, the `Node` via the trait call returning `Ok`).
+  `Node` and the stub through one generic host function, covering
+  every `SubstrateEvent` shape (`GenCall`, `Message`, `Cast`,
+  `Exit`, `MonitorDown`, `SysCall`, `SpawnRequest`, `NodeUp`,
+  `NodeDown`) and asserting the same observation / reply was
+  produced (the stub via its recorded op log, the `Node` via the
+  trait call returning `Ok`).
 - The real-substrate *signal* conformance lives in the two node
   crates' `tests/conformance.rs`, which run `run_all` -- the
   signal tier needs real mailbox delivery the stub does not
@@ -274,12 +289,18 @@ a plain in-memory table.
 
 ## Open questions
 
-1. **Does a message-tier need a richer `observe`?** Adding `send`
-   / `reply_gen_call` round-trip scenarios requires narrowing the
-   per-node `observe` catch-all that currently ignores the
-   GenCall / SysCall / NodeUp / NodeDown events. Whether that is
-   a battery-side helper or stays per-node `observe` boilerplate
-   resolves when the first message-tier scenario is written.
+1. **Does the signal-tier `observe` need to grow a message
+   channel?** The cross-substrate *event-shape* coverage is now
+   complete: `EchoHost` handles every `SubstrateEvent` variant and
+   records an observation, and `tests/cross_substrate.rs` asserts
+   each shape lands identically on both substrates through the
+   host's own observation log. What stays open is whether the
+   `run_signals` battery (which reads the per-node `observe`
+   mailbox snapshot) should also assert on `send` /
+   `reply_gen_call` round-trips at the signal tier, or whether the
+   EchoHost-driven cross-substrate coverage is the right home for
+   that. Resolves when a signal-tier message scenario is first
+   needed; the EchoHost path is the current answer.
 
 ## Notes on design choices
 

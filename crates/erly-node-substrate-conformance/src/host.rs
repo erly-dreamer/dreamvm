@@ -1,8 +1,10 @@
 //! The minimal gen_server-style host, generic over the substrate.
 
 use erly_etf::Term;
-use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-use erly_symbols::{Atom, Pid, Ref};
+use erly_node_substrate::{
+    GenCallEnvelope, NodeSubstrate, SpawnOptions, SpawnResponse, SubstrateEvent, SystemMessage,
+};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// A recorded observation from `EchoHost::handle_event`.
 ///
@@ -15,6 +17,9 @@ use erly_symbols::{Atom, Pid, Ref};
 pub enum EchoObservation {
     /// A plain message was delivered to the mailbox.
     Message(Term),
+    /// A `'$gen_cast'` was delivered (fire-and-forget; the host records the
+    /// stripped inner payload).
+    Cast(Term),
     /// A trapped exit signal was delivered (the host traps exits).
     Exit {
         /// The pid the exit came from.
@@ -35,6 +40,32 @@ pub enum EchoObservation {
     GenCallReplied {
         /// The reply payload echoed back.
         reply: Term,
+    },
+    /// A `sys`-protocol message was handled and the reply was dispatched.
+    ///
+    /// The host answers the request via `reply_gen_call` (the sys and
+    /// gen_call reply tags share the same wire shape) and records the reply
+    /// payload it sent back.
+    SysCallReplied {
+        /// The reply payload sent to the caller.
+        reply: Term,
+    },
+    /// An inbound `SPAWN_REQUEST` was handled and a reply was dispatched.
+    ///
+    /// `accepted` is `true` when the host replied `SpawnResponse::Accepted`
+    /// with a freshly-spawned pid, `false` when it refused.
+    SpawnRequestReplied {
+        /// Whether the host accepted (`true`) or refused (`false`).
+        accepted: bool,
+    },
+    /// A peer node came up.
+    NodeUp(NodeName),
+    /// A peer node went down.
+    NodeDown {
+        /// The peer node that went down.
+        node: NodeName,
+        /// The down reason as a term.
+        reason: Term,
     },
 }
 
@@ -98,8 +129,11 @@ impl<S: NodeSubstrate> EchoHost<S> {
     ///
     /// On `GenCall { {echo, X} }` it replies `X` and records a
     /// [`EchoObservation::GenCallReplied`]. `Message`, `Exit`, and
-    /// `MonitorDown` events are recorded directly. Other event shapes
-    /// (SysCall, SpawnRequest, NodeUp, NodeDown) are silently ignored.
+    /// `MonitorDown` events are recorded directly. A `SysCall` is answered via
+    /// [`NodeSubstrate::reply_gen_call`] (the sys reply tag shares the gen_call
+    /// reply shape); a `SpawnRequest` is accepted with a freshly-spawned local
+    /// pid; `NodeUp` / `NodeDown` are recorded. `Cast` is the one shape the host
+    /// does not exercise -- see the match arm.
     pub fn handle_event(
         &mut self,
         substrate: &mut S,
@@ -131,13 +165,61 @@ impl<S: NodeSubstrate> EchoHost<S> {
                         .push(EchoObservation::GenCallReplied { reply: payload });
                 }
             }
-            // SysCall, SpawnRequest, NodeUp, NodeDown: not exercised in the
-            // spike -- they involve more substrate state and would balloon the
-            // test surface. Deferred for a follow-up sweep when their
-            // cross-substrate semantics need verification.
-            _ => {}
+            SubstrateEvent::Cast { msg } => {
+                self.observations.push(EchoObservation::Cast(msg));
+            }
+            SubstrateEvent::SysCall {
+                from_pid,
+                tag,
+                message,
+            } => {
+                // The sys reply shares the gen_call reply wire shape: OTP's
+                // `handle_system_msg` answers via `gen:reply(From, Reply)`
+                // (sys.erl:823-840), and `send_system_msg` is itself a
+                // `gen:call(Name, system, Request)` (sys.erl:748-758). So a
+                // host answers a SysCall through the same `reply_gen_call`
+                // seam, reconstructing the envelope from `from_pid` and `tag`.
+                let reply = sys_reply_payload(&message);
+                let envelope = GenCallEnvelope {
+                    from_pid,
+                    tag,
+                    request: Term::Atom(Atom::known("system")),
+                };
+                substrate.reply_gen_call(&envelope, reply.clone())?;
+                self.observations
+                    .push(EchoObservation::SysCallReplied { reply });
+            }
+            SubstrateEvent::SpawnRequest { request } => {
+                // Accept: spawn a local child and reply with its pid. The peer's
+                // SPAWN_REPLY carries this pid (erl_process.c SPAWN_REQUEST). The
+                // host must reply by `request.ref_` or the requester's spawn
+                // monitor times out.
+                let (pid, _mailbox) = substrate.spawn_local(SpawnOptions::default())?;
+                substrate.reply_spawn_request(&request.ref_, SpawnResponse::Accepted { pid })?;
+                self.observations
+                    .push(EchoObservation::SpawnRequestReplied { accepted: true });
+            }
+            SubstrateEvent::NodeUp(node) => {
+                self.observations.push(EchoObservation::NodeUp(node));
+            }
+            SubstrateEvent::NodeDown { node, reason } => {
+                self.observations
+                    .push(EchoObservation::NodeDown { node, reason });
+            }
         }
         Ok(())
+    }
+}
+
+/// The reply payload a `'$gen_call'`-style sys host returns for a system
+/// message. `get_state` / `get_status` carry a state term in a real OTP host;
+/// the spike answers with a fixed `ok` for the no-payload control messages and
+/// echoes the requested-reason term for `terminate`, which is enough to pin
+/// that the reply lands on the caller through the shared reply seam.
+fn sys_reply_payload(message: &SystemMessage) -> Term {
+    match message {
+        SystemMessage::Terminate { reason } => reason.clone(),
+        _ => Term::Atom(Atom::known("ok")),
     }
 }
 
