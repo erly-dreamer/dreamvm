@@ -86,12 +86,14 @@ pub enum Language {
 }
 
 impl Language {
-    /// Detect from a path's extension. Recognises `.erl`, `.hrl`,
-    /// `.escript` (Erlang); `.ex`, `.exs` (Elixir); `.gleam`
-    /// (Gleam). Returns `None` for unrecognised extensions.
+    /// Detect from a file extension string (without leading dot).
+    /// Recognises `erl`, `hrl`, `escript` (Erlang); `ex`, `exs`
+    /// (Elixir); `gleam` (Gleam). Returns `None` for unrecognised
+    /// extensions.
     pub fn from_extension(ext: &str) -> Option<Language>;
 
-    /// Detect from a path. Convenience over `from_extension`.
+    /// Detect from a path by inspecting its extension. Convenience
+    /// over `from_extension`.
     pub fn from_path(path: &Path) -> Option<Language>;
 }
 
@@ -187,8 +189,8 @@ pub type SyntaxToken = rowan::SyntaxToken<RowanLanguage>;
 pub type SyntaxElement = rowan::SyntaxElement<RowanLanguage>;
 ```
 
-`RowanLanguage` is a unit-struct implementing `rowan::Language`
-with `Kind = SyntaxKind`. Re-exported from `rowan` are
+`RowanLanguage` is an empty (uninhabited) enum implementing
+`rowan::Language` with `Kind = SyntaxKind`. Re-exported from `rowan` are
 `GreenNode`, `Direction`, `NodeOrToken`, `WalkEvent`, etc. so
 consumers do not need to depend on `rowan` directly.
 `NodeOrToken` is the sum type used for pattern-matching on tree
