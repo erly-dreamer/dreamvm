@@ -45,6 +45,12 @@ pub use partition::PartitionView;
 pub use result::FleetResult;
 pub use session::FleetSession;
 
+// Re-exports of types that appear in the public surface, so consumers
+// pattern-matching `FleetResult::skipped` / `PartitionView` / `FleetError`
+// can name them without adding a direct dependency on the originating crate.
+pub use erly_dist_pool_blocking::SkipReason;
+pub use erly_erldist::NodeDownReason;
+
 // Re-exports from erly-cluster (types in the public surface).
 pub use erly_cluster::app::ApplicationEntry;
 pub use erly_cluster::ets::EtsTableId;

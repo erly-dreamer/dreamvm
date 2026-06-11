@@ -20,7 +20,7 @@ use std::time::Duration;
 use erly_cluster::SessionError;
 use erly_cluster_fanout::{FleetError, FleetSession};
 use erly_dist_pool_blocking::{
-    ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy,
+    ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::{Atom, NodeName};
@@ -72,6 +72,24 @@ fn drain_until_all_up(pool: &mut Pool<MockAdapter>, peers: &[NodeName], budget: 
         }
     }
     panic!("peers did not come Up within {:?}", budget);
+}
+
+/// Drive poll_events until `target` has landed in `Failed` state, or until
+/// deadline. Makes the `SkipReason::Failed` assertion deterministic instead
+/// of racing the `Connecting -> Failed` transition.
+fn drain_until_failed(pool: &mut Pool<MockAdapter>, target: &NodeName, budget: Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        let _ = pool.poll_events(Duration::from_millis(10));
+        let failed = pool
+            .peers()
+            .iter()
+            .any(|s| s.node == *target && matches!(s.state, PeerState::Failed { .. }));
+        if failed {
+            return;
+        }
+    }
+    panic!("peer {target} did not reach Failed within {budget:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -247,8 +265,9 @@ fn fan_out_connecting_peer_is_skipped() {
         std::slice::from_ref(&n_up),
         Duration::from_secs(2),
     );
-    // Give n_down time to fail and land in Failed state.
-    let _ = pool.poll_events(Duration::from_millis(50));
+    // Drive n_down deterministically into Failed state so the skip reason is
+    // stable (not a transient Connecting).
+    drain_until_failed(&mut pool, &n_down, Duration::from_secs(2));
 
     let mut fleet = FleetSession::new(&mut pool);
 
@@ -262,7 +281,18 @@ fn fan_out_connecting_peer_is_skipped() {
         "n_down should be skipped: {:?}",
         result.skipped
     );
-    assert_eq!(result.skipped[0], n_down);
+    let (skipped_node, skip_reason) = &result.skipped[0];
+    assert_eq!(skipped_node, &n_down);
+    // The skip reason is preserved (not discarded): n_down's connector always
+    // fails and its reconnect policy is `None`, so the pool reports
+    // `SkipReason::Failed`. Carrying the reason lets a consumer tell a peer
+    // still dialing in (`Connecting` / `Reconnecting`) from one that has
+    // given up (`Failed` / `Removed`). Reverting to a bare `Vec<NodeName>`
+    // skipped field would drop this distinction.
+    assert!(
+        matches!(skip_reason, SkipReason::Failed { .. }),
+        "skip reason should be preserved as Failed: {skip_reason:?}"
+    );
     assert!(!result.is_complete());
 }
 
@@ -393,6 +423,82 @@ fn whereis_anywhere_no_peers_all_skipped() {
         matches!(result, Err(FleetError::NoPeers)),
         "expected NoPeers when all peers are skipped, got: {result:?}"
     );
+}
+
+/// `partition_view` surfaces the peers that did not answer (`unreachable`)
+/// and the peers that were never dispatched to (`skipped`) instead of
+/// silently dropping them and computing consensus over a partial subset.
+///
+/// Setup: one peer comes Up but its `nodes(connected)` cluster call fails
+/// against the mock (MockAdapter does not speak the cluster wire, so the
+/// verb surfaces `SessionError::NodeDown`); a second peer never connects and
+/// lands in `Failed`. The Up-but-failed peer must appear in `unreachable`,
+/// the never-connected peer in `skipped`. A consumer must be able to tell
+/// "node did not answer" from "node sees a different cluster"; folding the
+/// non-answering peer away would hide it behind an empty consensus.
+#[test]
+fn partition_view_surfaces_unreachable_and_skipped() {
+    let n_up = node("pvsurface_a@127.0.0.1");
+    let n_down = node("pvsurface_b@127.0.0.1");
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: Duration::from_millis(10),
+        max_pending_events: 64,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let n_up_clone = n_up.clone();
+    let local = mock_local_caller();
+    let mut pool = Pool::with_connector(config, local.clone(), move |node| {
+        if *node == n_up_clone {
+            Ok(healthy_adapter())
+        } else {
+            Err(ConnectError::Underlying("refused".to_owned()))
+        }
+    });
+
+    pool.add_peer(n_up.clone());
+    pool.add_peer(n_down.clone());
+    drain_until_all_up(
+        &mut pool,
+        std::slice::from_ref(&n_up),
+        Duration::from_secs(2),
+    );
+    // Drive n_down deterministically into Failed (skipped, not dispatched).
+    drain_until_failed(&mut pool, &n_down, Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let view = fleet
+        .partition_view(Duration::from_millis(200))
+        .expect("one peer was Up, so this is not NoPeers");
+
+    // The Up peer was dispatched but its cluster call failed: it must be in
+    // `unreachable`, NOT silently absent from the consensus computation.
+    assert_eq!(
+        view.unreachable.len(),
+        1,
+        "the Up-but-failed peer must be surfaced as unreachable: {:?}",
+        view.unreachable
+    );
+    assert_eq!(view.unreachable[0].0, n_up);
+
+    // The never-connected peer was skipped (never dispatched), with its
+    // SkipReason preserved.
+    assert_eq!(
+        view.skipped.len(),
+        1,
+        "the never-connected peer must be surfaced as skipped: {:?}",
+        view.skipped
+    );
+    assert_eq!(view.skipped[0].0, n_down);
+    assert!(matches!(view.skipped[0].1, SkipReason::Failed { .. }));
+
+    // No peer answered, so the consensus is empty -- but the consumer can see
+    // *why* (one unreachable, one skipped) rather than reading a confident
+    // empty consensus.
+    assert!(view.views_by_node.is_empty());
+    assert!(view.consensus_set.is_empty());
 }
 
 /// Pool with three peers all in Failed state:

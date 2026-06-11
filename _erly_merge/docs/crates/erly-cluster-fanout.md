@@ -4,8 +4,8 @@ Status: ready
 Release: v0.1
 Layer: 7 (depends on `erly-cluster` and `erly-dist-pool-blocking`,
 both at layer 6)
-Dependencies: `erly-symbols`, `erly-etf`, `erly-rpc`,
-`erly-erldist`, `erly-cluster`, `erly-dist-pool-blocking`
+Dependencies: `erly-symbols`, `erly-etf`, `erly-erldist`,
+`erly-cluster`, `erly-dist-pool-blocking`
 Peer-OTP: inherits from `erly-cluster` /
 `erly-erldist-blocking`
 
@@ -108,7 +108,10 @@ impl<'a, A: erly_erldist::Adapter + Send + 'static> FleetSession<'a, A> {
 pub struct FleetResult<T> {
     pub successes: Vec<(NodeName, T)>,
     pub failures: Vec<(NodeName, FleetError)>,
-    pub skipped: Vec<NodeName>,
+    // Each skipped peer carries the SkipReason the pool reported
+    // (Connecting / Reconnecting / Failed / Removed), re-exported
+    // from erly-dist-pool-blocking.
+    pub skipped: Vec<(NodeName, SkipReason)>,
 }
 
 impl<T> FleetResult<T> {
@@ -123,7 +126,10 @@ pub enum FleetError {
     BadRpc(erly_etf::Term),
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
     Timeout,
-    NodeDown { reason: Option<erly_dist_pool_blocking::NodeDownReason> },
+    NodeDown { reason: Option<erly_erldist::NodeDownReason> },
+    // Pool-level churn: the peer left the pool before dispatch.
+    // Distinct from NodeDown (a dist-layer mid-call disconnect).
+    PeerGone { node: NodeName },
     NoPeers,
 }
 
@@ -138,6 +144,14 @@ pub struct PartitionView {
     pub views_by_node: HashMap<NodeName, Vec<NodeName>>,
     pub consensus_set: BTreeSet<NodeName>,
     pub disagreement: Vec<(NodeName, NodeName)>,
+    // Peers that were Up but failed to answer the nodes(connected)
+    // query; surfaced separately so a consumer can tell "did not
+    // answer" from "answered with a divergent view". Empty when the
+    // view is built via PartitionView::compute from constructed input.
+    pub unreachable: Vec<(NodeName, FleetError)>,
+    // Peers not in Up state at survey start (never dispatched to),
+    // each with its SkipReason. Empty for the compute() path.
+    pub skipped: Vec<(NodeName, SkipReason)>,
 }
 
 impl PartitionView {
@@ -146,7 +160,18 @@ impl PartitionView {
     /// but any source of per-observer membership views is valid
     /// (cached telemetry, constructed-input diagnostics, a tool
     /// composing the consensus computation without a live cluster).
+    /// Leaves `unreachable` / `skipped` empty.
     pub fn compute(views_by_node: HashMap<NodeName, Vec<NodeName>>) -> Self;
+
+    /// Compute a `PartitionView` from the answering peers' views plus
+    /// the peers that failed to answer (`unreachable`) and were not
+    /// dispatched to (`skipped`). Used by `FleetSession::partition_view`
+    /// so non-answering peers are surfaced, not folded into consensus.
+    pub fn compute_with_outcomes(
+        views_by_node: HashMap<NodeName, Vec<NodeName>>,
+        unreachable: Vec<(NodeName, FleetError)>,
+        skipped: Vec<(NodeName, SkipReason)>,
+    ) -> Self;
 }
 ```
 
@@ -166,10 +191,16 @@ impl PartitionView {
    of per-peer times. Per-peer failure isolation: a slow or
    failing peer does not block others.
 3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
-   moment fan-out starts are reported as `skipped`. Peers
+   moment fan-out starts are reported as `skipped`, each paired
+   with the `SkipReason` the pool reported (`Connecting` /
+   `Reconnecting` / `Failed` / `Removed`) so a consumer can tell
+   a peer still dialing in from one that has given up. Peers
    that fail mid-call (timeout, adapter error, decode failure,
    `SessionError::NodeDown` mid-survey) are reported as
-   `failures`. Distinct outcomes for distinct causes.
+   `failures`. A peer that left the pool between the start-of-
+   call snapshot and dispatch surfaces as `FleetError::PeerGone`
+   -- pool-level churn, distinct from a dist-layer `NodeDown`.
+   Distinct outcomes for distinct causes.
 
    **Topology-change-mid-survey posture.** `fan_out` snapshots
    the pool's `PeerState::Up` set once at the start of the
@@ -286,9 +317,18 @@ named entries on the public surface:
   view to detect splits. Returns a `PartitionView` describing
   the consensus set (intersection of all views) and the
   disagreement pairs `(node, observer)` where `observer` does
-  not see `node`. v0.1 considers only peers currently in
-  `PeerState::Up`; nodes that are named in the pool but not
-  connected do not participate (see Open question 4). The
+  not see `node`. The consensus is computed over the peers that
+  *answered*; peers that were `Up` but failed to answer the
+  `nodes(connected)` query are surfaced in
+  `PartitionView::unreachable`, and peers not in `Up` state are
+  surfaced in `PartitionView::skipped`. Neither is folded into
+  the consensus -- a consumer can tell "node did not answer"
+  from "node sees a different cluster" instead of reading a
+  falsely-confident consensus over a partial subset.
+  `FleetError::NoPeers` is returned only when no peer was in
+  `Up` state at survey start (nothing was dispatched); nodes
+  that are named in the pool but not connected do not
+  participate in the consensus (see Open question 4). The
   audience is any service that needs to detect split-brain
   scenarios -- a controller that should refuse to commit
   during a partition, a cache that wants to drop stale
@@ -476,8 +516,8 @@ crate does.
   `fan_out` outcome routing against scripted `MockAdapter`s
   without real I/O.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map`
-  (depends on `erly-symbols`, `erly-etf`, `erly-rpc`,
-  `erly-erldist`, `erly-cluster`, `erly-dist-pool-blocking`). All
+  (depends on `erly-symbols`, `erly-etf`, `erly-erldist`,
+  `erly-cluster`, `erly-dist-pool-blocking`). All
   five gates green: `cargo fmt --check --all`, `cargo build
   --workspace`, `cargo clippy --workspace --all-targets --
   -D warnings`, `cargo test --workspace`, `cargo xtask

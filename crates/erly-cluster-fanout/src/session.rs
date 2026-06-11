@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_cluster::{Session, SessionError};
-use erly_dist_pool_blocking::{FanOutError, FanOutResult, Pool};
+use erly_dist_pool_blocking::{FanOutError, FanOutResult, Pool, SkipReason};
 use erly_symbols::{Atom, NodeName};
 
 // ---------------------------------------------------------------------------
@@ -127,23 +127,37 @@ where
         for (node, e) in pool_result.failures {
             let fleet_err = match e {
                 FanOutError::Timeout => FleetError::Timeout,
-                FanOutError::PeerGone => FleetError::NodeDown { reason: None },
+                // Pool churn: the peer left the pool between the start-of-call
+                // `Up` snapshot and dispatch. Distinct from a dist-layer
+                // mid-call disconnect (which arrives as
+                // `SessionError::NodeDown` on the success path with a real
+                // `NodeDownReason`). Keep the two apart so a consumer can tell
+                // "peer was already gone" from "connection dropped mid-RPC."
+                FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
                 FanOutError::AdapterError { source } => {
-                    // Wrap the Arc-erased adapter error in a Box via string
-                    // representation. The typed source is available via
-                    // source.as_ref() for consumers who hold the concrete type.
+                    // The pool hands us an `Arc<dyn Error>`; wrap it so it can
+                    // live in `FleetError::Adapter`'s `Box<dyn Error>` slot.
+                    // `ArcWrappedError` forwards `Debug` / `Display` /
+                    // `source()` to the inner `Arc`, so the typed source chain
+                    // is preserved -- no stringification.
                     FleetError::Adapter(Box::new(ArcWrappedError(source)))
                 }
-                FanOutError::ClosureError(e) => FleetError::Adapter(e),
+                // The closure returns `Result<R, SessionError<A::Error>>`, so
+                // a `ClosureError` is a boxed `SessionError`. Route it through
+                // the same translation the per-peer success path uses
+                // (`session_error_to_fleet_error`) so a `BadReply` / `BadRpc`
+                // is not misclassified as a raw `Adapter` error.
+                FanOutError::ClosureError(boxed) => {
+                    match boxed.downcast::<SessionError<A::Error>>() {
+                        Ok(session_err) => session_error_to_fleet_error(*session_err),
+                        Err(other) => FleetError::Adapter(other),
+                    }
+                }
             };
             failures.push((node, fleet_err));
         }
 
-        let skipped: Vec<NodeName> = pool_result
-            .skipped
-            .into_iter()
-            .map(|(node, _)| node)
-            .collect();
+        let skipped: Vec<(NodeName, SkipReason)> = pool_result.skipped;
 
         FleetResult {
             successes,
@@ -324,9 +338,24 @@ where
     }
 
     /// Compare every peer's `nodes()` view to detect partition-like splits.
+    ///
+    /// Returns [`FleetError::NoPeers`] only when no peer was in `Up` state at
+    /// survey start (nothing was dispatched). Otherwise returns a
+    /// [`PartitionView`] whose `consensus_set` / `disagreement` are computed
+    /// over the peers that answered, with the peers that failed to answer
+    /// carried in [`PartitionView::unreachable`] and the peers that were not
+    /// dispatched to carried in [`PartitionView::skipped`]. The failed and
+    /// skipped peers are *not* silently folded into the consensus: a consumer
+    /// must inspect those sets to tell "node unreachable" from "node sees a
+    /// different cluster," rather than reading a falsely-confident consensus
+    /// computed over a partial subset.
     pub fn partition_view(&mut self, timeout: Duration) -> Result<PartitionView, FleetError> {
         let result = self.nodes_connected_view(timeout);
 
+        // `NoPeers` means no peer was dispatched: successes and failures are
+        // both empty (every peer was skipped, or the pool was empty). Skipped
+        // peers do not count as "in scope" for the survey -- they were never
+        // in `Up` state -- so they alone do not avert `NoPeers`.
         if result.successes.is_empty() && result.failures.is_empty() {
             return Err(FleetError::NoPeers);
         }
@@ -334,7 +363,11 @@ where
         let views_by_node: HashMap<NodeName, Vec<NodeName>> =
             result.successes.into_iter().collect();
 
-        Ok(PartitionView::compute(views_by_node))
+        Ok(PartitionView::compute_with_outcomes(
+            views_by_node,
+            result.failures,
+            result.skipped,
+        ))
     }
 }
 

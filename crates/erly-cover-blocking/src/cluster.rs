@@ -679,14 +679,19 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
     for (node, e) in fan.failures {
         let fleet_err = match e {
             FanOutError::Timeout => FleetError::Timeout,
-            FanOutError::PeerGone => FleetError::NodeDown { reason: None },
+            // Pool churn (peer gone before dispatch) is distinct from a
+            // dist-layer mid-call disconnect; surface it as `PeerGone`.
+            FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
             FanOutError::AdapterError { source } => FleetError::Adapter(Box::new(ArcError(source))),
             FanOutError::ClosureError(e) => FleetError::Adapter(e),
         };
         failures.push((node, fleet_err));
     }
 
-    let skipped: Vec<NodeName> = fan.skipped.into_iter().map(|(n, _)| n).collect();
+    // Carry the pool's SkipReason through verbatim: `FleetResult::skipped` is
+    // `Vec<(NodeName, SkipReason)>`, so a consumer can tell a peer still
+    // dialing in from one that has exhausted its reconnect budget.
+    let skipped = fan.skipped;
 
     FleetResult {
         successes,

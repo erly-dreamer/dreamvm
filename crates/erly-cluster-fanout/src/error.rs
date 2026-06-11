@@ -51,6 +51,19 @@ pub enum FleetError {
         /// Captured dist-layer close reason, if any.
         reason: Option<NodeDownReason>,
     },
+    /// The peer left the pool between the start-of-call `Up` snapshot and
+    /// dispatch (it was removed, or its worker exited mid-call).
+    ///
+    /// This is pool-level churn, distinct from [`FleetError::NodeDown`] (a
+    /// dist-layer disconnect detected *during* an in-flight RPC, which may
+    /// carry a `NodeDownReason`). A consumer chasing `PeerGone` by tuning
+    /// per-peer timeouts is chasing the wrong signal -- the peer was already
+    /// gone before the call was sent. Mirrors
+    /// [`erly_dist_pool_blocking::FanOutError::PeerGone`].
+    PeerGone {
+        /// The peer that had left the pool before dispatch.
+        node: erly_symbols::NodeName,
+    },
     /// The pool had zero peers in `Up` state at survey start. Distinguishes
     /// "no survey was possible" from "the survey ran and everything failed."
     NoPeers,
@@ -70,6 +83,9 @@ impl fmt::Display for FleetError {
             Self::NodeDown { reason: None } => {
                 write!(f, "node down: pending RPC id became unknown")
             }
+            Self::PeerGone { node } => {
+                write!(f, "peer {node} left the pool before dispatch")
+            }
             Self::NoPeers => write!(f, "no peers in Up state at survey start"),
         }
     }
@@ -81,7 +97,11 @@ impl std::error::Error for FleetError {
             Self::Cluster(e) => Some(e),
             Self::BadReply { reason } => Some(reason),
             Self::Adapter(e) => Some(e.as_ref()),
-            Self::BadRpc(_) | Self::Timeout | Self::NodeDown { .. } | Self::NoPeers => None,
+            Self::BadRpc(_)
+            | Self::Timeout
+            | Self::NodeDown { .. }
+            | Self::PeerGone { .. }
+            | Self::NoPeers => None,
         }
     }
 }

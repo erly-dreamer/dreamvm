@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
+use erly_dist_pool_blocking::SkipReason;
 use erly_symbols::NodeName;
+
+use crate::error::FleetError;
 
 /// Point-in-time snapshot of cluster-membership agreement.
 ///
@@ -11,6 +14,14 @@ use erly_symbols::NodeName;
 /// observer as a member of its own view, matching OTP semantics where
 /// `erlang:nodes()` lists every visible peer *except* self
 /// (erlang.erl: `nodes() -> nodes(visible)`).
+///
+/// The consensus computation runs over the peers that answered
+/// (`views_by_node`). Peers that failed to answer or were not in `Up` state
+/// are surfaced separately in `unreachable` and `skipped`, so a consumer can
+/// distinguish "node did not answer" from "node answered with a divergent
+/// view." Silently folding non-answering peers into the consensus would
+/// compute agreement over a partial subset and hide a partitioned fleet
+/// behind a confident-looking `consensus_set`.
 #[derive(Debug)]
 pub struct PartitionView {
     /// Every peer's `nodes()` view, keyed by the observing node. Stored
@@ -29,6 +40,19 @@ pub struct PartitionView {
     /// self-pairs ever appear. Sorted by `(missing_node, observer)` for
     /// stable output.
     pub disagreement: Vec<(NodeName, NodeName)>,
+    /// Peers that were in `Up` state at survey start but failed to answer
+    /// the `nodes(connected)` query (timeout, adapter error, mid-call
+    /// disconnect, ...). These contribute *nothing* to `consensus_set` or
+    /// `disagreement`; a consumer inspects this set to tell "node
+    /// unreachable" from "node sees a different cluster." Empty when the
+    /// view is built via [`PartitionView::compute`] from constructed input.
+    pub unreachable: Vec<(NodeName, FleetError)>,
+    /// Peers named in the pool but not in `Up` state when the survey
+    /// started; the query was never dispatched to them. The carried
+    /// `SkipReason` distinguishes `Connecting` / `Reconnecting` / `Failed`
+    /// / `Removed`. Empty when the view is built via
+    /// [`PartitionView::compute`] from constructed input.
+    pub skipped: Vec<(NodeName, SkipReason)>,
 }
 
 impl PartitionView {
@@ -48,12 +72,37 @@ impl PartitionView {
     /// cluster, the `nodes()` list just omits self. Returns an empty
     /// `PartitionView` (no consensus, no disagreement) when `views_by_node`
     /// is empty.
+    ///
+    /// `unreachable` and `skipped` are left empty: this constructor takes
+    /// only the answering peers' views. [`FleetSession::partition_view`]
+    /// uses [`PartitionView::compute_with_outcomes`] to carry the failed
+    /// and skipped peers alongside the consensus.
     pub fn compute(views_by_node: HashMap<NodeName, Vec<NodeName>>) -> Self {
+        Self::compute_with_outcomes(views_by_node, Vec::new(), Vec::new())
+    }
+
+    /// Compute a `PartitionView` from the answering peers' views plus the
+    /// peers that failed to answer (`unreachable`) and the peers that were
+    /// not dispatched to (`skipped`).
+    ///
+    /// `views_by_node` drives the consensus / disagreement computation
+    /// exactly as in [`PartitionView::compute`]; `unreachable` and `skipped`
+    /// are carried verbatim so a consumer can tell a non-answering peer from
+    /// a divergent one. A partition diagnostic that ignored the
+    /// non-answering peers would compute a falsely-confident consensus over a
+    /// partial subset.
+    pub fn compute_with_outcomes(
+        views_by_node: HashMap<NodeName, Vec<NodeName>>,
+        unreachable: Vec<(NodeName, FleetError)>,
+        skipped: Vec<(NodeName, SkipReason)>,
+    ) -> Self {
         if views_by_node.is_empty() {
             return Self {
                 views_by_node,
                 consensus_set: BTreeSet::new(),
                 disagreement: Vec::new(),
+                unreachable,
+                skipped,
             };
         }
 
@@ -102,6 +151,8 @@ impl PartitionView {
             views_by_node,
             consensus_set,
             disagreement,
+            unreachable,
+            skipped,
         }
     }
 }

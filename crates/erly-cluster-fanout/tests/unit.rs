@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use erly_cluster::{ClusterError, ReplyParseError, TermDescription};
-use erly_cluster_fanout::{FleetError, FleetResult, HealthFingerprint, PartitionView};
+use erly_cluster_fanout::{
+    FleetError, FleetResult, HealthFingerprint, NodeDownReason, PartitionView, SkipReason,
+};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName};
 
@@ -36,7 +38,13 @@ fn make_fleet_result<T>(
     FleetResult {
         successes: successes.into_iter().map(|(n, v)| (node(n), v)).collect(),
         failures: failures.into_iter().map(|(n, e)| (node(n), e)).collect(),
-        skipped: skipped.into_iter().map(node).collect(),
+        // The skip reason is part of the public surface; this helper pins a
+        // representative variant (`Removed`) so callers that only care about
+        // bookkeeping stay terse.
+        skipped: skipped
+            .into_iter()
+            .map(|n| (node(n), SkipReason::Removed))
+            .collect(),
     }
 }
 
@@ -170,10 +178,46 @@ fn fleet_error_node_down_display() {
 }
 
 #[test]
+fn fleet_error_peer_gone_display() {
+    let e = FleetError::PeerGone {
+        node: node("gone@127.0.0.1"),
+    };
+    let s = e.to_string();
+    assert!(s.contains("left the pool"), "got: {s}");
+    assert!(s.contains("gone@127.0.0.1"), "got: {s}");
+}
+
+#[test]
 fn fleet_error_no_peers_display() {
     let e = FleetError::NoPeers;
     let s = e.to_string();
     assert!(s.contains("no peers"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_peer_gone_is_distinct_from_node_down() {
+    // Pool-level churn (`PeerGone`: peer left the pool before dispatch) is a
+    // different failure kind from a dist-layer mid-call disconnect
+    // (`NodeDown`, which may carry a `NodeDownReason`). Before this fix,
+    // `FanOutError::PeerGone` was collapsed into `NodeDown { reason: None }`,
+    // erasing the distinction. A consumer must be able to tell them apart:
+    // chasing `PeerGone` with per-peer-timeout tuning is the wrong signal.
+    let peer_gone = FleetError::PeerGone {
+        node: node("churned@127.0.0.1"),
+    };
+    let node_down = FleetError::NodeDown {
+        reason: Some(NodeDownReason::ConnectionClosed),
+    };
+
+    assert!(
+        matches!(peer_gone, FleetError::PeerGone { .. }),
+        "peer churn must surface as PeerGone, not NodeDown"
+    );
+    assert!(
+        !matches!(peer_gone, FleetError::NodeDown { .. }),
+        "PeerGone must not be confusable with NodeDown"
+    );
+    assert!(matches!(node_down, FleetError::NodeDown { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -482,4 +526,62 @@ fn partition_view_empty() {
     assert!(pv.consensus_set.is_empty());
     assert!(pv.disagreement.is_empty());
     assert!(pv.views_by_node.is_empty());
+    // `compute` (constructed-input path) carries no unreachable / skipped.
+    assert!(pv.unreachable.is_empty());
+    assert!(pv.skipped.is_empty());
+}
+
+#[test]
+fn partition_view_compute_carries_no_outcomes() {
+    // `PartitionView::compute` is the constructed-input constructor: it knows
+    // only the answering peers' views, so `unreachable` and `skipped` are
+    // empty. The live `partition_view` path uses `compute_with_outcomes`.
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1"]),
+        ("n2@127.0.0.1", vec!["n1@127.0.0.1"]),
+    ]);
+    assert!(pv.unreachable.is_empty());
+    assert!(pv.skipped.is_empty());
+}
+
+#[test]
+fn partition_view_with_outcomes_preserves_unreachable_and_skipped() {
+    // The consensus computation runs over the answering peers; the peers that
+    // failed to answer (`unreachable`) and were not dispatched to (`skipped`)
+    // are carried verbatim, NOT folded into the consensus. This is the F-0001
+    // / F-0002 guarantee: a consumer can tell "node did not answer" from
+    // "node sees a different cluster." Reverting to `compute(views_only)`
+    // would drop both sets and present a falsely-confident consensus.
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let unreachable_node = node("n3@127.0.0.1");
+    let skipped_node = node("n4@127.0.0.1");
+
+    let mut views: HashMap<NodeName, Vec<NodeName>> = HashMap::new();
+    views.insert(n1.clone(), vec![n2.clone()]);
+    views.insert(n2.clone(), vec![n1.clone()]);
+
+    let pv = PartitionView::compute_with_outcomes(
+        views,
+        vec![(unreachable_node.clone(), FleetError::Timeout)],
+        vec![(skipped_node.clone(), SkipReason::Removed)],
+    );
+
+    // Consensus is over the two answering peers only.
+    let expected: std::collections::BTreeSet<NodeName> =
+        [n1.clone(), n2.clone()].into_iter().collect();
+    assert_eq!(pv.consensus_set, expected);
+
+    // The non-answering peer is surfaced, not silently dropped.
+    assert_eq!(pv.unreachable.len(), 1);
+    assert_eq!(pv.unreachable[0].0, unreachable_node);
+    assert!(matches!(pv.unreachable[0].1, FleetError::Timeout));
+    // n3 (unreachable) never reached the consensus computation.
+    assert!(!pv.consensus_set.contains(&unreachable_node));
+
+    // The skipped peer is surfaced with its reason preserved.
+    assert_eq!(pv.skipped.len(), 1);
+    assert_eq!(pv.skipped[0].0, skipped_node);
+    assert!(matches!(pv.skipped[0].1, SkipReason::Removed));
+    assert!(!pv.consensus_set.contains(&skipped_node));
 }
