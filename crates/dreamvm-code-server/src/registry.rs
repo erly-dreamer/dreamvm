@@ -1219,7 +1219,7 @@ mod tests {
     // OTP strips the `on_load` key from the Attr chunk and encodes an `on_load`
     // instruction in the Code chunk (`beam_asm.erl:101-122`). Detection must
     // therefore read the Code chunk, not the attributes. These tests use real
-    // `.beam` bytes produced by the pinned OTP `erlc` (28.3); a constructed
+    // `.beam` bytes produced by the pinned OTP `erlc` (29.0.1); a constructed
     // Attr term would never reproduce what `erlc` actually emits and would let
     // the Attr-scan bug pass undetected.
     // -----------------------------------------------------------------------

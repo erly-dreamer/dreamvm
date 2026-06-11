@@ -5,7 +5,7 @@
 //! `erl` does -- NOT from a committed `include_bytes!` fixture.
 //!
 //! The reference toolchain is the `mise`-pinned OTP (`mise.toml`: erlang
-//! 28.3). The OTP install lays apps out as `<root>/lib/<app>-<vsn>/ebin`,
+//! 29.0.1). The OTP install lays apps out as `<root>/lib/<app>-<vsn>/ebin`,
 //! which is exactly the `ERL_LIBS` structure (`<lib>/<app>/ebin`), so the
 //! same `CodePathSources::erl_libs` expansion that a release uses also
 //! discovers the stdlib here.
@@ -31,7 +31,7 @@ use erly_symbols::Atom;
 ///
 /// Returns `None` if the install is absent so tests can skip cleanly.
 fn otp_lib_dir() -> Option<PathBuf> {
-    // The mise install path is stable for a pinned version (mise.toml: 28.3).
+    // The mise install path is stable for a pinned version (mise.toml: 29.0.1).
     // Resolve `$HOME` rather than hardcoding the user.
     let home = std::env::var_os("HOME")?;
     let lib = Path::new(&home)

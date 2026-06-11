@@ -9,9 +9,10 @@ Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   cluster-reload rollback); v0.5 boot-substrate Phase 2 (scaffolding LANDED --
   `BootContext` trait/seam stays here; the live `.boot` executor (a `BootContext`
   impl that drives `Scheduler::ensure_module_loaded` / `Scheduler::spawn` /
-  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor` behind the
-  `otp-interp-boot` Cargo feature; the runtime selector is `dream.toml [boot]
-  controller = "otp" | "rust"` -- ADR 0011)
+  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor`. ADR 0012 sunset
+  the Rust-AC: the OTP `.boot` path is now the only path -- the `otp-interp-boot`
+  Cargo feature gate and the `dream.toml [boot] controller = "otp" | "rust"`
+  selector are removed.)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -66,7 +67,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   interpreter (`BootContext`), no longer a hand-rolled ETF parser. The invented
   `Stop` variant (no `eval_script/2` clause in OTP) was dropped in the
   migration.
-- **Boot-script *executor* (the OTP application-controller path, ADR 0011;
+- **Boot-script *executor* (the OTP application-controller path, ADR 0012;
   scaffolding LANDED at v0.5 Phase 2 -- the `BootContext` trait/seam ships
   here, the live impl ships in `dreamvm-sched::boot_executor`).** Beyond
   seeding the initial module set, the executor
@@ -78,20 +79,20 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `application_controller`. Once those are the real OTP modules running in the
   interpreter, `ensure_all_started(:kernel)` through
   `application:start(:phoenix)` are ordinary interpreted calls -- DREAM hosts the
-  BEAM, it does not reimplement the controller. This is the **OTP path** of the
-  dual application-controller (ADR 0011) and the v0.5 headline boot driver. The
-  parser stays `erly-boot-script`; the *executor* (the side-effecting walk that
-  loads + spawns + applies) is owned here.
-- **Dual-AC runtime selector (ADR 0011; scaffolding LANDED at v0.5 Phase 2).** The OTP-interp
-  boot path (this executor's load+spawn+apply of `init` /
-  `application_controller`) is behind a **Cargo feature gate**; the pure-Rust
-  single-binary build excludes it. When both controllers are compiled in, the
-  active path is chosen at boot from `dream.toml` `[boot] controller = "otp"`
-  (default) `| "rust"`, threaded from `dreamvm-config` / `dreamvm-cli` into the
-  scheduler. `"otp"` runs this executor; `"rust"` selects `dreamvm-application`'s
-  native controller and does not execute the OTP `.boot` apply directives. The
-  selector is a boot-time decision (the controller identity is fixed for the life
-  of the node), not a per-application toggle.
+  BEAM, it does not reimplement the controller. This is the v0.5 headline boot
+  driver (ADR 0012 made the OTP path canonical). The parser stays
+  `erly-boot-script`; this crate owns the parsed boot-script projection and the
+  `BootContext` seam. The *side-effecting executor* (the walk that loads + spawns
+  + applies) lives in `dreamvm-sched::boot_executor` -- it needs
+  `Scheduler::ensure_module_loaded` / `spawn` / `run_one`, which are above this
+  layer-7 crate.
+- **Boot path is canonical (ADR 0012).** ADR 0012 sunset the Rust-AC. There is
+  no longer a runtime controller selector: the OTP `.boot` executor's
+  load+spawn+apply of `init` / `application_controller` is the only path. The
+  `otp-interp-boot` Cargo feature gate and the `dream.toml [boot] controller =
+  "otp" | "rust"` knob are both removed from `main`. The live boot config carries
+  only `start_apps` and `boot_mode` (`dreamvm-config::vm_config`). The Rust-AC
+  shape is preserved on the `rust-ac` branch; a revival needs a fresh ADR.
 - **Runtime code search path** (`code_path.rs`, v0.5 D1 + v0.6 cs-1, ADR 0010):
   a real on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
   `which(module)` returns the first `<dir>/<module>.beam` that exists
@@ -178,7 +179,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] `on_load` hook detection and on_load failure/rollback semantics documented.
 - [x] Boot-script interpreter: parse + interpret all instruction types.
 - [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
-- [x] Differential oracle (16 entries in code_server_oracle.toml).
+- [x] Differential oracle (16 entries in code_server_oracle.toml, OTP 29.0.1).
 - [x] `gen-code-server-oracle` xtask wired in.
 - [x] 65 lib unit tests + 2 oracle tests, all green (G3 adds 7 async_loader
   tests; D3 adds 6 `can_load` / `rollback_to_old` tests).
@@ -290,17 +291,20 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 ## Test strategy
 
 - **Differential oracle**: 16 entries in `tests/oracles/code_server_oracle.toml`
-  against OTP 29.0.1, verified green by `cargo xtask gen-code-server-oracle`
-  (4 spot-checks: `code:ensure_loaded/1`, `code:soft_purge/1` on absent module,
-  boot ETF round-trip, `code:is_loaded/1`). Coverage: two-version model (fresh
-  load, upgrade, not-purged), all boot-script instruction types (preLoaded,
-  primLoad, progress, kernelProcess, apply, path, kernel_load_completed, stop,
-  empty script), `on_load` attribute detection, soft purge, hard purge.
-- **Oracle gap (v0.3 scope boundary)**: `code:load_file/1`, `code:load_binary/3`,
-  `code:purge/1`, `code:which/1`, `code:module_info/1-2` have no oracle entries
-  because these BIFs are not yet wired to the interpreter (engineering reason:
-  BIF dispatch requires the interpreter's BifTable surface; deferred to G1 when
-  the OTP behaviour acceptance chunk drives the requirement).
+  against OTP 29.0.1 (the `mise.toml`-pinned toolchain), verified green by
+  `cargo xtask gen-code-server-oracle` (4 spot-checks: `code:ensure_loaded/1`,
+  `code:soft_purge/1` on absent module, boot ETF round-trip, `code:is_loaded/1`).
+  Coverage: two-version model (fresh load, upgrade, not-purged), the boot-script
+  instruction types (preLoaded, primLoad, progress, kernelProcess, apply, path,
+  kernel_load_completed, empty script), `on_load` attribute detection, soft
+  purge, hard purge.
+- **Oracle gap**: `code:load_file/1`, `code:load_binary/3`, `code:purge/1`,
+  `code:which/1`, `code:module_info/1-2` have no oracle entries. These BIFs ARE
+  now wired to the interpreter (`dispatch_code_bif`, v0.5 D1b + v0.6); the
+  remaining gap is oracle coverage, not wiring. The two-version-model entries the
+  oracle does carry are DREAM-internal (the `gen-code-server-oracle` xtask spot-
+  checks the OTP-observable subset live); extending the row set to these dispatch
+  BIFs is a coverage follow-on, not a scope boundary.
 - **Constructed-input tests**: double-load, purge-before-load, on_load-failure.
 - **Real fixtures**: Phoenix module loading sequence via `.beam` files.
 - **Async loader tests** (G3): `load_beam_file_returns_correct_module_name`,

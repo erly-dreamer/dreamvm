@@ -6,7 +6,8 @@
 //!
 //! # Oracle curation policy
 //!
-//! The oracle file is curated by the maintainer and verified against OTP 28.3.
+//! The oracle file is curated by the maintainer and verified against OTP 29.0.1
+//! (the `mise.toml`-pinned toolchain).
 //! Per ADR 0008, this command spot-checks committed expectations; it does not
 //! regenerate from scratch. Use `cargo xtask gen-code-server-oracle` to
 //! re-verify the oracle against the pinned OTP toolchain.

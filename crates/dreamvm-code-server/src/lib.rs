@@ -38,10 +38,16 @@
 //!
 //! ## on_load hook
 //!
-//! When a module exports an `on_load` function and has an `on_load`
-//! attribute, DREAM spawns a process to run the function before the
-//! module becomes callable. If the hook returns `ok`, the module is
-//! registered; otherwise the load is aborted.
+//! This crate *detects* the `on_load` function in a loaded module
+//! ([`registry::CodeServer::on_load_function`]) and finalizes the
+//! commit-or-rollback decision after the hook runs
+//! ([`purger::PurgerState::finish_after_on_load`]). The hook is staged before
+//! the module becomes callable; if it returns `ok` the new generation is kept,
+//! otherwise the previous generation is restored (or the module is left
+//! `undef` on a fresh load). The side-effecting *execution* of the hook
+//! (spawning the process that calls the `on_load` function and awaiting its
+//! result) lives in the scheduler run loop (`dreamvm-sched`), which drives the
+//! detection + finalization seam this crate exposes.
 //!
 //! OTP source: `code_server.erl:1351` -- `schedule_on_load/4`.
 //!
@@ -58,7 +64,12 @@
 //!
 //! Layer 7. Depends on layer 6 crates (`dreamvm-loader`, `dreamvm-ir`,
 //! `dreamvm-process`, `dreamvm-persistent-term`) and layer 4/5 crates
-//! (`dreamvm-term`, `dreamvm-error`). Per ADR 0001 and ADR 0002: no async.
+//! (`dreamvm-term`, `dreamvm-error`). The sync core (registry, two-version
+//! tracking, purge) carries no async. The one async seam is
+//! [`async_loader::load_beam_file`], which wraps the file read in `tokio::fs`
+//! so the scheduler hot path is not blocked during hot-reload I/O; ADR 0002's
+//! sans-io discipline binds the foundation layers (4-6), not this layer-7
+//! crate.
 //!
 //! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
 
