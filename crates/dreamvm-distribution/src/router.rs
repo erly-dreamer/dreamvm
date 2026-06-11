@@ -1259,21 +1259,27 @@ pub fn apply_events_to_table(
             // Resolve the name; deliver Signal::Monitor or a noproc reply.
             // Mirrors OTP dist.c:2375-2412.
             DistEvent::MonitorPName { name, ref_, by } => {
+                // The wire reply is `{DOP_MONITOR_P_EXIT, Watched, Watcher, Ref,
+                // Reason}` (`dist.c:1494-1516`). For a name-target monitor the
+                // `Watched` slot (our `from`) is the *name atom* the remote
+                // monitored, so the receiver can deliver the immediate `DOWN`
+                // as `{Name, Node}` (OTP `dist.c:2367-2408`). Build the atom
+                // once and reuse it across the noproc-reply sites.
+                let watched_name = MonitorTarget::Name(
+                    erly_symbols::Atom::from_utf8(name.as_bytes())
+                        .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"undefined").unwrap()),
+                );
+                let noproc_reply = || DistMessage::MonitorPExit {
+                    from: watched_name.clone(),
+                    to: by.clone().into_inner(),
+                    ref_: ref_.clone().into_inner(),
+                    reason: erly_etf::Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+                    ),
+                };
                 let Some(name_idx) = atom_table.by_name(&name) else {
                     // Name never interned: cannot be registered; noproc.
-                    let noproc = erly_etf::Term::Atom(
-                        erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
-                    );
-                    outcome.replies.push(DistMessage::MonitorPExit {
-                        // `from` = the watched (here: the unresolved name as
-                        // a synthesised pid-shaped term is not meaningful, so
-                        // OTP uses the atom; we mirror that by making `from`
-                        // the watcher pid -- erly accepts a Pid-typed `from`).
-                        from: MonitorTarget::Pid(by.clone().into_inner()),
-                        to: by.clone().into_inner(),
-                        ref_: ref_.clone().into_inner(),
-                        reason: noproc,
-                    });
+                    outcome.replies.push(noproc_reply());
                     outcome.delivered += 1;
                     continue;
                 };
@@ -1289,31 +1295,13 @@ pub fn apply_events_to_table(
                             outcome.delivered += 1;
                         } else {
                             // Name resolved but process already gone: noproc.
-                            let noproc = erly_etf::Term::Atom(
-                                erly_symbols::Atom::from_utf8(b"noproc")
-                                    .expect("noproc is a valid atom"),
-                            );
-                            outcome.replies.push(DistMessage::MonitorPExit {
-                                from: MonitorTarget::Pid(by.clone().into_inner()),
-                                to: by.clone().into_inner(),
-                                ref_: ref_.into_inner(),
-                                reason: noproc,
-                            });
+                            outcome.replies.push(noproc_reply());
                             outcome.delivered += 1;
                         }
                     }
                     // Name resolves to a port or is unregistered: noproc.
                     _ => {
-                        let noproc = erly_etf::Term::Atom(
-                            erly_symbols::Atom::from_utf8(b"noproc")
-                                .expect("noproc is a valid atom"),
-                        );
-                        outcome.replies.push(DistMessage::MonitorPExit {
-                            from: MonitorTarget::Pid(by.clone().into_inner()),
-                            to: by.clone().into_inner(),
-                            ref_: ref_.into_inner(),
-                            reason: noproc,
-                        });
+                        outcome.replies.push(noproc_reply());
                         outcome.delivered += 1;
                     }
                 }
@@ -2154,13 +2142,19 @@ pub fn route_message(
                 MonitorTarget::Name(name) => {
                     // OTP `dist.c:2375-2378`: resolve via `erts_whereis_name_to_id`.
                     // If undefined or a port, reply noproc immediately.
+                    //
+                    // The wire reply is `{DOP_MONITOR_P_EXIT, Watched, Watcher,
+                    // Ref, Reason}` (`dist.c:1494-1516`). For a name-target
+                    // monitor `Watched` is the *name atom* the remote watched,
+                    // not the watcher pid -- the receiver delivers the immediate
+                    // `DOWN` as `{Name, Node}`. Carry the name atom in `from`.
                     let noproc_reply = || {
                         let noproc = erly_etf::Term::Atom(
                             erly_symbols::Atom::from_utf8(b"noproc")
                                 .expect("noproc is a valid atom"),
                         );
                         Box::new(DistMessage::MonitorPExit {
-                            from: MonitorTarget::Pid(from.clone()),
+                            from: MonitorTarget::Name(name.clone()),
                             to: from.clone(),
                             ref_: ref_.clone(),
                             reason: noproc,
@@ -3377,28 +3371,55 @@ mod tests {
         }
     }
 
-    /// MONITOR_P with an unregistered name target replies noproc immediately.
+    /// MONITOR_P with an unregistered name target replies noproc immediately,
+    /// and the reply's `from` (watched) slot must be the *name atom* -- not the
+    /// watcher pid. OTP delivers the immediate `DOWN` as `{Name, Node}`, so the
+    /// wire `Watched` field must carry the monitored name.
     ///
-    /// OTP `dist.c:2375-2378`: `erts_whereis_name_to_id` returns `am_undefined`
-    /// when the name is not registered; the handler replies `noproc`.
+    /// OTP `dist.c:2375-2408`: `erts_whereis_name_to_id` returns `am_undefined`
+    /// when the name is not registered; the handler replies `noproc` via
+    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` where
+    /// `watched` is the atom name. Wire shape `dist.c:1494-1516`:
+    /// `{DOP_MONITOR_P_EXIT, Watched, Watcher, Ref, Reason}`.
     #[test]
-    fn monitor_p_unregistered_name_replies_noproc() {
+    fn monitor_p_unregistered_name_replies_noproc_with_name_as_watched() {
         let at = atom_table();
         let mut table = process_table(&at);
         let watcher = make_erl_pid("watcher@host");
         let ref_ = make_erl_ref(56);
+        let name = ErlAtom::from_utf8(b"some_name").unwrap();
 
         let msg = Box::new(DistMessage::MonitorP {
-            from: watcher,
-            to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
-            ref_,
+            from: watcher.clone(),
+            to: MonitorTarget::Name(name.clone()),
+            ref_: ref_.clone(),
         });
 
         let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::ReplyOnly { .. }),
-            "MONITOR_P to an unregistered name must reply noproc; got {outcome:?}"
-        );
+        match outcome {
+            RouteOutcome::ReplyOnly { reply } => match *reply {
+                DistMessage::MonitorPExit {
+                    from,
+                    to,
+                    ref_: r,
+                    reason,
+                } => {
+                    assert_eq!(
+                        from,
+                        MonitorTarget::Name(name),
+                        "noproc reply `from` must be the watched name atom, not the watcher pid"
+                    );
+                    assert_eq!(to, watcher, "noproc reply `to` must be the remote watcher");
+                    assert_eq!(r, ref_, "noproc reply must echo the monitor ref");
+                    assert!(
+                        matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
+                        "reason must be the atom noproc"
+                    );
+                }
+                other => panic!("expected MonitorPExit reply; got {other:?}"),
+            },
+            other => panic!("expected ReplyOnly with a noproc MONITOR_P_EXIT; got {other:?}"),
+        }
     }
 
     /// MONITOR_P with a registered name target pushes Signal::Monitor.
@@ -3954,6 +3975,43 @@ mod tests {
             outcome.delivered, 1,
             "noproc reply IS the observable effect; counts toward delivered"
         );
+    }
+
+    /// `MonitorPName` against an unregistered name synthesises a `noproc` reply
+    /// whose `from` (watched) slot is the *name atom* -- not the watcher pid.
+    /// The receiving node delivers the immediate `DOWN` as `{Name, Node}`, so
+    /// the wire `Watched` field must carry the monitored name.
+    ///
+    /// OTP `dist.c:2367-2408` + wire shape `dist.c:1494-1516`.
+    #[test]
+    fn apply_monitor_p_name_noproc_reply_uses_name_as_watched() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watcher = make_erl_pid("remote@host");
+        let ref_ = make_erl_ref(123);
+
+        let event = DistEvent::MonitorPName {
+            name: "absent_name".to_string(),
+            ref_: DreamRef::new(ref_),
+            by: DreamPid::new(watcher.clone()),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert_eq!(outcome.replies.len(), 1, "expected one noproc reply");
+        match &outcome.replies[0] {
+            DistMessage::MonitorPExit { from, to, .. } => {
+                assert_eq!(
+                    *from,
+                    MonitorTarget::Name(ErlAtom::from_utf8(b"absent_name").unwrap()),
+                    "noproc reply `from` must be the watched name atom"
+                );
+                assert_eq!(*to, watcher, "noproc reply `to` must be the remote watcher");
+            }
+            other => panic!("expected MONITOR_P_EXIT; got {other:?}"),
+        }
     }
 
     /// `DemonitorP` against a live local pid removes the monitor AND counts as
