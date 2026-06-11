@@ -96,9 +96,40 @@ built from these with the ring crypto backend and `with_no_client_auth`
 - Public key cryptography. Lives in `dreamvm-bif-crypto` (A2).
 - DTLS. Not required for HTTP/HTTPS transport.
 
+## Performance budget
+
+- **Per-BIF call overhead**: O(1) dispatch via the hand-rolled `BifTable`
+  (mirrors `dreamvm-bif-inet`); MFA lookup is a `HashMap` hit at VM startup,
+  then a function-pointer call per invocation.
+- **Reduction costs are fixed baselines, not proportional to payload size.**
+  Each BIF charges a flat cost sized to its class: pure term reads
+  (`sockname`, `peername`, `peercert`, `connection_information`, `getstat`,
+  `controlling_process`) ~3; option/cipher list work (`setopts`, `getopts`,
+  `cipher_suites`) ~5-10; `send`/`recv` ~20-25; the wait-for-peer
+  handshake BIFs (`listen`, `transport_accept`, `accept`, `connect`) ~50-100.
+  The wait-for-peer BIFs trap and resume, so their real wall time is dominated
+  by the TLS handshake on a tokio worker rather than by the reduction charge;
+  making `send`/`recv` proportional to byte count is deferred to a perf-bar
+  measurement. The `#[bif]` annotation and the `BIF_REGISTRY` constant for each
+  BIF are kept in lockstep (the inventory-collected annotation is what the
+  merged runtime table actually charges).
+- **TLS crypto** delegates to `rustls` + the `ring` provider, which carry their
+  own optimised implementations; DREAM adds only term marshalling and the
+  resource-table bookkeeping around them.
+- **Kernel socket options** (`setsockopt`/`getsockopt` for `nodelay`,
+  `keepalive`, `recbuf`, `sndbuf`) operate on a dup fd captured at socket
+  construction -- a single syscall per option, no rustls round-trip.
+- **Benchmarks**: no ssl-specific criterion harness yet; the residual is a
+  perf-bar item shared with the rest of the I/O-bearing BIF surface.
+
 ## Test strategy
 
-Integration tests exercise the full server-side TLS path:
+Integration tests exercise the full server-side TLS path. The list below is
+the illustrative v0.4 core; the live `src/tls.rs` test module has since grown
+to ~70 cases covering the v0.5 / v0.6 surface (client `connect` + mTLS
+rejection, `cipher_suites`, `connection_information`, `getstat`, `sni_hosts`,
+active-mode delivery, `controlling_process` owner re-target, the signed
+`active`-range contract, ...):
 
 - `listen_without_certfile_returns_einval` -- missing opts return `{error, einval}`.
 - `listen_on_port_zero_returns_resource` -- cert/key loaded; listener bound.
@@ -127,12 +158,21 @@ deterministic, handshake-free surface:
 - `ssl:setopts/2` / `ssl:getopts/2` with a non-`#sslsocket{}` socket
   argument -> `error:function_clause` (no matching clause in OTP).
 
-What the oracle deliberately does NOT cover, and why:
+A second committed oracle, `tests/tls_handshake_oracle.rs` +
+`tests/oracles/tls_handshake_oracle.toml`, covers the handshake *outcome*
+surface against OTP-observable cases: `verify_none`, `verify_peer` with a
+trusted / untrusted CA, TLS 1.2-only and TLS 1.3-only version constraints,
+ALPN negotiation, and peer-cert presence. Each entry drives DREAM's real
+rustls handshake and asserts the success/failure classification and
+negotiated parameters match OTP's documented behaviour.
 
-- **The TLS handshake itself** (`transport_accept/1`, `handshake/1,2`,
-  `accept/1,2` success paths). The handshake is non-deterministic against
-  OTP (live network + crypto state); it is exercised by the round-trip
-  integration test in `src/tls.rs` with a real client instead.
+What neither oracle covers, and why:
+
+- **The raw handshake byte exchange** (`transport_accept/1`, `handshake/1,2`,
+  `accept/1,2` success paths at the wire level). The on-the-wire handshake is
+  non-deterministic against OTP (live network + crypto state); the
+  *outcome* is pinned by `tls_handshake_oracle`, and the full round-trip is
+  exercised by the integration test in `src/tls.rs` with a real client.
 - **`setopts/2` / `getopts/2` error shapes that require a live socket**
   (`{options, {not_a_proplist, _}}`, `{options, {socket_options, ...}}`).
   These need a constructed `Repr::Resource` socket handle that is not
@@ -145,26 +185,43 @@ What the oracle deliberately does NOT cover, and why:
 ## Runtime stance
 
 I/O-bearing. TLS is inherently async. Per ADR 0002, the BIF surface is
-sans-io but the backing handshake uses async I/O via the inet layer.
-Blocking stance at v0.4 (`Handle::block_on`); trap-resume landed at v0.5 K1
-(wait-for-peer BIFs park + resume; non-waiting BIFs stay synchronous).
+sans-io but the backing handshake uses async I/O via the inet layer. The
+v0.4 `Handle::block_on` stance was replaced at v0.5 K1 by trap-resume:
+wait-for-peer BIFs (`listen`/`transport_accept`/`accept`/`recv`/`send`/
+`connect`) park + resume via `dreamvm_bif_inet::trap_io`; non-waiting BIFs
+stay synchronous and use `std`/`socket2` types directly for their sync
+syscalls rather than blocking on a tokio future.
 
 ## Dependencies
 
 - `dreamvm-term` (workspace). `Term`, `Repr`.
-- `dreamvm-error` (workspace). `Exception`.
-- `dreamvm-bif-traits` (workspace). `#[bif]` macro surface.
-- `dreamvm-resources` (workspace). `Resource<T>`, `ResourceRef`.
+- `dreamvm-error` (workspace). `Exception`, `BifReturn`, `BifFn`.
+- `dreamvm-bif-traits` (workspace). BIF surface helpers.
+- `dreamvm-bif-macro` (workspace). The `#[bif]` macro.
+- `dreamvm-bif-inet` (layer 6). The shared `trap_io` wait-for-peer helper.
+- `dreamvm-process` (layer 6). `ProcessTable` for the `controlling_process/2`
+  mailbox-flush path (`PROCESS_BIF_REGISTRY`).
+- `dreamvm-mailbox` (layer 5). `RecvResult` for the mailbox flush.
+- `dreamvm-resources` (workspace). `Resource<T>`, `ResourceRef`,
+  `socket_delivery` active-mode registry.
 - `erly-symbols` (workspace). `Atom`.
+- `inventory` (workspace). Collects the `#[bif]`-submitted registrations.
+- `tracing` (workspace). Structured warnings (e.g. unimplemented OCSP stapling).
 - `tokio` (workspace). Async runtime and net primitives.
 - `rustls` (workspace). TLS 1.2 + 1.3 with ring backend.
 - `tokio-rustls` (workspace). Async TLS I/O via tokio.
 - `rustls-pemfile` (workspace). PEM cert + key parsing.
+- `socket2` (workspace). `setsockopt`/`getsockopt` on a dup fd.
 - `rcgen` (dev-dep). Self-signed cert generation for tests.
 
 ## Definition of done (v0.4 C2) -- all complete
 
-- `:ssl` BIF list implemented (14 BIFs across 11 functions).
+This DoD is the v0.4 C2 milestone only; the v0.5 / v0.6 sections below append
+the post-v0.4 surface (the live `BIF_REGISTRY` now carries 26 MFAs across 19
+function names -- see the *Scope* section here plus the *v0.5* / *v0.6*
+sections).
+
+- `:ssl` BIF list implemented (14 v0.4 BIFs across 11 function names).
 - Integration tests exercising TLS listen/accept/send/recv/close.
 - Certificate loading via `{certfile, Path}` + `{keyfile, Path}` opts.
 - `ssl:peercert/1` implemented (returns `{error, no_peercert}` when
@@ -419,8 +476,15 @@ Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 
 - **Mutual TLS (client certificate verification, server side).** The server
   stance is `with_no_client_auth()`. Full mTLS (`{verify, verify_peer}` on
-  the server's `ssl:listen/2`) requires wiring `rustls::ServerConfig::builder()`
-  with a `ClientCertVerifier`. Deferred; no Phoenix/Bandit consumer at v0.6.
+  the server's `ssl:listen/2`) requires building a
+  `rustls::server::WebPkiClientVerifier` from a CA root store and threading the
+  `{cacertfile, _}` / `{verify, verify_peer}` / `{fail_if_no_peer_cert, _}`
+  options through `ssl:listen/2`'s `ServerConfig` build path, which currently
+  has a single `with_no_client_auth()` arm. The peer-cert plumbing that
+  surfaces the verified chain to `ssl:peercert/1` (`TlsSessionInfo` capture)
+  already exists from the client-side verify path; the residual is the
+  server-side verifier construction and option parsing. v0.6-IN; tracked in the
+  backlog Network/TLS cluster.
 
 - **Mutual TLS (client certificate on the client side).** `ssl:connect/3,4`
   options `{certfile, Path}` + `{keyfile, Path}` for presenting a client cert
