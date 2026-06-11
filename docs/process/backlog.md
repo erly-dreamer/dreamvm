@@ -183,7 +183,22 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **Cross-node monitor `{alias, demonitor}` semantics.** Remaining:
   the cross-node *demonitor via alias ref* path, plus verifying
   `DOP_ALIAS_SEND` carries alias refs across reconnects (alias
-  delivery itself is wired both directions).
+  delivery itself is wired both directions). Concrete new evidence
+  (2026-06-12 timer-ref fix): monitor / alias / `make_ref` refs are
+  minted creation-0 via `fresh_ref()`, and the dist encode stamps the
+  EPMD creation, so any full-`ErlRef`-keyed lookup fed a
+  wire-round-tripped ref (cross-node demonitor with a bounced ref,
+  alias-table lookups for inbound alias sends) misses exactly the way
+  timer refs did. The timer fix's `normalize_timer_ref_for_lookup`
+  shape (re-mint live-creation refs to the key form; reject stale
+  incarnations per `dec_is_this_node`) is the template.
+- **Timer surface residuals** (2026-06-12 fix follow-ons): no
+  two-node acceptance test bounces a timer ref through a peer and
+  cancels (candidate when the acceptance harness next grows);
+  `TimerWheel::set_node` has no production caller (dead-ish pre-1.0
+  API; only matters if dynamic dist-up via `net_kernel:start/1` ever
+  lands, at which point DREAM's pre-dist sentinel-keyed timers would
+  epoch-split where OTP's internal refs survive `setnode`).
 
 ## Process model + signals
 
@@ -505,6 +520,22 @@ Per `docs/stewardship/scope-and-completeness.md`:
   path).
 
 ## Observability / introspection (BEAM-shaped only)
+
+- **`DREAM_LOG_FILE` residuals** (2026-06-12 landing follow-ons): no
+  `dream.toml [logging] file` rung (env-only, consistent with
+  `DREAM_LOG`; config-file parity would belong in `dreamvm-config`'s
+  precedence chain); no rotation / size cap on the file target (fine
+  for trace sessions, matters for long-lived daemon logging);
+  `dream run` never installs a tracing subscriber at all -- only the
+  daemon path calls `dreamvm_logging::init`, so run-path Rust-side
+  tracing goes nowhere regardless of target.
+- **Fixture-shape audit sweep for case-identity folding.** OTP 29
+  erlc folds `case Call of V -> V end` into a tail call and
+  known-fun invocations into direct calls; the d1c suite was proving
+  precedence on one opcode site while claiming five. Sweep other
+  fixture-based tests that use the case-identity trick to claim
+  non-tail position (erlang_runtime_bifs.rs already uses arithmetic
+  pins; the rest of the tree is unaudited).
 
 - **Dispatch-trace blind spots: process BIFs and sends.** The
   `dreamvm_interp=trace` surface logs CallExt outcomes for pure
@@ -891,12 +922,6 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **Shell-boot noise: supervisor DOWN report.** Every `dream erl`
-  boot logs `Supervisor received unexpected message: {'DOWN', Ref,
-  process, Pid, normal}` between kernel start and the Eshell banner.
-  Real OTP boots clean. Some DREAM-side monitor (likely around the
-  user_sup/user_drv handoff) leaks a DOWN to a supervisor that never
-  monitored. Cosmetic but user-visible on every REPL start.
 - **`erlang:halt/{0,1,2}` skip pending io.** The BIF bodies call
   `std::process::exit` directly
   (`dreamvm-bif-erlang/src/lifecycle.rs`), while OTP's default is
@@ -915,13 +940,6 @@ direction already settled.
   version, and decide whether `system_info(version)` should report a
   DREAM version or emulate the pinned ERTS version string for tool
   compat.
-- **d1c precedence tests no longer exercise their claimed sites.**
-  `bif_precedence_over_stub.rs`'s Apply / ApplyLast / apply3 fixtures
-  use literal module atoms (`M = d1c_stub, M:stub_fn(X)`); OTP 29
-  erlc constant-folds those into direct `call_ext`, so all eight
-  tests actually cover the two CallExt sites. Re-shape them to pass
-  the module atom as a runtime argument (the pattern
-  `erlang_runtime_bifs.rs`'s dynamic-apply tests use).
 
 - **Interp-level intercepts unreachable via dynamic apply
   (PARTIALLY RESOLVED).** The `dispatch_runtime_bif` family

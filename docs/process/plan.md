@@ -142,8 +142,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   ASCII-only "happens to work"; non-ASCII node names hit
   ArgumentError via Elixir's `IO.iodata_to_binary`. See
   `docs/process/inspect-reference-investigation.md`.
-- **Timer cross-node refs.** Currently `nonode@nohost`; cross-node
-  cancellation broken.
 - **CLI panic on user-supplied input** -- UX failure; partially
   addressed (too-long app name now returns usage error).
 
