@@ -59,14 +59,19 @@ prints the Eshell banner and `1>` prompt, and `1+1.` evaluates to `2`
 (`crates/dreamvm-cli/tests/dream_erl_smoke.rs` un-ignored and green).
 Remaining for the headline UX:
 
-1. **Zero-config `dream erl`.** Bare `dream erl` today boots without
-   OTP: no `--start kernel`, no OTP ebin paths, so the shell never
-   starts. Resolve the pinned/installed OTP lib dir (mise install,
-   `DREAM_OTP_ROOT`, or release layout) and auto-start kernel in
-   shell mode, so `dream erl` alone opens the REPL.
-2. **Real-pty smoke** -- the committed smoke drives pipes (dumb-mode
-   catch arm). Verify the raw-mode path under a pty (isatty=true,
-   edlin line editing) once 1 lands.
+1. **Zero-config `dream erl`: DONE.** Shell mode discovers an OTP
+   root (`DREAM_OTP_ROOT`, else `code:root_dir()` from the `erl` on
+   PATH with anti-recursion guards), appends `lib/*/ebin` after any
+   user-supplied paths, and defaults `--start kernel` when no boot
+   source exists. Bare `dream erl` opens the REPL; zero-config smoke
+   committed.
+2. **Real-pty smoke + erl-shim interactive default** -- the committed
+   smoke drives pipes (dumb-mode catch arm). Verify the raw-mode path
+   under a pty (isatty=true, edlin line editing). In the same arc:
+   the argv[0]=erl symlink path (`run_as_erl`) still hardcodes
+   `shell: false`; OTP's `erl` defaults to a shell unless `-noshell`
+   is passed. Flip the shim default to shell-unless-noshell once the
+   iex/elixir/mix flows are checked against it.
 3. **Phase 5 polish** -- tab completion, history (`group_history`),
    ANSI prompt; per the design doc these should mostly "just work"
    once the NIF surface is sound -- verify, do not assume.

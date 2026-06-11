@@ -1648,8 +1648,37 @@ fn configure_code_path(
         boot_paths: Vec::new(),
     };
     let path = CodePath::from_sources(&sources);
-    if !path.is_empty() {
-        let entries: Vec<PathBuf> = path.get_path().to_vec();
+    let mut entries: Vec<PathBuf> = path.get_path().to_vec();
+
+    // Interactive-shell mode boots the real OTP user_drv/group/shell
+    // stack, so kernel + stdlib must be loadable. When no configured
+    // source put an OTP tree on the path, discover one (DREAM_OTP_ROOT,
+    // else query the `erl` on PATH for code:root_dir()) so a bare
+    // `dream erl` opens a REPL without -pa plumbing. Discovered OTP
+    // ebins go AFTER user-supplied dirs, matching erl's "-pa prepends
+    // to the standard path" semantics.
+    if args.shell && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
+        match discover_otp_lib_ebins() {
+            Some((root, ebins)) => {
+                println!(
+                    "dreamvm daemon: interactive shell: using OTP libs from {}",
+                    root.display()
+                );
+                for ebin in ebins {
+                    if !entries.contains(&ebin) {
+                        entries.push(ebin);
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "dreamvm daemon: interactive shell: no OTP installation found                      (kernel is not on the code path, DREAM_OTP_ROOT is unset, and                      no working `erl` is on PATH); the shell cannot start.                      Set DREAM_OTP_ROOT to an OTP install root or pass -pa paths."
+                );
+            }
+        }
+    }
+
+    if !entries.is_empty() {
         scheduler.code_path_mut().set_path(entries);
         println!(
             "dreamvm daemon: code path = {} ebin dir(s) (on-demand loading enabled)",
@@ -1657,6 +1686,104 @@ fn configure_code_path(
         );
     }
     Ok(())
+}
+
+/// True when `path` is an ebin dir of the named OTP application, i.e.
+/// `.../<app>-<vsn>/ebin` or `.../<app>/ebin`.
+fn is_app_ebin(path: &Path, app: &str) -> bool {
+    if path.file_name() != Some(std::ffi::OsStr::new("ebin")) {
+        return false;
+    }
+    let Some(dir) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    dir == app
+        || dir
+            .strip_prefix(app)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Locate an OTP installation's `lib/*/ebin` dirs for interactive-shell
+/// mode. Returns `(root, ebins)` or `None` when no usable install is
+/// found.
+fn discover_otp_lib_ebins() -> Option<(PathBuf, Vec<PathBuf>)> {
+    let root = discover_otp_root()?;
+    let mut ebins: Vec<PathBuf> = std::fs::read_dir(root.join("lib"))
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    if ebins.is_empty() {
+        return None;
+    }
+    ebins.sort();
+    Some((root, ebins))
+}
+
+/// Resolve the OTP root: `DREAM_OTP_ROOT` if set, else ask the `erl` on
+/// PATH for `code:root_dir()`.
+///
+/// The PATH query handles every install method uniformly (system
+/// package, kerl, mise shims) without hardcoding version-manager
+/// layouts. Two guards against `erl` resolving back to DREAM itself
+/// (the OTP-shim symlink dispatch): a canonical-path comparison with
+/// the current executable, plus the `DREAMVM_OTP_DISCOVERY` env marker
+/// that makes a shim-invoked dreamvm-cli exit immediately instead of
+/// booting a daemon (see `main.rs`).
+fn discover_otp_root() -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
+        let p = PathBuf::from(root);
+        if p.is_dir() {
+            return Some(p);
+        }
+        eprintln!(
+            "dreamvm daemon: DREAM_OTP_ROOT is set but is not a directory: {}",
+            p.display()
+        );
+        return None;
+    }
+
+    let erl = which_on_path("erl")?;
+    if let (Ok(resolved), Ok(me)) = (
+        erl.canonicalize(),
+        std::env::current_exe().and_then(|p| p.canonicalize()),
+    ) && resolved == me
+    {
+        // `erl` on PATH is this very binary (OTP-shim symlink); asking
+        // it for code:root_dir() would recurse.
+        return None;
+    }
+
+    let out = std::process::Command::new(&erl)
+        .args([
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .env("DREAMVM_OTP_DISCOVERY", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    root.is_dir().then_some(root)
+}
+
+/// Minimal PATH lookup (std has no `which`): first executable named
+/// `name` in the `PATH` env var's entries.
+fn which_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Plumb the parsed `--vm-args` file + inline `-flag value` tokens into the
@@ -2480,6 +2607,13 @@ fn run_start_apps(
         if !apps.contains(a) {
             apps.push(a.clone());
         }
+    }
+    if apps.is_empty() && args.shell && !boot_script_ran {
+        // An interactive shell lives under kernel's supervision tree
+        // (user_sup -> user_drv -> group -> shell); `erl` always boots
+        // kernel via the default .boot script. With no boot source at
+        // all, synthesize the same so a bare `dream erl` gets a REPL.
+        apps.push("kernel".to_string());
     }
     if apps.is_empty() {
         return Ok(());

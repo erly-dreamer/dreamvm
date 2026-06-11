@@ -268,3 +268,60 @@ fn dream_erl_prints_dream_banner_on_boot() {
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(saw_banner, "expected DREAM banner on boot; got:\n{dump}");
 }
+
+/// Zero-config smoke: `dream erl` with NO arguments discovers an OTP
+/// installation (via the `erl` on PATH), auto-starts kernel, and gives
+/// a working REPL. This is the Phase 3 DoD from the design doc taken
+/// literally: the user types `dream erl` and gets a shell.
+///
+/// Skips when no working `erl` is on PATH (the discovery substrate has
+/// nothing to find; CI without `mise install`).
+#[test]
+fn dream_erl_zero_config_evaluates_one_plus_one() {
+    // Discovery probe mirror: skip cleanly when `erl` is absent.
+    let erl_present = std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("erl").is_file()));
+    if !erl_present {
+        eprintln!("skip: dream_erl_zero_config requires an `erl` on PATH for OTP discovery");
+        return;
+    }
+
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let args: Vec<std::ffi::OsString> = vec!["erl".into()];
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
+
+    // Discovery adds an `erl` subprocess round-trip on top of the boot;
+    // give it a little longer than the explicit-paths smoke.
+    std::thread::sleep(Duration::from_secs(8));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"1+1.\n");
+        let _ = stdin.flush();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_two = false;
+    while Instant::now() < deadline {
+        {
+            let guard = buf.lock().unwrap();
+            if guard.windows(2).any(|w| w == b"2\r" || w == b"2\n") {
+                saw_two = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    for h in drain_handles {
+        let _ = h.join();
+    }
+
+    let final_buf = buf.lock().unwrap().clone();
+    let dump = String::from_utf8_lossy(&final_buf);
+    assert!(
+        saw_two,
+        "expected `2` from a zero-config `dream erl` after `1+1.\\n`; got:\n{dump}"
+    );
+}

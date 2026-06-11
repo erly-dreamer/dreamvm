@@ -219,6 +219,18 @@ fn main() -> ExitCode {
     // This is the minimal-surgery path: the OTP-flag machinery already exists
     // in `daemon_cmd`; we just expose it at the top level when `erl`-invoked.
     if is_otp_shim_invocation() {
+        // Recursion guard for interactive-shell OTP discovery: when a
+        // shell-mode dreamvm queries the `erl` on PATH for
+        // code:root_dir() and that `erl` is a symlink back to this
+        // binary, answering would boot a daemon that runs the same
+        // query. The discovery spawn sets DREAMVM_OTP_DISCOVERY=1; bail
+        // out loudly instead of recursing.
+        if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
+            eprintln!(
+                "dreamvm: erl on PATH resolves to dreamvm itself;                  cannot use it for OTP discovery"
+            );
+            return ExitCode::FAILURE;
+        }
         // Skip argv[0]; everything else is OTP-style flags.
         let erl_flags: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl(erl_flags);

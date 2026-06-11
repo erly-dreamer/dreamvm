@@ -803,6 +803,15 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
+- **`erlang:system_info/1` is undef via dynamic apply.** In the
+  `dream erl` REPL, `erlang:system_info(otp_release).` raises
+  `** exception error: undefined in function erlang:system_info/1`
+  while `self()` and `length/1` work -- erl_eval's
+  `apply(erlang, F, As)` path does not reach BIFs implemented as
+  interp-level intercepts. Same dispatch-shadowing class as the
+  D1b-exposed #71. Sweep which erlang-module intercepts are
+  unreachable via apply/3 and route them through the export
+  registry.
 - **ETS match-spec guards reject `is_record`.** OTP's match-spec guard
   language supports `is_record/2,3` (`erl_db_util.c` `guard_tab[]`
   references `is_record_3`); DREAM's `dreamvm-ets` match-spec compiler
