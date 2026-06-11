@@ -71,13 +71,20 @@ pub(crate) fn copy(
     };
 
     // Clone both Files for the async task (same pattern as sendfile.rs).
+    //
+    // OTP `prim_file:copy/3` delegates to `file:copy_opened/3`, which drives
+    // `file:read/2` + `file:write/2` on the live handles. On a CLOSED handle
+    // the underlying prim_file NIF returns `{error, einval}` (the NIF's CLOSED
+    // state arm), which the copy loop surfaces unchanged. Reference:
+    // `erts/preloaded/src/prim_file.erl:124-141`, `lib/kernel/src/file.erl`
+    // `copy_opened_int/4`, `erts/emulator/nifs/common/prim_file_nif.c:339-354`.
     let src_file = {
         let guard = src_handle
             .file_ref()
             .lock()
             .expect("PrimFileHandle mutex poisoned in copy (src)");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -87,7 +94,7 @@ pub(crate) fn copy(
             .lock()
             .expect("PrimFileHandle mutex poisoned in copy (dst)");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -301,8 +308,10 @@ fn errno_to_posix(e: rustix::io::Errno) -> PosixError {
 // Term constructors
 // ---------------------------------------------------------------------------
 
-fn atom_ebadf() -> Atom {
-    Atom::from_utf8(b"ebadf").expect("static atom")
+/// The closed-descriptor error reason (`{error, einval}`); see the closed-handle
+/// arms in `copy`.
+fn atom_einval() -> Atom {
+    Atom::from_utf8(b"einval").expect("static atom")
 }
 
 fn atom_closed() -> Atom {

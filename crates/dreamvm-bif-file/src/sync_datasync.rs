@@ -33,7 +33,9 @@ use erly_symbols::Atom;
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
 pub(crate) fn sync(fd_term: &Term) -> Result<BifReturn, Exception> {
-    let file = extract_file(fd_term)?;
+    let Some(file) = extract_file(fd_term)? else {
+        return Ok(BifReturn::Term(error_term(atom_einval())));
+    };
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_fsync(&file))
             .await
@@ -60,7 +62,9 @@ fn blocking_fsync(file: &File) -> Term {
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
 pub(crate) fn datasync(fd_term: &Term) -> Result<BifReturn, Exception> {
-    let file = extract_file(fd_term)?;
+    let Some(file) = extract_file(fd_term)? else {
+        return Ok(BifReturn::Term(error_term(atom_einval())));
+    };
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_fdatasync(&file))
             .await
@@ -85,20 +89,24 @@ fn blocking_fdatasync(file: &File) -> Term {
 
 /// Extract the underlying `File` from a `#file_descriptor{}` term.
 ///
-/// Returns `{error, ebadf}` wrapped in `BifReturn::Term` when the handle is
-/// already closed (consistent with OTP's `get_fd_data` path which raises
-/// `badarg` on a closed handle, demoted to `{error, badarg}` by the `catch`).
-/// DREAM maps the closed-handle case to `{error, ebadf}` (more specific, still
-/// safe).
-fn extract_file(fd_term: &Term) -> Result<File, Exception> {
+/// Returns `Ok(None)` when the handle is already closed. OTP's prim_file NIF
+/// `file_handle_wrapper` returns `{error, einval}` for a CLOSED descriptor, and
+/// `sync/1` / `datasync/1` pass the tuple through unchanged
+/// (`erts/preloaded/src/prim_file.erl:290-304`,
+/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`); the caller emits that
+/// term. `Err(badarg)` is reserved for a malformed fd term (wrong tuple shape).
+fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     let handle = crate::handles::extract_handle(fd_term)?;
     let guard = handle
         .file_ref()
         .lock()
         .expect("PrimFileHandle mutex poisoned in sync/datasync");
     match &*guard {
-        None => Err(Exception::badarg_no_interner()),
-        Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner()),
+        None => Ok(None),
+        Some(f) => f
+            .try_clone()
+            .map(Some)
+            .map_err(|_| Exception::badarg_no_interner()),
     }
 }
 
@@ -139,6 +147,11 @@ fn atom_ok() -> Term {
 
 fn atom_closed() -> Atom {
     Atom::from_utf8(b"closed").expect("static atom")
+}
+
+/// The closed-descriptor error reason (`{error, einval}`); see `extract_file`.
+fn atom_einval() -> Atom {
+    Atom::from_utf8(b"einval").expect("static atom")
 }
 
 fn error_term(reason: Atom) -> Term {
@@ -240,15 +253,20 @@ mod tests {
     }
 
     #[test]
-    fn sync_closed_fd_returns_badarg() {
-        // Closed handle: extract_file returns Err(badarg) before I/O -- no runtime needed.
+    fn sync_closed_fd_returns_einval() {
+        // Closed handle: OTP's prim_file NIF returns `{error, einval}` for a
+        // CLOSED descriptor and `sync/1` passes it through unchanged
+        // (`erts/preloaded/src/prim_file.erl:290-296`). Returned before I/O.
+        let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
         crate::handles::extract_handle(&fd)
             .expect("extract handle")
             .force_close();
-        assert!(
-            sync(&fd).is_err(),
-            "sync on closed handle should return Err(badarg)"
+        let result = unwrap_bif(sync(&fd).expect("sync should not raise on closed fd"));
+        assert_eq!(
+            result,
+            error_term(atom_einval()),
+            "sync on closed handle must yield {{error, einval}}"
         );
     }
 
@@ -263,15 +281,20 @@ mod tests {
     }
 
     #[test]
-    fn datasync_closed_fd_returns_badarg() {
-        // Closed handle: extract_file returns Err(badarg) before I/O -- no runtime needed.
+    fn datasync_closed_fd_returns_einval() {
+        // Closed handle: OTP returns `{error, einval}` for a CLOSED descriptor
+        // and `datasync/1` passes it through unchanged
+        // (`erts/preloaded/src/prim_file.erl:298-304`). Returned before I/O.
+        let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
         crate::handles::extract_handle(&fd)
             .expect("extract handle")
             .force_close();
-        assert!(
-            datasync(&fd).is_err(),
-            "datasync on closed handle should return Err(badarg)"
+        let result = unwrap_bif(datasync(&fd).expect("datasync should not raise on closed fd"));
+        assert_eq!(
+            result,
+            error_term(atom_einval()),
+            "datasync on closed handle must yield {{error, einval}}"
         );
     }
 }

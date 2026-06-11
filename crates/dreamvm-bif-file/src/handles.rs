@@ -178,7 +178,14 @@ pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
         .lock()
         .expect("PrimFileHandle mutex poisoned in write");
     match guard.as_mut() {
-        None => Ok(error_posix_term(PosixError::Ebadf)),
+        // OTP's prim_file NIF `file_handle_wrapper` returns `{error, einval}`
+        // for any operation on a CLOSED descriptor (the `data` map is still
+        // present so `get_fd_data/1` succeeds and the owner check passes; the
+        // NIF then hits its CLOSED state arm -> `posix_error_to_tuple(EINVAL)`).
+        // Reference: `erts/emulator/nifs/common/prim_file_nif.c:339-354`,
+        // wrapper passes the tuple through unchanged for `write/2`
+        // (`erts/preloaded/src/prim_file.erl:247-262`).
+        None => Ok(error_posix_term(PosixError::Einval)),
         Some(file) => match file.write_all(&bytes) {
             Ok(()) => Ok(atom_ok()),
             Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),

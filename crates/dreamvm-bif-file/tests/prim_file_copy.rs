@@ -248,13 +248,16 @@ fn eof_reached_before_limit() {
     assert_eq!(got, content, "destination must contain the full source");
 }
 
-/// A closed source fd returns `{error, ebadf}`.
+/// A closed source fd returns `{error, einval}`.
 ///
-/// OTP `prim_file.erl:124` passes through to `file:copy_opened/3`; a closed
-/// handle surfaces as `{error, ebadf}`.  DREAM detects the closed handle
+/// OTP `prim_file:copy/3` (`erts/preloaded/src/prim_file.erl:124`) delegates to
+/// `file:copy_opened/3`, which drives `file:read/2` + `file:write/2` on the live
+/// handles. On a CLOSED handle the prim_file NIF's `file_handle_wrapper` returns
+/// `{error, einval}` (`erts/emulator/nifs/common/prim_file_nif.c:339-354`),
+/// which the copy loop surfaces unchanged. DREAM detects the closed handle
 /// before entering the async path.
 #[test]
-fn closed_src_fd_returns_ebadf() {
+fn closed_src_fd_returns_einval() {
     let _guard = rt().enter();
     let dir = TempDir::new().unwrap();
 
@@ -265,14 +268,14 @@ fn closed_src_fd_returns_ebadf() {
     close_fd(&src);
 
     let reason = copy_err(&src, &dst, atom_term("infinity"));
-    assert_eq!(reason, "ebadf", "closed src fd must yield ebadf");
+    assert_eq!(reason, "einval", "closed src fd must yield einval");
 
     close_fd(&dst);
 }
 
-/// A closed destination fd returns `{error, ebadf}`.
+/// A closed destination fd returns `{error, einval}`.
 #[test]
-fn closed_dst_fd_returns_ebadf() {
+fn closed_dst_fd_returns_einval() {
     let _guard = rt().enter();
     let dir = TempDir::new().unwrap();
 
@@ -283,7 +286,7 @@ fn closed_dst_fd_returns_ebadf() {
     close_fd(&dst);
 
     let reason = copy_err(&src, &dst, atom_term("infinity"));
-    assert_eq!(reason, "ebadf", "closed dst fd must yield ebadf");
+    assert_eq!(reason, "einval", "closed dst fd must yield einval");
 
     close_fd(&src);
 }

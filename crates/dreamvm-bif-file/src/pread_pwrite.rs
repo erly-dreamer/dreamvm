@@ -63,7 +63,9 @@ pub(crate) fn pread3(
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
-    let file = clone_file(handle)?;
+    let Some(file) = clone_file(handle)? else {
+        return Ok(BifReturn::Term(closed_einval_term()));
+    };
 
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_pread_once(&file, offset, size))
@@ -114,7 +116,9 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<BifReturn, 
     let pairs = parse_loc_nums(loc_nums_term)?;
 
     let handle = crate::handles::extract_handle(fd_term)?;
-    let file = clone_file(handle)?;
+    let Some(file) = clone_file(handle)? else {
+        return Ok(BifReturn::Term(closed_einval_term()));
+    };
 
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_pread_list(&file, &pairs))
@@ -215,7 +219,9 @@ pub(crate) fn pwrite3(
     let data = flatten_iolist(data_term).ok_or_else(Exception::badarg_no_interner)?;
 
     let handle = crate::handles::extract_handle(fd_term)?;
-    let file = clone_file(handle)?;
+    let Some(file) = clone_file(handle)? else {
+        return Ok(BifReturn::Term(closed_einval_term()));
+    };
 
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_pwrite_loop(&file, offset, &data))
@@ -265,7 +271,9 @@ pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<BifReturn
     let pairs = parse_loc_bytes(loc_bytes_term)?;
 
     let handle = crate::handles::extract_handle(fd_term)?;
-    let file = clone_file(handle)?;
+    let Some(file) = clone_file(handle)? else {
+        return Ok(BifReturn::Term(closed_pwrite2_einval_term()));
+    };
 
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_pwrite_list(&file, &pairs))
@@ -383,7 +391,9 @@ pub(crate) fn ipread_s32bu_p32bu3(
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
-    let file = clone_file(handle)?;
+    let Some(file) = clone_file(handle)? else {
+        return Ok(BifReturn::Term(closed_einval_term()));
+    };
 
     trap_io(async move {
         tokio::task::spawn_blocking(move || {
@@ -493,16 +503,26 @@ fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// Clone the underlying `File` out of a `PrimFileHandle`, returning
-/// `{error, ebadf}` as a `BifReturn::Term` when the handle is closed.
-fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<File, Exception> {
+/// Clone the underlying `File` out of a `PrimFileHandle`.
+///
+/// Returns `Ok(None)` when the handle is already closed. OTP's prim_file NIF
+/// `file_handle_wrapper` returns `{error, einval}` for a CLOSED descriptor, and
+/// the `pread/{2,3}` wrappers pass the tuple through unchanged
+/// (`erts/preloaded/src/prim_file.erl:336-368`,
+/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`); the caller emits the
+/// right shape (`{error, einval}` for pread, `{error, {0, einval}}` for the
+/// pwrite/2 list form). `Err(badarg)` is reserved for a malformed fd term.
+fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, Exception> {
     let guard = handle
         .file_ref()
         .lock()
         .expect("PrimFileHandle mutex poisoned in clone_file");
     match &*guard {
-        None => Err(Exception::badarg_no_interner()), // handle is closed
-        Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner()),
+        None => Ok(None), // handle is closed
+        Some(f) => f
+            .try_clone()
+            .map(Some)
+            .map_err(|_| Exception::badarg_no_interner()),
     }
 }
 
@@ -547,6 +567,28 @@ fn atom_eof() -> Term {
 
 fn atom_closed() -> Atom {
     Atom::from_utf8(b"closed").expect("static atom")
+}
+
+/// `{error, einval}` -- the closed-descriptor shape for the single-result
+/// pread/pwrite forms (see `clone_file`).
+fn closed_einval_term() -> Term {
+    error_term(Atom::from_utf8(b"einval").expect("static atom"))
+}
+
+/// `{error, {0, einval}}` -- the closed-descriptor shape for `pwrite/2`.
+///
+/// OTP `pwrite_list/3` wraps the NIF's `{error, einval}` as
+/// `{error, {SuccessCount, einval}}`; on a closed handle the first pair fails,
+/// so `SuccessCount` is 0 (`erts/preloaded/src/prim_file.erl:393-418`).
+fn closed_pwrite2_einval_term() -> Term {
+    let inner = Term(Repr::Tuple(vec![
+        Term::from(0i64),
+        Term::atom(Atom::from_utf8(b"einval").expect("static atom")),
+    ]));
+    Term(Repr::Tuple(vec![
+        Term::atom(Atom::from_utf8(b"error").expect("static atom")),
+        inner,
+    ]))
 }
 
 fn error_term(reason: Atom) -> Term {
@@ -608,7 +650,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::{ErasedResource, Repr};
     use tempfile::NamedTempFile;
 
     fn rt() -> &'static tokio::runtime::Runtime {
@@ -900,5 +942,59 @@ mod tests {
         let contents = std::fs::read(tmp.path()).expect("read");
         assert_eq!(&contents[0..3], b"foo");
         assert_eq!(&contents[6..9], b"bar");
+    }
+
+    /// A closed handle yields `{error, einval}` for the single-result forms.
+    ///
+    /// OTP's prim_file NIF `file_handle_wrapper` returns `{error, einval}` for a
+    /// CLOSED descriptor and `pread/3` passes it through unchanged
+    /// (`erts/preloaded/src/prim_file.erl:336-342`,
+    /// `erts/emulator/nifs/common/prim_file_nif.c:339-354`).
+    #[test]
+    fn pread3_closed_fd_returns_einval() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        crate::handles::extract_handle(&fd)
+            .expect("extract handle")
+            .force_close();
+        let result =
+            unwrap_bif(pread3(&fd, &Term::from(0i64), &Term::from(4i64)).expect("no raise"));
+        assert_eq!(result, closed_einval_term());
+    }
+
+    /// `pwrite/3` on a closed handle yields `{error, einval}`.
+    #[test]
+    fn pwrite3_closed_fd_returns_einval() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        crate::handles::extract_handle(&fd)
+            .expect("extract handle")
+            .force_close();
+        let data = Term(Repr::Binary(b"x".to_vec()));
+        let result = unwrap_bif(pwrite3(&fd, &Term::from(0i64), &data).expect("no raise"));
+        assert_eq!(result, closed_einval_term());
+    }
+
+    /// `pwrite/2` on a closed handle yields `{error, {0, einval}}`.
+    ///
+    /// OTP's `pwrite_list/3` wraps the NIF's `{error, einval}` as
+    /// `{error, {SuccessCount, einval}}`; on a closed handle the first pair
+    /// fails so `SuccessCount` is 0 (`erts/preloaded/src/prim_file.erl:393-418`).
+    #[test]
+    fn pwrite2_closed_fd_returns_zero_einval() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        crate::handles::extract_handle(&fd)
+            .expect("extract handle")
+            .force_close();
+        let loc_bytes = Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![
+                Term::from(0i64),
+                Term(Repr::Binary(b"x".to_vec())),
+            ])),
+            Term(Repr::Nil),
+        ))));
+        let result = unwrap_bif(pwrite2(&fd, &loc_bytes).expect("no raise"));
+        assert_eq!(result, closed_pwrite2_einval_term());
     }
 }

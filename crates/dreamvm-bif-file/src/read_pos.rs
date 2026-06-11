@@ -63,7 +63,7 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Except
             .lock()
             .expect("PrimFileHandle mutex poisoned in read");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -123,7 +123,7 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
             .lock()
             .expect("PrimFileHandle mutex poisoned in position");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -204,7 +204,7 @@ pub(crate) fn truncate(fd_term: &Term) -> Result<BifReturn, Exception> {
             .lock()
             .expect("PrimFileHandle mutex poisoned in truncate");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -289,8 +289,15 @@ fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
 }
 
-fn atom_ebadf() -> Atom {
-    Atom::from_utf8(b"ebadf").expect("static atom")
+/// The closed-descriptor error reason.
+///
+/// OTP's prim_file NIF `file_handle_wrapper` returns `{error, einval}` for any
+/// operation on a CLOSED descriptor (the read/2, position/2, truncate/1
+/// wrappers pass the tuple through unchanged). Reference:
+/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`,
+/// `erts/preloaded/src/prim_file.erl:162-171,265-272,306-330`.
+fn atom_einval() -> Atom {
+    Atom::from_utf8(b"einval").expect("static atom")
 }
 
 fn atom_closed() -> Atom {
@@ -524,13 +531,16 @@ mod tests {
     }
 
     #[test]
-    fn truncate_closed_fd_returns_ebadf() {
-        // closed handle: ebadf returned before I/O -- no runtime needed.
+    fn truncate_closed_fd_returns_einval() {
+        // Closed handle: OTP's prim_file NIF `file_handle_wrapper` returns
+        // `{error, einval}` for a CLOSED descriptor; `truncate/1` passes the
+        // tuple through unchanged
+        // (`erts/preloaded/src/prim_file.erl:265-272`). Returned before I/O.
         let (fd, _tmp) = open_temp_fd();
         crate::handles::extract_handle(&fd)
             .expect("extract")
             .force_close();
-        // truncate checks closed before async dispatch -> returns BifReturn::Term({error, ebadf})
+        // truncate checks closed before async dispatch -> BifReturn::Term({error, einval})
         let _guard = rt().enter();
         let result = unwrap_bif(truncate(&fd).expect("truncate should not raise"));
         let (tag, reason_str) = if let Repr::Tuple(ref elems) = result.0 {
@@ -545,6 +555,6 @@ mod tests {
             panic!("expected error tuple from truncate");
         };
         assert_eq!(tag, "error");
-        assert_eq!(reason_str, "ebadf");
+        assert_eq!(reason_str, "einval");
     }
 }

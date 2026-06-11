@@ -977,7 +977,7 @@ fn prim_file_open_nonexistent_parent_is_enoent() {
 }
 
 #[test]
-fn prim_file_write_to_closed_handle_is_ebadf() {
+fn prim_file_write_to_closed_handle_is_einval() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("tmp.txt");
 
@@ -998,10 +998,16 @@ fn prim_file_write_to_closed_handle_is_ebadf() {
     // Close first.
     expect_term((close_bif.func)(std::slice::from_ref(&fd)).expect("close ok"));
 
-    // Write after close -- should return {error, ebadf}.
+    // Write after close -- OTP's prim_file NIF `file_handle_wrapper` returns
+    // `{error, einval}` for a CLOSED descriptor and `write/2` passes the tuple
+    // through unchanged (`erts/preloaded/src/prim_file.erl:247-262`,
+    // `erts/emulator/nifs/common/prim_file_nif.c:339-354`).
     let write_reply =
         expect_term((write_bif.func)(&[fd, binary_term(b"x")]).expect("write BIF body ok"));
-    assert_eq!(write_reply, tuple([atom_term("error"), atom_term("ebadf")]));
+    assert_eq!(
+        write_reply,
+        tuple([atom_term("error"), atom_term("einval")])
+    );
 }
 
 #[test]
