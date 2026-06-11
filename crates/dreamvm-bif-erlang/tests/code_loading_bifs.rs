@@ -9,7 +9,7 @@
 //! - Registration: both BIFs are in the static BIF_REGISTRY.
 //! - Cost: registered with STDLIB_COST (1).
 //!
-//! The test compiles a tiny module with `erlc` when the `mise`-pinned OTP 28.3
+//! The test compiles a tiny module with `erlc` when the `mise`-pinned OTP 29.0.1
 //! is present; all tests that require `erlc` skip cleanly when it is absent.
 
 mod mock_interner;

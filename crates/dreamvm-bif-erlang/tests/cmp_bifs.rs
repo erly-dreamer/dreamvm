@@ -85,7 +85,7 @@ fn eq_large_int_vs_near_float_is_exact_not_lossy() {
     // 9007199254740993 == 2^53 + 1 is representable as i64 but NOT as f64;
     // the nearest f64 is 9007199254740992.0 (2^53). A lossy `(x as f64) == y`
     // comparison rounds the integer down to 2^53 and wrongly returns `true`.
-    // OTP 28.3 compares exactly (float -> bignum, big_comp) and returns
+    // OTP 29.0.1 compares exactly (float -> bignum, big_comp) and returns
     // `false`. Verified live: `9007199254740993 == 9007199254740992.0` is
     // `false`. OTP source: utils.c `eq` SMALL_FLOAT path.
     assert_eq!(
@@ -101,7 +101,7 @@ fn eq_large_int_vs_near_float_is_exact_not_lossy() {
 #[test]
 fn ne_large_int_vs_near_float_is_exact_not_lossy() {
     // Inverse of the above: `9007199254740993 /= 9007199254740992.0` is
-    // `true` in OTP 28.3 (verified live). A lossy `==` would make `/=`
+    // `true` in OTP 29.0.1 (verified live). A lossy `==` would make `/=`
     // wrongly return `false`.
     assert_eq!(
         call(

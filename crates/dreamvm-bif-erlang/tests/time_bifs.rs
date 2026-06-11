@@ -1,6 +1,6 @@
 //! Behavioural tests for the v0.5 B4 time + unique_integer BIFs.
 //!
-//! - `convert_time_unit/3`: exact values pinned to OTP 28.3 (the rounding is
+//! - `convert_time_unit/3`: exact values pinned to OTP 29.0.1 (the rounding is
 //!   deterministic, so we assert exact equality).
 //! - `system_time/0,1`: a plausible-recent-value bound + unit-scaling sanity,
 //!   since the exact value is wall-clock and nondeterministic.
@@ -15,7 +15,7 @@
 //!   word boundary (refs are gen_server call tags / monitor refs, so a
 //!   duplicate would be a correctness bug).
 //!
-//! OTP 28.3 reference values (captured live):
+//! OTP 29.0.1 reference values (captured live):
 //!   convert_time_unit(1, second, millisecond)      -> 1000
 //!   convert_time_unit(1500, millisecond, second)   -> 1
 //!   convert_time_unit(-1500, millisecond, second)  -> -2   (floor, not trunc)

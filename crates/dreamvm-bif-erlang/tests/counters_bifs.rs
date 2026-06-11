@@ -5,7 +5,7 @@
 //! passed back into `get`/`add`/`sub`/`put`/`info`. No mocking -- the resource
 //! is a real `Repr::Resource` backed by `Vec<AtomicI64>`.
 //!
-//! The expected values are pinned against OTP 28.3 (captured live):
+//! The expected values are pinned against OTP 29.0.1 (captured live):
 //!   1> R = counters:new(3,[atomics]),
 //!      counters:add(R,1,10), counters:add(R,1,5), counters:get(R,1).  -> 15
 //!   2> counters:sub(R,2,7), counters:get(R,2).                        -> -7
@@ -146,7 +146,7 @@ fn new_rejects_bad_options() {
 }
 
 // ---------------------------------------------------------------------------
-// add / get / sub / put -- value semantics pinned to OTP 28.3
+// add / get / sub / put -- value semantics pinned to OTP 29.0.1
 // ---------------------------------------------------------------------------
 
 #[test]

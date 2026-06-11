@@ -3,7 +3,7 @@
 //! `phash2` is the canonical OTP portable hash -- maps, ETS partitioning,
 //! and a great deal of user code depend on its *exact* values. A subtly
 //! wrong `phash2` is a silent BEAM-compat bug, so every value asserted here
-//! was captured from the `mise.toml`-pinned reference, **OTP 28.3**, with
+//! was captured from the `mise.toml`-pinned reference, **OTP 29.0.1**, with
 //! `escript`:
 //!
 //! ```erlang
@@ -17,7 +17,7 @@
 //! exercised against the same reference and the full hash is pinned, not
 //! merely its low 27 bits.
 //!
-//! These are not constructed/aspirational values: they are what OTP-28.3
+//! These are not constructed/aspirational values: they are what OTP-29.0.1
 //! actually returned. If any assertion here ever fails, DREAM's `phash2`
 //! has diverged from C BEAM -- fix the implementation, never the golden
 //! value.
@@ -134,11 +134,11 @@ fn full_hash(t: &Term) -> i64 {
 }
 
 /// Assert both the masked (`phash2/1`) and full-32-bit values against the
-/// OTP-28.3 golden capture.
+/// OTP-29.0.1 golden capture.
 #[track_caller]
 fn assert_golden(t: &Term, masked: i64, full: i64) {
-    assert_eq!(phash2_1(t), masked, "phash2/1 mismatch vs OTP-28.3");
-    assert_eq!(full_hash(t), full, "full make_hash2 mismatch vs OTP-28.3");
+    assert_eq!(phash2_1(t), masked, "phash2/1 mismatch vs OTP-29.0.1");
+    assert_eq!(full_hash(t), full, "full make_hash2 mismatch vs OTP-29.0.1");
     // Internal consistency: phash2/1 must equal full & (2^27 - 1).
     assert_eq!(
         masked,
@@ -149,7 +149,7 @@ fn assert_golden(t: &Term, masked: i64, full: i64) {
 
 // ---------------------------------------------------------------------------
 // Integers (small, boundary, i64, bignum)
-// All values captured from OTP 28.3.
+// All values captured from OTP 29.0.1.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -381,7 +381,7 @@ fn deep_mixed_nesting() {
 #[test]
 fn phash2_2_range_reduction() {
     // Reference: {1,2,3}, full hash 2847307263. final = full % Range.
-    // Captured from OTP-28.3 erlang:phash2({1,2,3}, Range).
+    // Captured from OTP-29.0.1 erlang:phash2({1,2,3}, Range).
     let t = tuple(vec![int(1), int(2), int(3)]);
     assert_eq!(phash2_2(&t, 1), 0);
     assert_eq!(phash2_2(&t, 2), 1);
@@ -411,7 +411,7 @@ fn phash2_2_rejects_bad_range() {
 //
 // These are runtime-allocated and node-dependent in a live VM, but phash2
 // is a pure function of the term's fields. We construct identity terms with
-// the exact field values whose OTP-28.3 hashes we captured, and assert the
+// the exact field values whose OTP-29.0.1 hashes we captured, and assert the
 // formula matches:
 //   pid  -> UINT32_HASH(id, HCONST_5)         (serial NOT hashed)
 //   port -> UINT32_HASH_2(low, high, HCONST_6) over the 64-bit number
@@ -440,7 +440,7 @@ fn pid_hashes_id_only() {
 
 #[test]
 fn ref_hashes_first_id_word_only() {
-    // Captured from OTP-28.3: a ref with first id word 176016 hashes to
+    // Captured from OTP-29.0.1: a ref with first id word 176016 hashes to
     // 3520065689 (full) / 30404761 (masked). Only ids[0] participates.
     let r = Ref::new(node_atom(), 0, &[176016, 2413297668, 2627827585]).expect("valid ref");
     let term = Term(Repr::Ref(r.into()));
@@ -450,7 +450,7 @@ fn ref_hashes_first_id_word_only() {
 
 #[test]
 fn port_hashes_64bit_number() {
-    // Captured from OTP-28.3: port number 0 hashes to 2167609773 (full) /
+    // Captured from OTP-29.0.1: port number 0 hashes to 2167609773 (full) /
     // 20126125 (masked).
     let p = Port::new(node_atom(), 0, 0);
     let term = Term(Repr::Port(p.into()));
@@ -466,7 +466,7 @@ fn port_hashes_64bit_number() {
 // with tag 98 (INTEGER_EXT); anything larger -- even a value DREAM still keeps
 // in a single i64 -- is encoded as SMALL_BIG_EXT (tag 110). This locks the
 // value-based-boundary invariant on the encode side, complementing the phash2
-// boundary entries above. Every byte sequence here is what OTP-28.3 actually
+// boundary entries above. Every byte sequence here is what OTP-29.0.1 actually
 // emitted for `erlang:term_to_binary(N)`; if any assertion fails, DREAM's ETF
 // encoder has diverged from C BEAM -- fix the encoder, never the golden bytes.
 // ---------------------------------------------------------------------------

@@ -1,10 +1,10 @@
 # Differential oracle for dreamvm-bif-erlang.
 #
-# Hand-maintained: each entry's comment block records the exact OTP 28.3 `erl`
+# Hand-maintained: each entry's comment block records the exact OTP 29.0.1 `erl`
 # expression its value was captured from. `cargo xtask gen-bif-oracle` is a
 # toolchain pre-flight probe, NOT a regenerator -- it confirms the pinned OTP
 # is present and answering, but it does not rewrite this file (see the command's
-# module docs and F-0015).
+# module docs).
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from this
 # oracle, fix DREAM, not the value. If OTP behaviour changed (version bump),
@@ -29,7 +29,7 @@ xtask_command = "cargo xtask gen-bif-oracle"
 # ---------------------------------------------------------------------------
 # erlang:+/2 -- integer addition
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 2 + 3.       -> 5
 #   2> -5 + 3.      -> -2
 #   3> 0 + 42.      -> 42
@@ -63,7 +63,7 @@ expected_value = "0"
 # ---------------------------------------------------------------------------
 # erlang:-/2 -- integer subtraction
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 10 - 3.      -> 7
 #   2> 3 - 10.      -> -7
 #   3> 5 - 0.       -> 5
@@ -97,7 +97,7 @@ expected_value = "0"
 # ---------------------------------------------------------------------------
 # erlang:*/2 -- integer multiplication
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 6 * 7.       -> 42
 #   2> 5 * 0.       -> 0
 #   3> -3 * 4.      -> -12
@@ -131,7 +131,7 @@ expected_value = "12"
 # ---------------------------------------------------------------------------
 # erlang:div/2 -- integer division (truncates toward zero)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 10 div 3.    -> 3
 #   2> -7 div 2.    -> -3
 #   3> 12 div 4.    -> 3
@@ -165,7 +165,7 @@ expected_exception = "error"
 # ---------------------------------------------------------------------------
 # erlang:rem/2 -- integer remainder (sign follows dividend)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 10 rem 3.    -> 1
 #   2> -7 rem 2.    -> -1
 #   3> 12 rem 4.    -> 0
@@ -199,7 +199,7 @@ expected_exception = "error"
 # ---------------------------------------------------------------------------
 # erlang:==/2 -- structural equality (numbers coerce: 1 == 1.0 is true)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 1 == 1.      -> true
 #   2> 1 == 2.      -> false
 #   3> 0 == 0.      -> true
@@ -224,7 +224,7 @@ args = ["0", "0"]
 expected_value = "true"
 
 # Large-integer-vs-float edge: 9007199254740993 = 2^53 + 1 is exact as an
-# i64 but NOT as an f64 (nearest f64 is 2^53 = 9007199254740992.0). OTP 28.3
+# i64 but NOT as an f64 (nearest f64 is 2^53 = 9007199254740992.0). OTP 29.0.1
 # compares exactly and returns false; verified live:
 #   9007199254740993 == 9007199254740992.0  -> false
 # This pins the fix that routes erlang:==/2 through Term::cmp_equiv_eq rather
@@ -238,7 +238,7 @@ expected_value = "false"
 # ---------------------------------------------------------------------------
 # erlang:=:=/2 -- exact equality (no numeric coercion)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 1 =:= 1.     -> true
 #   2> 1 =:= 2.     -> false
 # ---------------------------------------------------------------------------
@@ -258,7 +258,7 @@ expected_value = "false"
 # ---------------------------------------------------------------------------
 # erlang:</2 -- less-than
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 1 < 2.       -> true
 #   2> 2 < 2.       -> false
 #   3> 3 < 2.       -> false
@@ -285,7 +285,7 @@ expected_value = "false"
 # ---------------------------------------------------------------------------
 # erlang:>/2 -- greater-than
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> 3 > 2.       -> true
 #   2> 2 > 2.       -> false
 #   3> 1 > 2.       -> false
@@ -312,7 +312,7 @@ expected_value = "false"
 # ---------------------------------------------------------------------------
 # erlang:is_integer/1 -- type-test guard
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> is_integer(42).    -> true
 #   2> is_integer(0).     -> true
 #   3> is_integer(-1).    -> true
@@ -341,7 +341,7 @@ expected_value = "true"
 # ---------------------------------------------------------------------------
 # erlang:self/0 -- returns the calling process's Pid
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> self().
 #   <0.1.0>   (a Pid; exact value is process-dependent)
 #
@@ -362,7 +362,7 @@ oracle_tag = "pid_result"
 # ---------------------------------------------------------------------------
 # erlang:send/2 -- enqueue msg into target mailbox; returns msg
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> Self = self(), Self ! hello.
 #   hello
 #   (mailbox contains hello)
@@ -381,7 +381,7 @@ oracle_tag = "process_bif"
 # ---------------------------------------------------------------------------
 # erlang:spawn/3 -- spawn a process; returns a fresh Pid
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> spawn(erlang, self, []).
 #   <0.N.0>   (a Pid distinct from the caller)
 #
@@ -406,7 +406,7 @@ oracle_tag = "pid_result"
 # They are documented here for coverage and will be exercised in the
 # full differential oracle pass (Z1 chunk).
 #
-# Verified against OTP 28.3 where noted.
+# Verified against OTP 29.0.1 where noted.
 # ---------------------------------------------------------------------------
 
 # erlang:spawn_link/3 -- spawn + bidirectional link; returns fresh Pid
@@ -549,7 +549,7 @@ oracle_tag = "process_bif"
 # erlang:raise/3 never returns normally -- it always raises. The class, reason,
 # and stacktrace args determine the raised exception.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1> erlang:raise(error, oops, []).  -> ** exception error: oops
 #   2> erlang:raise(exit, bye, []).    -> ** exception exit: bye
 #   3> erlang:raise(throw, ball, []).  -> ** exception throw: ball
@@ -580,7 +580,7 @@ expected_exception = "throw"
 # Standard comparison BIFs not previously covered: =</2, >=/2, /=/2, =/=/2.
 # These round out the comparison-operator family alongside ==, =:=, <, >.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   1 =< 2 -> true   2 =< 2 -> true   3 =< 2 -> false
 #   3 >= 2 -> true   2 >= 2 -> true
 #   1 /= 2 -> true   1 /= 1 -> false
@@ -630,7 +630,7 @@ args = ["1", "1"]
 expected_value = "false"
 
 # Inverse of eq_large_int_vs_near_float_exact: /= shares beam_eq, so the same
-# i64-vs-f64 edge must report `true`. Verified live on OTP 28.3:
+# i64-vs-f64 edge must report `true`. Verified live on OTP 29.0.1:
 #   9007199254740993 /= 9007199254740992.0  -> true
 [[entries]]
 name = "ne_large_int_vs_near_float_exact"
@@ -647,7 +647,7 @@ expected_value = "true"
 # ---------------------------------------------------------------------------
 # Boolean BIFs: and/2, or/2 (the strict, two-argument operators).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   true and true -> true    true and false -> false
 #   true or false -> true    false or false -> false
 # ---------------------------------------------------------------------------
@@ -685,7 +685,7 @@ expected_value = "false"
 # not covered here: the oracle arg parser has no <<...>> or #{...} literal
 # support, so those args cannot be expressed.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   element(2, {a,b,c}) -> b
 #   hd([1,2,3]) -> 1     tl([1,2,3]) -> [2,3]
 #   length([1,2,3,4]) -> 4
@@ -778,7 +778,7 @@ expected_value = "3"
 # masked 27-bit hash are both exercised in tests/phash2_oracle.rs; here the
 # masked phash2/1 values lock the boundary through the oracle TOML path too.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   phash2(42)                  -> 30328728
 #   phash2(2147483648)          -> 14246037   (2^31)
 #   phash2(576460752303423487)  -> 27520264   (2^59 - 1, last small)
