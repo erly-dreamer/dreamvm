@@ -146,14 +146,6 @@ in-VM shape; the split resolves the circular dep that would arise if
   v0.3+. *Engineering reason:* module load bulk-atom creation is not
   exercised until the full loader + interpreter pipeline exists at
   v0.2+; optimizing it before it appears in a profile is premature.
-- **Differential oracle (xtask gen-atom-oracle + committed expected
-  file).** The v0.2 term notation parser shipped; a standalone
-  atom-table oracle (Latin-1 / UTF-8 canonical form vs OTP) can now be
-  wired. The Latin-1 correctness is covered by the constructed-input
-  tests; the full oracle is a v0.6 BEAM-parity sweep item. *Trigger:*
-  `intern_latin1` has at least one consumer exercising non-ASCII atom
-  names in a `.beam` fixture.
-
 ## Definition of done (v0.1)
 
 - `AtomTable`, `AtomEntry`, `TenantId`, `AtomTableError` types
@@ -214,9 +206,12 @@ also v0.2 work once the lock-free read path lands.
   any valid name interns and round-trips. `intern_twice_returns_same_index`
   -- interning the same name twice yields equal `AtomIndex`. Uses
   `proptest`.
-- **Differential oracle:** deferred to C2 per the Deferred section
-  above. The Latin-1 / UTF-8 canonical form correctness is covered by
-  the constructed-input tests at v0.1.
+- **Differential oracle:** implemented in `tests/oracle.rs` against
+  `tests/oracles/atom_table_oracle.toml` (14 entries, OTP 29.0.1): `ord0`
+  collation keys for insert-order, edge cases, Unicode atoms, and the
+  255-character max-length atom, plus round-trip / duplicate-of /
+  max-length-guard checks and a Latin-1 / UTF-8 canonical-form companion
+  test. Per ADR 0008.
 
 ## Runtime stance
 

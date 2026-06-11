@@ -490,8 +490,9 @@ impl AtomTable {
     /// After calling this, `by_index(idx)` returns `None` (the entry is
     /// removed from the name map, its generation is bumped to invalidate
     /// the old index immediately, and its slot is pushed to the freelist).
-    /// A subsequent `intern` that reuses the slot will bump the generation
-    /// once more, giving `generation = idx.generation() + 2` total.
+    /// The generation is bumped exactly once, here on free; a subsequent
+    /// `intern` that reuses the slot does NOT bump again, so the recycled
+    /// `AtomIndex` carries `generation = idx.generation() + 1`.
     ///
     /// Bumping on free (rather than only on re-use) is the correct
     /// invariant: a freed slot is stale the moment it is freed, not only
