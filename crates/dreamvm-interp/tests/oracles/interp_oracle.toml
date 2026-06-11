@@ -1,10 +1,15 @@
 # Differential oracle for dreamvm-interp.
 #
-# Hand-maintained: each entry's comment block records the exact OTP 28.3 `erl`
-# expression its value was captured from. `cargo xtask gen-interp-oracle` is a
-# set of toolchain pre-flight probes (a representative sample), NOT a
-# regenerator -- it confirms the pinned OTP is present and answering, but it
-# does not rewrite this file (see the command's module docs and F-0015).
+# Pinned baseline: OTP 29.0.1 (the `[provenance]` block below; the test asserts
+# this exact version). Each entry's comment block records the exact `erl`
+# expression its value was captured from. Older entries are annotated "Verified
+# against OTP 28.3" because they were first captured under the prior pin and
+# carried forward across the bump -- their values are version-stable for the
+# integer / atom / exception primitives they cover. Newer entries are annotated
+# "Verified against OTP 29.0.1". `cargo xtask gen-interp-oracle` is a set of
+# toolchain pre-flight probes (a representative sample), NOT a regenerator -- it
+# confirms the pinned OTP is present and answering, but it does not rewrite this
+# file (see the command's module docs).
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from this
 # oracle, fix DREAM, not the value. If OTP behaviour changed (version bump),

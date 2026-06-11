@@ -180,8 +180,9 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     E-pointer advances on Deallocate without freeing memory above it; `y_top` mirrors
     that.
   - `call_stack: Vec<ReturnFrame>` -- call-return stack. Pushed on `Call`, popped
-    on `Return`. `ReturnFrame` holds the return IP; Y-register frames live on
-    `y_stack`.
+    on `Return`. `ReturnFrame` carries `{ return_ip, return_module, caller_y_top }`
+    so a cross-module `Return` restores both the caller's module and its Y-frame
+    watermark; Y-registers themselves live on `y_stack`.
   - `fcalls: i32` -- reduction counter. Initialised to `P::SLOT_BUDGET`. Decremented
     by `P::CostModel::cost(op)` per instruction. When `P::ALLOW_PREEMPTION = true`
     and `P::YieldStrategy::should_yield` returns `true`, the yield path fires (v0.2
@@ -322,8 +323,12 @@ in `dreamvm-cli/tests/integration.rs` for the canonical regression.
 ### InterpError
 
 - `Exception(Exception)` -- uncaught exception propagated to top.
-- `UnsupportedInstruction(String)` -- unknown opcode or non-BIF external.
-- `InstructionPointerOutOfRange { ip }` -- IP out of bounds.
+- `UnsupportedInstruction { opcode, name }` -- unknown opcode or non-BIF
+  external. Carries the numeric opcode and a `&'static str` name (the v0.3
+  `String` form was replaced by this structured shape).
+- `InstructionPointerOutOfRange { ip, module }` -- IP past the end of the
+  instruction stream. The `module` field distinguishes "IP past the end of
+  this module" from an IP/return-frame desync across a cross-module call.
 - `InvalidLabel(Label)` -- branch or call to undefined label.
 - `GuardFailedNoBranch` -- guard failed with `Label::NO_FAIL`.
 - `RegisterOutOfBounds { reg }` -- out-of-bounds register access.
@@ -336,6 +341,32 @@ in `dreamvm-cli/tests/integration.rs` for the canonical regression.
   in `receive ... after`; resumes at `resume_ip` on a message, or at
   `timeout_ip` when the armed timer fires (v0.5 A4). See `dreamvm-sched`'s
   park/unpark loop and `dreamvm-process`'s receive-timer surface.
+- `Trapped { resume_ip, future }` -- a blocking-I/O BIF parked its caller; the
+  scheduler drives the future and resumes the process at `resume_ip` when it
+  resolves (v0.5 K1).
+- `Hibernate { resume_ip, resume_args }` -- the process called
+  `erlang:hibernate/{0,3}`; the scheduler reduces its memory and re-enters at
+  `resume_ip` with `resume_args` on the next message.
+- `ModuleNotLoaded { module, resume_ip }` -- a cross-module call targeted an
+  unloaded module; the scheduler (or the inline `apply_fun` auto-load retry)
+  loads it and re-dispatches at `resume_ip` (v0.5 D1b).
+- `ApplyFunRequested { closure_entry_ip, resume_ip, cont }` -- a higher-order
+  BIF needs the interpreter to invoke a closure; the dispatch driver runs the
+  closure body and resumes the continuation `cont`.
+- `ApplyFunSentinelHit { result }` -- the `apply_fun` return-stack barrier was
+  reached; carries the closure's result value back to the driving BIF.
+
+### DispatchStep
+
+Opcode handlers return `Result<DispatchStep, InterpError>`. `DispatchStep` is
+the dispatch-loop control-flow signal: `Continue` (fetch the next instruction),
+`Halt(term)` (the process exited with `term`), and the park/reschedule variants
+(`Yield`, `Wait`, `WaitTimeout`, `Hibernate`, `ModuleNotLoaded`) that
+`finalize_step` maps onto the matching `InterpError` so the scheduler can park
+and resume the process. The `APPLY_FUN_RETURN_SENTINEL` constant marks the
+return-stack barrier `apply_fun` pushes so a closure body's final `Return`
+exits the nested dispatch loop cleanly instead of falling through into the
+caller's bytecode.
 
 ### Exception propagation
 
@@ -364,8 +395,14 @@ no catch point and the exception propagates. At v0.1 there is no
 
 ### Deferred (with engineering reason)
 
-- **Reduction-count oracle** -- RESOLVED at v0.2 C2. Exact reduction delta
-  assertions are live in `interp_oracle.toml`.
+- **Reduction-count assertions** -- reduction charging is exercised by unit
+  tests that drive a fixture/constructed IR and assert the `fcalls` delta
+  (e.g. `bif_cost_is_charged_to_reductions`,
+  `deallocate_is_zero_cost_so_tail_call_costs_one_reduction`), NOT by the
+  differential oracle: `interp_oracle.toml` and its schema (`tests/oracle.rs`)
+  carry no reduction field and assert only return values, exception class /
+  reason, and scheduled execution. A reduction-delta oracle field remains a
+  possible future addition; the cost model itself is implemented and tested.
 - **Full per-instruction cost model** -- RESOLVED at K1. Per-BIF cost annotation
   landed with the `#[bif]` macro; ETS-scan charging is proportional to table size.
 - **`HeapExhausted` error variant** -- RESOLVED at v0.2 A6. `dreamvm-gc`
@@ -399,13 +436,12 @@ no catch point and the exception propagates. At v0.1 there is no
   *matching* (`bs_get_utf8` / `bs_get_float2`) is NOT covered -- A1 deliberately
   did not model those standalone opcodes (the `bs_match` command set is
   integer/binary/=:=/skip/get_tail in `dreamvm-ir`); adding them is A-tier
-  feature work, not an oracle entry. (2) **KNOWN DIVERGENCE routed to H1:**
-  `dreamvm-term::binary_builder::f64_to_f16_bits` TRUNCATES the mantissa
-  (`mantissa >> 42`) instead of round-to-nearest-even, so the f16 tie case
-  `float16(3)` yields `<<60,1>>` where OTP 28.3 yields `<<60,2>>`. The oracle
-  entry carries OTP's value (ADR 0008) and the interp oracle test marks it
-  `known_divergence` -- an xfail tripwire that flips to a normal match once H1
-  implements RNE.
+  feature work, not an oracle entry. (2) **f16 round-to-nearest-even (H1):
+  RESOLVED.** `dreamvm-term::binary_builder::f64_to_f16_bits` now rounds to
+  nearest-even, so the tie cases match OTP exactly (`float16(1)` -> `<<60,0>>`,
+  `float16(3)` -> `<<60,2>>`). The former `known_divergence` xfail marker on the
+  `float16` oracle entry was removed when the RNE fix landed; the entry is now a
+  normal passing match against OTP's value (ADR 0008).
 
 ## Definition of done (v0.1)
 
@@ -441,23 +477,33 @@ no catch point and the exception propagates. At v0.1 there is no
 
 ## Performance budget
 
-- **Dispatch overhead per instruction:** <50ns (x86-64, modern Linux).
-- **Factorial(20) end-to-end:** <500us.
-- **Function call overhead (CallOnly path):** <100ns per tail call.
-- **Benchmarks:** not measured at v0.1/v0.2 A1. The `criterion`-based harness
-  under `crates/dreamvm-interp/benches/` and the `cargo xtask gen-bench-baseline`
-  subcommand land at v0.2 C4 when the per-pool monomorphized body exists to
-  compare against.
+These were the v0.1/v0.2 A1 design targets; they are aspirational reference
+points, not measured-and-pinned budgets. The `criterion` harness under
+`crates/dreamvm-interp/benches/dispatch.rs` exists for tracking dispatch
+throughput, but the named figures below have not been re-measured per release
+and should not be cited as guarantees. The cross-VM perf parity bar for v0.6
+lives in `docs/design/02-roadmap.md` and the bench crate, not here.
+
+- **Dispatch overhead per instruction:** <50ns (x86-64, modern Linux) -- target.
+- **Factorial(20) end-to-end:** <500us -- target.
+- **Function call overhead (CallOnly path):** <100ns per tail call -- target.
 
 ## Test strategy
 
-- **Real fixtures:** `factorial.beam`, `arith.beam`, `compare.beam`,
-  `guards.beam`, `exceptions.beam` from `dreamvm-test-fixtures`.
-- **Differential oracle:** return value and exception class asserted against the
-  committed C BEAM oracle at
-  `crates/dreamvm-interp/tests/oracles/interp_oracle.toml`. Covers factorial,
-  arith, and exceptions fixtures (10 entries). Reduction-count oracle entries
-  deferred to v0.2 C2.
+- **Real fixtures:** the bytecode-execution tests run committed `.beam`
+  fixtures from `dreamvm-test-fixtures` (`factorial`, `arith`, `compare`,
+  `guards`, `exceptions`, plus the v0.3-v0.6 families: `try_catch_test`,
+  `fun_call_test`, `recv_marker_test`, `function_clause_test`, the bignum /
+  float / binary-match / binary-construct fixtures, etc.).
+- **Differential oracle:** `crates/dreamvm-interp/tests/oracles/interp_oracle.toml`
+  asserts return value, exception class, and exception reason against the
+  committed C BEAM oracle (~160 entries across ~19 fixtures, grouped and run by
+  `tests/oracle.rs`). The schema also carries `scheduled` and `known_divergence`
+  fields; it does NOT carry a reduction field (see the reduction-assertions note
+  under Deferred).
+- **Constructed-input unit tests:** opcode arms, `InterpError` variants, and
+  DREAM-internal invariants (reduction charging, y-stack watermark, dispatch
+  module routing) that the real fixtures do not isolate.
 - **Unit tests for opcode arms:** each dispatcher arm covered by at least one
   happy-path and one error-path test.
 - **InterpError variant coverage:** each variant driven by at least one test.
@@ -468,26 +514,55 @@ no catch point and the exception propagates. At v0.1 there is no
 
 ## Runtime stance
 
-Synchronous by design. No `tokio`, no `async-std`, no async functions. BIF
-dispatch is synchronous; async BIFs are a v0.2+ concern handled by the
-trap-and-resume mechanism once the scheduler exists.
+The dispatch loop itself is synchronous: it has no `async fn` and never awaits.
+The crate does depend on `tokio` directly, but only for the port-BIF intercept
+(`try_intercept_port`), which calls `tokio::runtime::Handle::current()` to
+spawn executable port opens and reap port closes -- the interpreter always runs
+on a scheduler thread that is a tokio worker, so the handle is valid there.
+Genuinely async BIFs (blocking I/O, `pg` queries) do not block the dispatch
+loop: they return `BifReturn::Trap(future)` and the scheduler drives the future
+off the dispatch thread, resuming the parked process via `InterpError::Trapped`
+when it resolves. `Handle::block_on` inside a BIF body is the anti-pattern this
+trap-resume substrate exists to avoid (see `resilience.md`).
 
-### ProcessBifCtx (B3c addition; grew at E2)
+### ProcessBifCtx (B3c addition; grew across E2-v0.6)
 
-`pub struct ProcessBifCtx<'a>` -- context for process-aware BIFs. Carries:
+`pub struct ProcessBifCtx<'a>` -- the scheduler-owned context threaded into
+process-aware BIF dispatch. Grew well past its original six fields as the
+ETS / port / code-server / higher-order-BIF surfaces landed. Current fields:
 - `table: &'a mut ProcessTable` -- the process table.
 - `process_bif_table: &'a ProcessBifTable` -- the process BIF dispatch table.
 - `atom_table: &'a AtomTable` -- for EXIT/DOWN message construction in the
-  signal drain. (Added E2)
+  signal drain.
 - `spawn_requests: Vec<SpawnRequest>` -- pending spawn requests.
-- `wakeups: Vec<ErlPid>` -- PIDs woken by message arrival.
-- `signal_wakeups: Vec<ErlPid>` -- PIDs woken by signal arrival. (Added E2)
+- `wakeups: Vec<Pid>` -- PIDs woken by message arrival.
+- `signal_wakeups: Vec<Pid>` -- PIDs woken by signal arrival.
+- `lists_ho_bif_table` / `maps_ho_bif_table` / `ets_ho_bif_table:
+  Option<&'a ...>` -- higher-order BIF tables (`lists:foreach/2`,
+  `maps:fold/3`, `ets:foldl/3`, ...) whose funs the interpreter invokes.
+- `ets_bif_table: Option<&'a EtsBifTable>` + `ets_registry:
+  Option<&'a mut EtsRegistry>` -- the `ets:*` BIF surface and live table store.
+- `port_table: Option<&'a mut dreamvm_port::PortTable>` -- the live port table
+  for the `open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
+  `port_info/{1,2}` intercepts (and `system_info(port_count)`).
+- `module_table: Option<Arc<HashMap<AtomIndex, Arc<DreamModule>>>>` -- the
+  loaded-module map for cross-module dispatch (G1b).
+- `code_server: Option<&'a mut CodeServer>` + `code_path:
+  Option<&'a mut CodePath>` -- the `code:*` intercept + auto-load surface.
+- `init_args: Option<&'a InitArgs>` -- boot/`init:get_argument` arguments.
+- `loaded_modules: Vec<Arc<DreamModule>>` -- modules auto-loaded this slot,
+  drained back to the scheduler.
+- `halt_request: Option<&'a mut Option<i32>>` -- `erlang:halt/{0,1}` exit code.
+- `persistent_term_table: Option<Arc<PersistentTermTable>>` -- the
+  `persistent_term:*` store.
+- `scheduler_info: Option<SchedulerInfo>` -- scheduler count / id / SMP flag
+  for `system_info` and `statistics`.
 
 Passed as `Option<&mut ProcessBifCtx<'_>>` into `Dispatcher::run`,
 `run`, and `dispatch_loop`. The `CallExt` and `CallExtOnly` opcode arms
-check the `ProcessBifTable` as a fallback when the main `BifTable` has no
-match for an MFA. Callers that do not need process BIFs (unit tests,
-single-process paths) pass `None` and pay no overhead.
+check the `ProcessBifTable` (and the ETS / port / HO / code intercepts) as
+fallbacks when the main `BifTable` has no match for an MFA. Callers that do not
+need process BIFs (unit tests, single-process paths) pass `None`.
 
 The `Scheduler` in `dreamvm-sched` wires the ctx on each slot using its
 `self.table` (mutable borrow, scoped to the dispatcher call),
@@ -524,14 +599,35 @@ before delivery: a link-propagated `kill` stays `kill`, while a direct
 
 ## Dependencies
 
-- `dreamvm-atom-table` (workspace dep). Atom identity resolution.
-- `dreamvm-error` (workspace dep). `Exception` type and atom interner trait.
-- `dreamvm-ir` (workspace dep). `DreamModule`, `Instruction`, `Register`, `Label`.
-- `dreamvm-process` (workspace dep, added B3c). `ProcessTable` for `ProcessBifCtx`.
-- `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid`.
-- `dreamvm-bif-erlang` (workspace dep). Static BIF registry and `ProcessBifTable`.
-- `erly-symbols` (workspace dep). `Pid`, `Atom` identity types.
-- `thiserror` (workspace dep). `InterpError` derive.
+Foundation / IR:
+- `dreamvm-atom-table`. Atom identity resolution.
+- `dreamvm-error`. `Exception` type and atom interner trait.
+- `dreamvm-ir`. `DreamModule`, `Instruction`, `Register`, `Label`.
+- `dreamvm-term`. `Term`, `Repr`, `Pid`.
+- `erly-symbols`. `Pid`, `Atom` identity types.
+- `erly-erl-term`. `file:consult/1` term parsing (paired with `dreamvm-etf`).
+
+BIF surface:
+- `dreamvm-bif-erlang`. Static BIF registry + `ProcessBifTable`.
+- `dreamvm-bif-lists` / `dreamvm-bif-maps` / `dreamvm-bif-traits`. Higher-order
+  BIF tables (`lists:*`, `maps:*`) and the native-record trait surface.
+
+Runtime / process:
+- `dreamvm-process`. `ProcessTable` for `ProcessBifCtx`.
+- `dreamvm-ets`. ETS BIF dispatch + registry.
+- `dreamvm-port`. Port BIF dispatch (`open_port/2`, port count).
+- `dreamvm-code-server`. `code:*` intercept + auto-load.
+- `dreamvm-persistent-term`. `persistent_term:*` store.
+- `dreamvm-config`. `.app` resolution for the `application_controller` intercept.
+- `dreamvm-loader`. `.beam` parsing for inline auto-load.
+- `dreamvm-etf`. `erly_etf::Term` -> `dreamvm_term::Term` for `file:consult/1`.
+- `dreamvm-resources` (layer 5). K1 async-BIF trap-intent registry.
+- `tokio` (workspace dep). `Handle::current()` for port-BIF spawn/reap only.
+
+Support:
+- `thiserror`. `InterpError` derive.
+- `tracing`. Dispatch trace events.
+- `imbl`. Persistent map/vector backing.
 
 ## v0.4 opcode coverage (gen_server / supervisor blocker set)
 
@@ -819,15 +915,18 @@ Companion landings:
 
 ## Open questions
 
-- **Call stack representation.** v0.1 uses `Vec<ReturnFrame>` where `ReturnFrame`
-  holds just the return IP. At v0.2 it must carry Y-register frames and catch
-  indices; the right structure (separate stack vs. interleaved with Y per BEAM's
-  unified model) must be settled before v0.2 GC integration so the collector can
-  walk the stack as a root set.
-- **`FuncInfo` stack frame population.** A no-op at v0.1; at v0.2 it must write
-  `(module, function, arity)` into the call frame for stack-trace generation in
-  `dreamvm-error`. The frame shape needs agreement with `dreamvm-error`'s scope
-  before v0.2 starts.
+- **Call stack representation.** RESOLVED. The shape settled: `call_stack:
+  Vec<ReturnFrame>` where `ReturnFrame` carries `{ return_ip, return_module,
+  caller_y_top }` for cross-module return + Y-frame restore; Y-registers live in
+  a separate `y_stack` with a `y_top` watermark; catch/try frames live in the
+  paired `catch_stack` / `module_catch_stack`. The collector walks these as the
+  root set.
+- **`FuncInfo` stack frame population.** SETTLED as a no-op. DREAM carries no
+  per-IP source/line metadata, so `func_info` does not populate a stack frame;
+  on fall-through it raises `function_clause` (the BEAM-observable behaviour).
+  Stack traces are materialised from the live call stack at raise time
+  (`build_stacktrace_term`) with `[]` location slots -- a documented DREAM
+  limitation (no `{file, line}` metadata), not an open question.
 - **`ProcessBifCtx` / `#[bif(wants_process = true)]` macro extension** --
   RESOLVED. `wants_process = true` shipped at v0.3 B3c / E2. Process BIFs
   are dispatched via `ProcessBifTable` alongside the main `BifTable`; the

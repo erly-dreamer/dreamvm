@@ -60,7 +60,6 @@ tracing = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
-erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 
