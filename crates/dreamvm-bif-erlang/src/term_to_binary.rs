@@ -336,9 +336,38 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 /// `erlang:binary_to_term/1` -- decode from the external term format.
 ///
 /// Malformed or truncated bytes raise `badarg`, matching OTP.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_term", arity = 1, cost = 1)]
-pub fn bif_binary_to_term_1(bin: Term) -> Result<Term, Exception> {
+///
+/// A non-safe decode interns every atom the payload carries into the node atom
+/// table (OTP's `dec_atom` -> `erts_atom_put`), so a novel atom decoded here is
+/// thereafter resolvable -- and a later `binary_to_term(Bin, [safe])` of the
+/// same atom succeeds.  This requires the node atom table, so the BIF is
+/// `wants_process = true` and is wired into `PROCESS_BIF_REGISTRY` (in
+/// `process.rs`).
+///
+/// OTP source: `external.c` `binary_to_term_1` -> `dec_term` -> `dec_atom`
+/// (`erts_atom_put` when the safe flag is clear, ~3055-3067).
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_term",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_binary_to_term_1(
+    _caller: &Pid,
+    bin: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     let bytes = binary_bytes(&bin)?;
+    // Intern atoms into the node table before the decode (OTP's non-safe
+    // `erts_atom_put`). The walker scans the raw ETF payload, so strip the 131
+    // version byte first (same offset the safe prescan uses). Best-effort:
+    // payload shapes the byte-walk cannot reach (COMPRESSED_EXT, legacy
+    // FUN_EXT) are left to the full decode, which is the authority for badarg
+    // -- interning failure here must not reject an otherwise-valid payload.
+    if bytes.len() > 1 {
+        let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
+    }
     dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
 }
 
@@ -412,6 +441,14 @@ pub fn bif_binary_to_term_2(
         }
     }
     let bytes = binary_bytes(&bin)?;
+    // Non-safe decode interns every decoded atom into the node table (OTP's
+    // `dec_atom` -> `erts_atom_put`); the safe path only looks atoms up
+    // (`erts_atom_get`, handled inside `binary_to_term_with_opts`'s prescan) and
+    // must not create new atoms. Strip the 131 version byte first, then
+    // best-effort intern as in `binary_to_term/1`.
+    if !safe && bytes.len() > 1 {
+        let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
+    }
     dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
         .map_err(|_| Exception::badarg_no_interner())
 }
@@ -443,6 +480,13 @@ mod tests {
             0,
         );
         Pid::new(erl)
+    }
+
+    /// Call `bif_binary_to_term_1_inner` with a fresh process table.
+    fn bif_binary_to_term_1_inner(bin: Term) -> Result<Term, Exception> {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        super::bif_binary_to_term_1_inner(&pid, bin, &mut pt)
     }
 
     /// Call `bif_binary_to_term_2_inner` with a fresh process table.
@@ -660,6 +704,42 @@ mod tests {
         assert!(
             result.is_err(),
             "safe must reject novel atom, got: {result:?}"
+        );
+    }
+
+    /// A non-safe `binary_to_term` interns its decoded atoms into the node
+    /// table, so a later `[safe]` decode of the same novel atom -- on the SAME
+    /// process table -- then succeeds.
+    ///
+    /// This is the OTP safe/non-safe ordering: `dec_atom` calls `erts_atom_put`
+    /// when the safe flag is clear (`external.c` ~3060), making the atom a
+    /// permanent table member that the next `[safe]` decode's `erts_atom_get`
+    /// resolves.  Before the fix, the non-safe decode never populated the node
+    /// table, so the `[safe]` step would always reject.
+    #[test]
+    fn non_safe_decode_interns_atom_for_later_safe_decode() {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        let bin = bif_term_to_binary_1_inner(atom("novel_then_safe_xyzzy")).unwrap();
+
+        // [safe] up front rejects -- the atom is not yet in the node table.
+        assert!(
+            bif_binary_to_term_2_inner(&pid, bin.clone(), list(vec![atom("safe")]), &mut pt)
+                .is_err(),
+            "precondition: [safe] must reject before the non-safe decode interns the atom"
+        );
+
+        // Non-safe binary_to_term/1 decodes AND interns the atom.
+        super::bif_binary_to_term_1_inner(&pid, bin.clone(), &mut pt).unwrap();
+        assert!(
+            pt.atom_table().by_name("novel_then_safe_xyzzy").is_some(),
+            "non-safe binary_to_term/1 must intern the decoded atom (erts_atom_put)"
+        );
+
+        // Now the [safe] decode of the same bytes succeeds.
+        assert!(
+            bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok(),
+            "after a non-safe decode interns the atom, a [safe] decode must succeed"
         );
     }
 

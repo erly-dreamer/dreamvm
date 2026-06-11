@@ -132,11 +132,12 @@ use crate::trace::{
 // `crate::trace::trace_info_body`.  Its shim is imported separately so the
 // `PROCESS_BIF_REGISTRY` entry below can reference it.
 use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
-// `erlang:binary_to_term/2` is `wants_process = true` (the `safe` option needs
-// the node atom table for lookup-only atom resolution); its shim lives in
-// `crate::term_to_binary` and is wired into PROCESS_BIF_REGISTRY here so the
-// BIF is reachable from BEAM bytecode (binary_to_term/1 is a plain BIF).
-use crate::term_to_binary::bif_binary_to_term_2_shim;
+// `erlang:binary_to_term/1,2` are `wants_process = true`: the non-safe decode
+// interns decoded atoms into the node table (`erts_atom_put`) and the `safe`
+// option resolves atoms lookup-only against it (`erts_atom_get`). Both shims
+// live in `crate::term_to_binary` and are wired into PROCESS_BIF_REGISTRY here
+// so the BIFs are reachable from BEAM bytecode.
+use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
@@ -6804,9 +6805,17 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: 1,
         func: bif_node_0_shim,
     },
-    // erlang:binary_to_term/2 is wants_process (the `safe` option resolves
-    // atoms lookup-only against the node atom table). binary_to_term/1 is a
-    // plain BIF; the /2 form must live here or it is unreachable from bytecode.
+    // erlang:binary_to_term/1,2 are wants_process: the non-safe decode interns
+    // decoded atoms into the node table (erts_atom_put) and the /2 `safe` option
+    // resolves atoms lookup-only against it (erts_atom_get). Both forms must
+    // live here or they are unreachable from bytecode.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "binary_to_term",
+        arity: 1,
+        cost: 1,
+        func: bif_binary_to_term_1_shim,
+    },
     ProcessBifEntry {
         module: "erlang",
         function: "binary_to_term",
