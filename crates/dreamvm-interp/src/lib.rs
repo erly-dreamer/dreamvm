@@ -33,7 +33,9 @@ use thiserror::Error;
 mod dispatch;
 mod dispatch_trace;
 
-use dispatch_trace::{DispatchOutcome, TracePidGuard, trace as trace_dispatch};
+use dispatch_trace::{
+    DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_send, trace_send_bif,
+};
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
@@ -8119,6 +8121,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 eff_arity,
                 DispatchOutcome::ProcessBif,
             );
+            trace_send_bif(
+                trace_label,
+                &target_mod_name,
+                &target_fun_name,
+                u64::from(self.process.pid.0.id()),
+                &expanded_args,
+            );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
             discard_pending_pdict_writes(self.process, ctx);
             match ctx
@@ -8816,9 +8825,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ctx.process_bif_table
                                 .lookup(module_name, func_name, dest.arity)
                         {
+                            trace_dispatch(
+                                "CallExt",
+                                module_name,
+                                func_name,
+                                dest.arity,
+                                DispatchOutcome::ProcessBif,
+                            );
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
+                            trace_send_bif(
+                                "CallExt",
+                                module_name,
+                                func_name,
+                                u64::from(self.process.pid.0.id()),
+                                &args,
+                            );
                             discard_pending_pdict_writes(self.process, ctx);
                             match ctx.process_bif_table.dispatch(
                                 idx,
@@ -9632,9 +9655,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ctx.process_bif_table
                                 .lookup(module_name, func_name, dest.arity)
                         {
+                            trace_dispatch(
+                                "CallExtOnly",
+                                module_name,
+                                func_name,
+                                dest.arity,
+                                DispatchOutcome::ProcessBif,
+                            );
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
+                            trace_send_bif(
+                                "CallExtOnly",
+                                module_name,
+                                func_name,
+                                u64::from(self.process.pid.0.id()),
+                                &args,
+                            );
                             discard_pending_pdict_writes(self.process, ctx);
                             match ctx.process_bif_table.dispatch(
                                 idx,
@@ -10883,6 +10920,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
+            trace_dispatch("Bif0", module_name, func_name, 0, DispatchOutcome::Bif);
             match self
                 .bif_table
                 .dispatch(bif_ref, &[])
@@ -10909,6 +10947,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(ctx) = self.proc_ctx.as_mut() {
             // Process-aware BIF fallback (e.g. erlang:self/0).
             if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
+                trace_dispatch(
+                    "Bif0",
+                    module_name,
+                    func_name,
+                    0,
+                    DispatchOutcome::ProcessBif,
+                );
                 discard_pending_pdict_writes(self.process, ctx);
                 match ctx
                     .process_bif_table
@@ -11278,6 +11323,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let to_term = self.process.x_regs[0].clone();
         let msg_term = self.process.x_regs[1].clone();
+
+        // Diagnostic send trace (target `dreamvm_interp::send`, gated
+        // separately from the dispatch stream -- see dispatch_trace docs).
+        // Distinct from the Chain-B BEAM `trace/3` machinery below, which
+        // implements erlang:trace semantics for BEAM-side tracers.
+        trace_send(
+            "Send",
+            u64::from(self.process.pid.0.id()),
+            &to_term,
+            &msg_term,
+        );
 
         // Chain B: emit send trace event BEFORE delivery per OTP semantics.
         // OTP: `trace_send` fires before `ERL_MESSAGE_SEND` in `do_send`
@@ -12391,24 +12447,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let arity_usize = *arity as usize;
         let fun_term = self.process.x_regs[arity_usize].clone();
-        self.dispatch_call_fun_term(fun_term, *arity, "CallFun", true)
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun")
     }
 
     /// Shared dispatch body for `CallFun` and `CallFun2`. Both opcodes
     /// resolve to "invoke this closure with N args from X[0..N]"; they
     /// differ only in how the closure-Term is obtained (X register slot
-    /// vs annotated register operand), in whether dispatch traces fire,
-    /// and in the autoload label string. Factor the body here so the
-    /// closure-resolution rules (badfun, badarity, env binding, external
-    /// fun BIF/process-bif/module-table precedence, regular-closure
+    /// vs annotated register operand) and in the trace/autoload label
+    /// string. Factor the body here so the closure-resolution rules
+    /// (badfun, badarity, env binding, external fun
+    /// BIF/process-bif/module-table precedence, regular-closure
     /// cross-module dispatch, autoload-on-miss) live in exactly one
     /// place.
+    ///
+    /// Both labels trace: the old `trace: bool` flag preserved a
+    /// historical accident (only `op_call_fun` ever emitted dispatch
+    /// events), which made `CallFun2` dispatches -- the opcode modern
+    /// OTP/Elixir compilers emit for fun calls -- invisible in a
+    /// `dreamvm_interp=trace` run.
     fn dispatch_call_fun_term(
         &mut self,
         fun_term: Term,
         arity: u32,
         label: &'static str,
-        trace: bool,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
         let closure = match &fun_term.0 {
@@ -12438,9 +12499,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
             if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, arity) {
-                if trace {
-                    trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Bif);
-                }
+                trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Bif);
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
@@ -12469,18 +12528,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, arity))
             {
-                if trace {
-                    trace_dispatch(
-                        label,
-                        &mod_name,
-                        &fun_name,
-                        arity,
-                        DispatchOutcome::ProcessBif,
-                    );
-                }
+                trace_dispatch(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                    DispatchOutcome::ProcessBif,
+                );
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
+                trace_send_bif(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    u64::from(self.process.pid.0.id()),
+                    &args,
+                );
                 let ctx = self.proc_ctx.as_mut().expect("checked above");
                 discard_pending_pdict_writes(self.process, ctx);
                 match ctx
@@ -12524,15 +12588,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the same dispatcher CallExt does; the module-dispatch
                 // arm below would run erlang.beam's `nif_error(undefined)`
                 // stub (or signal a doomed autoload).
-                if trace {
-                    trace_dispatch(
-                        label,
-                        &mod_name,
-                        &fun_name,
-                        arity,
-                        DispatchOutcome::Intercept,
-                    );
-                }
+                trace_dispatch(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                    DispatchOutcome::Intercept,
+                );
                 match rt_result {
                     Ok(v) => {
                         self.process.x_regs[0] = v;
@@ -12548,15 +12610,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let entry =
                                 find_function_entry_ip(target_mod, &closure.function, arity);
                             if let Some(ip) = entry {
-                                if trace {
-                                    trace_dispatch(
-                                        label,
-                                        &mod_name,
-                                        &fun_name,
-                                        arity,
-                                        DispatchOutcome::UserModule,
-                                    );
-                                }
+                                trace_dispatch(
+                                    label,
+                                    &mod_name,
+                                    &fun_name,
+                                    arity,
+                                    DispatchOutcome::UserModule,
+                                );
                                 self.process.call_stack.push(ReturnFrame {
                                     return_ip: self.process.ip + 1,
                                     return_module: Some(Arc::clone(&self.cur_module)),
@@ -12685,7 +12745,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let fun_term = eval_register(*fun_reg, self.process)?;
-        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2", false)
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2")
     }
 
     /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].
@@ -12767,6 +12827,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &fun_name_str,
                 *arity,
                 DispatchOutcome::ProcessBif,
+            );
+            trace_send_bif(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                u64::from(self.process.pid.0.id()),
+                &args,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
             discard_pending_pdict_writes(self.process, ctx);
@@ -13131,6 +13198,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &fun_name_str,
                 *arity,
                 DispatchOutcome::ProcessBif,
+            );
+            trace_send_bif(
+                "ApplyLast",
+                &mod_name_str,
+                &fun_name_str,
+                u64::from(self.process.pid.0.id()),
+                &args,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
             discard_pending_pdict_writes(self.process, ctx);

@@ -9,11 +9,12 @@
 //! Disabled by default: `tracing`'s callsite-filter mechanism gates the
 //! events at compile-callsite level -- when no subscriber has enabled the
 //! target+level, the cost is a single atomic load (cheaper than the old
-//! `OnceLock` gate). Enable for a run with:
+//! `OnceLock` gate). Enable for a run via any entry point that installs
+//! the dreamvm-logging subscriber (the CLI does; bare `cargo test`
+//! binaries do not):
 //!
 //! ```sh
-//! DREAM_LOG=dreamvm_interp=trace cargo test -p dreamvm --test phase3_otp_boot \
-//!   -- --nocapture
+//! DREAM_LOG=dreamvm_interp=trace dream erl -- -noshell
 //! ```
 //!
 //! ## Event fields
@@ -24,6 +25,38 @@
 //! - `outcome` -- one of `bif`, `process_bif`, `intercept`, `user_module`,
 //!   `autoload`, `undef`.
 //!
+//! ## Send events (`dreamvm_interp::send`)
+//!
+//! Message sends get their own target, gated separately from the
+//! dispatch stream because of volume: a busy node sends orders of
+//! magnitude more messages than it resolves cross-module calls, and a
+//! diagnosis that needs dispatch events usually drowns in send events
+//! (and vice versa). One event fires per send op -- the `!` operator
+//! (`Instruction::Send`) and the `erlang:send/2,3` BIF -- via
+//! [`trace_send`] / [`trace_send_bif`]. Enable with:
+//!
+//! ```text
+//! DREAM_LOG=dreamvm_interp::send=trace
+//! ```
+//!
+//! (`DREAM_LOG=dreamvm_interp=trace` enables both targets.)
+//!
+//! Fields:
+//!
+//! - `site` -- `"Send"` for the `!` opcode; the dispatch-site label
+//!   (`"CallExt"`, `"Apply"`, ...) for the `erlang:send` BIF routes.
+//! - `from` -- the sending process's pid id (u64).
+//! - `to` -- a cheap target summary: `pid<N>`, `name:foo`,
+//!   `name:foo@node`, `alias`, `port`, or a type tag.
+//! - `msg` -- a cheap payload summary (type tag + tuple arity + atom
+//!   head, e.g. `tuple/4:io_request`), NOT the full term. Whole-term
+//!   formatting of arbitrary payloads is unbounded work; the summary
+//!   keeps an enabled trace run usable on high-volume send paths.
+//!
+//! Both summaries are computed only after the callsite-filter check
+//! passes, so the disabled-path cost stays the single atomic load this
+//! module promises.
+//!
 //! ## Pid attribution
 //!
 //! `TracePidGuard::install(pid)` is called by the dispatch loop at every slot
@@ -32,6 +65,8 @@
 //! and restore the outer value so re-entries attribute correctly.
 
 use std::cell::Cell;
+
+use dreamvm_term::{Repr, Term};
 
 thread_local! {
     /// The currently-dispatching process's pid label, for the trace event.
@@ -155,6 +190,12 @@ impl DispatchOutcome {
 /// ```
 #[inline(always)]
 pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: DispatchOutcome) {
+    // Gate BEFORE the thread-local read: the disabled-path cost must stay
+    // the callsite-filter atomic load alone. Reading CURRENT_PID first made
+    // every dispatch site pay a TLS access even with tracing off.
+    if !tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
+        return;
+    }
     let pid = CURRENT_PID.with(|c| c.get());
     match pid {
         Some(pid) => tracing::trace!(
@@ -235,6 +276,109 @@ pub fn trace_autoload_exit(module: &str, outcome: &str) {
     );
 }
 
+/// Emit a message-send trace event at target `"dreamvm_interp::send"`.
+///
+/// Call site: the `!` operator (`Instruction::Send` -- `site = "Send"`).
+/// The BIF routes go through [`trace_send_bif`] instead, which filters
+/// on the dispatched MFA.
+///
+/// Disabled-path cost is the callsite-filter atomic load; the `to`/`msg`
+/// summaries are only computed once a subscriber has enabled the
+/// target+level (see the module docs for the field shapes).
+#[inline(always)]
+pub fn trace_send(site: &str, from: u64, to: &Term, msg: &Term) {
+    if !tracing::enabled!(target: "dreamvm_interp::send", tracing::Level::TRACE) {
+        return;
+    }
+    emit_send(site, from, to, msg);
+}
+
+/// Emit a send trace event iff the dispatched process BIF is
+/// `erlang:send/2,3`.
+///
+/// Call sites: every `process_bif_table.dispatch` path (`CallExt`,
+/// `CallExtOnly`, `Apply`, `ApplyLast`, the `erlang:apply/2,3`
+/// intercepts, `CallFun`/`CallFun2` external funs). Placing the MFA
+/// filter here keeps the dispatch sites one-liners and keeps the
+/// disabled-path cost at the single callsite-filter atomic load --
+/// the name comparison only runs when the target is enabled.
+#[inline(always)]
+pub fn trace_send_bif(site: &str, module: &str, function: &str, from: u64, args: &[Term]) {
+    if !tracing::enabled!(target: "dreamvm_interp::send", tracing::Level::TRACE) {
+        return;
+    }
+    if module == "erlang"
+        && function == "send"
+        && let [to, msg, ..] = args
+    {
+        emit_send(site, from, to, msg);
+    }
+}
+
+/// Shared emission body for [`trace_send`] / [`trace_send_bif`].
+///
+/// `#[cold]`: callers have already passed the enabled-check, so this
+/// runs only under an active subscriber; keeping the formatting out of
+/// the inlined fast path keeps the send opcode's disabled-path code
+/// size small.
+#[cold]
+fn emit_send(site: &str, from: u64, to: &Term, msg: &Term) {
+    tracing::trace!(
+        target: "dreamvm_interp::send",
+        site,
+        from,
+        to = %send_target_summary(to),
+        msg = %payload_summary(msg),
+        "send"
+    );
+}
+
+/// Cheap summary of a send target: `pid<N>` / `name:foo` /
+/// `name:foo@node` / `alias` / `port`, falling back to the payload
+/// type tag for malformed targets (the send itself will badarg; the
+/// trace still names the shape).
+fn send_target_summary(to: &Term) -> String {
+    match &to.0 {
+        Repr::Pid(p) => format!("pid<{}>", p.inner().id()),
+        Repr::Atom(a) => format!("name:{}", a.atom()),
+        Repr::Tuple(e) if e.len() == 2 => match (&e[0].0, &e[1].0) {
+            (Repr::Atom(name), Repr::Atom(node)) => {
+                format!("name:{}@{}", name.atom(), node.atom())
+            }
+            _ => "tuple/2".to_string(),
+        },
+        Repr::Ref(_) => "alias".to_string(),
+        Repr::Port(_) => "port".to_string(),
+        _ => payload_summary(to),
+    }
+}
+
+/// Cheap summary of a message payload: a type tag plus the most useful
+/// disambiguator (tuple arity + atom head, atom name, binary byte
+/// length). Deliberately NOT a full term formatting -- payloads are
+/// unbounded and the send target is high-volume even when enabled.
+fn payload_summary(t: &Term) -> String {
+    match &t.0 {
+        Repr::Int(_) | Repr::BigInt(_) => "integer".to_string(),
+        Repr::Float(_) => "float".to_string(),
+        Repr::Atom(a) => format!("atom:{}", a.atom()),
+        Repr::Ref(_) => "ref".to_string(),
+        Repr::Fun(_) => "fun".to_string(),
+        Repr::Port(_) => "port".to_string(),
+        Repr::Resource(_) => "resource".to_string(),
+        Repr::Pid(_) => "pid".to_string(),
+        Repr::Tuple(e) => match e.first().map(|h| &h.0) {
+            Some(Repr::Atom(a)) => format!("tuple/{}:{}", e.len(), a.atom()),
+            _ => format!("tuple/{}", e.len()),
+        },
+        Repr::Map(_) | Repr::HamtMap(_) => "map".to_string(),
+        Repr::Nil => "[]".to_string(),
+        Repr::Cons(_) => "list".to_string(),
+        Repr::Binary(b) => format!("binary/{}", b.len()),
+        _ => "term".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +393,63 @@ mod tests {
         assert_eq!(DispatchOutcome::UserModule.as_str(), "user_module");
         assert_eq!(DispatchOutcome::Autoload.as_str(), "autoload");
         assert_eq!(DispatchOutcome::Undef.as_str(), "undef");
+    }
+
+    /// The send-event summaries stay cheap and stable: a type tag plus
+    /// the named disambiguators, never a full term rendering. Consumers
+    /// grep these shapes (`tuple/4:io_request`, `name:rex@kryten`) out
+    /// of boot traces, so the formats are part of the trace contract.
+    #[test]
+    fn send_summaries_match_documented_shape() {
+        let atom = |s: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid test atom"))
+        };
+
+        // Payload summaries.
+        assert_eq!(payload_summary(&Term(Repr::Int(42))), "integer");
+        assert_eq!(payload_summary(&atom("smeghead")), "atom:smeghead");
+        assert_eq!(
+            payload_summary(&Term(Repr::Tuple(vec![
+                atom("io_request"),
+                Term(Repr::Int(1)),
+                Term(Repr::Int(2)),
+                Term(Repr::Nil),
+            ]))),
+            "tuple/4:io_request"
+        );
+        assert_eq!(
+            payload_summary(&Term(Repr::Tuple(vec![
+                Term(Repr::Int(3)),
+                Term(Repr::Int(4))
+            ]))),
+            "tuple/2"
+        );
+        assert_eq!(payload_summary(&Term(Repr::Nil)), "[]");
+        assert_eq!(
+            payload_summary(&Term(Repr::Cons(Box::new((
+                Term(Repr::Int(1)),
+                Term(Repr::Nil)
+            ))))),
+            "list"
+        );
+        assert_eq!(
+            payload_summary(&Term(Repr::Binary(vec![1, 2, 3]))),
+            "binary/3"
+        );
+
+        // Target summaries.
+        assert_eq!(send_target_summary(&atom("rex")), "name:rex");
+        assert_eq!(
+            send_target_summary(&Term(Repr::Tuple(vec![atom("rex"), atom("kryten")]))),
+            "name:rex@kryten"
+        );
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("static node name is a valid atom");
+        let pid = Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            node, 79, 0, 0,
+        ))));
+        assert_eq!(send_target_summary(&pid), "pid<79>");
     }
 
     /// The trace-pid thread-local starts cleared, an outermost guard
