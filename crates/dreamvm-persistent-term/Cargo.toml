@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Global persistent-term K-V store with heap-scan-on-write coordination"
+description = "Per-VM persistent_term K-V store (RwLock<HashMap>, deep-copy-on-get)"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
