@@ -323,6 +323,43 @@ fn chardata_depth_exceeded() {
     );
 }
 
+#[test]
+fn non_finite_floats_cannot_reach_the_renderer() {
+    // The float write path (fwrite_g_shortest / float_data) asserts finiteness
+    // and relies on `{:e}` carrying an exponent. That invariant is upheld at
+    // the erly-etf boundary, not inside io-lib: a `Term::Float` can only carry
+    // a finite value. This test pins that guarantee so the renderer's
+    // debug_assert / .expect can never be a reachable release-build panic.
+    //
+    // OTP behaves identically: `binary_to_term` raises `badarg` on non-finite
+    // float bytes, so a non-finite float never enters an OTP term graph either.
+    // Rendering "nan"/"inf" would therefore be OTP-unfaithful fabrication.
+
+    // 1. The only public EtfFloat constructor rejects NaN/Infinity.
+    assert!(EtfFloat::try_from(f64::NAN).is_err());
+    assert!(EtfFloat::try_from(f64::INFINITY).is_err());
+    assert!(EtfFloat::try_from(f64::NEG_INFINITY).is_err());
+
+    // 2. The ETF decoder rejects non-finite float bytes (NEW_FLOAT_EXT, tag
+    //    70). These are the IEEE-754 big-endian bytes for NaN and +Infinity.
+    let nan_etf = [131u8, 70, 0x7F, 0xF8, 0, 0, 0, 0, 0, 0];
+    let inf_etf = [131u8, 70, 0x7F, 0xF0, 0, 0, 0, 0, 0, 0];
+    assert!(
+        erly_etf::decode_with_prefix(&nan_etf).is_err(),
+        "ETF decode must reject a NaN float"
+    );
+    assert!(
+        erly_etf::decode_with_prefix(&inf_etf).is_err(),
+        "ETF decode must reject an Infinity float"
+    );
+
+    // 3. Finite floats render through both the write path and the ~e/~f/~g
+    //    fixed-precision path without incident.
+    assert_eq!(write(&f(1.5)), "1.5");
+    assert_eq!(write(&f(-0.0)), "-0.0");
+    assert_eq!(format("~e", &[f(1.5)]).unwrap(), "1.50000e+0");
+}
+
 /// Build a non-negative `Term::BigInt` from a value. The erly ETF decoder
 /// never normalises a SMALL_BIG/LARGE_BIG term down to `Term::Integer`, so a
 /// codepoint that was bignum-encoded on the wire arrives as a `BigInt` even

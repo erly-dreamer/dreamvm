@@ -19,8 +19,21 @@
 
 /// `io_lib_format:fwrite_g/1` -- the shortest round-trip form
 /// (`float_to_list(F, [short])`). Used by `~w`, `~p`, and `~g` default.
+///
+/// `f` is always finite: every `f64` reaching this path comes from
+/// `EtfFloat::value()`, and `EtfFloat` is a validated identity type whose
+/// only constructor (`TryFrom<f64>`) rejects NaN/Infinity, while the ETF
+/// decoder rejects non-finite float bytes with `DecodeError::NonFiniteFloat`.
+/// This mirrors OTP: `binary_to_term` raises `badarg` on non-finite float
+/// bytes, so a non-finite float never enters a term graph there either. The
+/// finiteness `debug_assert` documents that construction guarantee; the
+/// scientific-split helpers below rely on it (`{:e}` always carries an `e`
+/// for a finite value).
 pub(crate) fn fwrite_g_shortest(f: f64) -> String {
-    debug_assert!(f.is_finite(), "Term::Float is constructed finite");
+    debug_assert!(
+        f.is_finite(),
+        "EtfFloat guarantees finite; non-finite float bytes are rejected at ETF decode"
+    );
     let sign = f.is_sign_negative();
     let abs = f.abs();
 
@@ -136,7 +149,11 @@ fn render_scientific(out: &mut String, digits: &[u8], olength: i32, scientific_e
 /// Split Rust `{:e}` output "<int>[.<frac>]e<exp>" into the joined
 /// significant digits and the scientific exponent.
 fn split_scientific(s: &str) -> (String, i32) {
-    let (mantissa, exp) = s.split_once('e').expect("{:e} always has an exponent");
+    // `{:e}` always carries an `e` for a finite f64; EtfFloat guarantees the
+    // input is finite (NaN/Inf would render as "nan"/"inf" with no exponent).
+    let (mantissa, exp) = s
+        .split_once('e')
+        .expect("finite EtfFloat: {:e} always has an exponent");
     let exp: i32 = exp.parse().expect("exponent is an integer");
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
     (digits, exp)
@@ -153,7 +170,10 @@ fn split_scientific(s: &str) -> (String, i32) {
 fn float_data(abs: f64) -> (Vec<u8>, i32) {
     // Rust `{:.20e}` matches OTP's `%.20e` mantissa digits exactly.
     let s = format!("{abs:.20e}");
-    let (mantissa, exp) = s.split_once('e').expect("scientific form");
+    // Finite by EtfFloat construction, so `{:.20e}` always carries an `e`.
+    let (mantissa, exp) = s
+        .split_once('e')
+        .expect("finite EtfFloat: scientific form has an exponent");
     let digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
     let exp: i32 = exp.parse().expect("exponent");
     (digits, exp + 1)
