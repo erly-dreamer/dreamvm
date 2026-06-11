@@ -97,7 +97,7 @@ pub enum PgClientError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeMember { call: &'static str, got: TermDescription },
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone { call: &'static str },
 }

@@ -20,7 +20,6 @@ erly-rpc-tokio = { path = "../erly-rpc-tokio" }
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
