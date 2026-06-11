@@ -185,9 +185,11 @@ per-process decode).
 
 - **Mock-adapter tests** (`tests/reply_unwrapping.rs`): drive each async
   method through `erly_otp_harness::mock_async::MockAsyncAdapter`; assert
-  happy-path reply envelopes (`info` undefined -> `None`, `list_processes`
-  pid list, empty list), live-only failure paths (`NodeDown` on adapter
-  send error, `BadRpc` detection), and `NodeDown` display.
+  happy-path reply envelopes (`info` undefined -> `None`, `info_items`
+  status subset -> decoded `ProcessInfo` and `undefined` -> `None`,
+  `list_processes` pid list, empty list), live-only failure paths
+  (`NodeDown` on adapter send error, `BadRpc` detection), and `NodeDown`
+  display.
 - **Unit tests** (`src/error.rs`): `From<DriveError<E>>` and
   `From<ProcessInfoError>` conversions; display assertions for each
   error variant.

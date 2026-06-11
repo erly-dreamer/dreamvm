@@ -14,7 +14,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
 
-use erly_process_info_tokio::{ProcessInfoTokioClient, ProcessInfoTokioClientError};
+use erly_process_info_tokio::{
+    Item, ProcessInfoTokioClient, ProcessInfoTokioClientError, ProcessStatus,
+};
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -75,6 +77,43 @@ async fn list_processes_empty_returns_empty() {
     let live = build_live(vec![Term::Nil]);
     let result = live.list_processes().await.expect("list_processes");
     assert!(result.is_empty());
+}
+
+/// `info_items` flows the `erlang:process_info(Pid, [Items])` reply through
+/// the async drive loop and decodes the requested subset.
+///
+/// Mirrors the blocking sibling's `Item::Status` lifecycle path: OTP replies
+/// with a `[{status, waiting}]` proplist for the single requested item, which
+/// the codec decodes into `ProcessInfo::status`.
+#[tokio::test]
+async fn info_items_decodes_requested_subset() {
+    let reply = proper_list(vec![Term::Tuple(vec![
+        atom_term("status"),
+        atom_term("waiting"),
+    ])]);
+    let live = build_live(vec![reply]);
+    let pid = make_pid();
+
+    let info = live
+        .info_items(&pid, &[Item::Status])
+        .await
+        .expect("info_items")
+        .expect("process still alive");
+
+    assert_eq!(info.status, Some(ProcessStatus::Waiting));
+}
+
+/// `info_items` on an exited process returns `Ok(None)` (OTP replies
+/// `undefined`), confirming the dead-pid path also threads the async loop.
+#[tokio::test]
+async fn info_items_undefined_returns_none() {
+    let live = build_live(vec![atom_term("undefined")]);
+    let pid = make_pid();
+    let result = live
+        .info_items(&pid, &[Item::Status])
+        .await
+        .expect("info_items");
+    assert!(result.is_none());
 }
 
 // ---------------------------------------------------------------------------
