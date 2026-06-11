@@ -4,7 +4,7 @@
 //!
 //! This module produces and consumes the exact term shape that OTP's
 //! `asn1rt_nif` NIF uses, transcribed from
-//! `lib/asn1/c_src/asn1_erl_nif.c` (OTP 28.3).
+//! `lib/asn1/c_src/asn1_erl_nif.c` (OTP 29.0.1).
 //!
 //! ### Tag encoding (decode output / encode input)
 //!
@@ -92,6 +92,16 @@ impl DecodeError {
             pos,
         }
     }
+    /// The recursion-bound hit. OTP returns a bare `ASN1_ERROR` (-1) from the
+    /// stack-depth guard, which `make_ber_error_term` maps to the `unknown`
+    /// reason (the `default:` arm). OTP source: `ber_decode_value` lines
+    /// 954-958, `make_ber_error_term` lines 1251-1253.
+    fn unknown(pos: usize) -> Self {
+        DecodeError {
+            reason: "unknown",
+            pos,
+        }
+    }
 }
 
 /// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises.
@@ -169,12 +179,18 @@ fn decode_value(
     depth: usize,
     buf_len: usize,
 ) -> Result<Term, DecodeError> {
-    // Recursion bound. OTP's heuristic caps at 8192 pointer words; a flat
-    // 1024-level cap is well beyond any real DER structure. OTP returns a bare
-    // ASN1_ERROR (-1) here, which `make_ber_error_term` maps to the "unknown"
-    // reason; DREAM uses invalid_value as the closest published reason.
+    // Recursion bound. OTP guards against deep nesting with a C-stack-distance
+    // heuristic (`abs((char*)value - (char*)ib_index) >= sizeof(void*) * 8192`,
+    // lines 954-958) and returns a bare ASN1_ERROR (-1), which
+    // `make_ber_error_term` maps to the `unknown` reason. The exact firing
+    // depth and the reported byte position are a function of OTP's C
+    // stack-frame size for `ber_decode_value` -- implementation-defined, not
+    // part of the BER contract, and not portably reproducible. DREAM uses a
+    // flat depth cap (well beyond any real DER structure) and matches OTP's
+    // reproducible behaviour: the `unknown` reason atom. The reported position
+    // is DREAM's cursor, not OTP's stack-derived value.
     if depth > 1024 {
-        return Err(DecodeError::value(*ib_index));
+        return Err(DecodeError::unknown(*ib_index));
     }
 
     let len_byte = buf[*ib_index];
@@ -366,8 +382,12 @@ fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
         Repr::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
         _ => return Err(()),
     };
+    // OTP's `ber_encode_tag` reads the tag with `enif_get_uint`, which
+    // rejects any term that does not fit an `unsigned int` (0..=u32::MAX).
+    // A negative tag, or one above u32::MAX, returns ASN1_ERROR -> {error,-1}.
+    // OTP source: `ber_encode_tag`, lines 1102-1106.
     let tag_uint = match &tag_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u32,
+        Repr::Int(n) if (0..=u32::MAX as i64).contains(n) => *n as u32,
         _ => return Err(()),
     };
 
@@ -485,7 +505,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DER test vectors
     //
-    // All decode/roundtrip vectors are verified against OTP 28.3
+    // All decode/roundtrip vectors are verified against OTP 29.0.1
     // `asn1rt_nif:decode_ber_tlv/1` and `asn1rt_nif:encode_ber_tlv/1` and
     // committed to the oracle TOML. See `tests/oracles/asn1_ber_oracle.toml`.
     // -----------------------------------------------------------------------
@@ -628,6 +648,85 @@ mod tests {
         let err = decode_ber_tlv_inner(input).expect_err("lenoflen overflow must error");
         let reason = exit_reason(&err);
         assert_error_asn1_reason_pos(&reason, "invalid_length", 6);
+    }
+
+    /// Recursion-bound nesting maps to OTP's `unknown` reason atom.
+    ///
+    /// OTP's stack-depth guard returns a bare `ASN1_ERROR` (-1), which
+    /// `make_ber_error_term` maps to `unknown`. Observed against OTP 29.0.1:
+    /// 2048 nested `<<16#A0,16#80,...>>` indefinite wrappers yield
+    /// `exit({error,{asn1,{unknown,_Pos}}})`. The byte position is
+    /// implementation-defined (OTP's stack layout), so this only pins the
+    /// reason atom, not the position.
+    #[test]
+    fn decode_deep_nesting_uses_unknown_reason() {
+        // 2048 nested indefinite-length constructed wrappers, never terminated.
+        let mut bytes = Vec::with_capacity(4096);
+        for _ in 0..2048 {
+            bytes.insert(0, 0x80);
+            bytes.insert(0, 0xA0);
+        }
+        let err =
+            decode_ber_tlv_inner(Term(Repr::Binary(bytes))).expect_err("deep nesting must error");
+        let reason = exit_reason(&err);
+        // {error, {asn1, {unknown, Pos}}}
+        let outer = match &reason.0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{error, _}}, got {other:?}"),
+        };
+        assert_eq!(outer[0], Term::atom("error".parse().unwrap()));
+        let asn1_tuple = match &outer[1].0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{asn1, _}}, got {other:?}"),
+        };
+        assert_eq!(asn1_tuple[0], Term::atom("asn1".parse().unwrap()));
+        let reason_pos = match &asn1_tuple[1].0 {
+            Repr::Tuple(e) if e.len() == 2 => e,
+            other => panic!("expected {{Reason, Pos}}, got {other:?}"),
+        };
+        assert_eq!(
+            reason_pos[0],
+            Term::atom("unknown".parse().unwrap()),
+            "recursion-bound reason must be `unknown`, matching OTP"
+        );
+    }
+
+    /// A tag integer above `u32::MAX` is rejected with `{error, -1}`, matching
+    /// OTP's `enif_get_uint` in `ber_encode_tag`.
+    ///
+    /// OTP 29.0.1: `encode_ber_tlv({4294967296, <<>>})` -> `{error,-1}`;
+    /// `encode_ber_tlv({4294967295, <<>>})` -> `<<223,131,255,127,0>>`.
+    #[test]
+    fn encode_oversized_tag_returns_error_tuple() {
+        // 2^32 is one past u32::MAX -> OTP rejects.
+        let tlv = Term(Repr::Tuple(vec![
+            Term(Repr::Int(4_294_967_296)),
+            Term(Repr::Binary(vec![])),
+        ]));
+        let result = encode_ber_tlv_inner(tlv).expect("encode must return a value");
+        match result.into_repr() {
+            Repr::Tuple(ref e) if e.len() == 2 => {
+                assert_eq!(e[0], Term::atom("error".parse().unwrap()));
+                assert_eq!(e[1], Term(Repr::Int(-1)));
+            }
+            other => panic!("expected {{error, -1}} for oversized tag, got {other:?}"),
+        }
+    }
+
+    /// The maximum `u32` tag (`4294967295`) still encodes; the boundary is
+    /// exact. OTP 29.0.1: `encode_ber_tlv({4294967295, <<>>})` ->
+    /// `<<223,131,255,127,0>>`.
+    #[test]
+    fn encode_max_u32_tag_succeeds() {
+        let tlv = Term(Repr::Tuple(vec![
+            Term(Repr::Int(4_294_967_295)),
+            Term(Repr::Binary(vec![])),
+        ]));
+        let result = encode_ber_tlv_inner(tlv).expect("encode must succeed at u32::MAX tag");
+        match &result.0 {
+            Repr::Binary(b) => assert_eq!(b, &[223, 131, 255, 127, 0]),
+            other => panic!("expected binary, got {other:?}"),
+        }
     }
 
     /// `encode_ber_tlv` on malformed input returns `{error, -1}`, not an
