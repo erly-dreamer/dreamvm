@@ -21,21 +21,42 @@ dependencies]` only; ships no production code.
   fixture state loaded into it. All test interaction flows through
   this type.
 
-- **`Harness::new() -> Self`** -- constructs a fresh `Vm` and returns
-  a `Harness` wrapping it. Sets up no fixtures; the caller loads them
-  explicitly. Defers to `Vm::new`'s own budget (< 1ms at v0.1; no
-  fixture I/O).
+- **`Harness::new() -> Self`** -- constructs a fresh `Vm`, calls
+  [`init_tracing`] so `DREAM_LOG=...` surfaces trace events without
+  per-test setup, then preloads the `otp/lists` and `otp/maps` fixture
+  bytes. The preloads are a baseline for fixtures that call the
+  iterator-shaped higher-order BIFs (`lists:*`, `maps:*`): those
+  intercepts were dropped at v0.5 in favour of the `.beam` user-module
+  body, which requires the module to be loaded, so a code-path-free
+  harness would otherwise `undef` those calls. Beyond the two preloads
+  the caller loads fixtures explicitly. No background threads.
+
+- **`Harness::default()`** -- equivalent to `Harness::new()`.
+
+- **`Harness::run_scheduled(module, function, args) -> CallResult`**
+  -- wraps `Vm::run_scheduled`, driving the call through the
+  multi-process scheduler instead of the synchronous `Vm::call` path.
+  Use this for fixtures that need a live mailbox and process table
+  (`self() ! Msg` / `receive`, e.g. `wait_timeout`, `recv_marker`).
+  The module must already be loaded.
+
+- **`pub fn init_tracing()`** -- idempotent `tracing` subscriber
+  installer. No-op unless `DREAM_LOG` is set; installs a
+  `tracing_subscriber::fmt` layer filtered by the `DREAM_LOG`
+  directive. Called automatically by `Harness::new`; exposed for tests
+  that want tracing without a harness.
 
 - **`Harness::load_fixture(name: &str) -> Result<(), HarnessError>`**
   -- looks up a compiled `.beam` by name from `dreamvm-test-fixtures`
   and loads it into the owned `Vm`. `name` is the bare fixture name
-  (`"factorial"`); the harness resolves the path. Returns
-  `HarnessError::FixtureNotFound` if the name is unknown;
-  `HarnessError::LoadError(dreamvm::VmError)` on `Vm::load` failure.
+  (`"factorial"`). For flat names the harness resolves a path via
+  `fixture_path`; for `otp/*` names it loads the embedded bytes via
+  `Vm::load_bytes`. Returns `HarnessError::FixtureNotFound` if the name
+  is unknown; `HarnessError::VmError(dreamvm::VmError)` on load failure.
 
 - **`Harness::call(module: &str, function: &str, args: &[Term]) -> CallResult`**
-  -- wraps `Vm::call`. Returns a `CallResult`, a result wrapper with
-  assertion helpers:
+  -- wraps `Vm::call`. Returns a `CallResult` -- a wrapper over a
+  `pub result: Result<Term, VmError>` field, with assertion helpers:
   - `.expect_ok(self) -> Term` -- asserts no exception; returns the
     return value; panics with a helpful message otherwise.
   - `.expect_exception(self) -> dreamvm_error::Exception` -- asserts an
@@ -44,9 +65,9 @@ dependencies]` only; ships no production code.
   - `.expect_value(self, expected: Term)` -- assert helper for a known
     return value; panics with a diff if the result is `Err` or the
     value differs.
-  - `.expect_reductions(self, n: u64)` -- deferred to v0.2 with the
-    reduction-count oracle (see `dreamvm-interp` Deferred section);
-    not present at v0.1.
+
+  A reduction-count assertion (`expect_reductions`) is not present;
+  it lands with the reduction-count oracle in `dreamvm-interp`.
 
 - **`pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError>`**
   -- loads a committed oracle TOML from `path` and deserialises it
@@ -97,13 +118,24 @@ dependencies]` only; ships no production code.
 
   Supported notation:
   - **Integers**: decimal with optional leading `-` (`0`, `-1`,
-    `2432902008176640000`).
+    `2432902008176640000`). Values outside `i64` parse as bignums.
+  - **Floats**: decimal with a fractional part and optional exponent
+    (`1.0`, `-3.14`, `1.5e3`). A bare integer followed by a `.` with no
+    fractional digit stays an integer (the dot is left for the caller).
   - **Atoms**: bare identifiers (`foo`, `ok`, `true`) and single-quoted
-    atoms (`'with spaces'`, `'it\'s'`).  Single-quote escape `\'`
-    supported.
+    atoms (`'with spaces'`, `'it\'s'`, `'café'`). Single-quote escape
+    `\'` supported; quoted-atom bodies are decoded as UTF-8. Bare atoms
+    are ASCII only (`[a-z_][a-zA-Z0-9_@]*`), matching OTP's `~p`
+    printer, which always quotes non-ASCII atoms.
   - **Lists**: `[1, 2, 3]`, `[]` (nil), nested.  Proper lists only
     (see Deferred: improper cons).
   - **Tuples**: `{ok, 42}`, `{}`, nested.
+  - **Binaries**: `<<>>`, byte-integer segments `<<1, 2, 255>>`
+    (`0..=255`), double-quoted string segments `<<"GET">>`, and mixes
+    `<<"GET", 32>>`. String segments expand to their codepoints' UTF-8
+    bytes, matching OTP's default utf8 source encoding (so `<<"é">>`
+    parses to `<<195, 169>>`, not `<<233>>`). Bit-size segments
+    (`<<X:4>>`) are unsupported -- DREAM has no bitstring `Repr` yet.
   - **Pid / Ref placeholders**: require `parse_term_with_bindings`
     (see below); `parse_term_notation` returns `Err` if the input
     contains a placeholder.
@@ -127,7 +159,8 @@ dependencies]` only; ships no production code.
 
 - **`pub struct ParseError`** -- returned by `parse_term_notation` and
   `parse_term_with_bindings` on malformed input.  Implements
-  `Display`, `Debug`, `Clone`, `PartialEq`, and `std::error::Error`.
+  `Display`, `Debug`, `Clone`, `PartialEq`, `Eq`, and
+  `std::error::Error`.
 
 - **`gen_oracle_input` helpers** -- curated-input builders used by the
   xtask oracle-generation subcommands when constructing the input sets
@@ -187,14 +220,6 @@ dependencies]` only; ships no production code.
   a look-ahead change in the list parser. Lands when the first oracle
   entry needs it.
 
-- **Float notation.** `1.0`, `-3.14`. v0.6-IN. *Engineering reason:* no
-  BIF oracle entry currently requires a float literal. Lands when the
-  first BIF oracle entry needs a float value.
-
-- **Binary notation.** `<<1, 2, 3>>` or `<<"hello">>`. v0.6-IN.
-  *Engineering reason:* binary oracle entries need structured notation;
-  lands with the binary-oracle pass.
-
 - **Map notation.** `#{key => value}`. v0.6-IN. *Engineering reason:*
   map-returning BIFs are present but no oracle entry currently needs map
   notation. Notation lands when the first oracle entry needs it.
@@ -238,90 +263,105 @@ Completed. All items below shipped at v0.1.
   API (previously private `Option<Term>`-returning).
 - `parse_term_with_bindings` and `TermBindings` added.
 - `ParseError` public type with `Display` / `Error` impls.
-- Parser handles integers (regression-safe), atoms (bare and quoted),
-  lists (proper), tuples, and `Pid(N)` / `Ref(N)` placeholders.
-- 29 new parser unit tests (55 total; was 26).
+- Parser handles integers (regression-safe), bignums, floats, atoms
+  (bare and quoted), lists (proper), tuples, binaries, and
+  `Pid(N)` / `Ref(N)` placeholders.
+- Parser unit tests grew with the notation surface; the in-crate suite
+  is the live source of truth for the count (`cargo test -p
+  dreamvm-test-harness`).
 - All v0.1 oracle integration tests (dreamvm-bif-erlang, dreamvm-interp)
   continue to pass unchanged.
-- Deferred items (improper cons, floats, binaries, maps) scope-doc'd
-  with concrete engineering reasons.
+- Deferred items (improper cons, map notation) scope-doc'd with concrete
+  engineering reasons.
 - Scope doc bumped to Milestone: v0.2 and `Status: ready`.
 
 ## Performance budget
 
-- **`Harness::new`**: defers to `Vm::new`'s budget (< 1ms); no
-  additional allocation beyond the `Harness` wrapper itself.
-- **`Harness::load_fixture`**: bounded by `Vm::load` plus one
-  filesystem read to locate the fixture in `dreamvm-test-fixtures`.
-  Not separately budgeted; fixture loading is per-test setup and
-  expected to dominate test time only on very cold runs.
+- **`Harness::new`**: `Vm::new` plus loading the `otp/lists` and
+  `otp/maps` fixture bytes (`Vm::load_bytes` on each: binary
+  allocation and bytecode validation, no filesystem I/O -- the bytes
+  are embedded by `dreamvm-test-fixtures`). The preload cost is paid
+  once per harness construction.
+- **`Harness::load_fixture`**: bounded by `Vm::load` (or
+  `Vm::load_bytes` for `otp/*` names) plus the fixture lookup in
+  `dreamvm-test-fixtures`. Not separately budgeted; fixture loading is
+  per-test setup and expected to dominate test time only on very cold
+  runs.
 - **Per-test harness overhead** (wrapping `Vm::call`, constructing
-  `CallResult`, running a `then_returns` assertion): < 100us. The
-  test body's actual work -- executing `.beam` bytecode -- dominates.
+  `CallResult`, running a `then_returns` assertion): negligible
+  relative to the test body's actual work -- executing `.beam`
+  bytecode -- which dominates.
 - **`assert_matches_oracle`** (TOML parse + entry-by-entry diff):
   not on the hot path; runs once per test file. No budget constraint
   beyond "don't be embarrassing."
 
-Benchmarks: measured via a synthetic harness self-test (`cargo test
--p dreamvm-test-harness -- --nocapture timing`) that records wall time
-for `Harness::new`, `load_fixture`, and a single `call` with a trivial
-`.beam`. Not a formal benchmark; a smoke check.
+This crate is test-only; it carries no benchmark or timing self-test.
+If harness overhead ever becomes suspect, profile through the
+consuming crate's oracle test rather than a synthetic self-timer.
 
 ## Test strategy
 
 - **Harness self-tests**: the harness wraps `Vm`; if `Vm`'s API
   changes shape, the harness tests catch it. Tests exercise each
   public method against a known-good fixture (`factorial.beam`).
-- **Oracle TOML deserialization**: the committed `dreamvm-interp` and
-  `dreamvm-bif-erlang` oracle TOML files are parsed and asserted
-  entry-by-entry against real `Vm` execution via the consuming crates'
-  `tests/oracle.rs`. The harness's `load_oracle` and
-  `assert_matches_oracle` paths are exercised end-to-end there;
-  isolated schema snapshot tests deferred to v0.2 when the schema
-  expands (reduction counts, structured exception reasons).
-- **Property tests for `OracleEntry` round-trip**: deferred to v0.2.
-  No `proptest` dependency is wired at v0.1; the schema is small
-  enough that the integration usage in the consuming crates catches
-  shape regressions. Adding proptest is paired with the v0.2 schema
-  expansion that introduces fields worth round-tripping.
-- **Integration smoke**: a test that loads `factorial.beam`, calls
-  `fact/1` with a known input, and asserts via both the fluent helpers
-  and `assert_matches_oracle` against a committed oracle file. Green
-  on every `cargo test` run; ensures the harness compiles against the
-  live `dreamvm` crate.
+- **Oracle TOML deserialization**: in-crate tests parse inline TOML
+  strings into `OracleFile` and construct `OracleEntry` values
+  directly, then drive `assert_matches_oracle` against real `Vm`
+  execution (e.g. `factorial`, `exceptions` fixtures). End-to-end
+  `load_oracle(...)` on a committed file path is exercised by the
+  consuming crates' `tests/oracle.rs` (`dreamvm-interp`,
+  `dreamvm-bif-erlang`, `dreamvm-sched`), which own the committed
+  oracle files; the harness owns the parse/assert primitives, not the
+  files.
+- **Parser coverage**: each notation form (integers, bignums, floats,
+  atoms bare/quoted/UTF-8, lists, tuples, binaries, `Pid`/`Ref`
+  placeholders) has direct unit tests, including the error paths
+  (unterminated, out-of-range byte, trailing input).
+- **Property tests for `OracleEntry` round-trip**: not wired. No
+  `proptest` dependency; the schema is small and the integration usage
+  in the consuming crates catches shape regressions. Adding proptest
+  pairs with a future schema expansion that introduces fields worth
+  round-tripping.
 
 ## Runtime stance
 
-Synchronous. The harness wraps `Vm`, which is synchronous at v0.1
-(no process model, no scheduler, no async executor). Per ADR 0002,
-the test tier is not constrained by the sans-io discipline; if a
-future version of `Vm` gains async entry points, the harness may
-add `async` helpers. At v0.1: no `tokio`, no `async-std`, no async
-functions.
+Synchronous API. The harness exposes two call paths, both blocking:
+`Harness::call` (wraps `Vm::call`) for straight-line bytecode, and
+`Harness::run_scheduled` (wraps `Vm::run_scheduled`) for fixtures that
+need the multi-process scheduler and a live mailbox. Neither is an
+`async fn`; the harness itself pulls in no `tokio`/`async-std`. Per ADR
+0002 the test tier is not constrained by the sans-io discipline; if a
+future `Vm` gains async entry points, the harness may add `async`
+helpers.
 
 ## Dependencies
 
-- `dreamvm` (workspace dep) -- the `Vm` type and `Term` type
-  the harness wraps.
-- `dreamvm-error` (workspace dep) -- `Exception`, `Class`.
-- `dreamvm-interp` (workspace dep) -- `InterpError` (for
-  `expect_exception` unwrapping).
-- `dreamvm-term` (workspace dep) -- `AtomIndex`, `Pid`, `Ref`,
-  `Repr` (for constructing `Term` values in the parser and tests).
-- `dreamvm-test-fixtures` (workspace dep) -- fixture path
-  resolution and `.beam` binary access.
+Intra-workspace crates are declared as `path` deps; the rest come from
+`{ workspace = true }`.
+
+- `dreamvm` (path dep) -- the `Vm` type and `Term` type the harness
+  wraps.
+- `dreamvm-error` (path dep) -- `Exception`, `Class`.
+- `dreamvm-interp` (path dep) -- `InterpError` (for `expect_exception`
+  unwrapping).
+- `dreamvm-term` (path dep) -- `AtomIndex`, `Pid`, `Ref`, `Repr` (for
+  constructing `Term` values in the parser and tests).
+- `dreamvm-test-fixtures` (path dep) -- fixture lookup and `.beam`
+  binary access.
 - `erly-symbols` (workspace dep) -- `erly_symbols::Atom` for
   constructing canonical atoms inside the term-notation parser's
-  `make_atom_term` helper.  Added at v0.2 when `parse_term_notation`
-  was extended to support atom literals.
-- `serde` with the `derive` feature -- `OracleEntry` deserialization.
+  `make_atom_term` helper.
+- `num-bigint` (workspace dep) -- parsing integer literals outside the
+  `i64` range into `Term::bigint`.
+- `serde` (workspace dep, `derive`) -- oracle struct deserialization.
 - `toml` (workspace dep) -- oracle TOML file parsing.
 - `thiserror` (workspace dep) -- `HarnessError` derive.
+- `tracing` + `tracing-subscriber` (workspace deps) -- the
+  `init_tracing` path that surfaces `DREAM_LOG`-gated trace events.
 
-No production dependencies beyond those above; the crate is
-test-only by design. `proptest` is not wired at v0.2 (see Test
-strategy); it lands when the oracle schema has fields worth
-property-testing at scale.
+No production dependencies beyond those above; the crate is test-only
+by design. `proptest` is not wired (see Test strategy); it lands when
+the oracle schema has fields worth property-testing at scale.
 
 ## Open questions
 
@@ -334,10 +374,6 @@ property-testing at scale.
   The question of `proptest` vs `quickcheck` remains deferred; lands
   when the oracle schema has fields worth property-testing at scale.
   `proptest` remains the current assumption based on shrinking quality.
-- **Float literal notation.** No oracle entry currently needs a float
-  literal. When one does, the syntax is obvious (`1.0`, `-3.14`), but
-  we must nail down the parse/equality semantics relative to `Term::Eq`
-  (bit-exact for floats) before landing it.
 - **Improper cons notation.** `[H | T]` is unambiguous in Erlang but
   requires look-ahead in the list parser.  The open question is whether
   to use `[H | T]` exactly or `[H, ... | T]` for the multi-element
