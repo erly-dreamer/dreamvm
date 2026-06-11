@@ -279,6 +279,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
+#[derive(Debug)]
 struct DaemonError {
     code: u8,
     message: String,
@@ -1455,7 +1456,7 @@ async fn run_node(
     // `{error, {mandatory_nodes_down, Nodes}}`. DREAM mirrors this in Rust
     // at the daemon boot path, after the dist listener is bound so the node
     // is reachable (peers dialling us can connect during the wait).
-    let sync = extract_sync_nodes_config(&args, release_layout.as_ref());
+    let sync = extract_sync_nodes_config(&args, release_layout.as_ref())?;
     wait_sync_nodes(&mut node, &sync).await?;
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
@@ -2650,10 +2651,17 @@ fn run_start_apps(
 ///
 /// Called from `run_node` after the env table is seeded so the same file
 /// sources are used for both seeding and sync-node extraction.
+///
+/// An invalid `sync_nodes_timeout` (non-integer / `<= 0`) or a non-list
+/// `sync_nodes_mandatory` / `sync_nodes_optional` fails the daemon loud with
+/// a `badopt` error, mirroring OTP's `kernel_config` throw when the kernel
+/// application starts (`lib/kernel/src/kernel_config.erl::get_sync_timeout/0`
+/// and friends). DREAM surfaces it here -- the boot-time consumption point --
+/// rather than silently coercing the bad value to infinity / an empty list.
 fn extract_sync_nodes_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> SyncNodesConfig {
+) -> Result<SyncNodesConfig, DaemonError> {
     use erly_config::parse_sys_config;
 
     // Collect sys.config paths in the same order as `collect_daemon_env_tuples`:
@@ -2711,7 +2719,15 @@ fn extract_sync_nodes_config(
         let Ok(cfg) = parse_sys_config(&bytes) else {
             continue;
         };
-        let extracted = extract_kernel_sync_nodes(&cfg);
+        // A malformed sync_nodes_* value is a hard boot error, not a skip: OTP
+        // throws `{error, {badopt, ...}}` when the kernel application starts,
+        // so DREAM fails the daemon loud here rather than silently coercing.
+        let extracted = extract_kernel_sync_nodes(&cfg).map_err(|e| {
+            DaemonError::usage(format!(
+                "invalid kernel sync_nodes configuration in {}: {e}",
+                path.display()
+            ))
+        })?;
         // Last-wins: a file that explicitly sets a field overrides prior files.
         if !extracted.optional.is_empty() {
             result.optional = extracted.optional;
@@ -2724,7 +2740,7 @@ fn extract_sync_nodes_config(
         }
     }
 
-    result
+    Ok(result)
 }
 
 /// Wait for `sync_nodes_mandatory` and attempt `sync_nodes_optional` nodes
@@ -6045,7 +6061,7 @@ mod tests {
     #[test]
     fn extract_sync_nodes_config_empty_when_no_sys_config() {
         let args = bare_daemon_args();
-        let result = extract_sync_nodes_config(&args, None);
+        let result = extract_sync_nodes_config(&args, None).expect("no sys.config is valid");
         assert!(
             result.optional.is_empty(),
             "optional must be empty with no sys.config"
@@ -6075,7 +6091,7 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![f.path().to_path_buf()];
 
-        let result = extract_sync_nodes_config(&args, None);
+        let result = extract_sync_nodes_config(&args, None).expect("valid sync_nodes config");
         assert_eq!(
             result.optional,
             vec!["n1@host", "n2@host"],
@@ -6107,7 +6123,7 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![f.path().to_path_buf()];
 
-        let result = extract_sync_nodes_config(&args, None);
+        let result = extract_sync_nodes_config(&args, None).expect("valid sync_nodes config");
         assert_eq!(
             result.mandatory,
             vec!["peer@cluster"],
@@ -6118,6 +6134,90 @@ mod tests {
             "optional must be empty when only mandatory is set"
         );
         assert_eq!(result.timeout_ms, Some(30000));
+    }
+
+    /// A `sync_nodes_timeout` of `0` must fail the daemon loud at the boot
+    /// consumption point, mirroring OTP `kernel_config:get_sync_timeout/0`
+    /// which requires `is_integer(T), T > 0` and otherwise throws
+    /// `{error, {badopt, {sync_nodes_timeout, 0}}}` when the kernel app starts.
+    /// DREAM previously coerced `0` to a no-wait timeout silently.
+    #[test]
+    fn extract_sync_nodes_config_zero_timeout_is_loud_badopt() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_timeout, 0}]}].")
+            .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let err = extract_sync_nodes_config(&args, None)
+            .expect_err("a zero sync_nodes_timeout must be a loud badopt, not a silent coercion");
+        assert!(
+            err.message.contains("badopt") && err.message.contains("sync_nodes_timeout"),
+            "diagnostic must name the badopt and the offending key, got: {}",
+            err.message
+        );
+    }
+
+    /// A non-integer, non-`infinity` `sync_nodes_timeout` is a badopt at boot.
+    /// OTP ref: `kernel_config:get_sync_timeout/0` final clause.
+    #[test]
+    fn extract_sync_nodes_config_non_integer_timeout_is_loud_badopt() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_timeout, soon}]}].")
+            .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let err = extract_sync_nodes_config(&args, None)
+            .expect_err("a non-integer sync_nodes_timeout must be a loud badopt");
+        assert!(
+            err.message.contains("badopt") && err.message.contains("sync_nodes_timeout"),
+            "diagnostic must name the badopt and key, got: {}",
+            err.message
+        );
+    }
+
+    /// A non-list `sync_nodes_mandatory` is a badopt at boot. OTP ref:
+    /// `kernel_config:get_sync_mandatory_nodes/0` (`is_list/1` guard).
+    #[test]
+    fn extract_sync_nodes_config_non_list_mandatory_is_loud_badopt() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(&mut f, b"[{kernel, [{sync_nodes_mandatory, 'n1@host'}]}].")
+            .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let err = extract_sync_nodes_config(&args, None)
+            .expect_err("a non-list sync_nodes_mandatory must be a loud badopt");
+        assert!(
+            err.message.contains("badopt") && err.message.contains("sync_nodes_mandatory"),
+            "diagnostic must name the badopt and key, got: {}",
+            err.message
+        );
+    }
+
+    /// A valid `infinity` timeout + a list mandatory set passes cleanly --
+    /// the validation must not reject well-formed config.
+    #[test]
+    fn extract_sync_nodes_config_infinity_and_list_are_valid() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(
+            &mut f,
+            b"[{kernel, [{sync_nodes_timeout, infinity}, \
+               {sync_nodes_mandatory, ['n1@host']}]}].",
+        )
+        .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let result =
+            extract_sync_nodes_config(&args, None).expect("infinity + list config is valid");
+        assert_eq!(result.timeout_ms, None, "infinity maps to None");
+        assert_eq!(result.mandatory, vec!["n1@host"]);
     }
 
     /// `wait_sync_nodes` is a no-op and returns `Ok(())` when both lists are
