@@ -200,22 +200,23 @@ intake and `AsyncAdapter::poll().await`.
   `erly-node-blocking`'s alias-correlation (`is_rpc_reply` +
   `alias_outstanding`), then route `AliasSend` / `AltactSigSend`
   alias targets through it.
-- **Mailbox-slot cleanup on peer/handle teardown**: `NodeCore::
-  unsubscribe_pid` and `MailboxManager::unsubscribe` exist but are
-  unwired (`#[allow(dead_code)]`). There is no automatic
-  unsubscribe on peer churn today, and none is currently owed: local
-  pids are minted through the *consumer-facing* surface (`Node::
-  spawn_local`, `spawn_local_named`, `subscribe`) and owned by the
-  consumer, not by a peer connection; a peer-driven `SpawnRequest` is
-  accepted with a consumer-allocated pid (via `Node::reply_spawn_request`),
-  so the node never subscribes a mailbox of its own to leak. `NodePeerHandle`
-  holds only a peer name and an mpsc sender -- it does not track which
-  pids (if any) a future Mode B/C hosted client would want torn down
-  with the connection. Wiring `unsubscribe_pid` into handle `Drop` /
-  `deregister_peer` is therefore blocked on that hosted-client design:
-  the handle has to first track the pid set a teardown should reclaim.
-  The unsubscribe primitives stay so the cleanup path is a wiring
-  step, not a new method, once that design lands.
+- **Mailbox-slot cleanup on peer/handle teardown**: `MailboxManager::
+  unsubscribe` is wired -- `NodeCore::terminate_local` calls it when a
+  local pid dies, so process-lifecycle cleanup is complete. What is
+  deferred is *peer-driven* teardown: there is no automatic unsubscribe
+  on peer churn, and none is currently owed. Local pids are minted
+  through the *consumer-facing* surface (`Node::spawn_local`,
+  `spawn_local_named`, `subscribe`) and owned by the consumer, not by a
+  peer connection; a peer-driven `SpawnRequest` is accepted with a
+  consumer-allocated pid (via `Node::reply_spawn_request`), so the node
+  never subscribes a mailbox of its own to leak on peer churn.
+  `NodePeerHandle` holds only a peer name and an mpsc sender -- it does
+  not track which pids (if any) a future Mode B/C hosted client would
+  want torn down with the connection. Wiring unsubscribe into handle
+  `Drop` / `deregister_peer` is therefore blocked on that hosted-client
+  design: the handle has to first track the pid set a teardown should
+  reclaim. The existing `unsubscribe` primitive is the wiring point once
+  that design lands.
 ## Design notes
 
 ### Ownership model (ADR 0028)

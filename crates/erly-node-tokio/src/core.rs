@@ -56,9 +56,6 @@ pub(crate) struct PeerSender {
     /// inspect dflags for conditional protocol message encoding.
     #[allow(dead_code)]
     pub(crate) dflags: DFlags,
-    /// Peer creation counter from the handshake.
-    #[allow(dead_code)]
-    pub(crate) creation: u32,
     pub(crate) direction: PeerDirection,
 }
 
@@ -1800,7 +1797,6 @@ mod tests {
                 tx,
                 task_abort: None,
                 dflags: DFlags::default(),
-                creation: 1,
                 direction,
             },
             rx,

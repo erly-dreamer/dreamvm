@@ -152,10 +152,12 @@ fn extract_close_reason(events: &[DistEvent]) -> NodeDownCause {
 
 /// Route a batch of inbound dist events into `NodeCore`.
 ///
-/// `Send` / `RegSend` messages and pid-/name-targeted `AltactSigSend`
-/// signals destined to local pids or names are delivered to mailboxes. All
-/// other events (tick, SpawnRequest, links, monitors) are acknowledged or
-/// silently ignored pending their specific support.
+/// `Message` events are dispatched to `route_message`, which delivers
+/// `Send` / `RegSend` / `AliasSend` / `AltactSigSend` payloads to local
+/// mailboxes and actively handles links, monitors, exits, and spawn
+/// requests. The remaining `DistEvent` variants are protocol bookkeeping:
+/// `Tick` is a keepalive, `Closed` is handled by the caller's stop path,
+/// and `BadFrame` / `FragmentFrame` are skipped non-fatally (see below).
 fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCore) {
     for event in events {
         match event {
@@ -169,8 +171,11 @@ fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCor
             DistEvent::BadFrame { .. } => {}
             // Closed handled above via should_stop / deregister_peer.
             DistEvent::Closed { .. } => {}
-            // Fragment frames: DFLAG_FRAGMENTS not negotiated by erly v0.1,
-            // so a well-behaved OTP peer never sends these. Skipped non-fatally.
+            // Fragment frames: the node negotiates DFLAG_FRAGMENTS
+            // (DFlags::default sets it), so DistConnection reassembles
+            // fragmented payloads transparently and surfaces the rebuilt
+            // Message. A bare FragmentFrame only reaches here on the
+            // never-negotiated fallback path; skipped non-fatally.
             DistEvent::FragmentFrame { .. } => {}
         }
     }

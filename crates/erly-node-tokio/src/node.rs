@@ -896,7 +896,6 @@ async fn register_and_spawn_peer(
         tx: tx.clone(),
         task_abort: None,
         dflags: conn.negotiated_flags(),
-        creation: conn.peer().creation,
         direction,
     };
 
