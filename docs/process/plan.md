@@ -53,29 +53,31 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 ## Now
 
 **Parallel backlog batch -- dispatch, supervise, integrate** (per
-`orchestration.md`; first 6-way batch). In flight:
+`orchestration.md`; rolling waves of 4 builders + investigators).
 
-- slot-1: timer cross-node refs (the *Up next* item, dispatched)
-- slot-2: ETS match-spec `is_record/2,3` guard arm
-- slot-3: `DREAM_LOG_FILE` tracing file target
-- slot-4: d1c precedence-test reshape (erlc constant-folding audit)
-- investigator: boot DOWN-report noise -- ROOT CAUSE FOUND:
-  `erlang:demonitor/2` skips `[flush]` when the monitor already fired
-  (`demonitor_impl`'s ref-not-found arm; OTP's `bif.c::demonitor_2`
-  traps to flush unconditionally). Fix queued behind slot-1 (same
-  crates): `ProcessTable::flush_down` helper shared with the
-  dead-target arm + failing test, then the boot is clean.
-- investigator: q(). ok-echo ordering (report pending)
+Wave 1 INTEGRATED (preflight green on main): timer cross-node refs
+(creation-stamp normalization), `DREAM_LOG_FILE`, d1c precedence-test
+reshape, plus the two investigation-driven fixes landed inline --
+`demonitor [flush]` on fired monitors (boot is clean of the
+supervisor DOWN report) and the init:stop halt-drain (`q().` prints
+`ok` + prompt before exit, byte-identical to OTP).
 
-DoD: every slot branch reviewed, integrated ff-only/cherry-pick,
-`just preflight` green on main, slots reset, findings routed.
+Wave 2 IN FLIGHT:
+- slot-1: dispatch-trace blind spots (process-BIF sites + gated
+  send-op target) -- the gap that has now cost three debug sessions
+- slot-2 (still from wave 1): ETS match-spec `is_record/2,3` guards
+- slot-3: shell-mode banner hygiene (daemon chatter -> tracing; one
+  kept DREAM banner)
+- investigator: `system_info(version)` / Eshell banner compat
+  recommendation (ERTS-shaped vs DREAM-versioned)
+
+DoD per wave: every slot branch reviewed, integrated
+ff-only/cherry-pick, `just preflight` green on main, slots reset,
+findings routed.
 
 ## Up next
 
-1. **demonitor/2 fired-monitor flush fix** (from the DOWN-report
-   investigation above) -- if not folded into batch integration.
-
-2. **Phase 1b pty test race open question** -- multi_thread runtime
+1. **Phase 1b pty test race open question** -- multi_thread runtime
    landed for one path; the second still hangs on the dev-container
    pty's master-to-slave forwarding limit. Documented; un-ignore once
    the substrate change is sound.
