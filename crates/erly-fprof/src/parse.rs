@@ -119,23 +119,27 @@ fn parse_trace(
 
     match inner_tag {
         "call" => parse_call(pid, payload, timestamp, frame_index, term),
-        "return_to" => parse_single_mfa_or_undefined(payload, frame_index, term, |target| {
-            FprofEvent::ReturnTo {
+        "return_to" => {
+            parse_single_mfa_or_undefined("return_to", payload, frame_index, term, |target| {
+                FprofEvent::ReturnTo {
+                    pid: pid.clone(),
+                    target,
+                    timestamp: timestamp.clone(),
+                }
+            })
+        }
+        "in" => parse_single_mfa_or_zero("in", payload, frame_index, term, |mfa| FprofEvent::In {
+            pid: pid.clone(),
+            mfa,
+            timestamp: timestamp.clone(),
+        }),
+        "out" => {
+            parse_single_mfa_or_zero("out", payload, frame_index, term, |mfa| FprofEvent::Out {
                 pid: pid.clone(),
-                target,
+                mfa,
                 timestamp: timestamp.clone(),
-            }
-        }),
-        "in" => parse_single_mfa_or_zero(payload, frame_index, term, |mfa| FprofEvent::In {
-            pid: pid.clone(),
-            mfa,
-            timestamp: timestamp.clone(),
-        }),
-        "out" => parse_single_mfa_or_zero(payload, frame_index, term, |mfa| FprofEvent::Out {
-            pid: pid.clone(),
-            mfa,
-            timestamp: timestamp.clone(),
-        }),
+            })
+        }
         "gc_minor_start" => parse_gc(pid, GcKind::Minor, true, payload, timestamp, frame_index),
         "gc_minor_end" => parse_gc(pid, GcKind::Minor, false, payload, timestamp, frame_index),
         "gc_major_start" => parse_gc(pid, GcKind::Major, true, payload, timestamp, frame_index),
@@ -245,6 +249,7 @@ fn parse_call(
 }
 
 fn parse_single_mfa_or_undefined<F>(
+    tag: &'static str,
     payload: &[Term],
     frame_index: usize,
     term: &Term,
@@ -254,7 +259,15 @@ where
     F: FnOnce(Option<Mfa>) -> FprofEvent,
 {
     if payload.len() != 1 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+        // Wrong payload length on a known tag is a structural error,
+        // not a forward-compat unknown -- mirror parse_gc / parse_exit.
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "`{tag}` payload has {} elements, expected 1: {term:?}",
+                payload.len()
+            ),
+        });
     }
     if matches!(&payload[0], Term::Atom(a) if a.as_str() == "undefined") {
         return Ok(build(None));
@@ -283,6 +296,7 @@ where
 }
 
 fn parse_single_mfa_or_zero<F>(
+    tag: &'static str,
     payload: &[Term],
     frame_index: usize,
     term: &Term,
@@ -292,7 +306,15 @@ where
     F: FnOnce(Option<Mfa>) -> FprofEvent,
 {
     if payload.len() != 1 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+        // Wrong payload length on a known tag is a structural error,
+        // not a forward-compat unknown -- mirror parse_gc / parse_exit.
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "`{tag}` payload has {} elements, expected 1: {term:?}",
+                payload.len()
+            ),
+        });
     }
     if matches!(&payload[0], Term::SmallInteger(0) | Term::Integer(0)) {
         return Ok(build(None));
@@ -781,6 +803,37 @@ mod tests {
         match parse_event(term, 0).unwrap() {
             FprofEvent::Out { mfa: Some(m), .. } => assert_eq!(m.function.as_str(), "f"),
             other => panic!("expected Out, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn return_to_empty_payload_is_frame_shape() {
+        // {trace_ts, Pid, return_to, TS} -- payload length 0 on a
+        // known tag is a structural error, not a forward-compat
+        // Unknown (mirrors parse_gc / parse_exit, which return
+        // FrameShape for the wrong payload length).
+        let term = Term::Tuple(vec![atom("trace_ts"), pid(), atom("return_to"), ts()]);
+        match parse_event(term, 0) {
+            Err(FprofError::FrameShape { .. }) => {}
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_empty_payload_is_frame_shape() {
+        let term = Term::Tuple(vec![atom("trace_ts"), pid(), atom("in"), ts()]);
+        match parse_event(term, 0) {
+            Err(FprofError::FrameShape { .. }) => {}
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn out_empty_payload_is_frame_shape() {
+        let term = Term::Tuple(vec![atom("trace_ts"), pid(), atom("out"), ts()]);
+        match parse_event(term, 0) {
+            Err(FprofError::FrameShape { .. }) => {}
+            other => panic!("expected FrameShape, got {other:?}"),
         }
     }
 

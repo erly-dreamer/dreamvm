@@ -297,8 +297,8 @@ impl AnalysisState {
                 // a heuristic: treat it as "return to whatever was below mfa on
                 // the stack", mirroring how a ReturnTo would unwind the raising
                 // function.  This is reasonable for the non-fprof-trace use-case
-                // and the comment previously cited OTP behaviour that does not
-                // exist -- that citation is now removed.
+                // because an exception unwinds the stack the same way a tail
+                // return does -- control leaves mfa and resumes in its caller.
                 self.trace_exception(pid, mfa, timestamp)?;
             }
             FprofEvent::Exit { pid, timestamp, .. } => {

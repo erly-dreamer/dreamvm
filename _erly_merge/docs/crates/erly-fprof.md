@@ -310,13 +310,15 @@ pub enum FprofError {
         source: erly_etf::DecodeError,
     },
 
-    /// A frame's term shape did not match any known
-    /// `trace_ts` shape (and was not a plain `trace` or
-    /// `{drop, N}` variant). The raw term is preserved in the
-    /// returned `FprofEvent::Unknown` rather than erroring;
-    /// this variant is reserved for cases where the term is
-    /// structurally invalid (not a tuple, empty tuple,
-    /// non-atom tag).
+    /// A frame's term was a tuple whose shape is structurally
+    /// invalid for the fprof dialect. This fires for: an empty
+    /// tuple, a non-atom tag slot, a known tag carrying the
+    /// wrong payload length (`gc`, `exit`, `return_to`, `in`,
+    /// `out`), and a bare `{trace, ...}` tuple lacking the `_ts`
+    /// suffix (fprof always sets the timestamp flag). A term
+    /// that is not a tuple at all, or carries an unrecognised
+    /// tag, is preserved verbatim in `FprofEvent::Unknown`
+    /// rather than erroring.
     #[error("frame {frame_index} term has invalid shape: {detail}")]
     FrameShape { frame_index: usize, detail: String },
 
