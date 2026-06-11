@@ -1708,7 +1708,6 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "loom",
- "tracing",
 ]
 
 [[package]]
