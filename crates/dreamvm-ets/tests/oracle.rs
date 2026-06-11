@@ -485,6 +485,131 @@ fn oracle_select_is_number_guard_matches_bignum() {
     assert_eq!(items[0], tuple(vec![big, atom_term("big")]));
 }
 
+/// Shared fixture for the is_record oracle tests: a public set table
+/// holding {foo,1,2}, {bar,1}, and {baz}.
+fn is_record_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, owner, tuple(vec![atom_term("foo"), int(1), int(2)]))
+        .unwrap();
+    reg.insert(&tid, owner, tuple(vec![atom_term("bar"), int(1)]))
+        .unwrap();
+    reg.insert(&tid, owner, tuple(vec![atom_term("baz")]))
+        .unwrap();
+    tid
+}
+
+#[test]
+fn oracle_select_is_record_guard_matches_tag_and_size() {
+    // OTP 29.0.1 (escript probe):
+    //   [{foo,1,2}] = ets:select(T, [{'$1',[{is_record,'$1',foo,3}],['$1']}]),
+    //   []          = ets:select(T, [{'$1',[{is_record,'$1',foo,2}],['$1']}]),
+    //   [{baz}]     = ets:select(T, [{'$1',[{is_record,'$1',baz,1}],['$1']}]),
+    //   []          = ets:select(T, [{'$1',[{is_record,'$1',foo,bar}],['$1']}]).
+    // OTP source: guard_tab[] am_is_record / is_record_3
+    // (erl_db_util.c line 671); erl_bif_op.c is_record_3 tuple arm
+    // (line 325): exact-arity + first-element-tag test. An atom Size selects
+    // the native-record arm, which is false for every tuple record.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = is_record_table(&mut reg, &owner);
+
+    let select_with_guard = |reg: &EtsRegistry, tag: &str, size: Term| {
+        let guard = tuple(vec![
+            atom_term("is_record"),
+            atom_term("$1"),
+            atom_term(tag),
+            size,
+        ]);
+        let clause = tuple(vec![
+            atom_term("$1"),
+            list(vec![guard]),
+            list(vec![atom_term("$1")]),
+        ]);
+        let result = reg.select(&tid, &owner, &list(vec![clause])).unwrap();
+        term_to_list_vec(&result)
+    };
+
+    let foo3 = select_with_guard(&reg, "foo", int(3));
+    assert_eq!(foo3, vec![tuple(vec![atom_term("foo"), int(1), int(2)])]);
+
+    let foo2 = select_with_guard(&reg, "foo", int(2));
+    assert!(foo2.is_empty(), "size test is exact: arity 3 != Size 2");
+
+    let baz1 = select_with_guard(&reg, "baz", int(1));
+    assert_eq!(baz1, vec![tuple(vec![atom_term("baz")])]);
+
+    // Atom Size: OTP's native-record arm, false for every tuple record.
+    let atom_size = select_with_guard(&reg, "foo", atom_term("bar"));
+    assert!(
+        atom_size.is_empty(),
+        "atom Size (native-record arm) must be false for tuple records"
+    );
+}
+
+#[test]
+fn oracle_select_is_record_2arity_guard_raises_badarg() {
+    // OTP 29.0.1 (escript probe): the 3-element guard form
+    // {is_record,'$1',foo} raises error:badarg from ets:select --
+    // guard_tab[] has no is_record/2 entry (erlang:match_spec_test reports
+    // "Function is_record/2 does_not_exist."), even though the call form
+    // erlang:is_record/2 exists and returns true for {foo,1,2}.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = is_record_table(&mut reg, &owner);
+
+    let guard = tuple(vec![
+        atom_term("is_record"),
+        atom_term("$1"),
+        atom_term("foo"),
+    ]);
+    let clause = tuple(vec![
+        atom_term("$1"),
+        list(vec![guard]),
+        list(vec![atom_term("$1")]),
+    ]);
+    assert!(
+        reg.select(&tid, &owner, &list(vec![clause])).is_err(),
+        "the 2-arity is_record guard form must raise badarg from select"
+    );
+}
+
+#[test]
+fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
+    // OTP 29.0.1 (escript probe): a runtime badarg inside is_record_3
+    // fails the guard (row excluded), it does NOT propagate out of select:
+    //   [] = ets:select(T, [{'$1',[{is_record,'$1',42,3}],['$1']}]),
+    //   [] = ets:select(T, [{'$1',[{is_record,'$1',foo,3.0}],['$1']}]).
+    // OTP source: db_prog_match matchCatch semantics -- a guard BIF error
+    // becomes guard-fail.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = is_record_table(&mut reg, &owner);
+
+    let select_with_guard = |reg: &EtsRegistry, tag: Term, size: Term| {
+        let guard = tuple(vec![atom_term("is_record"), atom_term("$1"), tag, size]);
+        let clause = tuple(vec![
+            atom_term("$1"),
+            list(vec![guard]),
+            list(vec![atom_term("$1")]),
+        ]);
+        let result = reg.select(&tid, &owner, &list(vec![clause])).unwrap();
+        term_to_list_vec(&result)
+    };
+
+    // Non-atom Tag: runtime badarg -> guard-fail, select succeeds with [].
+    let nonatom_tag = select_with_guard(&reg, int(42), int(3));
+    assert!(nonatom_tag.is_empty(), "non-atom Tag must guard-fail");
+
+    // Float Size: neither small int nor atom -> runtime badarg -> guard-fail.
+    let float_size = select_with_guard(&reg, atom_term("foo"), Term(Repr::Float(3.0)));
+    assert!(float_size.is_empty(), "float Size must guard-fail");
+}
+
 #[test]
 fn oracle_match_returns_bindings() {
     // OTP: [[mval]] = ets:match(T, {mkey, '$1'}).

@@ -131,7 +131,12 @@ is deferred.
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
   `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
   `is_binary`, `is_pid`, `is_number`, `is_reference`, `is_port`,
-  `is_function` (arity-1 and arity-2 `{is_function, E, N}`), `is_map`,
+  `is_function` (arity-1 and arity-2 `{is_function, E, N}`), `is_record`
+  (the 4-element `{is_record, E, Tag, Size}` form only -- guard_tab[]
+  carries just the arity-3 entry, so the 3-element form is badarg even
+  though `erlang:is_record/2` exists as a call; evaluation delegates to
+  `dreamvm_bif_erlang::bif_is_record_3`, the single home of the
+  tuple-record predicate), `is_map`,
   `is_map_key`, `is_boolean`, `not`, `and`, `or`, `andalso` (short-circuit),
   `orelse` (short-circuit), `xor`. Arithmetic guard expressions: `+`, `-`,
   `*`, `/`, `div`, `rem`, unary `+/-`, `band`, `bor`, `bxor`, `bnot`,
@@ -172,8 +177,7 @@ is deferred.
   `repair_continuation/2`.
 - Differential oracle entries in `tests/oracles/ets_oracle.toml` and
   `tests/oracle.rs` (all green). The v0.6 ETS BIF surface chunk added 22
-  oracle entries (82 in the committed artifact) and 24 new oracle tests
-  (88 scenario tests + 1 artifact-binding test) covering the
+  oracle entries and 24 new oracle tests covering the
   8 new BIFs, all verified against OTP 29.0.1 source. The B5 chunk added Tracker-shaped vectors:
   `select/3` batching + `select/1` continuation, `select_delete/2` count +
   actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
@@ -203,11 +207,13 @@ is deferred.
   `tuple_size`, `byte_size`, `bit_size`, `map_size`, `element/2`), type tests
   (`is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
   `is_pid`, `is_number`, `is_reference`, `is_port`, `is_function/1`,
-  `is_function/2`, `is_map`, `is_map_key`, `is_boolean`), logical operators
+  `is_function/2`, `is_record/3`, `is_map`, `is_map_key`, `is_boolean`),
+  logical operators
   (`not`, `and`, `or`, `andalso`, `orelse`, `xor`), and comparison operators.
   `eval_expr`/`eval_guard` use the correct `Option<Term>` / `Option<bool>`
-  error model (guard-fail propagation). Only `is_record` is absent (not in
-  `guard_tab[]`).
+  error model (guard-fail propagation). `is_record`'s arity-3 entry is in
+  `guard_tab[]` at `erl_db_util.c` line 671; there is no arity-2 entry, so
+  the 3-element guard form stays badarg.
 - **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
   for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
@@ -331,6 +337,14 @@ is deferred.
       `element/2`); `andalso`/`orelse` short-circuit; `xor`. All type-test
       guards complete. `eval_expr`/`eval_guard` use correct `Option<T>`
       error model (guard-fail propagation, matching OTP matchCatch).
+- [x] `{is_record, E, Tag, Size}` match-spec guard -- delegates to the
+      call-form BIF `dreamvm_bif_erlang::bif_is_record_3` (one home for the
+      tuple-record predicate, mirroring OTP guard_tab[] pointing at
+      `is_record_3`). Only the 4-element form is legal; the 3-element form
+      is a compile-time badarg (no `is_record/2` in guard_tab[]). Runtime
+      badarg in the args (non-atom Tag; non-small-int/non-atom Size) is
+      guard-fail, not an error from select. All semantics verified live
+      against OTP 29.0.1 via escript probe; 3 oracle entries.
 
 ## Performance budget
 
@@ -343,11 +357,12 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 82 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 84 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
-  expr position + v0.6 BIF surface chunk). The artifact is parsed and pinned to
+  expr position + v0.6 BIF surface chunk + 3 `is_record/3` guard entries
+  verified live via escript probe). The artifact is parsed and pinned to
   OTP 29.0.1 by the `ets_oracle_artifact_matches` test; the B5 correctness
   vectors are also live-verified by `gen-ets-oracle` spot-checks 10-12.
   Coverage: every shipped regular BIF operation has at least one oracle entry;
@@ -381,6 +396,9 @@ interfaces with `dreamvm-process` via a hook trait. Layer-7 crate; may hold
 ## Dependencies (v0.4)
 
 - `dreamvm-term` (path dep) -- `Term` as keys and values.
+- `dreamvm-bif-erlang` (path dep, L6) -- `bif_is_record_3` for the
+  match-spec `{is_record, E, Tag, Size}` guard (single home of the
+  tuple-record predicate; do-not-fork).
 - `dreamvm-process` (path dep) -- `Pid` type for ownership.
 - `dreamvm-error` (path dep) -- `Exception` for BIF error conversion.
 - `dreamvm-atom-table` (path dep) -- atom interning (used transitively).

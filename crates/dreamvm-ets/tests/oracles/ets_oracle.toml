@@ -356,6 +356,58 @@ ets:insert(T, {notnum, nope}),
 """
 expected_value = "1"
 
+# `is_record/3` in match-spec guards: the 4-element tuple form
+# {is_record, E, Tag, Size}. guard_tab[] carries ONLY the arity-3 entry
+# (erl_db_util.c line 671, am_is_record / is_record_3); the tuple arm of
+# is_record_3 (erl_bif_op.c line 325) is an exact-arity + first-element-tag
+# test. All values below verified live against OTP 29.0.1 via escript
+# (set table holding {foo,1,2}, {bar,1}, {baz}).
+[[entries]]
+name = "select_is_record_guard_matches_tag_and_size"
+bif = "select_guard_is_record"
+description = "select/2 with {is_record,'$1',Tag,Size} guard: exact arity + tag"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[{foo,1,2}] = ets:select(T, [{'$1', [{is_record, '$1', foo, 3}], ['$1']}]),
+[] = ets:select(T, [{'$1', [{is_record, '$1', foo, 2}], ['$1']}]),
+[{baz}] = ets:select(T, [{'$1', [{is_record, '$1', baz, 1}], ['$1']}]),
+[] = ets:select(T, [{'$1', [{is_record, '$1', foo, bar}], ['$1']}]).
+"""
+expected_value = "[{foo,1,2}]"
+
+# There is NO is_record/2 in guard_tab[]: the 3-element guard form raises
+# badarg from ets:select, while the call form erlang:is_record/2 exists and
+# returns true on the same input. erlang:match_spec_test reports
+# "Function is_record/2 does_not_exist.".
+[[entries]]
+name = "select_is_record_2arity_guard_raises_badarg"
+bif = "select_guard_is_record"
+description = "select/2 with the 2-arity {is_record,'$1',Tag} guard raises badarg"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, [{foo, 1, 2}]),
+{'EXIT', {badarg, _}} =
+    (catch ets:select(T, [{'$1', [{is_record, '$1', foo}], ['$1']}])),
+true = apply(erlang, is_record, [{foo, 1, 2}, foo]).
+"""
+expected_exception = "error:badarg"
+
+# A runtime badarg inside the guard BIF (non-atom Tag, or a Size that is
+# neither a small int nor an atom) fails the guard for that row; it does not
+# escape ets:select. OTP: db_prog_match matchCatch semantics.
+[[entries]]
+name = "select_is_record_runtime_badarg_is_guard_fail"
+bif = "select_guard_is_record"
+description = "runtime badarg in is_record/3 guard args is guard-fail, not an error"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[] = ets:select(T, [{'$1', [{is_record, '$1', 42, 3}], ['$1']}]),
+[] = ets:select(T, [{'$1', [{is_record, '$1', foo, 3.0}], ['$1']}]).
+"""
+expected_value = "[]"
+
 # ---------------------------------------------------------------------------
 # ets:select/3 + ets:select/1 -- batched match-spec query with continuation
 #

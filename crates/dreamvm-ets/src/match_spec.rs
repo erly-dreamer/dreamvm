@@ -50,6 +50,11 @@
 //!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_function', Expr, N}`,
 //!   `{'is_map', Expr}`, `{'is_map_key', Key, MapExpr}`,
 //!   `{'is_boolean', Expr}`.
+//! - `{'is_record', Expr, Tag, Size}` -- tuple-record test (exact arity +
+//!   first-element tag), delegating to `dreamvm_bif_erlang::bif_is_record_3`.
+//!   The ONLY is_record form in `guard_tab[]`; `{'is_record', Expr, Tag}` is
+//!   a compile-time badarg even though `erlang:is_record/2` exists as a call.
+//!   OTP: `erl_db_util.c` line 671; `erl_bif_op.c::is_record_3` line 325.
 //! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
 //! - `{'andalso', Guard, Guard}` -- short-circuit AND; guard-fails (not raises)
 //!   on `false` from left branch. OTP: `dmc_andalso` in `erl_db_util.c`.
@@ -220,6 +225,22 @@ pub enum Guard {
     /// OTP source: `erl_bif_op.c::erl_is_function` (line 238); guard_tab[]
     /// `am_is_function` / `is_function_2`.
     IsFunctionArity(Expr, u32),
+    /// `{'is_record', E, Tag, Size}` -- the ONLY is_record form in
+    /// `guard_tab[]` (the arity-3 entry; there is no arity-2 entry, so
+    /// `{is_record, E, Tag}` is a compile-time badarg even though the call
+    /// form `erlang:is_record/2` exists).
+    ///
+    /// All three arguments are runtime expressions. Evaluation delegates to
+    /// the call-form BIF `dreamvm_bif_erlang::bif_is_record_3` -- the single
+    /// home of the tuple-record predicate -- exactly as OTP's `guard_tab[]`
+    /// points at `is_record_3` itself. A runtime `badarg` (non-atom Tag, or
+    /// a Size that is neither a small int nor an atom) is guard-fail, not an
+    /// error from `select`. Verified live against OTP 29.0.1.
+    ///
+    /// OTP source: `erl_db_util.c` `guard_tab[]` line 671
+    /// (`am_is_record` / `is_record_3`); `erl_bif_op.c::is_record_3`
+    /// (line 325): tuple arm is exact-arity + first-element-tag.
+    IsRecord(Expr, Expr, Expr),
     /// `{'is_map', E}`.
     ///
     /// OTP: `guard_tab[]` `am_is_map` / `is_map_1`.
@@ -684,6 +705,22 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 )),
             }
         }
+        "is_record" => {
+            // ONLY the 4-element form {is_record, E, Tag, Size} is legal:
+            // guard_tab[] carries the arity-3 entry alone (erl_db_util.c
+            // line 671). The 3-element form is rejected here -> badarg from
+            // select, matching OTP (match_spec_test: "Function is_record/2
+            // does_not_exist.") -- even though the call form
+            // erlang:is_record/2 exists. All three arguments are runtime
+            // expressions (a variable Tag or computed Size is legal).
+            // Verified live against OTP 29.0.1.
+            check_arity(elems, 4, &op)?;
+            Ok(Guard::IsRecord(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+                compile_expr(&elems[3])?,
+            ))
+        }
         "is_map" => {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsMap(compile_expr(&elems[1])?))
@@ -770,7 +807,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             "unsupported guard operator '{other}'; OTP erl_db_util.c guard_tab[] \
              lists the full legal set. Supported: ==, /=, =:=, =/=, <, >, =<, >=, \
              is_integer, is_atom, is_float, is_list, is_tuple, is_binary, is_pid, \
-             is_number, is_reference, is_port, is_function, is_map, is_boolean, \
+             is_number, is_reference, is_port, is_function, is_record, is_map, is_boolean, \
              not, and, or, andalso, orelse, xor, \
              +, -, *, /, div, rem, band, bor, bxor, bnot, bsl, bsr, \
              abs, float, round, trunc, ceil, floor, hd, tl, length, size, \
@@ -1157,6 +1194,11 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
             check_expr_vars(a, bound)?;
             check_expr_vars(b, bound)
         }
+        Guard::IsRecord(e, tag, size) => {
+            check_expr_vars(e, bound)?;
+            check_expr_vars(tag, bound)?;
+            check_expr_vars(size, bound)
+        }
         Guard::IsInteger(e)
         | Guard::IsAtom(e)
         | Guard::IsFloat(e)
@@ -1258,6 +1300,23 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
                 Repr::Fun(closure) => closure.arity == *expected_arity,
                 _ => false,
             })
+        }
+        Guard::IsRecord(e, tag_expr, size_expr) => {
+            // `{is_record, E, Tag, Size}` -- all three args are runtime
+            // expressions. Delegate to the call-form BIF: the single home of
+            // the tuple-record predicate, exactly as OTP's guard_tab[] points
+            // at is_record_3 itself (erl_db_util.c line 671). A runtime
+            // badarg (non-atom Tag; Size neither small int nor atom) is
+            // guard-fail per matchCatch semantics, not an error from select.
+            // Verified live against OTP 29.0.1:
+            //   {is_record,'$1',42,3} -> [] ; {is_record,'$1',foo,3.0} -> [].
+            let term = eval_expr(e, obj, bindings)?;
+            let tag = eval_expr(tag_expr, obj, bindings)?;
+            let size = eval_expr(size_expr, obj, bindings)?;
+            match dreamvm_bif_erlang::bif_is_record_3(term, tag, size) {
+                Ok(v) => Some(matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "true")),
+                Err(_) => None, // badarg -> guard-fail
+            }
         }
         Guard::IsMap(e) => Some(eval_expr(e, obj, bindings)?.is_map()),
         Guard::IsMapKey(key_expr, map_expr) => {
@@ -2347,14 +2406,13 @@ mod tests {
     #[test]
     fn compile_error_on_unknown_guard_op() {
         // Use an op that is genuinely not in the guard_tab[] set.
-        // 'is_record' is NOT in guard_tab[] for match-spec guards.
         let head = tuple(vec![atom("$1")]);
-        let guard = tuple(vec![atom("is_record"), atom("$1"), atom("foo")]);
+        let guard = tuple(vec![atom("frobnicate"), atom("$1"), atom("foo")]);
         let spec_term = build_spec(head, vec![guard], atom("$_"));
         let result = compile_match_spec(&spec_term);
         assert!(
             result.is_err(),
-            "is_record should not be a supported guard op"
+            "frobnicate should not be a supported guard op"
         );
     }
 
@@ -3468,6 +3526,207 @@ mod tests {
         assert!(spec.run(&tuple(vec![closure])).is_some());
         assert!(spec.run(&tuple(vec![int(1)])).is_none());
         assert!(spec.run(&tuple(vec![atom("foo")])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_record/3 (the only is_record form in guard_tab[])
+    //
+    // OTP: guard_tab[] am_is_record / is_record_3 (erl_db_util.c line 671).
+    // The match-spec form is the 4-element tuple {is_record, E, Tag, Size};
+    // all three arguments are runtime expressions. There is NO arity-2
+    // guard_tab[] entry: {is_record, E, Tag} is rejected at compile time
+    // (badarg from ets:select) even though the call-form BIF
+    // erlang:is_record/2 exists -- erlang:match_spec_test reports
+    // "Function is_record/2 does_not_exist.".
+    //
+    // Empirically verified against OTP 29.0.1 (escript probe over a set
+    // table holding {foo,1,2}, {bar,1}, {baz}):
+    //   {is_record,'$1',foo,3}         -> [{foo,1,2}]
+    //   {is_record,'$1',foo,2}         -> []
+    //   {is_record,'$1',baz,1}         -> [{baz}]
+    //   {is_record,'$1',foo}           -> badarg (select raises)
+    //   {is_record,'$1',foo,3,x}       -> badarg (select raises)
+    //   {is_record,'$1',foo,bar}       -> []  (native-record arm: false)
+    //   {is_record,'$1',42,3}          -> []  (runtime badarg -> guard-fail)
+    //   {is_record,'$1',foo,{'+',2,1}} -> [{foo,1,2}] (Size is an expression)
+    //   {is_record,'$1',foo,3.0}       -> []  (runtime badarg -> guard-fail)
+    //   {is_record,'$1',foo,1 bsl 70}  -> []  (runtime badarg -> guard-fail)
+    //   {is_record,'$1',foo,-3}        -> []  (false: no negative arity)
+    //   {is_record,'$_','$1',3}        -> [{foo,1,2}] (Tag from a variable)
+    // -----------------------------------------------------------------------
+
+    /// Build `[{ {'$1'}, [{is_record, '$1', Tag, Size}], ['$1'] }]` and
+    /// compile it.
+    fn is_record_spec(tag: Term, size: Term) -> MatchSpec {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_record"), atom("$1"), tag, size]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        compile_match_spec(&spec_term).unwrap()
+    }
+
+    #[test]
+    fn guard_is_record_3_matches_tag_and_exact_size() {
+        let spec = is_record_spec(atom("foo"), int(3));
+        // {foo,1,2}: tag foo, arity 3 -> match.
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_some(),
+            "{{foo,1,2}} must match {{is_record,'$1',foo,3}}"
+        );
+        // {bar,1}: wrong tag -> no match.
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("bar"), int(1)])]))
+                .is_none(),
+            "{{bar,1}} must not match tag foo"
+        );
+        // Non-tuple: false (not a record), row excluded.
+        assert!(
+            spec.run(&tuple(vec![int(42)])).is_none(),
+            "a non-tuple must not match is_record"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_size_mismatch_no_match() {
+        // {is_record,'$1',foo,2} on {foo,1,2} (arity 3): exact-size test fails.
+        let spec = is_record_spec(atom("foo"), int(2));
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "is_record size test is exact: arity 3 must not match Size=2"
+        );
+        // {baz} (arity 1) with Size=1 matches.
+        let spec1 = is_record_spec(atom("baz"), int(1));
+        assert!(
+            spec1.run(&tuple(vec![tuple(vec![atom("baz")])])).is_some(),
+            "{{baz}} must match {{is_record,'$1',baz,1}}"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_2arity_form_is_compile_error() {
+        // {is_record, '$1', foo} -- no arity-2 entry in guard_tab[]; OTP's
+        // ets:select raises badarg. This differs from the call form
+        // erlang:is_record/2, which exists and succeeds.
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_record"), atom("$1"), atom("foo")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "the 3-element {{is_record,E,Tag}} guard form must be rejected \
+             at compile time (no is_record/2 in guard_tab[])"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_5_element_form_is_compile_error() {
+        // {is_record, '$1', foo, 3, x} -- no arity-4 entry; badarg.
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![
+            atom("is_record"),
+            atom("$1"),
+            atom("foo"),
+            int(3),
+            atom("x"),
+        ]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "a 5-element is_record guard form must be rejected at compile time"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_atom_size_native_arm_is_false() {
+        // An atom Size selects OTP's native-record arm (is_record_3,
+        // erl_bif_op.c line 325). DREAM has no native records, so the test
+        // is false for every term -- which matches OTP for tuple inputs.
+        let spec = is_record_spec(atom("foo"), atom("bar"));
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "atom Size (native-record arm) must be false for a tuple record"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_nonatom_tag_guard_fails_not_raises() {
+        // {is_record,'$1',42,3}: runtime badarg in is_record_3 -> guard-fail
+        // (the row is excluded), NOT an error from select. Verified on OTP
+        // 29.0.1: select returns [].
+        let spec = is_record_spec(int(42), int(3));
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "non-atom Tag is a runtime badarg -> guard-fail, row excluded"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_float_size_guard_fails() {
+        // 3.0 is neither a small int nor an atom: is_record_3 raises badarg
+        // at runtime -> guard-fail. Verified on OTP 29.0.1: select returns [].
+        let spec = is_record_spec(atom("foo"), Term(Repr::Float(3.0)));
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "float Size is a runtime badarg -> guard-fail"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_bignum_size_guard_fails() {
+        // OTP's is_small rejects a bignum Size with badarg -> guard-fail.
+        // Verified on OTP 29.0.1 with 1 bsl 70: select returns [].
+        let big = Term::bigint(num_bigint::BigInt::from(1) << 70);
+        let spec = is_record_spec(atom("foo"), big);
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "bignum Size is a runtime badarg -> guard-fail"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_negative_size_is_false() {
+        // A negative small Size takes the tuple arm and can never equal a
+        // tuple arity: false, not badarg. Verified on OTP 29.0.1.
+        let spec = is_record_spec(atom("foo"), int(-3));
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_none(),
+            "negative Size never matches a tuple arity"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_size_is_an_expression() {
+        // Size is a full guard expression: {'+',2,1} == 3. Verified on OTP
+        // 29.0.1: {is_record,'$1',foo,{'+',2,1}} matches {foo,1,2}.
+        let size_expr = tuple(vec![atom("+"), int(2), int(1)]);
+        let spec = is_record_spec(atom("foo"), size_expr);
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
+                .is_some(),
+            "Size must be evaluated as a runtime expression"
+        );
+    }
+
+    #[test]
+    fn guard_is_record_3_tag_from_bound_variable() {
+        // Tag from a bound variable: head {'$1','$2','$3'} binds $1=foo for
+        // {foo,1,2}; guard {is_record,'$_','$1',3}. Verified on OTP 29.0.1.
+        let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
+        let guard = tuple(vec![atom("is_record"), atom("$_"), atom("$1"), int(3)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![atom("foo"), int(1), int(2)]);
+        assert_eq!(
+            spec.run(&obj),
+            Some(obj.clone()),
+            "Tag bound from '$1' must match the object's own record tag"
+        );
     }
 
     // -----------------------------------------------------------------------

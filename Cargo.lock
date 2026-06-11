@@ -1495,6 +1495,7 @@ name = "dreamvm-ets"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
