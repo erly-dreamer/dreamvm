@@ -430,12 +430,15 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 ///
 /// Panics with a diff-shaped message on any mismatch.
 ///
-/// # v0.1 Limitations
+/// # Term-notation coverage
 ///
-/// Term-notation parsing is minimal: only decimal integer literals are
-/// supported in `expected_value`.  Atom-valued returns and complex terms
-/// require a `dreamvm::term::parse_term_notation` entry point that does not
-/// yet exist; those assertions are deferred to v0.2.
+/// `expected_value` and `expected_reason` are parsed via
+/// [`parse_term_notation`], which covers integers, bignums, floats, atoms
+/// (bare and quoted), proper lists, tuples, and binaries. `Pid(N)` / `Ref(N)`
+/// placeholders are *not* resolvable here: this entry point supplies empty
+/// bindings, so an entry whose expected term contains a live pid/ref will
+/// fail to parse. Such entries need a bindings-aware assertion path (see the
+/// scope doc's oracle section).
 pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
     match (
         &call_result.result,
@@ -1841,6 +1844,87 @@ expected_exception = "error"
         assert!(
             parse_term_notation("{a, }").is_err(),
             "tuple with trailing comma must return Err"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // parse_term_notation: binaries
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_term_notation_parses_empty_binary() {
+        let result = parse_term_notation("<<>>").unwrap();
+        assert_eq!(result, Term::binary(Vec::<u8>::new()));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_byte_integer_binary() {
+        let result = parse_term_notation("<<1, 2, 3>>").unwrap();
+        assert_eq!(result, Term::binary(vec![1u8, 2, 3]));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_single_byte_binary() {
+        let result = parse_term_notation("<<255>>").unwrap();
+        assert_eq!(result, Term::binary(vec![255u8]));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_string_segment_binary() {
+        // ASCII string segment: each char contributes its byte.
+        let result = parse_term_notation("<<\"GET\">>").unwrap();
+        assert_eq!(result, Term::binary(vec![b'G', b'E', b'T']));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_mixed_string_and_byte_binary() {
+        // `<<"GET", 32>>` -- string segment followed by a byte integer.
+        let result = parse_term_notation("<<\"GET\", 32>>").unwrap();
+        let mut expected = b"GET".to_vec();
+        expected.push(32);
+        assert_eq!(result, Term::binary(expected));
+    }
+
+    #[test]
+    fn parse_term_notation_string_segment_is_utf8_matching_default_otp() {
+        // Default OTP source encoding is utf8 (epp:default_encoding() == utf8),
+        // so a string segment packs each codepoint's UTF-8 bytes. Verified on
+        // OTP 29.0.1: <<"é">> =:= <<195,169>> is true (and =:= <<233>> is
+        // false). The harness must reproduce the default-encoding bytes, not
+        // the latin-1 coding-pragma bytes.
+        let result = parse_term_notation("<<\"é\">>").unwrap();
+        assert_eq!(result, Term::binary(vec![195u8, 169]));
+    }
+
+    #[test]
+    fn parse_term_notation_binary_byte_out_of_range_errors() {
+        assert!(
+            parse_term_notation("<<256>>").is_err(),
+            "byte value 256 is out of 0..=255 and must return Err"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_unterminated_binary_errors() {
+        assert!(
+            parse_term_notation("<<1, 2").is_err(),
+            "unterminated binary must return Err"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_binary_unterminated_string_errors() {
+        assert!(
+            parse_term_notation("<<\"abc>>").is_err(),
+            "unterminated string segment in binary must return Err"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_binary_garbage_segment_errors() {
+        assert!(
+            parse_term_notation("<<foo>>").is_err(),
+            "non-integer non-string segment in binary must return Err"
         );
     }
 
