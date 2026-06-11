@@ -52,23 +52,33 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**`code:atomic_load/1`** -- single-node atomic load BIF. The
-cluster-meaning doc landed; the BIF itself is queued. DoD: the BIF
-loads a list of prepared/file modules atomically (all-or-nothing per
-`code.erl` semantics), real-`.beam`-fixture tests cover the success
-and partial-failure paths, and behaviour matches the OTP reference
-(`lib/kernel/src/code.erl::atomic_load/1` +
-`code_server.erl` handling).
+**Parallel backlog batch -- dispatch, supervise, integrate** (per
+`orchestration.md`; first 6-way batch). In flight:
+
+- slot-1: timer cross-node refs (the *Up next* item, dispatched)
+- slot-2: ETS match-spec `is_record/2,3` guard arm
+- slot-3: `DREAM_LOG_FILE` tracing file target
+- slot-4: d1c precedence-test reshape (erlc constant-folding audit)
+- investigator: boot DOWN-report noise -- ROOT CAUSE FOUND:
+  `erlang:demonitor/2` skips `[flush]` when the monitor already fired
+  (`demonitor_impl`'s ref-not-found arm; OTP's `bif.c::demonitor_2`
+  traps to flush unconditionally). Fix queued behind slot-1 (same
+  crates): `ProcessTable::flush_down` helper shared with the
+  dead-target arm + failing test, then the boot is clean.
+- investigator: q(). ok-echo ordering (report pending)
+
+DoD: every slot branch reviewed, integrated ff-only/cherry-pick,
+`just preflight` green on main, slots reset, findings routed.
 
 ## Up next
 
-1. **Phase 1b pty test race open question** -- multi_thread runtime
+1. **demonitor/2 fired-monitor flush fix** (from the DOWN-report
+   investigation above) -- if not folded into batch integration.
+
+2. **Phase 1b pty test race open question** -- multi_thread runtime
    landed for one path; the second still hangs on the dev-container
    pty's master-to-slave forwarding limit. Documented; un-ignore once
    the substrate change is sound.
-
-2. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
-   `timer:cancel` broken.
 
 3. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
    + `Scheduler::run_one` autoload gate wired. Verify with a real
@@ -76,21 +86,16 @@ and partial-failure paths, and behaviour matches the OTP reference
 
 ## Last completed
 
-**Interactive Erlang shell arc CLOSED -- `dream erl` is a working,
-OTP-faithful REPL.** Zero-config boot (OTP discovery + kernel
-auto-start), raw-mode pty operation, and the erl-shim
-shell-unless-suppressed default (a faithful `user_sup:check_flags/3`
-fold, empirically verified against OTP 29 including `-extra` /
-arity-gated / last-match-wins edge cases). Phase 5 polish verified
-byte-identical to real erl under a side-by-side pty harness: tab
-completion, in-session history, prompt, and `shell_history`
-persistence (disk_log write + cross-session recall). Three
-REPL-blocking bugs fixed along the way: `q().` never exited the
-process (signal-only wait), `erlang:system_info/1` undef via every
-dynamic-apply site (runtime intercepts now wired through all five),
-and apply/2's register-corrupting AutoloadNeeded re-run
-(badfun-instead-of-undef). Residuals are in `backlog.md`. Detail in
-the git log.
+**`code:atomic_load/1` OTP-faithful.** Already implemented in
+substance; this chunk closed the semantic gaps against the OTP
+reference: five short-circuiting error stages (shape/function_clause,
+duplicated-before-loading with n-1 descending entries, nofile/badfile
+with binary-form-first ordering, on_load_not_allowed only on a clean
+load pass, not_purged at finish), plus module_table mirroring so
+freshly-loaded modules dispatch in the same slot. Every stage
+interaction probed on real OTP 29 before being pinned by twelve
+real-fixture tests. Review-driven: the fresh-eyes pass caught the
+two-stage shape being wrong (duplicated ran after loading).
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
