@@ -13,8 +13,4 @@ pub enum ErpcHostError<E> {
     /// typed substrate error is the source.
     #[error("substrate error")]
     Substrate(#[source] E),
-
-    /// The thread pool is shut down; the host can no longer accept requests.
-    #[error("erpc host thread pool is shut down")]
-    PoolShutdown,
 }

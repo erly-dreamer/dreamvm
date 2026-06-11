@@ -81,9 +81,10 @@ stable across the supported range.
   ref OTP's `erpc:call` waits on).
 - `ErpcEvent::PoolShutdown` -- surfaced when the work-send channel is
   closed (worker threads gone).
-- `ErpcHostError<E>`: `Substrate(#[source] E)`, `PoolShutdown`. Generic over
-  the substrate error (typed source preserved); `E = NodeError` on the
-  concrete `Node`.
+- `ErpcHostError<E>`: `Substrate(#[source] E)`. Generic over the substrate
+  error (typed source preserved); `E = NodeError` on the concrete `Node`.
+  Pool shutdown is surfaced as `ErpcEvent::PoolShutdown` (above), not an
+  error variant.
 
 ### Out of scope
 
