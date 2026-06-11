@@ -65,16 +65,26 @@ Remaining for the headline UX:
    user-supplied paths, and defaults `--start kernel` when no boot
    source exists. Bare `dream erl` opens the REPL; zero-config smoke
    committed.
-2. **Real-pty smoke + erl-shim interactive default** -- the committed
-   smoke drives pipes (dumb-mode catch arm). Verify the raw-mode path
-   under a pty (isatty=true, edlin line editing). In the same arc:
-   the argv[0]=erl symlink path (`run_as_erl`) still hardcodes
-   `shell: false`; OTP's `erl` defaults to a shell unless `-noshell`
-   is passed. Flip the shim default to shell-unless-noshell once the
-   iex/elixir/mix flows are checked against it.
-3. **Phase 5 polish** -- tab completion, history (`group_history`),
+2. **Raw-mode (real pty) REPL: DONE.** Three layers peeled: nested
+   iolists in the terminfo cap-name path (flatten_iovec), wcwidth's
+   bare-int return shape (npwcwidth does arithmetic on it), and the
+   is_map guard missing Repr::HamtMap (io_ansi's capability map).
+   Verified by hand under a pty: prompt, edlin editing with ANSI
+   redraws, multi-expression eval, q(). halts with exit 0. No
+   committed pty smoke yet (pre_exec is unsafe; the workspace
+   forbids it) -- candidates: a python-driven CI harness or a
+   rustix-pty fork helper.
+3. **erl-shim interactive default** -- the argv[0]=erl symlink path
+   (`run_as_erl`) still hardcodes `shell: false`; OTP's `erl`
+   defaults to a shell unless `-noshell` is passed. Flip the shim
+   default to shell-unless-noshell once the iex/elixir/mix flows are
+   checked against it.
+4. **Phase 5 polish** -- tab completion, history (`group_history`),
    ANSI prompt; per the design doc these should mostly "just work"
-   once the NIF surface is sound -- verify, do not assume.
+   once the NIF surface is sound -- verify, do not assume. Known
+   wart to chase alongside: `erlang:system_info/1` is undef via
+   erl_eval's apply path (backlog has the dispatch-shadowing
+   entry).
 
 ## Up next
 
