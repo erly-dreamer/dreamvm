@@ -408,6 +408,24 @@ pub enum Expr {
     /// `{'map_size', E}` -- key count of map. `None` on non-map.
     /// OTP: `erl_map.c::map_size_1`.
     MapSize(Box<Expr>),
+
+    /// A boolean guard form used in expression (body or operand) position,
+    /// e.g. `[{is_record, '$1', foo, 3}]` as a select body returning
+    /// booleans per row.
+    ///
+    /// OTP: every `guard_tab[]` entry carries `DBIF_ALL`
+    /// (`erl_db_util.c` lines 572-975; only the trace-control-word
+    /// pseudo-BIFs at lines 958-975 are `DBIF_TRACE_*`-restricted), and the
+    /// logical special forms (`and`/`or`/`andalso`/`orelse`) compile
+    /// context-free in `dmc_fun` (line 5460) -- so the type tests,
+    /// comparisons, and logical operators are body-legal and evaluate to
+    /// `true`/`false` terms. The context check is `dmc_fun` lines 5544-5552
+    /// (`b->flags & (1 << (dialect + DBIF_BODY))`).
+    ///
+    /// Evaluation delegates to the SAME `eval_guard` arms the guard path
+    /// uses; the boolean is reified as the atom `true`/`false`. A guard-fail
+    /// (`None`) propagates as expression failure.
+    BoolGuard(Box<Guard>),
 }
 
 // ---------------------------------------------------------------------------
@@ -993,6 +1011,27 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             let n = *n as usize;
             Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
         }
+        // --- boolean guard forms, body-legal per OTP's DBIF_ALL ---
+        //
+        // Every guard_tab[] BIF carries DBIF_ALL (erl_db_util.c lines
+        // 572-975), so the type tests, comparisons, and logical operators
+        // are legal in body/operand position and return booleans
+        // (`[{is_record,'$1',foo,3}]` as a select body yields
+        // [false,false,true] on OTP 29.0.1). The and/or/andalso/orelse
+        // special forms compile context-free in dmc_fun (line 5460), so
+        // they are body-legal too. Delegate to compile_guard -- one home
+        // for arity rules and operand compilation -- and wrap in
+        // Expr::BoolGuard so eval_expr reuses the SAME eval_guard arms.
+        //
+        // Matching on the op name alone (any arity) keeps compile_guard the
+        // single authority on per-op arity errors.
+        (
+            "==" | "/=" | "=:=" | "=/=" | "<" | ">" | "=<" | ">=" | "is_integer" | "is_atom"
+            | "is_float" | "is_list" | "is_tuple" | "is_binary" | "is_pid" | "is_number"
+            | "is_reference" | "is_port" | "is_function" | "is_record" | "is_map" | "is_map_key"
+            | "is_boolean" | "not" | "and" | "or" | "andalso" | "andthen" | "orelse" | "xor",
+            _,
+        ) => Ok(Expr::BoolGuard(Box::new(compile_guard(full_term)?))),
         _ => Err(format!(
             "{:?} is neither a supported function call nor a tuple in expr position \
              (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_fun \
@@ -1176,6 +1215,7 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         | Expr::ByteSize(a)
         | Expr::BitSize(a)
         | Expr::MapSize(a) => check_expr_vars(a, bound),
+        Expr::BoolGuard(g) => check_guard_vars(g, bound),
     }
 }
 
@@ -1619,6 +1659,16 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
                 Repr::HamtMap(h) => Some(Term(Repr::Int(h.len() as i64))),
                 _ => None,
             }
+        }
+
+        // Boolean guard form in expression position: reuse the guard
+        // evaluator verbatim and reify the boolean as an atom. A guard-fail
+        // (None) propagates as expression failure. OTP: DBIF_ALL body
+        // legality, erl_db_util.c guard_tab[] (line 572) + dmc_fun context
+        // check (lines 5544-5552).
+        Expr::BoolGuard(g) => {
+            let b = eval_guard(g, obj, bindings)?;
+            Some(crate::table::atom_term(if b { "true" } else { "false" }))
         }
     }
 }
@@ -3847,6 +3897,238 @@ mod tests {
         assert!(
             compile_match_spec(&spec_term).is_err(),
             "guard referencing unbound $1 (not in head) must fail at compile time"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Body-position guard BIFs (the DBIF_ALL lift).
+    //
+    // OTP: every `guard_tab[]` entry carries DBIF_ALL (erl_db_util.c lines
+    // 572-975; only the three trace-control-word pseudo-BIFs at lines
+    // 958-975 are DBIF_TRACE_*-restricted), and `dmc_fun` (line 5460)
+    // admits a BIF in body position whenever the DBIF_TABLE_BODY bit is
+    // set (the context check at lines 5544-5552). So the type tests,
+    // comparisons, and logical forms are all legal in body position and
+    // return booleans. Probed live against OTP 29.0.1, e.g.:
+    //   ets:select(T, [{'$1', [], [{is_record, '$1', foo, 3}]}])
+    //     -> [false,false,true]   (rows {bar,1}, {baz}, {foo,1,2})
+    // -----------------------------------------------------------------------
+
+    /// Body `[{is_record, '$1', foo, 3}]` returns a boolean per row.
+    /// OTP 29.0.1 probe: [false,false,true] over {bar,1}, {baz}, {foo,1,2}.
+    #[test]
+    fn body_is_record_returns_boolean_per_row() {
+        let guard = |t: &Term| {
+            let body = list(vec![tuple(vec![
+                atom("is_record"),
+                atom("$1"),
+                atom("foo"),
+                int(3),
+            ])]);
+            let spec_term = build_spec(atom("$1"), vec![], body);
+            let spec = compile_match_spec(&spec_term).expect("is_record is body-legal (DBIF_ALL)");
+            spec.run(t)
+        };
+        assert_eq!(
+            guard(&tuple(vec![atom("foo"), int(1), int(2)])),
+            Some(atom("true"))
+        );
+        assert_eq!(
+            guard(&tuple(vec![atom("bar"), int(1)])),
+            Some(atom("false"))
+        );
+        assert_eq!(guard(&tuple(vec![atom("baz")])), Some(atom("false")));
+    }
+
+    /// Type tests in body position return booleans.
+    /// OTP 29.0.1 probe:
+    ///   [{'$1', [], [{is_atom, {element, 1, '$1'}}]}] -> [true,true,true]
+    ///   [{'$1', [], [{is_tuple, '$1'}]}]              -> [true,true,true]
+    ///   [{'$1', [], [{is_list, '$1'}]}]               -> [false,false,false]
+    ///   [{{'_','$2','_'}, [], [{is_integer, '$2'}]}]  -> [true]
+    #[test]
+    fn body_type_tests_return_booleans() {
+        let obj = tuple(vec![atom("foo"), int(1), int(2)]);
+        let run_body = |body_expr: Term| {
+            let spec_term = build_spec(atom("$1"), vec![], list(vec![body_expr]));
+            let spec = compile_match_spec(&spec_term).expect("type test is body-legal (DBIF_ALL)");
+            spec.run(&obj)
+        };
+        let elem1 = tuple(vec![atom("element"), int(1), atom("$1")]);
+        assert_eq!(
+            run_body(tuple(vec![atom("is_atom"), elem1])),
+            Some(atom("true"))
+        );
+        assert_eq!(
+            run_body(tuple(vec![atom("is_tuple"), atom("$1")])),
+            Some(atom("true"))
+        );
+        assert_eq!(
+            run_body(tuple(vec![atom("is_list"), atom("$1")])),
+            Some(atom("false"))
+        );
+
+        // is_integer over a positional variable.
+        let head = tuple(vec![atom("_"), atom("$2"), atom("_")]);
+        let body = list(vec![tuple(vec![atom("is_integer"), atom("$2")])]);
+        let spec = compile_match_spec(&build_spec(head, vec![], body)).unwrap();
+        assert_eq!(spec.run(&obj), Some(atom("true")));
+    }
+
+    /// Comparisons in body position return booleans, with the same
+    /// arithmetic-vs-exact split as guard position.
+    /// OTP 29.0.1 probe:
+    ///   [{{'$1','_','_'}, [], [{'==', '$1', foo}]}] -> [true]
+    ///   [{'$1', [], [{'=:=', 1, 1.0}]}]             -> [false,false,false]
+    ///   [{{'$1','_','_'}, [], [{'<', 1, '$1'}]}]    -> [true]  (number < atom)
+    ///   [{{'_','$2','_'}, [], [{'>=', '$2', 1}]}]   -> [true]
+    #[test]
+    fn body_comparisons_return_booleans() {
+        let obj = tuple(vec![atom("foo"), int(1), int(2)]);
+        let head = tuple(vec![atom("$1"), atom("_"), atom("_")]);
+        let run_body = |head: Term, body_expr: Term| {
+            let spec_term = build_spec(head, vec![], list(vec![body_expr]));
+            let spec = compile_match_spec(&spec_term).expect("comparison is body-legal (DBIF_ALL)");
+            spec.run(&obj)
+        };
+        assert_eq!(
+            run_body(
+                head.clone(),
+                tuple(vec![atom("=="), atom("$1"), atom("foo")])
+            ),
+            Some(atom("true"))
+        );
+        // Exact equality does not coerce: 1 =:= 1.0 is false.
+        assert_eq!(
+            run_body(
+                atom("$1"),
+                tuple(vec![atom("=:="), int(1), Term(Repr::Float(1.0))])
+            ),
+            Some(atom("false"))
+        );
+        // BEAM total term order: number < atom.
+        assert_eq!(
+            run_body(head, tuple(vec![atom("<"), int(1), atom("$1")])),
+            Some(atom("true"))
+        );
+        let head2 = tuple(vec![atom("_"), atom("$2"), atom("_")]);
+        assert_eq!(
+            run_body(head2, tuple(vec![atom(">="), atom("$2"), int(1)])),
+            Some(atom("true"))
+        );
+    }
+
+    /// Logical forms in body position return booleans, including the
+    /// short-circuit forms.
+    /// OTP 29.0.1 probe (rows {bar,1}, {baz}, {foo,1,2}):
+    ///   [{'not', {is_atom, '$1'}}]                                -> [true,true,true]
+    ///   [{'andalso', {is_tuple,'$1'}, {is_record,'$1',foo,3}}]    -> [false,false,true]
+    ///   [{'orelse', {is_record,'$1',foo,3}, {is_record,'$1',baz,1}}] -> [false,true,true]
+    ///   [{'xor', {is_record,'$1',foo,3}, {is_record,'$1',bar,2}}] -> [true,false,true]
+    #[test]
+    fn body_logical_forms_return_booleans() {
+        let run_body = |obj: &Term, body_expr: Term| {
+            let spec_term = build_spec(atom("$1"), vec![], list(vec![body_expr]));
+            let spec =
+                compile_match_spec(&spec_term).expect("logical form is body-legal (DBIF_ALL)");
+            spec.run(obj)
+        };
+        let foo = tuple(vec![atom("foo"), int(1), int(2)]);
+        let bar = tuple(vec![atom("bar"), int(1)]);
+        let baz = tuple(vec![atom("baz")]);
+
+        let is_rec =
+            |tag: &str, size: i64| tuple(vec![atom("is_record"), atom("$1"), atom(tag), int(size)]);
+
+        let not_atom = tuple(vec![atom("not"), tuple(vec![atom("is_atom"), atom("$1")])]);
+        assert_eq!(run_body(&foo, not_atom), Some(atom("true")));
+
+        let andalso = tuple(vec![
+            atom("andalso"),
+            tuple(vec![atom("is_tuple"), atom("$1")]),
+            is_rec("foo", 3),
+        ]);
+        assert_eq!(run_body(&foo, andalso.clone()), Some(atom("true")));
+        assert_eq!(run_body(&bar, andalso), Some(atom("false")));
+
+        let orelse = tuple(vec![atom("orelse"), is_rec("foo", 3), is_rec("baz", 1)]);
+        assert_eq!(run_body(&baz, orelse.clone()), Some(atom("true")));
+        assert_eq!(run_body(&bar, orelse), Some(atom("false")));
+
+        // Probe rows {bar,1}, {baz}, {foo,1,2} -> [true,false,true]:
+        // bar matches is_record(bar,2) only, foo matches is_record(foo,3)
+        // only (true), baz matches neither (false).
+        let xor = tuple(vec![atom("xor"), is_rec("foo", 3), is_rec("bar", 2)]);
+        assert_eq!(run_body(&foo, xor.clone()), Some(atom("true")));
+        assert_eq!(run_body(&bar, xor.clone()), Some(atom("true")));
+        assert_eq!(run_body(&baz, xor), Some(atom("false")));
+    }
+
+    /// A boolean form is also legal as a comparison OPERAND in guard
+    /// position (compile_expr is shared between guard operands and body).
+    /// OTP 29.0.1 probe:
+    ///   [{'$1', [{'==', {is_tuple, '$1'}, true}], ['$1']}] -> all rows.
+    #[test]
+    fn boolean_form_as_comparison_operand_in_guard() {
+        let guard = tuple(vec![
+            atom("=="),
+            tuple(vec![atom("is_tuple"), atom("$1")]),
+            atom("true"),
+        ]);
+        let spec_term = build_spec(atom("$1"), vec![guard], list(vec![atom("$1")]));
+        let spec =
+            compile_match_spec(&spec_term).expect("boolean form is legal as a comparison operand");
+        let obj = tuple(vec![atom("foo"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(obj));
+    }
+
+    /// KNOWN DIVERGENCE (documented, not silent): a runtime failure in body
+    /// position currently excludes the row in DREAM; OTP substitutes the
+    /// atom 'EXIT' for the failing instruction's result and keeps the row
+    /// (do_catch model: matchCatch at erl_db_util.c:5677 sets do_catch=1 at
+    /// line 3098; FAIL_TERM = am_EXIT at line 2241).
+    /// OTP 29.0.1 probe: [{'$1', [], [{is_record, '$1', 42, 3}]}] ->
+    /// ['EXIT','EXIT','EXIT']; DREAM returns []. The body-wide do_catch
+    /// model (which predates this lift: [{hd,'$1'}] bodies diverge the same
+    /// way) is tracked as a follow-on chunk.
+    #[test]
+    fn body_runtime_failure_currently_excludes_row_otp_returns_exit() {
+        let body = list(vec![tuple(vec![
+            atom("is_record"),
+            atom("$1"),
+            int(42),
+            int(3),
+        ])]);
+        let spec_term = build_spec(atom("$1"), vec![], body);
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("foo"), int(1), int(2)]);
+        // OTP would return Some('EXIT') here.
+        assert_eq!(spec.run(&obj), None);
+    }
+
+    /// Trace-only guard_tab[] entries and trace special forms stay rejected
+    /// in body position for the table dialect: OTP's `message/1` carries no
+    /// DBIF_TABLE_* bit (dmc_message rejects DCOMP_TABLE), so ets:select
+    /// raises badarg. OTP 29.0.1 probe: {'EXIT', {badarg, ...}}.
+    #[test]
+    fn body_trace_only_form_stays_rejected() {
+        let body = list(vec![tuple(vec![atom("message"), atom("$1")])]);
+        let spec_term = build_spec(atom("$1"), vec![], body);
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "trace-only message/1 must stay body-illegal in the table dialect"
+        );
+    }
+
+    /// Unbound-variable checking covers the lifted boolean forms in body
+    /// position (check_expr_vars must recurse into BoolGuard).
+    #[test]
+    fn unbound_var_inside_body_boolean_form_is_compile_error() {
+        let body = list(vec![tuple(vec![atom("is_atom"), atom("$99")])]);
+        let spec_term = build_spec(atom("$1"), vec![], body);
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "unbound $99 inside a body-position boolean form must fail at compile time"
         );
     }
 }

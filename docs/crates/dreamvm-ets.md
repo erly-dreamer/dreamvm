@@ -159,7 +159,17 @@ is deferred.
   `{E1, E2, ...}` is rejected with `badarg` ("tuples are written {{ ... }}").
   The `{{ ... }}` ctor is what Phoenix.Tracker.State's `not_in/2` guard relies
   on: `{rep}` where `rep` is a `{name, vsn}` replica ref compiles to the
-  constant `{name, vsn}`.
+  constant `{name, vsn}`. Boolean guard forms (type tests, comparisons,
+  `not`/`and`/`or`/`andalso`/`orelse`/`xor`, `is_record/3`, `is_map_key`)
+  are legal in BODY/operand position too and evaluate to `true`/`false`
+  terms, mirroring OTP's `DBIF_ALL`: every `guard_tab[]` entry carries
+  `DBIF_ALL` (`erl_db_util.c` lines 572-975; only the trace-control-word
+  pseudo-BIFs at lines 958-975 are `DBIF_TRACE_*`-restricted) and
+  `dmc_fun`'s context check (lines 5544-5552) admits the
+  `DBIF_TABLE_BODY` bit. `Expr::BoolGuard` wraps the compiled `Guard`
+  and reuses the same `eval_guard` arms -- one home for the evaluation
+  logic. Verified live against OTP 29.0.1
+  (`[{is_record,'$1',foo,3}]` body -> `[false,false,true]`).
 - Owner-exit signaling: `EtsRegistry::handle_owner_exit` destroys or transfers
   tables owned by an exiting process. `EtsOwnerExitHook` carries the PID;
   scheduler drives the call site.
@@ -345,6 +355,15 @@ is deferred.
       badarg in the args (non-atom Tag; non-small-int/non-atom Size) is
       guard-fail, not an error from select. All semantics verified live
       against OTP 29.0.1 via escript probe; 3 oracle entries.
+- [x] Boolean guard forms are body-legal (the `DBIF_ALL` lift): type
+      tests, comparisons, `is_record/3`, `is_map_key`, and the logical
+      operators evaluate in BODY/operand position and return boolean
+      terms per row, e.g. `[{is_record,'$1',foo,3}]` as a select body ->
+      `[false,false,true]`. `Expr::BoolGuard` reuses the guard
+      evaluator's arms verbatim (no forked logic). OTP: `guard_tab[]`
+      flags (`erl_db_util.c` lines 572-975) + `dmc_fun` context check
+      (lines 5544-5552). Verified live against OTP 29.0.1 via escript
+      probe; 4 oracle entries + 8 unit tests.
 
 ## Performance budget
 
@@ -357,12 +376,13 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 84 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 88 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
   expr position + v0.6 BIF surface chunk + 3 `is_record/3` guard entries
-  verified live via escript probe). The artifact is parsed and pinned to
+  verified live via escript probe + 4 body-position `DBIF_ALL` lift
+  entries, every `otp_verification` script run verbatim on OTP 29.0.1). The artifact is parsed and pinned to
   OTP 29.0.1 by the `ets_oracle_artifact_matches` test; the B5 correctness
   vectors are also live-verified by `gen-ets-oracle` spot-checks 10-12.
   Coverage: every shipped regular BIF operation has at least one oracle entry;

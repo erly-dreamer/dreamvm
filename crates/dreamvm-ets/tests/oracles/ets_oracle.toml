@@ -410,6 +410,81 @@ ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
 expected_value = "[]"
 
 # ---------------------------------------------------------------------------
+# Guard BIFs in BODY position (the DBIF_ALL lift)
+#
+# Every guard_tab[] entry carries DBIF_ALL (erl_db_util.c lines 572-975;
+# only the trace-control-word pseudo-BIFs at lines 958-975 are
+# DBIF_TRACE_*-restricted), and dmc_fun's context check (lines 5544-5552)
+# admits any BIF with the DBIF_TABLE_BODY bit in body position. The logical
+# special forms (and/or/andalso/orelse) compile context-free in dmc_fun
+# (line 5460). So type tests, comparisons, and logical operators are legal
+# as select BODIES and return booleans per row.
+#
+# All values below verified live against OTP 29.0.1 via escript
+# (ordered_set holding {foo,1,2}, {bar,1}, {baz}; key order bar < baz < foo).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_body_type_tests_return_booleans"
+bif = "select_body_guard_bifs"
+description = "type tests in select body position return booleans per row (DBIF_ALL)"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[false,false,true] = ets:select(T, [{'$1', [], [{is_record, '$1', foo, 3}]}]),
+[true,true,true] = ets:select(T, [{'$1', [], [{is_atom, {element, 1, '$1'}}]}]),
+[true] = ets:select(T, [{{'_', '$2', '_'}, [], [{is_integer, '$2'}]}]),
+[true,true,true] = ets:select(T, [{'$1', [], [{is_tuple, '$1'}]}]),
+[false,false,false] = ets:select(T, [{'$1', [], [{is_list, '$1'}]}]).
+"""
+expected_value = "[false,false,true]"
+
+[[entries]]
+name = "select_body_comparisons_return_booleans"
+bif = "select_body_guard_bifs"
+description = "comparison operators in select body position return booleans; arithmetic-vs-exact split preserved"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[true] = ets:select(T, [{{foo, '_', '_'}, [], [{'==', {element, 1, '$_'}, foo}]}]),
+[false,false,false] = ets:select(T, [{'$1', [], [{'=:=', 1, 1.0}]}]),
+[true,true,true] = ets:select(T, [{'$1', [], [{'<', 1, {element, 1, '$1'}}]}]),
+[true] = ets:select(T, [{{'_', '$2', '_'}, [], [{'>=', '$2', 1}]}]).
+"""
+expected_value = "[true]"
+
+[[entries]]
+name = "select_body_logical_forms_return_booleans"
+bif = "select_body_guard_bifs"
+description = "not/andalso/orelse/xor in select body position return booleans per row"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[true,true,true] = ets:select(T, [{'$1', [], [{'not', {is_atom, '$1'}}]}]),
+[false,false,true] = ets:select(T,
+    [{'$1', [], [{'andalso', {is_tuple, '$1'}, {is_record, '$1', foo, 3}}]}]),
+[false,true,true] = ets:select(T,
+    [{'$1', [], [{'orelse', {is_record, '$1', foo, 3}, {is_record, '$1', baz, 1}}]}]),
+[true,false,true] = ets:select(T,
+    [{'$1', [], [{'xor', {is_record, '$1', foo, 3}, {is_record, '$1', bar, 2}}]}]).
+"""
+expected_value = "[false,false,true]"
+
+[[entries]]
+name = "select_body_value_bifs_unchanged"
+bif = "select_body_guard_bifs"
+description = "value BIFs (element/tuple_size/size) stay body-legal; boolean form legal as a guard comparison operand"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
+[bar,baz,foo] = ets:select(T, [{'$1', [], [{element, 1, '$1'}]}]),
+[2,1,3] = ets:select(T, [{'$1', [], [{tuple_size, '$1'}]}]),
+[2,1,3] = ets:select(T, [{'$1', [], [{size, '$1'}]}]),
+[true,true,true] = ets:select(T, [{'$1', [{'==', {is_tuple, '$1'}, true}], [true]}]).
+"""
+expected_value = "[bar,baz,foo]"
+
+# ---------------------------------------------------------------------------
 # ets:select/3 + ets:select/1 -- batched match-spec query with continuation
 #
 # Phoenix.Tracker.State.foldl/3 folds over ets:select(table, ms, batch_size)

@@ -610,6 +610,260 @@ fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
     assert!(float_size.is_empty(), "float Size must guard-fail");
 }
 
+// ---------------------------------------------------------------------------
+// Guard BIFs in BODY position (the DBIF_ALL lift).
+//
+// OTP: every guard_tab[] entry carries DBIF_ALL (erl_db_util.c lines
+// 572-975; only the trace-control-word pseudo-BIFs at lines 958-975 are
+// DBIF_TRACE_*-restricted); dmc_fun's context check (lines 5544-5552)
+// admits any BIF with the DBIF_TABLE_BODY bit in body position, and the
+// logical special forms compile context-free (line 5460). Type tests,
+// comparisons, and logical operators are therefore legal select BODIES and
+// return booleans per row. All expected values probed live on OTP 29.0.1.
+// ---------------------------------------------------------------------------
+
+/// Shared fixture for the body-lift oracle tests: a public ORDERED_SET
+/// holding {foo,1,2}, {bar,1}, {baz} (key order bar < baz < foo, so the
+/// per-row boolean lists are deterministic).
+fn body_lift_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, owner, tuple(vec![atom_term("foo"), int(1), int(2)]))
+        .unwrap();
+    reg.insert(&tid, owner, tuple(vec![atom_term("bar"), int(1)]))
+        .unwrap();
+    reg.insert(&tid, owner, tuple(vec![atom_term("baz")]))
+        .unwrap();
+    tid
+}
+
+/// Run `ets:select(T, [{Head, Guards, [BodyExpr]}])` and return the rows.
+fn select_body(
+    reg: &EtsRegistry,
+    tid: &Term,
+    owner: &ErlPid,
+    head: Term,
+    guards: Vec<Term>,
+    body_expr: Term,
+) -> Vec<Term> {
+    let clause = tuple(vec![head, list(guards), list(vec![body_expr])]);
+    let result = reg.select(tid, owner, &list(vec![clause])).unwrap();
+    term_to_list_vec(&result)
+}
+
+fn bools(v: &[&str]) -> Vec<Term> {
+    v.iter().map(|s| atom_term(s)).collect()
+}
+
+#[test]
+fn oracle_select_body_type_tests_return_booleans() {
+    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    //   [false,false,true] = ets:select(T, [{'$1',[],[{is_record,'$1',foo,3}]}]),
+    //   [true,true,true]   = ets:select(T, [{'$1',[],[{is_atom,{element,1,'$1'}}]}]),
+    //   [true]             = ets:select(T, [{{'_','$2','_'},[],[{is_integer,'$2'}]}]),
+    //   [true,true,true]   = ets:select(T, [{'$1',[],[{is_tuple,'$1'}]}]),
+    //   [false,false,false] = ets:select(T, [{'$1',[],[{is_list,'$1'}]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = body_lift_table(&mut reg, &owner);
+
+    let is_record_foo3 = tuple(vec![
+        atom_term("is_record"),
+        atom_term("$1"),
+        atom_term("foo"),
+        int(3),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], is_record_foo3),
+        bools(&["false", "false", "true"])
+    );
+
+    let is_atom_elem1 = tuple(vec![
+        atom_term("is_atom"),
+        tuple(vec![atom_term("element"), int(1), atom_term("$1")]),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], is_atom_elem1),
+        bools(&["true", "true", "true"])
+    );
+
+    let head3 = tuple(vec![atom_term("_"), atom_term("$2"), atom_term("_")]);
+    let is_integer_v2 = tuple(vec![atom_term("is_integer"), atom_term("$2")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, head3, vec![], is_integer_v2),
+        bools(&["true"])
+    );
+
+    let is_tuple_v1 = tuple(vec![atom_term("is_tuple"), atom_term("$1")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], is_tuple_v1),
+        bools(&["true", "true", "true"])
+    );
+
+    let is_list_v1 = tuple(vec![atom_term("is_list"), atom_term("$1")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], is_list_v1),
+        bools(&["false", "false", "false"])
+    );
+}
+
+#[test]
+fn oracle_select_body_comparisons_return_booleans() {
+    // OTP 29.0.1 (escript probe):
+    //   [true]  = ets:select(T, [{{foo,'_','_'},[],[{'==',{element,1,'$_'},foo}]}]),
+    //   [false,false,false] = ets:select(T, [{'$1',[],[{'=:=',1,1.0}]}]),
+    //   [true,true,true]    = ets:select(T, [{'$1',[],[{'<',1,{element,1,'$1'}}]}]),
+    //   [true]  = ets:select(T, [{{'_','$2','_'},[],[{'>=','$2',1}]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = body_lift_table(&mut reg, &owner);
+
+    let head_foo = tuple(vec![atom_term("foo"), atom_term("_"), atom_term("_")]);
+    let eq_elem1_foo = tuple(vec![
+        atom_term("=="),
+        tuple(vec![atom_term("element"), int(1), atom_term("$_")]),
+        atom_term("foo"),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, head_foo, vec![], eq_elem1_foo),
+        bools(&["true"])
+    );
+
+    // Exact equality does not coerce: 1 =:= 1.0 is false on every row.
+    let exact_int_float = tuple(vec![atom_term("=:="), int(1), Term(Repr::Float(1.0))]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], exact_int_float),
+        bools(&["false", "false", "false"])
+    );
+
+    // BEAM total term order: number < atom on every row's tag.
+    let lt_cross_type = tuple(vec![
+        atom_term("<"),
+        int(1),
+        tuple(vec![atom_term("element"), int(1), atom_term("$1")]),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], lt_cross_type),
+        bools(&["true", "true", "true"])
+    );
+
+    let head3 = tuple(vec![atom_term("_"), atom_term("$2"), atom_term("_")]);
+    let ge_v2_1 = tuple(vec![atom_term(">="), atom_term("$2"), int(1)]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, head3, vec![], ge_v2_1),
+        bools(&["true"])
+    );
+}
+
+#[test]
+fn oracle_select_body_logical_forms_return_booleans() {
+    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    //   [true,true,true]   = [{'not',{is_atom,'$1'}}]
+    //   [false,false,true] = [{'andalso',{is_tuple,'$1'},{is_record,'$1',foo,3}}]
+    //   [false,true,true]  = [{'orelse',{is_record,'$1',foo,3},{is_record,'$1',baz,1}}]
+    //   [true,false,true]  = [{'xor',{is_record,'$1',foo,3},{is_record,'$1',bar,2}}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = body_lift_table(&mut reg, &owner);
+
+    let is_rec = |tag: &str, size: i64| {
+        tuple(vec![
+            atom_term("is_record"),
+            atom_term("$1"),
+            atom_term(tag),
+            int(size),
+        ])
+    };
+
+    let not_atom = tuple(vec![
+        atom_term("not"),
+        tuple(vec![atom_term("is_atom"), atom_term("$1")]),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], not_atom),
+        bools(&["true", "true", "true"])
+    );
+
+    let andalso = tuple(vec![
+        atom_term("andalso"),
+        tuple(vec![atom_term("is_tuple"), atom_term("$1")]),
+        is_rec("foo", 3),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], andalso),
+        bools(&["false", "false", "true"])
+    );
+
+    let orelse = tuple(vec![
+        atom_term("orelse"),
+        is_rec("foo", 3),
+        is_rec("baz", 1),
+    ]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], orelse),
+        bools(&["false", "true", "true"])
+    );
+
+    let xor = tuple(vec![atom_term("xor"), is_rec("foo", 3), is_rec("bar", 2)]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], xor),
+        bools(&["true", "false", "true"])
+    );
+}
+
+#[test]
+fn oracle_select_body_value_bifs_unchanged() {
+    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    //   [bar,baz,foo] = [{element,1,'$1'}] body,
+    //   [2,1,3]       = [{tuple_size,'$1'}] body,
+    //   [2,1,3]       = [{size,'$1'}] body,
+    //   [true,true,true] = guard [{'==',{is_tuple,'$1'},true}], body [true]
+    //     (a boolean form is legal as a comparison OPERAND in guard position).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = body_lift_table(&mut reg, &owner);
+
+    let elem1 = tuple(vec![atom_term("element"), int(1), atom_term("$1")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], elem1),
+        vec![atom_term("bar"), atom_term("baz"), atom_term("foo")]
+    );
+
+    let tuple_size = tuple(vec![atom_term("tuple_size"), atom_term("$1")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], tuple_size),
+        vec![int(2), int(1), int(3)]
+    );
+
+    let size = tuple(vec![atom_term("size"), atom_term("$1")]);
+    assert_eq!(
+        select_body(&reg, &tid, &owner, atom_term("$1"), vec![], size),
+        vec![int(2), int(1), int(3)]
+    );
+
+    let guard = tuple(vec![
+        atom_term("=="),
+        tuple(vec![atom_term("is_tuple"), atom_term("$1")]),
+        atom_term("true"),
+    ]);
+    assert_eq!(
+        select_body(
+            &reg,
+            &tid,
+            &owner,
+            atom_term("$1"),
+            vec![guard],
+            atom_term("true")
+        ),
+        bools(&["true", "true", "true"])
+    );
+}
+
 #[test]
 fn oracle_match_returns_bindings() {
     // OTP: [[mval]] = ets:match(T, {mkey, '$1'}).
