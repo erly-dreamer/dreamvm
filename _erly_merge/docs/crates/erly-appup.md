@@ -412,8 +412,17 @@ parsing their own appups.
   per-`AppupError`-variant negative paths.
 - **Printer regression tests**
   (`tests/unit_printer_regressions.rs`, 2 tests): regression
-  coverage for `Map`-arg placeholder and BigInt shift overflow
-  printer edge cases.
+  coverage for the two deliberately-unlexable placeholders the
+  printer emits for terms it cannot render back to valid Erlang
+  source. Both begin with `@@`, which is not a valid Erlang token
+  start, so a re-parse fails loud rather than silently
+  materialising a different `Term`:
+  - `@@non_printable_{type}@@` -- for term shapes that do not
+    appear in real appups (`Pid`, `Port`, `Ref`, `Export`,
+    `NewFun`, `BitBinary`, `Map`); `{type}` is the term-type
+    name (e.g. `@@non_printable_map@@`).
+  - `@@bignum_overflow@@` -- for a `BigInt` whose magnitude
+    exceeds the 16 base-256 digits a `u128` can reconstruct.
 - **Source-bytes end-to-end tests** (`tests/source_bytes.rs`,
   7 tests): `from_source_bytes` validation composing `from_term`
   + `erly-erl-term`.
