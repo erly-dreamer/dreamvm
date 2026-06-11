@@ -9,8 +9,8 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_port_info::{
-    Item, Locking, PortInfo, PortInfoError, PortInfoItem, parse_port_info_item_reply,
-    parse_port_info_reply, parse_ports_reply,
+    Item, Locking, PortInfoError, PortInfoItem, parse_port_info_item_reply, parse_port_info_reply,
+    parse_ports_reply,
 };
 use erly_symbols::{Atom, Pid, Port};
 
@@ -93,11 +93,18 @@ fn port_info_reply_undefined_returns_none() {
 }
 
 #[test]
-fn port_info_reply_nil_returns_empty_struct() {
-    let result = parse_port_info_reply(Term::Nil, "erlang:port_info/1").unwrap();
-    assert!(result.is_some());
-    let info = result.unwrap();
-    assert_eq!(info, PortInfo::default());
+fn port_info_reply_nil_is_unexpected_reply() {
+    // `port_info/1` is spec'd `[ResultItem] | undefined`
+    // (erts/preloaded/src/erlang.erl:12248-12259): a live port always
+    // yields a non-empty proplist, never a bare `[]`. A top-level
+    // `Term::Nil` must therefore surface as a typed `UnexpectedReply`,
+    // not be fabricated into a live, all-default `PortInfo`. The
+    // `[]`-for-missing-registered-name case lives on the `/2` item path.
+    let err = parse_port_info_reply(Term::Nil, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(err, PortInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for a bare nil /1 reply, got {err:?}"
+    );
 }
 
 #[test]

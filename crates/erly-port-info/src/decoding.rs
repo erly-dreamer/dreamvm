@@ -83,6 +83,14 @@ pub fn parse_ports_reply(term: Term, call: &'static str) -> Result<Vec<Port>, Po
 /// Unknown proplist keys are silently ignored (forward-compatibility with
 /// newer OTP).
 ///
+/// `port_info/1` returns `[ResultItem] | undefined` (spec at
+/// `erts/preloaded/src/erlang.erl:12248-12259`): a live port always yields a
+/// non-empty proplist, never a bare `[]`. A top-level `Term::Nil` is therefore
+/// not a valid `/1` reply -- it surfaces as `UnexpectedReply` rather than being
+/// fabricated into a live, all-default `PortInfo`. The `[]`-for-missing-name
+/// special case belongs to the `/2` `registered_name` item path, handled in
+/// `parse_port_info_item_reply`.
+///
 /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.
 pub fn parse_port_info_reply(
     term: Term,
@@ -96,7 +104,6 @@ pub fn parse_port_info_reply(
     }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        Term::Nil => return Ok(Some(PortInfo::default())),
         Term::List { .. } => {}
         _ => {
             return Err(PortInfoError::UnexpectedReply {

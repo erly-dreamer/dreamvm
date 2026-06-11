@@ -253,9 +253,10 @@ tested. Pure-function; no `Adapter`, no `PortInfoClient`.
 **`tests/decoding.rs`** (50 tests). Verify happy paths and typed-
 error paths for all three parse functions. Covers:
 - `ports/0`: empty, non-empty, non-list, non-port element.
-- `port_info/1`: `undefined`, nil, full proplist, `registered_name`,
-  `os_pid` present, `os_pid` undefined, unknown keys, non-list,
-  malformed entry, wrong types.
+- `port_info/1`: `undefined`, bare nil (rejected as `UnexpectedReply` --
+  `/1` is `[ResultItem] | undefined`, never a bare `[]`), full proplist,
+  `registered_name`, `os_pid` present, `os_pid` undefined, unknown keys,
+  non-list, malformed entry, wrong types.
 - `port_info/2`: all 14 `Item` variants; `undefined`; `[]` for
   registered_name; wrong key; wrong value types; non-pid in lists.
 

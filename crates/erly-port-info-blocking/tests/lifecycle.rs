@@ -30,9 +30,14 @@ fn ports_reply() -> Term {
     Term::Nil
 }
 
-/// A valid `port_info/1` reply: minimal proplist.
+/// A valid `port_info/1` reply: minimal proplist. A bare `[]` is not a
+/// valid `/1` reply (the spec is `[ResultItem] | undefined`), so this
+/// returns a real single-entry proplist.
 fn port_info_reply() -> Term {
-    Term::Nil
+    proper_list(vec![Term::Tuple(vec![
+        atom_term("id"),
+        Term::SmallInteger(1),
+    ])])
 }
 
 /// A valid `port_info/2` reply for `id`.
