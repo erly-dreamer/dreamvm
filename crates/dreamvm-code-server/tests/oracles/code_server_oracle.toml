@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-code-server.
 #
-# Hand-curated; values verified against OTP 28.3 per ADR 0008.
+# Hand-curated; values verified against OTP 29.0.1 per ADR 0008.
 #
 # Boot-script oracle entries verify DREAM's ETF parser produces the same
 # instruction structure that OTP's init.erl would process. We use
@@ -24,7 +24,7 @@
 [provenance]
 otp_version = "29.0.1"
 generated_by = "hand-curated"
-note = "Boot-script parser + two-version model; verified against OTP 28.3"
+note = "Boot-script parser + two-version model; verified against OTP 29.0.1"
 
 # ---------------------------------------------------------------------------
 # Two-version model entries
