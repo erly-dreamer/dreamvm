@@ -166,7 +166,7 @@ Deferred benchmarks per ADR 0015.
       stringified).
 - [x] `handle_node_event` free-function helper, with 3 tests in
       `tests/handle_node_event.rs`.
-- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (14
+- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (16
       callback_dispatch tests + 3 handle_node_event tests).
 - [x] `cargo build --workspace` clean (no downstream breakage).
 
