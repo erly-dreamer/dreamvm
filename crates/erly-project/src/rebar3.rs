@@ -28,11 +28,31 @@
 //! Multi-app:
 //!   source roots = `["src", "include"]` per app under `apps/`
 //!   beam dirs    = one per app under `apps/`
+//!
+//! ## Dependency extraction
+//!
+//! The `{deps, [...]}` term in the root `rebar.config` is parsed for direct
+//! dependencies. Each entry is one of:
+//!
+//! - A version-pinned hex dep: `{cowboy, "2.9.0"}` -> registry + requirement.
+//! - A bare atom: `ranch` -> registry, no requirement (rebar3 resolves to
+//!   the latest hex release).
+//! - A source-tuple dep: `{dep, {git, "url", {tag, "1.0"}}}`,
+//!   `{dep, {hg, "url", {branch, "b"}}}`, `{dep, {path, "../dep"}}`.
+//! - The verbose hex form `{dep, {pkg, hex_name}, "1.0"}` and the
+//!   `{dep, ".*", {git, ...}}` regex-constrained form are recognised; the
+//!   leading version-regex is ignored (rebar3 ignores it for resolution too).
+//!
+//! Deps are read from the root `rebar.config` only. Per-app
+//! `apps/<app>/rebar.config` deps in umbrella projects are an
+//! engineering-bounded deferral (see the scope doc): rebar3 merges them per
+//! app at build time, and the merge precedence is non-obvious to model
+//! statically. The root deps are the common single-config case.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{ProjectError, io_err};
-use crate::types::{App, BeamDir, BuildTool, Project, SourceRoot};
+use crate::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot};
 
 /// Detect a rebar3 project at `root`.
 ///
@@ -51,7 +71,7 @@ pub fn detect_rebar3(root: &Path) -> Result<Option<Project>, ProjectError> {
     let is_multi = sniff_multi_app(root, &content);
 
     let project = if is_multi {
-        load_multi_app(root)?
+        load_multi_app(root, &content)?
     } else {
         load_single_app(root, &content)?
     };
@@ -206,7 +226,7 @@ fn load_single_app(root: &Path, config_content: &str) -> Result<Project, Project
             name: name.clone(),
             root: root.to_path_buf(),
         }],
-        deps: Vec::new(),
+        deps: parse_deps(config_content),
         source_roots: vec![
             SourceRoot {
                 path: root.join("src"),
@@ -230,7 +250,7 @@ fn load_single_app(root: &Path, config_content: &str) -> Result<Project, Project
     })
 }
 
-fn load_multi_app(root: &Path) -> Result<Project, ProjectError> {
+fn load_multi_app(root: &Path, config_content: &str) -> Result<Project, ProjectError> {
     let apps_dir = root.join("apps");
 
     // Umbrella project name falls back to directory name of the root.
@@ -300,11 +320,384 @@ fn load_multi_app(root: &Path) -> Result<Project, ProjectError> {
         root: root.to_path_buf(),
         build_tool: BuildTool::Rebar3,
         apps,
-        deps: Vec::new(),
+        deps: parse_deps(config_content),
         source_roots,
         beam_dirs,
         gleam_artefact_dirs: Vec::new(),
     })
+}
+
+// -- dependency extraction ----------------------------------------------------
+
+/// A minimally-typed Erlang term, enough to interpret a `{deps, [...]}` list.
+///
+/// rebar.config is a sequence of period-terminated Erlang terms. We tokenize
+/// the whole file, parse the top-level terms, locate the `{deps, List}` tuple,
+/// and interpret each list element. Numbers, binaries, maps, and other shapes
+/// the deps list does not use are parsed as `Other` and ignored rather than
+/// causing a failure -- a `rebar.config` with an exotic but valid term must
+/// not break dependency extraction.
+#[derive(Debug, Clone, PartialEq)]
+enum Term {
+    Atom(String),
+    /// A double-quoted Erlang string. (Erlang has no `~>`-style version
+    /// operators; rebar3 uses plain pinned version strings.)
+    Str(String),
+    Tuple(Vec<Term>),
+    List(Vec<Term>),
+    /// Any token we tokenize but do not need to interpret (numbers, etc.).
+    Other,
+}
+
+/// Parse the `{deps, [...]}` list from `rebar.config` content into `Dep`s.
+///
+/// Returns an empty vec when there is no `{deps, ...}` term, when it is an
+/// empty list, or when the content cannot be tokenized into terms. A malformed
+/// individual entry is skipped, not fatal: dependency extraction degrades to
+/// "the entries we could read" rather than failing the whole detection (this
+/// crate's trust model treats `rebar.config` as user-supplied-but-own input;
+/// detection never panics or errors on odd content).
+fn parse_deps(content: &str) -> Vec<Dep> {
+    let tokens = tokenize(content);
+    let terms = parse_top_level_terms(&tokens);
+
+    for term in &terms {
+        if let Term::Tuple(elems) = term
+            && elems.len() == 2
+            && matches!(&elems[0], Term::Atom(a) if a == "deps")
+            && let Term::List(entries) = &elems[1]
+        {
+            return entries.iter().filter_map(dep_from_term).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Interpret one element of the `deps` list as a [`Dep`].
+fn dep_from_term(term: &Term) -> Option<Dep> {
+    match term {
+        // Bare atom dep: `ranch` -> latest hex release, no requirement.
+        Term::Atom(name) => Some(Dep {
+            name: name.clone(),
+            requirement: None,
+            source: DepSource::Registry,
+            root: None,
+        }),
+        Term::Tuple(elems) => {
+            let name = match elems.first()? {
+                Term::Atom(a) => a.clone(),
+                _ => return None,
+            };
+            // The shape after the name determines the source. rebar3 accepts:
+            //   {name, "1.0"}                     hex, pinned version
+            //   {name, {git|hg, "url"}}           vcs, default ref
+            //   {name, {git|hg, "url", Ref}}      vcs, explicit ref
+            //   {name, {path, "../p"}}            local path
+            //   {name, {pkg, hex_name}, "1.0"}    hex under an alias
+            //   {name, "vsn-regex", {git, ...}}   legacy regex-constrained vcs
+            // We scan the remaining elements: the first string is the version
+            // requirement (unless it is a vcs regex preceding a source tuple),
+            // and the first recognised source tuple sets the source kind.
+            let rest = &elems[1..];
+            let (source, requirement) = classify_rebar_source(rest);
+            Some(Dep {
+                name,
+                requirement,
+                source,
+                root: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Classify the trailing elements of a rebar3 dep tuple into a source + an
+/// optional version requirement.
+fn classify_rebar_source(rest: &[Term]) -> (DepSource, Option<String>) {
+    // Find a source tuple (git/hg/path) anywhere in the rest.
+    let source_tuple = rest.iter().find_map(|t| match t {
+        Term::Tuple(inner) => match inner.first() {
+            Some(Term::Atom(tag)) if tag == "git" || tag == "git_subdir" => {
+                Some(vcs_source(inner, /* hg */ false))
+            }
+            Some(Term::Atom(tag)) if tag == "hg" => Some(vcs_source(inner, /* hg */ true)),
+            Some(Term::Atom(tag)) if tag == "path" => Some(path_source(inner)),
+            // `{pkg, hex_name}` -- hex alias; treated as registry.
+            Some(Term::Atom(tag)) if tag == "pkg" => Some(DepSource::Registry),
+            Some(Term::Atom(tag)) => Some(DepSource::Unknown(tag.clone())),
+            _ => None,
+        },
+        _ => None,
+    });
+
+    match source_tuple {
+        // VCS / path / unknown-tagged source: no plain version requirement
+        // (the version, if any, is the regex string rebar3 ignores).
+        Some(source @ (DepSource::Git { .. } | DepSource::Hg { .. } | DepSource::Path(_))) => {
+            (source, None)
+        }
+        // pkg/unknown source tuple may still pair with a pinned version string.
+        Some(source) => (source, first_string(rest)),
+        // No source tuple: a pinned hex version, e.g. `{cowboy, "2.9.0"}`.
+        None => (DepSource::Registry, first_string(rest)),
+    }
+}
+
+/// Build a [`DepSource::Git`] / [`DepSource::Hg`] from a `{git|hg, "url", Ref}`
+/// inner tuple.
+fn vcs_source(inner: &[Term], hg: bool) -> DepSource {
+    let url = inner.get(1).and_then(as_string).unwrap_or_default();
+    let reference = inner.get(2).and_then(ref_string);
+    if hg {
+        DepSource::Hg { url, reference }
+    } else {
+        DepSource::Git { url, reference }
+    }
+}
+
+/// Build a [`DepSource::Path`] from a `{path, "../p"}` inner tuple.
+fn path_source(inner: &[Term]) -> DepSource {
+    let p = inner.get(1).and_then(as_string).unwrap_or_default();
+    DepSource::Path(PathBuf::from(p))
+}
+
+/// Extract the ref string from a rebar3 vcs ref term.
+///
+/// rebar3 spells the ref as `{tag, "1.0"}`, `{branch, "main"}`, `{ref, "sha"}`,
+/// or a bare `"sha"` string. We return the inner string for the tuple forms
+/// and the string itself for the bare form.
+fn ref_string(term: &Term) -> Option<String> {
+    match term {
+        Term::Str(s) => Some(s.clone()),
+        Term::Tuple(inner) => inner.get(1).and_then(as_string),
+        _ => None,
+    }
+}
+
+/// The first `Term::Str` in a slice, as an owned `String`.
+fn first_string(terms: &[Term]) -> Option<String> {
+    terms.iter().find_map(as_string)
+}
+
+fn as_string(term: &Term) -> Option<String> {
+    match term {
+        Term::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+// -- Erlang term tokenizer / parser (deps-list subset) ------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Atom(String),
+    Str(String),
+    /// A token we do not need to interpret (number, operator, `=>`, etc.).
+    Other,
+}
+
+/// Tokenize `rebar.config` content. Erlang line comments (`% ...`) and string
+/// contents are handled so a `%` or brace inside a string does not confuse the
+/// structural scan.
+fn tokenize(content: &str) -> Vec<Token> {
+    let bytes = content.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'%' => {
+                // Line comment: skip to end of line.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            b'[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            b'.' => {
+                // A `.` terminates a top-level term. Embedded dots in floats
+                // are rare in rebar.config and parse as Other tokens via the
+                // numeric branch; a bare `.` here is a term terminator.
+                tokens.push(Token::Dot);
+                i += 1;
+            }
+            b'"' => {
+                let (s, next) = lex_string(bytes, i + 1);
+                tokens.push(Token::Str(s));
+                i = next;
+            }
+            b'\'' => {
+                // Quoted atom.
+                let (s, next) = lex_quoted_atom(bytes, i + 1);
+                tokens.push(Token::Atom(s));
+                i = next;
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            c if c == b'_' || c.is_ascii_alphabetic() => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i] == b'_' || bytes[i] == b'@' || bytes[i].is_ascii_alphanumeric())
+                {
+                    i += 1;
+                }
+                let word = &content[start..i];
+                // A leading lowercase letter is an unquoted atom; a leading
+                // uppercase letter or `_` is a variable -- irrelevant to deps,
+                // so it becomes `Other`.
+                if word
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_lowercase())
+                {
+                    tokens.push(Token::Atom(word.to_string()));
+                } else {
+                    tokens.push(Token::Other);
+                }
+            }
+            _ => {
+                // Numbers, operators, `=>`, `|`, etc. -- consume one byte and
+                // emit an opaque token. Adjacent opaque bytes collapse into a
+                // single Other when separated only by more opaque bytes, but
+                // emitting one-per-byte is harmless: the term parser ignores
+                // Other tokens structurally.
+                tokens.push(Token::Other);
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// Lex a double-quoted string starting just after the opening quote.
+/// Returns the unescaped content and the index just past the closing quote.
+fn lex_string(bytes: &[u8], mut i: usize) -> (String, usize) {
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                // Preserve the escaped character verbatim (URLs / refs do not
+                // need Erlang escape interpretation for our purposes).
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'"' => {
+                i += 1;
+                break;
+            }
+            other => {
+                out.push(other as char);
+                i += 1;
+            }
+        }
+    }
+    (out, i)
+}
+
+/// Lex a single-quoted atom starting just after the opening quote.
+fn lex_quoted_atom(bytes: &[u8], mut i: usize) -> (String, usize) {
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'\'' => {
+                i += 1;
+                break;
+            }
+            other => {
+                out.push(other as char);
+                i += 1;
+            }
+        }
+    }
+    (out, i)
+}
+
+/// Parse the token stream into top-level terms (one per `.`-terminated term).
+fn parse_top_level_terms(tokens: &[Token]) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut pos = 0;
+    while pos < tokens.len() {
+        if tokens[pos] == Token::Dot {
+            pos += 1;
+            continue;
+        }
+        match parse_term(tokens, pos) {
+            Some((term, next)) => {
+                terms.push(term);
+                pos = next;
+            }
+            None => pos += 1,
+        }
+    }
+    terms
+}
+
+/// Parse a single term beginning at `pos`. Returns the term and the index of
+/// the next unconsumed token.
+fn parse_term(tokens: &[Token], pos: usize) -> Option<(Term, usize)> {
+    match tokens.get(pos)? {
+        Token::LBrace => {
+            parse_seq(tokens, pos + 1, Token::RBrace).map(|(v, n)| (Term::Tuple(v), n))
+        }
+        Token::LBracket => {
+            parse_seq(tokens, pos + 1, Token::RBracket).map(|(v, n)| (Term::List(v), n))
+        }
+        Token::Atom(a) => Some((Term::Atom(a.clone()), pos + 1)),
+        Token::Str(s) => Some((Term::Str(s.clone()), pos + 1)),
+        Token::Other => Some((Term::Other, pos + 1)),
+        // A stray closing delimiter / comma / dot is not the start of a term.
+        _ => None,
+    }
+}
+
+/// Parse a comma-separated sequence of terms until `close` is seen.
+/// `pos` points just past the opening delimiter; returns the elements and the
+/// index just past `close`.
+fn parse_seq(tokens: &[Token], mut pos: usize, close: Token) -> Option<(Vec<Term>, usize)> {
+    let mut elems = Vec::new();
+    loop {
+        match tokens.get(pos) {
+            None => return Some((elems, pos)), // unterminated -- take what we have
+            Some(t) if *t == close => return Some((elems, pos + 1)),
+            Some(Token::Comma) => {
+                pos += 1;
+            }
+            Some(_) => {
+                let (term, next) = parse_term(tokens, pos)?;
+                elems.push(term);
+                pos = next;
+            }
+        }
+    }
 }
 
 // -- unit tests ---------------------------------------------------------------
@@ -485,5 +878,117 @@ mod tests {
         // `'It\'s_Mine'` is the atom `It's_Mine`.
         let src = "{application, 'It\\'s_Mine', [{vsn, \"1.0.0\"}]}.\n";
         assert_eq!(parse_app_tuple_name(src), Some("It's_Mine".to_string()));
+    }
+
+    // parse_deps (rebar.config) -----------------------------------------------
+
+    fn dep(deps: &[Dep], name: &str) -> Dep {
+        deps.iter()
+            .find(|d| d.name == name)
+            .cloned()
+            .expect("dep present in list")
+    }
+
+    #[test]
+    fn parse_deps_pinned_hex_version() {
+        let deps = parse_deps("{deps, [{cowboy, \"2.9.0\"}]}.\n");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "cowboy");
+        assert_eq!(deps[0].requirement.as_deref(), Some("2.9.0"));
+        assert_eq!(deps[0].source, DepSource::Registry);
+    }
+
+    #[test]
+    fn parse_deps_bare_atom_dep() {
+        let deps = parse_deps("{deps, [ranch]}.\n");
+        assert_eq!(deps[0].name, "ranch");
+        assert!(deps[0].requirement.is_none());
+        assert_eq!(deps[0].source, DepSource::Registry);
+    }
+
+    #[test]
+    fn parse_deps_git_with_tag() {
+        let deps = parse_deps("{deps, [{mylib, {git, \"https://x/y.git\", {tag, \"1.0.0\"}}}]}.\n");
+        assert_eq!(
+            deps[0].source,
+            DepSource::Git {
+                url: "https://x/y.git".to_string(),
+                reference: Some("1.0.0".to_string()),
+            }
+        );
+        assert!(deps[0].requirement.is_none());
+    }
+
+    #[test]
+    fn parse_deps_git_default_branch() {
+        // `{git, "url"}` with no ref tuple -> reference is None.
+        let deps = parse_deps("{deps, [{g, {git, \"https://x/y.git\"}}]}.\n");
+        assert_eq!(
+            deps[0].source,
+            DepSource::Git {
+                url: "https://x/y.git".to_string(),
+                reference: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_deps_hg_with_branch() {
+        let deps = parse_deps("{deps, [{h, {hg, \"https://x/hg\", {branch, \"stable\"}}}]}.\n");
+        assert_eq!(
+            deps[0].source,
+            DepSource::Hg {
+                url: "https://x/hg".to_string(),
+                reference: Some("stable".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_deps_path_dep() {
+        let deps = parse_deps("{deps, [{loc, {path, \"../loc\"}}]}.\n");
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("../loc")));
+    }
+
+    #[test]
+    fn parse_deps_pkg_alias_is_registry_with_version() {
+        // Verbose hex form: `{dep, {pkg, hex_name}, "1.0"}`.
+        let deps = parse_deps("{deps, [{dep, {pkg, hexname}, \"1.2.3\"}]}.\n");
+        assert_eq!(deps[0].source, DepSource::Registry);
+        assert_eq!(deps[0].requirement.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn parse_deps_mixed_list() {
+        let src = "{erl_opts, [debug_info]}.\n\
+                   {deps, [{cowboy, \"2.9.0\"}, ranch, \
+                   {g, {git, \"https://x/y.git\", {tag, \"v1\"}}}, \
+                   {p, {path, \"../p\"}}]}.\n";
+        let deps = parse_deps(src);
+        assert_eq!(deps.len(), 4);
+        assert_eq!(dep(&deps, "cowboy").requirement.as_deref(), Some("2.9.0"));
+        assert_eq!(dep(&deps, "ranch").source, DepSource::Registry);
+        assert!(matches!(dep(&deps, "g").source, DepSource::Git { .. }));
+        assert_eq!(
+            dep(&deps, "p").source,
+            DepSource::Path(PathBuf::from("../p"))
+        );
+    }
+
+    #[test]
+    fn parse_deps_empty_list() {
+        assert!(parse_deps("{deps, []}.\n").is_empty());
+    }
+
+    #[test]
+    fn parse_deps_no_deps_term() {
+        assert!(parse_deps("{erl_opts, [debug_info]}.\n").is_empty());
+    }
+
+    #[test]
+    fn parse_deps_ignores_commented_deps() {
+        // A `%`-commented deps term must not be parsed.
+        let deps = parse_deps("% {deps, [{cowboy, \"2.9.0\"}]}.\n{erl_opts, []}.\n");
+        assert!(deps.is_empty());
     }
 }

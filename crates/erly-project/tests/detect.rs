@@ -9,15 +9,23 @@
 //!
 //! One additional negative test: `detect(empty_dir)` returns `Ok(None)`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use erly_project::{BuildTool, detect, detect_gleam, detect_mix, detect_rebar3};
+use erly_project::{BuildTool, Dep, DepSource, detect, detect_gleam, detect_mix, detect_rebar3};
 
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join(name)
+}
+
+/// Pull the named dep out of a list, panicking with the full list on a miss
+/// so a failure shows what was actually extracted.
+fn dep<'a>(deps: &'a [Dep], name: &str) -> &'a Dep {
+    deps.iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("dep `{name}` not found; got {deps:?}"))
 }
 
 // -- Per-fixture happy-path tests ----------------------------------------------
@@ -289,4 +297,165 @@ fn detect_prefers_gleam_over_rebar3() {
     let project = detect(dir.path()).unwrap().unwrap();
     assert_eq!(project.build_tool, BuildTool::Gleam);
     assert_eq!(project.name, "my_gleam");
+}
+
+// -- Declared-dependency extraction (against committed fixtures) ---------------
+
+/// The mix_single fixture declares a `deps/0` function exercising every Mix
+/// dep shape: version requirement, requirement-with-options, path, github
+/// shorthand, git-with-tag, and a bare atom.
+#[test]
+fn mix_single_fixture_extracts_declared_deps() {
+    let project = detect(&fixture("mix_single")).unwrap().unwrap();
+    let deps = &project.deps;
+
+    assert_eq!(deps.len(), 7, "expected 7 declared deps, got {deps:?}");
+
+    assert_eq!(dep(deps, "phoenix").requirement.as_deref(), Some("~> 1.7"));
+    assert_eq!(dep(deps, "phoenix").source, DepSource::Registry);
+
+    // Requirement string containing "and" must survive intact.
+    assert_eq!(
+        dep(deps, "jason").requirement.as_deref(),
+        Some(">= 1.0.0 and < 2.0.0")
+    );
+
+    // `only: :prod` option is ignored; the version requirement is still read.
+    assert_eq!(
+        dep(deps, "plug_cowboy").requirement.as_deref(),
+        Some("~> 2.5")
+    );
+
+    assert_eq!(
+        dep(deps, "my_lib").source,
+        DepSource::Path(PathBuf::from("../my_lib"))
+    );
+    assert!(dep(deps, "my_lib").requirement.is_none());
+
+    // `github:` shorthand: the owner/repo slug is reported verbatim.
+    assert_eq!(
+        dep(deps, "gitdep").source,
+        DepSource::Git {
+            url: "example/gitdep".to_string(),
+            reference: None,
+        }
+    );
+
+    // Explicit `git:` + `tag:`.
+    assert_eq!(
+        dep(deps, "gitdep_ref").source,
+        DepSource::Git {
+            url: "https://github.com/example/gitdep_ref.git".to_string(),
+            reference: Some("v1.2.3".to_string()),
+        }
+    );
+
+    // Bare atom dep.
+    assert_eq!(dep(deps, "ranch").source, DepSource::Registry);
+    assert!(dep(deps, "ranch").requirement.is_none());
+}
+
+/// The rebar3_single fixture declares every rebar3 dep shape: pinned hex,
+/// bare atom, git-with-tag, hg-with-branch, and path.
+#[test]
+fn rebar3_single_fixture_extracts_declared_deps() {
+    let project = detect(&fixture("rebar3_single")).unwrap().unwrap();
+    let deps = &project.deps;
+
+    assert_eq!(deps.len(), 6, "expected 6 declared deps, got {deps:?}");
+
+    assert_eq!(dep(deps, "cowboy").requirement.as_deref(), Some("2.9.0"));
+    assert_eq!(dep(deps, "cowboy").source, DepSource::Registry);
+    assert_eq!(dep(deps, "jsx").requirement.as_deref(), Some("3.1.0"));
+
+    assert_eq!(dep(deps, "ranch").source, DepSource::Registry);
+    assert!(dep(deps, "ranch").requirement.is_none());
+
+    assert_eq!(
+        dep(deps, "mylib").source,
+        DepSource::Git {
+            url: "https://github.com/example/mylib.git".to_string(),
+            reference: Some("1.0.0".to_string()),
+        }
+    );
+
+    assert_eq!(
+        dep(deps, "hgdep").source,
+        DepSource::Hg {
+            url: "https://example.com/hg/hgdep".to_string(),
+            reference: Some("stable".to_string()),
+        }
+    );
+
+    assert_eq!(
+        dep(deps, "localdep").source,
+        DepSource::Path(PathBuf::from("../localdep"))
+    );
+}
+
+/// The rebar3_multi fixture declares project-level deps in the root
+/// rebar.config (a pinned hex dep and a git dep on a branch).
+#[test]
+fn rebar3_multi_fixture_extracts_root_deps() {
+    let project = detect(&fixture("rebar3_multi")).unwrap().unwrap();
+    let deps = &project.deps;
+
+    assert_eq!(deps.len(), 2, "expected 2 root deps, got {deps:?}");
+    assert_eq!(dep(deps, "cowboy").requirement.as_deref(), Some("2.9.0"));
+    assert_eq!(
+        dep(deps, "gproc").source,
+        DepSource::Git {
+            url: "https://github.com/uwiger/gproc.git".to_string(),
+            reference: Some("master".to_string()),
+        }
+    );
+}
+
+/// The gleam_minimal fixture declares version-requirement, path, and git deps
+/// across `[dependencies]` and a `[dev-dependencies]` entry.
+#[test]
+fn gleam_minimal_fixture_extracts_declared_deps() {
+    let project = detect(&fixture("gleam_minimal")).unwrap().unwrap();
+    let deps = &project.deps;
+
+    assert_eq!(deps.len(), 5, "expected 5 declared deps, got {deps:?}");
+
+    assert_eq!(
+        dep(deps, "gleam_stdlib").requirement.as_deref(),
+        Some(">= 0.34.0 and < 2.0.0")
+    );
+    assert_eq!(dep(deps, "gleam_stdlib").source, DepSource::Registry);
+
+    assert_eq!(
+        dep(deps, "my_local").source,
+        DepSource::Path(PathBuf::from("../my_local"))
+    );
+
+    assert_eq!(
+        dep(deps, "gleam_http").source,
+        DepSource::Git {
+            url: "https://github.com/gleam-lang/http.git".to_string(),
+            reference: Some("v3.7.0".to_string()),
+        }
+    );
+
+    // Dev-dependency is included in the enumeration.
+    assert_eq!(
+        dep(deps, "gleeunit").requirement.as_deref(),
+        Some(">= 1.0.0 and < 2.0.0")
+    );
+}
+
+/// A project that declares no dependencies yields an empty `deps` vec -- the
+/// case the audit flagged: "no deps" must be distinguishable, and IS, because
+/// the projects that DO declare deps now report them.
+#[test]
+fn mix_umbrella_fixture_has_no_root_deps() {
+    // The umbrella root mix.exs declares no `deps/0` function.
+    let project = detect(&fixture("mix_umbrella")).unwrap().unwrap();
+    assert!(
+        project.deps.is_empty(),
+        "umbrella root declares no deps; got {:?}",
+        project.deps
+    );
 }

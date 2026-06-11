@@ -44,4 +44,4 @@ pub use error::ProjectError;
 pub use gleam::detect_gleam;
 pub use mix::detect_mix;
 pub use rebar3::detect_rebar3;
-pub use types::{App, BeamDir, BuildTool, Dep, GleamArtefactDir, Project, SourceRoot};
+pub use types::{App, BeamDir, BuildTool, Dep, DepSource, GleamArtefactDir, Project, SourceRoot};

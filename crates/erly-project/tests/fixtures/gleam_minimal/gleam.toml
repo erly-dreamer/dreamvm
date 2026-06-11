@@ -3,3 +3,9 @@ version = "0.1.0"
 
 [dependencies]
 gleam_stdlib = ">= 0.34.0 and < 2.0.0"
+gleam_otp = ">= 0.10.0 and < 1.0.0"
+my_local = { path = "../my_local" }
+gleam_http = { git = "https://github.com/gleam-lang/http.git", ref = "v3.7.0" }
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

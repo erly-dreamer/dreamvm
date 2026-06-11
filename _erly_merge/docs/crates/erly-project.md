@@ -93,9 +93,11 @@ pub struct Project {
     /// umbrellas / multi-app rebar3 / Gleam mono-package projects
     /// have one entry per app.
     pub apps: Vec<App>,
-    /// Direct dependencies declared in the build config. v0.1
-    /// always returns an empty vec; dep extraction is deferred
-    /// (see *Out of scope -> Deferred*).
+    /// Direct dependencies declared in the build config. Extracted
+    /// from the `deps/0` function in `mix.exs`, the `{deps, [...]}`
+    /// term in `rebar.config`, and the `[dependencies]` /
+    /// `[dev-dependencies]` tables in `gleam.toml`. Empty when the
+    /// project declares no dependencies.
     pub deps: Vec<Dep>,
     /// Directories containing source files.
     pub source_roots: Vec<SourceRoot>,
@@ -118,9 +120,38 @@ pub struct App {
 
 pub struct Dep {
     pub name: String,
+    /// Declared version requirement, verbatim (`~> 1.0`, `2.9.0`,
+    /// `>= 1.0.0 and < 2.0.0`). `None` for path / git / hg deps and
+    /// bare-atom rebar3 deps.
+    pub requirement: Option<String>,
+    /// Where the dep comes from (registry / git / hg / path /
+    /// unknown).
+    pub source: DepSource,
     /// Resolved location on disk if the dep has been fetched/
-    /// built. `None` for declared-but-not-yet-fetched deps.
+    /// built. Always `None` here -- this crate reports declared
+    /// shape, not resolved shape. The field is retained so a
+    /// consumer that resolves can populate it on the same `Dep`
+    /// type rather than introducing a parallel one.
     pub root: Option<PathBuf>,
+}
+
+pub enum DepSource {
+    /// Hex (Mix / rebar3) or the Gleam package index. The default
+    /// when a dep declares only a version requirement or is a bare
+    /// atom.
+    Registry,
+    /// Git source. `url` is the declared form (the Mix
+    /// `github: "owner/repo"` shorthand is reported verbatim, not
+    /// expanded). `reference` is the pinned tag / branch / ref
+    /// when declared, else `None`.
+    Git { url: String, reference: Option<String> },
+    /// Mercurial source (rebar3 `hg`).
+    Hg { url: String, reference: Option<String> },
+    /// Local path dep.
+    Path(PathBuf),
+    /// Forward-compat catch-all for a recognised-but-unmodelled
+    /// source kind; the string is the source-tag verbatim.
+    Unknown(String),
 }
 
 pub struct SourceRoot {
@@ -200,19 +231,84 @@ pub enum ProjectError {
   `erly-gleam-cache`). This crate enumerates *where* such
   artefacts live; consumers read them via the format crates.
 
+### Implemented: declared-dependency extraction
+
+The `deps` vec is populated by parsing the build config. Supported
+declaration shapes per ecosystem:
+
+- **Mix (`mix.exs`).** The `deps/0` function body (block form
+  `defp deps do ... end` / `def deps do ... end`, and the inline
+  `defp deps, do: [...]` keyword form) is located by a
+  keyword-balanced scan, and its literal list is parsed. Per
+  entry:
+  - Version requirement: `{:phoenix, "~> 1.7"}` ->
+    `Registry` + `requirement`.
+  - Requirement with options: `{:plug_cowboy, "~> 2.5", only: :prod}`
+    -- option keys (`only:`, `runtime:`, `optional:`, `override:`,
+    ...) are ignored; the requirement is read.
+  - Path: `{:my_lib, path: "../my_lib"}` -> `Path`.
+  - GitHub shorthand: `{:dep, github: "owner/repo"}` -> `Git` with
+    the `owner/repo` slug as `url` (reported verbatim, not
+    expanded to a URL).
+  - Explicit git: `{:dep, git: "url", tag: "v1"}` (or `branch:` /
+    `ref:`) -> `Git` with the ref.
+  - Bare atom: `:ranch` -> `Registry`, no requirement.
+
+  The `def deps` / `defp deps` function (the `mix new`-generated
+  shape, referenced from `project/0` as `deps: deps()`) is the
+  supported form. A `deps:` keyword inlined directly inside the
+  `project/0` keyword list (`deps: [{:foo, "~> 1.0"}], ...`)
+  rather than delegated to a function is a documented limitation
+  (see *Deferred*); it is the less common form and adding a
+  substring-keyed `deps:` scan inside `project/0` carries the
+  same false-match surface the brace-depth-guarded app-name
+  scanner already manages, without the function-boundary anchor.
+- **rebar3 (`rebar.config`).** The `{deps, [...]}` term in the
+  root config is parsed via a small Erlang-term tokenizer. Per
+  entry: `{cowboy, "2.9.0"}` (pinned hex), bare atom `ranch`,
+  `{dep, {git, "url", {tag, "1.0"}}}` / `{hg, ...}` /
+  `{path, "../p"}`, and the verbose `{dep, {pkg, name}, "1.0"}`
+  hex-alias form (treated as `Registry`).
+- **Gleam (`gleam.toml`).** The `[dependencies]` and
+  `[dev-dependencies]` tables are read via the `toml` crate. Per
+  entry: a version-requirement string
+  (`gleam_stdlib = ">= 0.34.0 and < 2.0.0"`), a path inline-table
+  (`foo = { path = "../foo" }`), or a git inline-table
+  (`foo = { git = "url", ref = "v1.0" }`). Dev-dependencies are
+  included in the enumeration; the `Dep` shape does not currently
+  carry a dev/runtime flag (a `dev: bool` field is a candidate
+  refinement if a consumer needs the split).
+
 ### Deferred (with engineering reason)
 
-- **Dep extraction from Mix / rebar3 / Gleam configs.** v0.1
-  always returns an empty `deps` vec. The field exists on the
-  `Project` struct so consumers can read it without conditional
-  feature checks once a future release populates it.
-  Engineering reason: dependency declarations have shape variation
-  across the three tools (Mix's `[{:foo, "~> 1.0"}, {:bar, path:
-  "..."}]`, rebar3's nested `{deps, [...]}` with hex / git / path
-  refs, Gleam's `[dependencies]` and `[dev-dependencies]` TOML
-  sections); a heuristic-clean shape that captures all three
-  without false matches deserves its own focused pass with real
-  fixtures.
+- **Per-app deps in umbrella / multi-app projects.** Dependency
+  extraction reads the **root** manifest only: the umbrella
+  `mix.exs` `deps/0` and the root `rebar.config` `{deps, ...}`.
+  Per-app deps declared in `apps/<app>/mix.exs` /
+  `apps/<app>/rebar.config` are not merged into the project's
+  `deps` vec. Engineering reason: both Mix and rebar3 merge
+  per-app deps with root deps at build time under non-obvious
+  precedence (per-app overrides, profile interactions), and
+  modelling that merge statically -- which app a merged dep
+  belongs to, how a root/app version conflict resolves -- is its
+  own design pass. The root deps are the common single-config
+  case; the per-app split lands when a consumer needs per-app dep
+  attribution.
+- **Dynamically-constructed deps lists and inline `project/0`
+  deps.** The Mix scan parses the literal list returned by a
+  `def deps` / `defp deps` function. A list built with
+  comprehensions, `if`/`case`, or `++` concatenation is not
+  evaluated (we do not run Elixir); a `deps:` keyword inlined
+  directly in the `project/0` keyword list (rather than
+  delegated to a `deps` function) is likewise not read.
+  Engineering reason: same as the app-name evaluation deferral --
+  faithful handling of the dynamic forms requires the probe-tool
+  subprocess path (`erly-project-probe`), and the inline form
+  wants a `project/0`-scoped keyword scan whose false-match
+  surface is not worth the marginal coverage over the
+  function-delegated form that `mix new` generates. The
+  function-list form covers the auto-generated and hand-edited
+  common case.
 - **Full Mix `mix.exs` evaluation.** We cannot run arbitrary
   Elixir; the heuristic scan reads the literal `app: :name`
   pattern in the `def project` block. If a project's `mix.exs`
@@ -220,14 +316,18 @@ pub enum ProjectError {
   we fall back to the directory name. Engineering reason:
   full evaluation requires shelling out to `elixir` (the
   probe-tool path), which lives in a separate adapter crate.
-- **Full rebar.config Erlang term parsing.** We use a heuristic
-  string scan rather than parsing rebar.config as Erlang terms
-  via `erly-erl-term`. Engineering reason: rebar.config can
-  contain arbitrary Erlang including macros and includes (e.g.
-  `{include_lib, "..."}`), and the heuristic scan handles the
-  90% case (`{deps, [...]}`, `{apps_dirs, [...]}`,
-  `{erl_opts, [...]}`). A `erly-erl-term`-driven full parse
-  earns its place when a real-world project trips the heuristic;
+- **Full rebar.config Erlang term parsing (macros / includes).**
+  Dependency extraction parses the `{deps, [...]}` term with a
+  small in-crate Erlang-term tokenizer (literal terms only);
+  multi-app and app-name detection use a substring heuristic.
+  Neither evaluates rebar.config as a full Erlang program: macro
+  expansion (`?MACRO`), `{include_lib, "..."}` includes, and
+  computed terms are not resolved. Engineering reason: full
+  evaluation requires the Erlang preprocessor / term evaluator
+  (the probe-tool path, `erly-project-probe`), and the literal
+  forms cover the common single-file `rebar.config`. A
+  `erly-erl-term`-driven full parse earns its place when a
+  real-world project's deps are macro-expanded or include-driven;
   add it then.
 - **Per-environment Mix/rebar3 build profile selection.** v0.1
   always reports the default profile (`dev` for Mix, `default`
@@ -295,19 +395,29 @@ pub enum ProjectError {
   target if nothing has been built yet.
 - `detect` tries gleam.toml first, then mix.exs, then
   rebar.config. Returns the first match.
+- Declared-dependency extraction: the `deps` vec is populated
+  from the build config for all three ecosystems (see
+  *Implemented: declared-dependency extraction* under
+  *Out of scope*). Each `Dep` carries its name, declared version
+  requirement (when present), and source (`Registry` / `Git` /
+  `Hg` / `Path` / `Unknown`).
 - Real-fixture corpus: at minimum 5 committed project trees
   under `crates/erly-project/tests/fixtures/`:
-  - `mix_single/` — single-app Mix project.
+  - `mix_single/` — single-app Mix project (with a `deps/0`
+    function exercising every Mix dep shape).
   - `mix_umbrella/` — umbrella Mix project with two apps.
-  - `rebar3_single/` — single-app rebar3 project.
-  - `rebar3_multi/` — multi-app rebar3 project.
-  - `gleam_minimal/` — minimal Gleam project (with `gleam.toml`).
+  - `rebar3_single/` — single-app rebar3 project (with a
+    `{deps, ...}` term exercising every rebar3 dep shape).
+  - `rebar3_multi/` — multi-app rebar3 project (with root-level
+    deps).
+  - `gleam_minimal/` — minimal Gleam project (with `gleam.toml`
+    declaring version / path / git deps plus a dev-dependency).
   Each fixture is a small, hand-built directory tree with
   realistic config files. Build files exercise the detection
   heuristics; source files are minimal placeholders.
 - Per-fixture detection test: `detect(fixture_root)` returns
   `Some(project)` with the expected `name`, `build_tool`, app
-  count, and source-root count.
+  count, source-root count, and declared `deps`.
 - Negative test: `detect(some_random_dir)` returns `Ok(None)`.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
 - All five gates green.
@@ -336,18 +446,22 @@ genuine I/O failure).
 
 ## Test strategy
 
-- **`tests/detect.rs`** (15 tests). Per-fixture detection assertions
-  against the 5 committed project trees, plus negative cases and
-  all three pairwise precedence tests (gleam>mix, mix>rebar3,
-  gleam>rebar3).
+- **`tests/detect.rs`** (20 tests). Per-fixture detection assertions
+  against the 5 committed project trees, plus negative cases, all
+  three pairwise precedence tests (gleam>mix, mix>rebar3,
+  gleam>rebar3), and per-ecosystem declared-dependency assertions
+  (every supported dep shape against the fixture manifests).
 - **`tests/unit.rs`** (19 tests). Per-component unit tests with
   hand-built inputs.
-- **`src/gleam.rs` inline tests** (9 tests). Gleam detector path
-  parsing, version extraction, and fallback behaviour.
-- **`src/rebar3.rs` inline tests** (13 tests). rebar3 multi-app
-  detection, app-name resolution from `.app.src`.
-- **`src/mix.rs` inline tests** (23 tests). Mix umbrella detection,
-  `apps_path:` / `apps/` heuristics, app-name extraction.
+- **`src/gleam.rs` inline tests** (12 tests). Gleam detector path
+  parsing, version extraction, fallback behaviour, and
+  `[dependencies]` / `[dev-dependencies]` extraction.
+- **`src/rebar3.rs` inline tests** (24 tests). rebar3 multi-app
+  detection, app-name resolution from `.app.src`, and
+  `{deps, [...]}` Erlang-term parsing across every dep shape.
+- **`src/mix.rs` inline tests** (36 tests). Mix umbrella detection,
+  `apps_path:` / `apps/` heuristics, app-name extraction, and
+  `deps/0` function-body extraction across every dep shape.
 - **No oracle.** This crate performs heuristic detection over
   well-understood filesystem conventions; there is no single
   OTP wire format or upstream oracle-backed decoder to inherit

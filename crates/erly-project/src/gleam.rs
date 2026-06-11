@@ -1,6 +1,7 @@
 //! Gleam project detection (`gleam.toml`).
 //!
-//! Parses `gleam.toml` via the `toml` crate to extract the `name` field.
+//! Parses `gleam.toml` via the `toml` crate to extract the `name` field and
+//! the declared dependencies (`[dependencies]` / `[dev-dependencies]`).
 //! Does not invoke the Gleam toolchain; all discovery is filesystem.
 //!
 //! ## Build environments
@@ -18,10 +19,12 @@
 //!
 //! Always `src/`. Gleam projects have a single source root by convention.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{ProjectError, io_err};
-use crate::types::{App, BeamDir, BuildTool, GleamArtefactDir, Project, SourceRoot};
+use crate::types::{
+    App, BeamDir, BuildTool, Dep, DepSource, GleamArtefactDir, Project, SourceRoot,
+};
 
 /// Detect a Gleam project at `root`.
 ///
@@ -39,8 +42,15 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 
     // Parse `gleam.toml`. A parse failure is a hard error: the file exists
     // but is malformed.
-    let pkg_name = match parse_gleam_toml(&content)? {
-        Some(name) => name,
+    let table: toml::Table =
+        content
+            .parse()
+            .map_err(|e: toml::de::Error| ProjectError::GleamConfigParse {
+                detail: e.to_string(),
+            })?;
+
+    let pkg_name = match table.get("name").and_then(|v| v.as_str()) {
+        Some(name) => name.to_string(),
         None => {
             // `name` key absent -- fall back to the directory name. If the
             // directory name is non-UTF-8 we cannot form a valid name and
@@ -93,7 +103,7 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
             name: pkg_name.clone(),
             root: root.to_path_buf(),
         }],
-        deps: Vec::new(),
+        deps: parse_deps(&table),
         source_roots: vec![SourceRoot {
             path: root.join("src"),
             app: Some(pkg_name),
@@ -104,24 +114,6 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 }
 
 // -- internal helpers ---------------------------------------------------------
-
-/// Parse `gleam.toml` and return the `name` field if present.
-///
-/// Returns `Err(GleamConfigParse)` when the content is not valid TOML.
-/// Returns `Ok(None)` when the TOML is valid but the `name` key is absent
-/// (caller falls back to directory name).
-fn parse_gleam_toml(content: &str) -> Result<Option<String>, ProjectError> {
-    let table: toml::Table =
-        content
-            .parse()
-            .map_err(|e: toml::de::Error| ProjectError::GleamConfigParse {
-                detail: e.to_string(),
-            })?;
-    Ok(table
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::to_string))
-}
 
 /// Discover build environment names by scanning `build/*/erlang/<pkg>/`.
 ///
@@ -160,6 +152,89 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
     Ok(envs)
 }
 
+// -- dependency extraction ----------------------------------------------------
+
+/// Extract declared dependencies from the `[dependencies]` and
+/// `[dev-dependencies]` tables of `gleam.toml`.
+///
+/// Each entry's value is one of:
+///
+/// - A version-requirement string: `gleam_stdlib = ">= 0.34.0 and < 2.0.0"`.
+/// - A path inline-table: `foo = { path = "../foo" }`.
+/// - A git inline-table: `foo = { git = "url", ref = "v1.0" }`.
+///
+/// Dev-dependencies are included: a tool builder enumerating "what this
+/// project declares" wants both. (`gleam.toml` keeps them in a separate table,
+/// but the `Dep` shape does not currently distinguish dev from runtime -- a
+/// `dev: bool` field is a candidate refinement if a consumer needs the split;
+/// see the scope doc.)
+///
+/// Entries are returned sorted by name for deterministic output (TOML tables
+/// have no inherent order).
+fn parse_deps(table: &toml::Table) -> Vec<Dep> {
+    let mut deps = Vec::new();
+    for section in ["dependencies", "dev-dependencies"] {
+        if let Some(toml::Value::Table(t)) = table.get(section) {
+            for (name, value) in t {
+                if let Some(dep) = dep_from_value(name, value) {
+                    deps.push(dep);
+                }
+            }
+        }
+    }
+    deps.sort_by(|a, b| a.name.cmp(&b.name));
+    deps
+}
+
+/// Interpret one `[dependencies]` entry as a [`Dep`].
+fn dep_from_value(name: &str, value: &toml::Value) -> Option<Dep> {
+    match value {
+        // Version-requirement string.
+        toml::Value::String(req) => Some(Dep {
+            name: name.to_string(),
+            requirement: Some(req.clone()),
+            source: DepSource::Registry,
+            root: None,
+        }),
+        // Inline table: path or git source.
+        toml::Value::Table(t) => {
+            if let Some(p) = t.get("path").and_then(|v| v.as_str()) {
+                return Some(Dep {
+                    name: name.to_string(),
+                    requirement: None,
+                    source: DepSource::Path(PathBuf::from(p)),
+                    root: None,
+                });
+            }
+            if let Some(url) = t.get("git").and_then(|v| v.as_str()) {
+                let reference = t.get("ref").and_then(|v| v.as_str()).map(str::to_string);
+                return Some(Dep {
+                    name: name.to_string(),
+                    requirement: None,
+                    source: DepSource::Git {
+                        url: url.to_string(),
+                        reference,
+                    },
+                    root: None,
+                });
+            }
+            // An inline table whose keys we do not recognise. Surface it with
+            // the unknown source so the dep is not silently dropped; the
+            // table's first key names the kind.
+            let tag = t.keys().next().cloned().unwrap_or_default();
+            Some(Dep {
+                name: name.to_string(),
+                requirement: None,
+                source: DepSource::Unknown(tag),
+                root: None,
+            })
+        }
+        // Any other value shape (number, array, bool) is not a valid Gleam
+        // dependency declaration; skip it.
+        _ => None,
+    }
+}
+
 // -- unit tests ---------------------------------------------------------------
 
 #[cfg(test)]
@@ -167,30 +242,64 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
 mod tests {
     use super::*;
 
-    // parse_gleam_toml ---------------------------------------------------------
+    // parse_deps ---------------------------------------------------------------
+
+    fn deps_of(src: &str) -> Vec<Dep> {
+        let table: toml::Table = src.parse().unwrap();
+        parse_deps(&table)
+    }
 
     #[test]
-    fn parse_gleam_toml_basic() {
-        let src = "name = \"hello_world\"\nversion = \"1.0.0\"\n";
+    fn parse_deps_version_requirement() {
+        let deps = deps_of("[dependencies]\ngleam_stdlib = \">= 0.34.0 and < 2.0.0\"\n");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "gleam_stdlib");
         assert_eq!(
-            parse_gleam_toml(src).unwrap(),
-            Some("hello_world".to_string())
+            deps[0].requirement.as_deref(),
+            Some(">= 0.34.0 and < 2.0.0")
+        );
+        assert_eq!(deps[0].source, DepSource::Registry);
+    }
+
+    #[test]
+    fn parse_deps_path_inline_table() {
+        let deps = deps_of("[dependencies]\nfoo = { path = \"../foo\" }\n");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("../foo")));
+        assert!(deps[0].requirement.is_none());
+    }
+
+    #[test]
+    fn parse_deps_git_inline_table() {
+        let deps = deps_of("[dependencies]\nfoo = { git = \"https://x/y.git\", ref = \"v1.0\" }\n");
+        assert_eq!(
+            deps[0].source,
+            DepSource::Git {
+                url: "https://x/y.git".to_string(),
+                reference: Some("v1.0".to_string()),
+            }
         );
     }
 
     #[test]
-    fn parse_gleam_toml_name_missing_key() {
-        let src = "version = \"1.0.0\"\n";
-        assert_eq!(parse_gleam_toml(src).unwrap(), None);
+    fn parse_deps_includes_dev_dependencies() {
+        let deps =
+            deps_of("[dependencies]\nfoo = \"1.0\"\n[dev-dependencies]\ngleeunit = \"1.0\"\n");
+        let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"foo"));
+        assert!(names.contains(&"gleeunit"));
     }
 
     #[test]
-    fn parse_gleam_toml_invalid_toml() {
-        let src = "name = [not valid toml\n";
-        assert!(matches!(
-            parse_gleam_toml(src),
-            Err(ProjectError::GleamConfigParse { .. })
-        ));
+    fn parse_deps_empty_when_no_section() {
+        assert!(deps_of("name = \"x\"\nversion = \"1.0\"\n").is_empty());
+    }
+
+    #[test]
+    fn parse_deps_sorted_by_name() {
+        let deps = deps_of("[dependencies]\nzeta = \"1.0\"\nalpha = \"2.0\"\n");
+        assert_eq!(deps[0].name, "alpha");
+        assert_eq!(deps[1].name, "zeta");
     }
 
     // detect_gleam -------------------------------------------------------------

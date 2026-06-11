@@ -28,14 +28,80 @@ pub struct App {
 
 /// A direct dependency declared in the project's build config.
 ///
-/// `root` is `None` when the dep is declared but not yet fetched/built.
-/// Tool builders that want to ensure a project is built drive that
-/// themselves; we surface declared shape, not resolved shape.
+/// We surface *declared* shape (what the manifest says), not *resolved*
+/// shape (what a build / fetch produced). Tool builders that want resolved
+/// versions read the lock file (`erly-project-lock`) or shell out to the
+/// build tool (`erly-project-probe`); this crate reports what is written in
+/// `mix.exs`, `rebar.config`, or `gleam.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dep {
+    /// Dependency name as declared (the Mix/Erlang atom name, or the Gleam
+    /// `[dependencies]` key), e.g. `phoenix`, `cowboy`, `gleam_stdlib`.
     pub name: String,
+    /// The declared version *requirement*, verbatim, when one is present.
+    ///
+    /// Mix: the requirement string in `{:dep, "~> 1.0"}` -> `~> 1.0`.
+    /// rebar3: the version string in `{cowboy, "2.9.0"}` -> `2.9.0`.
+    /// Gleam: the requirement in `foo = ">= 1.0.0 and < 2.0.0"` (or the
+    /// `version = "..."` field of an inline-table dep).
+    ///
+    /// `None` for path deps, git/hg deps that pin via ref rather than a
+    /// version requirement, and bare-atom rebar3 deps (`{deps, [cowboy]}`).
+    pub requirement: Option<String>,
+    /// Where the dependency comes from (registry, git, local path, ...).
+    pub source: DepSource,
     /// Resolved location on disk, if the dep has been fetched/built.
+    ///
+    /// This crate does not resolve declared deps against the filesystem, so
+    /// `root` is always `None` here. The field is retained because consumers
+    /// that *do* resolve (driving a build, reading `deps/` or
+    /// `_build/.../lib/`) populate it on the values they hand onward, and a
+    /// uniform `Dep` shape across declared and resolved use avoids a parallel
+    /// type. A future resolved-deps pass may populate it directly.
     pub root: Option<PathBuf>,
+}
+
+/// Where a declared dependency comes from.
+///
+/// Mirrors the source-kind vocabulary used by the sibling
+/// `erly-project-probe` (`SourceTag`) and `erly-project-lock`
+/// (`PackageSource`), narrowed to what a static scan of the manifest can
+/// determine without resolving. `Unknown` is the forward-compat catch-all:
+/// a source kind a build tool adds later surfaces here rather than causing a
+/// detection error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepSource {
+    /// A registry package: Hex (Mix / rebar3) or the Gleam package index.
+    ///
+    /// The default when a dep is declared with only a version requirement
+    /// (`{:phoenix, "~> 1.7"}`, `{cowboy, "2.9.0"}`,
+    /// `gleam_stdlib = ">= 0.34.0"`) or as a bare atom (`{deps, [cowboy]}`).
+    Registry,
+    /// A git-sourced dependency.
+    ///
+    /// `reference` is the pinned ref (tag / branch / commit / shorthand)
+    /// when the manifest declares one, else `None` (the build tool then
+    /// resolves the default branch).
+    Git {
+        /// Clone URL. For the Mix `github: "owner/repo"` shorthand this is
+        /// the `owner/repo` slug verbatim, not an expanded `https://...`
+        /// URL -- we report the declared form, we do not rewrite it.
+        url: String,
+        reference: Option<String>,
+    },
+    /// A Mercurial-sourced dependency (rebar3 `hg`).
+    Hg {
+        url: String,
+        reference: Option<String>,
+    },
+    /// A local path dependency
+    /// (Mix `path: "../foo"`, rebar3 `{dep, {path, "..."}}`,
+    /// Gleam `foo = { path = "../foo" }`).
+    Path(PathBuf),
+    /// A source kind whose declaration shape is recognised but not modelled
+    /// in detail (forward-compat). The string is the source-kind tag as it
+    /// appeared in the manifest (e.g. an unrecognised Mix dep option key).
+    Unknown(String),
 }
 
 /// A directory containing source files (`lib/`, `src/`, `apps/*/lib/`, ...).
