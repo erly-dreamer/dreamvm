@@ -654,7 +654,7 @@ fn warn_ocsp_stapling_unimplemented() {
 /// `{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 10)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 50)]
 pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // OTP's first clause `listen(_Port, []) -> {error, nooptions}` matches
     // before the `is_integer(Port)` guard, so empty options short-circuit
@@ -775,7 +775,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
 /// directly off the rustls listener / socket state.
 ///
 /// Returns `{error, badarg}` for a non-resource term or a stale resource.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "sockname", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -821,7 +821,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 /// resource (a listener has no peer; OTP returns `{error, einval}` in
 /// that case, but DREAM's Bandit path never invokes peername on a
 /// listener).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "peername", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -853,7 +853,7 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 /// Bandit's `InitialHandler.handle_connection/2` calls this immediately
 /// after acquiring the socket to choose between HTTP/1.1 and HTTP/2
 /// (`alpn_protocol/1`).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "negotiated_protocol", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "negotiated_protocol", arity = 1, cost = 3)]
 pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -907,7 +907,7 @@ pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
 /// An unknown or already-closed handle returns zeroes rather than an error
 /// (Bandit/ThousandIsland call this at connection close time; silently
 /// returning zeroes is correct for telemetry).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 1, cost = 3)]
 pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -918,7 +918,7 @@ pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(ok_tuple(build_stats_list_all(counters_opt.as_deref())))
 }
 
-#[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 2, cost = 3)]
 pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -1063,7 +1063,7 @@ fn sockname_term(addr: SocketAddr) -> Term {
 /// is not wired at v0.4.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 100)]
 pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -1157,7 +1157,7 @@ pub fn bif_handshake_2(socket_term: Term, timeout_term: Term) -> Result<Term, Ex
 /// `transport_accept/1` for compatibility.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/1`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 100)]
 pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     bif_transport_accept_1_inner(listener_term)
 }
@@ -1168,7 +1168,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
 /// via tokio's `timeout` wrapper; the TLS handshake is not separately bounded.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 100)]
 pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
@@ -1237,7 +1237,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
 /// the write -- matching OTP's `erlang:iolist_to_iovec/1`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:send/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "send", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "send", arity = 2, cost = 20)]
 pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -1272,7 +1272,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 /// - `Length > 0`: block until exactly `Length` bytes received.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 2, cost = 25)]
 pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
@@ -1303,7 +1303,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
 /// Receive bytes with a timeout in milliseconds.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/3`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 3, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 3, cost = 25)]
 pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
@@ -1368,7 +1368,7 @@ pub fn bif_recv_3(
 /// errors are discarded -- so it cannot replicate the `{error, Reason}` returns
 /// without the gen_statem process model. That replication is a v0.5 deferral;
 /// at v0.4 close always returns `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 10)]
 pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -1583,7 +1583,7 @@ pub fn close_owned_sockets_for_owner(
 /// is configured (deferred to v0.5).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:peercert/1`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "peercert", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "peercert", arity = 1, cost = 3)]
 pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -1628,7 +1628,7 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
 /// - `{key, {Algorithm, Der}}` -- DER-encoded client private key (mTLS, inline).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connect/3`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 3, cost = 30)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 3, cost = 100)]
 pub fn bif_connect_3(
     host_term: Term,
     port_term: Term,
@@ -1640,7 +1640,7 @@ pub fn bif_connect_3(
 /// `ssl:connect(Host, Port, TLSOptions, Timeout) -> {ok, SslSocket} | {error, Reason}`
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connect/4`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 4, cost = 30)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 4, cost = 100)]
 pub fn bif_connect_4(
     host_term: Term,
     port_term: Term,
@@ -2345,7 +2345,7 @@ fn extract_host_string(host: &Term) -> Result<String, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connection_information/1`;
 /// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 1, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 1, cost = 3)]
 pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
@@ -2364,7 +2364,7 @@ pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception
 /// `ssl:connection_information(SslSocket, Items) -> {ok, PropList} | {error, Reason}`
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connection_information/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 2, cost = 3)]
 pub fn bif_connection_information_2(
     socket_term: Term,
     items_term: Term,
@@ -2548,7 +2548,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
 /// against `lib/ssl/src/ssl_cipher_format.erl` in OTP source.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:cipher_suites/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 2, cost = 10)]
 pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result<Term, Exception> {
     let version_str = match &version_term.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -2575,7 +2575,7 @@ pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result
 /// OTP: `lib/ssl/src/ssl.erl:cipher_suites/3`;
 /// `lib/ssl/src/ssl_cipher_format.erl:suite_map_to_str/1` (rfc),
 /// `ssl_cipher_format:suite_map_to_openssl_str/1` (openssl).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 3, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 3, cost = 10)]
 pub fn bif_cipher_suites_3(
     description_term: Term,
     version_term: Term,
@@ -2632,7 +2632,7 @@ pub fn bif_cipher_suites_3(
 /// Tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "filter_cipher_suites", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "filter_cipher_suites", arity = 2, cost = 3)]
 pub fn bif_filter_cipher_suites_2(
     suites_term: Term,
     filters_term: Term,
@@ -2874,7 +2874,7 @@ fn cipher_desc_to_map(d: &CipherDesc) -> Term {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:2745` (`controlling_process/2` ->
 /// `ssl_gen_statem:new_user/2`).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "controlling_process", arity = 2, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "controlling_process", arity = 2, cost = 3)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
         (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
@@ -3101,7 +3101,7 @@ fn is_ssl_socket_msg(msg: &Term, sock: &Term) -> bool {
 /// - Bad `{active, BadVal}` -> `{error, {options, {socket_options, Entry, einval}}}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3281-3321`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "setopts", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "setopts", arity = 2, cost = 5)]
 pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Non-#sslsocket{} socket argument: no clause matches in OTP.
     match &socket_term.0 {
@@ -3333,7 +3333,7 @@ fn validate_opt_entry(opt: &Term) -> Option<Term> {
 /// einval}}}`, matching OTP's transport `getopts` error for an unsupported name.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3230-3260`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "getopts", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     // Non-#sslsocket{} socket argument: no clause matches in OTP.
     match &socket_term.0 {
