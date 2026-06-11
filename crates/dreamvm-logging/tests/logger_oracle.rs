@@ -1,7 +1,7 @@
 //! Differential oracle test for `dreamvm-logging` (v0.5 B3 / Z3).
 //!
 //! Loads the committed oracle TOML (`tests/oracles/logger_oracle.toml`,
-//! captured against the mise-pinned OTP 28.3 via `logger:compare_levels/2`)
+//! captured against the mise-pinned OTP 29.0.1 via `logger:compare_levels/2`)
 //! and drives DREAM's REAL `dreamvm_logging::level` severity ordering and
 //! `Threshold::allows` gate -- no mock -- asserting they match the OTP shapes.
 //!
