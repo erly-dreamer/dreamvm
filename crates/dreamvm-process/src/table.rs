@@ -1478,15 +1478,44 @@ impl ProcessTable {
             // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
             // post-reply demonitor can leave a stale DOWN that surfaces as an
             // unexpected message on the observer's next `receive`.
-            let monitor_ref = &mref.0;
-            observer.monitors_out.remove(monitor_ref);
+            observer.monitors_out.remove(&mref.0);
             if flush {
-                crate::signals::flush_down_message(&mut observer, monitor_ref);
-                observer.signal_queue.flush_down_signal(monitor_ref);
+                Self::scrub_down(&mut observer, &mref.0);
             }
         }
         self.processes.insert(obs_pid, observer);
         true
+    }
+
+    /// Scrub a monitor ref's DOWN from `observer`'s mailbox AND signal
+    /// queue -- the `demonitor(Ref, [flush])` contract.
+    ///
+    /// Shared by the dead-target arm of [`ProcessTable::demonitor`] and by
+    /// [`ProcessTable::flush_down`] (the fired-monitor arm in the
+    /// `erlang:demonitor/2` BIF, where the monitor entry is already gone).
+    fn scrub_down(observer: &mut Process, monitor_ref: &ErlRef) {
+        crate::signals::flush_down_message(observer, monitor_ref);
+        observer.signal_queue.flush_down_signal(monitor_ref);
+    }
+
+    /// Flush any DOWN carrying `monitor_ref` from `observer`'s mailbox and
+    /// signal queue, without touching monitor bookkeeping.
+    ///
+    /// The fired-monitor arm of `erlang:demonitor(Ref, [flush])`: when the
+    /// monitored process already exited, the DOWN was converted into a
+    /// mailbox message at the observer's last receive and
+    /// `monitors_out[ref]` was removed (a fired monitor is deactivated).
+    /// OTP still flushes in that arm -- `demonitor_2`
+    /// (`erts/emulator/beam/bif.c:636-643`) traps to
+    /// `erts_internal:flush_monitor_messages/3` unconditionally when
+    /// `[flush]` was passed, including the `am_false` result path. Skipping
+    /// it leaves a stale DOWN that surfaces as an unexpected message on the
+    /// observer's next receive (`kernel_sup` logged one on every shell boot
+    /// after the on_load child's proc_lib sync).
+    pub fn flush_down(&mut self, observer_pid: &ErlPid, monitor_ref: &ErlRef) {
+        if let Some(observer) = self.processes.get_mut(observer_pid) {
+            Self::scrub_down(observer, monitor_ref);
+        }
     }
 
     // -----------------------------------------------------------------------

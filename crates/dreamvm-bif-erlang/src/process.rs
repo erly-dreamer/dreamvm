@@ -2696,7 +2696,15 @@ fn demonitor_impl(
         }
         table.demonitor(&caller_erl, &tgt, &mref, flush)
     } else {
-        // Ref not found: monitor was already cancelled.
+        // Ref not found: the monitor was already cancelled OR already
+        // fired (the DOWN was drained into the mailbox, which removes
+        // `monitors_out[ref]`). OTP flushes unconditionally when [flush]
+        // was passed -- `demonitor_2` traps to flush_monitor_messages
+        // even on the `false` result path (`bif.c:636-643`) -- so the
+        // stale DOWN must still be scrubbed here.
+        if flush {
+            table.flush_down(&caller_erl, &erl_ref);
+        }
         false
     };
 

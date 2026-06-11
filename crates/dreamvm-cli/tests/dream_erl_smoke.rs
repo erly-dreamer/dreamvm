@@ -227,6 +227,15 @@ fn dream_erl_evaluates_one_plus_one() {
         saw_two,
         "expected `2` in `dream erl` output after sending `1+1.\\n`; got:\n{dump}"
     );
+    // The boot must be clean of supervisor noise. Real OTP boots silently;
+    // DREAM used to log "Supervisor received unexpected message: {'DOWN',
+    // ...}" on every shell boot -- kernel_sup's proc_lib-synced on_load
+    // child fired its monitor before the demonitor, and demonitor's
+    // fired-monitor arm skipped the [flush].
+    assert!(
+        !dump.contains("Supervisor received unexpected message"),
+        "shell boot must not leak a stale DOWN to a supervisor; got:\n{dump}"
+    );
 }
 
 /// Companion probe (always runs): boot `dream erl` for a few seconds and
