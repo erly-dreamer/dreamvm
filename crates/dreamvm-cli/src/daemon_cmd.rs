@@ -21,8 +21,10 @@
 //! 6. Runs the accept + poll loop until SIGTERM/SIGINT, then shuts down
 //!    cleanly: `stop_listening` (unregister EPMD) + disconnect peers.
 //!
-//! `--check` performs steps 1-2 + the banner and exits 0 without binding any
-//! socket: a dry-run that validates the config and is the G1 health-check hook.
+//! `--check` performs steps 1-2 + the banner, then parses the same
+//! `--boot-app` / `--sys-config` (+ vm.args `-config`) env-config files the
+//! launch path reads, and exits 0 without binding any socket: a dry-run that
+//! validates the real launch config and is the G1 health-check hook.
 //!
 //! ## On-demand code loading (D1b)
 //!
@@ -164,8 +166,10 @@ pub struct DaemonArgs {
     #[arg(long = "healthz-addr", value_name = "ADDR")]
     pub healthz_addr: Option<String>,
 
-    /// Resolve config, init logging, print the banner, and exit 0 without
-    /// binding any socket. The G1 health-check / config-validation hook.
+    /// Resolve config, init logging, print the banner, parse the same
+    /// `--boot-app` / `--sys-config` env-config files the launch path reads,
+    /// and exit 0 without binding any socket. The G1 health-check /
+    /// config-validation hook -- validates the real launch config, not a subset.
     #[arg(long = "check")]
     pub check: bool,
 
@@ -423,7 +427,15 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     }
 
     // 4. --check: validate-and-exit (no socket bound). The G1 health hook.
+    //
+    //    The health gate must validate the SAME config the launch path reads,
+    //    not a subset of it. The launch path (`run_node`) reads and parses the
+    //    `--boot-app` / `--sys-config` (+ vm.args `-config`) files via
+    //    `collect_daemon_env_tuples`; a malformed sys.config there fails the
+    //    daemon at boot. So `--check` parses them too -- otherwise the gate
+    //    would pass on a config the daemon cannot actually launch with.
     if args.check {
+        collect_daemon_env_tuples(&args, release_layout.as_ref())?;
         println!("dreamvm daemon: config OK (--check), not starting");
         return Ok(EXIT_SUCCESS);
     }
@@ -5753,6 +5765,34 @@ mod tests {
         assert!(
             msg.contains(missing.to_str().unwrap()),
             "error message must name the missing path; got: {msg}"
+        );
+    }
+
+    /// A malformed (unparseable) sys.config is a loud usage error. This is the
+    /// gate the `--check` health probe now runs (it calls
+    /// `collect_daemon_env_tuples` before exiting 0), so a daemon that would
+    /// crash on boot reading a broken sys.config fails the health gate instead
+    /// of passing it and then dying on launch.
+    #[test]
+    fn collect_env_malformed_sys_config_is_loud_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad = dir.path().join("bad.config");
+        // Truncated term: not a valid Erlang config (no closing bracket / dot).
+        std::fs::write(&bad, b"[{myapp, [{port, 8080}").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![bad.clone()];
+
+        let result = collect_daemon_env_tuples(&args, None);
+
+        assert!(
+            result.is_err(),
+            "collect_daemon_env_tuples must return an error for a malformed sys.config"
+        );
+        let msg = result.unwrap_err().message;
+        assert!(
+            msg.contains(bad.to_str().unwrap()),
+            "error message must name the malformed path; got: {msg}"
         );
     }
 

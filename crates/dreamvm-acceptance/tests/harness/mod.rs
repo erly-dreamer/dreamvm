@@ -574,11 +574,16 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         &pki.https.key_pem,
     );
 
-    // Health-gate the binary first (--check).
+    // Health-gate the binary first (--check). Pass the SAME --sys-config the
+    // launch below uses: --check parses the sys.config it would boot with, so
+    // the gate validates the real launch shape (server: true, HTTPS-only,
+    // cert/key paths, acceptor overrides), not a sys-config-less subset.
     let check = Command::new(&bin)
         .arg("daemon")
         .arg("--config")
         .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
         .arg("--check")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -676,10 +681,14 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         &pki.https.key_pem,
     );
 
+    // Same --check-validates-the-launch-shape contract as the dist-enabled
+    // single-daemon path: pass the launch --sys-config to the health gate.
     let check = Command::new(&bin)
         .arg("daemon")
         .arg("--config")
         .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
         .arg("--check")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -890,10 +899,26 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
         code_paths_slice,
         start_apps,
     );
-    let check = Command::new(&bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(&probe_toml)
+    // When running the acceptance-app shape, the daemons launch with a per-node
+    // `--sys-config` that materially changes the runtime (server: true,
+    // HTTPS-only, cert/key paths, acceptor overrides). The health gate must
+    // validate that real launch shape, so pass a representative node-0
+    // sys.config to `--check` -- otherwise the gate would green-light a config
+    // the daemons cannot actually boot with. (Per-node port differences are
+    // immaterial to `--check`, which only parses the file's shape.)
+    let mut check = Command::new(&bin);
+    check.arg("daemon").arg("--config").arg(&probe_toml);
+    if code_paths.is_some() {
+        let probe_sys_config = write_sys_config(
+            dir.path(),
+            0,
+            free_port(),
+            &pki.https.cert_pem,
+            &pki.https.key_pem,
+        );
+        check.arg("--sys-config").arg(&probe_sys_config);
+    }
+    let check = check
         .arg("--check")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
