@@ -58,7 +58,7 @@ use dreamvm_term::{Repr, Term};
 
 mod common;
 use common::TlsCertFiles;
-use dreamvm_test_epmd::{EpmdGuard, epmd_available, free_port};
+use dreamvm_test_epmd::{EpmdGuard, epmd_available};
 
 const COOKIE: &str = "tlsdistcookie";
 
@@ -68,8 +68,7 @@ fn start_epmd() -> Option<(EpmdGuard, SocketAddr)> {
         eprintln!("hint: `epmd` not on PATH; skipping TLS dist test");
         return None;
     }
-    let port = free_port();
-    let daemon = EpmdGuard::start(port)?;
+    let daemon = EpmdGuard::start_on_free_port()?;
     let addr = daemon.addr();
     Some((daemon, addr))
 }

@@ -24,7 +24,12 @@ use erly_erldist_tokio::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 
 /// An OS-assigned free TCP port (used for the private epmd's listen port).
-pub fn free_port() -> u16 {
+///
+/// Private: the port is racy the instant the throwaway listener closes, so the
+/// only safe consumer is `start_on_free_port`, which fences the pick-and-bind
+/// window behind `EPMD_BIND_GATE`. Exposing it publicly invites callers to
+/// reintroduce the race this crate exists to fence.
+fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind 0")
         .local_addr()
@@ -88,9 +93,10 @@ impl EpmdGuard {
     /// Start a private `epmd` on `port`, waiting until it accepts connections.
     /// Returns `None` if it could not be spawned or did not come up in time.
     ///
-    /// Callers picking the port via `free_port` should prefer
-    /// `start_on_free_port` -- this raw form is racy across concurrent tests
-    /// that ALL share an ephemeral-port allocator. See `EPMD_BIND_GATE`.
+    /// Private: the raw form is racy across concurrent tests that ALL share an
+    /// ephemeral-port allocator, so it is only reachable via
+    /// `start_on_free_port`, which holds `EPMD_BIND_GATE` across the pick and
+    /// the bind. See `EPMD_BIND_GATE`.
     ///
     /// `epmd` runs in the FOREGROUND (no `-daemon`) so the spawned Child is
     /// the real epmd process -- not a short-lived parent of a double-forked
@@ -99,7 +105,7 @@ impl EpmdGuard {
     /// parent test process exits, even on a panic / SIGKILL / OOM that skips
     /// the `Drop` impl. Together these eliminate the orphaned-epmd swarm that
     /// the daemonised variant left behind across runs.
-    pub fn start(port: u16) -> Option<Self> {
+    fn start(port: u16) -> Option<Self> {
         // `epmd` runs in the FOREGROUND (no `-daemon`). With `-daemon`,
         // epmd double-forks and reparents to init=1; the spawned `Child` is
         // only the short-lived parent of the real daemon, so `child.kill()`

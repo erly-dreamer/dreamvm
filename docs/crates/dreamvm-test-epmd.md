@@ -20,14 +20,16 @@ as a `[dev-dependencies]` entry; previously the harness was duplicated as
 
 ### API surface (`src/lib.rs`)
 
-- `free_port() -> u16` -- an OS-assigned free TCP port for the private
-  epmd's listen port.
 - `otp_command(program) -> Command` -- builds a `Command` for an OTP
   program, routed through `mise exec` when `ERLY_OTP_VERSION` is set so
   CI runs against the pinned OTP.
 - `EpmdGuard` -- a private `epmd` daemon on an ephemeral port, killed on
-  drop. Constructed via `start_on_free_port()` or `start(port)`; exposes
-  `addr()` and `client()`.
+  drop. Constructed via `start_on_free_port()` (the only public
+  constructor); exposes `addr()` and `client()`. The free-port pick and
+  the daemon bind are racy in isolation, so the raw `start(port)` form
+  and the `free_port()` helper it relies on are private: every consumer
+  goes through `start_on_free_port()`, which fences the pick-and-bind
+  window behind a process-wide gate.
 - `epmd_available() -> bool` -- PATH probe; tests self-skip when `epmd`
   is absent (headless-CI convention).
 - `initiator_dflags() / initiator_identity(node)` -- the initiator-side
