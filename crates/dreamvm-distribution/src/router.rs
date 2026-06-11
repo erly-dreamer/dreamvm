@@ -1321,7 +1321,7 @@ pub fn apply_events_to_table(
             DistEvent::SpawnRequest {
                 request_id,
                 from,
-                group_leader: _group_leader,
+                group_leader,
                 module,
                 function,
                 arity: _arity,
@@ -1441,6 +1441,14 @@ pub fn apply_events_to_table(
                         function: func_idx,
                         args: spawn_args,
                     });
+                    // DOP_SPAWN_REQUEST carries the requester's group leader
+                    // on the wire; the child runs under it, same as a local
+                    // spawn inheriting the parent's GL.
+                    //
+                    // OTP: `dist.c` SPAWN_REQUEST `{29, ReqId, From, GL, MFA,
+                    // OptList}`; `erl_create_process` applies
+                    // `so->group_leader`.
+                    proc.group_leader = Some(group_leader.clone().into_inner());
                 }
                 table.pending_wakeups.push(child_erl.clone());
 

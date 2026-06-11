@@ -545,6 +545,7 @@ impl Scheduler {
                 DistEvent::SpawnRequest {
                     request_id,
                     from,
+                    group_leader,
                     module,
                     function,
                     args,
@@ -634,6 +635,14 @@ impl Scheduler {
                             function: func_idx,
                             args: spawn_args,
                         });
+                        // DOP_SPAWN_REQUEST carries the requester's group
+                        // leader on the wire; the child runs under it, same
+                        // as a local spawn inheriting the parent's GL.
+                        //
+                        // OTP: `dist.c` SPAWN_REQUEST `{29, ReqId, From, GL,
+                        // MFA, OptList}`; `erl_create_process` applies
+                        // `so->group_leader`.
+                        proc.group_leader = Some(group_leader.into_inner());
                     }
                     self.table.pending_wakeups.push(child_erl.clone());
 

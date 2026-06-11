@@ -965,7 +965,9 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     };
 
     // Spawn the child process (no link, no monitor for the 1-arg form).
-    let child_erl = match table.try_spawn(SpawnOpts::default()) {
+    // `try_spawn_from` records the caller as the spawner so the child
+    // inherits the caller's group leader (OTP `erl_create_process`).
+    let child_erl = match table.try_spawn_from(caller.inner(), SpawnOpts::default()) {
         Ok(pid) => pid,
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
@@ -1035,7 +1037,7 @@ fn bif_spawn(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let caller_erl = caller.inner().clone();
-    spawn_mfa(module, function, args, Some(&caller_erl), table, false)
+    spawn_mfa(module, function, args, &caller_erl, table, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,7 +1070,7 @@ fn bif_spawn_link(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let caller_erl = caller.inner().clone();
-    spawn_mfa(module, function, args, Some(&caller_erl), table, true)
+    spawn_mfa(module, function, args, &caller_erl, table, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,14 +1140,14 @@ fn bif_spawn_link_1(
 
 /// Shared spawn implementation for `spawn/3` and `spawn_link/3`.
 ///
-/// `parent_pid`: `Some(&caller_erl)` for `spawn_link` (bidirectional link);
-///               `None` for plain `spawn`.
+/// `parent_pid`: the calling process. The spawner is always recorded so the
+///               child inherits its group leader (OTP `erl_create_process`).
 /// `link`: whether to link the caller and the new process.
 fn spawn_mfa(
     module: Term,
     function: Term,
     args_term: Term,
-    parent_pid: Option<&ErlPid>,
+    parent_pid: &ErlPid,
     table: &mut ProcessTable,
     link: bool,
 ) -> Result<Term, Exception> {
@@ -1174,13 +1176,15 @@ fn spawn_mfa(
     let erl_pid = if link {
         // `try_spawn_link` returns Err(SpawnLimitError) on system_limit, Ok(None)
         // when the parent is not in the table (programmer error -- should not occur).
-        match parent_pid.map(|p| table.try_spawn_link(p, SpawnOpts::default())) {
-            Some(Ok(Some(pid))) => pid,
-            Some(Err(SpawnLimitError)) => return Err(Exception::system_limit_no_interner()),
-            _ => return Err(Exception::badarg_no_interner()),
+        match table.try_spawn_link(parent_pid, SpawnOpts::default()) {
+            Ok(Some(pid)) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+            Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        match table.try_spawn(SpawnOpts::default()) {
+        // No link, but the spawner is still recorded so the child inherits
+        // the caller's group leader (OTP `erl_create_process`).
+        match table.try_spawn_from(parent_pid, SpawnOpts::default()) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
@@ -1197,16 +1201,14 @@ fn spawn_mfa(
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
     // OTP: `trace_proc_spawn` in erl_trace.c:1384.
-    if let Some(parent) = parent_pid {
-        maybe_emit_spawn_trace(
-            table,
-            parent,
-            &erl_pid,
-            &module,
-            &function,
-            args_term.clone(),
-        );
-    }
+    maybe_emit_spawn_trace(
+        table,
+        parent_pid,
+        &erl_pid,
+        &module,
+        &function,
+        args_term.clone(),
+    );
 
     let term_pid = Pid::new(erl_pid);
     Ok(Term(Repr::Pid(term_pid)))
@@ -1268,7 +1270,10 @@ fn bif_erts_internal_spawn_system_process(
     };
     let spawn_args = collect_list(&args);
 
-    let erl_pid = match table.try_spawn(SpawnOpts::default()) {
+    // The spawner is recorded so the system process inherits the caller's
+    // group leader (OTP `erl_create_process`; `erts_internal.erl` spawns
+    // system processes from a regular caller context).
+    let erl_pid = match table.try_spawn_from(caller.inner(), SpawnOpts::default()) {
         Ok(pid) => pid,
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
@@ -1430,7 +1435,9 @@ fn bif_spawn_opt_4(
             Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        match table.try_spawn(SpawnOpts::default()) {
+        // No link, but the spawner is still recorded so the child inherits
+        // the caller's group leader (OTP `erl_create_process`).
+        match table.try_spawn_from(&caller_erl, SpawnOpts::default()) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
@@ -1621,7 +1628,9 @@ fn bif_spawn_opt_2(
             Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        match table.try_spawn(SpawnOpts::default()) {
+        // No link, but the spawner is still recorded so the child inherits
+        // the caller's group leader (OTP `erl_create_process`).
+        match table.try_spawn_from(&caller_erl, SpawnOpts::default()) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }

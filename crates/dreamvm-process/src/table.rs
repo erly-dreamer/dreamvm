@@ -1004,6 +1004,30 @@ impl ProcessTable {
         self.spawn_impl(None, opts, false)
     }
 
+    /// Spawn a new process with `parent` recorded as the spawner, WITHOUT
+    /// linking. Enforces the `+P` limit.
+    ///
+    /// This is the path for plain `spawn/1,3` and the no-link `spawn_opt`
+    /// forms: OTP's `erl_create_process` always records the spawning
+    /// process and copies its group leader into the child
+    /// (`so->group_leader` defaults to `parent->group_leader`) regardless
+    /// of the link flag. A spawn path that drops the parent silently
+    /// breaks GL inheritance -- every child becomes its own GL via
+    /// `group_leader/0`'s self-fallback, and io_requests from the process
+    /// tree are sent to the requesting process itself instead of the
+    /// group / user_drv stack (the `dream erl` shell hung on exactly
+    /// this).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c::erl_create_process`
+    /// (group-leader copy); `erts/emulator/beam/bif.c::spawn_3`.
+    pub fn try_spawn_from(
+        &mut self,
+        parent_pid: &ErlPid,
+        opts: SpawnOpts,
+    ) -> Result<ErlPid, SpawnLimitError> {
+        self.spawn_impl(Some(parent_pid.clone()), opts, false)
+    }
+
     /// Spawn a new process and atomically link it to `parent`.
     ///
     /// The link is established before either process runs, closing the
