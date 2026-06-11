@@ -1086,12 +1086,13 @@ impl Term {
     /// OTP source: `lists.erl` `member/2` (line 188): `E =:= Elem` for the
     /// pure-Erlang fallback but the C BIF uses `==` semantics.
     ///
-    /// ## Current behaviour (no Repr::Float yet)
+    /// ## Behaviour vs `==`
     ///
-    /// With only `Repr::Int` and `Repr::BigInt` as numeric variants,
-    /// `cmp_equiv_eq` behaves identically to `==` for all terms. Once
-    /// `Repr::Float` is used, `Int(1).cmp_equiv_eq(&Float(1.0))` returns
-    /// `true` while `Int(1) == Float(1.0)` returns `false`.
+    /// `cmp_equiv_eq` differs from `Eq` (`=:=`) only on cross-type numeric
+    /// pairs: `Int(1).cmp_equiv_eq(&Float(1.0))` returns `true` while
+    /// `Int(1) == Float(1.0)` returns `false`. The Int/Float, BigInt/Float,
+    /// and Int/BigInt arms below implement that numeric coercion; every
+    /// other pair falls through to `==` (strict `=:=`).
     ///
     /// ## Post-mortem #3 context
     ///
@@ -1311,8 +1312,19 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         }
 
         // --- map (small, sorted-Vec) ---
-        // OTP source: `lib/stdlib/src/io_lib.erl` `write_map/4` (line ~882):
         // `#{k => v, ...}` with keys in sorted map order.
+        //
+        // DREAM DIVERGENCE (deliberate, additive): OTP's default `~p`
+        // formatter does NOT sort map keys. `io_lib:write_map/4`
+        // (`lib/stdlib/src/io_lib.erl:876`) iterates via
+        // `maps:iterator(Map, undefined)`, which for the default `undefined`
+        // order yields keys in the map's internal HAMT-traversal order
+        // (`lib/stdlib/src/maps.erl:1060` returns `[0 | M]`). That order is
+        // implementation-defined and unspecified -- it depends on OTP's exact
+        // HAMT bucket layout, which DREAM's term representation does not (and
+        // is not required to) reproduce byte-for-byte. DREAM instead prints in
+        // deterministic sorted-key order; only `io_lib:format("~pk", ...)` /
+        // the `maps_order => ordered` option produces sorted output on OTP.
         Repr::Map(sm) => {
             write!(f, "#{{")?;
             // SortedMap invariant: pairs are already in sorted key order.
@@ -1328,8 +1340,9 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         }
 
         // --- map (large, HAMT) ---
-        // Display in sorted-key order for deterministic output, matching
-        // OTP's `write_map/4` which writes keys in sorted map order.
+        // Display in sorted-key order for deterministic output. See the
+        // `Repr::Map` arm above for the deliberate divergence from OTP's
+        // default unsorted `~p` map output.
         Repr::HamtMap(hamt) => {
             write!(f, "#{{")?;
             let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
@@ -1827,7 +1840,9 @@ mod display_tests {
     }
 
     // --- maps ---
-    // OTP: io_lib.erl write_map/4: "#{k => v, ...}".
+    // `#{k => v, ...}`. DREAM prints keys in deterministic sorted order; OTP's
+    // default `~p` uses unspecified internal HAMT order (see the Display
+    // `Repr::Map` arm for the deliberate divergence).
     #[test]
     fn display_empty_map() {
         let t = Term::map_from_pairs(vec![]);
@@ -2550,7 +2565,7 @@ mod display_tests {
 /// | 0    | number (int/float) |
 /// | 1    | atom           |
 /// | 2    | ref / resource |
-/// | 3    | fun (absent in v0.1) |
+/// | 3    | fun            |
 /// | 4    | port           |
 /// | 5    | pid            |
 /// | 6    | tuple          |
@@ -4379,12 +4394,13 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // TODO(post-test-harness): differential oracle tests for BEAM term
-    // ordering against a pinned OTP instance. These tests compare
-    // DREAM's ordering against the output of `cargo xtask gen-term-oracle`,
-    // committed under `crates/dreamvm-term/tests/fixtures/`. The oracle
-    // infrastructure lands with `dreamvm-test-harness`; add oracle tests
-    // here once that crate ships.
+    // BEAM term ordering across mixed types (number vs atom vs ref vs pid
+    // vs tuple vs map vs ...) is verified differentially through real
+    // `.beam` execution in the dreamvm-interp and dreamvm-bif-erlang C2
+    // oracles, which compare DREAM against the pinned OTP. The algebraic
+    // invariants (reflexivity, antisymmetry, transitivity, totality) are
+    // covered by the property suite in tests/term_ordering_property.rs.
+    // There is no standalone term-ordering oracle generator.
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
@@ -4393,7 +4409,8 @@ mod tests {
     // These tests cover:
     //   - is_resource() / Term::resource() constructor
     //   - Identity equality (same Arc => equal; different Arc => unequal)
-    //   - Ordering: Resource > Port, Resource < Pid (rank slot)
+    //   - Ordering: resources rank with refs (rank 2), so Resource < Port;
+    //     an ordinary ref sorts before a resource within the rank
     //   - Hash: same Arc => same hash; different Arc => may differ
     //
     // No ETF encode test here: the distribution-layer test for

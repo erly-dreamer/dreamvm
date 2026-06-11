@@ -3,9 +3,10 @@
 //! These tests use `proptest` to verify that `Term`'s `Ord` implementation
 //! satisfies the algebraic properties required of a total order.
 //!
-//! The term generator covers the v0.1 variant set: Int, Float, Atom, Nil,
-//! Tuple, Cons cells, Fun, and a small fixed set of Pid, Ref, and Port values.
-//! Map and Binary are not generated here; they are deferred to v0.2.
+//! The term generator covers Int, Float, Atom, Nil, Tuple, Cons cells, Fun,
+//! and a small fixed set of Pid, Ref, and Port values. Map and Binary are
+//! not generated here; their ordering is covered by the dedicated suites in
+//! `map_sort_invariant.rs` and the unit tests in `term.rs`.
 //!
 //! ## Fun coverage (C.7)
 //!
@@ -16,15 +17,14 @@
 //! The `fun_label` field is set to 0 throughout (it is not consulted during
 //! ordering, only during dispatch).
 //!
-//! # TODO(post-test-harness)
+//! # Differential coverage
 //!
-//! Differential oracle tests for BEAM term ordering belong here once
-//! `dreamvm-test-harness` ships (`cargo xtask gen-term-oracle` generates
-//! oracle fixtures under `tests/fixtures/`). The oracle will compare
-//! DREAM's ordering against a pinned OTP instance on a curated input set
-//! covering small integers, atoms in lexicographic order, and mixed-type
-//! comparisons. Do not block the current tests on the oracle -- they check
-//! algebraic invariants that hold regardless of the BEAM reference.
+//! These property tests verify the algebraic order invariants, which hold
+//! regardless of the BEAM reference. Cross-type BEAM ordering (number vs
+//! atom vs ref vs pid vs tuple vs ...) is verified differentially against
+//! the pinned OTP through real `.beam` execution in the dreamvm-interp and
+//! dreamvm-bif-erlang C2 oracles. There is no standalone term-ordering
+//! oracle generator.
 
 use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, Repr, Term};
 use proptest::prelude::*;
