@@ -782,6 +782,7 @@ fn pg_bif_error_stopped_scope_badrpc_maps_to_badarg() {
 fn pg_bif_error_node_down_maps_to_pg_error_tuple() {
     let client_err = erly_pg_tokio::PgClientError::NodeDown {
         call: "pg:which_groups",
+        reason: erly_pg_tokio::ClosedReason::ConnectionClosed,
     };
     let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
 
@@ -842,6 +843,7 @@ fn pg_bif_dispatch_client_error_surfaces_as_exception_not_term() {
     // `into_exception()` -> `Err(Exception)` at the BIF boundary.
     let client_err = erly_pg_tokio::PgClientError::NodeDown {
         call: "pg:get_members",
+        reason: erly_pg_tokio::ClosedReason::ConnectionClosed,
     };
     let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
 
