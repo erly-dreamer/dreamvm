@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-erl-term-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/erl-term/probe.erl
 # Inputs:      crates/xtask/oracles/erl-term/inputs.toml
 #
@@ -412,3 +412,58 @@ encoded_hex = "8368036B0003312E306A6A"
 description = "tuple: appup-like nested"
 source = '{"1.0", [{"0.9", []}], [{"0.9", []}]}'
 encoded_hex = "8368036B0003312E306C0000000168026B0003302E396A6A6C0000000168026B0003302E396A6A"
+
+[[entry]]
+description = "prefix: +42"
+source = "+42"
+encoded_hex = "83612A"
+
+[[entry]]
+description = "prefix: +$a (char literal)"
+source = "+$a"
+encoded_hex = "836161"
+
+[[entry]]
+description = "prefix: - 42 (minus with whitespace)"
+source = "- 42"
+encoded_hex = "8362FFFFFFD6"
+
+[[entry]]
+description = "prefix: -$a (char literal)"
+source = "-$a"
+encoded_hex = "8362FFFFFF9F"
+
+[[entry]]
+description = "string: adjacent concatenation"
+source = '"abc" "def"'
+encoded_hex = "836B0006616263646566"
+
+[[entry]]
+description = "list: improper tail is itself a list"
+source = "[1, 2 | [3, 4]]"
+encoded_hex = "836B000401020304"
+
+[[entry]]
+description = "integer: underscore separator 1_000"
+source = "1_000"
+encoded_hex = "8362000003E8"
+
+[[entry]]
+description = "integer: multiple underscore groups 1_000_000"
+source = "1_000_000"
+encoded_hex = "8362000F4240"
+
+[[entry]]
+description = "integer: underscore in based hex 16#dead_beef"
+source = "16#dead_beef"
+encoded_hex = "836E0400EFBEADDE"
+
+[[entry]]
+description = "float: underscore in exponent 1.0e1_0"
+source = "1.0e1_0"
+encoded_hex = "83464202A05F20000000"
+
+[[entry]]
+description = "integer: above i128::MAX (2^127)"
+source = "170141183460469231731687303715884105728"
+encoded_hex = "836E100000000000000000000000000000000080"

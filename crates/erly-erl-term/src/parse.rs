@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
+use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
 use crate::error::{ParseError, ParseErrorKind};
 use crate::tokenize::{Token, TokenKind, tokenize};
@@ -552,10 +553,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(Term::List {
-            elements,
-            tail: Box::new(tail),
-        })
+        Ok(cons_list(elements, tail))
     }
 
     // -----------------------------------------------------------------------
@@ -1029,23 +1027,66 @@ impl<'a> Parser<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// List construction
+// ---------------------------------------------------------------------------
+
+/// Build the term for `[elements... | tail]` with OTP cons semantics.
+///
+/// In Erlang, `[H | T]` is a cons cell, so `[1, 2 | [3, 4]]` parses as
+/// `[1 | [2 | [3, 4]]]` and yields the proper list `[1, 2, 3, 4]` -- OTP's
+/// `erl_parse` flattens a list-shaped tail rather than carrying it as an
+/// improper tail. A tail that is `Term::Nil` or another `Term::List` is
+/// therefore spliced onto `elements`; any other tail (an integer, atom,
+/// etc.) stays an improper-list tail, e.g. `[1 | 2]`.
+fn cons_list(mut elements: Vec<Term>, tail: Term) -> Term {
+    match tail {
+        Term::Nil => Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        },
+        Term::List {
+            elements: tail_elements,
+            tail: tail_tail,
+        } => {
+            elements.extend(tail_elements);
+            Term::List {
+                elements,
+                tail: tail_tail,
+            }
+        }
+        other => Term::List {
+            elements,
+            tail: Box::new(other),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Integer parsing helpers
 // ---------------------------------------------------------------------------
 
 /// Parse a raw integer string (possibly with leading `-`) into a `Term`.
+///
+/// OTP source integers are arbitrary precision: `erl_scan` calls
+/// `list_to_integer/1,2` and only ever fails on `system_limit`, never on a
+/// fixed-width overflow. The magnitude is therefore built into a
+/// [`num_bigint::BigInt`] (which carries any number of digits) before being
+/// narrowed to the smallest `Term` integer variant that holds it.
 fn parse_integer_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
-    let value = parse_integer_value_i128(raw, line, col)?;
-    Ok(term_from_i128(value))
+    let value = parse_integer_value_bigint(raw, line, col)?;
+    Ok(term_from_num_bigint(&value))
 }
 
-fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, ParseError> {
+/// Parse the full signed magnitude of a source integer into a [`NumBigInt`].
+///
+/// Handles both plain decimal text and the `BASE#DIGITS` based form. The
+/// caller's tokenizer has already stripped underscore digit separators, so
+/// the digit run handed here is contiguous.
+fn parse_integer_value_bigint(raw: &str, line: u32, col: u32) -> Result<NumBigInt, ParseError> {
     let negative = raw.starts_with('-');
     let s = if negative { &raw[1..] } else { raw };
 
-    // Parse the magnitude as u128 so that i128::MIN's magnitude (2^127) is
-    // accepted before negation. Converting via i128 directly would reject
-    // any magnitude > i128::MAX (including i128::MIN's exact magnitude).
-    let abs: u128 = if let Some(hash_pos) = s.find('#') {
+    let magnitude: NumBigInt = if let Some(hash_pos) = s.find('#') {
         // Base-prefixed integer: BASE#DIGITS
         let base_str = &s[..hash_pos];
         let digits_str = &s[hash_pos + 1..];
@@ -1065,7 +1106,7 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
                 },
             });
         }
-        u128::from_str_radix(digits_str, base).map_err(|_| ParseError {
+        NumBigInt::parse_bytes(digits_str.as_bytes(), base).ok_or_else(|| ParseError {
             line,
             col,
             kind: ParseErrorKind::BadInteger {
@@ -1073,7 +1114,7 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
             },
         })?
     } else {
-        s.parse::<u128>().map_err(|_| ParseError {
+        NumBigInt::parse_bytes(s.as_bytes(), 10).ok_or_else(|| ParseError {
             line,
             col,
             kind: ParseErrorKind::BadInteger {
@@ -1082,38 +1123,23 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
         })?
     };
 
-    // Convert to i128, allowing i128::MIN (magnitude = 2^127) for negative values.
-    if negative {
-        // abs <= 2^127: negating gives values in [i128::MIN, 0].
-        // abs > 2^127: out of i128 range; surface as BadInteger.
-        i128::try_from(abs)
-            .ok()
-            .and_then(|v| v.checked_neg())
-            .or_else(|| {
-                // abs == 2^127 (i128::MIN's magnitude): try_from fails but
-                // i128::MIN is representable.
-                if abs == (i128::MAX as u128) + 1 {
-                    Some(i128::MIN)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| ParseError {
-                line,
-                col,
-                kind: ParseErrorKind::BadInteger {
-                    detail: format!("integer magnitude out of i128 range in '{raw}'"),
-                },
-            })
-    } else {
-        i128::try_from(abs).map_err(|_| ParseError {
-            line,
-            col,
-            kind: ParseErrorKind::BadInteger {
-                detail: format!("integer magnitude out of i128 range in '{raw}'"),
-            },
-        })
-    }
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+/// Parse a source integer into `i128` for the fixed-width binary-segment
+/// packing path, which packs the value into a bounded byte field and so does
+/// not need arbitrary precision. A magnitude beyond `i128` in that context is
+/// a genuinely out-of-range binary segment value and surfaces as
+/// `BadInteger`.
+fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, ParseError> {
+    let value = parse_integer_value_bigint(raw, line, col)?;
+    i128::try_from(&value).map_err(|_| ParseError {
+        line,
+        col,
+        kind: ParseErrorKind::BadInteger {
+            detail: format!("integer magnitude out of i128 range in '{raw}'"),
+        },
+    })
 }
 
 fn parse_integer_value_usize(raw: &str, line: u32, col: u32) -> Result<usize, ParseError> {
@@ -1153,6 +1179,30 @@ pub(crate) fn term_from_i128(value: i128) -> Term {
     }
 }
 
+/// Convert a [`NumBigInt`] into the smallest [`Term`] integer variant that
+/// holds it: `SmallInteger` (`0..=255`), `Integer` (`i32` range), or a
+/// wire-shape [`BigInt`] (base-256 little-endian sign-magnitude) for any
+/// magnitude beyond `i32`. This mirrors the variant boundaries OTP uses on
+/// the wire (`SMALL_INTEGER_EXT` / `INTEGER_EXT` / `SMALL_BIG_EXT`).
+fn term_from_num_bigint(value: &NumBigInt) -> Term {
+    // Narrow through i128 only as a fast path for in-range values; the
+    // arbitrary-precision branch handles everything beyond it.
+    if let Ok(small) = i128::try_from(value)
+        && (i32::MIN as i128..=i32::MAX as i128).contains(&small)
+    {
+        return term_from_i128(small);
+    }
+    // `to_bytes_le` yields the little-endian base-256 magnitude that the ETF
+    // BigInt carries. `NoSign` (zero) never reaches here -- zero narrows to
+    // SmallInteger above -- but normalise it to positive for completeness.
+    let (num_sign, digits) = value.to_bytes_le();
+    let sign = match num_sign {
+        NumSign::Minus => Sign::Negative,
+        NumSign::Plus | NumSign::NoSign => Sign::Positive,
+    };
+    Term::BigInt(BigInt { sign, digits })
+}
+
 /// Convert an unsigned `u32` codepoint into the appropriate integer `Term`.
 fn integer_from_u32(cp: u32) -> Term {
     if cp <= 255 {
@@ -1185,13 +1235,9 @@ fn parse_float_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
             },
         });
     }
-    let etf_float = EtfFloat::try_from(f).map_err(|_| ParseError {
-        line,
-        col,
-        kind: ParseErrorKind::BadFloat {
-            detail: format!("non-finite float '{raw}'"),
-        },
-    })?;
+    // `EtfFloat::try_from` rejects only non-finite values, which the guard
+    // above has already filtered, so this conversion cannot fail here.
+    let etf_float = EtfFloat::try_from(f).expect("f is finite (checked above)");
     Ok(Term::Float(etf_float))
 }
 

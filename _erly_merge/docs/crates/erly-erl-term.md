@@ -91,7 +91,14 @@ The `Term` variants this crate produces:
 - `Term::Integer(i32)` for integers in `i32` range outside
   the small-integer range.
 - `Term::BigInt(BigInt)` for integers outside `i32` range
-  (positive and negative).
+  (positive and negative). Source integers are arbitrary
+  precision, matching OTP (`erl_scan` calls `list_to_integer/1,2`
+  and only fails on `system_limit`): magnitudes above `i128::MAX`
+  parse into `BigInt`, not a fixed-width-overflow error.
+- Underscore digit separators are accepted (and stripped) between
+  digits in decimal, based, fraction, and exponent positions, per
+  OTP's `erl_scan` (`1_000`, `16#dead_beef`, `1.0e1_0`). A `_`
+  is consumed only when it sits between two valid digits.
 - `Term::Float(EtfFloat)` for finite floats; non-finite
   literals (`inf`, `nan`) are not Erlang term syntax and
   surface as parse errors.
@@ -105,7 +112,11 @@ The `Term` variants this crate produces:
   charlist shape) -- this matches OTP's `erl_parse:parse_term/1`
   semantics.
 - `Term::List { elements, tail }` for `[...]` and `[... | tail]`
-  proper and improper lists.
+  proper and improper lists. Cons semantics are applied to a
+  list-shaped tail, matching OTP's `erl_parse`: `[1, 2 | [3, 4]]`
+  flattens to the proper list `[1, 2, 3, 4]`, and `[1 | [2 | 3]]`
+  to the improper `[1, 2 | 3]`. An improper tail is therefore
+  always a non-list term.
 - `Term::Nil` for the empty list `[]`.
 - `Term::Tuple(Vec<Term>)` for `{...}`.
 - `Term::Map(Vec<(Term, Term)>)` for `#{key => value, ...}`
@@ -315,11 +326,18 @@ printer is not the bar.
   via `erly-etf`, must match byte-for-byte (or
   structurally, with map-ordering carve-out -- see Open Q).
   Inputs cover: every syntactic construct, every escape
-  sequence, every base-prefixed integer, byte-aligned binary
-  segments of every documented type specifier (integer with
-  default and explicit sizes, float with default and explicit
-  sizes, binary/bits/bitstring as rest, utf8). utf16/utf32
-  and non-byte-aligned sizes deferred per the Deferred section.
+  sequence, every base-prefixed integer (including non-hex
+  bases: binary `2#`, octal `8#`, base-36 `36#`), underscore
+  digit separators (decimal, based, exponent), arbitrary-
+  precision integers above `i128::MAX`, prefix `+` and `-`
+  operators (the latter both eager and whitespace-separated),
+  adjacent string-literal concatenation, complex improper-list
+  tails (`[1, 2 | [3, 4]]`), and byte-aligned binary segments
+  of every documented type specifier (integer with default and
+  explicit sizes, float with default and explicit sizes,
+  binary/bits/bitstring as rest, utf8). utf16/utf32,
+  signed/little/native, and non-byte-aligned sizes deferred per
+  the Deferred section.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
   five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the

@@ -385,3 +385,75 @@ source = "{\"1.0\", [], []}"
 [[input]]
 description = "tuple: appup-like nested"
 source = "{\"1.0\", [{\"0.9\", []}], [{\"0.9\", []}]}"
+
+# ---------------------------------------------------------------------------
+# Prefix `+` operator (erl_parse.yrl: `+ Expr` -> Expr)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "prefix: +42"
+source = "+42"
+
+[[input]]
+description = "prefix: +$a (char literal)"
+source = "+$a"
+
+# ---------------------------------------------------------------------------
+# Prefix `-` operator with whitespace (the slow two-token path, distinct
+# from the eager NegativeInteger lexer fast path)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "prefix: - 42 (minus with whitespace)"
+source = "- 42"
+
+[[input]]
+description = "prefix: -$a (char literal)"
+source = "-$a"
+
+# ---------------------------------------------------------------------------
+# Adjacent string-literal concatenation (erl_parse.yrl:619-621)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "string: adjacent concatenation"
+source = "\"abc\" \"def\""
+
+# ---------------------------------------------------------------------------
+# Improper lists with a complex (list) tail; OTP flattens `[1,2|[3,4]]`
+# into the proper list `[1,2,3,4]`.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "list: improper tail is itself a list"
+source = "[1, 2 | [3, 4]]"
+
+# ---------------------------------------------------------------------------
+# Underscore digit separators (erl_scan.erl scan_number / scan_based_num):
+# accepted between digits in decimal, based, and exponent positions.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "integer: underscore separator 1_000"
+source = "1_000"
+
+[[input]]
+description = "integer: multiple underscore groups 1_000_000"
+source = "1_000_000"
+
+[[input]]
+description = "integer: underscore in based hex 16#dead_beef"
+source = "16#dead_beef"
+
+[[input]]
+description = "float: underscore in exponent 1.0e1_0"
+source = "1.0e1_0"
+
+# ---------------------------------------------------------------------------
+# Arbitrary-precision source integer above i128::MAX (2^127).
+# OTP integers are arbitrary precision (list_to_integer/1, not fixed-width).
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "integer: above i128::MAX (2^127)"
+source = "170141183460469231731687303715884105728"

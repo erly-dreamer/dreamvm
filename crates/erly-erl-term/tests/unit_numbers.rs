@@ -1,7 +1,7 @@
 //! Unit tests for integer and float parsing: boundaries, bases, signs, bignums.
 
 use erly_erl_term::{Term, parse_term, print_term};
-use erly_etf::Sign;
+use erly_etf::{BigInt, Sign};
 
 // ---------------------------------------------------------------------------
 // SmallInteger: 0..=255
@@ -318,4 +318,109 @@ fn prefix_minus_no_space_still_works() {
     // -42 (no whitespace) must still produce -42 via the eager NegativeInteger
     // tokenizer path (regression guard).
     assert_eq!(parse_term(b"-42."), Ok(Term::Integer(-42)));
+}
+
+// ---------------------------------------------------------------------------
+// Underscore digit separators
+// OTP erl_scan.erl scan_number / scan_based_num: `_` is accepted (and
+// stripped) between two digits in decimal, based, fraction, and exponent
+// positions. `1_000.` scans as {ok,1000}.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn underscore_decimal() {
+    // 1_000 -> 1000 (Integer, above the small range)
+    assert_eq!(parse_term(b"1_000."), Ok(Term::Integer(1000)));
+}
+
+#[test]
+fn underscore_multiple_groups() {
+    // 1_000_000 -> 1000000
+    assert_eq!(parse_term(b"1_000_000."), Ok(Term::Integer(1_000_000)));
+}
+
+#[test]
+fn underscore_based_hex() {
+    // 16#dead_beef -> 0xDEADBEEF == 3735928559, above i32::MAX so a positive
+    // BigInt. Little-endian base-256 of 0xDEADBEEF is [0xEF, 0xBE, 0xAD, 0xDE].
+    let t = parse_term(b"16#dead_beef.").unwrap();
+    assert_eq!(
+        t,
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xEF, 0xBE, 0xAD, 0xDE],
+        })
+    );
+}
+
+#[test]
+fn underscore_fraction() {
+    // 1_0.5_0 -> 10.50
+    let t = parse_term(b"1_0.5_0.").unwrap();
+    if let Term::Float(f) = t {
+        assert!((f.value() - 10.5).abs() < 1e-12, "got {f:?}");
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
+}
+
+#[test]
+fn underscore_exponent() {
+    // 1.0e1_0 -> 1.0e10
+    let t = parse_term(b"1.0e1_0.").unwrap();
+    if let Term::Float(f) = t {
+        assert!((f.value() - 1.0e10).abs() < 1.0, "got {f:?}");
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
+}
+
+#[test]
+fn underscore_trailing_is_not_consumed() {
+    // A `_` not between two digits is not part of the number. `1_` is the
+    // integer `1` followed by the atom `_`-start; as a standalone term it is
+    // a parse error (trailing token), not `1` silently. This pins OTP's
+    // between-digits-only rule.
+    assert!(parse_term(b"1_.").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary-precision source integers (beyond i128)
+// OTP integers are arbitrary precision; `erl_scan` calls list_to_integer/1
+// and only fails on system_limit, never a fixed-width overflow. 2^127 is
+// above i128::MAX and must still parse into a BigInt.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_above_i128_max_is_bigint() {
+    // 170141183460469231731687303715884105728 == 2^127 (i128::MAX + 1).
+    let t = parse_term(b"170141183460469231731687303715884105728.").unwrap();
+    assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
+    if let Term::BigInt(b) = &t {
+        assert_eq!(b.sign, Sign::Positive);
+        // 2^127 little-endian base-256: fifteen 0x00 bytes then 0x80.
+        let mut expected = vec![0x00u8; 15];
+        expected.push(0x80);
+        assert_eq!(b.digits, expected);
+    }
+}
+
+#[test]
+fn integer_far_above_i128_is_bigint() {
+    // 10^40 has 133 bits, well beyond i128. Round-trips through num-bigint.
+    let t = parse_term(b"10000000000000000000000000000000000000000.").unwrap();
+    assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
+    if let Term::BigInt(b) = &t {
+        assert_eq!(b.sign, Sign::Positive);
+    }
+}
+
+#[test]
+fn integer_below_i128_min_is_bigint() {
+    // -(2^127) - 1 is below i128::MIN; must parse as a negative BigInt.
+    let t = parse_term(b"-170141183460469231731687303715884105729.").unwrap();
+    assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
+    if let Term::BigInt(b) = &t {
+        assert_eq!(b.sign, Sign::Negative);
+    }
 }

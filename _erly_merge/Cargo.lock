@@ -1292,6 +1292,7 @@ version = "0.0.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "num-bigint",
  "proptest",
  "serde",
  "thiserror",

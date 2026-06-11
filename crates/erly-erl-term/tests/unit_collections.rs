@@ -110,6 +110,33 @@ fn list_two_elements_improper() {
 }
 
 #[test]
+fn list_improper_tail_is_list_flattens() {
+    // OTP cons semantics: `[1, 2 | [3, 4]]` is `[1 | [2 | [3, 4]]]`, which
+    // flattens to the proper list `[1, 2, 3, 4]` (erl_parse, not an improper
+    // tail). Verified against OTP: parse_term yields `[1,2,3,4]`.
+    assert_eq!(
+        parse_term(b"[1, 2 | [3, 4]]."),
+        Ok(Term::List {
+            elements: vec![int(1), int(2), int(3), int(4)],
+            tail: Box::new(Term::Nil),
+        })
+    );
+}
+
+#[test]
+fn list_improper_tail_is_improper_list_preserved() {
+    // The flattening adopts the inner tail: `[1 | [2 | 3]]` -> `[1, 2 | 3]`,
+    // still improper because the innermost tail (3) is not a list.
+    assert_eq!(
+        parse_term(b"[1 | [2 | 3]]."),
+        Ok(Term::List {
+            elements: vec![int(1), int(2)],
+            tail: Box::new(int(3)),
+        })
+    );
+}
+
+#[test]
 fn list_nested() {
     // [1, [2, [3]]] parses as [1, [2, [3]]] where [3] is a proper list.
     let innermost = Term::List {

@@ -125,10 +125,20 @@ fn term_strategy() -> impl Strategy<Value = Term> {
                     tail: Box::new(Term::Nil),
                 }
             }),
-            // Improper list
+            // Improper list. The tail must NOT be list-shaped (`Nil` or
+            // `List`): OTP's `erl_parse` flattens a list-shaped tail via cons
+            // semantics, so `[1 | [2]]` parses as the proper list `[1, 2]`,
+            // not an improper list with a list tail. Such terms are therefore
+            // not reachable from parsing and would (correctly) fail the
+            // print -> parse -> equal round-trip. Restrict generation to the
+            // canonical improper shape: a non-list tail.
             (
                 proptest::collection::vec(inner.clone(), 1..MAX_SIZE),
-                inner.clone()
+                inner
+                    .clone()
+                    .prop_filter("improper-list tail must not be list-shaped", |t| {
+                        !matches!(t, Term::Nil | Term::List { .. })
+                    })
             )
                 .prop_map(|(elements, tail)| Term::List {
                     elements,

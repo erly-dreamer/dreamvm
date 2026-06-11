@@ -15,15 +15,15 @@ use crate::error::{ParseError, ParseErrorKind};
 
 /// A single lexical token with source position.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Token {
-    pub kind: TokenKind,
-    pub line: u32,
-    pub col: u32,
+pub(crate) struct Token {
+    pub(crate) kind: TokenKind,
+    pub(crate) line: u32,
+    pub(crate) col: u32,
 }
 
 /// The shape of a token.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TokenKind {
+pub(crate) enum TokenKind {
     /// An unquoted atom or keyword (lowercase start, `[a-zA-Z0-9_@]*`).
     Atom(String),
     /// A single-quoted atom (already unescaped).
@@ -87,7 +87,7 @@ pub enum TokenKind {
 /// Tokenise `source` into a list of tokens.
 ///
 /// Returns `Err(ParseError)` on the first unrecoverable lex error.
-pub fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
+pub(crate) fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
     let text = core::str::from_utf8(source).map_err(|e| ParseError {
         line: 1,
         col: 1,
@@ -353,7 +353,7 @@ impl Lexer {
                 // avoids two-token overhead for the common `-42` case).
                 let inner = self.lex_number_raw()?;
                 let with_sign = format!("-{inner}");
-                if inner.contains('.') || inner.contains('e') || inner.contains('E') {
+                if is_float_literal(&inner) {
                     Ok(TokenKind::NegativeFloat(with_sign))
                 } else {
                     Ok(TokenKind::NegativeInteger(with_sign))
@@ -372,9 +372,14 @@ impl Lexer {
     // Numbers
     // -----------------------------------------------------------------------
 
+    // Classifies a scanned number literal as float vs integer. A based
+    // integer (`BASE#DIGITS`) is always an integer even when its digits
+    // include `e`/`E` (hex `0xE`) -- the `#` short-circuits the float check.
+    // A based form never reaches the float-collecting branch of
+    // `lex_number_raw`, so a `.` cannot appear after `#` here.
     fn lex_number(&mut self) -> Result<TokenKind, ParseError> {
         let raw = self.lex_number_raw()?;
-        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        if is_float_literal(&raw) {
             Ok(TokenKind::Float(raw))
         } else {
             Ok(TokenKind::Integer(raw))
@@ -382,33 +387,27 @@ impl Lexer {
     }
 
     /// Scan the raw text of an integer or float literal (no leading `-`).
+    ///
+    /// Underscore digit separators are accepted (and stripped) in every
+    /// numeric position -- decimal, based, fraction, and exponent -- to
+    /// match OTP's `erl_scan`. A `_` is consumed only when it sits between
+    /// two valid digits of the position it appears in (`scan_number` /
+    /// `scan_based_num` clauses in `lib/stdlib/src/erl_scan.erl`: the
+    /// `[$_,Next|Cs] when ?DIGIT(Next) andalso ?DIGIT(Prev)` guard). The
+    /// separators are removed here so the raw string handed to the parser
+    /// is already underscore-free, mirroring OTP's `remove_digit_separators`.
     fn lex_number_raw(&mut self) -> Result<String, ParseError> {
         let mut s = String::new();
-        // Collect leading digits.
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                s.push(c);
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        // Collect leading decimal digits.
+        self.collect_digits(&mut s, |c| c.is_ascii_digit());
         // Check for base-prefixed integer: NNN#DIGITS
         if self.peek() == Some('#') {
             s.push('#');
             self.advance();
-            // Collect base digits (alphanumeric).
-            let mut has_digits = false;
-            while let Some(c) = self.peek() {
-                if c.is_alphanumeric() {
-                    s.push(c);
-                    self.advance();
-                    has_digits = true;
-                } else {
-                    break;
-                }
-            }
-            if !has_digits {
+            // Collect base digits (alphanumeric: base may exceed 10).
+            let len_before = s.len();
+            self.collect_digits(&mut s, |c| c.is_alphanumeric());
+            if s.len() == len_before {
                 return Err(self.err(ParseErrorKind::BadInteger {
                     detail: format!("base-prefixed integer missing digits: {s}"),
                 }));
@@ -419,31 +418,16 @@ impl Lexer {
         if self.peek() == Some('.') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
             s.push('.');
             self.advance();
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    s.push(c);
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            self.collect_digits(&mut s, |c| c.is_ascii_digit());
             // Optional exponent.
             if matches!(self.peek(), Some('e') | Some('E')) {
                 s.push(self.advance().unwrap());
                 if matches!(self.peek(), Some('+') | Some('-')) {
                     s.push(self.advance().unwrap());
                 }
-                let mut has_exp_digits = false;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_digit() {
-                        s.push(c);
-                        self.advance();
-                        has_exp_digits = true;
-                    } else {
-                        break;
-                    }
-                }
-                if !has_exp_digits {
+                let len_before = s.len();
+                self.collect_digits(&mut s, |c| c.is_ascii_digit());
+                if s.len() == len_before {
                     return Err(self.err(ParseErrorKind::BadFloat {
                         detail: format!("float exponent missing digits: {s}"),
                     }));
@@ -451,6 +435,29 @@ impl Lexer {
             }
         }
         Ok(s)
+    }
+
+    /// Consume a run of digits accepted by `is_digit`, appending them to `s`.
+    ///
+    /// Underscore separators sandwiched between two such digits are consumed
+    /// but not appended (OTP strips them before integer conversion). A `_`
+    /// not preceded by a collected digit, or not followed by another digit,
+    /// stops the run and is left for the caller, matching OTP's
+    /// between-digits-only `?DIGIT(Next) andalso ?DIGIT(Prev)` guard.
+    fn collect_digits(&mut self, s: &mut String, is_digit: impl Fn(char) -> bool) {
+        let mut last_was_digit = false;
+        while let Some(c) = self.peek() {
+            if is_digit(c) {
+                s.push(c);
+                self.advance();
+                last_was_digit = true;
+            } else if c == '_' && last_was_digit && self.peek2().is_some_and(&is_digit) {
+                // Between-digits separator: drop it, keep scanning.
+                self.advance();
+            } else {
+                break;
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -810,16 +817,27 @@ impl Lexer {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// True if a scanned number's raw text denotes a float literal.
+///
+/// Decimal floats carry a `.` or an `e`/`E` exponent. A based integer
+/// (`BASE#DIGITS`) is never a float -- its `e`/`E` are hex digits, not an
+/// exponent marker -- so the presence of `#` short-circuits to integer.
+fn is_float_literal(raw: &str) -> bool {
+    !raw.contains('#') && (raw.contains('.') || raw.contains('e') || raw.contains('E'))
+}
+
 /// Encode a Unicode codepoint into UTF-8 bytes.
+///
+/// Every caller validates `cp` upstream -- the quoted-atom, string, and char
+/// paths via [`is_unicode_scalar`], the `\x{...}` escape via the same check,
+/// and the octal / `\xhh` escapes by construction (bounded to <= 0o777 and
+/// <= 0xFF respectively, both well inside the scalar range). `char::from_u32`
+/// therefore never returns `None` here.
 fn encode_codepoint(cp: u32, out: &mut Vec<u8>) {
-    if let Some(c) = char::from_u32(cp) {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
-        out.extend_from_slice(s.as_bytes());
-    } else {
-        // Invalid codepoint: write the raw low byte (best-effort).
-        out.push((cp & 0xFF) as u8);
-    }
+    let c = char::from_u32(cp).expect("caller validated cp as a Unicode scalar value");
+    let mut buf = [0u8; 4];
+    let s = c.encode_utf8(&mut buf);
+    out.extend_from_slice(s.as_bytes());
 }
 
 /// Encode a `char` into UTF-8 bytes appended to `out`.

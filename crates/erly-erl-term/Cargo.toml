@@ -13,6 +13,7 @@ description = "Parser for the file:consult/1-acceptable subset of Erlang source 
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+num-bigint = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
