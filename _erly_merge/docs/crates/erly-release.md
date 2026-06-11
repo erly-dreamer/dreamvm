@@ -90,13 +90,25 @@ pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
 pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<[u8]>, ReleaseError>;
 ```
 
-`from_tarball_bytes` is the primary entry. It decompresses the
-gzip wrapper (gzip-or-raw -- some build pipelines ship
-uncompressed tarballs; we accept both), walks the tar archive,
-and indexes entries by their canonical role. The returned
-`Release<'_>` borrows from the **input slice** passed to the
-function; callers must keep the decompressed bytes alive for as
-long as they hold the `Release` or any slice derived from it.
+`from_tarball_bytes` is the primary entry. It takes the
+**already-decompressed** (or natively uncompressed) tar bytes,
+walks the tar archive, and indexes entries by their canonical
+role. The returned `Release<'_>` borrows from the **input
+slice** passed to the function; callers must keep those bytes
+alive for as long as they hold the `Release` or any slice
+derived from it.
+
+It does NOT auto-decompress: because the returned `Release`
+borrows the input slice, the function has no owned buffer in
+which to hold a locally-decompressed copy (and an owned
+`OwnedRelease` wrapper is deferred -- see Out of scope). For
+gzip-compressed input, call `decompress_if_gzip` first (it
+returns a `Cow` the caller keeps alive) and pass the result.
+Still-gzipped bytes are detected up front via the gzip magic
+header (`\x1f\x8b`) and rejected with
+`ReleaseError::GzipNotDecompressed`, whose message points the
+caller at `decompress_if_gzip`; this replaces what would
+otherwise be a cryptic `ReleaseError::Tar` parse failure.
 
 `from_rel_term` is the term-only entry. It accepts a parsed
 `erly_etf::Term` (typically from a downstream `file:consult`
@@ -254,6 +266,12 @@ pub enum ReleaseError {
     /// for a truncated stream vs InvalidData for a malformed header)
     /// without string-matching the message.
     Gzip { source: io::Error },
+    /// Input handed to `from_tarball_bytes` starts with the gzip magic
+    /// header (\x1f\x8b), but that function needs already-decompressed
+    /// tar bytes. It cannot auto-decompress (the returned Release borrows
+    /// the input slice). The message points the caller at
+    /// `decompress_if_gzip`. Replaces a cryptic Tar parse failure.
+    GzipNotDecompressed,
     /// Tar archive walking failed. The typed io::Error source is
     /// preserved (the tar crate wraps its internal TarError into an
     /// io::Error before returning, keeping the kind intact).
@@ -488,7 +506,7 @@ Same-access caveat: a user walking their own release.
   fixtures' `.boot` (ETF), `.script` (source text), `relup`, and
   `<App>.app` slices through the typed accessors; covers the
   `None` (absent-entry) arms and a typed-parse-error surface.
-- **`tests/unit_walk_errors.rs`** (21 tests). Per-`ReleaseError`-
+- **`tests/unit_walk_errors.rs`** (22 tests). Per-`ReleaseError`-
   variant paths from hand-constructed malformed tarballs.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
   rejection tests (`../`, absolute paths).

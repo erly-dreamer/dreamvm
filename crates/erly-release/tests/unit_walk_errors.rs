@@ -153,6 +153,36 @@ fn test_tar_error_carries_typed_source() {
 }
 
 // ---------------------------------------------------------------------------
+// ReleaseError::GzipNotDecompressed
+// ---------------------------------------------------------------------------
+
+/// Feeding still-gzipped bytes straight to `from_tarball_bytes` (skipping
+/// the `decompress_if_gzip` step) is a common caller mistake. The function
+/// cannot auto-decompress -- the returned `Release<'a>` borrows the input
+/// slice -- so it detects the gzip magic header up front and returns a
+/// clear, actionable `GzipNotDecompressed` error instead of letting the
+/// gzip bytes fall through to the tar walker and surface as a cryptic
+/// `Tar` parse failure.
+#[test]
+fn test_gzip_input_to_from_tarball_bytes_is_clear_error() {
+    // A real gzip stream: magic + deflate method + flags/mtime/xfl/os.
+    // Body need not be a valid tar -- detection fires on the magic alone,
+    // before any decompression or tar walking is attempted.
+    let gzipped = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x01\x02\x03\x04";
+    let err = from_tarball_bytes(gzipped).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::GzipNotDecompressed),
+        "gzip-magic input must surface as GzipNotDecompressed, not a cryptic \
+         tar-parse failure; got {err}"
+    );
+    // The message must point the caller at the fix.
+    assert!(
+        err.to_string().contains("decompress_if_gzip"),
+        "GzipNotDecompressed message must name decompress_if_gzip; got {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // ReleaseError::RelFileMissing
 // ---------------------------------------------------------------------------
 

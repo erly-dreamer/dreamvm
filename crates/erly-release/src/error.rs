@@ -27,6 +27,24 @@ pub enum ReleaseError {
         source: io::Error,
     },
 
+    /// The bytes handed to [`crate::from_tarball_bytes`] start with the gzip
+    /// magic header (`\x1f\x8b`), but that function requires the
+    /// **already-decompressed** tar bytes.
+    ///
+    /// `from_tarball_bytes` cannot auto-decompress: the returned
+    /// [`crate::Release`] borrows the input slice, so the function has no
+    /// owned buffer to hold a locally-decompressed copy.  Call
+    /// [`crate::decompress_if_gzip`] first and pass its result (a `Cow` the
+    /// caller keeps alive).  This variant turns what would otherwise be a
+    /// cryptic [`Tar`](ReleaseError::Tar) parse failure into an actionable
+    /// error.
+    #[error(
+        "input starts with the gzip magic header (\\x1f\\x8b); \
+         from_tarball_bytes requires decompressed tar bytes -- \
+         call decompress_if_gzip first and pass its result"
+    )]
+    GzipNotDecompressed,
+
     /// Tar archive walking failed.
     ///
     /// The typed [`io::Error`] source is preserved so callers can inspect

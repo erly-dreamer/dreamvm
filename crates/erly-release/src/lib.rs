@@ -10,11 +10,16 @@
 //!
 //! # Entry points
 //!
-//! - [`from_tarball_bytes`]: the primary entry. Decompresses the gzip
-//!   wrapper (auto-detected), walks the tar archive, and returns a typed
-//!   [`Release`].
-//! - [`decompress_if_gzip`]: separate decompression helper, exposed for
-//!   callers that want to keep the decompressed bytes alive independently.
+//! - [`from_tarball_bytes`]: the primary entry. Takes
+//!   **already-decompressed** (or natively uncompressed) tar bytes, walks
+//!   the tar archive, and returns a typed [`Release`] borrowing the input
+//!   slice. It does NOT auto-decompress; still-gzipped input is rejected
+//!   with [`ReleaseError::GzipNotDecompressed`] (call
+//!   [`decompress_if_gzip`] first).
+//! - [`decompress_if_gzip`]: decompression helper. Auto-detects the gzip
+//!   magic header and returns a `Cow` (borrowed for raw input, owned for
+//!   gzip); the caller keeps the result alive and passes it to
+//!   [`from_tarball_bytes`].
 //! - [`from_rel_term`]: standalone `.rel` term-shape parser. Accepts a
 //!   [`erly_etf::Term`] and returns a typed [`RelSpec`], independently of
 //!   any tarball. Useful for tools that validate `.rel` files on their own.

@@ -1,10 +1,13 @@
 //! Tarball walker: `from_tarball_bytes`.
 //!
-//! Accepts raw tarball bytes (gzip-compressed or uncompressed; auto-detected
-//! via the gzip magic bytes `\x1f\x8b`), decompresses if necessary, walks
-//! every tar entry, classifies each by its canonical OTP layout role, and
-//! assembles a [`Release`] value whose slice fields borrow from the
-//! caller-supplied decompressed bytes.
+//! Accepts **already-decompressed** (or natively uncompressed) tar bytes,
+//! walks every tar entry, classifies each by its canonical OTP layout role,
+//! and assembles a [`Release`] value whose slice fields borrow from the
+//! caller-supplied bytes. It does NOT auto-decompress -- the returned
+//! `Release` borrows the input slice, leaving no owned buffer to hold a
+//! locally-decompressed copy. Still-gzipped input (detected via the gzip
+//! magic bytes `\x1f\x8b`) is rejected with
+//! [`ReleaseError::GzipNotDecompressed`]; call [`decompress_if_gzip`] first.
 //!
 //! # Lifetime design
 //!
@@ -92,12 +95,23 @@ pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ReleaseError> {
 
 /// Walk a tar archive (uncompressed) and assemble a typed [`Release`].
 ///
-/// The input must be the **decompressed** bytes of a tar archive. Use
-/// [`decompress_if_gzip`] first if the bytes might be gzip-compressed.
+/// The input must be the **decompressed** (or natively uncompressed) bytes
+/// of a tar archive. This function does NOT auto-decompress: the returned
+/// [`Release`] borrows the input slice, so there is no owned buffer to hold
+/// a locally-decompressed copy. If the bytes might be gzip-compressed, call
+/// [`decompress_if_gzip`] first and pass its result.
+///
+/// Still-gzipped input is detected up front (via the gzip magic header
+/// `\x1f\x8b`) and rejected with [`ReleaseError::GzipNotDecompressed`],
+/// rather than falling through to the tar walker and surfacing as a cryptic
+/// [`ReleaseError::Tar`] parse failure.
 ///
 /// All `&'a [u8]` fields in the returned [`Release`] borrow from the
 /// input slice `'a`; callers must keep the decompressed bytes alive.
 pub fn from_tarball_bytes(bytes: &[u8]) -> Result<Release<'_>, ReleaseError> {
+    if bytes.starts_with(b"\x1f\x8b") {
+        return Err(ReleaseError::GzipNotDecompressed);
+    }
     let mut walker = TarWalker::new();
     walker.walk(bytes)?;
     walker.assemble(bytes)
