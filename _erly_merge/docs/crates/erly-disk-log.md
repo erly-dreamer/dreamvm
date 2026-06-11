@@ -390,8 +390,11 @@ call `parse_segment` on them.
 
 - **Byte-walk performance on adversarial inputs.** A
   pathological segment file (random bytes inside a valid
-  header) can cause the bad-byte scanner to perform
-  O(remaining-bytes) work per failed magic check. v0.1
+  header) can drive the bad-byte scanner through every
+  remaining byte. Each failed magic check advances exactly
+  one byte (O(1) per check), but with no valid marker ahead
+  the scanner performs one check per remaining byte, so the
+  total work is O(remaining-bytes) in the worst case. v0.1
   walks one byte at a time matching OTP's behaviour.
   *Engineering reason:* the only consumers we know of feed
   this crate well-formed disk_log output from a real OTP
