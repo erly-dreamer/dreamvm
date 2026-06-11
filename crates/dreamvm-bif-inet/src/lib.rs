@@ -1,11 +1,13 @@
-//! `dreamvm-bif-inet`: `gen_tcp`, `inet`, and `socket` BIFs for HTTP/HTTPS transport.
+//! `dreamvm-bif-inet`: `gen_tcp`, `gen_udp`, and `inet` BIFs for socket I/O.
 //!
 //! ## What this crate is
 //!
-//! Provides the TCP listener and socket BIFs that OTP's `:gen_tcp` and `:inet`
-//! modules expose to BEAM programs. At v0.4 the target surface is the subset
-//! needed for inbound HTTP/HTTPS connections as exercised by Phoenix's HTTP
-//! transport (Cowboy or Bandit listener loop).
+//! Provides the socket BIFs that OTP's `:gen_tcp`, `:gen_udp`, and `:inet`
+//! modules expose to BEAM programs. The original v0.4 target was the TCP
+//! subset for inbound HTTP/HTTPS (Cowboy / Bandit accept loops); v0.6 added
+//! the UDP surface (`gen_udp:*`, multicast options) and name resolution
+//! (`inet:gethostbyname/{1,2}`). See `dispatch.rs::BIF_REGISTRY` for the
+//! authoritative list.
 //!
 //! ## Erly-consumption decision (A6)
 //!
@@ -17,21 +19,20 @@
 //! adapter in the future, `dreamvm-bif-inet` should be updated to consume it
 //! per the bootstrap-next-release-plan.md toolbox model.
 //!
-//! ## Trap-and-resume (deferred to v0.5)
+//! ## Trap-and-resume (wired at v0.5 K1)
 //!
-//! `gen_tcp:accept/1` and `gen_tcp:recv/2,3` are blocking operations. The
-//! clean v0.5+ approach is a trap sentinel that parks the BEAM process in the
-//! scheduler and resumes it when the async I/O completes. At v0.4 the
-//! trap-resume machinery is not wired in `dreamvm-interp` (A1c added
-//! `apply_fun` re-entry but not full trap-resume). The v0.4 stance: blocking
-//! BIFs call `tokio::runtime::Handle::current().block_on(...)` synchronously,
-//! matching the pattern used by `dreamvm-port`. This blocks the current
-//! BEAM scheduler thread for the duration of the I/O operation.
+//! The wait-bearing operations -- `gen_tcp:accept/1,2`, `connect/3,4`,
+//! `recv/2,3`, `send/2`, and the `gen_udp` send/recv + `inet:gethostbyname`
+//! paths -- return `BifReturn::Trap(future)` via [`trap_io`]: the I/O future
+//! is driven on a tokio worker thread while the scheduler parks the calling
+//! BEAM process and resumes it with the result. A parked socket op never
+//! occupies a scheduler slot, so it does not stall other BEAM processes.
 //!
-//! Engineering consequence: with a single-threaded scheduler, `accept/1` and
-//! `recv/2,3` will stall all BEAM processes until the operation completes.
-//! This is acceptable at v0.4 for HTTP acceptance loop testing but must be
-//! replaced by trap-resume before multi-process Phoenix workloads land at v0.5.
+//! Non-waiting operations (`listen`, `close`, `peername`, `sockname`, `port`,
+//! UDP bind) stay synchronous and use `std::net` types directly -- they make a
+//! single non-blocking syscall and never `block_on` a scheduler thread. Off a
+//! scheduler slot (unit tests / HO-BIF re-entry, where there is no process to
+//! park) `trap_io` falls back to driving the future synchronously.
 //!
 //! ## Layer
 //!
@@ -57,6 +58,9 @@
 //! - `inet:sockname/1`:     `lib/kernel/src/inet.erl:sockname/1`
 //! - `inet:port/1`:         `lib/kernel/src/inet.erl:port/1`
 //! - `inet:close/1`:        `lib/kernel/src/inet.erl:close/1`
+//! - `inet:gethostbyname/1,2`: `lib/kernel/src/inet.erl:gethostbyname/1,2`
+//! - `gen_udp:open/1,2`, `send/3,4`, `recv/2,3`, `close/1`,
+//!   `controlling_process/2`: `lib/kernel/src/gen_udp.erl`
 //!
 //! ## Scope doc
 //!

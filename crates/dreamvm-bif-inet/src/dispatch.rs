@@ -108,34 +108,37 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.4 static BIF registry for `gen_tcp:*` and `inet:*`.
+/// The static BIF registry for `gen_tcp:*`, `gen_udp:*`, `inet:*`, and the
+/// `prim_inet:*` stubs. The array below is the authoritative list; this
+/// summary groups the surface by family.
 ///
-/// BIFs shipped at v0.4 / added in v0.6 inets probe work:
+/// TCP / inet (v0.4 surface, evolved through v0.5/v0.6):
 /// - `gen_tcp:listen/2`   -- bind + listen.
-/// - `gen_tcp:accept/1`   -- accept (blocks; v0.4 synchronous stance).
-/// - `gen_tcp:accept/2`   -- accept with timeout.
-/// - `gen_tcp:connect/3`  -- outbound connect.
-/// - `gen_tcp:connect/4`  -- outbound connect with timeout (added v0.6: httpc_handler uses the 4-arg form).
-/// - `gen_tcp:send/2`     -- send bytes.
-/// - `gen_tcp:recv/2`     -- receive bytes.
-/// - `gen_tcp:recv/3`     -- receive bytes with timeout.
+/// - `gen_tcp:accept/1,2` -- accept (traps; resumes on inbound connection).
+/// - `gen_tcp:connect/3,4` -- outbound connect (4-arg form adds a timeout).
+/// - `gen_tcp:send/2`     -- send iodata.
+/// - `gen_tcp:recv/2,3`   -- receive bytes (3-arg form adds a timeout).
 /// - `gen_tcp:close/1`    -- close socket or listener.
 /// - `gen_tcp:controlling_process/2` -- record the new controlling pid on the
-///   socket (active-message re-target half).
-/// - `inet:setopts/2`     -- set socket options (accept-and-ignore at v0.4).
-/// - `inet:getopts/2`     -- get socket options (placeholder values at v0.4).
-/// - `inet:peername/1`    -- remote address.
-/// - `inet:sockname/1`    -- local address.
+///   socket (active-message re-target half; see scope-doc caller-pid deferral).
+/// - `inet:setopts/2`     -- set socket options (active-mode arming, multicast,
+///   send-timeout/exit-on-close flags; bad `{active, _}` -> `{error, einval}`).
+/// - `inet:getopts/2`     -- get socket options (live `active` state).
+/// - `inet:peername/1` / `inet:sockname/1` -- remote / local address.
 /// - `inet:port/1`        -- local port number.
 /// - `inet:close/1`       -- close any inet socket (TCP, TCP listener, or UDP).
 ///
-/// Deferred:
-/// - `gen_udp:*`          -- UDP sockets. Not required for Phoenix HTTP/WS.
-/// - `gen_sctp:*`         -- SCTP. Out of v0.4 domain.
-/// - `:socket` API        -- lower-level NIF socket API; not required for
-///   Cowboy/Bandit HTTP accept loops at v0.4.
-/// - Full `inet:setopts` enforcement (actually applying `SO_NODELAY`, etc.) --
-///   deferred to v0.5 when `SocketState` adds a sync `set_nodelay` accessor.
+/// UDP (v0.6):
+/// - `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`,
+///   `controlling_process/2` (see `udp.rs`).
+/// - `inet:gethostbyname/1,2` -- resolve via `getaddrinfo` (see `udp.rs`).
+///
+/// `prim_inet:open/3,4` and `prim_inet:async_accept/2` are permanent stubs
+/// (`eafnosupport`); DREAM creates sockets via native BIFs, not the port
+/// driver. See the scope doc's `prim_inet:open` rationale.
+///
+/// Out of domain:
+/// - `gen_sctp:*` (SCTP) and the lower-level `:socket` NIF API.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "gen_tcp",
