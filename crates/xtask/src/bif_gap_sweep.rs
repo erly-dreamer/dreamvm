@@ -352,3 +352,102 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     ebins.sort();
     ebins
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `unique_callers` unions the caller sets across every MFA of a module and
+    /// deduplicates. The blocker-score sort depends on this count being the
+    /// number of DISTINCT callers, not the sum of per-MFA caller counts.
+    #[test]
+    fn unique_callers_unions_and_dedups_across_mfas() {
+        let mfas: ModuleMfaCallers = vec![
+            (
+                ("foo".to_string(), 1),
+                ["kernel", "stdlib"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<BTreeSet<String>>(),
+            ),
+            (
+                ("bar".to_string(), 2),
+                // `stdlib` overlaps with the first MFA -- must collapse to one.
+                ["stdlib", "ssl"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<BTreeSet<String>>(),
+            ),
+        ];
+
+        let callers = unique_callers(&mfas);
+        assert_eq!(
+            callers.len(),
+            3,
+            "kernel + stdlib + ssl = 3 distinct callers, got: {callers:?}"
+        );
+        assert!(callers.contains("kernel"));
+        assert!(callers.contains("stdlib"));
+        assert!(callers.contains("ssl"));
+    }
+
+    /// An empty module (no MFAs) has zero unique callers.
+    #[test]
+    fn unique_callers_empty_module_is_zero() {
+        let mfas: ModuleMfaCallers = Vec::new();
+        assert!(unique_callers(&mfas).is_empty());
+    }
+
+    /// `known_bifs` aggregates the real per-crate BIF registries. The sweep
+    /// relies on this set to filter implemented BIFs out of the gap report; if
+    /// it silently lost a registry, implemented BIFs would be flagged as gaps.
+    /// Assert a representative MFA from several distinct registries is present.
+    #[test]
+    fn known_bifs_includes_core_registries() {
+        let known = known_bifs();
+
+        // erlang:* from BIF_REGISTRY -- self_0 is a stable, always-present BIF.
+        assert!(
+            known.contains(&("erlang".to_string(), "self".to_string(), 0)),
+            "erlang:self/0 (BIF_REGISTRY) must be known"
+        );
+        // lists:reverse/1 from dreamvm-bif-lists.
+        assert!(
+            known.contains(&("lists".to_string(), "reverse".to_string(), 1)),
+            "lists:reverse/1 must be known"
+        );
+        // maps:get/2 from dreamvm-bif-maps.
+        assert!(
+            known.contains(&("maps".to_string(), "get".to_string(), 2)),
+            "maps:get/2 must be known"
+        );
+        // pg:get_members/2 -- hard-coded host-dispatch mirror.
+        assert!(
+            known.contains(&("pg".to_string(), "get_members".to_string(), 2)),
+            "pg:get_members/2 must be known"
+        );
+    }
+
+    /// The pg host-dispatch MFAs are mirrored by hand (pg has no flat
+    /// `BIF_REGISTRY`); assert the full mirrored set is present so a dropped
+    /// entry surfaces as a failing test rather than a false gap report.
+    #[test]
+    fn known_bifs_includes_full_pg_mirror() {
+        let known = known_bifs();
+        for (m, f, a) in [
+            ("pg", "join", 3),
+            ("pg", "leave", 3),
+            ("pg", "monitor_scope", 1),
+            ("pg", "monitor", 2),
+            ("pg", "demonitor", 2),
+            ("pg", "get_members", 2),
+            ("pg", "get_local_members", 2),
+            ("pg", "which_groups", 1),
+        ] {
+            assert!(
+                known.contains(&(m.to_string(), f.to_string(), a)),
+                "{m}:{f}/{a} must be in the pg host-dispatch mirror"
+            );
+        }
+    }
+}
