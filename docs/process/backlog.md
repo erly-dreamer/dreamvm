@@ -999,8 +999,12 @@ stewardship/ADR call.
   nonces). This UPHOLDS ADR 0008 rather than weakening it. Also folds in the
   `xtask gen-jiffy-oracle` (reads a hardcoded list, not the committed TOML; clones
   unpinned upstream jiffy) and the lists/maps HO oracle drivers (inert `args=[]`
-  rows; need an interp-driven harness to run an HO BIF end-to-end). NEEDS DANIEL:
-  ratify the small ADR 0008 amendment formalizing the `curated` carve-out tag.
+  rows; need an interp-driven harness to run an HO BIF end-to-end). The ADR 0008
+  amendment formalizing the narrow `curated = true` + `curated_reason` carve-out
+  LANDED 2026-06-11 (see ADR 0008 "Amendments"); what remains is the test-infra
+  chunk: make the three generators full regenerators, tag the genuinely-non-
+  reproducible entries `curated`, and retro-tag the jiffy / distribution curated
+  entries.
 - **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
   `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
   placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +

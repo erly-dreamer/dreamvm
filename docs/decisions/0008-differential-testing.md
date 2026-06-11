@@ -133,3 +133,60 @@ it defeats its purpose.
 - A failed oracle is not necessarily a DREAM bug. OTP regressions
   do happen; the audit step distinguishes "OTP regressed" from
   "DREAM regressed."
+
+## Amendments
+
+**Generator must regenerate; a narrow `curated` carve-out is the only
+exception (added 2026-06-11).**
+
+The Decision says "the xtask command is the single authoritative way to
+refresh an oracle: hand-edits to oracle files are not allowed." A
+two-round audit found three Required-tier generators in violation:
+`gen-bif-oracle`, `gen-interp-oracle`, and `gen-exception-oracle` were
+*probe-only* -- they drove `erl` over a representative subset, confirmed
+those entries, and instructed the maintainer to hand-curate the rest.
+That defeats the discipline for the un-probed entries (a human can
+mistranscribe OTP's output and the oracle still passes), and the
+committed files still named the probe command as their provenance.
+
+This amendment settles the discipline:
+
+1. **Full regeneration is the rule.** For every Required-tier oracle,
+   `gen-<crate>-oracle` drives the pinned OTP over the *entire committed
+   input set* and writes the resulting outputs. The generator -- not a
+   human -- authors every reproducible entry. A reproducible entry is
+   one whose canonical output is a deterministic function of a curated
+   input the generator can feed to OTP (the common case: a BIF call, an
+   interpreted fixture's return / exception / reduction count, an
+   exception-class taxonomy lookup).
+
+2. **The `curated` carve-out is the ONLY hand-authored shape, and it is
+   narrow.** Some oracle entries genuinely cannot be mechanically
+   regenerated: a value that is non-deterministic (a distribution
+   handshake nonce, a fresh ref/pid serial), time-dependent, or that
+   would require standing up a live multi-node / stateful setup the
+   generator cannot reproduce in a `-noshell` probe. Such an entry is
+   tagged `curated = true` with a `curated_reason = "..."` naming why it
+   is not reproducible. These are the only entries a human may author,
+   and the reason must be a real non-reproducibility, not "the generator
+   does not cover it yet."
+
+3. **The generator fails on drift of any non-`curated` entry.** Running
+   `gen-<crate>-oracle` in its verify mode (the read-only mode
+   `gen-all-oracles` uses) must error if regenerating any non-`curated`
+   entry from OTP produces a value different from the committed one --
+   exactly the "catch silent drift" property the original Decision
+   demands. `curated` entries are exempt from the regenerate-and-compare
+   check (there is nothing to regenerate) but are still asserted against
+   DREAM by the crate's oracle test.
+
+This does **not** weaken the no-hand-edit rule; it formalizes the single
+principled exception and removes the ambiguity that let "hand-curate the
+rest" masquerade as compliance. Making the three named generators full
+regenerators (with `curated` tags on the genuinely-non-reproducible
+minority) is a tracked test-infra chunk
+(`docs/process/backlog.md`, "Audit round 2"). The same carve-out retro-
+actively sanctions the existing curated entries in the `dreamvm-jiffy`
+and `dreamvm-distribution` oracles (community-NIF semantics and
+handshake nonces respectively), which must carry the `curated` tag +
+reason once their generators adopt this shape.
