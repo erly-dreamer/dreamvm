@@ -1,0 +1,138 @@
+# inputs.toml -- curated oracle scenarios for erly-port-info.
+#
+# Each [[input]] covers one distinct reply shape from `erlang:ports/0`,
+# `erlang:port_info/1`, or `erlang:port_info/2`. The probe opens a
+# single live `cat` port (spawned, so it carries a real os_pid),
+# answers every query against it, registers it under `oracle_port` to
+# exercise the present-name path, captures `ports/0`, then closes it to
+# exercise the dead-port `undefined` reply.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   scenario     -- one of:
+#                     ports_all          erlang:ports()
+#                     info1              erlang:port_info(Port)        (full proplist)
+#                     info2              erlang:port_info(Port, Item)  (per item)
+#                     info2_regname_absent  port_info(Port, registered_name) -> []
+#                     info2_regname_present port_info(RegPort, registered_name) -> {..,Atom}
+#                     dead_info1         erlang:port_info(DeadPort)        -> undefined
+#                     dead_info2         erlang:port_info(DeadPort, id)    -> undefined
+#   extra        -- for info2: the Item atom; "-" for all other scenarios
+#
+# OTP source: erts/preloaded/src/erlang.erl:12248-12322 (port_info
+# specs); erts/emulator/beam/erl_bif_info.c (erts_bld_port_info).
+
+# ---------------------------------------------------------------------------
+# ports/0
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ports/0 returns non-empty port list"
+scenario    = "ports_all"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# port_info/1 -- full proplist
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_info/1 full proplist for live spawned port"
+scenario    = "info1"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# port_info/2 -- one scenario per documented Item
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_info/2 id (non-neg integer)"
+scenario    = "info2"
+extra       = "id"
+
+[[input]]
+description = "port_info/2 connected (pid)"
+scenario    = "info2"
+extra       = "connected"
+
+[[input]]
+description = "port_info/2 links (pid list)"
+scenario    = "info2"
+extra       = "links"
+
+[[input]]
+description = "port_info/2 name (command charlist)"
+scenario    = "info2"
+extra       = "name"
+
+[[input]]
+description = "port_info/2 input (non-neg integer)"
+scenario    = "info2"
+extra       = "input"
+
+[[input]]
+description = "port_info/2 output (non-neg integer)"
+scenario    = "info2"
+extra       = "output"
+
+[[input]]
+description = "port_info/2 os_pid (non-neg integer for spawned port)"
+scenario    = "info2"
+extra       = "os_pid"
+
+[[input]]
+description = "port_info/2 memory (non-neg integer)"
+scenario    = "info2"
+extra       = "memory"
+
+[[input]]
+description = "port_info/2 queue_size (non-neg integer)"
+scenario    = "info2"
+extra       = "queue_size"
+
+[[input]]
+description = "port_info/2 monitors (process tuple list)"
+scenario    = "info2"
+extra       = "monitors"
+
+[[input]]
+description = "port_info/2 monitored_by (pid list)"
+scenario    = "info2"
+extra       = "monitored_by"
+
+[[input]]
+description = "port_info/2 parallelism (boolean)"
+scenario    = "info2"
+extra       = "parallelism"
+
+[[input]]
+description = "port_info/2 locking (atom enum)"
+scenario    = "info2"
+extra       = "locking"
+
+# ---------------------------------------------------------------------------
+# registered_name: [] when absent vs {registered_name, Atom} when present
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_info/2 registered_name absent returns []"
+scenario    = "info2_regname_absent"
+extra       = "-"
+
+[[input]]
+description = "port_info/2 registered_name present returns atom"
+scenario    = "info2_regname_present"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# dead port -> undefined
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_info/1 on dead port returns undefined"
+scenario    = "dead_info1"
+extra       = "-"
+
+[[input]]
+description = "port_info/2 on dead port returns undefined"
+scenario    = "dead_info2"
+extra       = "-"

@@ -448,6 +448,18 @@
 //!                              `process_info_oracle.toml` under
 //!                              `crates/erly-process-info/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-port-info-oracle       Regenerate the erly-port-info BIF-decoder oracle by
+//!                              driving `oracles/port-info/probe.erl`: opens one live
+//!                              `cat` port (spawned, real os_pid), answers ports/0,
+//!                              port_info/1, and port_info/2 for every documented item
+//!                              (id, connected, links, name, input, output, os_pid,
+//!                              memory, queue_size, monitors, monitored_by, parallelism,
+//!                              locking, registered_name absent vs present), and closes a
+//!                              second port for the dead-port `undefined` reply. Captures
+//!                              raw replies as `term_to_binary` hex. No peer node or
+//!                              `epmd` is needed. Writes `port_info_oracle.toml` under
+//!                              `crates/erly-port-info/tests/fixtures/`. Requires `mise`.
+//!                              See ADR 0008.
 //!   gen-vm-args-oracle         Regenerate the erly-config vm.args oracle by driving
 //!                              `oracles/vm-args/probe.erl`: for each curated vm.args
 //!                              fixture, boots a child `erl -args_file <file> -boot
@@ -672,6 +684,7 @@ fn main() {
         Some("gen-net-kernel-oracle") => exit_on_err(oracle::gen_net_kernel_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-process-info-oracle") => exit_on_err(oracle::gen_process_info_oracle()),
+        Some("gen-port-info-oracle") => exit_on_err(oracle::gen_port_info_oracle()),
         Some("gen-vm-args-oracle") => exit_on_err(oracle::gen_vm_args_oracle()),
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
@@ -736,6 +749,7 @@ fn usage() {
          gen-net-kernel-oracle, \
          gen-persistent-term-oracle, \
          gen-process-info-oracle, \
+         gen-port-info-oracle, \
          gen-vm-args-oracle, \
          gen-pg-oracle, \
          gen-pg-host-oracle, \

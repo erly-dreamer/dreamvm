@@ -20,3 +20,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+# The differential oracle (tests/oracle.rs) deserializes the committed
+# oracle TOML and decodes captured BIF replies via erly-etf. See ADR 0008.
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }

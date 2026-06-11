@@ -1,0 +1,131 @@
+# port_info_oracle.toml -- committed differential oracle for
+# erly-port-info's BIF decoders (parse_ports_reply /
+# parse_port_info_reply / parse_port_info_item_reply).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-port-info-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/port-info/probe.erl
+# Inputs:  crates/xtask/oracles/port-info/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- scenario label
+#   scenario     -- probe scenario type
+#   extra        -- the port_info/2 Item atom or '-'
+#   reply_hex    -- term_to_binary hex of the raw BIF reply
+
+[[entry]]
+description = "ports/0 returns non-empty port list"
+scenario = "ports_all"
+extra = "-"
+reply_hex = "836c0000000278770d6e6f6e6f6465406e6f686f737400000000000000000000000078770d6e6f6e6f6465406e6f686f73740000000000000003000000006a"
+
+[[entry]]
+description = "port_info/1 full proplist for live spawned port"
+scenario = "info1"
+extra = "-"
+reply_hex = "836c00000007680277046e616d656b0003636174680277056c696e6b736c0000000158770d6e6f6e6f6465406e6f686f73740000000a00000000000000006a680277026964611868027709636f6e6e656374656458770d6e6f6e6f6465406e6f686f73740000000a000000000000000068027705696e7075746100680277066f75747075746100680277066f735f706964620012c7916a"
+
+[[entry]]
+description = "port_info/2 id (non-neg integer)"
+scenario = "info2"
+extra = "id"
+reply_hex = "836802770269646118"
+
+[[entry]]
+description = "port_info/2 connected (pid)"
+scenario = "info2"
+extra = "connected"
+reply_hex = "8368027709636f6e6e656374656458770d6e6f6e6f6465406e6f686f73740000000a0000000000000000"
+
+[[entry]]
+description = "port_info/2 links (pid list)"
+scenario = "info2"
+extra = "links"
+reply_hex = "83680277056c696e6b736c0000000158770d6e6f6e6f6465406e6f686f73740000000a00000000000000006a"
+
+[[entry]]
+description = "port_info/2 name (command charlist)"
+scenario = "info2"
+extra = "name"
+reply_hex = "83680277046e616d656b0003636174"
+
+[[entry]]
+description = "port_info/2 input (non-neg integer)"
+scenario = "info2"
+extra = "input"
+reply_hex = "8368027705696e7075746100"
+
+[[entry]]
+description = "port_info/2 output (non-neg integer)"
+scenario = "info2"
+extra = "output"
+reply_hex = "83680277066f75747075746100"
+
+[[entry]]
+description = "port_info/2 os_pid (non-neg integer for spawned port)"
+scenario = "info2"
+extra = "os_pid"
+reply_hex = "83680277066f735f706964620012c791"
+
+[[entry]]
+description = "port_info/2 memory (non-neg integer)"
+scenario = "info2"
+extra = "memory"
+reply_hex = "83680277066d656d6f72796130"
+
+[[entry]]
+description = "port_info/2 queue_size (non-neg integer)"
+scenario = "info2"
+extra = "queue_size"
+reply_hex = "836802770a71756575655f73697a656100"
+
+[[entry]]
+description = "port_info/2 monitors (process tuple list)"
+scenario = "info2"
+extra = "monitors"
+reply_hex = "83680277086d6f6e69746f72736a"
+
+[[entry]]
+description = "port_info/2 monitored_by (pid list)"
+scenario = "info2"
+extra = "monitored_by"
+reply_hex = "836802770c6d6f6e69746f7265645f62796a"
+
+[[entry]]
+description = "port_info/2 parallelism (boolean)"
+scenario = "info2"
+extra = "parallelism"
+reply_hex = "836802770b706172616c6c656c69736d770566616c7365"
+
+[[entry]]
+description = "port_info/2 locking (atom enum)"
+scenario = "info2"
+extra = "locking"
+reply_hex = "83680277076c6f636b696e67770a706f72745f6c6576656c"
+
+[[entry]]
+description = "port_info/2 registered_name absent returns []"
+scenario = "info2_regname_absent"
+extra = "-"
+reply_hex = "836a"
+
+[[entry]]
+description = "port_info/2 registered_name present returns atom"
+scenario = "info2_regname_present"
+extra = "-"
+reply_hex = "836802770f726567697374657265645f6e616d65770b6f7261636c655f706f7274"
+
+[[entry]]
+description = "port_info/1 on dead port returns undefined"
+scenario = "dead_info1"
+extra = "-"
+reply_hex = "837709756e646566696e6564"
+
+[[entry]]
+description = "port_info/2 on dead port returns undefined"
+scenario = "dead_info2"
+extra = "-"
+reply_hex = "837709756e646566696e6564"
