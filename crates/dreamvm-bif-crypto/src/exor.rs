@@ -1,4 +1,4 @@
-//! `crypto:exor/2` -- pairwise XOR of two equal-length binaries.
+//! `crypto:exor/2` -- pairwise XOR of two equal-length iodata inputs.
 //!
 //! ## OTP semantics
 //!
@@ -7,12 +7,14 @@
 //! ```
 //!
 //! XOR each byte of `Bin1` with the corresponding byte of `Bin2` and return
-//! the result as a binary of the same length. Accepts any `iodata()` (the OTP
-//! Erlang wrapper flattens via `iolist_to_binary` before calling the NIF).
-//! DREAM receives the data already as a flat binary from the interpreter.
+//! the result as a binary of the same length. Accepts any `iodata()` on both
+//! arguments: the OTP Erlang wrapper flattens via `iolist_to_binary/1` and the
+//! NIF itself inspects iolists with `enif_inspect_iolist_as_binary`
+//! (`lib/crypto/c_src/math.c:do_exor`). DREAM flattens via [`flatten_iodata`]
+//! to match.
 //!
-//! Raises `error:badarg` if either argument is not a binary, or if their
-//! lengths differ.
+//! Raises `error:badarg` if either argument is not valid `iodata()`, or if the
+//! flattened lengths differ.
 //!
 //! Used by WebSocket mask/unmask (RFC 6455 §5.3), custom crypto wrapping, and
 //! any code that needs a cheap XOR over raw bytes.
@@ -25,25 +27,21 @@ use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// `crypto:exor(Bin1, Bin2) -> binary()`
+use crate::hash::flatten_iodata;
+
+/// `crypto:exor(Data1, Data2) -> binary()`
 ///
-/// Pairwise XOR of two equal-length binaries. Returns a binary the same length
-/// as the inputs.
+/// Pairwise XOR of two equal-length `iodata()` inputs. Returns a binary the
+/// same length as the (flattened) inputs.
 ///
-/// Raises `error:badarg` if either argument is not a binary or if their byte
-/// lengths differ.
+/// Raises `error:badarg` if either argument is not valid `iodata()` or if their
+/// flattened byte lengths differ.
 ///
 /// OTP source: `lib/crypto/c_src/math.c:do_exor`
 #[bif(module = "crypto", name = "exor", arity = 2, cost = 5)]
 pub fn bif_exor_2(a: Term, b: Term) -> Result<Term, Exception> {
-    let a_bytes = match &a.0 {
-        Repr::Binary(v) => v.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let b_bytes = match &b.0 {
-        Repr::Binary(v) => v.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    let a_bytes = flatten_iodata(&a)?;
+    let b_bytes = flatten_iodata(&b)?;
 
     if a_bytes.len() != b_bytes.len() {
         return Err(Exception::badarg_no_interner());
@@ -64,6 +62,15 @@ mod tests {
 
     fn binary(s: &[u8]) -> Term {
         Term(Repr::Binary(s.to_vec()))
+    }
+
+    /// Build a proper Erlang list term from a slice of element terms.
+    fn list(elems: &[Term]) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for e in elems.iter().rev() {
+            acc = Term(Repr::Cons(Box::new((e.clone(), acc))));
+        }
+        acc
     }
 
     #[test]
@@ -125,11 +132,48 @@ mod tests {
     }
 
     #[test]
-    fn xor_non_binary_first_arg_returns_badarg() {
-        // crypto:exor(not_a_binary, <<1>>) -> badarg
-        let not_binary = Term::int(42);
-        let err = bif_exor_2_inner(not_binary, binary(&[1]));
-        assert!(err.is_err(), "non-binary arg must raise badarg");
+    fn xor_accepts_iodata_list_of_bytes() {
+        // OTP 29.0.1: crypto:exor([1, 2, 3], [4, 5, 6]) -> <<5, 7, 5>>.
+        // OTP's wrapper flattens iodata before the NIF; DREAM must too.
+        let a = list(&[Term::int(1), Term::int(2), Term::int(3)]);
+        let b = list(&[Term::int(4), Term::int(5), Term::int(6)]);
+        let result = bif_exor_2_inner(a, b).expect("iodata lists must be accepted");
+        match &result.0 {
+            Repr::Binary(out) => assert_eq!(out.as_slice(), &[5u8, 7, 5]),
+            _ => panic!("expected binary"),
+        }
+    }
+
+    #[test]
+    fn xor_accepts_mixed_binary_and_list_iodata() {
+        // OTP 29.0.1: crypto:exor([<<1>>, 2], [<<3>>, 4]) -> <<2, 6>>.
+        // 1^3=2, 2^4=6.
+        let a = list(&[binary(&[1]), Term::int(2)]);
+        let b = list(&[binary(&[3]), Term::int(4)]);
+        let result = bif_exor_2_inner(a, b).expect("nested iodata must be accepted");
+        match &result.0 {
+            Repr::Binary(out) => assert_eq!(out.as_slice(), &[2u8, 6]),
+            _ => panic!("expected binary"),
+        }
+    }
+
+    #[test]
+    fn xor_iodata_length_mismatch_returns_badarg() {
+        // Flattened lengths differ -> badarg, same as the binary path.
+        let a = list(&[Term::int(1), Term::int(2)]);
+        let b = list(&[Term::int(3)]);
+        assert!(
+            bif_exor_2_inner(a, b).is_err(),
+            "flattened length mismatch must raise badarg"
+        );
+    }
+
+    #[test]
+    fn xor_non_iodata_first_arg_returns_badarg() {
+        // crypto:exor(not_iodata, <<1>>) -> badarg (an integer is not iodata).
+        let not_iodata = Term::int(42);
+        let err = bif_exor_2_inner(not_iodata, binary(&[1]));
+        assert!(err.is_err(), "non-iodata arg must raise badarg");
     }
 
     #[test]
