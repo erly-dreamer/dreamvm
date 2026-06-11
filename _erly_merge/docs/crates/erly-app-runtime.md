@@ -247,6 +247,7 @@ single-purpose.
 
 ```text
 pub enum AppRuntimeError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeKey {
         call: &'static str,
@@ -266,7 +267,7 @@ pub enum ErrorKey {
 ```
 
 The live wrapping (`erly-app-runtime-blocking::AppRuntimeClientError`)
-re-surfaces these two variants verbatim and adds four live-only
+re-surfaces these three variants verbatim and adds four live-only
 variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<AppRuntimeError> for AppRuntimeClientError` lets live
 methods `?`-propagate.
