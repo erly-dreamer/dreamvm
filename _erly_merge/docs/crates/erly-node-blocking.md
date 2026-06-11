@@ -1706,10 +1706,11 @@ or not):
   framing on the wire. Negotiable; erly-node-blocking uses it when
   the peer does.
 - `DFLAG_FRAGMENTS` (16#00800000) -- large-message
-  fragmentation. Deferred at v0.1; erly-node-blocking does not
-  emit the payload variants for large messages yet, so we
-  do not advertise the flag. (Open question follow-on:
-  promoting once `erly-erldist` grows fragment encoders.)
+  fragmentation. Advertised in both hidden and visible modes:
+  `mode_dflags` builds on `DFlags::default()`, which now sets
+  `DFlag::Fragments`, and `erly-erldist` carries the outbound
+  fragmentation path. Negotiated with the peer when it offers
+  the flag.
 - `DFLAG_SPAWN` (16#01 bsl 32) -- enables the
   `DOP_SPAWN_REQUEST` family. erly-node-blocking advertises this
   because we handle inbound SPAWN_REQUEST.
