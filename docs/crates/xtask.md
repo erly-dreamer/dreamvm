@@ -1,0 +1,225 @@
+# xtask
+
+Status: ready
+Milestone: v0.1 (check-layers) onward; the oracle / fixture / integrity
+surface grew across v0.2-v0.5.
+Layer: exempt -- dev tooling (per ADR 0001)
+
+## What this crate is
+
+The DREAM workspace maintenance binary. `cargo xtask <subcommand>`
+runs the project's build-time tooling: layer enforcement, oracle
+generation and verification, fixture compilation and provenance,
+BIF-registry integrity checks, the full preflight sweep, worktree
+pruning, and the OTP-compatible install-tree builder. It is the home
+of every check `just gate` and `just preflight` delegate to.
+
+xtask is binary-only: it has no `[lib]` target and no library
+consumers. It is therefore exempt from layer enforcement (ADR 0001
+names it in the excluded set alongside `dreamvm-test-harness`,
+`dreamvm-test-fixtures`, `dreamvm-test-epmd`, `dreamvm-bif-macro`, and
+`dreamvm-acceptance`). The ADR 0005 "scope doc required before
+non-test dependents" trigger does not strictly fire for a crate with
+no dependents, but xtask is the sole layer-excluded crate that was
+missing a scope doc, and it is infrastructure-critical, so this doc
+exists for parity and clarity.
+
+It links the BIF crates as direct dependencies so the registry
+integrity checks (`check-bif-duplicates`, `check-shim-callers`,
+`check-compat-matrix`) can walk the real inventory and the real
+`PROCESS_BIF_REGISTRY`, and it consumes `cargo_metadata` to read the
+workspace dependency graph for layer enforcement.
+
+## Scope
+
+### Subcommands
+
+Layer + integrity gates (wired into `just gate`):
+
+- `check-layers` -- enforce the layered-architecture rule (ADR 0001).
+  Reads the workspace graph via `cargo_metadata`, checks every
+  runtime dependency is at a layer `<=` its dependent (no upward
+  edges), and runs a Kahn topological sort to confirm same-layer
+  edges form a DAG. The authoritative `layer_map` (crate -> layer)
+  and the layer-excluded set live in `main.rs`.
+- `check-bif-duplicates` -- assert each `(module, name, arity)`
+  appears exactly once across the inventory-collected `#[bif]`
+  registrations and `PROCESS_BIF_REGISTRY`; assert every
+  `wants_process = true` BIF (declared with either the `#[bif(...)]`
+  or the namespaced `#[dreamvm_bif_macro::bif(...)]` spelling) is
+  wired into `PROCESS_BIF_REGISTRY`; and flag interp-intercepted MFAs
+  that are also in the BIF table without an `// #[interp_override_ok]`
+  acknowledgement.
+- `check-shim-callers` -- report any direct `bif_*_shim` call outside
+  registry field initialisers, the macro crate, and test files (the
+  correct cross-BIF pattern is `bif_X_inner`).
+- `check-compat-matrix` -- cross-check `docs/beam-compat-matrix.md`
+  against the BIF inventory: missing rows, stale rows, status
+  mismatches.
+- `check-fixture-provenance` -- for every committed `.beam`, assert a
+  provenance entry exists and the `.erl`/`.S` source SHA-256 matches
+  the recorded hash; flag orphan provenance records.
+
+Oracle generation + verification (ADR 0008):
+
+- The `gen-*-oracle` family -- per-crate oracle commands. Most are
+  spot-checkers: they drive `erl -noshell` (or `iex`) against the
+  `mise.toml`-pinned toolchain and confirm the committed oracle still
+  matches the canonical implementation, without rewriting the file.
+  The set: `gen-bif-oracle`, `gen-counters-oracle`,
+  `gen-interp-oracle`, `gen-process-oracle`, `gen-mailbox-oracle`,
+  `gen-gc-oracle`, `gen-lists-oracle`, `gen-maps-oracle`,
+  `gen-persistent-term-oracle`, `gen-code-server-oracle`,
+  `gen-ets-oracle`, `gen-crypto-oracle`, `gen-pg-oracle`,
+  `gen-application-oracle`, `gen-logger-oracle`,
+  `gen-distribution-oracle`, `gen-exception-oracle`, `gen-zlib-oracle`,
+  `gen-jiffy-oracle` (conditionally live; builds jiffy from source,
+  skips gracefully when the build env is absent).
+- `gen-asn1-oracle` -- the one full regenerator: drives OTP's
+  `asn1rt_nif` NIF and rewrites `asn1_ber_oracle.toml` in place. A
+  separate verify-only path (regenerate-in-memory + compare, never
+  write) is what the aggregate sweep uses so it stays read-only.
+- `gen-all-oracles` -- run every oracle command and aggregate
+  pass/fail into one report. Verification-only: it never mutates a
+  committed oracle (the asn1 entry runs in verify mode), so it leaves
+  the worktree clean. Useful for pre-tag verification (Z4) and CI.
+
+Fixture management:
+
+- `gen-fixtures` -- recompile `.beam` fixtures from `.erl` sources
+  under each fixture location's `sources/` via the mise-pinned
+  `erlc`, and rewrite `.provenance.toml`. Provenance covers `.erl`
+  and `.S` (hand-crafted assembly) sources that have a committed
+  `.beam`. The provenance is rewritten when any source hash, the
+  pinned OTP version, or the git commit differs from the recorded
+  values.
+- `verify-fixtures` -- read-only: confirm each recorded `.erl`/`.S`
+  hash still matches its source (no OTP toolchain needed).
+- `verify-otp-fixtures` -- byte-compare each committed `otp/<mod>.beam`
+  against the pinned OTP install's copy (OTP-pin drift check).
+- `refresh-fixture-provenance` -- recompute source hashes and rewrite
+  `.provenance.toml` without recompiling any `.beam` (no OTP needed).
+
+Reporting + lifecycle:
+
+- `bif-gap-sweep` -- enumerate BIF MFAs called by OTP modules on disk
+  that DREAM does not yet implement and are not autoloadable, grouped
+  by called module and sorted by distinct-caller count. A
+  developer-facing report (plain stdout), not a gate.
+- `prune-worktrees` -- remove stale `.claude/worktrees/agent-*`
+  worktrees and their `/tmp/dream-wt-*` build caches. Strategies:
+  `merged` (default; zero unmerged commits), `ttl` (`--ttl-days N`),
+  `both`. The worktree the command runs from is ALWAYS skipped,
+  unconditionally; `--keep-current` is an accepted no-op retained for
+  recipe compatibility. `--dry-run` previews without acting.
+- `install` -- produce the OTP-compatible DREAM install tree under
+  `~/.local/share/dream/<vsn>/` (bin/erl, bin/erlc symlink, bin/epmd
+  shim, erts-<vsn>/bin symlinks, releases/<vsn>/OTP_VERSION). Requires
+  a prior `cargo build --release -p dreamvm-cli`.
+- `preflight` -- the full local CI sweep that `just preflight`
+  delegates to: `fmt --check`, `build`, `clippy -D warnings`,
+  `test`, the JIT `unsafe-jit` clippy + test stages, and the full
+  `just gate` integrity set (check-layers, check-bif-duplicates,
+  check-shim-callers, check-compat-matrix, check-fixture-provenance).
+  Its "all required gates green" claim covers every gate `just gate`
+  treats as mandatory.
+
+## Out of scope
+
+### Out of domain
+
+- **Runtime VM behaviour.** xtask is build-time tooling; it has no
+  BEAM-observable runtime surface. It does not interpret bytecode,
+  schedule processes, or speak distribution. The oracles it generates
+  pin the *consuming* crates' behaviour; xtask itself has nothing for
+  an oracle to assert against.
+- **Compiler reimplementation.** Fixture compilation is delegated
+  entirely to `erlc` (and future `elixirc`/`gleam`) via `mise exec`.
+  The `gen-fixtures` path is a thin shell driver.
+- **Oracle file authorship.** xtask drives the canonical
+  implementation and writes/verifies oracle files; the oracle's
+  *home* is the consuming crate's `tests/oracles/` directory, not
+  this crate.
+
+### Deferred (with engineering reason)
+
+- **Full auto-regeneration for the `gen-bif`/`gen-interp`/
+  `gen-exception` oracles.** These remain spot-checkers that verify a
+  representative subset and direct hand-curation of the remaining
+  entries. Whether the curated-oracle model is an admitted ADR 0008
+  shape (as the jiffy and code-server oracles already are, per
+  `false-positives.md`) or whether these specific oracles should
+  become full regenerators is a stewardship-level question spanning
+  `dreamvm-bif-erlang`, `dreamvm-interp`, and `dreamvm-error`.
+  *Engineering reason:* the contract clarification is cross-crate and
+  belongs in an ADR 0008 amendment, not a unilateral xtask change.
+- **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch
+  has arms for both, but the Elixir path is reserved and the Gleam
+  path is unwired pending v0.6 Gleam coverage. *Engineering reason:*
+  mirrors the `dreamvm-test-fixtures` deferral; lands when a
+  language-specific code path forces a fixture.
+
+## Definition of done
+
+- `check-layers` is wired into `just gate` and `just preflight` and
+  enforces both the upward-edge rule and same-layer DAG acyclicity;
+  every workspace crate is in `layer_map` or the excluded set
+  (verified by a unit test).
+- The four integrity gates (`check-bif-duplicates`,
+  `check-shim-callers`, `check-compat-matrix`,
+  `check-fixture-provenance`) are wired into `just gate` AND
+  `just preflight`, so a green preflight implies a green gate set.
+- The oracle commands drive the pinned OTP toolchain; `gen-all-oracles`
+  is verification-only and leaves the worktree clean.
+- `gen-fixtures` records `.erl` and `.S` provenance and refreshes it
+  on any source / OTP-version / git-commit change.
+- `prune-worktrees` never deletes the worktree it runs from.
+- The load-bearing pure logic (layer-map coverage, upward-violation
+  detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
+  the wants_process dual-spelling scan, fixture provenance triggers,
+  worktree-protection predicate) carries focused unit tests.
+
+## Test strategy
+
+- **Crate-internal unit tests.** xtask's pure logic is tested with
+  constructed inputs: the layer-map coverage check and upward-edge
+  detection (planted graphs), the same-layer DAG check (live
+  `cargo metadata`), the BIF-attribute parsers (synthetic source
+  snippets covering both `#[bif(...)]` and
+  `#[dreamvm_bif_macro::bif(...)]` spellings), the provenance
+  drift-trigger and hash helpers, the worktree-porcelain parser, the
+  argument parser, and the current-worktree protection predicate.
+- **No differential oracle for xtask itself.** Per ADR 0008's
+  "Optional" category, xtask has no independently-BEAM-observable
+  behaviour; the oracle discipline applies to the crates it generates
+  oracles for, not to the generator.
+- **Live-tool paths are exercised through use.** The OTP-driving
+  paths (oracle generation, fixture compilation) are validated by
+  running the real `gen-*` / `gen-fixtures` commands against the
+  pinned toolchain; they are not mocked.
+
+## Runtime stance
+
+Sans-io build-time tool. xtask spawns subprocesses (`cargo`, `git`,
+`mise exec -- erlc`/`erl`, `du`) via `std::process::Command` and does
+blocking filesystem I/O, but it has no async runtime: no `tokio`, no
+`async-std`. It runs to completion and exits. Per ADR 0002 the sans-io
+discipline is about the runtime tier; xtask has no runtime tier and is
+never part of any shipped crate's compiled output.
+
+## Dependencies
+
+- `cargo_metadata` -- read the workspace dependency graph for
+  `check-layers`.
+- `dreamvm-bif-erlang` and the per-crate BIF registries
+  (`dreamvm-bif-lists`, `-maps`, `-crypto`, `-asn1`, `-inet`, `-ssl`,
+  `-file`, `dreamvm-persistent-term`) -- linked so the registry
+  integrity checks and `bif-gap-sweep` walk the real BIF surface.
+- `erly-beam-format` -- parse OTP `.beam` ImpT/ExpT chunks in
+  `bif-gap-sweep`.
+- `sha2` / `digest` -- source-file hashing for fixture provenance.
+- `toml` -- read/write `.provenance.toml`.
+- `tempfile` -- scratch dirs for the mismatched-module compile path
+  and provenance tests.
+- The pinned OTP toolchain (via `mise`) is a runtime prerequisite for
+  the oracle and `gen-fixtures` commands, not a Cargo dependency.
