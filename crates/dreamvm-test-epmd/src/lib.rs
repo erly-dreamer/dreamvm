@@ -91,12 +91,29 @@ impl EpmdGuard {
     /// Callers picking the port via `free_port` should prefer
     /// `start_on_free_port` -- this raw form is racy across concurrent tests
     /// that ALL share an ephemeral-port allocator. See `EPMD_BIND_GATE`.
+    ///
+    /// `epmd` runs in the FOREGROUND (no `-daemon`) so the spawned Child is
+    /// the real epmd process -- not a short-lived parent of a double-forked
+    /// daemon. This means `child.kill()` actually kills it, and on Linux the
+    /// pre-exec `PR_SET_PDEATHSIG(SIGTERM)` ensures epmd dies the moment its
+    /// parent test process exits, even on a panic / SIGKILL / OOM that skips
+    /// the `Drop` impl. Together these eliminate the orphaned-epmd swarm that
+    /// the daemonised variant left behind across runs.
     pub fn start(port: u16) -> Option<Self> {
+        // `epmd` runs in the FOREGROUND (no `-daemon`). With `-daemon`,
+        // epmd double-forks and reparents to init=1; the spawned `Child` is
+        // only the short-lived parent of the real daemon, so `child.kill()`
+        // is a no-op and orphan epmds accumulate every time `Drop` is
+        // skipped (test panic, SIGKILL, OOM, etc.). Foreground mode makes
+        // `Child` the real epmd, so `Drop` kills the right PID, and a
+        // SIGKILL'd test parent at least leaves a single re-parented epmd
+        // we can find via `ps`.
         let child = otp_command("epmd")
-            .arg("-daemon")
             .arg("-relaxed_command_check")
             .arg("-port")
             .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .ok()?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
