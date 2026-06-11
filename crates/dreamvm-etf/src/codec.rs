@@ -131,6 +131,63 @@ const TAG_LOCAL_EXT: u8 = 121;
 /// deeply-nested inputs.  Skipped terms follow the same width rules as the
 /// `erly_etf` decoder.
 pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
+    // Lookup-only visitor: reject the payload the moment an atom name is not
+    // already present in the node table (OTP `erts_atom_get`).
+    walk_atoms(payload, &mut |name: String| {
+        if atom_table.by_name(&name).is_none() {
+            Err(EtfError::SafeAtomRejected { name })
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Intern every atom carried by a non-safe ETF payload into `atom_table`.
+///
+/// This is the node-table half of a NON-safe `binary_to_term` decode.  OTP's
+/// `dec_atom` calls `erts_atom_put` for each decoded atom when the safe flag is
+/// clear, so a novel atom decoded under `binary_to_term/1` (or
+/// `binary_to_term(Bin, [])`) becomes a permanent member of the node atom
+/// table -- and a later `binary_to_term(Bin, [safe])` of the same atom then
+/// succeeds.  DREAM's decoder rebuilds atoms from their canonical
+/// `erly_symbols::Atom` identity (the global table), but never populates the
+/// per-node `AtomTable`; this walk closes that gap so the safe/non-safe
+/// ordering matches C BEAM.
+///
+/// The byte-walk mirrors [`prescan_atoms_safe`] exactly (same tag coverage,
+/// same nested-container navigation), but interns each decoded name instead of
+/// checking membership.  A truncated or unscannable payload is surfaced as a
+/// decode error; the caller (which is about to run the full decode anyway)
+/// treats that as `badarg`, matching OTP rejecting the same bytes.
+///
+/// OTP source: `erts/emulator/beam/external.c` `dec_atom` `dec_atom_common`
+/// arm -- `erts_atom_put(ep, len, char_enc, 0)` when `ERTS_DIST_EXT_BTT_SAFE`
+/// is not set (`external.c` ~3055-3067).
+pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
+    // Put visitor: intern each decoded atom name into the node table. A cap
+    // overflow (255-char names, table-cap exceeded) surfaces as a decode error
+    // so the BIF reports badarg, mirroring OTP's `is_non_value` -> error path.
+    walk_atoms(payload, &mut |name: String| {
+        atom_table
+            .intern(&name)
+            .map(|_| ())
+            .map_err(|_| EtfError::Decode(erly_etf::DecodeError::Truncated))
+    })
+}
+
+/// Shared single-pass byte-walk over a raw ETF payload that visits every atom
+/// name introduced by the term.  `on_atom` is invoked once per decoded atom
+/// (in tuples, lists, maps, references, pids/ports, and `NEW_FUN_EXT`
+/// module/free-var positions); container navigation is identical across the
+/// safe-prescan and node-intern callers so it lives here once.
+///
+/// The walk uses a stack-based work queue rather than recursion, so it is safe
+/// for deeply-nested inputs.  Skipped terms follow the same width rules as the
+/// `erly_etf` decoder.
+fn walk_atoms(
+    payload: &[u8],
+    on_atom: &mut dyn FnMut(String) -> Result<(), EtfError>,
+) -> Result<(), EtfError> {
     // Work queue: indices into `payload` that need to be decoded.
     // We push the child-term offsets of containers as we encounter them.
     let mut stack: Vec<usize> = vec![0];
@@ -143,25 +200,19 @@ pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), 
         let rest = pos + 1;
 
         match tag {
-            // Atom tags: verify the name is already in the atom table.
+            // Atom tags: hand the decoded name to the visitor.
             TAG_ATOM_EXT => {
                 // 2-byte big-endian length + Latin-1 bytes.
                 let len = read_u16(payload, rest)? as usize;
                 let name_bytes = read_bytes(payload, rest + 2, len)?;
-                let name = latin1_to_utf8(name_bytes);
-                if atom_table.by_name(&name).is_none() {
-                    return Err(EtfError::SafeAtomRejected { name });
-                }
+                on_atom(latin1_to_utf8(name_bytes))?;
                 // No children to push.
             }
             TAG_SMALL_ATOM_EXT => {
                 // 1-byte length + Latin-1 bytes.
                 let len = read_u8(payload, rest)? as usize;
                 let name_bytes = read_bytes(payload, rest + 1, len)?;
-                let name = latin1_to_utf8(name_bytes);
-                if atom_table.by_name(&name).is_none() {
-                    return Err(EtfError::SafeAtomRejected { name });
-                }
+                on_atom(latin1_to_utf8(name_bytes))?;
             }
             TAG_ATOM_UTF8_EXT => {
                 // 2-byte big-endian length + UTF-8 bytes.
@@ -169,9 +220,7 @@ pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), 
                 let name_bytes = read_bytes(payload, rest + 2, len)?;
                 let name = String::from_utf8(name_bytes.to_vec())
                     .map_err(|_| EtfError::Decode(erly_etf::DecodeError::Truncated))?;
-                if atom_table.by_name(&name).is_none() {
-                    return Err(EtfError::SafeAtomRejected { name });
-                }
+                on_atom(name)?;
             }
             TAG_SMALL_ATOM_UTF8_EXT => {
                 // 1-byte length + UTF-8 bytes.
@@ -179,9 +228,7 @@ pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), 
                 let name_bytes = read_bytes(payload, rest + 1, len)?;
                 let name = String::from_utf8(name_bytes.to_vec())
                     .map_err(|_| EtfError::Decode(erly_etf::DecodeError::Truncated))?;
-                if atom_table.by_name(&name).is_none() {
-                    return Err(EtfError::SafeAtomRejected { name });
-                }
+                on_atom(name)?;
             }
 
             // Container types: push child-term offsets onto the stack.
@@ -1046,6 +1093,79 @@ mod tests {
             result.is_ok(),
             "safe must accept pre-interned atom, got: {result:?}"
         );
+    }
+
+    /// A non-safe decode interns decoded atoms into the node table, so a
+    /// subsequent `[safe]` decode of the same novel atom then succeeds.
+    ///
+    /// This is the safe/non-safe ordering OTP guarantees: `dec_atom` calls
+    /// `erts_atom_put` when the safe flag is clear, making the atom a permanent
+    /// member of the node table; the next `[safe]` decode's `erts_atom_get`
+    /// finds it.
+    ///
+    /// OTP source: `external.c` `dec_atom` `dec_atom_common` -- `erts_atom_put`
+    /// vs `erts_atom_get` branch (~3055-3067).
+    #[test]
+    fn intern_atoms_populates_node_table_for_safe_followup() {
+        let at = make_atom_table();
+        let term = atom("novel_via_intern_xyzzy");
+        let bytes = term_to_binary(&term).unwrap();
+        let payload = &bytes[1..]; // strip the 131 version byte
+
+        // Pre-condition: the atom is NOT in the node table, so a [safe] decode
+        // rejects it (this is the bug the fix closes -- without interning, the
+        // safe decode below would ALWAYS reject).
+        assert!(
+            at.by_name("novel_via_intern_xyzzy").is_none(),
+            "precondition: atom must be absent before the non-safe decode"
+        );
+        assert!(
+            matches!(
+                binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default()),
+                Err(EtfError::SafeAtomRejected { .. })
+            ),
+            "precondition: [safe] must reject the atom before it is interned"
+        );
+
+        // Non-safe interning step (what the BIF runs before its decode).
+        intern_atoms(payload, &at).unwrap();
+
+        // Now the atom is resolvable in the node table...
+        assert!(
+            at.by_name("novel_via_intern_xyzzy").is_some(),
+            "intern_atoms must populate the node table (OTP erts_atom_put)"
+        );
+        // ...and a [safe] decode of the same bytes now succeeds.
+        assert!(
+            binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default()).is_ok(),
+            "after non-safe interning, a [safe] decode of the same atom must succeed"
+        );
+    }
+
+    /// `intern_atoms` reaches atoms nested in containers (tuples, lists, maps),
+    /// matching the prescan's coverage -- no atom tag is missed.
+    #[test]
+    fn intern_atoms_reaches_nested_atoms() {
+        let at = make_atom_table();
+        // #{key_atom => [val_atom, {tup_atom}]}
+        let term = Term::map_from_pairs(vec![(
+            atom("key_atom"),
+            Term(Repr::Cons(Box::new((
+                atom("val_atom"),
+                Term(Repr::Cons(Box::new((
+                    Term(Repr::Tuple(vec![atom("tup_atom")])),
+                    Term(Repr::Nil),
+                )))),
+            )))),
+        )]);
+        let bytes = term_to_binary(&term).unwrap();
+        intern_atoms(&bytes[1..], &at).unwrap();
+        for name in ["key_atom", "val_atom", "tup_atom"] {
+            assert!(
+                at.by_name(name).is_some(),
+                "nested atom {name} must be interned by intern_atoms"
+            );
+        }
     }
 
     /// safe=false (plain decode) does not consult the atom table and always
