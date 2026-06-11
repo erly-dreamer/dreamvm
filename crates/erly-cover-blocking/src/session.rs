@@ -186,9 +186,9 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         "erlang:function_exported/3",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erlang:function_exported/3",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erlang:function_exported/3",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -705,9 +705,9 @@ fn update_anchor_actions<A: Adapter>(
         "erly_companion:update_anchor/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:update_anchor/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:update_anchor/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {

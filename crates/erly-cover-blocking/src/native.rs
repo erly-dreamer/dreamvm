@@ -108,6 +108,15 @@ pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
     if is_badrpc_undef(&reply) {
         return Err(CoverClientError::CoverageSupportUndef);
     }
+    // A non-undef `{badrpc, Reason}` (e.g. `{badrpc, nodedown}` or a non-undef
+    // EXIT) is a remote crash / nodedown, not a capability signal. Preserve the
+    // reason term via the top-level BadRpc variant rather than flattening it.
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverClientError::BadRpc {
+            call: "code:coverage_support/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
@@ -290,10 +299,12 @@ pub fn parse_get_coverage(
             if is_exit_badarg(&elems[1]) {
                 return Err(CoverClientError::NotCovered { module });
             }
-            // {badrpc, <something-else>} -- not a not-covered signal.
-            return Err(CoverClientError::UnexpectedReply {
-                context: "code:get_coverage/2",
-                term: shape,
+            // {badrpc, <something-else>} -- not a not-covered signal. Preserve
+            // the reason term via the top-level BadRpc variant rather than
+            // flattening it into UnexpectedReply.
+            return Err(CoverClientError::BadRpc {
+                call: "code:get_coverage/2",
+                reason: Box::new(elems[1].clone()),
             });
         }
 
@@ -674,18 +685,22 @@ mod tests {
     }
 
     #[test]
-    fn coverage_support_other_badrpc_is_unexpected() {
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("badrpc")),
-            Term::Tuple(vec![
-                Term::Atom(Atom::known("EXIT")),
-                Term::Atom(Atom::known("badarg")),
-            ]),
+    fn coverage_support_other_badrpc_lifts_to_bad_rpc() {
+        // A non-undef badrpc (remote crash / nodedown) is not a capability
+        // signal: it surfaces as the top-level BadRpc variant with the reason
+        // term preserved, not flattened into UnexpectedReply.
+        let inner = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("badarg")),
         ]);
-        assert!(matches!(
-            parse_coverage_support(reply),
-            Err(CoverClientError::UnexpectedReply { .. })
-        ));
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
+        match parse_coverage_support(reply) {
+            Err(CoverClientError::BadRpc { call, reason }) => {
+                assert_eq!(call, "code:coverage_support/0");
+                assert_eq!(reason.as_ref(), &inner, "reason term not preserved");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
     }
 
     #[test]
@@ -746,8 +761,10 @@ mod tests {
     }
 
     #[test]
-    fn get_coverage_badrpc_other_is_unexpected_reply() {
-        // {badrpc, nodedown} -- NOT a not-covered signal; should stay UnexpectedReply.
+    fn get_coverage_badrpc_other_lifts_to_bad_rpc() {
+        // {badrpc, nodedown} -- NOT a not-covered signal. A non-special badrpc
+        // envelope surfaces as the top-level BadRpc variant with the reason
+        // term (`nodedown`) preserved, not flattened into UnexpectedReply.
         let reply = Term::Tuple(vec![
             Term::Atom(Atom::known("badrpc")),
             Term::Atom(Atom::known("nodedown")),
@@ -758,15 +775,21 @@ mod tests {
             path_used: CoverPath::Native,
             at: std::time::SystemTime::now(),
         };
-        assert!(matches!(
-            parse_get_coverage(
-                CoverageMode::Function,
-                Atom::known("mymod"),
-                reply,
-                &mut snap
-            ),
-            Err(CoverClientError::UnexpectedReply { .. })
-        ));
+        match parse_get_coverage(
+            CoverageMode::Function,
+            Atom::known("mymod"),
+            reply,
+            &mut snap,
+        ) {
+            Err(CoverClientError::BadRpc { call, reason }) => {
+                assert_eq!(call, "code:get_coverage/2");
+                assert!(
+                    matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "nodedown"),
+                    "reason term not preserved: {reason:?}"
+                );
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
     }
 
     #[test]

@@ -376,11 +376,22 @@ pub enum CoverClientError {
     /// `AnchorPolicy::RequireAnchor` selected but the companion
     /// library is not on the peer's code path.
     AnchorRequired { reason: &'static str },
-    /// Adapter-level transport failure.
-    Adapter(String),
+    /// Adapter-level transport failure. The typed source is boxed
+    /// and preserved so consumers can downcast or walk the chain.
+    Adapter { source: Box<dyn Error + Send + Sync + 'static> },
+    /// Registered action count for an anchor `cleanup_anchor` RPC
+    /// overflows `i32`, the wire width the companion expects.
+    ActionCountOverflow(erly_anchor::ActionCountOverflow),
     /// The underlying connection did not negotiate `DFLAG_SPAWN`
     /// (erpc methods require it).
     SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated),
+    /// The remote node wrapped the reply in a `{badrpc, Reason}`
+    /// envelope that does not map to a special cover outcome. The
+    /// full reason term is preserved (top-level BadRpc convention).
+    /// Special cover badrpc shapes (`coverage_support/0` undef,
+    /// `get_coverage/2` badarg, `elixir_erl` undef) keep their
+    /// dedicated variants.
+    BadRpc { call: &'static str, reason: Box<Term> },
     /// Reply term did not match any expected shape for the
     /// driven BIF or cover RPC.
     UnexpectedReply {
@@ -388,8 +399,9 @@ pub enum CoverClientError {
         term: erly_etf::TermDescription,
     },
     /// Per-peer cluster-session error surfaced from the fan-out
-    /// layer. Carries a human-readable description.
-    Cluster(String),
+    /// layer. The typed source is boxed so consumers can downcast
+    /// or walk the source chain.
+    Cluster { source: Box<dyn Error + Send + Sync + 'static> },
     /// Form-patch path: module already instrumented by another
     /// cover-server session on the peer. Honour multi-tenancy.
     AlreadyCovered { module: Atom },
@@ -400,9 +412,9 @@ pub enum CoverClientError {
     /// when `CoverPath::FormPatch` (or `Auto` -> `FormPatch`)
     /// is selected in chunk A.
     FormPatchDeferred { reason: &'static str },
-    /// Registered action count for an anchor `cleanup_anchor` RPC
-    /// overflows `i32`, the wire width the companion expects.
-    ActionCountOverflow(erly_anchor::ActionCountOverflow),
+    /// `code:coverage_support/0` is not exported on the peer
+    /// (pre-OTP 27). Surfaced via `{badrpc, {'EXIT', {undef, _}}}`.
+    CoverageSupportUndef,
 }
 ```
 

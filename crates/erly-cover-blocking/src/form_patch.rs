@@ -635,9 +635,9 @@ pub(crate) fn rpc_get_object_code<A: erly_erldist::Adapter>(
     })?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "code:get_object_code/1",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "code:get_object_code/1",
+            reason: Box::new(reason.clone()),
         });
     }
     // Expected: {Module, Binary, Filename} (3-tuple), or the atom `error`.
@@ -691,9 +691,9 @@ pub(crate) fn rpc_cover_instrument<A: erly_erldist::Adapter>(
         "erly_companion:cover_instrument/3",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_instrument/3",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:cover_instrument/3",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -749,9 +749,9 @@ pub(crate) fn rpc_cover_read<A: erly_erldist::Adapter>(
         "erly_companion:cover_read/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_read/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:cover_read/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -860,9 +860,9 @@ pub(crate) fn rpc_cover_uncover<A: erly_erldist::Adapter>(
         "erly_companion:cover_uncover/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_uncover/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:cover_uncover/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -900,9 +900,9 @@ pub(crate) fn rpc_check_not_instrumented<A: erly_erldist::Adapter>(
     })?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "persistent_term:get/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "persistent_term:get/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -954,8 +954,8 @@ pub(crate) fn rpc_elixir_debug_info<A: erly_erldist::Adapter>(
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
     // Handle {badrpc, Reason} before pattern-matching the success shape.
     // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
-    // (elixir_erl not loaded); all other badrpc shapes surface as
-    // UnexpectedReply so the envelope is not silently discarded.
+    // (elixir_erl not loaded); all other badrpc shapes surface as the
+    // top-level BadRpc variant so the reason term is preserved.
     if let Some(reason) = is_badrpc(&reply) {
         let is_undef = matches!(reason, Term::Tuple(exit_elems)
             if exit_elems.len() == 2
@@ -969,9 +969,9 @@ pub(crate) fn rpc_elixir_debug_info<A: erly_erldist::Adapter>(
                 reason: "elixir_erl backend not available on peer (not an Elixir node?)".to_owned(),
             })
         } else {
-            Err(CoverClientError::UnexpectedReply {
-                context: "elixir_erl:debug_info/4",
-                term: erly_etf::describe_term(reason),
+            Err(CoverClientError::BadRpc {
+                call: "elixir_erl:debug_info/4",
+                reason: Box::new(reason.clone()),
             })
         };
     }

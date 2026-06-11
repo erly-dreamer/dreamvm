@@ -488,9 +488,9 @@ fn update_anchor_actions_peer<A: Adapter>(
         "erly_companion:update_anchor/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:update_anchor/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:update_anchor/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -600,9 +600,9 @@ fn cleanup_anchor<A: Adapter>(
         "erly_companion:cleanup_anchor/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cleanup_anchor/2",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erly_companion:cleanup_anchor/2",
+            reason: Box::new(reason.clone()),
         });
     }
     match &reply {
@@ -632,9 +632,9 @@ fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
 
 fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erlang:loaded/0",
-            term: erly_etf::describe_term(reason),
+        return Err(CoverClientError::BadRpc {
+            call: "erlang:loaded/0",
+            reason: Box::new(reason.clone()),
         });
     }
     let items = match &reply {
