@@ -45,6 +45,7 @@ use std::env;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Repr, Term};
+use erly_file::FileTimeFormat;
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
 use crate::handles;
@@ -176,7 +177,10 @@ fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, E
     let Ok(path) = extract_path(filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    match fs_ops::read_file_info(&path) {
+    // Request raw POSIX seconds from the host; the BEAM-surface encoding
+    // (calendar tuple vs integer, per the caller's `{time, _}` option) is
+    // rendered by `ok_file_info` / `file_time` in reply.rs.
+    match fs_ops::read_file_info(&path, FileTimeFormat::Posix) {
         Ok(info) => Ok(ok_file_info(info, time)),
         Err(p) => Ok(error_posix(p)),
     }
@@ -611,7 +615,8 @@ fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, E
     let Ok(path) = extract_path(filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    match fs_ops::read_link_info(&path) {
+    // Raw POSIX seconds from the host; see `read_file_info_with_time`.
+    match fs_ops::read_link_info(&path, FileTimeFormat::Posix) {
         Ok(info) => Ok(ok_file_info(info, time)),
         Err(p) => Ok(error_posix(p)),
     }

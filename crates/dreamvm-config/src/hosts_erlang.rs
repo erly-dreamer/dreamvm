@@ -107,7 +107,6 @@ fn term_kind_name(t: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) | Term::NewFun(_) => "fun",
         Term::NativeRecord(_) => "record",
-        Term::AtomCacheRef(_) => "atom-cache-ref",
     }
 }
 

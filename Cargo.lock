@@ -2036,6 +2036,7 @@ version = "0.0.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
 ]
 
@@ -2120,6 +2121,7 @@ dependencies = [
  "erly-file",
  "erly-node-substrate",
  "erly-symbols",
+ "libc",
  "thiserror",
 ]
 
@@ -2212,7 +2214,6 @@ dependencies = [
  "erly-rpc-tokio",
  "erly-symbols",
  "thiserror",
- "tokio",
 ]
 
 [[package]]

@@ -28,8 +28,8 @@
 //! closures) map to `Repr::Fun`, and `Repr::Fun` encodes back to the matching
 //! shape (a local closure needs its `new_uniq` MD5 and `creator` pid to encode).
 //!
-//! Shapes with no DREAM analogue (`BitBinary`, `AtomCacheRef`, `NativeRecord`)
-//! surface as [`EtfError::UnsupportedTermShape`].
+//! Shapes with no DREAM analogue (`BitBinary`, `NativeRecord`) surface as
+//! [`EtfError::UnsupportedTermShape`].
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{
@@ -250,10 +250,6 @@ fn etf_to_dream_with(
                 creator: Some(DreamPid::new(f.pid.clone())),
             }))
         }
-
-        EtfTerm::AtomCacheRef(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "AtomCacheRef should be resolved by the dist codec before conversion",
-        }),
 
         // NativeRecord is an erly-side extension carrying the Rust-side typed
         // payload that survives a Native<->Native ETF roundtrip without going

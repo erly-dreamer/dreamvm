@@ -249,15 +249,15 @@ fn access_atom(a: Access) -> Term {
 fn file_time(t: FileTime, format: TimeFormat) -> Term {
     let seconds = match t {
         FileTime::Posix { seconds } => seconds,
-        // erly's `fs_ops::read_file_info` only ever produces `FileTime::Posix`
-        // (confirmed at `crates/erly-file-host-core/src/fs_ops.rs`: every
-        // `FileTime` it constructs goes through `FileTime::Posix { seconds }`
-        // -- the calendar-tuple conversion is the BIF boundary's job).
-        // A Calendar variant here would mean the erly contract drifted; fail
-        // fast per the resilience discipline rather than silently substitute.
+        // DREAM's BIF bodies request `FileTimeFormat::Posix` from erly's
+        // `fs_ops::read_file_info` / `read_link_info`, so the host returns
+        // raw seconds and the calendar-tuple conversion stays the BIF
+        // boundary's job. A Calendar variant here would mean a call site
+        // requested a different format; fail fast per the resilience
+        // discipline rather than silently substitute.
         FileTime::Calendar { .. } => unreachable!(
-            "erly_file_host_core::fs_ops::read_file_info contract: \
-             only FileTime::Posix is produced at the NIF-boundary shape"
+            "dreamvm-bif-file requests FileTimeFormat::Posix from the host; \
+             only FileTime::Posix should reach the reply encoder"
         ),
     };
     match format {

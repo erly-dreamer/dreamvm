@@ -2534,7 +2534,7 @@ const MAX_EXIT_REASON_SIZE_BYTES: usize = 4096;
 ///   sum of their children, depth capped by recursion.
 /// - Pid / Port / Ref: 8 bytes each (identity reference, not full wire bytes).
 /// - Export: 3 atom name bytes (module + function + 1 for arity).
-/// - Nil / AtomCacheRef: 1 byte.
+/// - Nil: 1 byte.
 ///
 /// Returns as soon as either limit is exceeded so the walk is O(min(n, cap)).
 fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
@@ -2543,7 +2543,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
     fn walk(t: &T, depth: usize) -> (usize, usize) {
         let self_depth = depth + 1;
         match t {
-            T::Nil | T::AtomCacheRef(_) => (self_depth, 1),
+            T::Nil => (self_depth, 1),
             T::SmallInteger(_) => (self_depth, 1),
             T::Integer(_) => (self_depth, 4),
             T::BigInt(b) => (self_depth, b.digits.len().max(1)),

@@ -213,10 +213,10 @@ round-trip are wired and tested.
   and prefixes/decodes the 131 version byte; the byte-level tag emission is
   erly's.
 - Shapes DREAM cannot represent as a term -- `UnsupportedTermShape`:
-  `BitBinary` (partial-byte, no byte-aligned analogue), `AtomCacheRef` (resolved
-  by the dist codec before conversion), `NativeRecord` (an erly Native<->Native
-  extension DREAM does not consume), the internal sentinels `NonValue` /
-  `MatchContext` (never serialisable), and `Resource` (OTP: not distributable).
+  `BitBinary` (partial-byte, no byte-aligned analogue), `NativeRecord` (an
+  erly Native<->Native extension DREAM does not consume), the internal
+  sentinels `NonValue` / `MatchContext` (never serialisable), and `Resource`
+  (OTP: not distributable).
 
 ### Deferred (BEAM-compat residuals needing cross-crate coordination)
 
