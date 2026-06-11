@@ -441,7 +441,11 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
         Type::Atom { specific } => match &term.0 {
             Repr::Atom(a) => match specific {
                 None => true,
-                Some(idx) => a.index() == *idx,
+                // A specific-index guard only matches a TABLED atom whose
+                // index equals `idx`. Untabled atoms (generation == UNTABLED_GEN)
+                // pack index=0 as a sentinel; they must not match any specific
+                // index, just as `classify` maps them to `Atom { specific: None }`.
+                Some(idx) => a.generation() != UNTABLED_GEN && a.index() == *idx,
             },
             _ => false,
         },
@@ -476,7 +480,7 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Term;
+    use dreamvm_term::{AtomIndex, Term, UNTABLED_GEN};
 
     // -- classify --
 
@@ -541,6 +545,45 @@ mod tests {
     #[test]
     fn classify_nonvalue_is_none_type() {
         assert_eq!(classify(&Term::NON_VALUE), Type::None);
+    }
+
+    // -- satisfies: untabled-atom slot-0 collision --
+
+    /// An untabled atom (`Term::atom()`) packs `index=0, generation=UNTABLED_GEN`.
+    /// `satisfies` must NOT match it against `Type::Atom { specific: Some(0) }`,
+    /// because slot 0 belongs to the first interned atom, which is a different
+    /// atom entirely. This is the same hazard `classify` already guards against
+    /// at lib.rs:186-196.
+    #[test]
+    fn satisfies_untabled_atom_does_not_match_specific_index_zero() {
+        let untabled = Term::atom("bar".parse().expect("valid atom"));
+        // Confirm it really is untabled: index=0, generation=UNTABLED_GEN.
+        if let dreamvm_term::Repr::Atom(ref ai) = untabled.0 {
+            assert_eq!(ai.generation(), UNTABLED_GEN);
+            assert_eq!(ai.index(), 0);
+        } else {
+            panic!("expected Repr::Atom");
+        }
+        // Must NOT satisfy a specific-index guard for slot 0.
+        assert!(
+            !satisfies(&untabled, &Type::Atom { specific: Some(0) }),
+            "untabled atom must not satisfy Atom{{specific:Some(0)}}"
+        );
+    }
+
+    /// A genuinely tabled atom at slot 0 (generation != UNTABLED_GEN)
+    /// must satisfy `Type::Atom { specific: Some(0) }`.
+    #[test]
+    fn satisfies_tabled_atom_at_slot_zero_matches_specific_zero() {
+        let tabled_0 = Term::from(AtomIndex::pack(
+            "ok".parse().expect("valid atom"),
+            0,
+            0, // generation 0 -- a real table slot
+        ));
+        assert!(
+            satisfies(&tabled_0, &Type::Atom { specific: Some(0) }),
+            "tabled atom at index 0 must satisfy Atom{{specific:Some(0)}}"
+        );
     }
 
     // -- meet --
