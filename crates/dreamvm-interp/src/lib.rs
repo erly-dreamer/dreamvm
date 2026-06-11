@@ -16935,6 +16935,92 @@ mod tests {
         assert_eq!(result, Term::from(1i64));
     }
 
+    // IsInteger: a bignum is an integer. The guard delegated to an
+    // Int-only match before the 2026-06-11 fix and silently failed
+    // is_integer/1 guards for BigInt terms.
+    #[test]
+    fn is_integer_passes_for_bignum() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let big = Term(Repr::BigInt(
+            "99999999999999999999999999"
+                .parse::<num_bigint::BigInt>()
+                .unwrap(),
+        ));
+
+        let module = minimal_module(vec![
+            Instruction::IsInteger {
+                fail: Label(1),
+                src: Operand::Literal(big),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(1i64),
+            "is_integer guard must pass for a bignum"
+        );
+    }
+
+    // IsMap: a >MAP_SMALL_MAP_LIMIT map (Repr::HamtMap) is a map. The
+    // guard matched Repr::Map only before the 2026-06-11 fix, which made
+    // io_ansi's 100+-key capability map fail is_map/1 and crashed
+    // user_drv's prompt redraw with {badmap, Map} under a real pty.
+    #[test]
+    fn is_map_passes_for_hamt_map() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        // 64 integer keys forces the HamtMap representation.
+        let pairs: Vec<(Term, Term)> = (0..64i64)
+            .map(|i| (Term::from(i), Term::from(i * 10)))
+            .collect();
+        let big_map = Term::map_from_pairs(pairs);
+        assert!(
+            matches!(big_map.0, Repr::HamtMap(_)),
+            "64 entries must build a HamtMap, got {:?}",
+            std::mem::discriminant(&big_map.0)
+        );
+
+        let module = minimal_module(vec![
+            Instruction::IsMap {
+                fail: Label(1),
+                src: Operand::Literal(big_map),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(1i64),
+            "is_map guard must pass for a HamtMap"
+        );
+    }
+
     // IsInteger: fail
     #[test]
     fn is_integer_fails_for_atom() {

@@ -145,7 +145,10 @@ pub(crate) fn is_integer<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Int(_)))
+    // Term::is_integer is the single source of truth (Int | BigInt). An
+    // inlined Int-only match silently failed `is_integer/1` guards for
+    // bignums.
+    branch_on(process, module, fail, v.is_integer())
 }
 
 /// is_atom {fail, src}
@@ -216,7 +219,11 @@ pub(crate) fn is_map<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Map(_)))
+    // Term::is_map is the single source of truth (Map | HamtMap). An
+    // inlined Map-only match made every >MAP_SMALL_MAP_LIMIT map fail
+    // `is_map/1` guards -- io_ansi's capability map (>32 keys) crashed
+    // user_drv's prompt redraw with {badmap, Map} through exactly this.
+    branch_on(process, module, fail, v.is_map())
 }
 
 /// is_tuple {fail, src}.
