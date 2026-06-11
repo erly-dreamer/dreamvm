@@ -225,6 +225,12 @@ pub enum AtomicLoadOutcome {
     /// appears on the success path.
     Loaded { outcomes: Vec<(Atom, LoadOutcome)> },
 
+    /// Aborted: at least one module appears more than once in the
+    /// input list. `erlang:finish_loading/1`'s `seen`-flag pre-pass
+    /// rejects the whole batch with `{error, [{M, duplicated}]}`;
+    /// snapshot unchanged.
+    Duplicated { modules: BTreeSet<Atom> },
+
     /// Aborted: at least one module has both version slots occupied,
     /// so loading a new version would require auto-purge. The entire
     /// batch was rejected; snapshot unchanged. Modules that could not
