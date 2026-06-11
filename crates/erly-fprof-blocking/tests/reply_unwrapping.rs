@@ -302,6 +302,36 @@ fn expect_ok_ok_reply_still_succeeds_after_badrpc_guard() {
     assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
 
+/// During `sample`, an `Ok({badrpc, nodedown})` reply to the
+/// `timer:sleep/1` leg means the remote sleep never ran -- the
+/// measurement window is invalid. It must surface as `BadRpc`,
+/// not be treated as a successful window. trace_start succeeds,
+/// the sleep reply is `{badrpc, nodedown}`.
+#[test]
+fn sample_sleep_badrpc_surfaces_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let replies = vec![
+        atom_term("ok"), // trace_start
+        badrpc,          // timer:sleep -> badrpc
+        atom_term("ok"), // trace_stop (best-effort cleanup)
+    ];
+    let (mut live, _sent) = build_live(replies);
+    let err = live
+        .sample(
+            "test.trace",
+            &FprofProcs::CallerSpawned,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "timer:sleep/1");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc from sleep leg, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // BadRpc detection -- probe path
 // ---------------------------------------------------------------------------

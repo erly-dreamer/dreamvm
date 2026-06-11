@@ -383,10 +383,27 @@ impl<A: Adapter> FprofClient<A> {
         // Step 3: stop -- always attempted so tracing is cleared.
         let stop_result = self.0.run_rpc(encode_trace_stop_call());
 
-        // If sleep failed, stop failure is secondary. Return the first error.
-        if let Err(e) = sleep_result {
+        // If sleep failed at the transport, stop failure is secondary.
+        // Return the first error.
+        let sleep_reply = match sleep_result {
+            Err(e) => {
+                let _ = stop_result; // stop was attempted; ignore its outcome
+                return Err(e);
+            }
+            Ok(reply) => reply,
+        };
+        // A successful round-trip can still carry a `{badrpc, Reason}`
+        // envelope: rpc:call/4 wraps a remote crash (node going down
+        // mid-window, system_limit) this way. Without this check an
+        // `Ok({badrpc, _})` sleep failure would be treated as a valid
+        // measurement window. stop has already been attempted above, so
+        // tracing is cleared; surface the badrpc rather than proceeding.
+        if let Some(reason) = is_badrpc(&sleep_reply) {
             let _ = stop_result; // stop was attempted; ignore its outcome
-            return Err(e);
+            return Err(FprofClientError::BadRpc {
+                call: "timer:sleep/1",
+                reason: Box::new(reason.clone()),
+            });
         }
         // Sleep succeeded; surface stop errors.
         match stop_result {
