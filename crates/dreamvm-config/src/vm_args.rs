@@ -762,6 +762,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_mode_flag_accepts_minimal() {
+        // OTP's kernel.erl consumes `-mode minimal` for a minimal supervision
+        // tree; it is a valid boot flag, not a BadBootMode.
+        let args = parse("-mode minimal\n");
+        assert!(validate_mode_flag(&args).is_ok());
+    }
+
+    #[test]
+    fn minimal_projects_to_cli_overrides() {
+        let args = parse("-mode minimal\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.boot_mode, Some(BootMode::Minimal));
+    }
+
+    #[test]
     fn validate_mode_flag_absent_is_ok() {
         let args = parse("-name n@h\n");
         assert!(validate_mode_flag(&args).is_ok());

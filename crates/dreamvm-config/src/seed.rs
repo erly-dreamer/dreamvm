@@ -317,11 +317,13 @@ fn put_env(
 fn ensure_ac_tab(ets: &mut EtsRegistry, atoms: &AtomTable, controller_pid: &ErlPid) -> Term {
     let name_term = atom_term(atoms, "ac_tab");
     if ets.get_by_name("ac_tab").is_none() {
-        // Create with the OTP shape: public named set.
+        // Create with the OTP shape: `[set, public, named_table,
+        // {read_concurrency, true}]` (OTP application_controller.erl:544).
         let opts = TableOptions {
             table_type: TableType::Set,
             access: AccessMode::Public,
             named_table: true,
+            read_concurrency: true,
             ..TableOptions::default()
         };
         ets.new_table(name_term.clone(), opts, controller_pid.clone())

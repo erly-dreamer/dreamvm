@@ -527,7 +527,8 @@ pub struct ClusterConfig {
     pub seed_nodes: Vec<String>,
 }
 
-/// The `-mode interactive | embedded` boot mode from OTP's `erl` launcher.
+/// The `-mode interactive | embedded | minimal` boot mode from OTP's `erl`
+/// launcher.
 ///
 /// Controls how the VM resolves cross-module calls for modules that are not
 /// yet loaded.
@@ -540,9 +541,16 @@ pub struct ClusterConfig {
 /// | `embedded`    | No on-demand loading. All modules must be preloaded by   |
 /// |               | the `.boot` script. Referencing an unloaded module raises |
 /// |               | `undef` immediately rather than triggering a disk search. |
+/// | `minimal`     | OTP's minimal kernel supervision tree (no distribution,  |
+/// |               | no `user_drv`). *Not* a code-loading mode -- code loading |
+/// |               | stays on-demand like `interactive`. Accepted so a release |
+/// |               | `vm.args` with `-mode minimal` boots instead of being    |
+/// |               | rejected; the supervision-tree shaping is a kernel-boot   |
+/// |               | concern outside this crate.                               |
 ///
 /// OTP reference: `code.erl` boot-mode check; `code_server.erl::do_get_object_code`
-/// for the on-demand load gate.
+/// for the on-demand load gate; `lib/kernel/src/kernel.erl` consumes
+/// `-mode minimal` via `init:get_argument(mode)` for the supervision tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BootMode {
     /// `-mode interactive` -- on-demand code loading (the OTP default).
@@ -551,18 +559,30 @@ pub enum BootMode {
     /// `-mode embedded` -- no on-demand loading; all modules must be
     /// preloaded by the boot script.
     Embedded,
+    /// `-mode minimal` -- OTP's minimal kernel supervision tree (no
+    /// distribution, no `user_drv`). Consumed by `kernel.erl` via the
+    /// `init:get_argument(mode)` -> `["minimal"]` branch; it is *not* a
+    /// code-loading mode, so code loading stays on-demand exactly like
+    /// `Interactive`. Accepted here so a release `vm.args` carrying
+    /// `-mode minimal` boots instead of being rejected with `BadBootMode`;
+    /// the supervision-tree shaping itself is a kernel-boot concern outside
+    /// this crate.
+    Minimal,
 }
 
 impl BootMode {
     /// Parse a `-mode` string as it appears on the command line or in `vm.args`.
     /// Returns `None` for an unrecognised value.
     ///
-    /// OTP accepts only `interactive` and `embedded` (plus the undocumented
-    /// `minimal` alias for `embedded`). DREAM follows the documented set.
+    /// OTP recognises `interactive`, `embedded`, and `minimal`. `minimal`
+    /// selects a minimal kernel supervision tree in `kernel.erl`, not a
+    /// code-loading strategy; DREAM accepts all three so a release `vm.args`
+    /// that OTP starts does not fail with `BadBootMode`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "interactive" => Some(Self::Interactive),
             "embedded" => Some(Self::Embedded),
+            "minimal" => Some(Self::Minimal),
             _ => None,
         }
     }
@@ -572,6 +592,7 @@ impl BootMode {
         match self {
             Self::Interactive => "interactive",
             Self::Embedded => "embedded",
+            Self::Minimal => "minimal",
         }
     }
 }
@@ -3040,13 +3061,16 @@ mod tests {
     fn boot_mode_parse_all_variants() {
         assert_eq!(BootMode::parse("interactive"), Some(BootMode::Interactive));
         assert_eq!(BootMode::parse("embedded"), Some(BootMode::Embedded));
+        // OTP's kernel.erl still recognises `-mode minimal`; DREAM must accept
+        // it rather than reject a release vm.args that OTP starts.
+        assert_eq!(BootMode::parse("minimal"), Some(BootMode::Minimal));
         assert_eq!(BootMode::parse("unknown"), None);
         assert_eq!(BootMode::parse(""), None);
     }
 
     #[test]
     fn boot_mode_as_str_round_trips() {
-        for mode in [BootMode::Interactive, BootMode::Embedded] {
+        for mode in [BootMode::Interactive, BootMode::Embedded, BootMode::Minimal] {
             assert_eq!(BootMode::parse(mode.as_str()), Some(mode));
         }
     }

@@ -75,6 +75,16 @@ pub enum VmArgsIncludeError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// A `-args_file` directive appeared with no path argument. OTP's launcher
+    /// treats this as a usage error and aborts startup
+    /// (`erlexec.c`'s `get_file_args` calls `usage("-args_file")` when no
+    /// argument follows the flag); DREAM mirrors that by refusing to boot
+    /// rather than silently dropping the directive.
+    #[error("-args_file in {path} has no path argument")]
+    MissingArgsFilePath {
+        /// The file that contained the pathless `-args_file` directive.
+        path: PathBuf,
+    },
 }
 
 /// Load a `vm.args` file from disk, recursively expanding any
@@ -132,7 +142,7 @@ fn load_recursive(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<VmArgs, Vm
     })?;
 
     let parent_dir = path.parent().unwrap_or(Path::new("."));
-    let flags = expand_flags(raw.flags, parent_dir, seen)?;
+    let flags = expand_flags(raw.flags, path, parent_dir, seen)?;
 
     // Cycle-set management: pop this path so sibling includes (the same file
     // referenced from two positions in a parent) do not trigger a false
@@ -145,8 +155,12 @@ fn load_recursive(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<VmArgs, Vm
 }
 
 /// Walk `flags`, expanding any `-args_file <path>` directives in-place.
+///
+/// `source_path` is the file the flags were read from, used only to give a
+/// pathless `-args_file` directive a precise error location.
 fn expand_flags(
     flags: Vec<VmFlag>,
+    source_path: &Path,
     parent_dir: &Path,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<Vec<VmFlag>, VmArgsIncludeError> {
@@ -155,13 +169,16 @@ fn expand_flags(
     for flag in flags {
         if flag.name == "-args_file" {
             // The directive takes exactly one argument: the path to include.
-            // If none is present, we silently skip the directive (OTP would
-            // call `usage("-args_file")` which prints a usage message and
-            // exits; DREAM skips it rather than aborting -- the missing-path
-            // case is arguably a caller bug, and IncludeNotFound covers
-            // the case where the path was provided but the file is absent).
+            // A pathless `-args_file` is a usage error: OTP's erlexec.c calls
+            // `usage("-args_file")` and aborts startup rather than continuing
+            // with the rest of the config. DREAM mirrors that loud failure so
+            // a malformed release vm.args does not boot with part of its
+            // config silently dropped. (`IncludeNotFound` still covers the
+            // case where a path was given but the file is absent.)
             let Some(include_str) = flag.args.first() else {
-                continue;
+                return Err(VmArgsIncludeError::MissingArgsFilePath {
+                    path: source_path.to_owned(),
+                });
             };
 
             let include_path = resolve_include_path(parent_dir, include_str);
@@ -330,13 +347,17 @@ mod tests {
     }
 
     #[test]
-    fn args_file_without_path_argument_is_skipped() {
-        // A bare -args_file with no argument: skipped gracefully, not a crash.
+    fn args_file_without_path_argument_is_a_usage_error() {
+        // A bare -args_file with no argument is a usage error in OTP
+        // (erlexec.c calls usage("-args_file") and aborts). DREAM must fail
+        // loud rather than silently dropping the directive and booting with
+        // part of the config missing.
         let dir = tempfile::tempdir().unwrap();
         write_temp(&dir, "vm.args", b"-args_file\n-noshell\n");
-        let args = load_vm_args(&dir.path().join("vm.args")).unwrap();
-        // The -args_file with no path is skipped; -noshell remains.
-        assert_eq!(args.flags.len(), 1);
-        assert_eq!(args.flags[0].name, "-noshell");
+        let err = load_vm_args(&dir.path().join("vm.args")).unwrap_err();
+        assert!(
+            matches!(err, VmArgsIncludeError::MissingArgsFilePath { .. }),
+            "pathless -args_file must be a usage error, got: {err}"
+        );
     }
 }
