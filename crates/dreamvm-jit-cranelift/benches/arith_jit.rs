@@ -103,6 +103,20 @@ fn bench_arith_add_jit(c: &mut Criterion) {
         &bif_table,
     );
 
+    // Guard: the timed loop must measure the JIT path, not interpreter
+    // fallback. `arith:add/2` is a Tier 1 leaf and MUST have compiled during
+    // warm-up; if a regression marks it interpreter-only the bench would
+    // silently time the interpreter under the `arith_add_jit` label, so fail
+    // loudly instead.
+    assert!(
+        cache.get_compiled(&module.name, &add_atom, 2).is_some(),
+        "arith:add/2 must be JIT-compiled before timing the JIT bench"
+    );
+    assert!(
+        !cache.is_interpreter_only(&module.name, &add_atom, 2),
+        "arith:add/2 must not have fallen back to interpreter-only"
+    );
+
     c.bench_function("arith_add_jit", |b| {
         b.iter(|| {
             let result = run_or_interpret(

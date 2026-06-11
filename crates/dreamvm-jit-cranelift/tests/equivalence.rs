@@ -79,12 +79,28 @@ fn assert_jit_matches_interp(
         &mut cache,
         &mut compiler,
         module,
-        func,
+        func.clone(),
         arity,
         args,
         bif_table,
     )
     .expect("run_or_interpret must produce a result");
+
+    // The equivalence suite only exercises X-register opcodes that are all
+    // supported at Tier 1, so the function MUST have compiled. Asserting this
+    // keeps the differential check load-bearing: without it, a regression that
+    // stops a supposedly-supported opcode from compiling would silently fall
+    // back to the interpreter and the test would degrade to interp-vs-interp,
+    // passing while the JIT codegen was broken.
+    assert!(
+        cache.get_compiled(&module.name, &func, arity).is_some(),
+        "function must be JIT-compiled (not interpreter-only): the equivalence \
+         check is only meaningful when the JIT side actually compiled"
+    );
+    assert!(
+        !cache.is_interpreter_only(&module.name, &func, arity),
+        "function must not be marked interpreter-only"
+    );
 
     assert_eq!(
         jit, interp,
