@@ -73,6 +73,18 @@ fn dispatch_by_tag(
             let _ = call(table, "put", 2, &[atom("oracle_put_key"), int(42)]);
             call(table, m, a, &[atom("oracle_put_key"), int(99)])
         }
+        "put_new_absent" => {
+            let _ = call(table, "erase", 1, &[atom("oracle_put_new_key")]);
+            call(table, m, a, &[atom("oracle_put_new_key"), int(42)])
+        }
+        "put_new_same" => {
+            let _ = call(table, "put", 2, &[atom("oracle_put_new_same"), int(42)]);
+            call(table, m, a, &[atom("oracle_put_new_same"), int(42)])
+        }
+        "put_new_diff" => {
+            let _ = call(table, "put", 2, &[atom("oracle_put_new_diff"), int(42)]);
+            call(table, m, a, &[atom("oracle_put_new_diff"), int(99)])
+        }
         "get1_present" => {
             let _ = call(table, "put", 2, &[atom("oracle_get_key"), int(42)]);
             call(table, m, a, &[atom("oracle_get_key")])
@@ -358,16 +370,18 @@ fn bif_table_has_all_persistent_term_mfas() {
 // persistent_term:put_new/2  (OTP 28.4+)
 // ---------------------------------------------------------------------------
 //
-// OTP contract:
-//   persistent_term:put_new(Key, Value) -> true | false
-//   Returns true if Key was absent (inserted); false if Key already exists.
-//   Never raises.
+// OTP contract (erts/preloaded/src/persistent_term.erl:255-268,
+// erts/emulator/beam/erl_bif_persistent.c:319-322,726-734):
+//   persistent_term:put_new(Key, Value) -> ok
+//   - Key absent:               store, return `ok`.
+//   - Key present, same value:  no-op, return `ok` (compared via EQ / =:=).
+//   - Key present, diff value:  raise `badarg`.
 
 #[test]
-fn put_new_absent_key_returns_true() {
+fn put_new_absent_key_returns_ok() {
     let t = Arc::new(PersistentTermTable::new());
     let r = call(&t, "put_new", 2, &[atom("pn_key"), int(42)]).unwrap();
-    assert_eq!(expect_term(r), atom("true"));
+    assert_eq!(expect_term(r), atom("ok"));
 }
 
 #[test]
@@ -379,21 +393,41 @@ fn put_new_stored_value_is_readable() {
 }
 
 #[test]
-fn put_new_existing_key_returns_false() {
+fn put_new_existing_key_same_value_returns_ok() {
+    let t = Arc::new(PersistentTermTable::new());
+    // Establish the key first via put/2.
+    call(&t, "put", 2, &[atom("pn_same"), int(1)]).unwrap();
+    // Re-asserting the *same* value is a no-op that returns `ok` (OTP EQ branch).
+    let r = call(&t, "put_new", 2, &[atom("pn_same"), int(1)]).unwrap();
+    assert_eq!(expect_term(r), atom("ok"));
+}
+
+#[test]
+fn put_new_existing_key_different_value_raises_badarg() {
     let t = Arc::new(PersistentTermTable::new());
     // Establish the key first via put/2.
     call(&t, "put", 2, &[atom("pn_exist"), int(1)]).unwrap();
-    // put_new must return false -- does not overwrite.
-    let r = call(&t, "put_new", 2, &[atom("pn_exist"), int(2)]).unwrap();
-    assert_eq!(expect_term(r), atom("false"));
+    // put_new with a *different* value must raise error:badarg -- never a bool.
+    let err = call(&t, "put_new", 2, &[atom("pn_exist"), int(2)]).unwrap_err();
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "put_new/2 collision must raise error class, got {err:?}"
+    );
+    assert_eq!(
+        err.value,
+        atom("badarg"),
+        "put_new/2 collision reason must be bare `badarg`, got {:?}",
+        err.value
+    );
 }
 
 #[test]
 fn put_new_does_not_overwrite_existing_value() {
     let t = Arc::new(PersistentTermTable::new());
     call(&t, "put", 2, &[atom("pn_ow"), int(7)]).unwrap();
-    call(&t, "put_new", 2, &[atom("pn_ow"), int(99)]).unwrap();
-    // Value must still be 7.
+    // Collision raises; the stored value must be untouched.
+    let _ = call(&t, "put_new", 2, &[atom("pn_ow"), int(99)]);
     let r = call(&t, "get", 1, &[atom("pn_ow")]).unwrap();
     assert_eq!(expect_term(r), int(7));
 }

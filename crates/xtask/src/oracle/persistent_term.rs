@@ -21,6 +21,8 @@
 //! - `persistent_term:get/1` raises `badarg` on a missing key.
 //! - `persistent_term:erase/1` removes a key and returns `true`.
 //! - `persistent_term:info/0` returns a map with a `count` key.
+//! - `persistent_term:put_new/2` returns `ok` on insert and `badarg` on a
+//!   colliding key with a different value (OTP 28.4+).
 
 use std::process::Command;
 
@@ -96,12 +98,33 @@ pub fn gen_persistent_term_oracle() -> Result<(), String> {
         &otp_version,
     )?;
 
+    // Spot-check 5: put_new/2 returns ok on insert and raises badarg on a
+    // colliding key with a different value (OTP 28.4+).
+    //
+    // OTP source: erl_bif_persistent.c `persistent_term_put_new_2` dispatches
+    // `put_common(..., am_true)` (lines 319-322); the EQ branch returns
+    // `am_ok`, the different-value branch raises BADARG (lines 726-734).
+    // OTP spec: erts/preloaded/src/persistent_term.erl line 265
+    // (`put_new(Key, Value) -> ok`, fails with `badarg` on an existing key).
+    let spot5_expr = "ok = persistent_term:put_new(put_new_check_key, 1), \
+                      ok = persistent_term:put_new(put_new_check_key, 1), \
+                      try persistent_term:put_new(put_new_check_key, 2) \
+                      catch error:badarg -> io:format(\"ok~n\"), halt(0) end, \
+                      io:format(\"no_badarg~n\"), halt(1).";
+    run_spot_check(
+        "spot-check 5 (put_new/2 ok on insert, badarg on different-value collision)",
+        spot5_expr,
+        "ok",
+        &otp_version,
+    )?;
+
     eprintln!(
         "gen-persistent-term-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - persistent_term:put(K, V) = ok\n\
          - persistent_term:get(K) = V  (stored value)\n\
          - persistent_term:erase(K) = true  (present key)\n\
-         - persistent_term:info() has count >= 0"
+         - persistent_term:info() has count >= 0\n\
+         - persistent_term:put_new(K, V) = ok, then badarg on a different value"
     );
     eprintln!("gen-persistent-term-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

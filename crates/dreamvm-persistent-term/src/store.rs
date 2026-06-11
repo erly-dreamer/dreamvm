@@ -5,6 +5,22 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::Term;
 
+/// Outcome of [`PersistentTermTable::put_new`], mirroring OTP's `put_common`
+/// when called with `am_true` (`erl_bif_persistent.c:726-734`).
+///
+/// OTP compares an existing value against the new one with `EQ` (`=:=`); the
+/// `PartialEq` impl on [`Term`] is exactly that exact-equality, so the
+/// same-vs-different decision is made by `==` here.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PutNewOutcome {
+    /// Key was absent and the value was stored.
+    Inserted,
+    /// Key already held a value `=:=` the new one; nothing changed.
+    AlreadyPresentSame,
+    /// Key already held a *different* value; OTP raises `badarg`.
+    AlreadyPresentDifferent,
+}
+
 /// Per-VM persistent-term store.
 ///
 /// Each `Scheduler` owns one `PersistentTermTable` via `Arc`. All
@@ -37,17 +53,33 @@ impl PersistentTermTable {
         self.write().insert(key, value)
     }
 
-    /// Atomically insert `key -> value` only if `key` is absent. Returns
-    /// `true` on success, `false` if the key already exists. Mirrors OTP
-    /// 28.4's `persistent_term:put_new/2` semantics.
-    pub fn put_new(&self, key: Term, value: Term) -> bool {
+    /// Atomically insert `key -> value` only if `key` is absent, mirroring
+    /// OTP 28.4's `persistent_term:put_new/2` (`erl_bif_persistent.c:319-322`
+    /// dispatching `put_common(..., am_true)`).
+    ///
+    /// - Key absent: store and return [`PutNewOutcome::Inserted`].
+    /// - Key present with a value `=:=` `value`: no-op, return
+    ///   [`PutNewOutcome::AlreadyPresentSame`] (OTP's `EQ` branch returns `ok`).
+    /// - Key present with a different value: leave the store untouched and
+    ///   return [`PutNewOutcome::AlreadyPresentDifferent`] (OTP raises `badarg`).
+    ///
+    /// The read + compare + write happen under one write lock, so the
+    /// insert-if-absent decision is race-free vs concurrent `put/2`/`erase/1`.
+    pub fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
         use std::collections::hash_map::Entry;
         let mut guard = self.write();
-        if let Entry::Vacant(e) = guard.entry(key) {
-            e.insert(value);
-            true
-        } else {
-            false
+        match guard.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(value);
+                PutNewOutcome::Inserted
+            }
+            Entry::Occupied(e) => {
+                if *e.get() == value {
+                    PutNewOutcome::AlreadyPresentSame
+                } else {
+                    PutNewOutcome::AlreadyPresentDifferent
+                }
+            }
         }
     }
 

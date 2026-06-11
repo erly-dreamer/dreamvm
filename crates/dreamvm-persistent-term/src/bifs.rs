@@ -6,7 +6,16 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::helpers::{atom_term, badarg};
-use crate::store::PersistentTermTable;
+use crate::store::{PersistentTermTable, PutNewOutcome};
+
+/// The interned `ok` atom term, shared by `put/2` and `put_new/2`.
+fn ok_atom() -> Term {
+    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    Term::atom(
+        OK.get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
+            .clone(),
+    )
+}
 
 pub fn persistent_term_put_inner(
     key: Term,
@@ -14,11 +23,7 @@ pub fn persistent_term_put_inner(
     table: &PersistentTermTable,
 ) -> Result<Term, Exception> {
     table.put(key, value);
-    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    Ok(Term::atom(
-        OK.get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
-            .clone(),
-    ))
+    Ok(ok_atom())
 }
 
 pub fn persistent_term_get_1_inner(
@@ -79,27 +84,23 @@ pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<Term, 
 
 /// `persistent_term:put_new/2` (OTP 28.4+) -- atomic insert-if-absent.
 ///
-/// Returns `true` on success (key was absent, stored), `false` if the key
-/// already exists. Race-free vs concurrent `put/2`/`erase/1` because the
-/// read + write happen under the same write lock.
+/// Matches OTP's `put_common(..., am_true)`
+/// (`erl_bif_persistent.c:319-322,726-734`):
+/// - Key absent: store and return `ok`.
+/// - Key present with the same value (`=:=`): no-op, return `ok`.
+/// - Key present with a different value: raise `badarg`.
+///
+/// Race-free vs concurrent `put/2`/`erase/1`: the read + compare + write
+/// happen under one write lock inside `PersistentTermTable::put_new`.
 pub fn persistent_term_put_new_2_inner(
     key: Term,
     value: Term,
     table: &PersistentTermTable,
 ) -> Result<Term, Exception> {
-    let inserted = table.put_new(key, value);
-    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let atom = if inserted {
-        TRUE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
-            .clone()
-    } else {
-        FALSE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("atom"))
-            .clone()
-    };
-    Ok(Term::atom(atom))
+    match table.put_new(key, value) {
+        PutNewOutcome::Inserted | PutNewOutcome::AlreadyPresentSame => Ok(ok_atom()),
+        PutNewOutcome::AlreadyPresentDifferent => Err(badarg()),
+    }
 }
 
 pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
