@@ -1,19 +1,23 @@
-//! `dreamvm-types`: erly-types adapter for JIT type-guarded entries.
+//! `dreamvm-types`: flat `Copy` `Type` lattice for DREAM JIT type guards.
 //!
 //! ## What this crate is
 //!
-//! Bridges `dreamvm-term`'s runtime `Repr` variants to the static type
-//! information consumed by `dreamvm-jit-cranelift` (v0.4 C1). Provides
-//! the [`Type`] enumeration and the lattice operations that let the JIT
-//! emit specialised code paths for known-typed values without runtime
-//! dispatch overhead.
+//! A flat, `Copy` type lattice bridging `dreamvm-term`'s runtime `Repr`
+//! variants to the static type information consumed by `dreamvm-jit-cranelift`
+//! (v0.4 C1). Exports four operations:
+//!
+//! - [`classify`] -- maps a runtime `Term` to its most precise [`Type`].
+//! - [`meet`] -- type intersection (narrows to the more specific).
+//! - [`join`] -- type union (widens to the smallest covering type).
+//! - [`satisfies`] -- membership test: does a `Term` inhabit a `Type`?
 //!
 //! The type lattice is flat and `Copy`-friendly by design: a JIT guard
 //! table stores [`Type`] entries directly and compares them without an
 //! arena. This is the key difference from erly-types' BDD-based lattice
 //! (which uses an arena index): erly-types is right for a full
 //! set-theoretic type inference pass; this crate is right for per-call
-//! JIT specialisation guards.
+//! JIT specialisation guards. The crate does NOT depend on erly-types at
+//! runtime.
 //!
 //! ## Lattice summary
 //!
@@ -753,5 +757,138 @@ mod tests {
         let cons = Term(Repr::Cons(Box::new((head, tail))));
         assert!(satisfies(&cons, &Type::List));
         assert!(!satisfies(&Term::from(42i64), &Type::List));
+    }
+
+    // -- classify/satisfies invariant: satisfies(t, classify(t)) for every Repr arm --
+    //
+    // For each arm of `classify` (including previously-untested arms: atom,
+    // ref, fun, port, resource, pid, HamtMap, MatchContext), assert that
+    // `satisfies(&term, &classify(&term))` holds. This documents the
+    // classify/satisfies contract and catches any divergence between the two
+    // functions. Constructed inputs are correct here: this is a DREAM-internal
+    // lattice invariant, not BEAM-observable behaviour.
+
+    #[test]
+    fn classify_satisfies_invariant_all_arms() {
+        use dreamvm_term::match_context::BinaryMatchContext;
+        use dreamvm_term::resource::{ErasedResource, ResourceRef};
+        use dreamvm_term::{FunClosure, FunKind, Pid, Port, Ref};
+        use num_bigint::BigInt;
+        use std::any::Any;
+        use std::sync::Arc;
+
+        // --- term constructors ---
+
+        let int_term = Term::from(7i64);
+        let bigint_term = Term::bigint(BigInt::parse_bytes(b"99999999999999999999", 10).unwrap());
+        let float_term = Term::from(1.5_f64);
+
+        // Untabled atom: classify -> Atom { specific: None }.
+        let atom_term = Term::atom("ok".parse().expect("valid atom"));
+
+        // Ref
+        let ref_inner =
+            erly_symbols::Ref::new("nonode@nohost".parse().expect("valid atom"), 0, &[1, 2, 3])
+                .expect("valid ref");
+        let ref_term = Term::from(Ref::new(ref_inner));
+
+        // Fun (arity 2)
+        let atom_idx_for_fun = AtomIndex::pack("mod".parse().expect("valid atom"), 1, 0);
+        let fun_term = Term::fun(FunClosure {
+            module: atom_idx_for_fun.clone(),
+            function: atom_idx_for_fun,
+            arity: 2,
+            fun_label: 0,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+
+        // Port
+        let port_inner =
+            erly_symbols::Port::new("nonode@nohost".parse().expect("valid atom"), 1, 0);
+        let port_term = Term::from(Port::new(port_inner));
+
+        // Resource
+        struct DummyRes;
+        impl ErasedResource for DummyRes {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let resource_term =
+            Term::resource(ResourceRef::from_erased(Arc::new(DummyRes), "DummyRes"));
+
+        // Pid
+        let pid_inner =
+            erly_symbols::Pid::new("nonode@nohost".parse().expect("valid atom"), 0, 0, 0);
+        let pid_term = Term::from(Pid::new(pid_inner));
+
+        // Tuple
+        let tuple_term = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+
+        // Map (small, <= 32 entries -> Repr::Map)
+        let map_term = Term::map_from_pairs(vec![(Term::from(1i64), Term::from(2i64))]);
+
+        // HamtMap (> 32 entries -> Repr::HamtMap)
+        let large_pairs: Vec<(Term, Term)> = (0i64..=33)
+            .map(|i| (Term::from(i), Term::from(i * 2)))
+            .collect();
+        let hamt_term = Term::map_from_pairs(large_pairs);
+
+        // Nil
+        let nil_term = Term(Repr::Nil);
+
+        // Cons
+        let cons_term = Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil)))));
+
+        // Binary
+        let binary_term = Term(Repr::Binary(vec![0xDE, 0xAD]));
+
+        // NonValue -> Type::None; satisfies(_, None) is always false,
+        // which IS correct: no real term inhabits Type::None.
+        // Verify classify returns None and satisfies returns false.
+        assert_eq!(classify(&Term::NON_VALUE), Type::None);
+        assert!(!satisfies(&Term::NON_VALUE, &Type::None));
+
+        // MatchContext -> Type::None (internal interpreter value, not a BEAM term).
+        let mc_term = Term::match_context(BinaryMatchContext::from_bytes(Arc::from(
+            [0xCAu8, 0xFE].as_slice(),
+        )));
+        assert_eq!(classify(&mc_term), Type::None);
+        assert!(!satisfies(&mc_term, &Type::None));
+
+        // For all concrete terms, satisfies(t, classify(t)) must hold.
+        let concrete: &[(&str, &Term)] = &[
+            ("Int", &int_term),
+            ("BigInt", &bigint_term),
+            ("Float", &float_term),
+            ("Atom(untabled)", &atom_term),
+            ("Ref", &ref_term),
+            ("Fun", &fun_term),
+            ("Port", &port_term),
+            ("Resource", &resource_term),
+            ("Pid", &pid_term),
+            ("Tuple", &tuple_term),
+            ("Map", &map_term),
+            ("HamtMap", &hamt_term),
+            ("Nil", &nil_term),
+            ("Cons", &cons_term),
+            ("Binary", &binary_term),
+        ];
+        for (label, term) in concrete {
+            let ty = classify(term);
+            assert!(
+                satisfies(term, &ty),
+                "satisfies(t, classify(t)) failed for {label}: classify = {ty:?}"
+            );
+        }
     }
 }
