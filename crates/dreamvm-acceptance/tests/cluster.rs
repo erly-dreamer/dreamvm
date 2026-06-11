@@ -20,8 +20,11 @@
 //! - **Cluster formation (over TLS dist).** Three daemons boot, each configured
 //!   with `[dist]` mutual-TLS material (the banner shows `+tls`), bind a
 //!   TLS-dist listener, and register with EPMD. `formation` asserts EPMD lists
-//!   all three nodes (the `nodes/0`-visible set) and the three processes are
-//!   alive: three live, EPMD-registered, `-proto_dist inet_tls` dist nodes.
+//!   all three nodes -- the EPMD *registration* set (`erl_epmd:names/0`: who
+//!   registered a name+port with `epmd`), NOT the live `nodes/0` dist-connection
+//!   set -- and the three processes are alive: three live, EPMD-registered,
+//!   `-proto_dist inet_tls` dist nodes. The `nodes/0`-mesh assertion is carried
+//!   by the in-process `tls_mesh` oracle.
 //! - **Crash handling.** `kill -9` one daemon; assert the dead node drops out
 //!   of EPMD and its dist port stops accepting TCP, while the surviving two
 //!   stay alive, EPMD-registered, and accepting. This is C4's nodedown
@@ -50,19 +53,18 @@
 //! TCP-connectable -- proof the Phoenix.Endpoint.Supervisor tree drove
 //! the Bandit listener child end to end.
 //!
-//! ## What is pending (G1b -- blocked on the crypto-BIF expansion)
+//! ## G1b -- live-endpoint assertions (CLOSED, GREEN)
 //!
 //! LiveView mount over HTTPS, cross-node PubSub broadcast, cross-node Presence
-//! diff, and rolling hot reload with no dropped session all require the Phoenix
-//! app to serve over **TLS**. DREAM's `dreamvm-bif-crypto` ships hash + HMAC +
-//! CSPRNG only; the OTP `ssl` application's start_link transitively needs
-//! `crypto:supports/0` + `crypto:supports/1` + AES-GCM / ChaCha20 / ECDH /
-//! ECDSA / HKDF + X.509 / `public_key` -- substantial substrate work routed
-//! to backlog. Until that lands, the daemon binds plain HTTP (proven by G1a
-//! above); HTTPS goes online in Phase 6.2. The `g1b_*` tests below stay
-//! `#[ignore]`d with that reason; the harness HTTPS seam
+//! diff, and rolling hot reload with no dropped session all PASS against the
+//! 3-daemon cluster. They are active `#[test]` items below (no `#[ignore]`
+//! attribute), gated only by `#![cfg(acceptance)]` and self-skipping green when
+//! the release binary / provisioned ebins / `epmd` are unavailable. The path to
+//! green ran through the multi-phase substrate program (file I/O, OTP C-BIF
+//! gap-fill, Elixir/logger/Phoenix boot, HTTPS endpoint bind, and the Phase 6.3
+//! request-handling layer) -- all closed. The harness HTTPS seam
 //! (`tls_client::https_connect`) and the provisioning recipe
-//! (`just acceptance-fixtures`) remain ready.
+//! (`just acceptance-fixtures`) carried through to green.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -535,11 +537,13 @@ fn g1b_single_daemon_get_returns_liveview_html() {
 }
 
 // ---------------------------------------------------------------------------
-// G1b: pending live-endpoint assertions.
+// G1b: live-endpoint assertions (CLOSED, GREEN -- active #[test], not ignored).
 // ---------------------------------------------------------------------------
 //
-// These are `#[ignore]`d with a reason, NOT faked. Phases 1-6.2 closed since
-// the original block-note was written:
+// The four assertions below PASS against the 3-daemon cluster. They are active
+// `#[test]` items (no `#[ignore]` attribute), gated only by the `acceptance`
+// cfg and self-skipping green when prerequisites are absent. The multi-phase
+// substrate program that got here is all closed:
 //   - Phase 1: file:* / prim_file:* via the erly-file-host seam.
 //   - Phases 2-4: OTP C-BIF gap-fill (lists/maps/binary/erlang/ets/unicode/...).
 //   - Phase 5: `phase5_phoenix_boot.rs` boots
@@ -551,10 +555,9 @@ fn g1b_single_daemon_get_returns_liveview_html() {
 //     `g1a_endpoint_listens_on_each_node` proves the TLS handshake completes
 //     against each daemon. `crypto:supports/{0,1}` + `ssl:sockname/1` shimmed;
 //     `ssl:listen/2` nested-block_on + `tls_listener_accept` deadlock fixed.
-//
-// What G1b needs NEXT is the request/response layer ABOVE the TLS stream: HTTP
-// routing, Plug pipeline, WebSocket upgrade to /live, plus pg-backed PubSub
-// delivery for the cross-node assertions. The TLS handshake is in hand.
+//   - Phase 6.3: the request/response layer ABOVE the TLS stream -- HTTP
+//     routing, Plug pipeline, WebSocket upgrade to /live, the LiveView channel
+//     mount, plus pg-backed PubSub delivery for the cross-node assertions.
 
 /// G1b: LiveView mounts over HTTPS.
 ///
@@ -566,19 +569,14 @@ fn g1b_single_daemon_get_returns_liveview_html() {
 ///   `phx_reply` with `status: "ok"` -- the on-the-wire proof of a successful
 ///   `Phoenix.LiveView.Channel.mount/3`.
 ///
-/// Phase 6.3 iters 1-7 closed the GET / leg end to end **in process** at
-/// `crates/dreamvm/tests/phase6_3_liveview_mount.rs` (returns 200 OK with
-/// the rendered `<div id="counter">0</div>` markup). The 3-daemon cluster
-/// path here still returns 0 bytes because the LiveView mount calls
-/// `Phoenix.Presence.list/1`, which routes through
-/// `Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)`. In the
-/// daemon path, `Process.whereis(name)` returns `nil` -- the
-/// Tracker.Shard child has not registered its name on the node by the
-/// time the first request arrives, so the `GenServer.call` exits with
-/// `:noproc` and Bandit's connection handler returns no response. The
-/// in-process probe sidesteps this by mounting after `ensure_all_started`
-/// has settled; the daemon path needs either a `register_name` wait or a
-/// retry seam in the harness. Tracked at backlog.md *Phase 6.3 substrate*.
+/// Phase 6.3 closed this end to end against the 3-daemon cluster. An earlier
+/// wedge had the LiveView mount call `Phoenix.Presence.list/1` ->
+/// `Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)` before the
+/// Tracker.Shard child had registered its name on the node, so the first
+/// request raced the registration and `GenServer.call` exited `:noproc`. The
+/// harness now settles via `get_with_retry` (backing off while the supervision
+/// tree's named children become observable), so the mount completes and the
+/// GET / leg returns the rendered `<div id="counter">0</div>` markup.
 #[test]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
@@ -1121,45 +1119,39 @@ fn g1b_rolling_reload_keeps_sessions() {
 }
 
 // ---------------------------------------------------------------------------
-// G1b blocker note (the honest record of why the four tests above stay ignored)
+// G1b close-out note (the honest record of how the four tests above went green)
 // ---------------------------------------------------------------------------
 //
-// History: Phases 1-6.2 closed (file I/O, OTP/Elixir/Phoenix boot, HTTPS
-// endpoint bind, TLS handshake). G1a is GREEN; the daemon now runs the
-// full Phoenix supervision tree and Bandit's HTTPS listener completes a
-// TLS handshake against each node.
+// All four G1b assertions above are active `#[test]` items (no `#[ignore]`)
+// and pass against the 3-daemon cluster under `just acceptance`. The
+// multi-phase substrate program that got here:
 //
-// Phase 6.3 (this file's gate): make the four G1b assertions above pass
-// by closing the REQUEST-HANDLING substrate gap. The in-process probe
-// at `crates/dreamvm/tests/phase6_3_liveview_mount.rs` is the fast
-// empirical loop -- it boots the same Phoenix tree the daemons run, then
-// drives an HTTP GET / against the bound endpoint. Today the probe
-// reaches the bandit acceptor pool (~100 ThousandIsland.Acceptor
-// processes parked on `ssl:transport_accept/1`); the request path
-// beyond that is the open substrate program.
+//   - Phases 1-6.2 closed (file I/O, OTP/Elixir/Phoenix boot, HTTPS endpoint
+//     bind, TLS handshake). The daemon runs the full Phoenix supervision tree
+//     and Bandit's HTTPS listener completes a TLS handshake against each node.
+//   - Phase 6.3 closed the REQUEST-HANDLING substrate gap above the TLS stream.
+//     The in-process probe at `crates/dreamvm/tests/phase6_3_liveview_mount.rs`
+//     was the fast empirical loop -- it boots the same Phoenix tree the daemons
+//     run and drives a GET / against the bound endpoint. The full request path
+//     (HTTP routing, Plug pipeline, WebSocket upgrade to /live, the LiveView
+//     channel mount, pg-backed PubSub delivery) now works end to end.
 //
-// Known landmines for Phase 6.3:
+// Substrate notes worth keeping (the landmines that bit during the close-out):
 //   - The tokio runtime context must reach the scheduler's BIF traps
-//     (`trap_io` requires `Handle::try_current()` to succeed). The
-//     daemon side gets this for free via `runtime.block_on(run_node)`;
-//     in-process probes need `runtime.handle().enter()` on any thread
-//     that drives `sched.run_one()`.
+//     (`trap_io` requires `Handle::try_current()` to succeed). The daemon side
+//     gets this for free via `runtime.block_on(run_node)`; in-process probes
+//     need `runtime.handle().enter()` on any thread that drives
+//     `sched.run_one()`.
 //   - The N-way acceptor pool serialises on a single mutex
-//     (`dreamvm-bif-ssl/src/resource.rs::tls_listener_accept`): each
-//     parked acceptor's trap holds `inner.lock().await` waiting for
-//     the next TCP accept. Phase 6.2 fixed the lock-and-handshake
-//     deadlock for accept-time; runtime behaviour under load remains
-//     to be characterised.
-//   - Telemetry intercepts have been dropped (#54 chunk 6): the real
-//     `telemetry.beam` dispatches handlers natively via the apply_fun
-//     trap+resume substrate. Phoenix handlers (e.g. `:bandit, :request,
-//     :stop`) now fire. Watch for unexpected handler-raise noise in the
-//     trace until the error-recovery leg of `do_execute` is exercised.
-//   - Plug pipeline and the LiveView channel mount are entirely
-//     untested today; each will surface its own BIF gap-fill batch.
-//
-// When `g1b_liveview_mounts_over_https` passes, drop its `#[ignore]`
-// and pursue the next three in order (pubsub -> presence -> reload).
-// The rolling-reload test additionally needs a serialisation seam for
-// local `code:load_file` vs in-flight cluster-prepare; that seam does
-// not exist yet and must be built alongside its assertion.
+//     (`dreamvm-bif-ssl/src/resource.rs::tls_listener_accept`): each parked
+//     acceptor's trap holds `inner.lock().await` waiting for the next TCP
+//     accept. Phase 6.2 fixed the lock-and-handshake deadlock for accept-time.
+//   - The real `telemetry.beam` dispatches handlers natively via the apply_fun
+//     trap+resume substrate (#54 chunk 6), so Phoenix handlers (e.g. `:bandit,
+//     :request, :stop`) fire.
+//   - The LiveView mount races the Tracker.Shard name registration on a
+//     freshly-booted daemon; `get_with_retry` settles the supervision tree's
+//     named children before asserting (see its doc comment).
+//   - The rolling-reload test exercises the serialisation between a local
+//     `code:load_file` and an in-flight cluster-prepare; that seam is wired and
+//     the test asserts sessions survive the reload.

@@ -7,13 +7,25 @@ license.workspace = true
 description = "v0.5 G1 acceptance harness: spawns a 3-node DREAM cluster (real OS processes) over TLS dist and asserts cluster-formation + crash-handling"
 
 # Test-infra crate (ADR 0005 justification in docs/crates/dreamvm-acceptance.md):
-# it links no runtime crate -- it drives the real `dreamvm-cli` *binary* as OS
-# processes and speaks the wire over real sockets. It is excluded from the
-# xtask layer map (the `excluded` set) the same way `dreamvm-test-harness` is.
-# The library half holds the reusable harness building blocks (PKI, EPMD guard,
-# daemon spawn/teardown); the assertions live in the integration tests under
-# `tests/`, gated behind the `acceptance` cfg so the default `cargo test` does
-# not spawn OS processes.
+# it links no runtime crate into a shipped artifact -- the OS-process suite
+# drives the real `dreamvm-cli` *binary* and speaks the wire over real sockets;
+# the in-process oracles consume runtime crates strictly as test-only
+# dev-dependencies. It is excluded from the xtask layer map (the `excluded`
+# set) the same way `dreamvm-test-harness` is. The library half holds the
+# reusable harness building blocks (PKI, EPMD guard, daemon spawn/teardown).
+#
+# Two gating regimes among the integration tests:
+#   - `cluster.rs`, `channels.rs`, `perf.rs` are behind `#![cfg(acceptance)]`:
+#     they spawn the release `dreamvm-cli` binary as OS processes and need the
+#     provisioned ebins, so the default `cargo test` compiles them to zero
+#     tests. Run via `just acceptance` (sets `RUSTFLAGS=--cfg acceptance`).
+#   - `tls_mesh.rs`, `dynamic_member.rs`, `multi_peer_remote_monitor.rs`,
+#     `partition_heal.rs` are NOT cfg-gated: they run under the default
+#     `cargo test`. They do not spawn the release binary, but they DO start a
+#     private `epmd` on an ephemeral port and bring up in-process `DreamNode`s
+#     over real TLS-dist sockets (self-skipping green when `epmd` / the mise
+#     OTP toolchain is absent). So the default run binds an ephemeral EPMD
+#     port and exercises real dist sockets in-process.
 
 [lib]
 path = "src/lib.rs"
@@ -24,20 +36,24 @@ rcgen = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "macros", "net", "io-util"] }
-# Dist-TLS liveness probe: a real DREAM TLS *initiator* dials a spawned daemon
-# by its EPMD-registered node name over mutual TLS. DREAM's acceptor does the
-# TLS + dist handshake atomically, so a raw TLS socket cannot prove it -- only a
-# genuine DREAM initiator can. These are runtime crates, but consumed strictly
-# as test-only dev-dependencies (no link into a shipped artifact), so the crate
-# stays test-infra and exempt from the layer map.
+# All runtime crates below are consumed strictly as test-only dev-dependencies
+# (no link into a shipped artifact), so the crate stays test-infra and exempt
+# from the layer map. They fall into two oracle groups:
+#
+# (1) Dist-TLS liveness probe: a real DREAM TLS *initiator* dials a spawned
+#     daemon by its EPMD-registered node name over mutual TLS. DREAM's acceptor
+#     does the TLS + dist handshake atomically, so a raw TLS socket cannot prove
+#     it -- only a genuine DREAM initiator can.
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+# (2) In-process `DreamNode` oracles: the TLS-mesh oracle (C9: `nodes/0`
+#     convergence + dist-link `{nodedown, Node}`, since the spawned daemons
+#     expose no control-plane RPC to read their pool from outside yet) AND the
+#     dynamic-member / remote-monitor / partition-heal scenarios, which build
+#     and drive real `DreamNode`s end to end. That substrate is broader than the
+#     dist-TLS probe pair: it pulls in resources, node, bif-erlang, error,
+#     process, term, host-runtime, and rust-process below.
 dreamvm-resources = { path = "../dreamvm-resources" }
-# The in-process TLS-mesh oracle (C9): three real `DreamNode`s dial each other
-# over loopback mutual-TLS against a private EPMD, so `nodes/0` convergence and
-# dist-link-level `{nodedown, Node}` are observable in-test (the spawned daemons
-# expose no control-plane RPC to read their pool from outside yet). Same
-# test-only dev-dep stance as the dist-TLS initiator probe above.
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
@@ -50,9 +66,10 @@ erly-symbols = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-# Scenario 4 (dynamic_member.rs): pg-scope convergence assertions alongside
-# the TLS-dist mesh. Same dev-dep stance as the dist-TLS and mesh oracle
-# dependencies above -- consumed strictly as test-only.
+# The in-process `DreamNode` scenarios (dynamic_member / multi_peer_remote_
+# monitor / partition_heal) drive pg-scope convergence + remote-monitor +
+# nodeup/nodedown assertions alongside the TLS-dist mesh. Same dev-dep stance as
+# the oracle dependencies above -- consumed strictly as test-only.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 erly-etf = { workspace = true }
