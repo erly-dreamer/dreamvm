@@ -28,7 +28,8 @@ once the bytes are read the rest is pure transformation.
     bodies in code order; each carries name, arity, entry label, and
     instruction list
   - `atoms: Vec<erly_symbols::Atom>` -- the full atom table, 0-based
-    (wire indices are 1-based; stored 0-based for direct indexing)
+    (wire indices are 1-based; wire index `i` maps to `atoms[i - 1]`,
+    so use `atom_at` rather than indexing the vec with a raw wire index)
   - `exports: Vec<erly_beam_format::Export>` -- name/arity/label triples
   - `imports: Vec<erly_beam_format::Import>` -- module/name/arity triples
   - `locals: Vec<erly_beam_format::Local>` -- local function table
@@ -40,6 +41,10 @@ once the bytes are read the rest is pure transformation.
     `+slim`)
   - `attributes: Option<erly_etf::Term>` -- module attributes from
     `Attr`; `None` when stripped
+  - `compile_info: Option<erly_etf::Term>` -- compile-time proplist
+    from the `CInf` chunk (source, options, version, time); `None`
+    when stripped. Carries the raw ETF `Term`; consumed by
+    `erlang:get_module_info(M, compile)`
   - `md5: [u8; 16]` -- module identity digest per `beam_lib:md5/1`
 - **`pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError>`**
   -- the filesystem entry point. Performs one synchronous
@@ -75,11 +80,17 @@ once the bytes are read the rest is pure transformation.
     yields pairs in deterministic lexicographic order (BTreeMap).
     Useful for diagnostics, inspect subcommands, and module-table
     dumps in `dreamvm-interp`.
-- **Chunks parsed at v0.1**: `AtU8` / `Atom` (atom table), `ExpT`
+- **Chunks parsed**: `AtU8` / `Atom` (atom table), `ExpT`
   (exports), `ImpT` (imports), `LocT` (locals), `Code` (bytecode via
   disasm), `LitT` (literals), `Line` (source locations), `Attr`
-  (module attributes). The MD5 identity digest covers the standard
-  set per `ParsedBeam::module_md5`.
+  (module attributes), `CInf` (compile info, surfaced as
+  `ModuleRepr::compile_info` since v0.5 Phase 3). `StrT` (string
+  table) is enforced as a mandatory chunk by `ParsedBeam::parse` but
+  not surfaced as a `ModuleRepr` field; its bytes contribute to the
+  MD5 digest. The MD5 identity digest covers the standard significant-
+  chunk set per `ParsedBeam::module_md5`, matching OTP's
+  `beam_lib:md5_chunks/0` (`Atom`, `AtU8`, `Code`, `StrT`, `ImpT`,
+  `ExpT`, `FunT`, `LitT`, `Meta`, `Recs`, `DbgB`).
 
 ## Out of scope
 
@@ -122,11 +133,6 @@ once the bytes are read the rest is pure transformation.
   and no consumer of abstract code forms; carrying the (potentially
   large) `DebugInfo` payload in every `ModuleRepr` would waste memory
   on a field that nothing reads.
-- **`CInf` (compile info) chunk.** RESOLVED at v0.5 Phase 3. Lifted to
-  `ModuleRepr::compile_info` once `erlang:get_module_info(M, compile)`
-  surfaced as a real consumer. Carries the raw ETF `Term` from the
-  chunk; `dreamvm-ir` lowering converts to `dreamvm_term::Term` at load
-  time. The field carries the OTP proplist verbatim.
 - **`FunT` (lambda / fun table) chunk.** Higher-order functions and
   `fun` literals require the lambda table for closure construction.
   The v0.1 acceptance test (`factorial(20)`) has no `fun` literals.
@@ -194,32 +200,36 @@ once the bytes are read the rest is pure transformation.
   ~500 instructions): under 5ms wall time on the benchmark host
   (single-threaded; no parallelism at v0.1). The factorial fixture is
   small; the budget is stated for a realistic production-module size.
-- **`ModuleRegistry::lookup`**: under 100ns. BTreeMap lookup on
+- **`ModuleRegistry::lookup`**: target under 100ns (projected, not
+  measured -- see the caveat below). BTreeMap lookup on
   `erly_symbols::Atom`; O(log n) in the number of registered modules.
   Deterministic iteration order is the trade-off against HashMap's O(1)
-  average-case lookup. v0.2 may switch to HashMap if profiling shows
+  average-case lookup. May switch to HashMap if profiling shows
   lookup as a hot path.
 - **Memory per `ModuleRepr`**: not to exceed 4x the `.beam` file size.
   Decoded instructions are richer than raw bytes but the multiplier
   is bounded by the operand expansion in `erly-beam-disasm`.
 
 `load_beam` is not on the hot path; it runs at module-load time, not
-per-call. The budget is "don't be embarrassing" rather than
-microsecond-class. The numeric bounds above are projections from the
-chunk-decoding cost in `erly-beam-format` and `erly-beam-disasm`;
-they are not measured at v0.1. The criterion harness (`cargo bench
---bench load_beam` against a committed `kernel.beam` from the pinned
-OTP fixture set) lands at v0.2 alongside the loader's first
-real-application-scale consumer.
+per-call, so load time is not a release gate for this crate. All three
+numeric bounds above are projections from the chunk-decoding cost in
+`erly-beam-format` and `erly-beam-disasm`; none has been measured by a
+committed criterion harness. The harness (`cargo bench --bench
+load_beam` against a committed `kernel.beam` from the pinned OTP fixture
+set) lands when the loader gains a real-application-scale consumer whose
+load time is observably on a critical path; until then the budget is
+"don't be embarrassing," not a validated bound.
 
 ## Test strategy
 
-- **Real fixtures via `dreamvm-test-fixtures`**: `factorial.beam`
-  compiled from `factorial.erl` via `cargo xtask gen-fixtures` against
-  the pinned OTP. Tests assert module name, export list shape, and
-  function body non-emptiness. Additional fixture: one module from
-  OTP's stdlib (e.g. `lists.beam`) to exercise a module with many
-  functions and a `LitT` chunk.
+- **Real fixtures via `dreamvm-test-fixtures`**: the five workspace
+  fixtures (`arith`, `compare`, `exceptions`, `factorial`, `guards`)
+  compiled from `.erl` source via `cargo xtask gen-fixtures` against
+  the pinned OTP. Tests assert module name (all five), export list
+  shape, function body non-emptiness, export-label/function-entry
+  agreement, and that the decoded optional chunks (`imports`,
+  `line_table`, `attributes`, `compile_info`) are populated for the
+  factorial fixture.
 - **Error-path tests**: constructed malformed inputs exercising each
   `LoaderError` variant. Non-BEAM bytes produce `BeamFormat`; a
   nonexistent path produces `Io`; a structurally valid BEAM with a

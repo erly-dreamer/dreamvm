@@ -47,9 +47,10 @@ pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
 
 /// In-memory representation of a loaded BEAM module.
 ///
-/// Produced by [`load_beam`] or [`parse_beam`]. Carries all chunks that
-/// `dreamvm-ir` and `dreamvm-interp` need at v0.1; deferred chunks (`Dbgi`,
-/// `CInf`, `FunT`, `Docs`) are documented in the scope doc.
+/// Produced by [`load_beam`] or [`parse_beam`]. Carries the chunks that
+/// `dreamvm-ir` and `dreamvm-interp` consume, including `CInf` (surfaced
+/// as [`ModuleRepr::compile_info`]); deferred chunks (`Dbgi`, `FunT`,
+/// `Docs`) are documented in the scope doc.
 #[derive(Debug, Clone)]
 pub struct ModuleRepr {
     /// The module's name (atom-table index 1 per OTP convention).
@@ -151,9 +152,11 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 /// and calls this. Useful for tests and for callers that already hold
 /// bytes in memory (pre-loaded modules, network-fetched code, etc.).
 ///
-/// All chunk decoding happens here. Required: `AtU8`/`Atom`, `Code`,
-/// `ExpT`, `ImpT` (enforced by `ParsedBeam::parse`). Optional: `LocT`,
-/// `LitT`, `Line`, `Attr`.
+/// All chunk decoding happens here. Required: an atom table
+/// (`AtU8`/`Atom`) plus `Code`, `ExpT`, `ImpT`, `StrT` -- the OTP
+/// mandatory set per `beam_lib:mandatory_chunks/0`, enforced by
+/// `ParsedBeam::parse`. Optional: `LocT`, `LitT`, `Line`, `Attr`,
+/// `CInf`.
 pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     let beam = ParsedBeam::parse(bytes)?;
     build_module_repr(&beam)
@@ -359,6 +362,44 @@ mod tests {
                 module.name.as_str()
             );
         }
+    }
+
+    #[test]
+    fn factorial_populates_all_decoded_chunk_fields() {
+        // The happy-path tests above only assert name/exports/functions/
+        // atoms/md5. The remaining ModuleRepr fields (imports, line_table,
+        // attributes, compile_info) carry real chunk data the runtime
+        // consumes -- compile_info in particular feeds
+        // `erlang:get_module_info(M, compile)`, so a regression that
+        // silently dropped the CInf chunk would be a BEAM-compat divergence
+        // invisible to the other loader tests. Assert each populated field
+        // against the factorial fixture compiled by the pinned OTP.
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
+
+        // factorial calls erlang BIFs, so the ImpT chunk is non-empty.
+        assert!(
+            !module.imports.is_empty(),
+            "factorial imports BIFs; ImpT chunk must decode to a non-empty table"
+        );
+        // Compiled with default flags (not +slim), so the Line chunk is present.
+        assert!(
+            module.line_table.is_some(),
+            "factorial compiled with line info; line_table must be Some"
+        );
+        // Every OTP-compiled module carries module attributes (the `vsn`
+        // attribute at minimum) in the Attr chunk.
+        assert!(
+            module.attributes.is_some(),
+            "factorial carries module attributes; attributes must be Some"
+        );
+        // Every OTP-compiled module carries a CInf chunk. This is the field
+        // that backs `module_info(compile)`; an empty/absent compile_info was
+        // the silent divergence the field was lifted to fix.
+        assert!(
+            module.compile_info.is_some(),
+            "factorial carries a CInf chunk; compile_info must be Some"
+        );
     }
 
     #[test]
