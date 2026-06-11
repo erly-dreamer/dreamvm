@@ -25,7 +25,8 @@ generated code references types in the consumer crate's context.
 
 - **Generated inner function** -- the user's body, renamed to
   `<fn_name>_inner`. Preserves all user-supplied attributes and doc
-  comments.
+  comments, and additionally carries `#[doc(hidden)]` so the renamed
+  inner does not leak into the consumer's `cargo doc` output.
 
 - **Generated cost function** -- `fn <fn_name>_cost(...)  -> u32`.
   Evaluates the cost DSL expression at call time. Parameters are
@@ -43,9 +44,32 @@ generated code references types in the consumer crate's context.
   `Ok(t)` as `Ok(BifReturn::Term(t))`. See `dreamvm-error` for the `BifReturn`
   enum.
 
+- **Generated registry shim** -- `pub fn <fn_name>_shim`. A thin
+  registry-adapter wrapper distinct from the per-pool wrapper above:
+  it asserts arity (`debug_assert_eq!`), clones the args out of the
+  `&[Term]` slice, and calls the inner function. It does NOT charge
+  reductions or catch panics (those live on the per-pool wrapper). Its
+  signature depends on the BIF kind -- `fn(&[Term]) -> Result<BifReturn,
+  Exception>` for a normal BIF, and a `(caller, args, table)` triple for
+  a `wants_process = true` BIF. The shim is what `BIF_REGISTRY` /
+  `PROCESS_BIF_REGISTRY` store as their `func` field. Carries
+  `#[doc(hidden)]`.
+
 - **Generated metadata constants** -- `<FN_NAME>_MODULE: &str`,
-  `<FN_NAME>_NAME: &str`, `<FN_NAME>_ARITY: u32`. Useful for introspection
-  and for B3's inventory registration extension.
+  `<FN_NAME>_NAME: &str`, `<FN_NAME>_ARITY: u32`. All three are
+  `#[doc(hidden)]` (they do not surface in `cargo doc`); they remain
+  `pub` for programmatic use by the runtime.
+
+- **Generated `inventory::submit!` registration** -- for a normal
+  (`wants_process = false`) BIF, an `::inventory::submit!` block
+  registering a `::dreamvm_error::BifRegistration` (module, function,
+  arity, cost, and the shim `func`). The runtime collects these at
+  startup to build its dispatch table. Suppressed for
+  `wants_process = true` BIFs, which are hand-wired into
+  `PROCESS_BIF_REGISTRY` instead (their shim signature differs). Because
+  the expansion emits `::inventory::submit!`, a consumer crate that
+  defines normal `#[bif]`s must depend directly on `inventory` (see
+  Dependencies).
 
 - **Cost expression DSL** (v0.2 Phase 1 scope):
   - Literal integer: `cost = 1`.
@@ -54,7 +78,11 @@ generated code references types in the consumer crate's context.
   - Binary arithmetic: `+`, `-`, `*`, `/` combining the above.
   - Parentheses for grouping.
   - Division by zero guard: `div` in the DSL returns 0 on zero divisor ("free BIF", aligns with the wrapper's outer `checked_div -> unwrap_or(0)` policy scaling).
-  - All operations saturate at `u32::MAX` to avoid wrapping.
+  - `+`, `-`, `*` saturate at `u32::MAX` via `saturating_add` /
+    `saturating_sub` / `saturating_mul`. Division uses plain integer
+    division behind the zero-guard above (the quotient is always `<=` the
+    dividend, so it cannot overflow). `len(argN)` itself saturates the
+    cons-cell count and clamps a binary's byte length to `u32::MAX`.
 
 - **`wants_process = true` extension** (v0.3 E1) -- generates a
   process-aware wrapper. The user function must have `arity + 2` parameters:
@@ -105,14 +133,6 @@ generated code references types in the consumer crate's context.
 
 ### Deferred (with engineering reason)
 
-- **`inventory::submit!` registration** (B3). The generated wrapper emits
-  metadata constants but NOT an `inventory::submit!` call. Reasons: (1) the
-  `BifRegistration` type lives in `dreamvm-bif-erlang`, which is rewritten at
-  B3; (2) proc-macro crates cannot export runtime types, so `BifRegistration`
-  cannot live here; (3) the B3 rewrite is where the registration type and
-  `inventory::collect!` call will be introduced. B3 extends the macro to emit
-  the `inventory::submit!` block once `BifRegistration` exists.
-
 - **`#[bif(trapping)]` and `TrappingBif<T>`** (v0.3). Trapping BIFs yield
   mid-call and need dispatcher trap-and-resume support. Per
   `scheduler-policy/discussion.md`, that infrastructure lands with multi-pool
@@ -130,12 +150,6 @@ generated code references types in the consumer crate's context.
 - **`size(argN)` and `depth(argN)` cost functions** (v0.3+). In-domain DSL
   extensions; deferred because no v0.2 BIF requires them, and adding without a
   consumer is premature abstraction.
-
-- **Full wrapper compile-pass tests** (B3). The generated wrapper calls
-  `process.set_exception(exc)` and `process.charge_reductions(cost)`. At A3,
-  `dreamvm-interp`'s `ProcessImpl` does not yet have those methods (they land
-  with B3's process-model integration). The compile-fail tests and DSL unit
-  tests are A3-gated; the full wrapper integration tests are B3-gated.
 
 - **Richer panic reason shape** (`{rust_panic, Msg}`) (v0.3+). Currently
   panics become `error:rust_panic` (a fixed atom). A richer
@@ -166,7 +180,9 @@ generated code references types in the consumer crate's context.
 ## Definition of done (v0.2)
 
 - `#[bif(module, name, arity, cost)]` macro attribute compiles and produces
-  the inner function, cost function, wrapper, and metadata constants.
+  the six generated items: the inner function, cost function, per-pool
+  wrapper, registry shim, metadata constants, and -- for normal
+  (`wants_process = false`) BIFs -- the `inventory::submit!` registration.
 - Arity mismatch detected at compile time.
 - Unknown keys detected at compile time.
 - Cost DSL Phase 1 parsed at macro time: literal integers and `len(argN)`
@@ -174,8 +190,11 @@ generated code references types in the consumer crate's context.
 - `arg0` rejected with a clear compile error.
 - Wrapper generates `process.set_exception(exc)` for `Err(exc)` returns and
   for panics; `process.charge_reductions(cost)` for reduction accounting.
-  (Compiles in the consumer crate's context once B3 adds those methods.)
-- 17 DSL unit tests + 8 compile-fail trybuild tests green.
+  The wrapper is generic over `BifProcess` / `SchedulingPolicy`, so it
+  compiles and runs against stub impls (`tests/compile_pass/non_process.rs`)
+  as well as the live `dreamvm-interp::ProcessImpl<P>`.
+- 17 DSL unit tests + 8 compile-fail trybuild tests + 1 non-process
+  compile-pass trybuild test green.
 - `cargo xtask check-layers` green (crate in excluded set as proc-macro).
 - `just preflight` green (fmt + build + clippy + test + check-layers).
 - [x] Scope doc at `Status: ready`; ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
@@ -220,10 +239,19 @@ generated code references types in the consumer crate's context.
   run. Cover: missing `module`, `name`, `arity`, `cost`; arity mismatch;
   unknown key; `arg0` in cost DSL; out-of-range `argN` in cost DSL.
 
-- **Full wrapper integration tests** (deferred to B3): verify that the
-  generated wrapper compiles and behaves correctly with live `dreamvm-interp`
-  types (`process.set_exception`, `process.charge_reductions`). The B3 rewrite
-  of `dreamvm-bif-erlang` is the real integration test.
+- **Compile-pass trybuild tests** (2 in `tests/compile_pass/`): exercise
+  the generated wrapper end-to-end with stub `BifProcess` /
+  `SchedulingPolicy` impls.
+  - `wants_process.rs`: the `wants_process = true` path (arity 0, 1, 3).
+  - `non_process.rs`: the default path, including the `inventory::submit!`
+    registration and the `cost = "len(argN)"` DSL lowering (the
+    list/binary length walk that no shipping BIF exercises). The
+    `inventory` dev-dependency is required precisely because the default
+    expansion emits `::inventory::submit!`.
+
+- The B3 rewrite of `dreamvm-bif-erlang` is the real integration test:
+  every shipped BIF compiles and dispatches through the live
+  `dreamvm-interp::ProcessImpl<P>`.
 
 - No `.beam` fixtures or differential oracle: this crate does not execute
   BEAM bytecode; its output is Rust code, not BEAM-observable behaviour.
@@ -244,20 +272,26 @@ determined by the consumer (typically sans-io per ADR 0002 for BIF crates).
 
 - `trybuild = "1"` -- compile-fail + compile-pass test harness.
 - `dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`, `erly-symbols` --
-  added at E1 to support the `wants_process` compile-pass test which
-  exercises the generated wrapper end-to-end with stub trait impls.
+  support the compile-pass tests, which exercise the generated wrapper
+  end-to-end with stub trait impls.
+- `inventory` -- required by the `non_process.rs` compile-pass test, which
+  compiles the default expansion's `::inventory::submit!` registration; a
+  real consumer crate needs it for the same reason.
 
-No runtime deps. The generated code references `::dreamvm_interp`,
-`::dreamvm_term`, `::dreamvm_error`, `::erly_symbols` by absolute path; those
-are deps of the *consumer crate*, not this crate.
+No runtime deps. The generated code references `::dreamvm_term`,
+`::dreamvm_error`, `::erly_symbols`, `::dreamvm_bif_traits`, and (for the
+default `inventory::submit!` registration) `::inventory` by absolute path;
+those are deps of the *consumer crate*, not this crate.
 
 ## Open questions
 
 Resolved at B3 (shipped): `set_exception`/`charge_reductions` method
-signatures, `inventory` registration type path, `Term::NON_VALUE` constant
-path (lives at `::dreamvm_term::Term::NON_VALUE`), `Atom::from_static`
-(replaced by per-wrapper `OnceLock<Atom>`), `Term::as_list_len()` (confirmed
-at `fn(&self) -> Option<usize>` on `dreamvm_term::Term`).
+signatures, `inventory` registration type path (`::dreamvm_error::BifRegistration`),
+`Term::NON_VALUE` constant path (lives at `::dreamvm_term::Term::NON_VALUE`),
+`Atom::from_static` (replaced by per-wrapper `OnceLock<Atom>`). The
+`len(argN)` cost DSL lowers to a list/binary length walk over the public
+`Term`/`Repr` surface (matching `&term.0` against `Repr::Cons` / `Repr::Binary`);
+no `Term::as_list_len()` accessor is needed.
 
 - **Per-wrapper OnceLock rust_panic atom copies** (v0.6 cleanup candidate).
   N `#[bif]`-annotated functions allocate N copies of the `rust_panic` atom
@@ -269,13 +303,6 @@ at `fn(&self) -> Option<usize>` on `dreamvm_term::Term`).
 
 Items surfaced during the v0.3 buildout that don't block v0.3
 release but need v0.4 attention.
-
-- **Generated `bif_X_inner` / shim functions are NOT
-  `#[doc(hidden)]`** (post-mortem N). They appear in `cargo doc`
-  as public API. Reader noise; nobody outside the macro should
-  reference them. Fix: extend `build_wrapper_fn` +
-  `build_process_wrapper_fn` to emit `#[doc(hidden)]` on the
-  inner / shim items. Trivial; do as v0.4 W0-style cleanup.
 
 - **Panic payload dropped** (v0.3 enrichment). The wrapper's `catch_unwind`
   recovery branch produces `error:rust_panic` and silently drops the panic

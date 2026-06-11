@@ -176,25 +176,32 @@
 //! `args`. For example, `erlang:spawn/3` with `wants_process = true` expects
 //! a Rust function with 5 parameters: `caller`, 3 Erlang args, `table`.
 //!
-//! ## Inventory registration (B3 integration)
+//! ## Inventory registration
 //!
-//! The macro does NOT generate `inventory::submit!` at A3. Inventory
-//! registration requires a `BifRegistration` type defined in a runtime
-//! crate. That type is introduced in `dreamvm-bif-erlang` as part of the
-//! B3 rewrite. At B3, the macro will be extended to emit:
+//! For a normal (`wants_process = false`) BIF the macro emits an
+//! `inventory::submit!` registration so the runtime can collect every BIF
+//! into its dispatch table at startup:
 //!
 //! ```text
-//! inventory::submit! {
-//!     ::dreamvm_bif_erlang::BifRegistration { module: "erlang", name: "+", arity: 2 }
+//! ::inventory::submit! {
+//!     ::dreamvm_error::BifRegistration {
+//!         module: "erlang", function: "+", arity: 2, cost: ..., func: bif_X_shim,
+//!     }
 //! }
 //! ```
 //!
-//! This is a B3 concern because:
-//! 1. The `BifRegistration` type does not exist yet (it lands with B3).
-//! 2. `proc-macro` crates cannot export runtime types; the type must live
-//!    in a non-proc-macro companion crate.
-//! 3. The generated code references types in the consumer's context;
-//!    `BifRegistration` will be at `::dreamvm_bif_erlang::BifRegistration`.
+//! The `BifRegistration` type lives in `dreamvm-error` (a non-proc-macro
+//! crate -- a proc-macro crate cannot export runtime types). The generated
+//! `inventory::submit!` is suppressed for `wants_process = true` BIFs: those
+//! are hand-wired into `PROCESS_BIF_REGISTRY` because their shim has a
+//! different signature (`caller` + `table`) that `BifRegistration` does not
+//! carry.
+//!
+//! Because the expansion emits `::inventory::submit!`, **a consumer crate
+//! defining normal `#[bif]`s must depend directly on `inventory`** (in
+//! addition to `dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`, and
+//! `erly-symbols`). The reference is purely macro-generated, so a plain
+//! source grep will not surface it; omitting the dependency fails to compile.
 //!
 //! ## Cost DSL
 //!
@@ -219,9 +226,10 @@
 //!
 //! Proc-macro crates sit outside the runtime layer graph (ADR 0001).
 //! `dreamvm-bif-macro` appears in the `excluded` set in
-//! `crates/xtask/src/main.rs`. Runtime types (`dreamvm-term`, `dreamvm-interp`,
-//! etc.) are referenced only in generated token streams, not as Cargo
-//! dependencies of this crate.
+//! `crates/xtask/src/main.rs`. Runtime types (`dreamvm-term`,
+//! `dreamvm-error`, `dreamvm-bif-traits`, `erly-symbols`, `inventory`) are
+//! referenced only in generated token streams, not as Cargo dependencies of
+//! this crate.
 
 extern crate proc_macro;
 
@@ -264,8 +272,11 @@ use cost::CostExpr;
 /// ## Consumer requirements
 ///
 /// The consumer crate must have `dreamvm-bif-traits`, `dreamvm-term`,
-/// `dreamvm-error`, and `erly-symbols` as dependencies. The macro generates
-/// code that references types from those crates by absolute path.
+/// `dreamvm-error`, `erly-symbols`, and -- for normal (non-process) BIFs that
+/// emit an `inventory::submit!` registration -- `inventory` as dependencies.
+/// The macro generates code that references types from those crates by
+/// absolute path; the `inventory` reference is macro-generated only, so it
+/// will not show up in a source grep of the consumer crate.
 #[proc_macro_attribute]
 pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
