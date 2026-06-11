@@ -3577,117 +3577,165 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // entries. All-or-nothing: if any fails, none are committed.
         //
         // OTP source: `lib/kernel/src/code.erl:atomic_load/1` ->
-        // `do_prepare_loading/1` -> `erlang:finish_loading/1`.
+        // `do_prepare_loading/1` -> `erlang:finish_loading/1`. The error
+        // families are SHORT-CIRCUITING STAGES -- each stage's errors are
+        // reported alone, later stages never run (verified empirically on
+        // OTP 29; e.g. `[m, m, {bad, F, <<"garbage">>}]` reports only
+        // `duplicated`, `[onload_mod, {bad, F, G}]` reports only
+        // `badfile`):
         //
-        // Each list element is one of:
-        //   Module          -- atom, load from code path (same as ensure_loaded)
-        //   {Module, File, Binary} -- atom + filename + binary (same as load_binary)
+        //   0. Shape scan (`partition_load/3`): every entry must be an
+        //      atom or `{Atom, File :: list(), Bin :: binary()}`; any
+        //      malformed entry (or a non-list / improper argument) raises
+        //      `error:function_clause`.
+        //   1. Uniqueness (`prepare_check_uniq`, BEFORE any loading):
+        //      n occurrences of a module yield n-1 `duplicated` entries,
+        //      in descending module-name order (`lists:sort` + prepend).
+        //   2. Load pass (`load_bins` ++ `load_mods`): `nofile` (no file
+        //      on the code path, or a path hit that cannot be read),
+        //      `badfile` (unparseable / unlowerable bytes). Binary-form
+        //      errors precede atom-form errors (`Error0 ++ Error1`);
+        //      within a form OTP's `do_par` order is nondeterministic,
+        //      DREAM uses input order.
+        //   3. on_load pass (`prepare_loading_3`): every prepared module
+        //      with an `-on_load` hook -> `on_load_not_allowed`.
+        //   4. Finish (`erlang:finish_loading/1`): `not_purged` for
+        //      modules that still have old code.
         //
-        // DREAM simplification: atomicity is advisory at v0.6 (single-scheduler;
-        // no concurrent loaders). We validate + lower all entries first; if ALL
-        // succeed, commit them. If any fail, return `{error, [{Mod, Reason}]}`
-        // and commit nothing.
-        //
-        // Note: modules with on_load hooks raise `on_load_not_allowed` per OTP
-        // but DREAM does not check for this at v0.6 (the on_load dispatch path
-        // is deferred). Gap noted in scope doc.
+        // DREAM simplification: atomicity is advisory at v0.6
+        // (single-scheduler; no concurrent loaders), so the stage-4
+        // precheck is exhaustive -- nothing can grow old code between the
+        // check and the commit loop.
         ("atomic_load", 1) => {
             if ctx.code_server.is_none() {
                 return Some(Ok(atom("ok")));
             }
 
-            // Collect and lower all entries.
-            let mut prepared: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::ModuleRepr)> =
-                Vec::new();
-            let mut errors: Vec<Term> = Vec::new();
+            // Stage 0: shape scan. Binary-form and atom-form entries are
+            // partitioned (bins load before mods in stage 2, per OTP's
+            // `prepare_loading_2`); any malformed entry raises
+            // function_clause before any other family is considered.
+            enum Entry {
+                Bin(erly_symbols::Atom, Vec<u8>),
+                Mod(erly_symbols::Atom),
+            }
+            let mut bins: Vec<(erly_symbols::Atom, Vec<u8>)> = Vec::new();
+            let mut mods: Vec<erly_symbols::Atom> = Vec::new();
             let mut cur = args[0].clone();
-
             loop {
                 match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(cell) => {
                         let (head, tail) = *cell;
-                        let (mod_atom, beam_bytes_opt) = match &head.0 {
-                            // Atom: load from code path.
-                            Repr::Atom(a) => (a.atom().clone(), None),
-                            // {Module, Filename, Binary}: explicit binary.
+                        let entry = match &head.0 {
+                            Repr::Atom(a) => Some(Entry::Mod(a.atom().clone())),
                             Repr::Tuple(elems) if elems.len() == 3 => {
-                                let Repr::Atom(mod_idx) = &elems[0].0 else {
-                                    errors.push(Term(Repr::Tuple(vec![
-                                        head.clone(),
-                                        atom("badarg"),
-                                    ])));
-                                    cur = tail;
-                                    continue;
-                                };
-                                let Repr::Binary(b) = &elems[2].0 else {
-                                    let mod_t = Term::atom(mod_idx.atom().clone());
-                                    errors.push(Term(Repr::Tuple(vec![mod_t, atom("badarg")])));
-                                    cur = tail;
-                                    continue;
-                                };
-                                (mod_idx.atom().clone(), Some(b.clone()))
-                            }
-                            _ => {
-                                errors.push(Term(Repr::Tuple(vec![head.clone(), atom("badarg")])));
-                                cur = tail;
-                                continue;
-                            }
-                        };
-
-                        // Get .beam bytes: from binary arg or from code path.
-                        let bytes = if let Some(b) = beam_bytes_opt {
-                            b
-                        } else {
-                            let path = ctx.code_path.as_deref().unwrap();
-                            match path.which(&mod_atom) {
-                                None => {
-                                    let mod_t = Term::atom(mod_atom.clone());
-                                    errors.push(Term(Repr::Tuple(vec![mod_t, atom("nofile")])));
-                                    cur = tail;
-                                    continue;
-                                }
-                                Some(p) => match std::fs::read(&p) {
-                                    Ok(b) => b,
-                                    Err(_) => {
-                                        let mod_t = Term::atom(mod_atom.clone());
-                                        errors
-                                            .push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
-                                        cur = tail;
-                                        continue;
+                                // {Module, File, Binary} with M atom,
+                                // File a list (OTP checks is_list(File)),
+                                // Bin a binary -- anything else is a shape
+                                // violation, not a per-module error.
+                                match (&elems[0].0, &elems[1].0, &elems[2].0) {
+                                    (Repr::Atom(m), Repr::Cons(_) | Repr::Nil, Repr::Binary(b)) => {
+                                        Some(Entry::Bin(m.atom().clone(), b.clone()))
                                     }
-                                },
+                                    _ => None,
+                                }
                             }
+                            _ => None,
                         };
-
-                        let repr = match dreamvm_loader::parse_beam(&bytes) {
-                            Ok(r) => r,
-                            Err(_) => {
-                                let mod_t = Term::atom(mod_atom.clone());
-                                errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
-                                cur = tail;
-                                continue;
-                            }
-                        };
-                        let atom_table = ctx.atom_table;
-                        match dreamvm_ir::lower(&repr, &AtomTableLowerer(atom_table), bif_resolver)
-                        {
-                            Ok(dm) => prepared.push((dm, repr)),
-                            Err(e) => {
-                                let mod_t = Term::atom(mod_atom.clone());
-                                let reason = atom(&e.to_string());
-                                errors.push(Term(Repr::Tuple(vec![mod_t, reason])));
+                        match entry {
+                            Some(Entry::Bin(m, b)) => bins.push((m, b)),
+                            Some(Entry::Mod(m)) => mods.push(m),
+                            None => {
+                                return Some(Err(Exception::function_clause_no_interner()));
                             }
                         }
                         cur = tail;
                     }
+                    // Non-list argument or improper tail: function_clause
+                    // from partition_load/3.
                     _ => {
-                        errors.push(Term(Repr::Tuple(vec![atom("badarg"), atom("badarg")])));
-                        break;
+                        return Some(Err(Exception::function_clause_no_interner()));
                     }
                 }
             }
 
+            // Stage 1: uniqueness over the raw input names (both forms),
+            // before any file access. n-1 `duplicated` entries per module,
+            // descending name order (OTP: sort ascending, prepend each
+            // adjacent-equal pair).
+            {
+                let mut names: Vec<&erly_symbols::Atom> =
+                    bins.iter().map(|(m, _)| m).chain(mods.iter()).collect();
+                names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                let mut dup_errors: Vec<Term> = Vec::new();
+                for pair in names.windows(2) {
+                    if pair[0] == pair[1] {
+                        let mod_t = Term::atom((*pair[0]).clone());
+                        dup_errors.insert(0, Term(Repr::Tuple(vec![mod_t, atom("duplicated")])));
+                    }
+                }
+                if !dup_errors.is_empty() {
+                    let mut err_list = Term(Repr::Nil);
+                    for e in dup_errors.into_iter().rev() {
+                        err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                    }
+                    return Some(Ok(tuple(vec![atom("error"), err_list])));
+                }
+            }
+
+            // Stage 2: load pass -- parse + lower every entry. Binary-form
+            // entries first, then atom-form (code-path resolution; a
+            // missing file OR an unreadable path hit is `nofile`, matching
+            // OTP's get_object_code error mapping; unparseable or
+            // unlowerable bytes are `badfile`).
+            type Prepared = (
+                erly_symbols::Atom,
+                dreamvm_ir::DreamModule,
+                dreamvm_loader::ModuleRepr,
+            );
+            let mut prepared: Vec<Prepared> = Vec::new();
+            let mut errors: Vec<Term> = Vec::new();
+            let atom_table = ctx.atom_table;
+            let prepare_one = |mod_atom: erly_symbols::Atom,
+                               bytes: Vec<u8>,
+                               prepared: &mut Vec<Prepared>,
+                               errors: &mut Vec<Term>| {
+                let repr = match dreamvm_loader::parse_beam(&bytes) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let mod_t = Term::atom(mod_atom);
+                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                        return;
+                    }
+                };
+                match dreamvm_ir::lower(&repr, &AtomTableLowerer(atom_table), bif_resolver) {
+                    Ok(dm) => prepared.push((mod_atom, dm, repr)),
+                    Err(_) => {
+                        // A beam that parses but fails IR lowering is
+                        // still a bad object file from the caller's view;
+                        // OTP's closed reason set has no finer bucket.
+                        let mod_t = Term::atom(mod_atom);
+                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                    }
+                }
+            };
+            for (m, b) in bins {
+                prepare_one(m, b, &mut prepared, &mut errors);
+            }
+            for m in mods {
+                let path = ctx.code_path.as_deref().unwrap();
+                let bytes = match path.which(&m).map(std::fs::read) {
+                    Some(Ok(b)) => b,
+                    // No path hit, or a hit that cannot be read: nofile.
+                    Some(Err(_)) | None => {
+                        let mod_t = Term::atom(m);
+                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("nofile")])));
+                        continue;
+                    }
+                };
+                prepare_one(m, bytes, &mut prepared, &mut errors);
+            }
             if !errors.is_empty() {
                 let mut err_list = Term(Repr::Nil);
                 for e in errors.into_iter().rev() {
@@ -3696,10 +3744,66 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Ok(tuple(vec![atom("error"), err_list])));
             }
 
-            // All succeeded -- commit to CodeServer.
-            let server = ctx.code_server.as_deref_mut().unwrap();
-            for (dm, repr) in prepared {
-                server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
+            // Stage 3: on_load pass. Runs only when the load pass was
+            // clean (a badfile sibling suppresses on_load errors in OTP).
+            // The hook would need to run (and possibly fail) per module,
+            // which breaks the all-or-nothing contract.
+            {
+                let onload_errors: Vec<Term> = prepared
+                    .iter()
+                    .filter(|(_, _, repr)| {
+                        dreamvm_code_server::CodeServer::on_load_function(repr).is_some()
+                    })
+                    .map(|(m, _, _)| {
+                        let mod_t = Term::atom(m.clone());
+                        Term(Repr::Tuple(vec![mod_t, atom("on_load_not_allowed")]))
+                    })
+                    .collect();
+                if !onload_errors.is_empty() {
+                    let mut err_list = Term(Repr::Nil);
+                    for e in onload_errors.into_iter().rev() {
+                        err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                    }
+                    return Some(Ok(tuple(vec![atom("error"), err_list])));
+                }
+            }
+
+            // Stage 4: finish-time not_purged check.
+            {
+                let server = ctx.code_server.as_deref().unwrap();
+                let np_errors: Vec<Term> = prepared
+                    .iter()
+                    .filter(|(m, _, _)| server.has_old_code(m))
+                    .map(|(m, _, _)| {
+                        let mod_t = Term::atom(m.clone());
+                        Term(Repr::Tuple(vec![mod_t, atom("not_purged")]))
+                    })
+                    .collect();
+                if !np_errors.is_empty() {
+                    let mut err_list = Term(Repr::Nil);
+                    for e in np_errors.into_iter().rev() {
+                        err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                    }
+                    return Some(Ok(tuple(vec![atom("error"), err_list])));
+                }
+            }
+
+            // Stage 5: commit. The stage-4 precheck is exhaustive in the
+            // single-scheduler flow, so every load must succeed; a
+            // NotPurged here is an invariant violation, not an operational
+            // error.
+            for (m, dm, repr) in prepared {
+                let server = ctx.code_server.as_deref_mut().unwrap();
+                let result = server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
+                debug_assert!(
+                    result != dreamvm_code_server::LoadResult::NotPurged,
+                    "atomic_load commit hit NotPurged after the stage-4 precheck"
+                );
+                // Mirror into the module_table snapshot so same-slot dispatch
+                // works (the load_binary arm does the same).
+                if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
+                    splice_and_track_loaded(ctx, dm);
+                }
             }
             Some(Ok(atom("ok")))
         }

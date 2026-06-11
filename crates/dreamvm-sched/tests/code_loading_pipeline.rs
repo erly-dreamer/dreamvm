@@ -512,6 +512,8 @@ fn code_atomic_load_commits_batch() {
                                      {{al_mod_b, \"al_mod_b.beam\", BB}}]),\n\
              {{file, _}} = code:is_loaded(al_mod_a),\n\
              {{file, _}} = code:is_loaded(al_mod_b),\n\
+             a = al_mod_a:hello(),\n\
+             b = al_mod_b:hello(),\n\
              atomic_ok.\n"
     );
     compile(&erlc, &dir, "al_caller", &caller_src);
@@ -524,6 +526,497 @@ fn code_atomic_load_commits_batch() {
             "code:atomic_load/1 must commit all modules and make them is_loaded"
         ),
         _ => panic!("expected atomic_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failing entry poisons the whole batch: the good module must NOT be
+/// committed. Real OTP 29: `code:atomic_load([good, {bad, F, <<"garbage">>}])`
+/// returns `{error,[{bad,badfile}]}` (only the failing entry listed) and
+/// `code:is_loaded(good)` stays `false`.
+#[test]
+fn code_atomic_load_partial_failure_commits_nothing() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-partial");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_pf_good",
+        "-module(al_pf_good).\n\
+         -export([hello/0]).\n\
+         hello() -> good.\n",
+    );
+
+    // The good module loads by atom from the code path (`dir` is on it);
+    // the bad entry supplies a binary that is not a BEAM file.
+    compile(
+        &erlc,
+        &dir,
+        "al_pf_caller",
+        "-module(al_pf_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Garbage = <<\"this is not a beam file\">>,\n\
+             {error, [{al_pf_bad, badfile}]} =\n\
+                 code:atomic_load([al_pf_good, {al_pf_bad, \"x.beam\", Garbage}]),\n\
+             false = code:is_loaded(al_pf_good),\n\
+             partial_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_pf_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "partial_ok",
+            "a failing entry must poison the batch; nothing committed"
+        ),
+        _ => panic!("expected partial_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module listed twice is rejected. Real OTP 29:
+/// `code:atomic_load([m, m])` returns `{error,[{m,duplicated}]}` (one
+/// entry, not two) and loads nothing.
+#[test]
+fn code_atomic_load_rejects_duplicated_module() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-dup");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_dup_mod",
+        "-module(al_dup_mod).\n\
+         -export([hello/0]).\n\
+         hello() -> dup.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "al_dup_caller",
+        "-module(al_dup_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {error, [{al_dup_mod, duplicated}]} =\n\
+                 code:atomic_load([al_dup_mod, al_dup_mod]),\n\
+             false = code:is_loaded(al_dup_mod),\n\
+             dup_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_dup_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "dup_ok",
+            "a duplicated module must reject the batch with reason `duplicated`"
+        ),
+        _ => panic!("expected dup_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module that still has old code rejects the batch with `not_purged`,
+/// and the sibling good entry is NOT committed. Real OTP 29 (probed via
+/// load v1 -> load v2 -> atomic_load v3): `{error,[{m,not_purged}]}` and
+/// the sibling stays unloaded.
+#[test]
+fn code_atomic_load_rejects_not_purged_and_commits_nothing() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-notpurged");
+
+    // Three versions of the same module, compiled from per-version subdirs
+    // (erlc requires module name == file name).
+    for (ver, body) in [("v1", "one"), ("v2", "two"), ("v3", "three")] {
+        let subdir = dir.join(ver);
+        std::fs::create_dir_all(&subdir).expect("mkdir version dir");
+        compile(
+            &erlc,
+            &subdir,
+            "al_np_mod",
+            &format!(
+                "-module(al_np_mod).\n\
+                 -export([hello/0]).\n\
+                 hello() -> {body}.\n"
+            ),
+        );
+    }
+    compile(
+        &erlc,
+        &dir,
+        "al_np_good",
+        "-module(al_np_good).\n\
+         -export([hello/0]).\n\
+         hello() -> good.\n",
+    );
+
+    let read_version = |ver: &str| -> String {
+        let bytes = std::fs::read(dir.join(ver).join("al_np_mod.beam")).expect("read version");
+        bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if i == 0 {
+                    b.to_string()
+                } else {
+                    format!(",{b}")
+                }
+            })
+            .collect()
+    };
+    let v1 = read_version("v1");
+    let v2 = read_version("v2");
+    let v3 = read_version("v3");
+
+    let caller_src = format!(
+        "-module(al_np_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B1 = <<{v1}>>,\n\
+             B2 = <<{v2}>>,\n\
+             B3 = <<{v3}>>,\n\
+             {{module, al_np_mod}} = code:load_binary(al_np_mod, \"al_np_mod.beam\", B1),\n\
+             {{module, al_np_mod}} = code:load_binary(al_np_mod, \"al_np_mod.beam\", B2),\n\
+             {{error, [{{al_np_mod, not_purged}}]}} =\n\
+                 code:atomic_load([{{al_np_mod, \"al_np_mod.beam\", B3}}, al_np_good]),\n\
+             false = code:is_loaded(al_np_good),\n\
+             np_ok.\n"
+    );
+    compile(&erlc, &dir, "al_np_caller", &caller_src);
+
+    let value = drive_caller(&dir, "al_np_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "np_ok",
+            "old code must reject the batch with `not_purged`, committing nothing"
+        ),
+        _ => panic!("expected np_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module with an `-on_load` function is rejected. Real OTP 29:
+/// `{error,[{m,on_load_not_allowed}]}`.
+#[test]
+fn code_atomic_load_rejects_on_load_module() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-onload");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_onload_mod",
+        "-module(al_onload_mod).\n\
+         -export([hello/0]).\n\
+         -on_load(init/0).\n\
+         init() -> ok.\n\
+         hello() -> onload.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "al_onload_caller",
+        "-module(al_onload_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {error, [{al_onload_mod, on_load_not_allowed}]} =\n\
+                 code:atomic_load([al_onload_mod]),\n\
+             false = code:is_loaded(al_onload_mod),\n\
+             onload_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_onload_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "onload_ok",
+            "an -on_load module must reject the batch with `on_load_not_allowed`"
+        ),
+        _ => panic!("expected onload_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The error families are short-circuiting stages, and `duplicated`
+/// (stage 1, checked over the raw input names BEFORE any loading) wins
+/// over `badfile` (stage 2). Real OTP 29:
+/// `[good, good, {bad, F, <<"garbage">>}]` -> `{error,[{good,duplicated}]}`
+/// -- the badfile entry is not reported, and nothing is loaded.
+#[test]
+fn code_atomic_load_duplicated_wins_over_badfile() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-dup-vs-badfile");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_dvb_mod",
+        "-module(al_dvb_mod).\n\
+         -export([hello/0]).\n\
+         hello() -> dvb.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "al_dvb_caller",
+        "-module(al_dvb_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Garbage = <<\"not a beam\">>,\n\
+             {error, [{al_dvb_mod, duplicated}]} =\n\
+                 code:atomic_load([al_dvb_mod, al_dvb_mod,\n\
+                                   {al_dvb_bad, \"x.beam\", Garbage}]),\n\
+             false = code:is_loaded(al_dvb_mod),\n\
+             dvb_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_dvb_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "dvb_ok"),
+        _ => panic!("expected dvb_ok, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `duplicated` is detected before file resolution: a module that does
+/// not even exist on the code path still reports `duplicated`, not
+/// `nofile`. Real OTP 29: `[missing, missing]` ->
+/// `{error,[{missing,duplicated}]}`.
+#[test]
+fn code_atomic_load_duplicated_wins_over_nofile() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-dup-missing");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_dm_caller",
+        "-module(al_dm_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {error, [{al_no_such_mod, duplicated}]} =\n\
+                 code:atomic_load([al_no_such_mod, al_no_such_mod]),\n\
+             dm_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_dm_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "dm_ok"),
+        _ => panic!("expected dm_ok, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// n occurrences of a module yield n-1 `duplicated` entries. Real
+/// OTP 29: `[m, m, m]` -> `{error,[{m,duplicated},{m,duplicated}]}`.
+#[test]
+fn code_atomic_load_triple_duplicate_yields_two_entries() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-triple-dup");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_td_caller",
+        "-module(al_td_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {error, [{al_td_mod, duplicated}, {al_td_mod, duplicated}]} =\n\
+                 code:atomic_load([al_td_mod, al_td_mod, al_td_mod]),\n\
+             td_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_td_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "td_ok"),
+        _ => panic!("expected td_ok, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `badfile` (stage 2) suppresses `on_load_not_allowed` (stage 3). Real
+/// OTP 29: `[onload_mod, {bad, F, <<"garbage">>}]` ->
+/// `{error,[{bad,badfile}]}` only.
+#[test]
+fn code_atomic_load_badfile_wins_over_on_load() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-badfile-vs-onload");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_bvo_onload",
+        "-module(al_bvo_onload).\n\
+         -export([hello/0]).\n\
+         -on_load(init/0).\n\
+         init() -> ok.\n\
+         hello() -> onload.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "al_bvo_caller",
+        "-module(al_bvo_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Garbage = <<\"not a beam\">>,\n\
+             {error, [{al_bvo_bad, badfile}]} =\n\
+                 code:atomic_load([al_bvo_onload,\n\
+                                   {al_bvo_bad, \"x.beam\", Garbage}]),\n\
+             bvo_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_bvo_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "bvo_ok"),
+        _ => panic!("expected bvo_ok, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Binary-form errors precede atom-form errors regardless of input
+/// order (OTP's `load_bins` runs before `load_mods`; `Error0 ++
+/// Error1`). Real OTP 29: `[missing, {bad, F, G}]` ->
+/// `{error,[{bad,badfile},{missing,nofile}]}`.
+#[test]
+fn code_atomic_load_binary_form_errors_precede_atom_form() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-err-order");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_eo_caller",
+        "-module(al_eo_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Garbage = <<\"not a beam\">>,\n\
+             {error, [{al_eo_bad, badfile}, {al_eo_missing, nofile}]} =\n\
+                 code:atomic_load([al_eo_missing,\n\
+                                   {al_eo_bad, \"x.beam\", Garbage}]),\n\
+             eo_ok.\n",
+    );
+
+    let value = drive_caller(&dir, "al_eo_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "eo_ok"),
+        _ => panic!("expected eo_ok, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed ELEMENT (not just a non-list argument) raises
+/// function_clause: `partition_load/3` checks every entry's shape
+/// before any other family. Real OTP 29: a tuple with a non-atom
+/// module, or a binary (non-list) filename, both raise.
+#[test]
+fn code_atomic_load_malformed_element_raises_function_clause() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-bad-element");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_be_caller",
+        "-module(al_be_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Bin = <<\"x\">>,\n\
+             A = try code:atomic_load([{1, \"f.beam\", Bin}]) of\n\
+                     R1 -> {unexpected, R1}\n\
+                 catch error:function_clause -> fc1\n\
+                 end,\n\
+             B = try code:atomic_load([{al_be_m, <<\"f.beam\">>, Bin}]) of\n\
+                     R2 -> {unexpected, R2}\n\
+                 catch error:function_clause -> fc2\n\
+                 end,\n\
+             {A, B}.\n",
+    );
+
+    let value = drive_caller(&dir, "al_be_caller");
+    match &value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+            (Repr::Atom(a), Repr::Atom(b)) => {
+                assert_eq!(a.atom().as_str(), "fc1", "non-atom module must raise");
+                assert_eq!(b.atom().as_str(), "fc2", "binary filename must raise");
+            }
+            _ => panic!("expected {{fc1, fc2}}, got {value:?}"),
+        },
+        _ => panic!("expected {{fc1, fc2}}, got {value:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A non-list argument raises `error:function_clause` (OTP:
+/// `atomic_load/1`'s `badarg` arm calls `error(function_clause, [Modules])`)
+/// -- it does NOT return an `{error, ...}` tuple.
+#[test]
+fn code_atomic_load_non_list_raises_function_clause() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-nonlist");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_nonlist_caller",
+        "-module(al_nonlist_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             try code:atomic_load(not_a_list) of\n\
+                 R -> {unexpected_return, R}\n\
+             catch\n\
+                 error:function_clause -> fc_ok\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "al_nonlist_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "fc_ok",
+            "a non-list argument must raise function_clause, not return a tuple"
+        ),
+        _ => panic!("expected fc_ok, got {value:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
