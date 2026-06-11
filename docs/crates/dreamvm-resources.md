@@ -55,48 +55,93 @@ becomes a priority.
   `ResourceRef::close(&self)` drop the wrapped value immediately
   (idempotent; `Option`-take pattern so `T::Drop` runs at most once).
   All surviving clones observe `is_closed() == true`.
-- `with_value<F, R>(&self, f: F) -> Result<R, ResourceError>`: borrows
-  the inner `T` through the `Mutex` guard; returns
-  `Err(ResourceError::AlreadyClosed)` after close.
+- `with_value<F, R>(&self, f: F) -> Result<R, ResourceError>` and
+  `with_value_mut<F, R>(&self, f: F) -> Result<R, ResourceError>`: borrow
+  the inner `T` (`&T` / `&mut T`) through the `Mutex` guard; return
+  `Err(ResourceError::AlreadyClosed)` after close. `with_value_mut` is the
+  path `dreamvm-rust-process::RustProcessHost::drive` uses to call
+  `RustProcess::handle_message(&mut self, ...)`.
 - `ResourceError`: `AlreadyClosed` and `TypeMismatch { expected, actual }`.
 - `strong_count()` on both `Resource<T>` and `ResourceRef` for
   debugging / tracing.
-- `socket_delivery` module (A7, v0.5): a process-global registry that pumps
+- `socket_delivery` module (A7, v0.5): a per-VM registry that pumps
   active-mode socket messages from the socket BIF crates' reader tasks to the
   scheduler. See below.
-- `async_bif` module (K1, v0.5): the blocking-I/O BIF trap-and-resume registry.
-  See below.
+- `async_bif` module (K1, v0.5): per-VM current-pid attribution for async-BIF
+  resource ownership. The trap-and-resume registry it once held was deleted in
+  task #4 chunk 6; the surviving substrate is the per-process `pending_trap`
+  future. See below.
+- `dist_inbox` module (v0.5): the distribution-event inbox plus the
+  `DistInboxRouter` that fans node-up / node-down / message events out to the
+  schedulers. See below.
+- `inet_async_inbox` module (v0.5): a process-global MPSC buffer for
+  `prim_inet:async_accept/2` completions (`{inet_async, ...}` terms), drained
+  by the scheduler at slot entry. See below.
+- `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
+  events delivered to the signal-handler process. See below.
 
-## `async_bif` -- blocking-I/O BIF trap registry (K1)
+## `async_bif` -- async-BIF ownership attribution (K1 remnant)
 
-The substrate for the BIF trapping convention. When a process calls a blocking
-I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`), the BIF must not `block_on` the
-single scheduler thread (that wedges the whole VM). It instead **traps**: spawns
-a tokio driver task for the I/O future, registers the result channel here under
-the caller pid (`arm`), and raises the trap-intent thread-local
-(`set_pending_trap`). The interpreter consumes the flag after dispatch
-(`take_pending_trap`) and parks the caller; the scheduler drains completed traps
-each slot (`drain`) and resumes the caller with the result term.
+Originally the blocking-I/O BIF trap-and-resume registry. The trap substrate
+(`TrapResult`, `PendingTrap`, `CompletedTrap`, the global
+`Mutex<HashMap<Pid, PendingTrap>>` registry, and the `arm` / `drain` /
+`has_pending` / `cancel` / `retain` / `set_pending_trap` / `take_pending_trap`
+functions) was deleted in task #4 chunk 6 when trapping migrated to a
+per-process `Process::pending_trap` future driven by
+`Scheduler::resume_completed_traps`. The module now holds only the per-VM
+current-pid attribution slot.
 
-Same layer-placement reasoning as `socket_delivery`: the producer (a BIF crate,
-L6/L7) and the consumer (the scheduler, L7) both reach down to this L5 registry,
-neither up to the other. Stays sans-IO -- holds a `std::sync::mpsc::Receiver`
-and two thread-locals (the trap-intent flag and the current-process pid the
-scheduler publishes via `set_current_pid` so a BIF can recover its own pid);
-the tokio driver task lives in the BIF crate. `TrapFuture` (the type stored
-in `Process::pending_trap`) resolves to `Result<Term, Exception>`, allowing an
-async BIF to inject an exception at resume -- the old `TrapResult = Term` shape
-only handled the success path. A disconnected channel (driver task dropped
-without sending) resumes the process with `{error, closed}` rather than leaking
-a permanently-parked process. Full
-convention: `docs/design/03-concurrency-run-loop.md`. (This module adds the
-`dreamvm-error`-free `erly-symbols` dependency for the `{error, closed}` atom;
-it does not depend on `dreamvm-error`.)
+When a blocking BIF constructs a socket/TLS resource it stamps the resource
+with the pid of the process currently being driven, read via
+`owning_pid_attribution()`, so that `close_owned_sockets_for_owner` can clean
+up handles on process exit. The pid lives on a per-VM `AsyncBifVmState` that
+each `Scheduler` owns in an `Arc` and installs into a slot-scoped thread-local
+(`set_current_vm_state` / `clear_current_vm_state`), mirroring the
+`socket_delivery` install discipline; off-slot callers (unit tests without a
+Scheduler) fall back to a per-OS-thread default. Two Schedulers each carry a
+distinct `Arc`, so an attribution read inside a slot returns only the pid that
+slot's owning Scheduler stamped.
+
+Public surface: `AsyncBifVmState` (`new`, `set_current_pid`,
+`clear_current_pid`, `current_pid`), the install pair
+`set_current_vm_state` / `clear_current_vm_state`, the readers
+`current_vm_state` / `fallback_vm_state` / `current_or_fallback`, the free
+helpers `set_current_pid` / `clear_current_pid` / `current_pid`, and the
+intent-named `owning_pid_attribution`. Sans-IO: only `Arc`, `RwLock`, and a
+thread-local. This module depends on `erly-symbols` for `Pid`; it does not
+depend on `dreamvm-error`.
+
+## `dist_inbox` -- distribution-event inbox and router
+
+The cross-node event path. The distribution layer pushes `DistEvent`s
+(node-up, node-down with a `DistInboxNodeDownCause`, and delivered messages)
+onto a `DistInbox` (`DistInboxSender` / `DistInboxReceiver` channel ends); the
+`DistInboxRouter` drains them and routes each event to the scheduler that owns
+the target process. v0.5 routes everything to the single scheduler; the router
+carries the pid-affinity routing shape that multi-scheduler v0.6 needs.
+Same layer-placement reasoning as `socket_delivery`: the producer (the
+distribution crate) and the consumer (the scheduler) both reach down to this
+L5 inbox, neither up to the other. Sans-IO.
+
+## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
+
+Two narrow process-global MPSC buffers feeding the scheduler at slot entry.
+`inet_async_inbox` carries `prim_inet:async_accept/2` completions as
+`InetAsyncCompletion { to, msg }` (the `{inet_async, ListenSocket, Ref,
+Result}` term shape `inet_drv.c` posts); `os_signal_inbox` carries
+`OsSignalEvent`s for the OS-signal handler process. Both are
+`OnceLock<Mutex<Vec<T>>>` singletons with a `push` producer side and a `drain`
+consumer side, sans-IO. They are process-global rather than per-VM (unlike
+`socket_delivery` and `async_bif`); see the multi-VM note under Out of scope.
 
 ## `socket_delivery` -- active-mode socket message registry (A7)
 
 The `socket_delivery` module is the shared home for active-mode socket
-delivery, sitting between the producer (the tokio reader tasks spawned by
+delivery. Each `Scheduler` owns one `SocketDeliveryRegistry` in an `Arc` and
+installs it into a slot-scoped thread-local (mirroring `async_bif` and the
+`vm_registries` discipline), so two VMs in the same process never
+cross-deliver; off-slot callers fall back to a process-wide instance. It sits
+between the producer (the tokio reader tasks spawned by
 `dreamvm-bif-inet` at L6 / `dreamvm-bif-ssl` at L7) and the consumer (the
 scheduler's `run_one` at L7). It lives here, not in `dreamvm-port` (L7) beside
 `PortTable`, because `dreamvm-bif-inet` (L6) cannot depend upward on L7: ports
@@ -129,6 +174,8 @@ impl<T: ResourceState> Resource<T> {
     pub fn close(self);   // idempotent; runs T::drop immediately
     pub fn with_value<F, R>(&self, f: F) -> Result<R, ResourceError>
     where F: FnOnce(&T) -> R;
+    pub fn with_value_mut<F, R>(&self, f: F) -> Result<R, ResourceError>
+    where F: FnOnce(&mut T) -> R;
     pub fn as_resource_ref(&self) -> ResourceRef;
     pub fn type_name(&self) -> &'static str;
 }
@@ -170,7 +217,10 @@ At v0.4 P1: `dreamvm-term` (path dep). `ErasedResource` and `ResourceRef`
 moved to `dreamvm-term` at P1 so that `Repr::Resource(ResourceRef)` can
 live at layer 4 without inverting the dependency graph. `dreamvm-resources`
 implements `ErasedResource` on its `ResourceInner<T>` and re-exports both
-types for backwards-compat. No other DREAM-crate dependencies.
+types for backwards-compat. `erly-symbols` supplies the canonical `Pid` the
+`async_bif`, `dist_inbox`, and inbox modules use (identity types live once in
+`erly-symbols`, ADR 0004). `loom` is a `cfg(loom)`-only dev dependency for the
+model-checking harness. No other DREAM-crate dependencies.
 
 ## Out of scope
 
@@ -185,6 +235,16 @@ types for backwards-compat. No other DREAM-crate dependencies.
 - **NIF ABI.** NIFs as an external C interface are a v0.4+ concern
   per `docs/design/02-roadmap.md`. `dreamvm-resources` serves
   internal Rust BIFs only at v0.2.
+- **Multi-VM isolation of `inet_async_inbox` / `os_signal_inbox`.**
+  These two inboxes are process-global `OnceLock<Mutex<Vec<T>>>`
+  singletons, not per-VM `Arc`-installed registries like
+  `socket_delivery` and `async_bif`. Two Schedulers in the same OS
+  process would share one buffer. DREAM is single-tenant and the
+  single-pool VM owns its OS thread, so there is no cross-VM mixing
+  today; multi-tenant / multi-pool isolation is explicitly v0.6-OUT
+  (`docs/stewardship/trust-model.md`). The per-VM lift for these two
+  inboxes is the same pattern `socket_delivery` already carries and
+  is cheap to apply if a multi-pool scheduler ever lands.
 
 ### Deferred (with engineering reason)
 
@@ -215,7 +275,8 @@ types for backwards-compat. No other DREAM-crate dependencies.
 ## Definition of done
 
 - [x] `Resource<T>` defined with `new`, `clone`, `close`, `is_closed`,
-  `with_value`, `as_resource_ref`, `strong_count`, `type_name`.
+  `with_value`, `with_value_mut`, `as_resource_ref`, `strong_count`,
+  `type_name`.
 - [x] `ResourceRef` defined with `is_closed`, `close`, `strong_count`,
   `type_name`, `ptr_eq`. (`type_mismatch_error` removed at v0.4 P1;
   see Public API section note.)
@@ -226,8 +287,13 @@ types for backwards-compat. No other DREAM-crate dependencies.
 - [x] Drop coordination hook: `ResourceRef` backed by
   `Arc<dyn ErasedResource>` with `is_closed` / `force_close`; GC
   can wire it in at A6 without further changes to this crate.
-- [x] 21 constructed-input unit tests: create / clone / drop / close /
-  use-after-close / ResourceRef lifecycle / error display.
+- [x] 40 constructed-input unit tests: `Resource<T>` / `ResourceRef`
+  lifecycle (create / clone / drop / close / use-after-close / error
+  display) plus the `async_bif`, `dist_inbox`, and `socket_delivery`
+  module invariants.
+- [x] Loom concurrency harness (`tests/loom_socket_delivery.rs`): 2
+  model-checked tests over `SocketDeliveryRegistry` concurrent
+  register + drain and concurrent id monotonicity.
 - [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
@@ -237,15 +303,26 @@ types for backwards-compat. No other DREAM-crate dependencies.
 - Ref-count increment/decrement (clone, close, drop): atomic ops;
   under 10ns on the hot path.
 - `with_value`: one Mutex lock/unlock; under 50ns uncontended.
-- Benchmarks: criterion harness (C4 chunk); resource-lifecycle
-  baselines included.
+- Benchmarks: no criterion harness in this crate yet. Resource-lifecycle
+  baselines are deferred to the C4 chunk (no `benches/` target or
+  criterion dependency is wired today).
 
 ## Test strategy
 
-- **Constructed-input tests (21)**: create / access / close sequence;
-  close is idempotent (T::drop runs exactly once); use-after-close
-  returns `AlreadyClosed`; `ResourceRef::close` runs drop immediately;
-  `strong_count` reflects all clone contributions; error Display.
+- **Constructed-input tests (40)**: `Resource<T>` / `ResourceRef`
+  lifecycle -- create / access / close sequence; close is idempotent
+  (T::drop runs exactly once); use-after-close returns `AlreadyClosed`;
+  `ResourceRef::close` runs drop immediately; `strong_count` reflects
+  all clone contributions; error Display. Plus the per-VM `async_bif`
+  attribution isolation, `dist_inbox` routing, and `socket_delivery`
+  active-mode state-machine invariants.
+- **Loom model-checking** (`tests/loom_socket_delivery.rs`,
+  `cfg(loom)`): 2 tests exercising `SocketDeliveryRegistry` under
+  concurrent register + drain (exactly-once delivery) and concurrent
+  id allocation (distinct ids). Run with
+  `RUSTFLAGS="--cfg loom" cargo test --test loom_socket_delivery`; not
+  compiled into normal builds. See `docs/stewardship/resilience.md` for
+  the model-checking discipline.
 - **Real fixtures**: deferred to C3. Resource lifecycle is
   transitively exercised by the B3 process BIF rewrite's end-to-end
   tests.
