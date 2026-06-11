@@ -14,11 +14,15 @@
 //!
 //! ## Idempotency (post-mortem #16)
 //!
-//! The `generated_at`, `git_commit`, and all `[sources]` entries are only
-//! written when at least one source sha256 has changed relative to the
-//! last-written provenance. Running `gen-fixtures` twice on an unchanged
-//! tree produces identical `.provenance.toml` bytes -- the second run
-//! detects no hash changes and leaves the file untouched.
+//! The `generated_at`, `git_commit`, and all `[sources]` entries are
+//! rewritten when ANY of the following differ from the last-written
+//! provenance: a source sha256 (`.erl` or `.S`), the pinned OTP version, or
+//! the current git commit. Running `gen-fixtures` twice on an unchanged tree
+//! at the same commit and OTP pin produces identical `.provenance.toml` bytes
+//! -- the second run detects no drift and leaves the file untouched. An OTP
+//! pin bump or a commit change refreshes provenance even when every source
+//! byte is identical, so `otp_version`/`generated_at`/`git_commit` never go
+//! stale (BC F-0001).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -127,17 +131,21 @@ fn gen_one_location(
     std::fs::create_dir_all(&loc.fixtures_dir)
         .map_err(|e| format!("creating fixtures dir {}: {e}", loc.fixtures_dir.display()))?;
 
-    // Walk sources/ and classify by extension.
+    // Walk sources/ and classify by extension. `.erl` sources are compiled;
+    // `.S` (hand-crafted assembly) sources are NOT compiled here (their `.beam`
+    // is committed pre-built) but DO carry provenance so a `.S` edit is caught.
     let entries = std::fs::read_dir(&loc.sources_dir)
         .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?;
 
     let mut erl_sources: Vec<PathBuf> = Vec::new();
+    let mut asm_sources: Vec<PathBuf> = Vec::new();
 
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading sources entry: {e}"))?;
         let path = entry.path();
         match path.extension().and_then(|e| e.to_str()) {
             Some("erl") => erl_sources.push(path),
+            Some("S") => asm_sources.push(path),
             Some("ex") => {
                 // v0.2+: Elixir sources are reserved; skip at v0.1.
                 eprintln!(
@@ -159,6 +167,7 @@ fn gen_one_location(
     }
 
     erl_sources.sort();
+    asm_sources.sort();
 
     if erl_sources.is_empty() {
         return Err(format!(
@@ -168,8 +177,17 @@ fn gen_one_location(
         ));
     }
 
-    // Compute sha256 for each source file BEFORE compiling. Used in provenance;
-    // also enables idempotency checks (post-mortem #T + #16).
+    // Compute sha256 for each provenance-bearing source BEFORE compiling. Used
+    // in provenance; also enables idempotency checks (post-mortem #T + #16).
+    // Provenance covers `.erl` plus `.S` assembly sources that have a committed
+    // `.beam`; a `.S` source with no matching `.beam` is not recorded (matches
+    // refresh-fixture-provenance). When both `.erl` and `.S` exist for a stem,
+    // `.erl` wins (it is the compiled source of record).
+    let erl_stems: std::collections::HashSet<String> = erl_sources
+        .iter()
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+        .collect();
+
     let mut source_hashes: Vec<(String, String)> = Vec::new();
     for source in &erl_sources {
         let stem = source
@@ -180,14 +198,48 @@ fn gen_one_location(
         let sha256_hex = sha256_of_file(source)?;
         source_hashes.push((stem, sha256_hex));
     }
+    for source in &asm_sources {
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
+        // `.erl` takes precedence when both exist for the same stem.
+        if erl_stems.contains(&stem) {
+            continue;
+        }
+        // Only record `.S` sources that have a committed `.beam`.
+        let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+        if !beam_path.exists() {
+            eprintln!(
+                "gen-fixtures [{label}]: skipping {stem}.S provenance (no matching .beam)",
+                label = loc.label
+            );
+            continue;
+        }
+        let sha256_hex = sha256_of_file(source)?;
+        source_hashes.push((stem, sha256_hex));
+    }
+    source_hashes.sort_by(|a, b| a.0.cmp(&b.0));
 
     let provenance_path = loc.fixtures_dir.join(".provenance.toml");
     let existing_hashes = read_existing_source_hashes(&provenance_path);
 
-    let hashes_changed = source_hashes
-        .iter()
-        .any(|(stem, hash)| existing_hashes.get(stem.as_str()).map(String::as_str) != Some(hash))
-        || existing_hashes.len() != source_hashes.len();
+    let hashes_changed = source_hashes_changed(&existing_hashes, &source_hashes);
+
+    // Provenance must also be rewritten when the pinned OTP version or the git
+    // commit differs from what was last recorded, even if every source byte is
+    // identical (BC F-0001). An OTP pin bump regenerates the `.beam` bytes
+    // without touching the `.erl`/`.S` sources, so guarding solely on source
+    // hashes would leave `otp_version`/`generated_at`/`git_commit` stale.
+    let recorded_otp = read_otp_version_from_provenance(&provenance_path);
+    let recorded_commit = read_git_commit_from_provenance(&provenance_path);
+    let current_commit = current_git_commit(workspace_root)?;
+
+    let otp_changed = recorded_otp.as_deref() != Some(otp_version);
+    let commit_changed = recorded_commit.as_deref() != Some(current_commit.as_str());
+
+    let provenance_stale = hashes_changed || otp_changed || commit_changed;
 
     let mut compiled = 0usize;
     for source in &erl_sources {
@@ -200,8 +252,8 @@ fn gen_one_location(
         compiled += 1;
     }
 
-    if hashes_changed {
-        let git_commit = current_git_commit(workspace_root)?;
+    if provenance_stale {
+        let git_commit = current_commit;
         let generated_at = chrono_free_timestamp();
 
         let mut sources_section = String::new();
@@ -212,7 +264,7 @@ fn gen_one_location(
         let provenance = format!(
             "# Generated by: cargo xtask gen-fixtures\n\
              # Do not hand-edit. Regenerate via the same command.\n\
-             # [sources] records the SHA-256 of each .erl source file so that\n\
+             # [sources] records the SHA-256 of each .erl / .S source file so that\n\
              # stale .beam files can be detected without re-running the OTP compiler.\n\
              # Post-mortem items #T + #16.\n\
              \n\
@@ -225,13 +277,19 @@ fn gen_one_location(
         );
         std::fs::write(&provenance_path, &provenance)
             .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
+        let reason = match (hashes_changed, otp_changed, commit_changed) {
+            (true, _, _) => "source hashes changed",
+            (false, true, _) => "OTP version changed",
+            (false, false, true) => "git commit changed",
+            (false, false, false) => "stale", // unreachable given provenance_stale
+        };
         eprintln!(
-            "gen-fixtures [{label}]: provenance updated (source hashes changed)",
+            "gen-fixtures [{label}]: provenance updated ({reason})",
             label = loc.label
         );
     } else {
         eprintln!(
-            "gen-fixtures [{label}]: provenance unchanged (all source hashes match)",
+            "gen-fixtures [{label}]: provenance unchanged (sources, OTP, and commit all match)",
             label = loc.label
         );
     }
@@ -994,6 +1052,33 @@ fn read_otp_version_from_provenance(provenance_path: &Path) -> Option<String> {
         .map(String::from)
 }
 
+/// Return true if the freshly-computed source hashes differ from what is
+/// recorded in provenance: any stem's hash changed, a stem was added, or a
+/// stem was removed.
+fn source_hashes_changed(
+    existing: &HashMap<String, String>,
+    computed: &[(String, String)],
+) -> bool {
+    computed
+        .iter()
+        .any(|(stem, hash)| existing.get(stem.as_str()).map(String::as_str) != Some(hash))
+        || existing.len() != computed.len()
+}
+
+/// Read the `git_commit` field from an existing `.provenance.toml`.
+///
+/// Returns `None` if the file does not exist or the field is absent. Used by
+/// `gen-fixtures` to detect a commit change that should refresh provenance even
+/// when source bytes are unchanged (BC F-0001).
+fn read_git_commit_from_provenance(provenance_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(provenance_path).ok()?;
+    let table: toml::Value = toml::from_str(&text).ok()?;
+    table
+        .get("git_commit")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
 /// Return the pinned OTP version from `mise.toml`, or "unknown" on failure.
 ///
 /// Used by `refresh-fixture-provenance` when no existing provenance is present
@@ -1242,6 +1327,93 @@ arith     = \"cafebabe\"\n\
             ver.is_none(),
             "missing provenance file must return None for otp_version"
         );
+    }
+
+    /// `read_git_commit_from_provenance` extracts the commit from a valid file.
+    #[test]
+    fn read_git_commit_from_provenance_parses_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("prov.toml");
+        std::fs::write(
+            &path,
+            "otp_version = \"29.0.1\"\ngit_commit = \"deadbeefcafe\"\n",
+        )
+        .expect("write must succeed");
+        assert_eq!(
+            read_git_commit_from_provenance(&path).as_deref(),
+            Some("deadbeefcafe"),
+            "must extract git_commit from provenance"
+        );
+    }
+
+    /// `read_git_commit_from_provenance` returns None when the field is absent.
+    #[test]
+    fn read_git_commit_from_provenance_absent_returns_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("prov.toml");
+        std::fs::write(&path, "otp_version = \"29.0.1\"\n").expect("write must succeed");
+        assert!(read_git_commit_from_provenance(&path).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // source_hashes_changed -- provenance drift trigger
+    // -----------------------------------------------------------------------
+
+    /// Identical recorded and computed hashes -> no change.
+    #[test]
+    fn source_hashes_changed_identical_is_false() {
+        let existing: HashMap<String, String> = [
+            ("a".to_string(), "h1".to_string()),
+            ("b".to_string(), "h2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let computed = vec![
+            ("a".to_string(), "h1".to_string()),
+            ("b".to_string(), "h2".to_string()),
+        ];
+        assert!(!source_hashes_changed(&existing, &computed));
+    }
+
+    /// A changed hash for an existing stem -> change detected.
+    #[test]
+    fn source_hashes_changed_modified_hash_is_true() {
+        let existing: HashMap<String, String> =
+            [("a".to_string(), "h1".to_string())].into_iter().collect();
+        let computed = vec![("a".to_string(), "DIFFERENT".to_string())];
+        assert!(source_hashes_changed(&existing, &computed));
+    }
+
+    /// A newly added source (e.g. a freshly-included `.S` fixture) -> change.
+    /// This is the BC/R2 F-0005 case: the `.S`-backed entry that the old
+    /// `.erl`-only path dropped now appears, which must trigger a rewrite.
+    #[test]
+    fn source_hashes_changed_added_stem_is_true() {
+        let existing: HashMap<String, String> = [("erl_one".to_string(), "h1".to_string())]
+            .into_iter()
+            .collect();
+        // Computed set now also includes a `.S`-backed stem.
+        let computed = vec![
+            ("erl_one".to_string(), "h1".to_string()),
+            ("bs_test_tail2_fixture".to_string(), "asmhash".to_string()),
+        ];
+        assert!(
+            source_hashes_changed(&existing, &computed),
+            "a newly included source stem must trigger a provenance rewrite"
+        );
+    }
+
+    /// A removed stem (count shrank) -> change.
+    #[test]
+    fn source_hashes_changed_removed_stem_is_true() {
+        let existing: HashMap<String, String> = [
+            ("a".to_string(), "h1".to_string()),
+            ("b".to_string(), "h2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let computed = vec![("a".to_string(), "h1".to_string())];
+        assert!(source_hashes_changed(&existing, &computed));
     }
 
     /// `check-fixture-provenance` succeeds when .beam, .erl source, and
