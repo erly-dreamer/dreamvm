@@ -772,7 +772,6 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
 #[cfg(unix)]
 #[test]
 fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
-    use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -824,29 +823,81 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
         .spawn()
         .expect("spawn daemon");
 
-    // The acceptance app boot involves loading hundreds of BEAM modules; give
-    // it a generous window before we signal.
-    std::thread::sleep(Duration::from_secs(15));
+    // Drain stdout into a shared buffer on a background thread so the test can
+    // poll for the readiness banner while the boot is still in progress. The
+    // earlier fixed 15s sleep was too short on debug builds where a full
+    // Phoenix boot takes 30+ seconds, and was a worse test design anyway: we
+    // want to react to the actual readiness signal, not a guessed deadline.
+    use std::sync::{Arc, Mutex};
+    let stdout_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_drain = {
+        let buf = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let mut pipe = stdout_pipe;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut pipe, &mut chunk)
+                && n > 0
+            {
+                if let Ok(mut g) = buf.lock() {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        })
+    };
+    let stderr_drain = {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut pipe = stderr_pipe;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut pipe, &mut chunk)
+                && n > 0
+            {
+                if let Ok(mut g) = buf.lock() {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        })
+    };
 
-    let still_running = child.try_wait().expect("try_wait").is_none();
-    if !still_running {
-        // Daemon exited early -- collect output for the diagnostic.
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        let _ = std::fs::remove_file(&toml_path);
-        panic!("daemon exited before SIGTERM; boot failed.\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    // Wait for the readiness banner. 90s ceiling is generous enough for a
+    // debug-build Phoenix boot on a loaded test machine; on release builds or
+    // CI the loop exits in a couple of seconds.
+    let boot_deadline = Instant::now() + Duration::from_secs(90);
+    let ready_marker = "started application dream_acceptance";
+    loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            // Daemon exited before readiness -- boot failed.
+            let _ = stdout_drain.join();
+            let _ = stderr_drain.join();
+            let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let _ = std::fs::remove_file(&toml_path);
+            panic!(
+                "daemon exited before readiness banner; boot failed with {s:?}.\n\
+                 stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        if let Ok(g) = stdout_buf.lock()
+            && g.contains(ready_marker)
+        {
+            break;
+        }
+        if Instant::now() > boot_deadline {
+            let _ = child.kill();
+            let _ = stdout_drain.join();
+            let _ = stderr_drain.join();
+            let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let _ = std::fs::remove_file(&toml_path);
+            panic!(
+                "daemon did not log {ready_marker:?} within 90s.\n\
+                 stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     let pid = child.id().to_string();
@@ -869,20 +920,12 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    // Daemon exited; join the drain threads before reading the buffers so we
+    // get the full final stdout/stderr (including "shutdown complete").
+    let _ = stdout_drain.join();
+    let _ = stderr_drain.join();
+    let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let _ = std::fs::remove_file(&toml_path);
 
     assert!(
@@ -890,8 +933,8 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
         "daemon must exit 0 after SIGTERM, got {status:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stdout.contains("started application dream_acceptance"),
-        "expected 'started application dream_acceptance' in stdout.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        stdout.contains(ready_marker),
+        "expected {ready_marker:?} in stdout.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
         stdout.contains("shutdown complete"),

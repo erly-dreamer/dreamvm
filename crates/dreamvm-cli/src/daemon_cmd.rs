@@ -1130,6 +1130,44 @@ async fn run_node(
         println!("dreamvm daemon: health probe binding on {bind_addr}");
     }
 
+    // Install signal handlers BEFORE the boot work below. A real Phoenix
+    // boot can take 30+ seconds on a debug build; if SIGTERM hits during
+    // that window before the handlers are wired up, the default disposition
+    // terminates the process with exit code 143 (SIGTERM) and the operator
+    // never sees the orderly shutdown banner. Installing the SIGUSR1 /
+    // SIGUSR2 / SIGHUP handlers here also means operators can request a
+    // crashdump (SIGUSR1) or rotate logs (SIGHUP) during a slow boot.
+    install_signal_handlers(
+        config.crashdump.path.clone(),
+        config.crashdump.dump_seconds,
+        config.crashdump.format,
+    );
+
+    // Boot-time SIGTERM watchdog: catch SIGTERM during the boot phase and
+    // exit cleanly. The orderly-drain SIGTERM handler lives inside
+    // `wait_for_shutdown`, called from `drive_scheduler_until_signal` AFTER
+    // boot. During boot there is nothing to drain (the scheduler is being
+    // primed; the app tree is half-up), so exit(0) is the right action --
+    // the boot-time semantics of "stop now" are "stop now".
+    //
+    // The watchdog is aborted once boot completes, just before
+    // `drive_scheduler_until_signal` so `wait_for_shutdown` can install
+    // its own handler for the orderly-drain path. tokio's kernel-level
+    // sigaction stays installed across the swap; each `signal()` call
+    // returns its own Stream over the same registry.
+    let boot_sigterm_watch = {
+        use tokio::signal::unix::{SignalKind, signal};
+        tokio::spawn(async {
+            let mut term = match signal(SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            term.recv().await;
+            eprintln!("dreamvm daemon: SIGTERM during boot -- exiting");
+            std::process::exit(0);
+        })
+    };
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -1240,16 +1278,12 @@ async fn run_node(
     // Tracked in backlog as task #101 (blocked on eval substrate / Chain C).
     read_erlang_startup_file(&mut scheduler);
 
-    // Install SIGUSR1 / SIGUSR2 / SIGHUP signal handlers. These are installed
-    // after boot completes (the tokio runtime is live at this point) but before
-    // the drive loop so a SIGUSR1 crashdump request during normal operation is
-    // handled. The handlers run on separate tokio tasks so they do not block the
-    // scheduler drive thread.
-    install_signal_handlers(
-        config.crashdump.path.clone(),
-        config.crashdump.dump_seconds,
-        config.crashdump.format,
-    );
+    // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
+    // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,
+    // which runs the orderly drain. tokio's kernel-level handler stays
+    // installed across the abort; the next `signal(SIGTERM)` call returns a
+    // fresh Stream that receives future SIGTERMs.
+    boot_sigterm_watch.abort();
 
     // Emit `READY=1` on `$NOTIFY_SOCKET` (systemd sd_notify protocol). Called
     // after all applications are started so a `Type=notify` service unit reports
