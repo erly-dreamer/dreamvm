@@ -1262,6 +1262,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-resources",
  "dreamvm-term",
+ "dreamvm-test-harness",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-otp-harness",
@@ -1269,8 +1270,10 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
+ "serde",
  "thiserror",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

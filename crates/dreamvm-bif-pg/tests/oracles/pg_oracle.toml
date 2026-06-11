@@ -214,3 +214,30 @@ args = "s, Ref  (Ref from monitor_scope/1)"
 expected_value = "ok"
 description = "demonitor/2 always returns ok in OTP 29 (idempotent via data_publisher)"
 otp_verification = "{Ref,_}=pg:monitor_scope(s), ok=pg:demonitor(s,Ref), ok=pg:demonitor(s,Ref)."
+
+# ---------------------------------------------------------------------------
+# leave/3 -- removing a joined pid returns ok; removing a non-member returns
+# not_joined. OTP returns not_joined only when NONE of the listed pids were
+# members. (pg.erl::leave/3 lines 259-268)
+#
+# Verified against live OTP 29.0.1 (kernel-11.0.1):
+#   {ok,_}=pg:start_link(s), ok=pg:join(s,g,self()),
+#   ok        = pg:leave(s, g, self()),   (member removed)
+#   not_joined = pg:leave(s, g, self()).  (no longer a member)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "leave_joined_member_returns_ok"
+bif = "leave"
+args = "s, g, <joined pid>  (after pg:join(s, g, Pid))"
+expected_value = "ok"
+description = "leave/3 returns ok when at least one listed pid was a member"
+otp_verification = "ok=pg:join(s,g,self()), ok=pg:leave(s,g,self())."
+
+[[entries]]
+name = "leave_non_member_returns_not_joined"
+bif = "leave"
+args = "s, g2, <never-joined pid>"
+expected_value = "not_joined"
+description = "leave/3 returns not_joined when none of the listed pids were members"
+otp_verification = "{ok,_}=pg:start_link(s), not_joined=pg:leave(s,g2,self())."
