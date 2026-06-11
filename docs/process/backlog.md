@@ -834,6 +834,223 @@ specific v0.6 use case + wire-up location.
   records (`is_native_record` always branches away in current OTP
   stdlib). See `docs/process/opcode-coverage-audit-2026-06-06.md`.
 
+## Audit round 2 (2026-06-11): cross-crate items with fix locations + decisions
+
+The two-round independent audit (`~/audits/dreamvm/findings*/`) landed
+dozens of in-crate fixes plus a build wave (see *Shipped* below). These
+are the remaining items whose fix spans crates a single-crate agent
+could not touch. Full auditor-side detail (OTP cites, exact line refs)
+is in `~/audits/dreamvm/cross-crate-todo.md`; open stewardship questions
+are in `~/audits/dreamvm/needs-guidance.md`. `DECISION:` marks a
+direction the PM has already settled; `NEEDS DANIEL:` marks a
+stewardship/ADR call.
+
+### Critical (corrupts running processes / production paths)
+
+- **Per-process live-frame tracking for `soft_purge` / `check_process_code`.**
+  `CodeServer::{soft,hard}_purge` (`dreamvm-code-server`) scan
+  `Process.spawn_intent`, but `sched::drain::drain_spawn_intents`
+  `take()`s `spawn_intent` once a process materializes -- so a process
+  running OLD code past its spawn frame is invisible, and `soft_purge`
+  returns `true` (purges live code) under it. `interp::check_process_code/2,3`
+  is hard-coded `false` for the same root cause. **This breaks the
+  headline Phoenix rolling-reload workload** (purge can drop code a live
+  session still runs). OTP `erts_code_purger.erl::check_proc_code/4`
+  (:186-245). FIX: a per-process "holds live frames in module M?" query
+  in `dreamvm-process`/`dreamvm-interp` (the call stack lives layer-7;
+  same layer-6/7 split as `process_info(backtrace)`), consumed by the
+  code-server scan. A real failing test needs a running old-code process,
+  not the synthetic `spawn_intent` re-insert. XL, architectural.
+
+- **`sched::boot_executor::drive_until_exit` async-delivery race.**
+  (`crates/dreamvm-sched/src/controllers/boot_executor.rs` ~521-531, the
+  `RunResult::Drained` -> `next_timer_deadline` sleep.) When no process is
+  `TrapWaiting` but a socket delivery is in flight, the loop sleeps all the
+  way to the nearest `receive ... after` deadline without re-draining the
+  socket-delivery registry -- so a `{tcp,...}`/`{ssl,...}` payload pushed by
+  a reader task during the sleep is not delivered until a far-off timer
+  fires. Affects the **production boot path** and leaves the six `tcp_*`
+  probes latently flaky (one was stabilized in-test this session). FIX: cap
+  the sleep to a small poll interval when
+  `scheduler.socket_delivery_registry().registration_count() > 0`.
+
+### BEAM-compat divergences (v0.6-IN)
+
+- **ETS compiled match-spec must be a magic ref.** `ets:match_spec_compile/1`
+  returns `{'$dream_ms', Spec}` (a tuple); OTP returns a MAGIC REF
+  (`erts_db_make_match_prog_ref`), and `ets:is_compiled_ms/1` checks it.
+  Observable via `is_reference/1`. Same representation class as `re:compile`,
+  `binary:compile_pattern`, and zlib stream handles (all `Repr::Resource`
+  where OTP uses `reference()`) -- treat as ONE cross-cutting work item.
+  FIX: magic-ref support in `dreamvm-term` + a ref allocator threaded into
+  the ETS BIF dispatch convention + a session `Ref -> compiled program` store.
+- **Distribution live-path name/alias resolution.** Single-peer legacy path
+  fixed; the live daemon path (`route_events_to_inbox -> collect_dist_events
+  -> sched drain.rs::apply_dist_events`) has no `ProcessTable`, so name/alias
+  resolution needs new `DistEvent` variants (`DistEvent` in `dreamvm-resources`,
+  drain in `dreamvm-sched`): `RegExit{name,from,reason}`, `AliasExit{alias,from,reason}`,
+  `DemonitorPName{name,ref}`, plus `NoprocReply` carrying the watched NAME for
+  name-target `MONITOR_P` noproc, plus distributed-spawn options (monitor-on-spawn,
+  group-leader threading, arity-vs-arglist badarg). OTP `dist.c:2367-2683`.
+- **Dense channel-number index space.** OTP's remote-node channel number is the
+  dense `atom_val(sysname)` (0..MAX_ATOM_INDEX, 0=local); DREAM packs
+  `(shard_id<<20)|local`, so `ref_to_list/1`/`pid_to_list/1`/`port_to_list/1`
+  output and `list_to_ref/1`/`list_to_port/1` parsing diverge. FIX: a dense
+  monotonic global counter in the atom-table index layout + `dreamvm-term::AtomIndex`
+  pack/decode + the `bif-erlang/process.rs::ref_node_slot` plumbing.
+- **interp HO-BIF trap-resume + `maps:iterator/2` fun Order.** A `.beam` fun
+  passed to a native HO BIF (lists:sort/2, filtermap/2) parking on `receive`
+  trips the `apply_fun` fault instead of trap-resuming; and `maps:iterator/2`
+  with a fun Order is unreachable because CallExt resolves `BifTable` before
+  `HoBifTable`. DECISION: the iterator/2-fun-Order dispatch fix is bounded
+  (route a `Fun` Order arg to the HO table) -- do it; the receive-in-HO-callback
+  trap-resume is substrate (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs
+  ~4604-4660), defer. (Related: the `apply_fun` substrate smell already noted
+  in cross-cutting observations.)
+- **`controlling_process/2` mailbox flush + non-erlang `PROCESS_BIF_REGISTRY`
+  wiring.** Owner-gate done in inet+ssl; the FLUSH (re-deliver queued
+  `{tcp,..}`/`{ssl,..}` from old owner to new) needs cross-process mailbox
+  access in `dreamvm-sched`. AND the interp only loads
+  `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`; ssl/inet export their own that
+  is never wired (`extend_process_bif_resolver` in `dreamvm` / interp).
+  DECISION: wire all crates' PROCESS_BIF_REGISTRY into the aggregation (bounded);
+  the mailbox-flush is part of the shared "scheduler mailbox-manipulation from a
+  BIF" capability below.
+- **Scheduler mailbox-manipulation capability** (unblocks several): pg
+  `demonitor/2` flush, `controlling_process/2` flush, dist `DemonitorPName`.
+  All need a way for a BIF to drain/rewrite another process's mailbox via the
+  scheduler. Design it once.
+- **`Signal::PortExit` on natural child EOF.** A plain spawned port hitting EOF
+  without soft-EOF should deliver `{'EXIT', Port, normal}` to a trapping owner
+  (OTP `io.c` `driver_failure_term` -> `erts_deliver_port_exit(am_normal)`);
+  DREAM emits nothing. FIX: a port-exit signal variant in sched/process wired
+  through port `drain.rs`. (The v0.3 "port owner-EOL" smell; the owner-exit
+  half is wired.)
+- **pg per-scope host isolation + `demonitor/2` flush.** `PgHostHandle`
+  (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
+  one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope
+  param to the host API. The demonitor flush is the mailbox-manipulation item.
+- **Per-suspender suspend-count semantics.** DREAM models suspension as a single
+  `Suspended` bit; OTP keeps a per-suspender nested count
+  (`erl_process.c:9064-9210`). Consequences: one `resume_process/1` wakes a
+  target suspended N times; any process can resume one it never suspended;
+  async `erts_internal:suspend_process/2` returns `not_supported`. Paired change:
+  data model in `dreamvm-process` + BIF wiring in `dreamvm-bif-erlang`
+  (suspend_process/1 :5662, resume_process/1 :5712, erts_internal:suspend_process/2 :6625).
+- **DREAM-wide stacktrace fidelity.** DREAM rebuilds stacktraces from the live
+  stack (so `raise/3` does not preserve a caller-supplied trace verbatim) and
+  emits `[]` location slots + a DREAM-only `[{ip,N}]` (no per-IP `{file,line}`).
+  FIX: thread source-line metadata from the loader through `dreamvm-error`'s
+  `StackTrace` + carry the supplied trace on `raise/3`. Broad; user-visible.
+- **Top-level bare tail-call into a trapping BIF -> `UnsupportedInstruction`.**
+  OTP rewrites heavy tail-BIF sites into a resumable `i_call_ext + deallocate_return`
+  frame; DREAM's `Deallocate + CallExtOnly` with an empty stack has no frame to
+  resume into. FIX: synthesize a top-level resume frame (interp substrate).
+- **Export dual-source-of-truth** (investigate first). `function_exported/3`
+  answers from the ExpT-derived registry while external dispatch scans
+  `module.functions`. A mutated `.beam` (ExpT `fact/99` vs body `fact/1`) yields a
+  registry export naming no dispatchable function. The loader is OTP-faithful
+  (`parse_export_table` validates ranges, not arity-vs-body). REPRODUCE the
+  auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
+  acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
+  bif-erlang/interp.
+- **inet option strictness + `native_name_encoding`.** DECISION: (a) closed-socket
+  `setopts/getopts -> {error,einval}` -- do it (low Phoenix risk). (b) `setopts`
+  unknown-option strictness: the leniency masks UNIMPLEMENTED options, not
+  truly-unknown ones, so the chunk is "audit which options Phoenix/Cowboy pass
+  that DREAM ignores -> IMPLEMENT those -> then make truly-unknown strict (einval)",
+  gated on a `just acceptance` run. (c) `+fnl`/`+fnu` filename encoding: parse in
+  `dreamvm-cli`'s erl-flag parser, store as a VM-global in config/host-runtime,
+  thread into `dreamvm-bif-file`'s `path` module (`native_name_encoding/0`
+  currently always UTF-8 = OTP's `+fnu` Linux default, so no divergence on the
+  supported config).
+- **`binary_to_term` compressed-payload atom interning** (narrow residual): the
+  new `etf::intern_atoms` (shipped this session) skips `COMPRESSED_EXT`, so a
+  compressed non-safe payload's novel atoms still don't reach the node table.
+  Needs the erly-etf decompress-then-walk helper (see ERLY-OWNED).
+
+### Resilience / infra
+
+- **`AtomLowerer::lower_atom` fallible (pervasive).** Returns `AtomIndex`
+  (not `Result`) at ~40 sites across ir/interp/sched/cli/jit; the same
+  `expect("atom table cap")` panics on atom-cap exhaustion. The top-level
+  `dreamvm` facade entry points now return typed `VmError`, but deep interning
+  sites still panic. DECISION: low priority (atom exhaustion is pathological,
+  single-tenant); if closed end-to-end, prefer making only the loader / user-
+  bytecode path fallible and leaving truly-internal interning as a framework-
+  invariant panic (resilience.md).
+- **Restore OTP default `logger_std_h` handler.** Currently suppressed, so
+  `logger:get_handler_ids/0` omits `default`. Needs logger_olp/logger_sup
+  overload-protection supervision in the scheduler/boot substrate.
+- **`error_logger:get_format_depth/0` should read kernel env** (LOW -- deprecated
+  since OTP 21). Hardcodes `unlimited`; OTP reads `application:get_env(kernel,
+  error_logger_format_depth)` and returns `max(10, Depth)`. Needs ETS access
+  from the native BIF surface.
+
+### Test-infra + oracle discipline (ADR 0008)
+
+- **Oracle regenerator project.** `gen-bif-oracle` / `gen-interp-oracle` /
+  `gen-exception-oracle` are probe-only (spot-check a subset, instruct hand-edits
+  on the rest), contradicting ADR 0008's "single authoritative regenerator, no
+  hand-edits" for three Required behaviour-must-match crates. DECISION: the right
+  design is to make them FULL regenerators driving OTP over the entire committed
+  input set (matching `gen-asn1-oracle`), with a narrow explicit `curated = true`
+  + reason tag for genuinely-non-reproducible entries (e.g. distribution handshake
+  nonces). This UPHOLDS ADR 0008 rather than weakening it. Also folds in the
+  `xtask gen-jiffy-oracle` (reads a hardcoded list, not the committed TOML; clones
+  unpinned upstream jiffy) and the lists/maps HO oracle drivers (inert `args=[]`
+  rows; need an interp-driven harness to run an HO BIF end-to-end). NEEDS DANIEL:
+  ratify the small ADR 0008 amendment formalizing the `curated` carve-out tag.
+- **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
+  `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
+  placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +
+  `TermBindings`; wire a bindings-aware entry point end-to-end through the
+  bif-erlang/process oracle drivers (populate bindings, stop skipping).
+- **Centralize `dreamvm-test-fixtures` dev-dep** in `[workspace.dependencies]`
+  (spans 13 crates + root). Mechanical; partial conversion is worse than none.
+
+### Cleanups / low
+
+- **`float_to_list_scientific20` duplication.** `dreamvm-bif-lists::construction.rs`
+  duplicates the exponent fix-up in `dreamvm-bif-erlang::stdlib::format_scientific_otp`;
+  hoist one copy into `dreamvm-term` (shared dep).
+- **`erlang:raise/2` is vestigial** (`bif-erlang/stdlib.rs:664`) -- OTP has no
+  `raise/2`; the BEAM `raise` instruction only ever supplies error/exit/throw.
+  Grep for interp callers; delete pre-1.0 if dead.
+- **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
+  where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
+  digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
+  scope doc; promote when a strict consumer appears.
+- **Infra:** the SessionStart worktree hook points cargo `target-dir` at the 63G
+  `/tmp` tmpfs; many parallel agent worktrees fill it (ENOSPC). Point worktree
+  targets at the on-disk home fs instead (`scripts/init-worktree-cargo.sh`).
+
+### ERLY-OWNED (route to erly agent-pool)
+
+- **Loader accepts the OTP-20 legacy `Atom` chunk that C BEAM rejects.**
+  `erly-beam-format::iff.rs::select_atom_chunk` falls back to the latin-1 `Atom`
+  chunk; C BEAM rejects with `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`.
+- **`[safe]` must decompress `COMPRESSED_EXT` before the safe atom check.**
+  OTP decompresses first (`external.c:1744/1758`) then applies the safe check on
+  the inflated stream. erly owns the zlib framing; needs an erly-etf decompress
+  helper the dreamvm-etf prescan/intern can call (unblocks the compressed
+  `binary_to_term` residual above).
+
+### Shipped in the audit-round-2 build wave (do not re-open)
+
+- distribution `local_identity::resolve()` now walks `NewFun.free_vars` + creator
+  pid + `NativeRecord` fields (Critical cross-node fun-pid leak closed).
+- `binary_to_term/1`+`/2` now intern atoms into the node table (`etf::intern_atoms`).
+- config/cli kernel `sync_nodes_*` badopt validation (loud at boot, OTP-faithful).
+- crypto: X25519 + p256/p384 ECDH `generate_key`/`compute_key` and RSA-PSS
+  `sign/5`/`verify/6` now genuinely crate-backed (supports/1 no longer lies); the
+  ECDSA short-scalar `GenericArray` panic is fixed (left-pad).
+- interp tail-call now charges 1 reduction (`Deallocate` zero-cost); `Allocate`
+  correctly left at 1. `erlang:system_flag(schedulers_online)` rejects N>count.
+  `SpawnDefaults` and `tcp_client_active_probe` test flakes fixed.
+- (The crypto `supports/1`-vs-implementation needs-guidance item is RESOLVED by
+  backing the primitives, per the decision above.)
+
 # Cross-cutting design observations
 
 - **Opcode coverage at 91.7% (132 active; 11 unsupported).** The
