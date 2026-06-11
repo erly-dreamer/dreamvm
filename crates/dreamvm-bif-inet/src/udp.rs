@@ -270,13 +270,14 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
     }
 }
 
-/// Parse a host/IP term to `IpAddr`.
+/// Parse a literal IP-address term to `IpAddr`.
 ///
-/// Accepts binary/list string IP literal, `any` / `loopback` atoms, IPv4
-/// 4-tuple, IPv6 8-tuple. Unlike connect/3, DNS name strings raise `badarg`
-/// rather than being resolved -- UDP `send` takes a pre-resolved address, not
-/// a hostname (OTP's `gen_udp:send` calls `getaddr` on the caller side before
-/// reaching the driver).
+/// Accepts a binary/list string IP literal, the `any` / `loopback` atoms, an
+/// IPv4 4-tuple, or an IPv6 8-tuple. DNS name strings raise `badarg`: this
+/// helper backs the `{ip, _}` bind option and the multicast membership /
+/// interface options, where OTP also takes a literal address and never a
+/// hostname. (Destination hostnames in `gen_udp:send/3,4` are resolved
+/// separately via `crate::tcp::parse_connect_host` + `lookup_host`.)
 fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
     match &t.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -732,9 +733,10 @@ pub fn bif_udp_send_3(
         _ => return Err(badarg()),
     };
 
-    // Destination may be `{IP, Port}` tuple.
-    let (dest_ip, dest_port) = parse_dest_tuple(&dest_term)?;
-    let dest = SocketAddr::new(dest_ip, dest_port);
+    // Destination is a `{Host, Port}` tuple. OTP's send/3 resolves Host via
+    // getaddr/1 and Port via getserv/1 just like send/4, so accept hostnames
+    // and service-name port atoms here too.
+    let (host, dest_port) = parse_dest_tuple(&dest_term)?;
 
     let data = crate::tcp::extract_iodata_pub(&data_term)?;
 
@@ -743,24 +745,23 @@ pub fn bif_udp_send_3(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        match udp_send(&inner, dest, data).await {
-            Ok(()) => Term::atom(atom_ok()),
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
 }
 
 // ---------------------------------------------------------------------------
 // gen_udp:send/4 -- (Socket, IP, Port, Data)
 // ---------------------------------------------------------------------------
 
-/// `gen_udp:send(Socket, IP, Port, Data) -> ok | {error, Reason}`
+/// `gen_udp:send(Socket, Host, Port, Data) -> ok | {error, Reason}`
 ///
-/// Send a datagram to `IP:Port`. `IP` may be an atom, binary string, tuple,
-/// or list string -- same set as `gen_tcp:connect/3`.
+/// Send a datagram to `Host:Port`. `Host` accepts the full
+/// `gen_tcp:connect/3` address space -- IP literals (atom / binary / list /
+/// tuple) and DNS hostnames (resolved via `tokio::net::lookup_host`). `Port`
+/// accepts an integer or a service-name atom (resolved via `/etc/services`).
+/// This mirrors OTP's `gen_udp:send/4`, which resolves `Host` with
+/// `Mod:getaddr/1` and `Port` with `Mod:getserv/1` before the driver call.
 ///
-/// OTP: `lib/kernel/src/gen_udp.erl:send/4`
+/// OTP: `lib/kernel/src/gen_udp.erl:497-510`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 4, cost = 15)]
 pub fn bif_udp_send_4(
     socket_term: Term,
@@ -773,9 +774,11 @@ pub fn bif_udp_send_4(
         _ => return Err(badarg()),
     };
 
-    let dest_ip = parse_ip_addr(&host_term)?;
-    let dest_port = parse_port(&port_term)?;
-    let dest = SocketAddr::new(dest_ip, dest_port);
+    // Resolve the port (integer or service-name atom) and validate the host
+    // shape synchronously, matching OTP's argument validation. DNS resolution
+    // for a hostname is deferred into the trap future (it may block).
+    let dest_port = crate::tcp::resolve_port(&port_term)?;
+    let host = crate::tcp::parse_connect_host(&host_term)?;
 
     let data = crate::tcp::extract_iodata_pub(&data_term)?;
 
@@ -784,12 +787,61 @@ pub fn bif_udp_send_4(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        match udp_send(&inner, dest, data).await {
-            Ok(()) => Term::atom(atom_ok()),
-            Err(e) => error_tuple(io_error_term(&e)),
+    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+}
+
+/// Resolve a `(Host, Port)` send destination to candidate `SocketAddr`s.
+///
+/// An IP literal yields a single address. A hostname is resolved via
+/// `tokio::net::lookup_host`, which may return both IPv4 and IPv6 records
+/// (OTP's `getaddr/1` resolves the same set). A resolution failure or empty
+/// result yields the `nxdomain` atom (OTP `inet:format_error(nxdomain)`).
+async fn resolve_send_dest(
+    host: crate::tcp::ConnectHost,
+    port: u16,
+) -> Result<Vec<SocketAddr>, erly_symbols::Atom> {
+    match host {
+        crate::tcp::ConnectHost::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
+        crate::tcp::ConnectHost::Name(name) => {
+            match tokio::net::lookup_host((name.as_str(), port)).await {
+                Ok(it) => {
+                    let addrs: Vec<SocketAddr> = it.collect();
+                    if addrs.is_empty() {
+                        Err(atom_nxdomain())
+                    } else {
+                        Ok(addrs)
+                    }
+                }
+                Err(_) => Err(atom_nxdomain()),
+            }
         }
-    })
+    }
+}
+
+/// Resolve `host`/`port` and send `data`, trying each candidate address until
+/// one succeeds. Resolving `"localhost"` yields both `127.0.0.1` and `::1`;
+/// an IPv4-bound socket cannot send to the IPv6 record, so we fall through to
+/// the next address rather than failing on the first family mismatch.
+async fn udp_send_resolved(
+    inner: &UdpInner,
+    host: crate::tcp::ConnectHost,
+    port: u16,
+    data: Vec<u8>,
+) -> Term {
+    let dests = match resolve_send_dest(host, port).await {
+        Ok(d) => d,
+        Err(reason) => return error_tuple(Term::atom(reason)),
+    };
+    let mut last_err = None;
+    for dest in dests {
+        match udp_send(inner, dest, data.clone()).await {
+            Ok(()) => return Term::atom(atom_ok()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    error_tuple(io_error_term(
+        &last_err.expect("non-empty dest list had an error"),
+    ))
 }
 
 async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(), std::io::Error> {
@@ -803,13 +855,18 @@ async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(
     }
 }
 
-/// Parse a `{IP, Port}` destination tuple into `(IpAddr, u16)`.
-fn parse_dest_tuple(t: &Term) -> Result<(IpAddr, u16), Exception> {
+/// Parse a `{Host, Port}` destination tuple into `(ConnectHost, u16)`.
+///
+/// `Host` accepts the full `gen_tcp:connect/3` address space (IP literals and
+/// DNS hostnames); `Port` accepts an integer or service-name atom. Matches
+/// OTP's `gen_udp:send/3`, which forwards to `send/4`'s `getaddr`/`getserv`
+/// resolution.
+fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exception> {
     match &t.0 {
         Repr::Tuple(elems) if elems.len() == 2 => {
-            let ip = parse_ip_addr(&elems[0])?;
-            let port = parse_port(&elems[1])?;
-            Ok((ip, port))
+            let host = crate::tcp::parse_connect_host(&elems[0])?;
+            let port = crate::tcp::resolve_port(&elems[1])?;
+            Ok((host, port))
         }
         _ => Err(badarg()),
     }
@@ -1744,6 +1801,78 @@ mod tests {
 
         let _ = bif_udp_close_1_inner(a_term);
         let _ = bif_udp_close_1_inner(b_term);
+    }
+
+    /// OTP's `gen_udp:send/4` resolves a hostname destination via
+    /// `Mod:getaddr/1` before the driver call, so sending to `"localhost"`
+    /// works. DREAM previously raised `badarg` on any non-literal host.
+    ///
+    /// OTP: lib/kernel/src/gen_udp.erl:497-510.
+    #[test]
+    fn udp_send4_resolves_hostname_destination() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+
+        let b_port: u16 = {
+            let rref = match &b_term.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => panic!(),
+            };
+            lookup_udp(&rref)
+                .unwrap()
+                .with_value(|us| us.clone_inner().local_addr.unwrap().port())
+                .unwrap()
+        };
+
+        // Host is the DNS name "localhost", not a literal -- OTP resolves it.
+        let host = binary(b"localhost");
+        let send_result = term_of(
+            bif_udp_send_4_inner(a_term.clone(), host, int(b_port as i64), binary(b"vianame"))
+                .expect("send4 to hostname must not raise"),
+        );
+        assert!(
+            is_ok(&send_result),
+            "send4 to \"localhost\" must succeed: {send_result:?}"
+        );
+
+        let recv_result = term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv"));
+        if let Repr::Tuple(outer) = &recv_result.0
+            && let Repr::Tuple(inner) = &outer[1].0
+        {
+            match &inner[2].0 {
+                Repr::Binary(data) => assert_eq!(data.as_slice(), b"vianame"),
+                _ => panic!("expected binary data, got {:?}", inner[2]),
+            }
+        }
+
+        let _ = bif_udp_close_1_inner(a_term);
+        let _ = bif_udp_close_1_inner(b_term);
+    }
+
+    /// OTP's `gen_udp:send/4` resolves a service-name port atom via
+    /// `Mod:getserv/1`. DREAM previously raised `badarg` on a non-integer
+    /// port. We assert only that the call does not raise on a known service
+    /// name (the datagram itself goes to the well-known port and is dropped).
+    ///
+    /// OTP: lib/kernel/src/gen_udp.erl:497-510.
+    #[test]
+    fn udp_send4_resolves_service_name_port() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let ip = tuple(vec![int(127), int(0), int(0), int(1)]);
+        // "domain" is the DNS service (port 53) in /etc/services.
+        let result = bif_udp_send_4_inner(a_term.clone(), ip, atom_term("domain"), binary(b"x"))
+            .expect("send4 with service-name port must not raise");
+        // A datagram send to a closed/unreachable UDP port still returns ok
+        // (UDP is connectionless); the point is the service name resolved.
+        assert!(is_ok(&term_of(result)), "service-name port must resolve");
+
+        let _ = bif_udp_close_1_inner(a_term);
     }
 
     // -----------------------------------------------------------------------

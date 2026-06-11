@@ -298,7 +298,7 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// result, matching the OS lookup without a C-FFI dependency (see
 /// `services_table()`).
 /// Unknown names raise `badarg` (the lookup failure path).
-fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
+pub(crate) fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
     match &port_term.0 {
         Repr::Int(n) if (0..=65535).contains(n) => Ok(*n as u16),
         Repr::Atom(a) => service_name_to_port(a.atom().as_str()).ok_or_else(badarg),
@@ -998,7 +998,7 @@ enum ConnectError {
 
 /// A parsed `connect/3` host: either a concrete IP literal (no DNS needed) or a
 /// hostname string that must be resolved by `tokio::net::lookup_host`.
-enum ConnectHost {
+pub(crate) enum ConnectHost {
     Ip(IpAddr),
     Name(String),
 }
@@ -1017,7 +1017,7 @@ enum ConnectHost {
 /// - IPv4 4-tuple `{A,B,C,D}` with each octet 0..=255, or IPv6 8-tuple
 ///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
 ///   `lib/kernel/src/inet.erl` `getaddrs_tm/3`).
-fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
+pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
     let host_str: String = match &host_term.0 {
         Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
             Ok(s) => s.to_string(),

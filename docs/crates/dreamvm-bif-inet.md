@@ -64,8 +64,11 @@ All implementation lives in `crates/dreamvm-bif-inet/src/udp.rs`.
   `{recbuf, N}` (accept-and-ignore), `{sndbuf, N}` (accept-and-ignore),
   `{broadcast, Bool}`, `inet6`.
 - `gen_udp:close/1` -- close socket, deregister active-mode delivery, `ok`.
-- `gen_udp:send/3` -- `(Socket, {IP, Port}, Data)` -- sends datagram via trap.
-- `gen_udp:send/4` -- `(Socket, IP, Port, Data)` -- sends datagram via trap.
+- `gen_udp:send/3` -- `(Socket, {Host, Port}, Data)` -- sends datagram via
+  trap. `Host` accepts IP literals and DNS hostnames; `Port` accepts an
+  integer or service-name atom (OTP resolves both via `getaddr`/`getserv`).
+- `gen_udp:send/4` -- `(Socket, Host, Port, Data)` -- sends datagram via trap.
+  Same `Host`/`Port` resolution as `send/3`.
 - `gen_udp:recv/2` -- `(Socket, Length)` -- blocking recv via trap, returns
   `{ok, {IP, Port, Data}}` or `{error, Reason}`.
 - `gen_udp:recv/3` -- `(Socket, Length, Timeout)` -- recv with timeout.
