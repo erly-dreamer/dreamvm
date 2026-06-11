@@ -1,0 +1,138 @@
+# Orchestration: dispatching and integrating agent work
+
+The outer loop: how a session drives DREAM work through subagents --
+dispatch, supervision, integration, cleanup. The inner loop
+(`loop.md`) governs each unit of work no matter who executes it; a
+subagent working a chunk owes the same reflection and routing
+discipline as a solo session.
+
+The invariants in this doc are stable; the mechanisms (pool layout,
+scripts, merge tooling) evolve. When an invariant and a mechanism
+conflict, the invariant wins and the mechanism gets fixed.
+
+## The main-checkout invariant
+
+Other projects reference `~/projects/dreamvm` directly on the
+filesystem and need it operational at all times. The main checkout
+therefore:
+
+- stays on `main`, never on a stray branch;
+- never holds uncommitted breakage or a mid-rebase state;
+- is green at every commit boundary.
+
+Implementation work happens in isolated worktrees; the main checkout
+integrates finished work and does nothing else.
+
+## Solo vs orchestrated
+
+Sequential single-stream work is the default; it is cheaper to
+reason about, and parallel agents sharing build state have burned us
+before. Orchestration earns its overhead when the queue holds
+genuinely independent chunks (different crates, no shared surfaces)
+or when review / investigation can run alongside implementation.
+
+Either way the plan stays single-stream: one *Now* item, one
+definition of done. Parallel dispatch is an execution detail inside
+that item, not a second plan stream.
+
+## Dispatch protocol
+
+- **One orchestrator owns main.** Subagents never commit to or merge
+  into main; they commit on their own branch in their own worktree.
+  Integration is the orchestrator's job.
+- **Shared base.** Reset each worktree to current main HEAD before
+  dispatch; stale bases turn into integration conflicts.
+- **Isolated builds.** Parallel agents must never share a cargo
+  `target/` dir (see `CLAUDE.md` "Per-worktree build isolation").
+  Current mechanism: the persistent worktree pool at
+  `.claude/agent-pool/slot-{1..4}` (`scripts/agent-pool-init.sh`,
+  `scripts/agent-pool-reset.sh`), which keeps cargo caches warm
+  across dispatches.
+- **Parallel only when disjoint.** Two agents touching the same
+  crate -- or both reshaping a surface their siblings build against
+  -- serialize.
+- **Self-contained briefs.** A dispatch brief carries everything a
+  cold agent needs: the chunk's definition of done, the scope doc(s)
+  and ADRs to read, constraints, and where findings get routed. The
+  brief doubles as the recovery contract when the agent dies (see
+  triage below).
+- **Worktree-relative paths.** Briefs say explicitly: work inside
+  your worktree directory; do not use absolute paths into the main
+  checkout. Absolute paths are how agent work bleeds into main.
+
+## Supervising dispatched work
+
+- **Context exhaustion = full triage.** When an agent runs out of
+  context or its result smells truncated, do not assume the
+  remainder is cosmetic (clippy, fmt). Re-read the brief, diff what
+  shipped against the definition of done, and decide finish vs
+  re-dispatch. Entire features can be missing.
+- **Resume minimally.** An agent that hit an intermittent error
+  resumes with a minimal nudge ("Continue."), not a re-prompt;
+  re-explaining the task makes it pivot and redo finished work.
+- **Verify liveness; do not trust it.** "In flight" in your own
+  notes is not evidence. Check the worktree and branch for activity;
+  if siblings reported in and this one never did, it is dead --
+  re-dispatch.
+- **Harvest before discharge.** When an agent completes, collect its
+  found-but-not-fixed observations (its loop Q1/Q11 answers) and
+  route them per the loop's routing table. Discoveries die in closed
+  agent transcripts.
+
+## Integration protocol
+
+Per merge batch, in order:
+
+1. **Review first.** The fresh-eyes review per loop Q10 has happened
+   -- in the agent's own pass or by a separate reviewer -- before
+   integration, and its findings are addressed.
+2. **Verify your own state.** `pwd` + `git log` before merging.
+   After worktree hopping, the shell's CWD is often not where you
+   think, and a merge run from the wrong directory no-ops silently.
+3. **Linear history.** Merges into main are ff-only / rebase /
+   cherry-pick. No merge commits.
+4. **Preflight gates the batch.** `just preflight` green on the
+   integrated result before the batch counts as landed. If a merge
+   breaks it, the fix is part of the same batch.
+5. **Verify main's state.** `git worktree list` + `git status` after
+   the batch: main checkout on `main`, clean, fast-forwarded.
+6. **Clean up.** Delete merged branches; reset or remove worktrees.
+   A leftover branch is a stale base waiting to happen.
+
+Work is "done" only when preflight is green on main and the plan
+reflects it (loop steps 7-8).
+
+## Cross-repo work (erly)
+
+erly is a path dependency (`../erly`). Two consequences:
+
+- **erly changes follow erly's process.** Do the work in
+  `~/projects/erly` under that project's `CLAUDE.md`, process docs,
+  and stewardship docs. What belongs in erly vs DREAM is
+  `docs/stewardship/erly-boundary.md`.
+- **Never edit erly's live checkout while DREAM builds are in
+  flight.** Every concurrent dreamvm workspace build compiles erly
+  from that checkout; an in-place edit breaks them all mid-build.
+  Use erly's own isolated worktrees for erly changes and land them
+  at a quiet point before re-dispatching DREAM agents. Corollary:
+  discount erly-compile failures reported by agents that ran
+  concurrently with an erly change.
+
+## Known landmines
+
+Mechanism-level lessons. Verify details against the current scripts
+before leaning on them.
+
+- Ephemeral worktree-per-dispatch forces full cold workspace builds
+  and `/tmp` pressure; the persistent pool exists to avoid both.
+  Reset slots to main HEAD between dispatches.
+- Worktree cargo target dirs live on the `/tmp` tmpfs; enough
+  parallel agents fill it (ENOSPC). Backlog has the move-to-disk
+  infra entry.
+- `git merge --ff-only` run from inside the wrong worktree reports
+  "Already up to date" and merges nothing -- integration step 2
+  exists because of this.
+- Some agents `cd` out of their worktree and commit to main anyway
+  (a later cherry-pick reports "now empty"), or leave the main
+  checkout on a stray branch -- integration step 5 exists because
+  of this.

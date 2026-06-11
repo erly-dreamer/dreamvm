@@ -19,12 +19,25 @@ common pitfalls.
 
 ## Current state
 
-v0.5 shipped: a 3-node DREAM cluster running Phoenix LiveView with
-PubSub + Presence cross-node, TLS, and hot code reload. v0.6 is the
-current target -- drop-in BEAM replacement, full OTP parity, no known
-incompatibilities, comparable-or-better performance vs C BEAM. The
-current *Now* item and phase detail live in `docs/process/plan.md`;
-the milestone arc is in `docs/design/02-roadmap.md`.
+Lives in `docs/process/plan.md` (the current *Now* item and phase
+detail) and `docs/design/02-roadmap.md` (the milestone arc). Read
+those rather than trusting any snapshot here -- a state summary in
+a bootstrap doc is stale the day after it is written.
+
+## Continuity: the process is the context-loss insurance
+
+All durable state lives in the docs, never in a session: `plan.md`
+(in flight), `backlog.md` (queued), per-crate scope docs (per-crate
+detail), ADRs (decisions). If the loop is followed -- findings
+routed, plan updated, work committed at chunk boundaries -- any
+agent can pick up cold from where the last one stopped. Two
+consequences:
+
+- Never rush, trim scope, or skip reflection because context is
+  running low. Land the current unit cleanly; the next session
+  continues from the plan.
+- Leaving the work in a resumable state is part of the work
+  (loop Q13), not an extra.
 
 ## Environment setup
 
@@ -34,9 +47,12 @@ A fresh agent needs the following before driving implementation:
   `mise.toml` pins Erlang, Elixir, Gleam versions; differential
   tests, fixture compilation, and oracle generation all run
   against these. `mise current` verifies what is active.
-- **OTP source.** Clone `erlang/otp` at full depth to
-  `~/github/erlang/otp/`. Cited throughout for design decisions
-  and oracle authoring.
+- **Reference sources.** Clone `erlang/otp` at full depth to
+  `~/github/erlang/otp/` -- cited throughout for design decisions
+  and oracle authoring (no fabrication from memory). Elixir and
+  Gleam sources at `~/github/elixir-lang/elixir/` and
+  `~/github/gleam-lang/gleam/` serve the same role for their
+  surfaces.
 - **erly checkout.** DREAM consumes erly via path dependency at
   `../erly/`. Make sure that checkout is present and at the
   intended commit before building.
@@ -59,6 +75,12 @@ A fresh agent needs the following before driving implementation:
 6. Implement, test, commit per the loop.
 7. After each chunk, dispatch a fresh-eyes review per loop Q10.
 
+Most sessions execute the loop directly. A session driving multiple
+chunks through subagents additionally follows
+`docs/process/orchestration.md` -- the outer loop covering dispatch,
+supervision, integration, and the main-checkout invariant. The
+inner loop still governs each unit of work.
+
 ## Reading order
 
 Required:
@@ -75,6 +97,11 @@ Required:
 - `docs/process/smoke-test-discipline.md` -- the validation
   pattern from the design-exploration arc; applicable to chunky
   implementation milestones too.
+
+When dispatching subagents:
+
+- `docs/process/orchestration.md` -- dispatch, supervision, and
+  integration protocol.
 
 When designing or implementing a specific crate:
 
@@ -96,4 +123,6 @@ For recent activity:
 Context fades during long sessions or after compaction. When you
 catch yourself unsure about a type signature, a convention, or why
 a decision was made, re-read the relevant doc rather than guessing.
-A few seconds of re-reading prevents expensive mistakes.
+A few seconds of re-reading prevents expensive mistakes. The same
+applies to churn: if you are circling a problem without progress,
+stop, research until you have clarity of direction, then resume.

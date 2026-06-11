@@ -55,6 +55,10 @@ stop to ask permission for decisions that are within scope. When
 something is ambiguous, research and form a judgment rather than
 escalating.
 
+When a session dispatches work to subagents instead of doing it
+inline, `orchestration.md` governs dispatch and integration; this
+loop still governs each unit of work, whoever executes it.
+
 **Weak context signal.** If you are unsure about a type signature,
 a convention, or the reasoning behind a design decision, re-read
 the relevant scope doc and design docs before continuing.
@@ -216,8 +220,10 @@ milestones.
 - **Routine answers = skipping.** If reflection answers start
   looking like boilerplate, you are skipping. The questions exist
   because the answers are usually different.
-- **Single stream.** One *Now* item at a time. Parallel work
-  streams are not a feature; they are coordination overhead.
+- **Single stream at the plan level.** One *Now* item at a time.
+  Execution may fan out across subagents (see `orchestration.md`),
+  but a second plan-level stream is coordination overhead, not a
+  feature.
 
 ## When to revise this loop
 
