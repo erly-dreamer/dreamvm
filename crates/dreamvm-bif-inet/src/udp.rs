@@ -1429,7 +1429,8 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Ex
 ///
 /// OTP `hostent` shape (from `lib/kernel/include/inet.hrl`):
 /// `{hostent, Name, Aliases, AddrType, AddrLen, AddrList}`
-/// - `Name`: atom or binary hostname.
+/// - `Name`: the original hostname as a `string()` (char list), matching
+///   OTP's `make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`).
 /// - `Aliases`: empty list at this level (OS `getaddrinfo` does not return aliases).
 /// - `AddrType`: `inet` or `inet6`.
 /// - `AddrLen`: 4 for IPv4, 16 for IPv6.
@@ -1447,14 +1448,17 @@ fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
     };
     let addr_len: i64 = if is_v6 { 16 } else { 4 };
 
-    let name_term: Term = {
-        let a: erly_symbols::Atom = name.parse().unwrap_or_else(|_| {
-            // If the name contains chars not valid as Erlang atoms, use a binary.
-            // Fallback: just use the string in an atom anyway (may be quoted).
-            "unknown".parse().expect("static atom")
-        });
-        Term::atom(a)
-    };
+    // OTP stores the caller-visible hostname in `#hostent.h_name` as a
+    // `hostname()` value. The live resolver path (`gethostbyname_string/2`
+    // -> `make_hostent/4`) always hands a `string()` (char list) through
+    // unchanged; even atom-form input is `atom_to_list`'d first. So h_name
+    // is always a char list here, never an atom -- and never the atom
+    // `unknown`, which would silently lose the original name.
+    //
+    // OTP: lib/kernel/src/inet.erl:3855-3881.
+    let name_term: Term = name.chars().rev().fold(Term(Repr::Nil), |tail, ch| {
+        Term(Repr::Cons(Box::new((Term::from(ch as i64), tail))))
+    });
 
     // AddrList: list of IP tuples.
     let addr_list: Term = addrs.iter().rev().fold(Term(Repr::Nil), |tail, ip| {
@@ -1813,6 +1817,65 @@ mod tests {
             }
             _ => panic!("expected {{error, nxdomain}}: {result:?}"),
         }
+    }
+
+    /// OTP stores the original hostname in `#hostent.h_name` as a
+    /// `hostname()` (`atom() | string()`); the live resolver path always
+    /// hands a `string()` (list of chars) through `make_hostent/4`. DREAM
+    /// must preserve the caller-visible name as a char list, not collapse it
+    /// to an atom (and never to the atom `unknown`).
+    ///
+    /// OTP: `lib/kernel/src/inet.erl:3876-3881` (`make_hostent/4`) and
+    /// `:3860-3870` (`gethostbyname_string/2` passes the list through).
+    #[test]
+    fn gethostbyname_hname_is_a_string_for_ip_literal() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // An IP literal resolves locally with no DNS, so h_name is
+        // deterministic: the literal string as supplied.
+        let result = term_of(
+            bif_gethostbyname_1_inner(Term(Repr::Binary(b"127.0.0.1".to_vec())))
+                .expect("must not raise"),
+        );
+        let hostent = match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => outer[1].clone(),
+            _ => panic!("expected {{ok, Hostent}}: {result:?}"),
+        };
+        let h_name = match &hostent.0 {
+            Repr::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
+            _ => panic!("expected 6-field hostent: {hostent:?}"),
+        };
+        // OTP: h_name is "127.0.0.1" (a char list), not the atom '127.0.0.1'.
+        let chars = list_to_string(&h_name)
+            .unwrap_or_else(|| panic!("h_name must be a char list, got {h_name:?}"));
+        assert_eq!(
+            chars, "127.0.0.1",
+            "h_name must be the original name string"
+        );
+    }
+
+    /// Helper: decode an Erlang char list (list of small ints) back to a
+    /// Rust string, or `None` if the term is not a proper char list.
+    fn list_to_string(t: &Term) -> Option<String> {
+        let mut out = Vec::new();
+        let mut cur = t;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    match &cell.0.0 {
+                        Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
+                            out.push(char::from_u32(*n as u32)?);
+                        }
+                        _ => return None,
+                    }
+                    cur = &cell.1;
+                }
+                _ => return None,
+            }
+        }
+        Some(out.into_iter().collect())
     }
 
     // -----------------------------------------------------------------------

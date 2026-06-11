@@ -94,7 +94,9 @@ UDP resource:
 
 Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 `{ok, {hostent, Name, [], AddrType, AddrLen, AddrList}}` on success,
-`{error, nxdomain}` on resolution failure.
+`{error, nxdomain}` on resolution failure. `Name` is the original
+caller-supplied hostname as a `string()` (char list), matching OTP's
+`make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`) -- not an atom.
 
 ### Deferred / known gaps
 
