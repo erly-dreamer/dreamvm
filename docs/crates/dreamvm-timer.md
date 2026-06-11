@@ -9,15 +9,19 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 ## What this crate is
 
 The deadline-ordered timer wheel backing `erlang:start_timer/3,4`,
-`erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`. Before this crate, the
-timer BIFs were stubs: `start_timer` returned a fresh `Ref` but started
-nothing, and `cancel_timer` returned a value without cancelling. A gen_server
-using `start_timer` for a `receive ... after Timeout` would think it had armed a
-timer and never get the timeout. This crate makes the timer real.
+`erlang:send_after/3,4`, `erlang:cancel_timer/1,2`, and
+`erlang:read_timer/1,2`, plus the `receive ... after T` timeout path (v0.5 A4).
+Before this crate, the timer BIFs were stubs: `start_timer` returned a fresh
+`Ref` but started nothing, and `cancel_timer` returned a value without
+cancelling. A gen_server using `start_timer` for a `receive ... after Timeout`
+would think it had armed a timer and never get the timeout. This crate makes the
+timer real.
 
 ## What it owns
 
-A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
+Three public types -- `TimerWheel`, the `TimerEntry` it stores, and the
+`DeliveryKind` enum that tags each entry -- plus a shared monotonic clock
+`now_ms()`:
 
 - `TimerWheel`: a `BinaryHeap<Reverse<HeapSlot>>` ordered on `(deadline, seq)`
   for next-to-fire ordering, paired with a `HashMap<ErlRef, TimerEntry>` for
@@ -33,11 +37,14 @@ A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
   (`send_after` -> raw `Msg`), and (v0.5 A4) `ReceiveTimeout` (a `receive ...
   after T` timeout -- delivers no message; the scheduler resumes the waiting
   process past its receive block).
-- Methods: `start(now, delay_ms, dest, msg) -> ErlRef`,
-  `start_abs(deadline, dest, msg) -> ErlRef`, `cancel(ref, now) -> Option<u64>`,
-  `read(ref, now) -> Option<u64>`,
+- Methods: `start(now, delay_ms, dest, msg, kind) -> ErlRef`,
+  `start_abs(deadline, dest, msg, kind) -> ErlRef`
+  (the `kind` selects the delivery shape -- see `DeliveryKind` above),
+  `cancel(ref, now) -> Option<u64>`, `read(ref, now) -> Option<u64>`,
   `expire(now) -> Vec<(dest, msg, ref, DeliveryKind)>` (the `kind` drives the
-  delivered message shape at fire time), `next_deadline() -> Option<u64>`.
+  delivered message shape at fire time), `next_deadline() -> Option<u64>`,
+  plus `len` / `is_empty` and the node-stamping accessors `with_node(node)` /
+  `set_node(node)` / `node_atom()` covered under "Known minor divergence" below.
 - Timer-ref allocation: draws from the single node-wide ref counter in
   `dreamvm-term` (`next_ref_counter` / `ref_counter_words`), shared with
   `make_ref/0` and process/monitor refs in `dreamvm-bif-erlang`. The 64-bit
@@ -181,14 +188,110 @@ Source of truth: `erts/emulator/beam/erl_hl_timer.c` (pinned OTP per
 OTP defers atom-dest resolution to fire time, including re-resolving if a
 registered name is re-pointed at a different pid between `start_timer` and
 expiry. DREAM also resolves at fire time, so this matches. The one place DREAM
-is simpler than OTP: refs are single-node (`nonode@nohost`), so cross-node
-timer refs are out of scope until distribution-aware timers. v0.6-IN.
+is simpler than OTP: timer refs are local-node only, so cross-node timer refs
+are out of scope until distribution-aware timers. v0.6-IN.
+
+The wheel stamps each freshly-minted ref with a configurable `node_atom`: the
+`nonode@nohost` boot sentinel by default, or the live local node atom when a
+distributed daemon supplies it via `with_node` at construction or `set_node`
+after the node name is known. This is still local-node only -- it carries the
+*local* node's name so `erlang:ref_to_list/1` renders `0` for the node slot in
+the VM, not a remote node. Refs that reach the wire are rewritten by
+`dreamvm-distribution::local_identity::resolve` regardless of which shape they
+carry, so both the sentinel and the live-node atom encode correctly outbound.
 
 Also v0.6-IN: port idle-poll gap (the A4 park loop bounds its sleep on the
 timer deadline only, not on port readiness -- folding port/socket readiness
 into the bound is a follow-up against the scheduler/port subsystems).
 
-## Tests
+## Out of scope
+
+Classified per `docs/stewardship/scope-and-completeness.md`.
+
+### Out of domain
+
+- **Name resolution.** The wheel stores `dest` as the caller's `Term` and never
+  resolves a registered-name atom to a pid. Resolution belongs to the process
+  table at fire time (OTP defers it likewise -- `erl_hl_timer.c:1168`
+  `erts_whereis_name_to_id`).
+- **Message delivery and process wakeup.** The wheel returns fired
+  `(dest, msg, ref, kind)` quads; building `{timeout, Ref, Msg}`, posting to a
+  mailbox, and flipping `Waiting -> Runnable` are `dreamvm-process` /
+  `dreamvm-sched` concerns. The wheel is the data structure, not the I/O.
+- **Clock ownership.** `now_ms()` is the shared monotonic source, but the wheel
+  itself never reads it -- every method takes `now`. Time-source agnostic by
+  construction.
+- **Wall-clock idle firing.** The firing mechanism is scheduler-polled
+  (option A); the scheduler's A4 idle-park loop bounds an idle sleep on
+  `next_deadline()`. A tokio wall-clock park loop is a scheduler/port-subsystem
+  concern, not this crate's. See "The firing-mechanism decision" above.
+
+### Deferred (with engineering reason)
+
+- **Cross-node (distribution-aware) timer refs.** Timer refs are local-node
+  only. A distribution-aware ref needs the live-node creation/identity plumbing
+  that lands with the broader distributed-timer work. Engineering reason:
+  there is no second node a timer can target until distributed timers exist;
+  the encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
+  already handles the outbound wire shape for the local-node case. v0.6-IN.
+- **Port idle-poll fold-in.** The A4 idle-park loop bounds its sleep on the
+  timer deadline only, not on port/socket readiness. Engineering reason: the
+  bound spans the scheduler and port subsystems, not this crate; folding
+  `min(next_deadline(), port-readiness)` is a follow-up there. v0.6-IN.
+
+## Definition of done
+
+### v0.4 (A.4 / A.5 / F.4 -- timer wheel replaces the stubs)
+
+- [x] `TimerWheel` with `start` / `start_abs` / `cancel` / `read` / `expire` /
+      `next_deadline`, binary-heap + tombstone model, O(1) ref lookup.
+- [x] `DeliveryKind::{Wrapped, Bare}` so `start_timer` delivers
+      `{timeout, Ref, Msg}` and `send_after` delivers the bare `Msg`
+      (OTP `erl_hl_timer.c` `setup_bif_timer` wrap flag).
+- [x] `start_timer/3,4`, `send_after/3,4`, `cancel_timer/1,2`, `read_timer/1,2`
+      wired through `dreamvm-bif-erlang` with OTP-faithful return shapes and the
+      `{async, Bool}` / `{info, Bool}` option decision table (A.5).
+- [x] Timer-ref allocation unified onto the node-wide `dreamvm-term` ref counter
+      so a timer ref can no longer collide with a `make_ref/0` / monitor ref.
+- [x] Shared monotonic `now_ms()` clock so BIFs and the scheduler read one epoch.
+
+### v0.5 (A4 -- `receive ... after T` + idle park/unpark)
+
+- [x] `DeliveryKind::ReceiveTimeout` (delivers no message; resumes the process
+      past its receive block) wired through `wait_timeout` /
+      `arm_receive_timer` / `cancel_receive_timer`.
+- [x] Scheduler `park_until_next_timer` bounds an idle sleep on
+      `next_deadline()` so an otherwise-idle node still reaches `expire`.
+- [x] Configurable `node_atom` (`with_node` / `set_node` / `node_atom`) so a
+      distributed daemon stamps the live local node onto minted refs.
+- [x] All workspace gates green (fmt + clippy -D warnings + build +
+      test --workspace + check-layers).
+- [x] Scope doc reflects the shipped surface (`send_after`, `TimerEntry`,
+      `DeliveryKind`, `now_ms`, node stamping).
+
+## Performance budget
+
+- **Workload:** arm / cancel / read / expire on the per-node wheel under the
+  process counts the v0.4/v0.5 substrate exercises (gen_server `after`
+  timeouts, `start_timer` / `send_after`).
+- **Budget:** `start` / `start_abs` are O(log n) heap push + O(1) map insert;
+  `cancel` / `read` are O(1) map ops (cancel leaves a lazy tombstone, no heap
+  rebuild); `expire` / `next_deadline` are amortised O(log n) per fired-or-
+  tombstoned entry, popping leading tombstones lazily. No O(n) rebuild on the
+  cancel/read path.
+- **Benchmarks:** none shipped. OTP's hierarchical timing wheel
+  (`erts_twheel_*`) is the eventual comparison target; a criterion harness
+  lands if the single-node heap is shown to be a hot path at realistic timer
+  counts. Pre-1.0 the heap is invisible against the workloads measured.
+
+## Runtime stance
+
+Sans-io. No tokio, no async; the wheel is a pure data structure and `now_ms()`
+is a synchronous monotonic read. Deps are `dreamvm-term` (layer 4) and
+`erly-symbols` only (layer 5). Firing/delivery/idle-park belong to the
+scheduler and process table that consume this crate.
+
+## Test strategy
 
 - Wheel unit tests (`src/lib.rs`): start/expire delivery, deadline-order
   draining, non-destructive read, cancel returns remaining + removes,

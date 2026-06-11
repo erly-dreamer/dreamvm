@@ -4,11 +4,14 @@
 //!
 //! # What this crate owns
 //!
-//! A single [`TimerWheel`] type: a deadline-ordered set of one-shot timers,
-//! each carrying a target [`ErlPid`], a payload [`Term`], a deadline in
-//! monotonic milliseconds, and a [`DeliveryKind`] that controls the message
-//! shape on expiry. The wheel allocates a fresh [`ErlRef`] per timer and
-//! supports start / cancel / read / bulk-expire.
+//! The public surface is [`TimerWheel`] plus its two carried types
+//! [`TimerEntry`] and [`DeliveryKind`], and a shared monotonic clock
+//! [`now_ms`]. Each timer is a one-shot entry carrying an unresolved
+//! destination [`Term`] (a pid term *or* a registered-name atom term -- the
+//! wheel never resolves names), a payload [`Term`], a deadline in monotonic
+//! milliseconds, and a [`DeliveryKind`] that controls the message shape on
+//! expiry. The wheel allocates a fresh [`ErlRef`] per timer and supports
+//! start / cancel / read / bulk-expire.
 //!
 //! # Time-source-agnostic by construction
 //!
