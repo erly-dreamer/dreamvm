@@ -1056,9 +1056,12 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
 /// because OTP's `is_alive` semantics require this flag to be set whenever
 /// dynamic naming mode is active.
 ///
-/// Raises `badarg` for a non-boolean argument (OTP raises `function_clause`).
+/// Raises `function_clause` for a non-boolean argument: OTP exposes this BIF
+/// as an Erlang function with only `dynamic_node_name(true)` and
+/// `dynamic_node_name(false)` clauses, so any other argument misses every
+/// clause and fails with `error:function_clause` (not `badarg`).
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1142`.
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1142-1148`.
 /// Called by: `net_kernel.erl:2604` (enable), `net_kernel.erl:1043,1382`
 /// (disable).
 #[dreamvm_bif_macro::bif(
@@ -1072,9 +1075,9 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
         Repr::Atom(a) => match a.atom().as_str() {
             "true" => true,
             "false" => false,
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(Exception::function_clause_no_interner()),
         },
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
     let vm = crate::vm_registries::current_or_fallback();
     vm.is_alive
@@ -3115,21 +3118,23 @@ mod tests {
         });
     }
 
-    /// `dynamic_node_name/1` raises `badarg` for non-boolean arguments.
+    /// `dynamic_node_name/1` raises `function_clause` for non-boolean
+    /// arguments. OTP exposes the BIF as an Erlang function with only
+    /// `true`/`false` clauses (`erts_internal.erl:1142-1148`), so any other
+    /// argument misses every clause and fails with `error:function_clause`,
+    /// not `error:badarg`.
     #[test]
     fn dynamic_node_name_1_rejects_non_boolean() {
-        assert!(
-            bif_erts_internal_dynamic_node_name_1_inner(int(1)).is_err(),
-            "integer arg must be badarg"
-        );
-        assert!(
-            bif_erts_internal_dynamic_node_name_1_inner(atom_named("maybe")).is_err(),
-            "non-boolean atom must be badarg"
-        );
-        assert!(
-            bif_erts_internal_dynamic_node_name_1_inner(Term::nil()).is_err(),
-            "nil must be badarg"
-        );
+        let function_clause =
+            Term::atom(erly_symbols::Atom::from_utf8(b"function_clause").unwrap());
+        for arg in [int(1), atom_named("maybe"), Term::nil()] {
+            let err = bif_erts_internal_dynamic_node_name_1_inner(arg).unwrap_err();
+            assert_eq!(err.class, dreamvm_error::Class::Error);
+            assert_eq!(
+                err.value, function_clause,
+                "non-boolean dynamic_node_name/1 must raise function_clause"
+            );
+        }
     }
 
     // ---- no_aux_work_threads ----
