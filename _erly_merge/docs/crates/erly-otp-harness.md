@@ -30,9 +30,11 @@ every consumer's tests were duplicating:
    `erly_erldist::Adapter`, post-consolidation) plus
    [`mock::extract_alias`], [`mock::mock_rpc`],
    [`mock::mock_peer_info`], and [`mock::mock_local_caller`].
-   Opt-in via the `mock` cargo feature so production realotp
-   tests do not pull `erly-etf` / `erly-rpc` into their
-   dev-dep graphs.
+   Opt-in via the `mock` cargo feature, which gates the
+   `mock` module's compilation. `erly-etf` and `erly-rpc`
+   are unconditional dependencies of this crate (the realotp
+   fixtures use them too), so the feature no longer gates
+   them out of a consumer's dep graph.
 
 Consumers are the `tests/` directories of the phase-9.5
 adapter and live-wrapper crates that drive `erly-erldist-
@@ -487,8 +489,9 @@ impl OtpFixture {
 ### `mock` module (feature-gated)
 
 Enabled via `features = ["mock"]` on the consumer's dev-dep
-line. Pulls in `erly-etf` and `erly-rpc` (both already in
-the workspace; no new external dep).
+line. Gates compilation of the `mock` module. `erly-etf` and
+`erly-rpc` are unconditional dependencies of this crate, so
+the feature no longer toggles them in or out of the dep graph.
 
 ```text
 pub struct MockAdapter { /* private; internal Mode enum */ }
