@@ -170,7 +170,7 @@ async-std dependency.
 
 ## Test strategy
 
-- **Unit tests in `erly-code-host-core/tests/dispatch.rs`** (14 tests):
+- **Unit tests in `erly-code-host-core/tests/dispatch.rs`** (16 tests):
   drive `CodeHost` through `StubSubstrate` (node-agnostic, keeping the
   core free of any concrete-Node dependency even in tests). Assert
   recorded `Send` / `GenCallReply` ops for the happy paths; assert zero
