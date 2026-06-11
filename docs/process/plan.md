@@ -86,12 +86,22 @@ Remaining for the headline UX:
    divergences (erlexec value-arity scan, inline `-args_file`, bare
    direct-`iex` semantics) recorded in `backlog.md` Compat-binary
    tree.
-4. **Phase 5 polish** -- tab completion, history (`group_history`),
-   ANSI prompt; per the design doc these should mostly "just work"
-   once the NIF surface is sound -- verify, do not assume. Known
-   wart to chase alongside: `erlang:system_info/1` is undef via
-   erl_eval's apply path (backlog has the dispatch-shadowing
-   entry).
+4. **Phase 5 polish: VERIFIED + warts fixed.** Driven under a real
+   pty (python harness) against OTP 29 side-by-side: tab completion
+   (`erlang:lengt<TAB>` -> `erlang:length(`), in-session up/down
+   history, and the plain `1> ` prompt are byte-identical to real
+   erl (OTP's default prompt has no ANSI; nothing to add). History
+   persistence works end-to-end with `-kernel shell_history enabled`
+   (disk_log writes + cross-session recall; OTP's default is
+   disabled, matched). Two REPL-blocking bugs found and fixed: (a)
+   `q().` printed "halt requested" but never exited -- the
+   non-distributed daemon waited on SIGTERM only; now races
+   drive_done; (b) the system_info-undef wart -- runtime intercepts
+   now reachable through all five dynamic-apply sites, plus the
+   apply/2 register-corruption and undef-vs-badfun fixes
+   (`erlang_runtime_bifs.rs` has per-site fixtures). Residuals
+   (boot-noise DOWN report, missing final `ok` echo on q(),
+   apply_fun_inner HO path) are in `backlog.md`.
 
 ## Up next
 

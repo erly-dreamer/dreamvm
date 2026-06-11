@@ -4822,6 +4822,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // `erlang:nif_error(undef)` stub for any C-BIF declaration. Native
         // BIF wins so the boot does not die on the first
         // `fun lists:member/2` invoked through a HO path.
+        //
+        // Known gap: runtime-state intercepts (`dispatch_runtime_bif`:
+        // system_info, memory, ...) are NOT reachable here -- this helper
+        // has no `ProcessBifCtx`, so a `fun erlang:system_info/1`
+        // dispatched by a native HO BIF still routes into the stub and
+        // raises undef. The five proc_ctx-bearing dynamic-apply sites
+        // route them via `dispatch_runtime_bif_for_apply`; this one rides
+        // the backlog entry "Interp-level intercepts unreachable via
+        // dynamic apply".
         if closure.fun_label == u32::MAX {
             let bif_table = match self.bif_table.as_ref() {
                 Some(b) => Arc::clone(b),
@@ -5432,9 +5441,12 @@ enum Apply2Setup {
 /// - non-fun `Fun` -> `error:{badfun, Fun}`
 /// - improper-list `Args` -> `error:badarg`
 /// - arity mismatch -> `error:{badarity, {Fun, Args}}`
-/// - external fun's module not loaded, or `M:F/A` export missing ->
-///   `error:{badfun, Fun}`
-/// - local closure's defining module not loaded -> `error:{badfun, Fun}`
+/// - external fun's module not loaded -> `Apply2Setup::AutoloadNeeded`
+///   (the caller signals autoload; if that fails, `error:undef` with the
+///   `{M, F, Args}` top frame -- OTP semantics, verified on OTP 29)
+/// - external fun's `M:F/A` export missing -> `error:undef`
+/// - local closure's defining module not loaded -> `AutoloadNeeded`,
+///   then `error:{badfun, Fun}` on autoload failure (the stale-fun shape)
 fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
@@ -5509,19 +5521,12 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         return Ok(Apply2Setup::BifResult { value });
     }
 
-    // Lay out args + env into x_regs (the `call_fun` calling convention).
-    let arity_usize = eff_arity as usize;
-    let needed = arity_usize + closure.env.len();
-    if needed > process.x_regs.len() {
-        process.x_regs.resize(needed, Term(Repr::Nil));
-    }
-    for (i, arg) in expanded.into_iter().enumerate() {
-        process.x_regs[i] = arg;
-    }
-    for (i, env_t) in closure.env.iter().enumerate() {
-        process.x_regs[arity_usize + i] = env_t.clone();
-    }
-
+    // Resolve the dispatch target BEFORE laying args into x_regs: the
+    // AutoloadNeeded return demands a re-run of this CallExt arm with
+    // x_regs[0..2] (Fun, Args) intact. Splatting first corrupted the
+    // post-autoload-failure re-run -- x_regs[0] held the first argument,
+    // so `apply(fun erlang:system_info/1, [process_count])` surfaced as
+    // `badfun(process_count)` instead of dispatching (or raising undef).
     let (target_module, entry_ip) = if closure.fun_label == u32::MAX {
         // External fun (make_fun/3 form): closure.module:closure.function/arity
         // is the callable target -- look it up by name in the module table.
@@ -5546,12 +5551,10 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 // raises `undef`, not `badfun`. The autoload check above
                 // already gave the loader a chance to fetch M; reaching here
                 // means M is loaded but the F/A export is missing.
-                // Args have already been laid into x_regs[0..eff_arity] above.
-                let end = (eff_arity as usize).min(process.x_regs.len());
                 dreamvm_error::Exception::undef_with_mfa_no_interner(
                     Term(Repr::Atom(closure.module.clone())),
                     Term(Repr::Atom(closure.function.clone())),
-                    args_list_from_slice(&process.x_regs[..end]),
+                    args_list_from_slice(&expanded),
                 )
             })?;
         (target, entry)
@@ -5594,6 +5597,21 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun))?;
         (target_mod, entry_ip)
     };
+
+    // Lay out args + env into x_regs (the `call_fun` calling convention).
+    // Safe now: every early return that needs the original registers is
+    // behind us.
+    let arity_usize = eff_arity as usize;
+    let needed = arity_usize + closure.env.len();
+    if needed > process.x_regs.len() {
+        process.x_regs.resize(needed, Term(Repr::Nil));
+    }
+    for (i, arg) in expanded.into_iter().enumerate() {
+        process.x_regs[i] = arg;
+    }
+    for (i, env_t) in closure.env.iter().enumerate() {
+        process.x_regs[arity_usize + i] = env_t.clone();
+    }
 
     process.charge_reductions(APPLY2_COST);
 
@@ -7369,6 +7387,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Runtime-intercept dispatch for the dynamic-apply sites: the
+    /// `erlang:apply/3` intercept, the `Apply` / `ApplyLast` opcodes, and
+    /// the external-fun `call_fun` branch. The CallExt path reaches
+    /// `dispatch_runtime_bif` via [`Self::try_intercept_runtime_bif`]; the
+    /// dynamic sites resolved MFAs through the BIF registries + module
+    /// table only, so a runtime-state BIF like `erlang:system_info/1` --
+    /// present in neither -- fell through to erlang.beam's
+    /// `nif_error(undefined)` stub (or a doomed autoload) and raised
+    /// undef. erl_eval routes every shell call through apply, so the gap
+    /// made `erlang:system_info(otp_release).` undef in the `dream erl`
+    /// REPL (#71 dispatch-shadowing class).
+    ///
+    /// Takes args as a slice (not from x_regs) because the apply sites
+    /// hold the expanded argument list before any register splat.
+    fn dispatch_runtime_bif_for_apply(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        args: &[Term],
+    ) -> Option<Result<Term, Exception>> {
+        if module_name != "erlang" && module_name != "erts_internal" {
+            return None;
+        }
+        let caller_pid = self.process.pid.inner().clone();
+        self.proc_ctx.as_mut().and_then(|ctx| {
+            dispatch_runtime_bif(
+                module_name,
+                func_name,
+                arity,
+                args,
+                ctx,
+                self.bif_table,
+                &caller_pid,
+            )
+        })
+    }
+
     /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
     /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
     /// `erts_internal:*` forms that back them.
@@ -7798,6 +7854,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             None
         };
+        // Runtime-state intercepts (system_info, memory, statistics, the
+        // code-loading arms, erts_internal): the same dispatcher the
+        // CallExt path consults. Checked BEFORE autoload / module
+        // dispatch, so the answer does not depend on whether erlang.beam
+        // happens to be loaded. Registry-vs-intercept order is
+        // unobservable as long as `dispatch_runtime_bif` and the BIF
+        // registries stay disjoint (true today; CallExt happens to check
+        // the intercept first, this site the registries first).
+        if static_bif_ref.is_none()
+            && process_bif_ref.is_none()
+            && ets_bif_ref.is_none()
+            && let Some(rt_result) = self.dispatch_runtime_bif_for_apply(
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                &expanded,
+            )
+        {
+            trace_dispatch(
+                trace_label,
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match rt_result {
+                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
         if static_bif_ref.is_none()
             && process_bif_ref.is_none()
             && ets_bif_ref.is_none()
@@ -8097,6 +8183,58 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let trace_label = if is_tail { "ApplyFunLast" } else { "ApplyFun" };
+        // Runtime-state intercept pre-check: an external fun over erlang /
+        // erts_internal whose MFA lives in `dispatch_runtime_bif` --
+        // `apply(fun erlang:system_info/1, [K])`, erl_eval's path for the
+        // same expression in the shell -- must reach the runtime
+        // dispatcher. `prepare_apply2_dispatch` consults only the static
+        // BifTable, so without this check the call routed into a doomed
+        // erlang.beam autoload (mirrors the CallExt path, where
+        // `try_intercept_runtime_bif` runs before the BifTable). A
+        // malformed args list or an arity mismatch falls through to
+        // `prepare_apply2_dispatch`, which owns the badarg/badarity
+        // shapes.
+        let ext_closure = match &self.process.x_regs[0].0 {
+            Repr::Fun(f) if f.fun_label == u32::MAX => Some(f.as_ref().clone()),
+            _ => None,
+        };
+        if let Some(closure) = ext_closure {
+            let mut args: Vec<Term> = Vec::new();
+            let mut proper = true;
+            let mut cur = &self.process.x_regs[1];
+            loop {
+                match &cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(pair) => {
+                        args.push(pair.0.clone());
+                        cur = &pair.1;
+                    }
+                    _ => {
+                        proper = false;
+                        break;
+                    }
+                }
+            }
+            if proper && args.len() as u32 == closure.arity {
+                let mod_name = closure.module.atom().as_str().to_owned();
+                let fun_name = closure.function.atom().as_str().to_owned();
+                if let Some(rt_result) =
+                    self.dispatch_runtime_bif_for_apply(&mod_name, &fun_name, closure.arity, &args)
+                {
+                    trace_dispatch(
+                        trace_label,
+                        &mod_name,
+                        &fun_name,
+                        closure.arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    return Some(match rt_result {
+                        Ok(v) => self.finish_intercept_value(v, is_tail),
+                        Err(exc) => Err(InterpError::Exception(exc)),
+                    });
+                }
+            }
+        }
         match prepare_apply2_dispatch(
             self.process,
             self.proc_ctx.as_deref(),
@@ -8180,11 +8318,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         true,
                     ))
                 } else {
-                    Some(Err(InterpError::Exception(
-                        dreamvm_error::Exception::badfun_no_interner(
-                            self.process.x_regs[0].clone(),
-                        ),
-                    )))
+                    // Autoload failed (or impossible). For an external fun
+                    // (`fun M:F/A`) over a missing module, OTP raises undef
+                    // with the {M, F, Args} top frame; a local closure whose
+                    // defining module is gone stays badfun (the stale-fun
+                    // shape). x_regs are intact here -- prepare resolves the
+                    // target before any register splat.
+                    let is_external = matches!(
+                        &self.process.x_regs[0].0,
+                        Repr::Fun(f) if f.fun_label == u32::MAX
+                    );
+                    if is_external {
+                        Some(Err(InterpError::Exception(
+                            Exception::undef_with_mfa_no_interner(
+                                Term(Repr::Atom(target_module)),
+                                Term(Repr::Atom(target_function)),
+                                self.process.x_regs[1].clone(),
+                            ),
+                        )))
+                    } else {
+                        Some(Err(InterpError::Exception(
+                            dreamvm_error::Exception::badfun_no_interner(
+                                self.process.x_regs[0].clone(),
+                            ),
+                        )))
+                    }
                 }
             }
             Err(exc) => Some(Err(InterpError::Exception(exc))),
@@ -12251,6 +12409,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+            } else if let Some(rt_result) = {
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                self.dispatch_runtime_bif_for_apply(&mod_name, &fun_name, arity, &args)
+            } {
+                // Runtime-state intercept (system_info, memory, ...): a
+                // `fun erlang:system_info/1` built at runtime must reach
+                // the same dispatcher CallExt does; the module-dispatch
+                // arm below would run erlang.beam's `nif_error(undefined)`
+                // stub (or signal a doomed autoload).
+                if trace {
+                    trace_dispatch(
+                        label,
+                        &mod_name,
+                        &fun_name,
+                        arity,
+                        DispatchOutcome::Intercept,
+                    );
+                }
+                match rt_result {
+                    Ok(v) => {
+                        self.process.x_regs[0] = v;
+                        self.process.ip += 1;
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
             } else {
                 // Not a native BIF: dispatch into the user module.
                 let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
@@ -12511,6 +12696,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
             ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+        } else if let Some(rt_result) =
+            self.dispatch_runtime_bif_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+        {
+            // Runtime-state intercept (system_info, memory, statistics,
+            // ...): the dispatcher CallExt consults, reachable here so
+            // erl_eval's `apply(erlang, F, As)` works in the shell. Must
+            // precede module dispatch / autoload -- erlang.beam's body
+            // for these is a `nif_error(undefined)` stub.
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Intercept,
+            );
+            match rt_result {
+                Ok(v) => {
+                    self.process.x_regs[0] = v;
+                    self.process.ip += 1;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
         } else {
             // Not a native BIF: fall back to user-module dispatch.
             // When M is in the loaded module set (or is the current
@@ -12690,6 +12897,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             false
         };
+        // Runtime-state intercept (system_info, memory, statistics, ...):
+        // the dispatcher CallExt consults, reachable here so erl_eval's
+        // tail `apply(erlang, F, As)` works in the shell. Checked before
+        // the autoload gate -- the MFA is in neither BIF registry, so
+        // `is_native_bif` is false and the gate would otherwise signal a
+        // doomed autoload (or, with erlang.beam loaded, run its
+        // `nif_error(undefined)` stub body).
+        if !is_native_bif {
+            let args: Vec<Term> = (0..arity_usize)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            if let Some(rt_result) =
+                self.dispatch_runtime_bif_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+            {
+                trace_dispatch(
+                    "ApplyLast",
+                    &mod_name_str,
+                    &fun_name_str,
+                    *arity,
+                    DispatchOutcome::Intercept,
+                );
+                // Mirror the native-BIF tail arms below: deallocate the
+                // caller's Y-slots, then return through the frame.
+                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                return match rt_result {
+                    Ok(v) => {
+                        self.process.x_regs[0] = v;
+                        self.tail_return_step()
+                    }
+                    Err(exc) => Err(InterpError::Exception(exc)),
+                };
+            }
+        }
         // D1b auto-load hook (apply_last/3): if the MFA is neither a
         // native BIF nor in a loaded user module, signal the scheduler
         // to resolve M.beam on the code path and RE-RUN this

@@ -64,6 +64,14 @@ impl AtomLowerer for TableLowerer<'_> {
 /// `<caller>.beam` against the scheduler's atom table, spawn `caller:run()`,
 /// and drive to completion. Returns the entry pid's exit value.
 fn drive_caller(dir: &Path, caller: &str) -> Term {
+    drive_caller_with_args(dir, caller, vec![])
+}
+
+/// `drive_caller` with spawn arguments: spawns `caller:run(Args...)`.
+/// Used by the dynamic-apply fixtures, which take the target module atom
+/// (and sometimes an argument list) as runtime values so the compiler
+/// cannot constant-fold the dynamic call into a `call_ext`.
+fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -78,7 +86,7 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
         module,
         EntryPoint {
             function: run_fn,
-            args: vec![],
+            args,
         },
         SpawnOpts::default(),
     );
@@ -93,6 +101,17 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
         }
     }
     panic!("entry did not reach a terminal state in 2000 slots")
+}
+
+/// The `erlang` module atom as a spawn argument.
+fn erlang_atom() -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("atom"))
+}
+
+/// `[process_count]` as a spawn argument.
+fn process_count_list() -> Term {
+    let key = Term::atom(erly_symbols::Atom::from_utf8(b"process_count").expect("atom"));
+    Term(Repr::Cons(Box::new((key, Term(Repr::Nil)))))
 }
 
 /// `erlang:module_loaded/1` returns `true` for a registered module and
@@ -169,7 +188,8 @@ fn erlang_system_info_covers_boot_critical_keys() {
     };
     assert_eq!(elems.len(), 5);
 
-    // otp_release: charlist starting "28"
+    // otp_release: charlist (value checked in
+    // erlang_system_info_otp_release_matches_pinned_otp below)
     match &elems[0].0 {
         Repr::Cons(_) => {} // charlist
         Repr::Nil => panic!("otp_release must be a non-empty charlist"),
@@ -203,6 +223,263 @@ fn erlang_system_info_covers_boot_critical_keys() {
         _ => panic!("os_type must be 2-tuple"),
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_info(otp_release)` returns the major release of the
+/// `mise.toml`-pinned OTP ("29"). Pinned-version drift bites here: the
+/// value was still "28" one OTP bump later, while `system_version` and
+/// `init:script_id/0` already said 29.
+#[test]
+fn erlang_system_info_otp_release_matches_pinned_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("otp-release");
+
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_otp_release",
+        "-module(sysinfo_otp_release).\n\
+         -export([run/0]).\n\
+         run() -> erlang:system_info(otp_release).\n",
+    );
+
+    let value = drive_caller(&dir, "sysinfo_otp_release");
+    let mut chars = Vec::new();
+    let mut cur = &value;
+    while let Repr::Cons(pair) = &cur.0 {
+        match &pair.0.0 {
+            Repr::Int(cp) => chars.push(u8::try_from(*cp).expect("ASCII codepoint") as char),
+            other => panic!("otp_release charlist element must be an int, got {other:?}"),
+        }
+        cur = &pair.1;
+    }
+    let release: String = chars.into_iter().collect();
+    assert_eq!(
+        release, "29",
+        "otp_release must match the mise.toml-pinned OTP major"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Runtime intercepts through the dynamic-apply dispatch sites
+// ---------------------------------------------------------------------------
+//
+// `erlang:system_info/1` lives in `dispatch_runtime_bif` (the runtime-state
+// intercept dispatcher), not in the static or process BIF registries. The
+// CallExt path consults it via `try_intercept_runtime_bif`; the dynamic
+// sites (the Apply/ApplyLast opcodes, the external-fun call_fun branch,
+// the erlang:apply/3 intercept) resolved through the registries + module
+// table only, so the call fell through to erlang.beam's
+// `nif_error(undefined)` stub (or a doomed autoload) and raised undef.
+// erl_eval routes every shell call through apply, so the gap made
+// `erlang:system_info(otp_release).` undef in the `dream erl` REPL while
+// the same call compiled into a module worked.
+//
+// The module atom is passed as a RUNTIME ARGUMENT in every fixture: OTP 29
+// erlc constant-folds `M = erlang, M:f(...)` (and literal-args
+// `erlang:apply/3`) into a direct `call_ext`, which dispatches through the
+// already-covered CallExt intercept and proves nothing about the dynamic
+// sites. Verified via `erlc -S`: the shapes below emit `{apply,1}`,
+// `{apply_last,1,1}`, and `make_fun/3` + `call_fun2` respectively.
+
+/// `Apply` opcode (non-tail): the dynamic call's result feeds an
+/// arithmetic op, pinning it in non-tail position. Emits `{apply,1}`.
+#[test]
+fn system_info_via_apply_opcode() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-apply-op");
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_apply_op",
+        "-module(sysinfo_apply_op).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             V = M:system_info(process_count),\n\
+             V + 0.\n",
+    );
+    expect_positive_int(
+        drive_caller_with_args(&dir, "sysinfo_apply_op", vec![erlang_atom()]),
+        "Apply opcode",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ApplyLast` opcode (tail): a call before the dynamic tail call forces a
+/// live Y-frame, so the fixture emits `{apply_last,1,1}` (dealloc 1).
+#[test]
+fn system_info_via_apply_last_opcode() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-applylast");
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_applylast",
+        "-module(sysinfo_applylast).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             _ = erlang:phash2(M),\n\
+             M:system_info(process_count).\n",
+    );
+    expect_positive_int(
+        drive_caller_with_args(&dir, "sysinfo_applylast", vec![erlang_atom()]),
+        "ApplyLast opcode",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `call_fun` external-fun branch: `fun M:system_info/1` with runtime M
+/// goes through `erlang:make_fun/3` + `call_fun2`; the closure dispatch
+/// resolves the external MFA at call time.
+#[test]
+fn system_info_via_external_fun_call() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-extfun");
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_extfun",
+        "-module(sysinfo_extfun).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             F = fun M:system_info/1,\n\
+             case F(process_count) of V -> V end.\n",
+    );
+    expect_positive_int(
+        drive_caller_with_args(&dir, "sysinfo_extfun", vec![erlang_atom()]),
+        "call_fun (external)",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Assert the exit value is a positive integer (the live process count).
+fn expect_positive_int(value: Term, site: &str) {
+    match &value.0 {
+        Repr::Int(n) if *n >= 1 => {}
+        other => panic!(
+            "{site}: expected positive integer from system_info(process_count), got {other:?}"
+        ),
+    }
+}
+
+/// `erlang:apply/2` intercept (non-tail) over an external fun targeting a
+/// runtime-intercept BIF. This is erl_eval's exact path for
+/// `apply(fun erlang:system_info/1, [process_count]).` in the REPL --
+/// pre-fix it surfaced as `badfun(process_count)` (a corrupted-register
+/// re-run after a doomed erlang.beam autoload).
+#[test]
+fn system_info_via_apply2_intercept_call() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-apply2");
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_apply2",
+        "-module(sysinfo_apply2).\n\
+         -export([run/2]).\n\
+         run(M, Args) ->\n\
+             F = fun M:system_info/1,\n\
+             V = erlang:apply(F, Args),\n\
+             V + 0.\n",
+    );
+    expect_positive_int(
+        drive_caller_with_args(
+            &dir,
+            "sysinfo_apply2",
+            vec![erlang_atom(), process_count_list()],
+        ),
+        "erlang:apply/2 (call)",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:apply/2` intercept (tail form).
+#[test]
+fn system_info_via_apply2_intercept_tail() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-apply2t");
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_apply2t",
+        "-module(sysinfo_apply2t).\n\
+         -export([run/2]).\n\
+         run(M, Args) ->\n\
+             F = fun M:system_info/1,\n\
+             erlang:apply(F, Args).\n",
+    );
+    expect_positive_int(
+        drive_caller_with_args(
+            &dir,
+            "sysinfo_apply2t",
+            vec![erlang_atom(), process_count_list()],
+        ),
+        "erlang:apply/2 (tail)",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:apply/2` on an external fun whose module does not exist must
+/// raise `undef` (OTP: `{no_such_module_xyz, f, [42], []}` top frame) --
+/// NOT `badfun`. Pre-fix, `prepare_apply2_dispatch` splatted the args
+/// into x_regs before returning `AutoloadNeeded`; the post-autoload-
+/// failure re-run then read x_regs[0] (now the first argument) as the
+/// fun and raised `badfun(42)`.
+#[test]
+fn apply2_missing_module_external_fun_raises_undef_not_badfun() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply2-undef");
+    compile(
+        &erlc,
+        &dir,
+        "apply2_undef",
+        "-module(apply2_undef).\n\
+         -export([run/2]).\n\
+         run(_M, Args) ->\n\
+             F = fun no_such_module_xyz:f/1,\n\
+             try erlang:apply(F, Args) of\n\
+                 V -> V\n\
+             catch\n\
+                 error:undef -> undef_caught;\n\
+                 error:{badfun, B} -> {badfun_caught, B}\n\
+             end.\n",
+    );
+    let value = drive_caller_with_args(
+        &dir,
+        "apply2_undef",
+        vec![erlang_atom(), process_count_list()],
+    );
+    match &value.0 {
+        Repr::Atom(a) if a.atom().as_str() == "undef_caught" => {}
+        other => panic!(
+            "apply/2 on a missing-module external fun must raise undef \
+             (OTP semantics), got {other:?}"
+        ),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

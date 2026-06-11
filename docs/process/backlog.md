@@ -897,15 +897,42 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **`erlang:system_info/1` is undef via dynamic apply.** In the
-  `dream erl` REPL, `erlang:system_info(otp_release).` raises
-  `** exception error: undefined in function erlang:system_info/1`
-  while `self()` and `length/1` work -- erl_eval's
-  `apply(erlang, F, As)` path does not reach BIFs implemented as
-  interp-level intercepts. Same dispatch-shadowing class as the
-  D1b-exposed #71. Sweep which erlang-module intercepts are
-  unreachable via apply/3 and route them through the export
-  registry.
+- **Shell-boot noise: supervisor DOWN report.** Every `dream erl`
+  boot logs `Supervisor received unexpected message: {'DOWN', Ref,
+  process, Pid, normal}` between kernel start and the Eshell banner.
+  Real OTP boots clean. Some DREAM-side monitor (likely around the
+  user_sup/user_drv handoff) leaks a DOWN to a supervisor that never
+  monitored. Cosmetic but user-visible on every REPL start.
+- **`q().` output ordering.** OTP's `q().` prints `ok` and the next
+  prompt, then the VM stops a beat later (init:stop is async).
+  DREAM halts immediately on `HaltRequested` -- the `ok` reply and
+  prompt never render. Exit code and terminal restore are correct;
+  the divergence is the missing final `ok` echo.
+- **d1c precedence tests no longer exercise their claimed sites.**
+  `bif_precedence_over_stub.rs`'s Apply / ApplyLast / apply3 fixtures
+  use literal module atoms (`M = d1c_stub, M:stub_fn(X)`); OTP 29
+  erlc constant-folds those into direct `call_ext`, so all eight
+  tests actually cover the two CallExt sites. Re-shape them to pass
+  the module atom as a runtime argument (the pattern
+  `erlang_runtime_bifs.rs`'s dynamic-apply tests use).
+
+- **Interp-level intercepts unreachable via dynamic apply
+  (PARTIALLY RESOLVED).** The `dispatch_runtime_bif` family
+  (system_info, memory, statistics, code-loading arms,
+  erts_internal) is now reachable through all five dynamic-apply
+  sites (`Apply`/`ApplyLast` opcodes, call_fun external-fun branch,
+  erlang:apply/2 + /3 intercepts) via
+  `dispatch_runtime_bif_for_apply`; the REPL evaluates
+  `erlang:system_info(otp_release).` and
+  `apply(fun erlang:system_info/1, [K]).` correctly. Remaining
+  gaps in the same class: (a) `apply_fun_inner`'s external-fun arm
+  (a `fun erlang:system_info/1` dispatched by a *native* HO BIF)
+  has no `ProcessBifCtx` and still routes into erlang.beam's
+  nif_error stub; (b) the non-runtime intercept families (code /
+  init / file / port / persistent_term / pdict CallExt intercepts)
+  are still unreachable via dynamic apply -- e.g.
+  `apply(persistent_term, get, [K])` from erl_eval. Sweep those
+  families the same way.
 - **ETS match-spec guards reject `is_record`.** OTP's match-spec guard
   language supports `is_record/2,3` (`erl_db_util.c` `guard_tab[]`
   references `is_record_3`); DREAM's `dreamvm-ets` match-spec compiler

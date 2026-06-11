@@ -14,6 +14,16 @@ use super::runtime_memory::memory_bytes;
 // erlang:system_info/1
 // ---------------------------------------------------------------------------
 
+/// The major release of the `mise.toml`-pinned OTP. Bump together with
+/// [`PINNED_OTP_VERSION`] on every OTP bump (the backlog's OTP-bump
+/// parity checklist names `system_info(otp_release)` explicitly --
+/// the value sat at "28" for a full release cycle once).
+const PINNED_OTP_MAJOR: &str = "29";
+
+/// The full `mise.toml`-pinned OTP version, for the `system_version`
+/// banner string.
+const PINNED_OTP_VERSION: &str = "29.0.1";
+
 /// Build a charlist (proper list of code points) from a Rust `&str`.
 fn charlist_from_str(s: &str) -> Term {
     let mut acc = Term(Repr::Nil);
@@ -33,11 +43,11 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
     let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
 
     match key {
-        "otp_release" => Some(charlist_from_str("28")),
+        "otp_release" => Some(charlist_from_str(PINNED_OTP_MAJOR)),
         "system_version" => Some(charlist_from_str(&format!(
             "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
             env!("CARGO_PKG_VERSION"),
-            "29.0.1",
+            PINNED_OTP_VERSION,
         ))),
         "version" => Some(charlist_from_str(env!("CARGO_PKG_VERSION"))),
         "wordsize" | "wordsize_external" | "wordsize_internal" => {
