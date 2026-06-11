@@ -90,10 +90,9 @@ impl MsaccTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
-    /// Build a client from caller-supplied parts. Test-only
-    /// entry point for `MockAsyncAdapter`-backed unit tests;
-    /// production code calls `connect`.
-    #[doc(hidden)]
+    /// ADR-0024 constructor for sharing an adapter across BIF
+    /// families or wiring a non-default transport (TLS, bespoke);
+    /// also backs `MockAsyncAdapter` unit tests.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     /// The per-call RPC timeout. Default: 5s. For `sample(duration)`

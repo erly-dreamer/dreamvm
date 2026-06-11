@@ -68,8 +68,9 @@ accessors, one peer accessor, one graceful shutdown method, one error type
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `SupervisorClient<DistConnection>`.
 - **`SupervisorClient::with_adapter(adapter, rpc, peer_info)`** -- generic
-  over the adapter; `#[doc(hidden)]` entry point for tests using
-  `MockAsyncAdapter`. Not intended for production callers.
+  over the adapter; ADR-0024 entry point for sharing an adapter across
+  BIF families or wiring a non-default transport (TLS, bespoke). Also
+  backs the `MockAsyncAdapter` lifecycle tests.
 - **Node-bound construction** lives on the node crate per ADR 0025 (the
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7). Lands when the first node-hosted tokio

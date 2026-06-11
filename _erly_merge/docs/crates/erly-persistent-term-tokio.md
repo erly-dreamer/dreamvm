@@ -21,7 +21,9 @@ sans-io codec, layer 4). This crate owns the async connection-driving wrapper:
   synthesises the local caller identity. Spawns an `AsyncClient` driver task.
   The **standalone** constructor per ADR 0022; fabricates a `self_pid`.
 - `PersistentTermTokioClient::with_adapter(adapter, rpc, peer_info)` --
-  test-only constructor for `MockAsyncAdapter`-backed unit tests; `#[doc(hidden)]`.
+  ADR-0024 constructor for sharing an adapter across BIF families or
+  wiring a non-default transport (TLS, bespoke); also backs
+  `MockAsyncAdapter` unit tests.
 - Four async methods, one per BIF (`get_all`, `get`, `get_with_default`,
   `info`), each encoding via the sans-io sibling's encoders, awaiting the RPC
   round trip via `AsyncClient`, and decoding the reply via the sibling's

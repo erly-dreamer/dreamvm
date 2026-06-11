@@ -19,8 +19,10 @@ the async connection-driving wrapper:
   the EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. The **standalone** constructor per ADR 0022; fabricates
   a `self_pid`. Spawns an inner `AsyncClient` driver task.
-- `AppRuntimeClient::with_adapter(adapter, rpc, peer_info)` -- test-only
-  constructor for `MockAsyncAdapter`-backed unit tests.
+- `AppRuntimeClient::with_adapter(adapter, rpc, peer_info)` -- ADR-0024
+  constructor for sharing an adapter across BIF families or wiring a
+  non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
+  unit tests.
 - One typed async method per BIF: `which_applications`,
   `which_applications_with_timeout`, `loaded_applications`, `get_all_env`,
   `get_all_key`, `get_application`, and `get_key`. Each encodes via the

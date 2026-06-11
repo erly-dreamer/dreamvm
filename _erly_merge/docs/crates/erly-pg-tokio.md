@@ -54,8 +54,9 @@ peer accessor, one graceful shutdown method, and one error type
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `PgClient<DistConnection>`.
 - **`PgClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
-  the adapter; `#[doc(hidden)]` entry point for tests using
-  `MockAsyncAdapter`. Not intended for production callers.
+  the adapter; ADR-0024 entry point for sharing an adapter across BIF
+  families or wiring a non-default transport (TLS, bespoke). Also backs
+  the `MockAsyncAdapter` lifecycle tests.
 - **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
   RPC timeout (default 5 s). Applies to every async BIF method.
 - **Node-bound construction** lives on the node crate per ADR 0025. The

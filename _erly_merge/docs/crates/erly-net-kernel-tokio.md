@@ -19,8 +19,10 @@ the async connection-driving wrapper:
   the EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. The **standalone** constructor per ADR 0022; fabricates
   a `self_pid`. Spawns an inner `AsyncClient` driver task.
-- `NetKernelClient::with_adapter(adapter, rpc, peer_info)` -- test-only
-  constructor for `MockAsyncAdapter`-backed unit tests.
+- `NetKernelClient::with_adapter(adapter, rpc, peer_info)` -- ADR-0024
+  constructor for sharing an adapter across BIF families or wiring a
+  non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
+  unit tests.
 - One typed async method per BIF: `nodename`, `get_state`, `get_net_ticktime`,
   and `allowed`. Each encodes via the sans-io sibling's encoder, drives the
   async RPC round trip via `AsyncClient::run_rpc`, and decodes the reply via

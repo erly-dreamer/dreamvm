@@ -20,8 +20,10 @@ wrapper:
 - `SystemInfoTokioClient::connect(local, peer, cookie, options).await` --
   performs the EPMD lookup + dist handshake + local-caller synthesis,
   returning a ready-to-use client. Spawns an inner `AsyncClient` driver task.
-- `SystemInfoTokioClient::with_adapter(adapter, rpc, peer_info)` -- test-only
-  constructor for `MockAsyncAdapter`-backed unit tests.
+- `SystemInfoTokioClient::with_adapter(adapter, rpc, peer_info)` -- ADR-0024
+  constructor for sharing an adapter across BIF families or wiring a
+  non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
+  unit tests.
 - Async method wrappers for: `system_info`, `system_info_many`, `statistics`,
   `memory`, `memory_one`, `nodes`, `nodes_filtered`, `nodes_with_info`,
   `system_flag`, and `schedulers_online` convenience wrapper.
@@ -54,8 +56,8 @@ impl SystemInfoTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
-    /// Test-only constructor; production code uses connect().
-    #[doc(hidden)]
+    /// ADR-0024 constructor: adapter sharing / non-default transport;
+    /// also backs `MockAsyncAdapter` tests.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Per-client RPC timeout (default 5 s). Applies to every BIF method.
@@ -134,7 +136,7 @@ Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 - All ten async methods: `system_info`, `system_info_many`, `statistics`,
   `memory`, `memory_one`, `nodes`, `nodes_filtered`, `nodes_with_info`,
   `system_flag`, `schedulers_online`.
-- `connect` (standalone, ADR 0022), `with_adapter` (doc(hidden)), `peer`,
+- `connect` (standalone, ADR 0022), `with_adapter` (ADR 0024), `peer`,
   `close`, `rpc_timeout`, `set_rpc_timeout`.
 - `From<SystemInfoError>` and `From<DriveError<E>>` implemented.
 - Re-exports of all codec types listed above.

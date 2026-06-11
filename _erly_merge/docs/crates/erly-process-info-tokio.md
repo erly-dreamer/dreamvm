@@ -24,7 +24,9 @@ wrapper:
   the inner `AsyncClient` driver task. The **standalone** constructor per
   ADR 0022; fabricates a `self_pid`.
 - `ProcessInfoTokioClient::with_adapter(adapter, rpc, peer_info)` --
-  test-only constructor for `MockAsyncAdapter`-backed unit tests.
+  ADR-0024 constructor for sharing an adapter across BIF families or
+  wiring a non-default transport (TLS, bespoke); also backs
+  `MockAsyncAdapter` unit tests.
 - Three typed async methods (`info`, `info_items`, `list_processes`)
   each encoding via the sans-io sibling's encoder, driving the RPC
   round trip via `AsyncClient::run_rpc`, and decoding via the sibling's
@@ -68,7 +70,8 @@ impl ProcessInfoTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
-    // Test-only constructor.
+    // ADR-0024 constructor: adapter sharing / non-default transport;
+    // also backs MockAsyncAdapter tests.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     pub fn rpc_timeout(&self) -> Duration;
@@ -221,11 +224,12 @@ multiple threads require wrapping in `Arc<tokio::sync::Mutex<...>>`).
   async `AsyncClient` driver task can exit independently (panic, drop).
   `DriverGone { call }` names this failure shape explicitly rather than
   collapsing it into `NodeDown` or `Adapter`.
-- **`with_adapter` as `#[doc(hidden)]` test constructor.** The async
-  path requires a spawnable adapter; production code always uses
-  `connect`. `with_adapter` is public (crate visibility would prevent
-  `tests/` access) but hidden from docs to keep the public surface
-  oriented toward real-network use.
+- **`with_adapter` as the ADR-0024 non-default-transport constructor.**
+  The async path requires a spawnable adapter; `connect` covers the
+  default plaintext transport, while `with_adapter` is the first-class
+  entry point for sharing an authenticated adapter across BIF families
+  or wiring TLS / bespoke transports (and the constructor the
+  `MockAsyncAdapter`-backed lifecycle tests drive).
 - **`Adapter(Box<dyn StdError + Send + Sync>)` over a typed inner.**
   `AsyncAdapter::Error` is generic; boxing preserves the typed source
   chain without forcing a bound onto `ProcessInfoTokioClientError` itself.

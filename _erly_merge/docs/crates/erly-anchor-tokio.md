@@ -51,8 +51,8 @@ impl AsyncAnchorClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
-    // Test-only entry point; skips gleader bootstrap.
-    #[doc(hidden)]
+    // ADR-0024 constructor: adapter sharing / non-default transport;
+    // skips gleader bootstrap; also backs MockAsyncAdapter tests.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     pub fn rpc_timeout(&self) -> Duration;

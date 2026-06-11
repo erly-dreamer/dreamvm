@@ -107,9 +107,14 @@ impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Build a `CoverTokioClient` from caller-supplied parts.
     ///
-    /// Test-only entry point used to drive the lifecycle through a mock async
-    /// adapter; production code calls [`CoverTokioClient::connect`].
-    #[doc(hidden)]
+    /// ADR-0024 constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses [`CoverTokioClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple -- chain several client constructors on a single
+    /// connection without re-running EPMD lookup + dist handshake.
+    /// Also the entry point tests use to drive the lifecycle through
+    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             inner: AsyncClient::spawn(adapter, rpc),
