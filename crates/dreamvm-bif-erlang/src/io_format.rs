@@ -2556,14 +2556,22 @@ mod gl_routing_tests {
         // deliver via send_with_token (which fires the waiter slot).
         table.send_with_token(&caller_erl, reply_msg.clone(), None);
 
-        // The io_reply is also in the caller's mailbox (send always pushes).
+        // The io_reply ref matched a pending waiter slot, so `send_with_token`
+        // short-circuits BEFORE the mailbox push. The mailbox must stay empty.
+        //
+        // Rationale: the slot is the rendezvous for the BifReturn::Trap future
+        // (IoReplyPassthrough). Delivering the same message to the mailbox as
+        // well would cause catch-all `receive` clauses in io_server-adjacent
+        // modules (notably epp.beam's loop/1) to see the stray `{io_reply,...}`
+        // and log "Epp: unknown '{io_reply,...}'" noise. See
+        // `ProcessTable::send_with_token` doc comment for the full design.
         let caller_msgs = table
             .get(&caller_erl)
             .map(|p| p.mailbox.peek_all())
             .unwrap_or_default();
         assert!(
-            !caller_msgs.is_empty(),
-            "io_reply must be in caller mailbox"
+            caller_msgs.is_empty(),
+            "io_reply must NOT be in caller mailbox -- consumed by the waiter slot"
         );
 
         // After the GL replies: future must be Ready(Ok(ok)).
