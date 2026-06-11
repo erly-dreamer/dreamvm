@@ -296,6 +296,7 @@ stringified.
 | `TerminationInProgress` | Mutating op called while a termination sequence is in flight. |
 | `AutoShutdownTriggered` | `auto_shutdown` policy fired. Consumer tears the tree down. |
 | `SupervisorTerminated { reason }` | The supervisor's own mailbox died (the supervisor pid received a non-trapped exit signal). Surfaced by the bridges from `handle_mailbox_event` / `drive_pending` on `MailboxEvent::Killed` or a closed mailbox. The core itself never raises this -- it is a bridge-only outcome but the variant lives on the core's error enum so both bridges share it. |
+| `MissingStarter { child_id }` | Bridge invariant violation: core queued a restart for a child whose start closure is no longer in the bridge's starter map. Surfaced instead of panicking; signals a bridge bug (`drain_pending_starts` / `reconcile_starters` out of sync), not a consumer error. |
 
 #### Idle precondition on mutating ops
 
