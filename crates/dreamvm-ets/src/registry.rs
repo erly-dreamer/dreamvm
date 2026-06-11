@@ -1359,14 +1359,17 @@ impl EtsRegistry {
         // Parse each option; fail fast on bad input (OTP validates before
         // applying any change -- `setopts` validates all opts first, then
         // applies).
+        // OTP's `ets:setopts/2` accepts ONLY `heir` and `protection`
+        // (`erl_db.c::ets_setopts_2`, lines 3154-3196: the option switch has
+        // exactly `am_heir` and `am_protection` arms; every other key hits
+        // `default: goto badarg`). `read_concurrency`, `write_concurrency`,
+        // and `decentralized_counters` are creation-only options and raise
+        // `badarg` when passed to setopts -- verified live on OTP 29.0.1.
         #[derive(Clone)]
         enum SetOpt {
             HeirNone,
             HeirPid { pid: ErlPid, data: Term },
             Protection(AccessMode),
-            ReadConcurrency(bool),
-            WriteConcurrency(bool),
-            DecentralizedCounters(bool),
         }
 
         let mut changes: Vec<SetOpt> = Vec::with_capacity(opts_list.len());
@@ -1405,19 +1408,6 @@ impl EtsRegistry {
                             };
                             changes.push(SetOpt::Protection(mode));
                         }
-                        "read_concurrency" => {
-                            changes.push(SetOpt::ReadConcurrency(is_true_atom(&elems[1])));
-                        }
-                        "write_concurrency" => {
-                            // OTP accepts `auto` as equivalent to `true`.
-                            let v = is_true_atom(&elems[1])
-                                || matches!(&elems[1].0,
-                                    Repr::Atom(a) if a.atom().as_str() == "auto");
-                            changes.push(SetOpt::WriteConcurrency(v));
-                        }
-                        "decentralized_counters" => {
-                            changes.push(SetOpt::DecentralizedCounters(is_true_atom(&elems[1])));
-                        }
                         _ => return Err(EtsError::BadArg),
                     }
                 }
@@ -1452,15 +1442,6 @@ impl EtsRegistry {
                 }
                 SetOpt::Protection(mode) => {
                     t.options.access = mode;
-                }
-                SetOpt::ReadConcurrency(v) => {
-                    t.options.read_concurrency = v;
-                }
-                SetOpt::WriteConcurrency(v) => {
-                    t.options.write_concurrency = v;
-                }
-                SetOpt::DecentralizedCounters(v) => {
-                    t.options.decentralized_counters = v;
                 }
             }
         }
@@ -2020,21 +2001,22 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         }
                     }
                     "read_concurrency" => {
-                        opts.read_concurrency = is_true_atom(&elems[1]);
+                        // Strict boolean: OTP raises badarg on non-bool values.
+                        opts.read_concurrency = parse_bool_opt(&elems[1])?;
                     }
                     "write_concurrency" => {
-                        // OTP also accepts `auto` (same as true) for adaptive
-                        // write-concurrency.  DREAM stores a boolean; `auto`
-                        // is treated as `true` for read-back purposes.
-                        opts.write_concurrency = is_true_atom(&elems[1])
-                            || matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "auto");
+                        // OTP also accepts `auto` (same as true) and the debug
+                        // lock-count tuple; DREAM stores a boolean.  Non-bool /
+                        // unrecognised values raise badarg.
+                        opts.write_concurrency = parse_write_concurrency_opt(&elems[1])?;
                     }
                     "decentralized_counters" => {
                         // OTP: `{decentralized_counters, boolean()}` -- per-scheduler
                         // size/memory counters.  DREAM has no multi-scheduler at v0.6;
                         // stored for honest read-back only (no structural effect).
+                        // Non-bool values raise badarg.
                         // OTP source: `erl_db.c::ets_new_2` `am_decentralized_counters`.
-                        opts.decentralized_counters = is_true_atom(&elems[1]);
+                        opts.decentralized_counters = parse_bool_opt(&elems[1])?;
                     }
                     "heir" => {
                         // {heir, none} handled when elems.len() == 2.
@@ -2077,11 +2059,51 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
     Ok(opts)
 }
 
-fn is_true_atom(t: &Term) -> bool {
-    if let Repr::Atom(a) = &t.0 {
-        a.atom().as_str() == "true"
-    } else {
-        false
+/// Parse a strict boolean ETS option value (`read_concurrency`,
+/// `decentralized_counters`).
+///
+/// OTP accepts only the atoms `true` and `false`; every other term breaks the
+/// option loop and raises `badarg` (`erl_db.c::ets_new_2` `am_read_concurrency`
+/// / `am_decentralized_counters` arms, lines 2659-2680). DREAM previously
+/// coerced non-boolean values (`1`, `foo`, ...) to `false` -- a silent BEAM
+/// divergence.
+fn parse_bool_opt(t: &Term) -> Result<bool, EtsError> {
+    match &t.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(EtsError::BadArg),
+        },
+        _ => Err(EtsError::BadArg),
+    }
+}
+
+/// Parse a `write_concurrency` option value.
+///
+/// OTP accepts `true`, `false`, `auto`, and the debug tuple
+/// `{debug_hash_fixed_number_of_locks, N}`; every other term breaks the option
+/// loop and raises `badarg` (`erl_db.c::ets_new_2` `am_write_concurrency` arm,
+/// lines 2619-2657). `auto` and the debug tuple both imply fine-grained
+/// locking; DREAM stores a single boolean (no sharding at v0.6), so all three
+/// enabling forms collapse to `true`.
+fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
+    match &t.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" | "auto" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(EtsError::BadArg),
+        },
+        // `{debug_hash_fixed_number_of_locks, N}` enables fine-grained locking
+        // in OTP. DREAM has no sharding, so it maps to `true` for read-back.
+        Repr::Tuple(stp)
+            if stp.len() == 2
+                && matches!(&stp[0].0, Repr::Atom(a)
+                    if a.atom().as_str() == "debug_hash_fixed_number_of_locks")
+                && is_integer_term(&stp[1]) =>
+        {
+            Ok(true)
+        }
+        _ => Err(EtsError::BadArg),
     }
 }
 
@@ -3199,6 +3221,36 @@ mod tests {
         );
     }
 
+    /// Non-boolean concurrency option values raise badarg, matching OTP.
+    ///
+    /// OTP's `ets:new/2` option loop accepts only `true`/`false` for
+    /// `read_concurrency` and `decentralized_counters`, and
+    /// `true`/`false`/`auto`/`{debug_hash_fixed_number_of_locks, N}` for
+    /// `write_concurrency`; any other value breaks the loop and raises badarg
+    /// (`erl_db.c::ets_new_2`, lines 2619-2680). Verified live on OTP 29.0.1:
+    /// `ets:new(t, [{read_concurrency, 1}])` and
+    /// `ets:new(t, [{write_concurrency, foo}])` both raise badarg.
+    #[test]
+    fn new_rejects_non_bool_concurrency_options() {
+        let bad_read = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("read_concurrency"), Term(Repr::Int(1))]),
+        ]);
+        assert_eq!(parse_table_options(&bad_read), Err(EtsError::BadArg));
+
+        let bad_write = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("write_concurrency"), atom("foo")]),
+        ]);
+        assert_eq!(parse_table_options(&bad_write), Err(EtsError::BadArg));
+
+        let bad_dec = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("decentralized_counters"), Term(Repr::Int(0))]),
+        ]);
+        assert_eq!(parse_table_options(&bad_dec), Err(EtsError::BadArg));
+    }
+
     /// `{read_concurrency, false}` stores false (default already, but explicit).
     #[test]
     fn read_concurrency_false_is_stored() {
@@ -3207,31 +3259,38 @@ mod tests {
         assert!(!opts.read_concurrency);
     }
 
-    /// `setopts/2` can flip `read_concurrency` after creation.
+    /// `setopts/2` rejects `read_concurrency`: it is a creation-only option.
+    ///
+    /// OTP's `ets:setopts/2` switch (`erl_db.c::ets_setopts_2`) has only
+    /// `am_heir` and `am_protection` arms; every other key (including
+    /// `read_concurrency`) hits `default: goto badarg`. Verified live on
+    /// OTP 29.0.1: `ets:setopts(T, {read_concurrency, true})` raises badarg.
     #[test]
-    fn setopts_read_concurrency_round_trip() {
+    fn setopts_read_concurrency_is_rejected() {
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("rc2"), default_opts(), owner.clone())
             .unwrap();
         let tid = id.to_term();
-        // Flip on.
         let opt = tuple(vec![atom("read_concurrency"), atom("true")]);
-        reg.setopts(&tid, &owner, &opt).unwrap();
-        let info_on = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
-        assert!(
-            matches!(&info_on.0, Repr::Atom(a) if a.atom().as_str() == "true"),
-            "after setopts read_concurrency=true, info must return true"
-        );
-        // Flip off.
-        let opt_off = tuple(vec![atom("read_concurrency"), atom("false")]);
-        reg.setopts(&tid, &owner, &opt_off).unwrap();
-        let info_off = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
-        assert!(
-            matches!(&info_off.0, Repr::Atom(a) if a.atom().as_str() == "false"),
-            "after setopts read_concurrency=false, info must return false"
-        );
+        assert_eq!(reg.setopts(&tid, &owner, &opt), Err(EtsError::BadArg));
+        let opt_false = tuple(vec![atom("read_concurrency"), atom("false")]);
+        assert_eq!(reg.setopts(&tid, &owner, &opt_false), Err(EtsError::BadArg));
+    }
+
+    /// `setopts/2` rejects `write_concurrency`: creation-only, like
+    /// `read_concurrency`. Verified live on OTP 29.0.1.
+    #[test]
+    fn setopts_write_concurrency_is_rejected() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("wc2"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let opt = tuple(vec![atom("write_concurrency"), atom("true")]);
+        assert_eq!(reg.setopts(&tid, &owner, &opt), Err(EtsError::BadArg));
     }
 
     // -----------------------------------------------------------------------
@@ -3281,9 +3340,11 @@ mod tests {
         );
     }
 
-    /// `setopts/2` can flip `decentralized_counters` after creation.
+    /// `setopts/2` rejects `decentralized_counters`: creation-only option.
+    /// Verified live on OTP 29.0.1:
+    /// `ets:setopts(T, {decentralized_counters, true})` raises badarg.
     #[test]
-    fn setopts_decentralized_counters_round_trip() {
+    fn setopts_decentralized_counters_is_rejected() {
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
         let id = reg
@@ -3291,14 +3352,7 @@ mod tests {
             .unwrap();
         let tid = id.to_term();
         let opt = tuple(vec![atom("decentralized_counters"), atom("true")]);
-        reg.setopts(&tid, &owner, &opt).unwrap();
-        let info_val = reg
-            .info_item(&tid, &owner, "decentralized_counters")
-            .unwrap();
-        assert!(
-            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
-            "after setopts decentralized_counters=true, info must return true"
-        );
+        assert_eq!(reg.setopts(&tid, &owner, &opt), Err(EtsError::BadArg));
     }
 
     // -----------------------------------------------------------------------

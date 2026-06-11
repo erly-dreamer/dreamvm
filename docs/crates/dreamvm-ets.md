@@ -90,10 +90,13 @@ is deferred.
     validates inputs (Fix must be `true`/`false`; table must be accessible)
     and returns `true`. Real fixation deferred to multi-scheduler (Chain S).
     OTP: `erl_db.c::ets_safe_fixtable_2`.
-  - `ets:setopts/2` -- mutate table options post-creation: `{heir, none}`,
-    `{heir, Pid}`, `{heir, Pid, Data}`, `{protection, public|protected|private}`,
-    `{read_concurrency, bool}`, `{write_concurrency, bool}`. Owner-only.
-    OTP: `erl_db.c::ets_setopts_2`.
+  - `ets:setopts/2` -- mutate table options post-creation. OTP accepts ONLY
+    `{heir, none}`, `{heir, Pid}`, `{heir, Pid, Data}`, and
+    `{protection, public|protected|private}`; the concurrency options
+    (`read_concurrency`, `write_concurrency`, `decentralized_counters`) are
+    creation-only and raise `badarg` here, as does any other key. Owner-only.
+    OTP: `erl_db.c::ets_setopts_2` (the option switch has only `am_heir` and
+    `am_protection` arms; everything else hits `default: goto badarg`).
   - `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
     `{'$dream_ms', SourceSpec}`. Validates by compiling; the source is stored
     for re-compilation by `match_spec_run/2`. Term-round-trip safe (no embedded
@@ -201,9 +204,11 @@ is deferred.
   O(rows) allocations per comparator per row. Profile when select is benchmarked;
   optimise if hot. v0.6-CONTINGENT (perf trigger).
 - **`read_concurrency` / `write_concurrency` real sharding**: flags are
-  accepted, stored, and read back honestly via `ets:info/2` (#ep-1 chunk:
-  8 unit tests, `{write_concurrency, auto}` normalised to `true`, `setopts/2`
-  round-trip verified).  The underlying lock is `std::sync::RwLock` which
+  accepted at `ets:new/2`, stored, and read back honestly via `ets:info/2`
+  (#ep-1 chunk: 8 unit tests, `{write_concurrency, auto}` normalised to
+  `true`; non-boolean values raise `badarg`).  These are creation-only
+  options -- OTP rejects them in `ets:setopts/2`, so DREAM does too.  The
+  underlying lock is `std::sync::RwLock` which
   already permits concurrent reads; the flags have no additional structural
   effect at v0.6.  The real CATree shard split (per-key sharding + lock-free
   reads) is v0.6-CONTINGENT (trigger: concurrent scheduler benchmarks show
@@ -211,8 +216,9 @@ is deferred.
   OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` / `am_write_concurrency`
   arms; `erl_db.c::ets_info_2` read-back.
 - **`decentralized_counters` flag accepted and stored**: `{decentralized_counters,
-  boolean()}` is parsed at `ets:new/2` and `ets:setopts/2`, stored in
-  `TableOptions`, and returned by `ets:info/2` (#ep-2 chunk: 3 unit tests).
+  boolean()}` is parsed at `ets:new/2` (creation-only; rejected by
+  `ets:setopts/2` like OTP), stored in `TableOptions`, and returned by
+  `ets:info/2` (#ep-2 chunk: 3 unit tests).
   No structural effect at v0.6 (DREAM uses implicit size counts over the backing
   map; no per-scheduler atomic counters).  Real sharded counters require the
   multi-scheduler substrate: v0.7-CONTINGENT (trigger: multi-scheduler benchmark
@@ -288,8 +294,9 @@ is deferred.
 - [x] `ets:take/2` -- atomic remove + return for key (v0.6 BIF surface chunk).
 - [x] `ets:safe_fixtable/2` -- no-op stub with correct OTP input validation;
       real fixation deferred to multi-scheduler (v0.6 BIF surface chunk).
-- [x] `ets:setopts/2` -- post-creation option mutation: heir, protection,
-      read/write_concurrency (v0.6 BIF surface chunk).
+- [x] `ets:setopts/2` -- post-creation option mutation: heir and protection
+      only (concurrency options are creation-only, rejected with `badarg`
+      like OTP) (v0.6 BIF surface chunk).
 - [x] `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
       (v0.6 BIF surface chunk).
 - [x] `ets:match_spec_run/2` -- run a compiled match-spec against a list
