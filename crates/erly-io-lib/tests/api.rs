@@ -67,6 +67,29 @@ fn strings_and_fields() {
 }
 
 #[test]
+fn s_decodes_binary_latin1_ts_decodes_unicode() {
+    // `<<195, 169>>` is the UTF-8 encoding of 'é' (U+00E9).
+    //
+    // Plain `~s` routes a binary through OTP's `iolist_to_chars`, whose
+    // binary branch is `binary_to_list` -- each byte becomes one char. So the
+    // two bytes render as the two latin1 chars U+00C3 ('Ã') and U+00A9 ('©').
+    //
+    // `~ts` routes through `cdata_to_chars`, whose binary branch is
+    // `unicode:characters_to_list` -- the bytes are UTF-8-decoded to 'é'.
+    let bin = Term::Binary(vec![195, 169]);
+    assert_eq!(
+        format("~s", std::slice::from_ref(&bin)).unwrap(),
+        "\u{C3}\u{A9}"
+    );
+    assert_eq!(format("~ts", std::slice::from_ref(&bin)).unwrap(), "é");
+
+    // A `~ts` binary that is not valid UTF-8 falls back to the latin1 byte
+    // mapping, matching OTP's `cdata_to_chars` catch clause.
+    let invalid = Term::Binary(vec![0xFF]);
+    assert_eq!(format("~ts", &[invalid]).unwrap(), "\u{FF}");
+}
+
+#[test]
 fn write_vs_print() {
     let charlist = Term::List {
         elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],

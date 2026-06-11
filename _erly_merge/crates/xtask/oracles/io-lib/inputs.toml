@@ -69,6 +69,18 @@ format = "~s"
 args_source = "[<<\"binstr\">>]"
 
 [[input]]
+description = "s: utf8 binary decodes latin1 (byte-per-char)"
+kind = "format"
+format = "~s"
+args_source = "[<<195,169>>]"
+
+[[input]]
+description = "ts: utf8 binary decodes as unicode"
+kind = "format"
+format = "~ts"
+args_source = "[<<195,169>>]"
+
+[[input]]
 description = "s: right-justified width 10"
 kind = "format"
 format = "[~10s]"

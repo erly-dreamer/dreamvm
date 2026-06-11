@@ -252,7 +252,7 @@ fn render_control(
         }
         's' => {
             let arg = take_arg(args, arg_idx, 's')?;
-            let s = string_arg(arg)?;
+            let s = string_arg(arg, spec.unicode)?;
             out.push_str(&string_field(&s, spec));
         }
         'w' => {
@@ -452,7 +452,9 @@ fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError>
         // A character list (deep-char-list per OTP). OTP's `control_small`
         // accepts atoms or `io_lib:deep_char_list`-conformant lists (integers).
         // Binaries are rejected via the catch-all `badarg` in `control_small`.
-        Term::List { .. } | Term::Nil => string_arg(arg).map_err(|e| match e {
+        // No binary can reach here, so the latin1/unicode split is moot; pass
+        // unicode=true to keep accepting full codepoints (deep_char_list).
+        Term::List { .. } | Term::Nil => string_arg(arg, true).map_err(|e| match e {
             IoLibError::WrongArgumentType { got, .. } => IoLibError::WrongArgumentType {
                 control,
                 expected: "an atom or character-list prefix",
@@ -679,18 +681,21 @@ fn float_arg(arg: &Term, control: char) -> Result<f64, IoLibError> {
 }
 
 /// `~s` argument: an atom, a character list (codepoints), or a binary.
-fn string_arg(arg: &Term) -> Result<String, IoLibError> {
+///
+/// `unicode` is the `t` modifier. It selects OTP's two routing functions:
+/// plain `~s` (latin1) goes through `iolist_to_chars`, whose binary branch
+/// is `binary_to_list` (each byte becomes one char); `~ts` (unicode) goes
+/// through `cdata_to_chars`, whose binary branch is
+/// `unicode:characters_to_list` (UTF-8 decode) with a `binary_to_list`
+/// fallback when the bytes are not valid UTF-8.
+/// (`io_lib_format.erl`: `control_limited($s, ...)`, `iolist_to_chars/1`,
+/// `cdata_to_chars/1`.)
+fn string_arg(arg: &Term, unicode: bool) -> Result<String, IoLibError> {
     match arg {
         Term::Atom(a) => Ok(a.as_str().to_string()),
         Term::Nil => Ok(String::new()),
-        Term::Binary(bytes) => {
-            // OTP ~s on a binary decodes it as a (latin1/utf8) string.
-            match std::str::from_utf8(bytes) {
-                Ok(s) => Ok(s.to_string()),
-                Err(_) => Ok(bytes.iter().map(|&b| b as char).collect()),
-            }
-        }
-        Term::List { .. } => charlist_to_string(arg),
+        Term::Binary(bytes) => Ok(decode_string_binary(bytes, unicode)),
+        Term::List { .. } => charlist_to_string(arg, unicode),
         _ => Err(IoLibError::wrong_type('s', "a string (chardata)", arg)),
     }
 }
@@ -701,21 +706,40 @@ fn string_arg(arg: &Term) -> Result<String, IoLibError> {
 /// a depth limit but deeply nested iolists are unusual in practice.
 const MAX_CHARDATA_DEPTH: usize = 256;
 
+/// Decode a binary argument to `~s`/`~ts` into a String.
+///
+/// Latin1 (plain `~s`): each byte becomes one char (`binary_to_list`).
+/// Unicode (`~ts`): UTF-8 decode, falling back to the latin1 byte mapping
+/// when the bytes are not valid UTF-8 -- mirroring OTP's `cdata_to_chars`
+/// binary branch, which catches a failed `unicode:characters_to_list` and
+/// falls back to `binary_to_list`.
+fn decode_string_binary(bytes: &[u8], unicode: bool) -> String {
+    if unicode {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        }
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
+    }
+}
+
 /// Flatten an Erlang chardata list to a String. Elements are codepoint
 /// integers, nested char lists, or binaries (iolist).
-fn charlist_to_string(term: &Term) -> Result<String, IoLibError> {
+fn charlist_to_string(term: &Term, unicode: bool) -> Result<String, IoLibError> {
     let mut out = String::new();
-    flatten_chardata(term, &mut out)?;
+    flatten_chardata(term, &mut out, unicode)?;
     Ok(out)
 }
 
-fn flatten_chardata(term: &Term, out: &mut String) -> Result<(), IoLibError> {
-    flatten_chardata_at_depth(term, out, 0)
+fn flatten_chardata(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
+    flatten_chardata_at_depth(term, out, unicode, 0)
 }
 
 fn flatten_chardata_at_depth(
     term: &Term,
     out: &mut String,
+    unicode: bool,
     depth: usize,
 ) -> Result<(), IoLibError> {
     if depth > MAX_CHARDATA_DEPTH {
@@ -733,17 +757,14 @@ fn flatten_chardata_at_depth(
             .map(|ch| out.push(ch))
             .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
         Term::Binary(bytes) => {
-            match std::str::from_utf8(bytes) {
-                Ok(s) => out.push_str(s),
-                Err(_) => out.extend(bytes.iter().map(|&b| b as char)),
-            }
+            out.push_str(&decode_string_binary(bytes, unicode));
             Ok(())
         }
         Term::List { elements, tail } => {
             for el in elements {
-                flatten_chardata_at_depth(el, out, depth + 1)?;
+                flatten_chardata_at_depth(el, out, unicode, depth + 1)?;
             }
-            flatten_chardata_at_depth(tail, out, depth + 1)
+            flatten_chardata_at_depth(tail, out, unicode, depth + 1)
         }
         _ => Err(IoLibError::wrong_type('s', "a string (chardata)", term)),
     }
