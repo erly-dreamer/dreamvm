@@ -288,7 +288,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
     let bytes = flatten_iodata(&data)?;
     let bytes = bytes.as_slice();
 
-    // OutputLength is in BITS (OTP semantics; verified against OTP 28.3).
+    // OutputLength is in BITS (OTP semantics; verified against OTP 29.0.1).
     // Convert to bytes by dividing by 8 (truncating; odd lengths produce
     // fewer bytes than requested, matching OTP's behaviour for non-multiples-of-8).
     // OTP source: lib/crypto/c_src/hash.c, hash_xof_nif -- the C NIF calls

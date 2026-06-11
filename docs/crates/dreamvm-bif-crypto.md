@@ -1,8 +1,9 @@
 # dreamvm-bif-crypto
 
 Status: ready
-Milestone: v0.4 (A2); post-v0.4 audit (iodata hash/mac, low_entropy RNG error,
-  oracle reason-checks, algorithm coverage)
+Milestone: v0.6 (extended surface: cipher, AEAD, public-key, supports,
+  generate_key, exor, pbkdf2, :public_key); v0.4 (A2) shipped the hash / MAC /
+  streaming-hash / CSPRNG base
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -35,12 +36,18 @@ sufficient.
 to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 (OTP analog: `enif_get_resource` in `erl_nif.c`).
 
-## Scope (v0.4 A2 -- seven BIF groups shipped)
+## Scope -- base surface (v0.4 A2)
+
+This section describes the original v0.4 A2 hash / MAC / streaming-hash / CSPRNG
+base. The v0.6 extended surface (cipher, AEAD, public-key, `supports`,
+`generate_key`, `exor`, `pbkdf2`, and the `:public_key` BIFs) is documented in
+the sections below and supersedes the "deferred / notsup" notes here where it
+implements an algorithm.
 
 - `crypto:hash/2` -- one-shot hash. Algorithms: `sha`/`sha1`, `sha224`,
   `sha256`, `sha384`, `sha512`, `sha512_224`, `sha512_256`, `sha3_224`,
-  `sha3_256`, `sha3_384`, `sha3_512`, `ripemd160`, `sm3`, `md5`.
-  `blake2b`/`blake2s` return `notsup` (deferred; see below).
+  `sha3_256`, `sha3_384`, `sha3_512`, `ripemd160`, `sm3`, `md5`,
+  `blake2b`, `blake2s` (the last two added in v0.6; see below).
   `shake128`/`shake256` return `notsup` (use `hash_xof/3`).
   `badarg` on non-binary data; `notsup` on unknown algorithm.
 
@@ -52,8 +59,8 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 
 - `crypto:mac/4` -- HMAC authentication code. `crypto:mac(hmac, Hash, Key, Data)`.
   Supported hash sub-types: same set as `crypto:hash/2` (excluding SHAKE).
-  `cmac` and `poly1305` mac types return `notsup` (deferred; no consumer yet).
-  OTP source: `lib/crypto/src/crypto.erl:mac/4`.
+  `cmac` and `poly1305` mac types were added in v0.6 (see the MAC additions
+  section below). OTP source: `lib/crypto/src/crypto.erl:mac/4`.
 
 - `crypto:hash_init/1` -- start a streaming hash accumulator. Returns an opaque
   `Repr::Resource(ResourceRef)` term wrapping `HashStateResource`.
@@ -70,9 +77,12 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 - `crypto:strong_rand_bytes/1` -- N random bytes via `ring::rand::SystemRandom`.
   `badarg` on negative or non-integer N.
 
-- Differential oracle entries for all shipped BIFs (ADR 0008; 50 entries total):
-  hash/2, hash_xof/3, mac/4 all have deterministic oracle entries verified
-  against OTP 29.0.1.
+- Differential oracle (ADR 0008): the committed `crypto_oracle.toml` holds
+  deterministic known-answer entries for `hash/2`, `hash_xof/3`, and `mac/4`,
+  verified against OTP 29.0.1. The remaining BIFs (cipher, AEAD, public-key,
+  `exor`, `pbkdf2`, `generate_key`, `supports`) are covered by known-answer /
+  round-trip integration tests rather than the value-comparison oracle; see
+  `## Test strategy` for the rationale and the residual oracle gap.
 
 ## v0.6 extended surface (landed)
 
@@ -125,15 +135,26 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 - **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are
   `key_integer()` (integer or big-endian binary). Returns `error` atom for zero
   modulus. Backend: `num-bigint::BigUint::modpow`.
-- **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP-SHA256 encryption.
-  Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9.
-- **`crypto:private_decrypt/4`** -- RSA PKCS1v1.5 or OAEP-SHA256 decryption.
+- **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP encryption.
+  Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9. The OAEP
+  digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` -> OpenSSL
+  SHA-1); only `{rsa_oaep_md, sha}` / `{rsa_mgf1_md, sha}` are accepted (any
+  other digest atom is `badarg`, as in OTP). The wider RSA option surface
+  (`rsa_x931_padding`, `rsa_no_padding`, `sslv23`, `rsa_oaep_label`,
+  `signature_md`) is not wired -- unrecognised padding atoms return `notsup`.
+- **`crypto:private_decrypt/4`** -- RSA PKCS1v1.5 or OAEP (SHA-1) decryption.
   Key = `[E, N, D]` or CRT form. Backend: `rsa` 0.9.
 - **`crypto:sign/4`** -- RSA PKCS1v1.5 sign (sha/sha256/sha384/sha512) and ECDSA
   sign (secp256r1+sha256, secp384r1+sha384). Returns DER-encoded signature.
   ECDSA keys: `[D, Curve]`. Backend: `rsa` 0.9, `p256` 0.13, `p384` 0.13.
+  `Data` is `iodata()` (hashed with the named digest before signing) or
+  `{digest, Binary}` (already-hashed: signed directly via the prehash API, with
+  the digest length validated against the digest type, matching OTP's
+  `get_pkey_sign_digest` / `EVP_MD_size` check).
 - **`crypto:verify/5`** -- RSA PKCS1v1.5 and ECDSA verify. Returns `true`/`false`.
-  ECDSA public keys: `[Point, Curve]`.
+  ECDSA public keys: `[Point, Curve]`. `Data` accepts the same `iodata()` /
+  `{digest, Binary}` forms as `sign/4`; a `{digest, H}` signature verifies
+  against the plaintext message and vice versa (OTP invariant).
 
 ### Supports audit
 
@@ -153,26 +174,52 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
   runs in rustls, not DREAM's `sign/4`).
 - `kems`: empty list (OTP 27+ KEM types; no consumer; rustls handles key encapsulation).
 
+**Known divergence -- `supports` advertises capabilities the `crypto:*` API does
+not back.** OTP advertises `ecdh` (public_keys), `x25519` (curves), and
+`rsa_pkcs1_pss_padding` (rsa_opts) because its NIF actually backs the
+corresponding `crypto:generate_key/2` and `sign/5,6` operations. DREAM
+advertises the same atoms to satisfy the OTP TLS-1.3 discovery gate
+(`tls_record:sufficient_crypto_support('tlsv1.3')`), but the actual key exchange
+and PSS run in rustls, and `crypto:generate_key(ecdh, x25519, ...)` returns
+`notsup` (no `x25519-dalek` backend wired). BEAM code that uses `supports/1` as a
+capability gate and then calls `crypto:generate_key(ecdh, x25519)` therefore sees
+DREAM advertise then reject. Closing this requires either (a) wiring an x25519 /
+PSS backend so the advertised atoms are crate-backed, or (b) a deliberate
+decision that the TLS-discovery advertisement is the right shape and the
+`generate_key` gap is the documented residual. This is an open
+direction question (the rustls-vs-OTP-crypto split spans `dreamvm-bif-ssl`).
+
 ## Out of scope
 
 ### Out of domain
 
 - **TLS (`ssl`) termination.** Lives in `dreamvm-bif-ssl`.
-- **RSA / ECDSA key generation.** No consumer; deferred with engineering reason.
 
 ### Deferred (with engineering reasons)
 
-- **CBC PKCS7 padding** in `crypto_init/crypto_update/crypto_final`. Data must be
-  block-aligned on the no-padding path. `{padding, pkcs_padding}` option accepted but
-  ignored. Engineering reason: no consumer that requires padding; block-aligned data
-  covers the current test coverage. Promote when a consumer relies on padding.
+- **Padding-bearing cipher modes** (`pkcs_padding`, `zero`, `random`) in
+  `crypto_init/crypto_update/crypto_final`. Only the no-padding path is wired:
+  data must be block-aligned for CBC, and `crypto_final/1` returns `<<>>`. The
+  padding-bearing modes buffer partial blocks and emit/strip a padded final
+  block in OTP; rather than silently ignore the `{padding, _}` option (which
+  would yield ciphertext OTP cannot round-trip), DREAM rejects the
+  padding-bearing values with `error:notsup` and accepts only
+  `{padding, none}` / `{padding, undefined}`. Engineering reason: no v0.6
+  consumer relies on cipher padding; the OpenSSL-style block buffering is the
+  forcing function for the full implementation. Promote when a consumer needs it.
 - **AES-CCM AEAD mode.** Advertised in old `supports` stub; removed from v0.6
   `cipher_atoms()`. Engineering reason: OTP consumers that need CCM are niche
   (IoT/DTLS); no acceptance test requires it. Add when a consumer appears.
 - **ECDSA with curves beyond secp256r1/secp384r1** (secp521r1, brainpool, etc.).
-  Engineering reason: no consumer; these require additional `p521`/`k256` etc. crates.
-- **RSA key generation / ECDH** -- `crypto:generate_key/2`. Engineering reason:
-  no direct BEAM-compat consumer; key generation is typically done once at setup.
+  Engineering reason: the backing `p521`/`k256` curve crates are not yet a
+  workspace dependency; adding them is the forcing function. `generate_key/{2,3}`
+  and `sign/4` accept only the wired curves and return `notsup` otherwise,
+  matching OTP's `notsup` for an unbuilt curve.
+- **X25519 / X448 / Ed448 key exchange** -- `crypto:generate_key(ecdh, x25519,
+  ...)` and friends. Engineering reason: no `x25519-dalek` / Ed448 backend is a
+  workspace dependency yet; the wired `generate_key` curves are
+  secp256r1/secp384r1 (ecdh), ed25519 (eddsa), RSA, and DH. See the
+  `crypto:supports/*` note below for the discovery-surface implication.
 - **DSS (DSA) signing/verification.** Engineering reason: deprecated in OTP 27+;
   no v0.6 acceptance path exercises it.
 - **`crypto:hash_init/update/final` for XOF -- copy-on-update semantics.** The
@@ -323,13 +370,61 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
 - **`crypto_update/2` is mutating, not functional.** OTP's NIF destructively updates
   the cipher state resource. DREAM mirrors this. Fixed-length `hash_update/2` is
   copy-on-update for functional BEAM semantics; cipher `crypto_update/2` is not.
-- **AES-CBC requires block-aligned input.** OTP pads via `crypto_final/1` with
-  PKCS7 if `{padding, pkcs_padding}` is set. DREAM's `crypto_final/1` returns `<<>>`
-  on the no-padding path; unaligned input raises `error:badarg`.
+- **AES-CBC requires block-aligned input (no-padding path only).** OTP pads via
+  `crypto_final/1` with PKCS7 if `{padding, pkcs_padding}` is set. DREAM wires
+  only the no-padding path: `crypto_final/1` returns `<<>>`, unaligned input
+  raises `error:badarg`, and a padding-bearing `{padding, _}` option raises
+  `error:notsup` (fail loud rather than silently drop the option). See the
+  deferred section for the residual.
 - **ChaCha20-Poly1305 nonce is 12 bytes.** OTP maps it the same way; any non-12-byte
   IV raises `error:badarg`.
 - **ECDSA signatures are DER-encoded.** OTP's `pkey_sign_nif` returns DER (the same
   format used by `public_key:sign/3` and OpenSSL's EVP_DigestSign). DREAM does the same.
+
+## Performance budget
+
+- **Per-BIF call overhead**: O(1) dispatch via the hand-rolled `BifTable`
+  (mirrors `dreamvm-bif-lists`/`-maps`); MFA lookup is a `HashMap` hit at VM
+  startup, then a function-pointer call per invocation.
+- **Reduction costs are fixed baselines, not proportional to input size.** Each
+  BIF charges a flat reduction cost (`dispatch.rs` `CRYPTO_*_COST`) sized to its
+  class: hashes/MACs ~10-20, cipher init/update ~10-15, RSA/ECDSA sign/verify
+  ~80-100, `generate_key` ~200. The real wall time of RSA-2048 key generation
+  and public-key operations dominates the reduction count regardless; making the
+  costs proportional to input size is deferred to a perf-bar measurement.
+- **Cryptographic primitives** delegate to `ring` and the RustCrypto crates
+  (`sha2`, `sha3`, `aes-gcm`, `rsa`, `p256`, `p384`, ...), which carry their own
+  optimised implementations; DREAM adds only term marshalling around them.
+- **Benchmarks**: no crypto-specific criterion harness yet; the residual is a
+  perf-bar item shared with the rest of the BIF surface.
+
+## Test strategy
+
+- **Differential oracle (ADR 0008)**: `tests/oracles/crypto_oracle.toml` is a
+  maintainer-curated known-answer set verified against OTP 29.0.1, covering
+  `hash/2`, `hash_xof/3`, and `mac/4`. `tests/oracle.rs` dispatches each entry
+  through `BifTable` and asserts DREAM matches the OTP-verified bytes
+  byte-for-byte. `cargo xtask gen-crypto-oracle` spot-checks the committed
+  values against live `erl`; it does not rewrite the TOML (the curation posture
+  every DREAM oracle generator shares).
+- **Known-answer / round-trip integration tests** cover the BIFs whose output is
+  key-dependent or non-deterministic and so cannot live in a static
+  value-comparison oracle: cipher (CBC/CTR streaming vs one-shot, state reuse
+  across `crypto_final`, AEAD + padding-bearing modes rejected in the streaming
+  init path), AEAD one-shot (`crypto_one_time_aead` round-trip + tampered-tag
+  `decrypt_error`),
+  public-key (RSA + ECDSA sign/verify round-trips, the `{digest, Bin}`
+  pre-hashed form, OAEP/PKCS1 encrypt/decrypt round-trips), `generate_key`
+  (key-shape + re-derivation), `exor` (XOR identity + iodata flattening), and
+  `pbkdf2_hmac` (RFC 6070 vectors). These are deterministic per-key and assert
+  cross-form OTP invariants (e.g. a `{digest, H}` signature verifies against the
+  plaintext message).
+- **Residual oracle gap**: the value-comparison oracle does not yet carry
+  cipher / AEAD / public-key / `pbkdf2` / `generate_key` known-answer vectors
+  generated against OTP. Those BIFs are pinned by the round-trip and RFC-vector
+  tests above today; extending the committed oracle with OTP-generated
+  known-answer vectors for the deterministic subset (cipher, `pbkdf2`, RSA-OAEP
+  with fixed keys) is the v0.6-IN residual.
 
 ## Runtime stance
 

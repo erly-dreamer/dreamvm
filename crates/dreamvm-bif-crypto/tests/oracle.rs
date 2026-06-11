@@ -18,7 +18,9 @@
 //!
 //! # OTP verification provenance
 //!
-//! All vectors verified against OTP 28.3. See oracle TOML for per-entry citations.
+//! All vectors verified against OTP 29.0.1 (the `mise.toml`-pinned version and
+//! the oracle TOML provenance block). See the oracle TOML for per-entry
+//! citations.
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::BifReturn;
@@ -1080,7 +1082,7 @@ fn streaming_hash_copy_on_update_all_algos() {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Streaming AEAD tests (DREAM extension: crypto_init/4 with AEAD ciphers)
+// Streaming cipher tests (crypto_init / crypto_update / crypto_final)
 // ---------------------------------------------------------------------------
 
 /// Helper: dispatch a BIF call and unwrap the result.
@@ -1092,211 +1094,42 @@ fn dispatch(bt: &BifTable, module: &str, name: &str, arity: u32, args: &[Term]) 
         .unwrap_or_else(|e| panic!("{module}:{name}/{arity} raised exception: {:?}", e.value))
 }
 
-/// Compare streaming AEAD encrypt output against `crypto_one_time_aead/7`,
-/// then verify round-trip decrypt recovers the original plaintext.
-///
-/// `chunks` are the plaintext chunks fed to `crypto_update` one at a time.
-/// The Arc inside `Repr::Resource` is shared, so `term.clone()` clones the
-/// pointer and `crypto_update` mutates through it -- the same state term can
-/// be passed repeatedly.
-fn assert_aead_streaming_matches_oneshot(
-    cipher_name: &str,
-    key: &[u8],
-    iv: &[u8],
-    chunks: &[&[u8]],
-    expected_tag_len: usize,
-) {
+/// OTP rejects AEAD ciphers in the streaming `crypto_init` path with `badarg`
+/// (the `AEAD_CIPHER` guard in `lib/crypto/c_src/api_ng.c:240-251`). DREAM must
+/// match: accepting AEAD here would change a pure-BEAM `crypto_init(aes_128_gcm,
+/// ...)` from `badarg` to success, which is not an additive extension. AEAD runs
+/// through `crypto_one_time_aead/{6,7}` instead.
+#[test]
+fn crypto_init_rejects_aead_ciphers_with_badarg() {
     let bt = BifTable::new();
-
-    let cipher = atom_term(cipher_name);
-    let key_term = Term(Repr::Binary(key.to_vec()));
-    let iv_term = Term(Repr::Binary(iv.to_vec()));
-
-    let plaintext: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-
-    // One-shot encrypt reference.
-    let oneshot_aead_ref = bt.lookup("crypto", "crypto_one_time_aead", 7).unwrap();
-    let oneshot_result = unwrap_bif_return(bt.dispatch(
-        oneshot_aead_ref,
-        &[
-            cipher.clone(),
-            key_term.clone(),
-            iv_term.clone(),
-            Term(Repr::Binary(plaintext.clone())),
-            Term(Repr::Binary(vec![])), // AAD = <<>>
-            Term(Repr::Int(expected_tag_len as i64)),
-            atom_term("true"),
-        ],
-    ))
-    .expect("crypto_one_time_aead/7 encrypt must succeed");
-
-    let (oneshot_ct, oneshot_tag) = match oneshot_result.0 {
-        Repr::Tuple(ref elems) if elems.len() == 2 => {
-            let ct = match &elems[0].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!("expected binary CT"),
-            };
-            let tag = match &elems[1].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!("expected binary Tag"),
-            };
-            (ct, tag)
-        }
-        _ => panic!("crypto_one_time_aead must return {{CT, Tag}} on encrypt"),
-    };
-
-    // Streaming encrypt: init -> update chunks -> final.
-    // Each `dispatch` clones the Term (which clones the Arc pointer) before
-    // passing it as an arg.  The underlying resource is mutated in-place, so
-    // the same state term accumulates all chunks.
-    let enc_state = dispatch(
-        &bt,
-        "crypto",
-        "crypto_init",
-        4,
-        &[
-            cipher.clone(),
-            key_term.clone(),
-            iv_term.clone(),
-            atom_term("true"),
-        ],
-    );
-    for chunk in chunks {
-        let out = dispatch(
-            &bt,
-            "crypto",
-            "crypto_update",
-            2,
-            &[enc_state.clone(), Term(Repr::Binary(chunk.to_vec()))],
+    let init = bt.lookup("crypto", "crypto_init", 4).unwrap();
+    for cipher in ["aes_128_gcm", "aes_256_gcm", "chacha20_poly1305"] {
+        let key = vec![0u8; if cipher == "aes_128_gcm" { 16 } else { 32 }];
+        let res = bt.dispatch(
+            init,
+            &[
+                atom_term(cipher),
+                Term(Repr::Binary(key)),
+                Term(Repr::Binary(vec![0u8; 12])),
+                atom_term("true"),
+            ],
         );
-        match out.0 {
-            Repr::Binary(ref b) => assert!(
-                b.is_empty(),
-                "crypto_update on AEAD must return <<>>, got {} bytes",
-                b.len()
-            ),
-            _ => panic!("crypto_update on AEAD must return a binary"),
+        match res {
+            Err(e) => match &e.value.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "badarg",
+                    "crypto_init({cipher}, ...) must raise error:badarg"
+                ),
+                other => panic!("expected badarg atom for {cipher}, got {other:?}"),
+            },
+            Ok(_) => panic!("crypto_init({cipher}, ...) must raise badarg, not succeed"),
         }
     }
-    let final_result = dispatch(&bt, "crypto", "crypto_final", 1, &[enc_state]);
-    let (streaming_ct, streaming_tag) = match final_result.0 {
-        Repr::Tuple(ref elems) if elems.len() == 2 => {
-            let ct = match &elems[0].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!("expected binary CT in streaming result"),
-            };
-            let tag = match &elems[1].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!("expected binary Tag in streaming result"),
-            };
-            (ct, tag)
-        }
-        _ => panic!(
-            "crypto_final on AEAD encrypt state must return {{CT, Tag}}, got {:?}",
-            final_result.0
-        ),
-    };
-
-    assert_eq!(
-        streaming_ct, oneshot_ct,
-        "{cipher_name} streaming CT must match one-shot CT"
-    );
-    assert_eq!(
-        streaming_tag, oneshot_tag,
-        "{cipher_name} streaming Tag must match one-shot Tag"
-    );
-
-    // Streaming decrypt round-trip.
-    // Buffer layout for decrypt: ciphertext bytes followed by tag bytes.
-    let mut ct_with_tag = streaming_ct.clone();
-    ct_with_tag.extend_from_slice(&streaming_tag);
-
-    let dec_state = dispatch(
-        &bt,
-        "crypto",
-        "crypto_init",
-        4,
-        &[
-            cipher.clone(),
-            key_term.clone(),
-            iv_term.clone(),
-            atom_term("false"),
-        ],
-    );
-    // Feed ct_with_tag as two chunks (split at midpoint to test multi-chunk decrypt).
-    let mid = ct_with_tag.len() / 2;
-    dispatch(
-        &bt,
-        "crypto",
-        "crypto_update",
-        2,
-        &[
-            dec_state.clone(),
-            Term(Repr::Binary(ct_with_tag[..mid].to_vec())),
-        ],
-    );
-    dispatch(
-        &bt,
-        "crypto",
-        "crypto_update",
-        2,
-        &[
-            dec_state.clone(),
-            Term(Repr::Binary(ct_with_tag[mid..].to_vec())),
-        ],
-    );
-    let dec_result = dispatch(&bt, "crypto", "crypto_final", 1, &[dec_state]);
-    let recovered_pt = match dec_result.0 {
-        Repr::Binary(ref b) => b.clone(),
-        _ => panic!("AEAD decrypt final must return binary plaintext"),
-    };
-
-    assert_eq!(
-        recovered_pt, plaintext,
-        "{cipher_name} round-trip: decrypted plaintext must match original"
-    );
-
-    eprintln!(
-        "{cipher_name} streaming AEAD: encrypt matches one-shot, round-trip OK \
-         ({} bytes across {} chunks)",
-        plaintext.len(),
-        chunks.len()
-    );
-}
-
-/// AES-256-GCM: multi-chunk streaming encrypt matches `crypto_one_time_aead/7`,
-/// and round-trip decrypt recovers the original plaintext.
-#[test]
-fn streaming_aead_aes_256_gcm_matches_oneshot() {
-    // 32-byte key, 12-byte IV (standard AES-256-GCM).
-    let key = b"this-is-a-256bit-key-0123456789!"; // 32 bytes
-    let iv = b"nonce-12byte"; // 12 bytes
-    let chunks: &[&[u8]] = &[b"Hello, ", b"streaming ", b"world!"];
-    assert_aead_streaming_matches_oneshot("aes_256_gcm", key, iv, chunks, 16);
-}
-
-/// AES-128-GCM: multi-chunk streaming matches one-shot.
-#[test]
-fn streaming_aead_aes_128_gcm_matches_oneshot() {
-    let key = b"0123456789abcdef"; // 16 bytes
-    let iv = b"nonce-12byte"; // 12 bytes
-    let chunks: &[&[u8]] = &[b"chunk-one", b"chunk-two"];
-    assert_aead_streaming_matches_oneshot("aes_128_gcm", key, iv, chunks, 16);
-}
-
-/// ChaCha20-Poly1305: multi-chunk streaming matches one-shot.
-#[test]
-fn streaming_aead_chacha20_poly1305_matches_oneshot() {
-    let key = b"chacha20-key-32bytes-0123456789!"; // 32 bytes
-    let iv = b"nonce-12byte"; // 12 bytes
-    let chunks: &[&[u8]] = &[b"first chunk", b" second chunk", b" end"];
-    assert_aead_streaming_matches_oneshot("chacha20_poly1305", key, iv, chunks, 16);
+    eprintln!("crypto_init_rejects_aead_ciphers_with_badarg: passed");
 }
 
 /// AES-128-CTR (non-AEAD): streaming matches one-shot `crypto_one_time/5`.
-///
-/// This tests the existing CTR streaming path, confirming it still works
-/// alongside the new AEAD extension.
 #[test]
 fn streaming_ctr_aes_128_ctr_round_trip() {
     let bt = BifTable::new();
@@ -1419,53 +1252,177 @@ fn streaming_ctr_aes_128_ctr_round_trip() {
     eprintln!("streaming_ctr_aes_128_ctr_round_trip: passed");
 }
 
-/// Streaming AEAD error: wrong key length raises badarg.
+/// OTP leaves a non-AEAD streaming cipher state usable after `crypto_final/1`:
+/// `crypto_final` returns `<<>>` and a subsequent `crypto_update/2` continues
+/// the keystream, and a second `crypto_final/1` again returns `<<>>`. DREAM
+/// must not consume the state or panic.
+///
+/// Verified against OTP 29.0.1 on `aes_128_ctr`:
+///   crypto_final(S)           -> <<>>
+///   crypto_update(S, <<P>>)   -> next keystream block
+///   crypto_final(S)           -> <<>>
 #[test]
-fn streaming_aead_wrong_key_length_raises_badarg() {
+fn streaming_ctr_state_reusable_after_final() {
     let bt = BifTable::new();
-    let bif_ref = bt.lookup("crypto", "crypto_init", 4).unwrap();
-    // aes_256_gcm requires 32-byte key; supply 16.
-    let result = bt.dispatch(
-        bif_ref,
+    let key = b"0123456789abcdef"; // 16 bytes
+    let iv = [0u8; 16];
+    let cipher = atom_term("aes_128_ctr");
+    let key_term = Term(Repr::Binary(key.to_vec()));
+    let iv_term = Term(Repr::Binary(iv.to_vec()));
+
+    // Reference keystream over the full 8-byte message in one shot.
+    let msg = b"reusable";
+    let oneshot_ref = bt.lookup("crypto", "crypto_one_time", 5).unwrap();
+    let oneshot = unwrap_bif_return(bt.dispatch(
+        oneshot_ref,
         &[
-            atom_term("aes_256_gcm"),
-            Term(Repr::Binary(vec![0u8; 16])), // wrong: 16 bytes for AES-256
-            Term(Repr::Binary(vec![0u8; 12])),
+            cipher.clone(),
+            key_term.clone(),
+            iv_term.clone(),
+            Term(Repr::Binary(msg.to_vec())),
+            atom_term("true"),
+        ],
+    ))
+    .expect("crypto_one_time/5 must succeed");
+    let oneshot_ct = match oneshot.0 {
+        Repr::Binary(ref b) => b.clone(),
+        _ => panic!("expected binary"),
+    };
+
+    // Streaming: update 4 bytes, finalize (must return <<>> and NOT consume),
+    // then update the remaining 4 bytes through the SAME state, finalize again.
+    let state = dispatch(
+        &bt,
+        "crypto",
+        "crypto_init",
+        4,
+        &[
+            cipher.clone(),
+            key_term.clone(),
+            iv_term.clone(),
             atom_term("true"),
         ],
     );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "wrong key length must raise badarg"
+    let ct_a = dispatch(
+        &bt,
+        "crypto",
+        "crypto_update",
+        2,
+        &[state.clone(), Term(Repr::Binary(msg[..4].to_vec()))],
     );
+
+    let final_1 = dispatch(
+        &bt,
+        "crypto",
+        "crypto_final",
+        1,
+        std::slice::from_ref(&state),
+    );
+    match &final_1.0 {
+        Repr::Binary(b) => assert!(
+            b.is_empty(),
+            "non-AEAD crypto_final must return <<>>, got {} bytes",
+            b.len()
+        ),
+        _ => panic!("crypto_final on CTR must return a binary"),
+    }
+
+    // The state must still be usable: continue the keystream.
+    let ct_b = dispatch(
+        &bt,
+        "crypto",
+        "crypto_update",
+        2,
+        &[state.clone(), Term(Repr::Binary(msg[4..].to_vec()))],
+    );
+
+    // A second crypto_final must also return <<>> without error.
+    let final_2 = dispatch(&bt, "crypto", "crypto_final", 1, &[state]);
+    match &final_2.0 {
+        Repr::Binary(b) => assert!(b.is_empty(), "second crypto_final must return <<>>"),
+        _ => panic!("second crypto_final must return a binary"),
+    }
+
+    let mut streamed = Vec::new();
+    for t in [ct_a, ct_b] {
+        match t.0 {
+            Repr::Binary(ref b) => streamed.extend_from_slice(b),
+            _ => panic!("expected binary from CTR update"),
+        }
+    }
+    assert_eq!(
+        streamed, oneshot_ct,
+        "keystream across a crypto_final boundary must be continuous"
+    );
+
+    eprintln!("streaming_ctr_state_reusable_after_final: passed");
 }
 
-/// Streaming AEAD error: wrong IV length raises badarg.
+/// A padding-bearing `crypto_init/4` option (`{padding, pkcs_padding}`) must
+/// fail loud with `notsup` rather than being silently ignored. Silently
+/// dropping the padding option would emit ciphertext OTP cannot round-trip;
+/// only the no-padding path is wired, so DREAM rejects the rest.
 #[test]
-fn streaming_aead_wrong_iv_length_raises_badarg() {
+fn crypto_init_pkcs_padding_option_is_notsup() {
     let bt = BifTable::new();
-    let bif_ref = bt.lookup("crypto", "crypto_init", 4).unwrap();
-    // aes_128_gcm requires 12-byte IV; supply 16.
-    let result = bt.dispatch(
-        bif_ref,
+    let init = bt.lookup("crypto", "crypto_init", 4).unwrap();
+    let opts = cons(
+        Term(Repr::Tuple(vec![
+            atom_term("padding"),
+            atom_term("pkcs_padding"),
+        ])),
+        Term(Repr::Nil),
+    );
+    let res = bt.dispatch(
+        init,
         &[
-            atom_term("aes_128_gcm"),
-            Term(Repr::Binary(vec![0u8; 16])),
-            Term(Repr::Binary(vec![0u8; 16])), // wrong: 16 bytes for GCM
-            atom_term("true"),
+            atom_term("aes_128_cbc"),
+            Term(Repr::Binary(b"0123456789abcdef".to_vec())),
+            Term(Repr::Binary([0u8; 16].to_vec())),
+            opts,
         ],
     );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "wrong IV length must raise badarg"
+    match res {
+        Err(e) => match &e.value.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "notsup",
+                "an unwired padding mode must raise error:notsup"
+            ),
+            other => panic!("expected notsup atom, got {other:?}"),
+        },
+        Ok(_) => panic!("{{padding, pkcs_padding}} must raise notsup, not silently succeed"),
+    }
+
+    // The no-padding form must still succeed.
+    let none_opts = cons(
+        Term(Repr::Tuple(vec![atom_term("padding"), atom_term("none")])),
+        Term(Repr::Nil),
     );
+    let ok = bt.dispatch(
+        init,
+        &[
+            atom_term("aes_128_cbc"),
+            Term(Repr::Binary(b"0123456789abcdef".to_vec())),
+            Term(Repr::Binary([0u8; 16].to_vec())),
+            none_opts,
+        ],
+    );
+    assert!(
+        ok.is_ok(),
+        "{{padding, none}} must still initialise the cipher"
+    );
+
+    eprintln!("crypto_init_pkcs_padding_option_is_notsup: passed");
 }
 
-/// `crypto_final` on AEAD decrypt with tampered tag raises `error:decrypt_error`.
+/// One-shot AEAD decrypt with a tampered tag raises `error:decrypt_error`.
+///
+/// OTP's `crypto_one_time_aead/7` returns `error:decrypt_error` when the AEAD
+/// authentication tag does not verify (`lib/crypto/src/crypto.erl`,
+/// `aead_cipher` decrypt path).
 #[test]
-fn streaming_aead_tampered_tag_raises_decrypt_error() {
+fn one_time_aead_tampered_tag_raises_decrypt_error() {
     let bt = BifTable::new();
 
     let key = b"0123456789abcdef"; // 16 bytes
@@ -1488,54 +1445,34 @@ fn streaming_aead_tampered_tag_raises_decrypt_error() {
     ))
     .expect("one-shot encrypt");
 
-    let (ct, _tag) = match oneshot_result.0 {
-        Repr::Tuple(ref elems) => {
-            let ct = match &elems[0].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!(),
-            };
-            let tag = match &elems[1].0 {
-                Repr::Binary(b) => b.clone(),
-                _ => panic!(),
-            };
-            (ct, tag)
-        }
-        _ => panic!("expected tuple"),
+    let ct = match oneshot_result.0 {
+        Repr::Tuple(ref elems) => match &elems[0].0 {
+            Repr::Binary(b) => b.clone(),
+            _ => panic!("expected binary CT"),
+        },
+        _ => panic!("expected {{CT, Tag}} tuple"),
     };
 
-    // Tamper the tag (flip first byte).
+    // Tamper the tag (flip the first byte) and decrypt via the one-shot path.
     let mut bad_tag = vec![0u8; 16];
     bad_tag[0] ^= 0xff;
 
-    // Feed ct + bad_tag as a single buffer to the streaming decrypt path.
-    let mut ct_with_bad_tag = ct.clone();
-    ct_with_bad_tag.extend_from_slice(&bad_tag);
-
-    let dec_state = dispatch(
-        &bt,
-        "crypto",
-        "crypto_init",
-        4,
+    let dec = bt.dispatch(
+        oneshot_ref,
         &[
             atom_term("aes_128_gcm"),
             Term(Repr::Binary(key.to_vec())),
             Term(Repr::Binary(iv.to_vec())),
+            Term(Repr::Binary(ct)),
+            Term(Repr::Binary(vec![])),
+            Term(Repr::Binary(bad_tag)),
             atom_term("false"),
         ],
     );
-    dispatch(
-        &bt,
-        "crypto",
-        "crypto_update",
-        2,
-        &[dec_state.clone(), Term(Repr::Binary(ct_with_bad_tag))],
-    );
-    let final_ref = bt.lookup("crypto", "crypto_final", 1).unwrap();
-    let final_result = bt.dispatch(final_ref, &[dec_state]);
     assert_eq!(
-        error_reason(&final_result),
+        error_reason(&dec),
         "decrypt_error",
-        "tampered tag must cause decrypt_error"
+        "a tampered AEAD tag must raise error:decrypt_error"
     );
 }
 
