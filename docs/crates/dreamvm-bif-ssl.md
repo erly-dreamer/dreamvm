@@ -39,7 +39,11 @@ BIF list (all in module `ssl`):
 - `ssl:controlling_process/2` -- ownership transfer (records the new
   controlling pid on the socket; see the A6 follow-up section).
 - `ssl:setopts/2` -- accept-and-ignore for most options; `{active, _}` arms
-  active-mode delivery (A7, see below). A bad `{active, BadVal}` value returns
+  active-mode delivery (A7, see below). `{active, N}` accepts the full signed
+  16-bit range OTP allows (`-32768..=32767`); a non-positive `N` resolves to
+  passive (OTP's fresh-socket `Active1 =< 0 -> false`,
+  `ssl_gen_statem.erl:2055-2079`), a positive `N` arms `N` deliveries.
+  An out-of-range integer or an unrecognised `{active, BadVal}` value returns
   `{error, {options, {socket_options, {active, BadVal}, einval}}}` (A7 hygiene:
   was silently dropped, leaving the socket passive) -- OTP wraps the inet
   `einval` this way (`ssl.erl:3300-3306`); the inet sibling rejects the same

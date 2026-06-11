@@ -3223,7 +3223,16 @@ fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Term> {
 }
 
 /// Parse an `active` option value into an [`ActiveMode`]. `None` for a value
-/// OTP rejects with `einval` (mirrors `dreamvm_bif_inet::tcp::parse_active_value`).
+/// OTP rejects with `einval`.
+///
+/// OTP accepts the full signed 16-bit range on `setopts/2`:
+/// `ssl_gen_statem:set_socket_opts/7` guards `Active1 >= -32768, Active1 =<
+/// 32767` (`lib/ssl/src/ssl_gen_statem.erl:2055-2079`). For a fresh socket
+/// (no integer active counter yet) `Active1 =< 0` resolves to `false`
+/// (passive); a positive `N` arms `N` deliveries. DREAM does not track a
+/// running counter, so a negative `N` maps directly to passive rather than
+/// decrementing an accumulator -- the fresh-socket behaviour OTP exhibits.
+/// Values outside the signed-16-bit range stay rejected (`einval`).
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match &val.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -3232,8 +3241,8 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
             "once" => Some(ActiveMode::Once),
             _ => None,
         },
-        Repr::Int(n) if (0..=32767).contains(n) => {
-            if *n == 0 {
+        Repr::Int(n) if (-32768..=32767).contains(n) => {
+            if *n <= 0 {
                 Some(ActiveMode::Passive)
             } else {
                 Some(ActiveMode::Multi(*n as u32))
@@ -4208,6 +4217,49 @@ mod tests {
         );
 
         let _ = t_close_1(socket_t);
+    }
+
+    /// OTP accepts the full signed 16-bit `active` range on `setopts/2`.
+    /// `ssl_gen_statem:set_socket_opts/7` guards `Active1 >= -32768,
+    /// Active1 =< 32767` and, for a fresh (non-integer-counter) socket,
+    /// resolves `Active1 =< 0` to `false` (passive) -- it does NOT reject
+    /// negative values with `einval`
+    /// (`lib/ssl/src/ssl_gen_statem.erl:2055-2079`). DREAM previously only
+    /// accepted `0..=32767`, rejecting every negative value that OTP accepts.
+    #[test]
+    fn parse_active_value_accepts_signed_16bit_range() {
+        // Negative values inside the signed-16-bit range resolve to passive
+        // (OTP: `Active1 =< 0 -> false`), not to an einval rejection.
+        assert_eq!(
+            parse_active_value(&int(-1)),
+            Some(ActiveMode::Passive),
+            "{{active, -1}} must be accepted (-> passive), matching OTP's signed counter contract"
+        );
+        assert_eq!(
+            parse_active_value(&int(-32768)),
+            Some(ActiveMode::Passive),
+            "{{active, -32768}} is the lower bound OTP accepts"
+        );
+
+        // Existing positive contract is unchanged.
+        assert_eq!(parse_active_value(&int(0)), Some(ActiveMode::Passive));
+        assert_eq!(parse_active_value(&int(1)), Some(ActiveMode::Multi(1)));
+        assert_eq!(
+            parse_active_value(&int(32767)),
+            Some(ActiveMode::Multi(32767))
+        );
+
+        // Out-of-range integers stay rejected (-> einval at the call site).
+        assert_eq!(
+            parse_active_value(&int(32768)),
+            None,
+            "{{active, 32768}} is above the signed-16-bit ceiling OTP rejects"
+        );
+        assert_eq!(
+            parse_active_value(&int(-32769)),
+            None,
+            "{{active, -32769}} is below the signed-16-bit floor OTP rejects"
+        );
     }
 
     /// `ssl:getopts/2` with an unknown option name returns
