@@ -301,6 +301,18 @@ printer is not the bar.
   sub-byte trailing bits, or a new `Term::Bitstring` variant).
   `file:consult/1` files rarely carry non-byte-aligned
   binaries; surfaces when a real consumer hits the gap.
+- **`signed`, `little`, and `native` binary segment
+  specifiers.** v0.1 rejects `<<X/signed>>`, `<<X/little>>`,
+  and `<<X/native>>` with `BadBinarySegment` (only `big`,
+  `unsigned`, `integer`, `float`, and `utf8` are accepted).
+  Engineering reason: byte-level segment values in
+  `file:consult/1` source are big-endian unsigned by default;
+  supporting `signed` / `little` / `native` means threading
+  signedness and endianness flags through the segment-packing
+  path and reconciling them with explicit sizes, which warrants
+  its own focused commit. Same framing as `utf16` / `utf32`
+  above: `file:consult/1` files rarely use these specifiers;
+  surfaces when a real consumer hits the gap.
 
 ## Definition of done for v0.1
 

@@ -90,17 +90,14 @@ fn error_unterminated_atom() {
 
 #[test]
 fn error_unterminated_binary() {
-    // The '.' is seen as an UnexpectedToken inside a binary context
-    // since the period terminates the outer parse, not the binary.
+    // `<<1,2,3.` -- the `.` terminates the outer term while still inside the
+    // binary, so the segment loop sees a `Dot` where it expects an element or
+    // `>>`. The parser surfaces this as `BadBinarySegment`; pin that exact
+    // variant so a regression in the error type fails the test.
     let err = parse_term(b"<<1,2,3.").unwrap_err();
     assert!(
-        matches!(
-            err.kind,
-            ParseErrorKind::UnterminatedBinary
-                | ParseErrorKind::UnexpectedToken { .. }
-                | ParseErrorKind::BadBinarySegment { .. }
-        ),
-        "expected binary error, got {err:?}"
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment, got {err:?}"
     );
 }
 
@@ -179,15 +176,14 @@ fn error_bad_integer_base_digits() {
 
 #[test]
 fn error_bad_float_missing_exponent_digits() {
-    // `1.5e` with no exponent digits following the `e` -- syntactically a
-    // float prefix that fails to complete.
+    // `1.5e` with no exponent digits following the `e` -- the number lexer
+    // sees an exponent marker with no digits and fails in `lex_number_raw`.
+    // Pin the exact `BadFloat` variant so a regression in the error type
+    // fails the test.
     let err = parse_term(b"1.5e.").unwrap_err();
     assert!(
-        matches!(
-            err.kind,
-            ParseErrorKind::BadFloat { .. } | ParseErrorKind::UnexpectedToken { .. }
-        ),
-        "expected BadFloat or UnexpectedToken, got {err:?}"
+        matches!(err.kind, ParseErrorKind::BadFloat { .. }),
+        "expected BadFloat, got {err:?}"
     );
 }
 

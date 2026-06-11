@@ -145,10 +145,12 @@ fn write_bigint(b: &BigInt, out: &mut String) {
 }
 
 fn write_float(f: f64, out: &mut String) {
-    // Use Ryu-style shortest-representation formatting via Rust's default
-    // Display. The {:e} format produces scientific notation which our lexer
-    // accepts. We need enough digits to round-trip the f64 exactly.
-    // Rust's `{:.17e}` is the standard "full precision" form for f64.
+    // Fixed-precision scientific notation: `{:.17e}` emits 17 fractional
+    // digits in `e` form (e.g. `3.14000000000000012e0`). 17 significant
+    // decimal digits is the round-trip-exact width for an IEEE 754 double,
+    // and the `e` form is accepted by our lexer's float path. This is not
+    // a shortest-representation (Ryu-style) form -- it is deliberately
+    // full-precision so every f64 survives the print -> parse cycle.
     let s = format!("{f:.17e}");
     out.push_str(&s);
 }
@@ -172,10 +174,11 @@ fn write_list(elements: &[Term], tail: &Term, out: &mut String) {
             out.push('"');
             for e in elements {
                 if let Term::SmallInteger(b) = e {
+                    // `\r` (13) cannot reach here: the `all_printable` guard
+                    // above admits only 32..=126, `\t`, and `\n`.
                     match b {
                         b'\n' => out.push_str("\\n"),
                         b'\t' => out.push_str("\\t"),
-                        b'\r' => out.push_str("\\r"),
                         _ => out.push(*b as char),
                     }
                 }
