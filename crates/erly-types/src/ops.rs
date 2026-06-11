@@ -29,6 +29,7 @@
 use erly_symbols::ModuleRef;
 
 use crate::bdd;
+use crate::bdd::TopKind;
 use crate::bdd::node::BddNode;
 use crate::ctx::{BinOp, Type, TypeCtx};
 use crate::kind::AtomKind;
@@ -252,24 +253,6 @@ fn is_rigid_leaf_atom(atom: &AtomKind) -> bool {
         | AtomKind::UserType(_, _)
         | AtomKind::Opaque(_, _) => false,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopKind {
-    Atom,
-    Int,
-    Float,
-    Bitstring,
-    Tuple,
-    List,
-    Map,
-    Function,
-    Pid,
-    Port,
-    Reference,
-    Param,
-    User,
-    Opaque,
 }
 
 fn top_kind_of(a: &AtomKind) -> TopKind {

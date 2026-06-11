@@ -38,6 +38,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::bdd::TopKind;
 use crate::bdd::node::BddNode;
 use crate::bdd::order::cmp_atom;
 use crate::ctx::{Type, TypeCtx};
@@ -303,47 +304,28 @@ fn cross_kind_disjoint(a: &AtomKind, b: &AtomKind) -> bool {
     matches!((ka, kb), (Some(k1), Some(k2)) if k1 != k2)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AtomTopKind {
-    Atom,
-    Int,
-    Float,
-    Bitstring,
-    Tuple,
-    /// Unified list kind (`EmptyList`, `Cons`, `ProperList`).
-    List,
-    Map,
-    Function,
-    Pid,
-    Port,
-    Reference,
-    Param,
-    User,
-    Opaque,
-}
-
-fn atom_top_kind(a: &AtomKind) -> Option<AtomTopKind> {
+fn atom_top_kind(a: &AtomKind) -> Option<TopKind> {
     use AtomKind as A;
     Some(match a {
-        A::AtomLit(_) | A::AtomAny => AtomTopKind::Atom,
-        A::IntRange(_) => AtomTopKind::Int,
-        A::Float | A::FloatLit(_) => AtomTopKind::Float,
-        A::Bitstring { .. } => AtomTopKind::Bitstring,
-        A::Tuple(_) | A::TupleAny => AtomTopKind::Tuple,
-        A::EmptyList | A::Cons(_, _) | A::ProperList(_) => AtomTopKind::List,
+        A::AtomLit(_) | A::AtomAny => TopKind::Atom,
+        A::IntRange(_) => TopKind::Int,
+        A::Float | A::FloatLit(_) => TopKind::Float,
+        A::Bitstring { .. } => TopKind::Bitstring,
+        A::Tuple(_) | A::TupleAny => TopKind::Tuple,
+        A::EmptyList | A::Cons(_, _) | A::ProperList(_) => TopKind::List,
         // ImproperList spans the list spine AND its termination value-set
         // (any kind), so it must never be declared cross-kind disjoint.
         // Returning `None` defers every ImproperList cross-case to the leaf
         // (mirrors UserType / Opaque).
         A::ImproperList(_) => return None,
-        A::Map(_) => AtomTopKind::Map,
-        A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => AtomTopKind::Function,
-        A::Pid => AtomTopKind::Pid,
-        A::Port => AtomTopKind::Port,
-        A::Reference => AtomTopKind::Reference,
-        A::Param(_) => AtomTopKind::Param,
-        A::UserType(_, _) => AtomTopKind::User,
-        A::Opaque(_, _) => AtomTopKind::Opaque,
+        A::Map(_) => TopKind::Map,
+        A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => TopKind::Function,
+        A::Pid => TopKind::Pid,
+        A::Port => TopKind::Port,
+        A::Reference => TopKind::Reference,
+        A::Param(_) => TopKind::Param,
+        A::UserType(_, _) => TopKind::User,
+        A::Opaque(_, _) => TopKind::Opaque,
     })
 }
 

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use erly_symbols::{ModuleRef, TypeRef};
 
+use crate::bdd::TopKind;
 use crate::bdd::apply::{bdd_and, bdd_not};
 use crate::bdd::node::BddNode;
 use crate::bdd::order::cmp_atom;
@@ -1664,25 +1665,6 @@ pub(crate) fn is_subtype_with_assumptions(
 // ---------------------------------------------------------------------
 // Top-kind partition + atom-level subset
 // ---------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopKind {
-    Atom,
-    Int,
-    Float,
-    Bitstring,
-    Tuple,
-    /// Unified list kind: `EmptyList`, `Cons`, `ProperList`.
-    List,
-    Map,
-    Function,
-    Pid,
-    Port,
-    Reference,
-    Param,
-    User,
-    Opaque,
-}
 
 fn top_kind(a: &AtomKind) -> Option<TopKind> {
     use AtomKind as A;
