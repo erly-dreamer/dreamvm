@@ -1084,6 +1084,46 @@ fn prim_file_open_nonexistent_parent_is_enoent() {
 }
 
 #[test]
+fn prim_file_open_exclusive_on_existing_is_eexist() {
+    // OTP maps the `exclusive` mode to `O_EXCL` (`exclusive` implies write
+    // intent), so opening an existing file with `[write, exclusive]` fails with
+    // `{error, eexist}` (`erts/emulator/nifs/common/prim_file_nif.c:511-531`,
+    // `erts/emulator/nifs/unix/unix_prim_file.c:159-161`).
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "exists.txt", b"already here");
+
+    let bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("write"), atom_term("exclusive")]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
+}
+
+#[test]
+fn prim_file_open_exclusive_creates_new_file() {
+    // `exclusive` on a path that does not yet exist creates it and returns a
+    // usable `#file_descriptor{}` -- O_EXCL only rejects pre-existing files.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fresh.txt");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let close_bif = lookup("prim_file", "close", 1);
+    let modes = list([atom_term("write"), atom_term("exclusive")]);
+    let reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected open to succeed, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"), "exclusive create must succeed");
+    assert!(path.exists(), "exclusive open must create the file");
+    expect_term((close_bif.func)(std::slice::from_ref(&outer[1])).expect("close ok"));
+}
+
+#[test]
 fn prim_file_write_to_closed_handle_is_einval() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("tmp.txt");

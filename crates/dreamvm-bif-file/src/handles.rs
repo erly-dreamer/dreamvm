@@ -30,6 +30,9 @@
 //! - `read_write` -- create/read-write.
 //! - `read` -- read-only (equivalent to the existing `read_file` BIFs but via
 //!   a handle; required when `file_server_2` routes `{open, ..., [read]}`).
+//! - `exclusive` -- `O_EXCL`: opening an existing file fails with
+//!   `{error, eexist}`. Implies write intent (OTP treats `exclusive` as
+//!   "open for writing").
 //! - `binary` -- accepted but inert (DREAM always returns binaries on read).
 //! - `raw` -- accepted but inert (DREAM's BIF layer is always raw).
 //! - All other atoms -- ignored (consistent with OTP's `build_fd_data` loop).
@@ -122,20 +125,38 @@ impl ErasedResource for PrimFileHandle {
 ///
 /// OTP reference: `prim_file:open/2` -> `open_nif/2`.
 pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
-    let (write_flag, append_flag, read_flag) = parse_modes(modes)?;
+    let Modes {
+        mut write,
+        append,
+        read,
+        exclusive,
+    } = parse_modes(modes)?;
 
-    // OTP prim_file_nif.c (unix_prim_file.c:144-167):
+    // OTP prim_file_nif.c:528-531: 'append' and 'exclusive' are documented as
+    // "open for writing", so either one implies write intent.
+    if append || exclusive {
+        write = true;
+    }
+
+    // OTP prim_file_nif.c (unix_prim_file.c:142-172):
     // - read only:    O_RDONLY
     // - write only:   O_WRONLY | O_CREAT | O_TRUNC
     // - read+write:   O_RDWR  | O_CREAT  (no O_TRUNC -- preserves existing content)
     // - append:       O_WRONLY | O_CREAT | O_APPEND (clears O_TRUNC from write)
-    let file_result = OpenOptions::new()
-        .read(read_flag || (!write_flag && !append_flag))
-        .write(write_flag)
-        .append(append_flag)
-        .create(write_flag || append_flag)
-        .truncate(write_flag && !append_flag && !read_flag)
-        .open(path);
+    // - exclusive:    adds O_EXCL (with O_CREAT this rejects an existing file
+    //                 with EEXIST). `OpenOptions::create_new` sets O_EXCL|O_CREAT
+    //                 and forbids O_TRUNC, matching the NIF's flag combination.
+    let mut opts = OpenOptions::new();
+    opts.read(read || (!write && !append))
+        .write(write)
+        .append(append);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(write || append)
+            .truncate(write && !append && !read);
+    }
+    let file_result = opts.open(path);
 
     match file_result {
         Ok(file) => {
@@ -148,7 +169,7 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
             //
             // Detect the directory case via `metadata` on the std::fs::File
             // (which calls `fstat` -- no TOCTOU race).
-            if !write_flag && !append_flag && file.metadata().is_ok_and(|m| m.is_dir()) {
+            if !write && !append && file.metadata().is_ok_and(|m| m.is_dir()) {
                 return Ok(error_posix_term(PosixError::Eisdir));
             }
             let handle = PrimFileHandle::new(file);
@@ -251,14 +272,28 @@ pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> 
         .ok_or_else(Exception::badarg_no_interner)
 }
 
-/// Parse the mode list, returning `(write, append, read)` flags.
+/// The open-mode flags DREAM derives from a `prim_file:open/2` mode list.
+struct Modes {
+    write: bool,
+    append: bool,
+    read: bool,
+    exclusive: bool,
+}
+
+/// Parse the mode list into the [`Modes`] DREAM acts on.
 ///
-/// OTP reference: `prim_file.erl:build_fd_data` mode accumulator.
-/// Unrecognised atoms are ignored (consistent with OTP's `_Ignored` arm).
-fn parse_modes(modes: &Term) -> Result<(bool, bool, bool), Exception> {
-    let mut write = false;
-    let mut append = false;
-    let mut read = false;
+/// OTP reference: `efile_translate_modelist`
+/// (`erts/emulator/nifs/common/prim_file_nif.c:500-526`). `exclusive` maps to
+/// `O_EXCL` in `get_flags` (`erts/emulator/nifs/unix/unix_prim_file.c:159-161`).
+/// Unrecognised atoms are ignored (the NIF's "handled further up the chain"
+/// arm covers `raw` / `binary` / `delayed_write` / etc).
+fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
+    let mut m = Modes {
+        write: false,
+        append: false,
+        read: false,
+        exclusive: false,
+    };
     let mut cur = modes;
     loop {
         match &cur.0 {
@@ -266,11 +301,12 @@ fn parse_modes(modes: &Term) -> Result<(bool, bool, bool), Exception> {
             Repr::Cons(cell) => {
                 match &cell.0.0 {
                     Repr::Atom(a) => match a.atom().as_str() {
-                        "write" => write = true,
-                        "append" => append = true,
-                        "read" => read = true,
+                        "write" => m.write = true,
+                        "append" => m.append = true,
+                        "read" => m.read = true,
+                        "exclusive" => m.exclusive = true,
                         // binary, raw, compressed, delayed_write, read_ahead,
-                        // sync, exclusive -- inert at this layer.
+                        // sync -- inert at this layer.
                         _ => {}
                     },
                     // {read_ahead, N}, {delayed_write, ...} -- inert.
@@ -284,7 +320,7 @@ fn parse_modes(modes: &Term) -> Result<(bool, bool, bool), Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok((write, append, read))
+    Ok(m)
 }
 
 // ---------------------------------------------------------------------------
