@@ -123,7 +123,7 @@ pub enum SupervisorClientError {
     MissingCountKey     { call: &'static str, key: &'static str },
     MalformedCountValue { call: &'static str, key: &'static str, got: TermDescription },
     RpcTimeout          { call: &'static str },
-    NodeDown            { call: &'static str },
+    NodeDown            { call: &'static str, reason: ClosedReason },
     ChildMutationFailed { call: &'static str, reason: ChildMutationReason },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone          { call: &'static str },
