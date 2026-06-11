@@ -764,12 +764,13 @@ fn shim_file2tab_1(
         }
     };
 
-    // Extract table name and type from info list.
-    let (table_name, table_type) = extract_table_info(&info_term);
+    // Rebuild the full option set from the captured `ets:info/1` snapshot so
+    // the restored table preserves type, protection, named_table, keypos, and
+    // the concurrency flags -- matching OTP's file2tab round-trip fidelity.
+    let (table_name, opts_term) = build_opts_from_info(&info_term);
 
-    // Create a new table with the same name and type.
+    // Create a new table with the restored options.
     use crate::registry::parse_table_options;
-    let opts_term = build_opts_term(&table_name, &table_type);
     let table_opts = parse_table_options(&opts_term).map_err(|e| e.into_exception())?;
     let tid = ets
         .new_table(table_name.clone(), table_opts, caller.clone())
@@ -797,50 +798,107 @@ fn shim_file2tab_1(
     Ok(Term(Repr::Tuple(vec![atom_term("ok"), tid_term])))
 }
 
-/// Extract `name` and `type` from an `ets:info/1` keyword list.
-fn extract_table_info(info: &Term) -> (Term, String) {
-    let mut name = atom_term("ets_table");
-    let mut table_type = "set".to_owned();
+/// Look up a `{key, Value}` pair in an `ets:info/1` keyword list.
+fn info_lookup<'a>(info: &'a Term, key: &str) -> Option<&'a Term> {
     let mut cur = info;
     loop {
         match &cur.0 {
-            Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (item, tail) = cell.as_ref();
                 if let Repr::Tuple(pair) = &item.0
                     && pair.len() == 2
-                    && let Repr::Atom(key) = &pair[0].0
+                    && let Repr::Atom(k) = &pair[0].0
+                    && k.atom().as_str() == key
                 {
-                    match key.atom().as_str() {
-                        "name" => name = pair[1].clone(),
-                        "type" => {
-                            if let Repr::Atom(t) = &pair[1].0 {
-                                table_type = t.atom().as_str().to_owned();
-                            }
-                        }
-                        _ => {}
-                    }
+                    return Some(&pair[1]);
                 }
                 cur = tail;
             }
-            _ => break,
+            _ => return None,
         }
     }
-    (name, table_type)
 }
 
-/// Build an options list term `[named_table, Type]` for table creation.
-fn build_opts_term(name: &Term, table_type: &str) -> Term {
-    let type_atom = match table_type {
-        "ordered_set" => atom_term("ordered_set"),
-        "bag" => atom_term("bag"),
-        "duplicate_bag" => atom_term("duplicate_bag"),
+/// Returns `true` if the info value at `key` is the atom `true`.
+fn info_flag(info: &Term, key: &str) -> bool {
+    matches!(info_lookup(info, key).map(|v| &v.0),
+        Some(Repr::Atom(a)) if a.atom().as_str() == "true")
+}
+
+/// Reconstruct the table name and a full `ets:new/2` options term from a
+/// captured `ets:info/1` keyword list, so `file2tab/1` restores the table
+/// shape (type, protection, named_table, keypos, concurrency flags) rather
+/// than collapsing every table to a bare `set`.
+///
+/// OTP's `file2tab` preserves these across the round trip -- a local OTP 29.0.1
+/// round trip restored `ordered_set`, `named_table`, `public`, `keypos = 2`,
+/// and `read/write_concurrency = true`. DREAM mirrors that fidelity for its
+/// own (non-OTP-format) tab2file payload.
+fn build_opts_from_info(info: &Term) -> (Term, Term) {
+    let name = info_lookup(info, "name")
+        .cloned()
+        .unwrap_or_else(|| atom_term("ets_table"));
+
+    let type_atom = match info_lookup(info, "type").map(|v| &v.0) {
+        Some(Repr::Atom(t)) => match t.atom().as_str() {
+            "ordered_set" => atom_term("ordered_set"),
+            "bag" => atom_term("bag"),
+            "duplicate_bag" => atom_term("duplicate_bag"),
+            _ => atom_term("set"),
+        },
         _ => atom_term("set"),
     };
-    // We deliberately don't add `named_table` here since the caller may already
-    // have a table by that name. A restored table gets a fresh tid.
-    let _ = name;
-    Term(Repr::Cons(Box::new((type_atom, Term(Repr::Nil)))))
+
+    let protection = match info_lookup(info, "protection").map(|v| &v.0) {
+        Some(Repr::Atom(p)) => match p.atom().as_str() {
+            "private" => atom_term("private"),
+            "public" => atom_term("public"),
+            _ => atom_term("protected"),
+        },
+        // OTP's default protection is `protected`.
+        _ => atom_term("protected"),
+    };
+
+    let mut opts: Vec<Term> = vec![type_atom, protection];
+
+    if info_flag(info, "named_table") {
+        opts.push(atom_term("named_table"));
+    }
+    if info_flag(info, "read_concurrency") {
+        opts.push(Term(Repr::Tuple(vec![
+            atom_term("read_concurrency"),
+            atom_term("true"),
+        ])));
+    }
+    if info_flag(info, "write_concurrency") {
+        opts.push(Term(Repr::Tuple(vec![
+            atom_term("write_concurrency"),
+            atom_term("true"),
+        ])));
+    }
+    if info_flag(info, "decentralized_counters") {
+        opts.push(Term(Repr::Tuple(vec![
+            atom_term("decentralized_counters"),
+            atom_term("true"),
+        ])));
+    }
+    if let Some(Repr::Int(n)) = info_lookup(info, "keypos").map(|v| &v.0) {
+        opts.push(Term(Repr::Tuple(vec![
+            atom_term("keypos"),
+            Term(Repr::Int(*n)),
+        ])));
+    }
+
+    (name, list_from_vec(opts))
+}
+
+/// Build a proper Erlang list term from a `Vec<Term>`.
+fn list_from_vec(items: Vec<Term>) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for item in items.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((item, acc))));
+    }
+    acc
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,8 +1463,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_37_entries() {
-        // 37 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_39_entries() {
+        // 39 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, info/1, info/2, select/2,
         // select/3, select/1, select_delete/2, match_delete/2,
@@ -1688,5 +1746,97 @@ mod tests {
             Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "set"),
             other => panic!("expected `set` atom for type info, got {other:?}"),
         }
+    }
+
+    fn list_arg(items: Vec<Term>) -> Term {
+        list_from_vec(items)
+    }
+
+    fn tuple_arg(items: Vec<Term>) -> Term {
+        Term(Repr::Tuple(items))
+    }
+
+    /// `build_opts_from_info` reconstructs every table option from a captured
+    /// `ets:info/1` snapshot, not just name and type.
+    #[test]
+    fn build_opts_from_info_preserves_metadata() {
+        let info = list_arg(vec![
+            tuple_arg(vec![atom_arg("name"), atom_arg("saved")]),
+            tuple_arg(vec![atom_arg("type"), atom_arg("ordered_set")]),
+            tuple_arg(vec![atom_arg("protection"), atom_arg("public")]),
+            tuple_arg(vec![atom_arg("named_table"), atom_arg("true")]),
+            tuple_arg(vec![atom_arg("keypos"), Term(Repr::Int(2))]),
+            tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
+            tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
+        ]);
+        let (name, opts_term) = build_opts_from_info(&info);
+        assert!(matches!(&name.0, Repr::Atom(a) if a.atom().as_str() == "saved"));
+        let opts = parse_table_options(&opts_term).expect("rebuilt opts must parse");
+        assert_eq!(opts.table_type, crate::TableType::OrderedSet);
+        assert_eq!(opts.access, crate::AccessMode::Public);
+        assert!(opts.named_table);
+        assert_eq!(opts.keypos, 2);
+        assert!(opts.read_concurrency);
+        assert!(opts.write_concurrency);
+    }
+
+    /// Full `tab2file/2` -> `file2tab/1` round trip preserves type, protection,
+    /// keypos, and the concurrency flags -- matching OTP's file2tab fidelity.
+    /// (The saved table is unnamed so the restore does not collide with the
+    /// still-live source name; named-table restore conflicts are an OTP-faithful
+    /// AlreadyExists, exercised separately by the registry's named-table tests.)
+    #[test]
+    fn tab2file_file2tab_round_trip_preserves_options() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("dream_ets_t2f_{}.ets", std::process::id()));
+        let path_str = path.to_str().unwrap().to_owned();
+        let filename = list_arg(
+            path_str
+                .bytes()
+                .map(|b| Term(Repr::Int(b as i64)))
+                .collect(),
+        );
+
+        let mut ets = EtsRegistry::new();
+        // Unnamed source table with a distinctive option set.
+        let opts_term = list_arg(vec![
+            atom_arg("ordered_set"),
+            atom_arg("public"),
+            tuple_arg(vec![atom_arg("keypos"), Term(Repr::Int(2))]),
+            tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
+            tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
+        ]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        let id = ets.new_table(atom_arg("src"), opts, caller_pid()).unwrap();
+        let tid = id.to_term();
+        ets.insert(
+            &tid,
+            &caller_pid(),
+            tuple_arg(vec![atom_arg("a"), Term(Repr::Int(1))]),
+        )
+        .unwrap();
+
+        shim_tab2file_2(&caller_pid(), &[tid.clone(), filename.clone()], &mut ets)
+            .expect("tab2file must succeed");
+        let restored =
+            shim_file2tab_1(&caller_pid(), &[filename], &mut ets).expect("file2tab must succeed");
+        let new_tid = match &restored.0 {
+            Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+            other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
+        };
+
+        let info_of = |key: &str, ets: &mut EtsRegistry| -> Term {
+            shim_info_2(&caller_pid(), &[new_tid.clone(), atom_arg(key)], ets).unwrap()
+        };
+        let is_atom = |t: &Term, s: &str| matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == s);
+
+        assert!(is_atom(&info_of("type", &mut ets), "ordered_set"));
+        assert!(is_atom(&info_of("protection", &mut ets), "public"));
+        assert!(is_atom(&info_of("read_concurrency", &mut ets), "true"));
+        assert!(is_atom(&info_of("write_concurrency", &mut ets), "true"));
+        let keypos = info_of("keypos", &mut ets);
+        assert!(matches!(&keypos.0, Repr::Int(2)), "keypos must round-trip");
+
+        let _ = std::fs::remove_file(&path);
     }
 }
