@@ -301,7 +301,7 @@ Detailed during pickup. Headline guarantees:
 
 ## Test strategy
 
-- **Unit tests** (`tests/unit.rs`, 36 tests): per-shape decode
+- **Unit tests** (`tests/unit.rs`, 46 tests): per-shape decode
   and per-`DbgiError`-variant negative paths.
 - **Real-fixture tests** (`tests/fixture_beam.rs`, 11 tests):
   per-fixture `.beam` parsing assertions against committed

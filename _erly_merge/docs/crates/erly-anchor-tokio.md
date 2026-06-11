@@ -182,7 +182,7 @@ carve-out applies honestly: this crate threads codec bytes through the
 
 ## Test strategy
 
-- **Lifecycle tests** (`tests/lifecycle.rs`, 15 tests):
+- **Lifecycle tests** (`tests/lifecycle.rs`, 17 tests):
   drive-loop sequential calls, drop-no-envelope, error-variant paths,
   orphan semantics, via `MockAsyncAdapter`.
 - **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`, 12

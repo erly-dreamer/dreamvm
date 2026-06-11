@@ -2097,23 +2097,29 @@ fn check_test_counts(
         if !line.contains("tests/") || !line.contains(".rs") {
             continue;
         }
-        // Must contain a parenthetical count like "(57 tests)" or "(57 test".
-        // Look for `(<digit>+ test`.
-        let Some(paren_pos) = line.find('(') else {
-            continue;
-        };
-        let after_paren = &line[paren_pos + 1..];
-        // Parse digit sequence immediately after '('.
-        let digit_str: String = after_paren.chars().take_while(|c| c.is_numeric()).collect();
-        if digit_str.is_empty() {
-            continue;
+        // Must contain a count like "(57 tests)" or "(57 test". Scan for an
+        // `<N> test` pattern ANYWHERE on the line, not just digits immediately
+        // after '(' -- the project uses both `(57 tests)` and the path-first
+        // `(`tests/foo.rs`, 57 tests)` form, and anchoring on `(` silently
+        // skipped the latter (every count in that form went unvalidated).
+        let bytes = line.as_bytes();
+        let mut claimed: Option<usize> = None;
+        let mut i = 0;
+        while i < line.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < line.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if line[i..].trim_start().starts_with("test") {
+                    claimed = line[start..i].parse::<usize>().ok();
+                    break;
+                }
+            } else {
+                i += 1;
+            }
         }
-        let after_digits = &after_paren[digit_str.len()..];
-        // Check that what follows the digits is " test".
-        if !after_digits.trim_start().starts_with("test") {
-            continue;
-        }
-        let Ok(claimed) = digit_str.parse::<usize>() else {
+        let Some(claimed) = claimed else {
             continue;
         };
 
@@ -2140,7 +2146,13 @@ fn check_test_counts(
         let actual = test_content
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
-            .filter(|line| line.contains("#[test]") || line.contains("#[tokio::test]"))
+            // `#[tokio::test(` catches the parametrized form
+            // (`#[tokio::test(flavor = ...)]`), which the exact-`]` match missed.
+            .filter(|line| {
+                line.contains("#[test]")
+                    || line.contains("#[tokio::test]")
+                    || line.contains("#[tokio::test(")
+            })
             .count();
 
         if actual != claimed {

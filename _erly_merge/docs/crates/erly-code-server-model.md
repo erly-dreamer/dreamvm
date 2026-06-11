@@ -533,7 +533,7 @@ model.
 
 ## Test strategy
 
-- **Per-outcome unit tests** (`tests/unit.rs`, 51 tests): each test
+- **Per-outcome unit tests** (`tests/unit.rs`, 54 tests): each test
   asserts a hand-constructed `(snapshot, outcome)` pair after one
   operation, covering every documented outcome variant.
 - **Structural invariant proptests** (`tests/proptest.rs`, 2 cases):

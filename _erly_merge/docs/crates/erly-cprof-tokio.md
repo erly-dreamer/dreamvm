@@ -276,7 +276,7 @@ itself exits unexpectedly mid-call.
 
 - **Unit tests** for per-error-variant display coverage and
   `From<DriveError<E>>` mapping (9 tests in `src/error.rs`).
-- **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`, 16 tests):
+- **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`, 30 tests):
   drive BIF methods through `MockAsyncAdapter`; exercise `BadRpc`,
   `UnexpectedReply`, `NodeDown`, `InvalidWindow`, and `sample` cleanup
   paths.
