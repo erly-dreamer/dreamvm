@@ -125,9 +125,17 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     (placeholder; full trait lands with `dreamvm-gc` at v0.2 A6).
 
 - **`pub trait CostModel`** -- per-instruction cost. `fn cost(op: &Instruction) -> u32`.
-  `StandardCost` (the v0.1 and `LatencyPolicy` impl) returns 1 for all
-  instructions. Uniform cost; the per-BIF annotation table lands with the
-  `#[bif]` macro at A3.
+  `StandardCost` (the v0.1 and `LatencyPolicy` impl) charges 1 reduction for
+  most instructions, matching BEAM's uniform-cost model, with OTP-faithful
+  zero-cost exceptions: type-test and comparison guards (`is_integer`,
+  `is_eq_exact`, ...), the receive-loop pair (`LoopRec` / `LoopRecEnd`, which
+  charge via the dispatch model instead), and `Deallocate`. `Deallocate` is
+  zero-cost because OTP's standalone `deallocate` is `-no_prefetch` and never
+  dispatches; OTP fuses it into `i_call_last` (one `DISPATCH_REL`, one
+  reduction), so DREAM's lowered tail call (`Deallocate` + `CallOnly` /
+  `CallExtOnly`) must cost one reduction, not two. `Allocate` stays at 1 (OTP's
+  `allocate` IS dispatched). Per-BIF reduction cost is charged on top of the
+  call opcode via the `#[bif]` annotation table (v0.5 K1).
 
 - **`pub trait YieldStrategy`** -- yield predicate. `fn should_yield(fcalls: i32) -> bool`.
   - `AtCallBoundary`: yields when `fcalls <= 0`. Matches BEAM's cooperative

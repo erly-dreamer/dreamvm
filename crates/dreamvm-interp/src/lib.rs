@@ -651,6 +651,21 @@ impl CostModel for StandardCost {
             // setting both to 0 here and charging 1 explicitly inside
             // `op_loop_rec_end`.
             Instruction::LoopRec { .. } | Instruction::LoopRecEnd { .. } => 0,
+            // Frame-deallocation is zero-cost: OTP never dispatches a
+            // standalone `deallocate`.
+            //
+            // OTP reference: `erts/emulator/beam/emu/instrs.tab` -- the
+            // `deallocate` instruction is marked `-no_prefetch` and only
+            // adjusts the E stack pointer; it never reaches a DISPATCH macro,
+            // so it charges no reduction. OTP fuses deallocation into
+            // `i_call_last` (`deallocate` macro inlined, one `DISPATCH_REL`
+            // charging a single reduction) and `deallocate_return`. DREAM
+            // lowers `call_last` / `call_ext_last` into a `Deallocate` plus a
+            // `CallOnly` / `CallExtOnly`; charging the `Deallocate` would make a
+            // tail call cost two reductions where OTP costs one. The companion
+            // `Allocate` stays at 1: OTP's `allocate` IS dispatched and charges
+            // one reduction, which DREAM already matches.
+            Instruction::Deallocate { .. } => 0,
             // All other instructions: 1 reduction (uniform BEAM model).
             _ => 1,
         }
@@ -21381,6 +21396,98 @@ mod tests {
             consumed <= HEAVY_COST as i32 + 8,
             "consumed ({consumed}) should be the BIF cost plus a few uniform-cost \
              opcodes, not wildly more"
+        );
+    }
+
+    /// `Deallocate` is zero-cost so a tail call costs one reduction, not two.
+    ///
+    /// DREAM lowers BEAM `call_last` / `call_ext_last` into two IR
+    /// instructions -- a `Deallocate` followed by a `CallOnly` / `CallExtOnly`
+    /// (see `dreamvm-ir::lower`). OTP fuses these into a single dispatched
+    /// instruction: `i_call_last` inlines the `deallocate` macro (which only
+    /// adjusts the E stack pointer; `instrs.tab` marks it `-no_prefetch` and it
+    /// never dispatches) and charges exactly one reduction at `DISPATCH_REL`
+    /// (`macros.tab` `FCALLS--`). If DREAM charged a reduction for its
+    /// standalone `Deallocate`, the tail-call transition would cost two
+    /// reductions where OTP costs one -- a reduction-accounting divergence that
+    /// paces the scheduler differently from C BEAM.
+    ///
+    /// This builds a function whose body is a lowered tail call and asserts the
+    /// reductions consumed equal the count of *charged* instructions, with the
+    /// `Deallocate` contributing nothing.
+    #[test]
+    fn deallocate_is_zero_cost_so_tail_call_costs_one_reduction() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+
+        let mod_idx = atom_table.intern("tailmod").unwrap();
+        let go_idx = atom_table.intern("go").unwrap();
+        let done_idx = atom_table.intern("done").unwrap();
+        let ok_atom = erly_symbols::Atom::from_utf8(b"ok").unwrap();
+
+        // go/0: `go() -> done().` lowered as `Allocate` + `Deallocate` +
+        // `CallOnly` (the `call_last` shape `dreamvm-ir::lower` emits).
+        // done/0: `done() -> ok.`
+        let instructions = vec![
+            // --- go/0 (entry Label 1) ---
+            Instruction::Label { n: 1 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::CallOnly {
+                arity: 0,
+                label: Label(2),
+            },
+            // --- done/0 (entry Label 2) ---
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(Term::atom(ok_atom.clone())),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0);
+        label_offsets.insert(Label(2), 4);
+        let module = DreamModule::with_defaults(
+            mod_idx,
+            vec![
+                dreamvm_ir::FunctionIr {
+                    name: go_idx.clone(),
+                    arity: 0,
+                    entry: Label(1),
+                },
+                dreamvm_ir::FunctionIr {
+                    name: done_idx.clone(),
+                    arity: 0,
+                    entry: Label(2),
+                },
+            ],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = Process::new(test_pid());
+        process.ip = 0;
+        let budget = process.fcalls;
+        // preemptible = false: observe the charge without the reduction
+        // boundary yield interfering.
+        let result = dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, None, false)
+            .expect("tail call into done/0 must succeed");
+        assert_eq!(result, Term::atom(ok_atom));
+
+        // Charged instructions executed: Label(1), Allocate, CallOnly,
+        // Label(2), Move, Return = 6. The `Deallocate` is zero-cost, so the
+        // tail-call transition (`Deallocate` + `CallOnly`) costs ONE reduction
+        // -- matching OTP's single `i_call_last` dispatch.
+        let consumed = budget - process.fcalls;
+        assert_eq!(
+            consumed, 6,
+            "tail call must cost one reduction for the Deallocate+CallOnly pair \
+             (Deallocate is zero-cost, mirroring OTP's fused i_call_last); \
+             consumed {consumed}"
         );
     }
 
