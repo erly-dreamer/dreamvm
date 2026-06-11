@@ -15,15 +15,15 @@ trap-and-resume integration uniformly.
 The headline shape:
 
 ```rust
-#[bif(module = "erlang", function = "abs", arity = 1, cost = 1)]
+#[bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
 fn abs(arg: Term) -> Result<Term, BifError> {
     // ...
 }
 ```
 
 The macro generates the dispatcher entry, the inventory
-registration, the reduction-accounting wrapper, and the panic-
-isolation harness.
+registration (for normal BIFs), the reduction-accounting wrapper, and
+the panic-isolation harness.
 
 ## Decision
 
@@ -34,14 +34,20 @@ responsible for:
 - **Dispatch glue.** Generating the BIF entry function with the
   canonical `(Args, Process) -> Result<Term, Exception>`
   signature.
-- **Inventory registration.** Each BIF registers itself in the
+- **Inventory registration.** Each normal BIF registers itself in the
   global BIF table at startup via the `inventory` crate; no manual
-  registration list to maintain.
+  registration list to maintain. `inventory::submit!` is **suppressed
+  for `wants_process = true` BIFs** -- those need `&mut ProcessTable`
+  access the inventory shim cannot provide, so they are hand-wired into
+  the crate's `PROCESS_BIF_REGISTRY` instead. The `cargo xtask
+  check-bif-duplicates` gate enforces that every `wants_process` BIF
+  appears in a process registry (a missing entry is a silently-dead
+  BIF, e.g. the `binary_to_term/2` regression that gate now catches).
 - **Reduction-cost annotation.** Every BIF declares its reduction
   cost (`cost = N`); the cost is applied before the BIF body runs.
-- **Panic isolation.** Panics inside a BIF body convert to
-  `{error, {panic, ...}}` Erlang-side exceptions; the interpreter
-  does not crash.
+- **Panic isolation.** Panics inside a BIF body are caught
+  (`catch_unwind`) and converted to an `error:rust_panic` Erlang-side
+  exception; the interpreter does not crash.
 - **Spec-checked module load** (v0.4+). When the BIF inventory is
   registered, the loader can use the declared specs to validate
   that loaded `.beam` files reference BIFs with matching arities.
