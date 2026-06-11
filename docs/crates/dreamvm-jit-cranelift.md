@@ -47,7 +47,10 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
   Y-register deopt pre-scan, function-slice boundary, module-qualified
   cache key, scratch-slot isolation, `select_val` exact-equality) and 7
   interpreter-vs-JIT equivalence tests in `tests/equivalence.rs`. Plus 3
-  cache-key unit tests in `src/compiler.rs`.
+  cache-key unit tests in `src/compiler.rs`. One further
+  `unsafe-jit`-gated test (`heap_term_survives_register_move_chain`)
+  moves a heap term through the native register shims to pin clone-on-read
+  ownership.
 - Criterion benchmark: `arith_jit` bench measuring JIT vs interpreter for
   `arith:add/2` (a genuine Tier 1 leaf function).
 

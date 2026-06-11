@@ -71,7 +71,14 @@ mod shims_impl {
     // Internal helpers (safe wrappers over raw pointer access)
     // -----------------------------------------------------------------------
 
-    /// Read X-register `idx` from the frame.
+    /// Read (clone) X-register `idx` from the frame.
+    ///
+    /// Registers hold owned `Term`s for the duration of the JIT call. A read
+    /// returns a *clone*, matching the interpreter's clone-on-read model
+    /// (`reg.clone()`): the register slot keeps its value. `Term` owns heap
+    /// data (bignums, conses, tuples, binaries, funs, resources) and has a real
+    /// `Drop`, so a bitwise `ptr::read` would duplicate ownership and
+    /// double-free when both the slot and the returned copy are later dropped.
     ///
     /// # Safety
     ///
@@ -82,11 +89,15 @@ mod shims_impl {
             return Term(Repr::Nil);
         }
         let x_ptr = unsafe { (*frame).x_regs };
-        // SAFETY: idx < X_REG_COUNT.
-        unsafe { x_ptr.add(idx).read() }
+        // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term.
+        unsafe { (*x_ptr.add(idx)).clone() }
     }
 
-    /// Write `value` to X-register `idx`.
+    /// Write `value` to X-register `idx`, dropping the previous occupant.
+    ///
+    /// The slot already holds an initialized `Term`; assigning through the
+    /// dereferenced pointer runs the old value's destructor before storing the
+    /// new one (a `ptr::write` would leak the previous occupant instead).
     ///
     /// # Safety
     ///
@@ -96,13 +107,17 @@ mod shims_impl {
             return;
         }
         let x_ptr = unsafe { (*frame).x_regs };
-        // SAFETY: idx < X_REG_COUNT.
+        // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term, so
+        // assignment drops the old value rather than overwriting blindly.
         unsafe {
-            ptr::write(x_ptr.add(idx), value);
+            *x_ptr.add(idx) = value;
         }
     }
 
-    /// Read Y-register `idx` (Y(0) = y_stack[y_len - 1]).
+    /// Read (clone) Y-register `idx` (Y(0) = y_stack[y_len - 1]).
+    ///
+    /// Clone-on-read, as for `x_read`: returns a clone so the slot retains its
+    /// value and ownership is not duplicated.
     ///
     /// # Safety
     ///
@@ -113,11 +128,12 @@ mod shims_impl {
             return Term(Repr::Nil);
         }
         let slot = y_len - 1 - idx;
-        // SAFETY: slot < y_len; y_ptr points to a valid Vec<Term> buffer.
-        unsafe { y_ptr.add(slot).read() }
+        // SAFETY: slot < y_len; y_ptr points to a valid Vec<Term> buffer with
+        // an initialized Term at `slot`.
+        unsafe { (*y_ptr.add(slot)).clone() }
     }
 
-    /// Write `value` to Y-register `idx`.
+    /// Write `value` to Y-register `idx`, dropping the previous occupant.
     ///
     /// # Safety
     ///
@@ -128,9 +144,10 @@ mod shims_impl {
             return;
         }
         let slot = y_len - 1 - idx;
-        // SAFETY: slot < y_len.
+        // SAFETY: slot < y_len; the slot holds an initialized Term, so
+        // assignment drops the old value.
         unsafe {
-            ptr::write(y_ptr.add(slot), value);
+            *y_ptr.add(slot) = value;
         }
     }
 

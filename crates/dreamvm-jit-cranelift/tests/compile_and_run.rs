@@ -1208,3 +1208,102 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         "mod_b:foo/0 must remain interpreter-only"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Register moves of a heap-owning Term must not duplicate ownership
+//
+// `Term` owns heap data (conses, tuples, bignums, binaries, funs, resources)
+// and has a real Drop. The JIT register helpers must read by *clone* and write
+// by *drop-old-then-store*, matching the interpreter's clone-on-read model. A
+// bitwise `ptr::read` on a register would duplicate the heap pointer without a
+// refcount bump, so when both the source slot and the moved value were later
+// dropped (e.g. when execute_jit tears down the X-register slab) the same
+// allocation would be freed twice.
+//
+// This routes a heap term (`[42]`, a cons cell) through a chain of X-register
+// moves (X0->X1->X2->X0) under `unsafe-jit` so the native shims read and write
+// it several times, then returns it. The result must equal the input and the
+// run must complete without a double-free. Under AddressSanitizer / miri the
+// old `ptr::read` path aborts here; under a plain run it corrupts the heap.
+// ---------------------------------------------------------------------------
+
+/// A heap-owning `Term` moved through a chain of registers must come back
+/// intact, with no ownership duplication in the JIT register shims.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn heap_term_survives_register_move_chain() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("heap_move_test").expect("intern module");
+    let func_atom = atom_table.intern("shuffle").expect("intern func");
+
+    // shuffle/1: Move X0->X1, X1->X2, X2->X0, Return.
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(1),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(2),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(2)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // A heap-owning argument: the cons cell [42].
+    let heap_arg = Term(Repr::Cons(Box::new((Term(Repr::Int(42)), Term(Repr::Nil)))));
+    let args = [heap_arg.clone()];
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    let result = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        func_atom,
+        1,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("shuffle([42]) must run");
+
+    assert_eq!(
+        result, heap_arg,
+        "the heap term must survive the register-move chain unchanged"
+    );
+
+    // Touch the original again after the JIT run to surface use-after-free of
+    // the shared allocation: the input must still be intact.
+    assert_eq!(
+        heap_arg,
+        Term(Repr::Cons(Box::new((Term(Repr::Int(42)), Term(Repr::Nil))))),
+        "the original heap term must be untouched by the JIT run"
+    );
+}
