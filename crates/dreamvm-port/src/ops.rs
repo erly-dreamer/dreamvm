@@ -524,7 +524,8 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
     // DREAM does not yet track registered_name per port, so we skip it (matches
     // OTP's "start++" path for unregistered ports).
     let mut pairs = vec![
-        info_pair("name", Term(Repr::Binary(port.name.as_bytes().to_vec()))),
+        // `name` is a charlist in OTP (`buf_to_intlist`), not a binary.
+        info_pair("name", string_to_charlist(&port.name)),
         info_pair("links", Term(Repr::Nil)),
         info_pair("id", Term::from(port.id.id() as i64)),
         info_pair(
@@ -604,10 +605,10 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         "id" => Term::from(port.id.id() as i64),
 
         // `name` -- program name as a character list (string).
-        // OTP: `erl_bif_info.c` line 3767: `buf_to_intlist(prt->name, ...)`.
-        // DREAM returns a binary (the stored UTF-8 name bytes), matching the
-        // current `port_info/1` convention; a charlist conversion is deferred.
-        "name" => Term(Repr::Binary(port.name.as_bytes().to_vec())),
+        // OTP: `erl_bif_info.c` `make_port_info_term` `am_name` branch:
+        // `buf_to_intlist(hpp, prt->name, count, NIL)` -- a charlist, not a
+        // binary.
+        "name" => string_to_charlist(&port.name),
 
         // `os_pid` -- OS process ID, or `undefined` for non-spawn ports.
         // OTP: `erl_bif_info.c` line 3801: `prt->os_pid < 0 ? am_undefined : ...`.
@@ -831,6 +832,20 @@ fn info_pair(key: &str, value: Term) -> Term {
     Term(Repr::Tuple(vec![atom_term(key), value]))
 }
 
+/// Build an Erlang charlist (proper list of unicode codepoint integers) from a
+/// string.
+///
+/// OTP's `port_info` `name` field is a charlist, not a binary:
+/// `erts/emulator/beam/erl_bif_info.c` `make_port_info_term` (the `am_name`
+/// branch) uses `buf_to_intlist(hpp, prt->name, count, NIL)`. OTP code that
+/// does `is_list(Name)` or pattern-matches `{name, [_|_]}` on the return value
+/// relies on this; returning a binary is a silent BEAM divergence.
+fn string_to_charlist(s: &str) -> Term {
+    s.chars().rev().fold(Term(Repr::Nil), |acc, c| {
+        Term(Repr::Cons(Box::new((Term::from(c as i64), acc))))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -866,6 +881,31 @@ mod tests {
         items.into_iter().rev().fold(Term(Repr::Nil), |acc, item| {
             Term(Repr::Cons(Box::new((item, acc))))
         })
+    }
+
+    /// Decode an Erlang charlist (proper list of codepoint integers) back to a
+    /// `String`. Panics if the term is not a charlist -- used to assert that
+    /// `port_info` returns `name` as a charlist, matching OTP.
+    fn charlist_to_string(t: &Term) -> String {
+        let mut out = String::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    match &head.0 {
+                        Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
+                            out.push(char::from_u32(*n as u32).expect("valid codepoint"));
+                        }
+                        other => panic!("charlist element not a codepoint: {other:?}"),
+                    }
+                    cur = tail;
+                }
+                other => panic!("not a proper charlist: {other:?}"),
+            }
+        }
+        out
     }
 
     fn make_echo_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
@@ -1356,10 +1396,12 @@ mod tests {
             panic!("port_info name must return tuple");
         };
         assert_eq!(elems.len(), 2);
-        // name must be the binary "/bin/cat".
-        assert!(
-            matches!(&elems[1].0, Repr::Binary(b) if b.starts_with(b"/bin/cat")),
-            "port name must contain the program path"
+        // OTP returns `name` as a charlist (list of codepoint integers), not a
+        // binary -- `buf_to_intlist` in `make_port_info_term`.
+        assert_eq!(
+            charlist_to_string(&elems[1]),
+            "/bin/cat",
+            "port name must be the program path as a charlist"
         );
     }
 
@@ -1439,6 +1481,44 @@ mod tests {
             found_connected,
             "port_info/1 must include {{connected, Pid}}"
         );
+    }
+
+    #[test]
+    fn port_info_1_name_is_charlist() {
+        // OTP returns `name` as a charlist in both port_info/1 and /2
+        // (`buf_to_intlist` in `make_port_info_term`). Code using
+        // `is_list(Name)` on the result must see a list, not a binary.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let list = port_info_1(port_term, &table).expect("port_info/1");
+        let mut cur = list;
+        let mut name_val: Option<Term> = None;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Tuple(ref elems) = head.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == "name"
+                    {
+                        name_val = Some(elems[1].clone());
+                    }
+                    cur = tail;
+                }
+                _ => break,
+            }
+        }
+        let name = name_val.expect("port_info/1 must include a {name, _} entry");
+        assert!(
+            matches!(&name.0, Repr::Cons(_)),
+            "name must be a charlist (cons), not a binary; got {:?}",
+            name.0
+        );
+        assert_eq!(charlist_to_string(&name), "/bin/cat");
     }
 
     #[test]
