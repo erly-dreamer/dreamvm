@@ -268,6 +268,10 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected client-side.
     /// `filename` must not be empty.
+    // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
+    // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
+    // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
+    // The gate's first `match` is on Result<Term, _> (sleep_result), not Term.
     pub async fn sample(
         &self,
         filename: &str,

@@ -341,6 +341,10 @@ impl<A: Adapter> FprofClient<A> {
     /// [`run_rpc`]: erly_rpc_blocking::BlockingClient::run_rpc
     ///
     /// [`trace_start`]: FprofClient::trace_start
+    // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
+    // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
+    // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
+    // The gate's first `match` is on Result<Term, _> (sleep_result), not Term.
     pub fn sample(
         &mut self,
         filename: &str,
