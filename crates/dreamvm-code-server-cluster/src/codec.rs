@@ -165,7 +165,9 @@ pub enum MsgDecodeError {
 /// Encode a [`ClusterReloadMsg`] into the broadcast term.
 ///
 /// Interns the tag and any name atoms via `atom_table`. Returns the term to
-/// hand to `DreamNode::broadcast` / `DreamNode::send`.
+/// hand to `DreamNode::broadcast` (coordinator legs) or `DreamNode::send_reg`
+/// (the participant's directed `prepared` reply -- a REG_SEND to the
+/// coordinator's registered cluster-server name).
 pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Term {
     let atom = |s: &str| Term(Repr::Atom(atom_table.intern(s).expect("atom table cap")));
     match msg {
@@ -312,7 +314,16 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
                     }
                     let reason = match &t[1].0 {
                         Repr::Atom(a) => a.atom().as_str().to_string(),
-                        _ => "unknown".to_string(),
+                        // A non-atom Reason is a wrong-shaped recognised frame
+                        // (the encoder always emits an atom Reason). Surface it
+                        // as Malformed rather than flattening it into a bogus
+                        // `unknown` vote that masks protocol/version skew.
+                        _ => {
+                            return Err(MsgDecodeError::Malformed {
+                                tag: TAG_PREPARED,
+                                detail: "error Reason must be an atom",
+                            });
+                        }
                     };
                     PrepareResult::Error(reason)
                 }
@@ -538,5 +549,35 @@ mod tests {
             decode_message(&term),
             Err(MsgDecodeError::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn prepared_error_with_non_atom_reason_is_malformed() {
+        // `{hot_reload_prepared, Id, FromNode, {error, Reason}}` where Reason is
+        // NOT an atom is a wrong-shaped recognised frame (the encoder always
+        // emits an atom Reason). The decoder must surface it as `Malformed` per
+        // its own contract, not silently flatten it into a legitimate `unknown`
+        // error vote -- a malformed peer frame is protocol skew, not a vote.
+        let table = at();
+        let term = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(table.intern(TAG_PREPARED).unwrap())),
+            Term(Repr::Int(1)),
+            Term(Repr::Atom(table.intern("dream@host").unwrap())),
+            Term(Repr::Tuple(vec![
+                Term(Repr::Atom(table.intern(ATOM_ERROR).unwrap())),
+                // A non-atom Reason (an integer): the wrong shape.
+                Term(Repr::Int(42)),
+            ])),
+        ]));
+        assert!(
+            matches!(
+                decode_message(&term),
+                Err(MsgDecodeError::Malformed {
+                    tag: TAG_PREPARED,
+                    ..
+                })
+            ),
+            "a non-atom error Reason must decode as Malformed, not a flattened `unknown` vote"
+        );
     }
 }

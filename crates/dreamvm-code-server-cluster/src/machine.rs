@@ -4,7 +4,7 @@
 //! coordinates one cross-node hot reload at a time. It plays both roles:
 //!
 //! - **Coordinator** (one node per update): submits the update, broadcasts the
-//!   `prepare`, tallies `prepared` replies from the expected PEER participants,
+//!   `prepare`, tallies `prepared` replies from the expected participants,
 //!   broadcasts `commit` once every expected participant prepared, and
 //!   broadcasts `abort` on any error or peer loss.
 //! - **Participant** (every node): on `prepare` it validates + stages the
@@ -16,17 +16,22 @@
 //!
 //! A single `ClusterReload` instance plays exactly ONE role for a given update.
 //! There is no in-instance loopback: `submit` only emits a `Broadcast`, and the
-//! transport (`DreamNode::broadcast`) fans out to peers only -- it never delivers
-//! the coordinator's own `prepare` back to itself. So the coordinating instance
-//! never self-stages, and `expected` is the set of PEER participant nodes only.
+//! coordinating instance itself never self-stages -- it only tallies replies.
 //!
-//! If the coordinator NODE also runs the new code (the usual case), its own copy
-//! is staged + committed by a SEPARATE participant `ClusterReload` instance that
-//! the G1 driver runs locally on that node, fed the same `prepare`/`commit`/
-//! `abort` the driver would have sent over the wire. The integration test models
-//! exactly this: `coord` (the coordinating instance) plus `part_a` (the
-//! coordinator node's own participant instance) and `part_b` (the second node).
-//! Wiring that local hand-off is the driver's (G1's) job.
+//! `expected` is the set of participant NODES the coordinator collects a
+//! `prepared` from. If the coordinator NODE also runs the new code (the usual
+//! case), it IS in `expected`: its own copy is staged + committed by a SEPARATE
+//! participant `ClusterReload` instance the G1 driver runs locally on that node,
+//! fed the same `prepare`/`commit`/`abort` the driver sends peers over the wire,
+//! and that local instance replies `prepared` just like a remote one. The
+//! integration test models exactly this: `coord` (the coordinating instance)
+//! plus `part_a` (the coordinator node's own participant instance, whose node
+//! name is in `expected`) and `part_b` (the second node). Wiring that local
+//! hand-off is the driver's (G1's) job.
+//!
+//! An EMPTY `expected` (a degenerate update with no participants at all) has no
+//! reply to wait on, so `submit` completes the 2PC immediately -- it emits the
+//! commit alongside the prepare rather than parking in `Coordinating` forever.
 //!
 //! Feeding it events returns [`ClusterReloadAction`]s the driver executes.
 //! Nothing here touches a socket, the `dreamvm_node::DreamNode` pool, or the
@@ -114,8 +119,10 @@ pub enum ClusterReloadAction {
         /// The encoded 2PC message.
         msg: ClusterReloadMsg,
     },
-    /// Send `term` back to the coordinator node only (`DreamNode::send` to the
-    /// coordinator's cluster-server name). The participant's `prepared` reply.
+    /// Send `term` back to the coordinator node only (`DreamNode::send_reg` to
+    /// the coordinator's registered cluster-server name -- the coordinator does
+    /// not know a remote pid, so the reply is a directed REG_SEND, not
+    /// `DreamNode::send`). The participant's `prepared` reply.
     ReplyToCoordinator {
         /// The coordinator node name to reply to.
         coordinator_node: String,
@@ -315,12 +322,12 @@ enum Phase {
         /// rollback -- determines whether all-prepared broadcasts a `commit` or a
         /// `rollback_commit`.
         kind: CoordKind,
-        /// PEER node names we expect a `prepared` from -- the connected
-        /// participants the `prepare` was broadcast to. This does NOT include
-        /// the coordinator's own node: a coordinating instance never self-stages
-        /// (there is no loopback), so it has no `prepared` of its own to tally.
-        /// The coordinator node's own copy is driven by a separate participant
-        /// instance (see the module-level "Driver contract").
+        /// Node names we expect a `prepared` from -- the participants the
+        /// `prepare` was broadcast to. This INCLUDES the coordinator's own node
+        /// when that node also runs the new code: its copy is driven by a
+        /// separate local participant instance that replies `prepared` like any
+        /// peer (see the module-level "Driver contract"). The coordinating
+        /// instance itself never self-stages; it only tallies.
         expected: Vec<String>,
         /// Node names that replied `prepared, ok`.
         prepared_ok: Vec<String>,
@@ -376,19 +383,20 @@ impl ClusterReload {
 
     /// Submit a new update as the coordinator: broadcast the prepare.
     ///
-    /// `expected` is the set of PEER participant node names the coordinator
-    /// broadcasts the `prepare` to and tallies `prepared` replies from -- the
-    /// connected peers at submit time. It does NOT include the coordinator's own
-    /// node: this instance only coordinates (it never self-stages, as there is no
-    /// loopback through `submit`). If the coordinator node also runs the new code,
-    /// its own copy is staged + committed by a separate participant
-    /// `ClusterReload` instance the driver runs locally (see the module-level
-    /// "Driver contract"). Coordinator-side prepare timeout is a D3 refinement --
-    /// the bounded-prepare net is on the participant side, which is where a stuck
-    /// `prepared` is dangerous.
+    /// `expected` is the set of participant node names the coordinator tallies
+    /// `prepared` replies from. If the coordinator node also runs the new code
+    /// (the usual case) it IS in `expected`: its own copy is staged + committed
+    /// by a separate participant `ClusterReload` instance the driver runs locally
+    /// on that node, and that instance replies `prepared` like any peer (see the
+    /// module-level "Driver contract"). An EMPTY `expected` has nobody to wait on,
+    /// so the 2PC completes at submit (the commit is emitted alongside the prepare).
+    /// Coordinator-side prepare timeout is a D3 refinement -- the bounded-prepare
+    /// net is on the participant side, which is where a stuck `prepared` is
+    /// dangerous.
     ///
-    /// Returns the prepare broadcast action, or [`ClusterReloadError::AlreadyInFlight`]
-    /// if an update is already running (the 2PC serialises one at a time).
+    /// Returns the prepare broadcast action (followed by an immediate commit when
+    /// `expected` is empty), or [`ClusterReloadError::AlreadyInFlight`] if an
+    /// update is already running (the 2PC serialises one at a time).
     pub fn submit(
         &mut self,
         update_id: UpdateId,
@@ -401,20 +409,15 @@ impl ClusterReload {
             return Err(ClusterReloadError::AlreadyInFlight(in_flight));
         }
         let module = module.into();
-        self.phase = Phase::Coordinating {
-            update_id,
-            kind: CoordKind::Forward,
-            expected,
-            prepared_ok: Vec::new(),
-        };
-        Ok(vec![ClusterReloadAction::Broadcast {
+        let prepare = ClusterReloadAction::Broadcast {
             msg: ClusterReloadMsg::Prepare {
                 update_id,
                 module,
                 bytecode,
                 migration_fn,
             },
-        }])
+        };
+        Ok(self.begin_coordinating(update_id, CoordKind::Forward, expected, prepare))
     }
 
     /// Submit a cluster-wide ROLLBACK as the coordinator: broadcast a
@@ -427,9 +430,11 @@ impl ClusterReload {
     /// `curr` rather than re-distributing bytecode. `migration_fn` names the
     /// down-migration (`code_change({down, Vsn}, State, Extra)`).
     ///
-    /// `expected` is the set of PEER participant nodes, same contract as
-    /// [`submit`](Self::submit). `update_id` MUST be fresh (a rollback is a new
-    /// 2PC update, not a re-use of the forward update's id).
+    /// `expected` is the set of participant nodes to tally, same contract as
+    /// [`submit`](Self::submit) (it includes the coordinator's own node when that
+    /// node runs a local participant instance; an empty set completes at submit).
+    /// `update_id` MUST be fresh (a rollback is a new 2PC update, not a re-use of
+    /// the forward update's id).
     ///
     /// Returns the rollback-prepare broadcast, or
     /// [`ClusterReloadError::AlreadyInFlight`] if an update is already running.
@@ -444,19 +449,14 @@ impl ClusterReload {
             return Err(ClusterReloadError::AlreadyInFlight(in_flight));
         }
         let module = module.into();
-        self.phase = Phase::Coordinating {
-            update_id,
-            kind: CoordKind::Rollback,
-            expected,
-            prepared_ok: Vec::new(),
-        };
-        Ok(vec![ClusterReloadAction::Broadcast {
+        let prepare = ClusterReloadAction::Broadcast {
             msg: ClusterReloadMsg::RollbackPrepare {
                 update_id,
                 module,
                 migration_fn,
             },
-        }])
+        };
+        Ok(self.begin_coordinating(update_id, CoordKind::Rollback, expected, prepare))
     }
 
     // -----------------------------------------------------------------------
@@ -540,6 +540,14 @@ impl ClusterReload {
             return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
         }
 
+        // Idempotent replay: a re-delivered prepare for the SAME id we already
+        // staged (a network duplicate) must re-ACK without re-staging or
+        // resetting the bounded-prepare deadline -- otherwise replays would
+        // extend the lease indefinitely and could swap the staged candidate.
+        if self.already_prepared(update_id, StagedKindTag::Forward) {
+            return vec![self.reply_prepared(update_id, coordinator_node)];
+        }
+
         // Gate 2 (purge-state): a blocked slot cannot commit; reject before
         // staging. This is what makes `prepared` imply can-commit (closes the
         // D2 NotPurged partial-commit hazard).
@@ -571,14 +579,7 @@ impl ClusterReload {
                     staged,
                     deadline: now + self.config.prepare_timeout,
                 };
-                vec![ClusterReloadAction::ReplyToCoordinator {
-                    coordinator_node: coordinator_node.to_string(),
-                    msg: ClusterReloadMsg::Prepared {
-                        update_id,
-                        from_node: self.local_node.clone(),
-                        result: PrepareResult::Prepared,
-                    },
-                }]
+                vec![self.reply_prepared(update_id, coordinator_node)]
             }
             Err(_) => vec![self.reply_error(update_id, coordinator_node, "decode_failed")],
         }
@@ -609,6 +610,12 @@ impl ClusterReload {
             return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
         }
 
+        // Idempotent replay: a re-delivered rollback-prepare for the SAME id we
+        // already staged re-ACKs without re-staging or resetting the deadline.
+        if self.already_prepared(update_id, StagedKindTag::Rollback) {
+            return vec![self.reply_prepared(update_id, coordinator_node)];
+        }
+
         if slot == SlotStatus::Blocked {
             // No prior generation to revert to: the downgrade cannot happen.
             // Fail loud (an explicit action) and vote error to abort the rollback.
@@ -633,14 +640,7 @@ impl ClusterReload {
             staged,
             deadline: now + self.config.prepare_timeout,
         };
-        vec![ClusterReloadAction::ReplyToCoordinator {
-            coordinator_node: coordinator_node.to_string(),
-            msg: ClusterReloadMsg::Prepared {
-                update_id,
-                from_node: self.local_node.clone(),
-                result: PrepareResult::Prepared,
-            },
-        }]
+        vec![self.reply_prepared(update_id, coordinator_node)]
     }
 
     /// Coordinator: tally a `prepared` reply. On the first error, abort; once
@@ -890,11 +890,64 @@ impl ClusterReload {
     // Internal helpers
     // -----------------------------------------------------------------------
 
+    /// Enter `Coordinating` and emit the prepare broadcast. If `expected` is
+    /// empty there is nobody to tally a `prepared` from, so the all-prepared
+    /// condition is already (vacuously) met: complete the 2PC at submit by
+    /// appending the matching commit broadcast and returning to `Idle`, rather
+    /// than parking in `Coordinating` forever waiting on a reply that can never
+    /// arrive (a zero-participant update has no other completion trigger --
+    /// `on_prepared` is reply-driven).
+    fn begin_coordinating(
+        &mut self,
+        update_id: UpdateId,
+        kind: CoordKind,
+        expected: Vec<String>,
+        prepare: ClusterReloadAction,
+    ) -> Vec<ClusterReloadAction> {
+        if expected.is_empty() {
+            self.phase = Phase::Idle;
+            let commit = match kind {
+                CoordKind::Forward => ClusterReloadMsg::Commit { update_id },
+                CoordKind::Rollback => ClusterReloadMsg::RollbackCommit { update_id },
+            };
+            return vec![prepare, ClusterReloadAction::Broadcast { msg: commit }];
+        }
+        self.phase = Phase::Coordinating {
+            update_id,
+            kind,
+            expected,
+            prepared_ok: Vec::new(),
+        };
+        vec![prepare]
+    }
+
     fn in_flight_id(&self) -> Option<UpdateId> {
         match &self.phase {
             Phase::Idle => None,
             Phase::Coordinating { update_id, .. } => Some(*update_id),
             Phase::Prepared { update_id, .. } => Some(*update_id),
+        }
+    }
+
+    /// Whether this participant is already `Prepared` for `update_id` with the
+    /// matching staged kind -- i.e. a same-id prepare replay should be a no-op
+    /// re-ACK rather than a fresh staging.
+    fn already_prepared(&self, update_id: UpdateId, want: StagedKindTag) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Prepared { update_id: id, staged, .. }
+                if *id == update_id && staged.kind_tag() == want
+        )
+    }
+
+    fn reply_prepared(&self, update_id: UpdateId, coordinator_node: &str) -> ClusterReloadAction {
+        ClusterReloadAction::ReplyToCoordinator {
+            coordinator_node: coordinator_node.to_string(),
+            msg: ClusterReloadMsg::Prepared {
+                update_id,
+                from_node: self.local_node.clone(),
+                result: PrepareResult::Prepared,
+            },
         }
     }
 
@@ -941,8 +994,9 @@ mod tests {
     #[test]
     fn submit_broadcasts_prepare_and_enters_coordinating() {
         let mut m = coordinator("a@h");
-        // `expected` is the PEER participants (not a@h, the coordinator's own
-        // node) -- see the submit/Coordinating contract docs.
+        // `expected` is the set of nodes whose `prepared` the coordinator
+        // tallies; here a@h only coordinates (it runs no local participant), so
+        // it is not among them -- see the submit/Coordinating contract docs.
         let actions = m
             .submit(
                 1,
@@ -975,7 +1029,8 @@ mod tests {
     #[test]
     fn coordinator_commits_once_all_expected_prepared() {
         let mut m = coordinator("a@h");
-        // Two PEER participants; a@h coordinates and is not in `expected`.
+        // Two participants to tally; a@h only coordinates here, so it is not in
+        // `expected`.
         m.submit(
             1,
             "mod",
@@ -1299,6 +1354,130 @@ mod tests {
             ]
         ));
         assert!(m.is_idle());
+    }
+
+    #[test]
+    fn empty_expected_commits_immediately_on_submit() {
+        // A coordinator with no expected participants (a degenerate single-node
+        // or no-peer cluster) has nobody to collect a `prepared` from. The
+        // all-prepared predicate is vacuously true, but it is only ever checked
+        // inside `on_prepared`, which a zero-participant update never reaches.
+        // Without an at-submit completion path the coordinator sits in
+        // `Coordinating` forever. Submit must emit the commit straight away.
+        let mut m = coordinator("a@h");
+        let actions = m.submit(1, "mod", vec![1], None, vec![]).expect("submit");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ClusterReloadAction::Broadcast {
+                        msg: ClusterReloadMsg::Prepare { update_id: 1, .. }
+                    },
+                    ClusterReloadAction::Broadcast {
+                        msg: ClusterReloadMsg::Commit { update_id: 1 }
+                    },
+                ]
+            ),
+            "an empty `expected` must commit immediately, not stall; got {actions:?}"
+        );
+        assert!(m.is_idle(), "a zero-participant update completes at submit");
+    }
+
+    #[test]
+    fn empty_expected_rollback_commits_immediately_on_submit() {
+        let mut m = coordinator("a@h");
+        let actions = m
+            .submit_rollback(7, "mod", None, vec![])
+            .expect("submit_rollback");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ClusterReloadAction::Broadcast {
+                        msg: ClusterReloadMsg::RollbackPrepare { update_id: 7, .. }
+                    },
+                    ClusterReloadAction::Broadcast {
+                        msg: ClusterReloadMsg::RollbackCommit { update_id: 7 }
+                    },
+                ]
+            ),
+            "an empty `expected` rollback must rollback-commit immediately; got {actions:?}"
+        );
+        assert!(m.is_idle());
+    }
+
+    #[test]
+    fn same_id_prepare_replay_is_idempotent_and_does_not_reset_the_deadline() {
+        // A re-delivered prepare for the SAME update id (network duplicate) must
+        // be idempotent: re-ACK `prepared` WITHOUT re-staging or resetting the
+        // bounded-prepare deadline. Otherwise a flood of same-id replays would
+        // extend the lease indefinitely and could swap the staged candidate out
+        // from under a pending commit. Tested via the rollback-prepare path,
+        // which stages without a bytecode decode (same busy-guard + re-stage
+        // logic as the forward path).
+        let t0 = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        let first = part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            t0,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        // A much-later replay of the SAME id must re-ACK but must NOT push the
+        // deadline forward. The original deadline was t0 + 60s.
+        let t_replay = t0 + Duration::from_secs(30);
+        let replay = part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            t_replay,
+            SlotStatus::Ready,
+        );
+        assert!(
+            matches!(
+                replay.as_slice(),
+                [ClusterReloadAction::ReplyToCoordinator {
+                    msg: ClusterReloadMsg::Prepared {
+                        result: PrepareResult::Prepared,
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "a same-id replay must re-ACK prepared; got {replay:?}"
+        );
+
+        // The original deadline (t0 + 60s) must still hold: at t0 + 60s the
+        // bounded-prepare timer fires. If the replay had reset the deadline to
+        // t_replay + 60s (= t0 + 90s), this tick would be a no-op -- the bug.
+        let at_original_deadline = t0 + Duration::from_secs(60);
+        let timeout = part.tick(at_original_deadline);
+        assert!(
+            matches!(
+                timeout.as_slice(),
+                [ClusterReloadAction::Rollback { update_id: 7 }]
+            ),
+            "the original deadline must not have been reset by the replay; got {timeout:?}"
+        );
+        assert!(part.is_idle(), "the bounded-prepare self-abort fired");
     }
 
     #[test]

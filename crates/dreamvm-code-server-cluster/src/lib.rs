@@ -78,7 +78,10 @@
 //!
 //! The *driver* -- the scheduler that owns the `dreamvm_node::DreamNode` (L9)
 //! and the [`dreamvm_code_server::CodeServer`] (L7) -- executes those actions:
-//! `Broadcast` / `Reply` translate to `DreamNode::broadcast` / `DreamNode::send`;
+//! `Broadcast` translates to `DreamNode::broadcast` and the participant's
+//! `ReplyToCoordinator` to `DreamNode::send_reg` (a directed REG_SEND to the
+//! coordinator's registered cluster-server name -- the coordinator does not know
+//! a remote pid, so the reply rides the registered name, not `DreamNode::send`);
 //! `Commit` calls `CodeServer::load_module`; `DriveCodeChange` enqueues the sys
 //! message. Wiring the driver onto a *live* multi-process cluster is G1's job;
 //! D2 ships the state machine, the term codec, the per-node commit semantics,
@@ -87,10 +90,15 @@
 //! Splitting the state machine out as its own crate (rather than folding it into
 //! `dreamvm-node`) keeps the coordination logic pure and unit-testable without
 //! standing up real sockets, gives it its own scope doc (ADR 0005), and keeps
-//! the already-large node coordinator focused on the pool + routing. It sits at
-//! layer 9 because it needs `dreamvm-node` (L9, gossip transport + nodedown,
-//! same-layer DAG edge) plus `dreamvm-code-server` (L7) and `dreamvm-loader`
-//! (L4) downward.
+//! the already-large node coordinator focused on the pool + routing.
+//!
+//! It sits at layer 9 by *placement*, not by a dependency edge: this crate has
+//! ZERO dependency on `dreamvm-node` -- it is a pure sans-io machine that names
+//! neither the transport nor the nodedown signal as a type. Its own Cargo deps
+//! top out at `dreamvm-code-server` (L7) and `dreamvm-loader` (L4) downward. The
+//! L9 pin is so it lives alongside the G1 driver that *will* own `dreamvm-node`
+//! (the gossip transport + the nodedown abort signal); there is no same-layer
+//! DAG edge to `dreamvm-node` today.
 //!
 //! # OTP citations
 //!

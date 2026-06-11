@@ -79,19 +79,23 @@ in, `ModuleRepr` out), so the machine stays sans-io.
 ### Driver contract: one machine per role, including the coordinator's node
 
 A single `ClusterReload` instance plays exactly ONE role for an update. There is
-no in-instance loopback: `submit` only emits a `Broadcast`, and
-`DreamNode::broadcast` fans out to peers only -- it never delivers the
-coordinator's own `prepare` back to itself. Therefore:
+no in-instance loopback: `submit` only emits a `Broadcast`, and the coordinating
+instance itself never self-stages -- it only tallies replies. Therefore:
 
-- The coordinating instance never stages its own copy. Its `expected` set is the
-  PEER participant nodes only (the connected peers the `prepare` was broadcast
-  to), NOT the coordinator's own node.
-- If the coordinator NODE also runs the new code (the usual case), its own copy
-  is staged + committed by a SEPARATE participant `ClusterReload` instance that
-  the G1 driver runs locally on that node, fed the same `prepare`/`commit`/
-  `abort` it would have sent over the wire. The integration test models exactly
-  this: `coord` (coordinating) + `part_a` (the coordinator node's own
-  participant) + `part_b` (the second node).
+- `expected` is the set of participant NODES the coordinator collects a
+  `prepared` from. When the coordinator node also runs the new code (the usual
+  case), it IS in `expected`: its own copy is staged + committed by a SEPARATE
+  participant `ClusterReload` instance that the G1 driver runs locally on that
+  node, fed the same `prepare`/`commit`/`abort` it sends peers over the wire, and
+  that local instance replies `prepared` just like a remote one. The integration
+  test models exactly this: `coord` (coordinating) + `part_a` (the coordinator
+  node's own participant, whose node name is in `expected`) + `part_b` (the
+  second node).
+- An EMPTY `expected` (a degenerate update with no participants at all) has no
+  reply to wait on, so `submit` / `submit_rollback` complete the 2PC immediately:
+  they emit the commit alongside the prepare rather than parking in
+  `Coordinating` forever (a zero-participant update has no reply-driven
+  completion trigger).
 - `UpdateId` uniqueness is the coordinator/driver's obligation. The machine
   correlates replies by id; reusing an id could let a stale `prepared` count
   toward a new update's tally. A monotonic counter satisfies this (it also stays
@@ -218,11 +222,14 @@ touch downward.
   module slot). A coordinator that never reaches all-prepared simply never
   commits; D3 can add a coordinator-side deadline if a real need surfaces.
 - **Driver wiring onto a live multi-process cluster.** D2 ships the state
-  machine, the codec, the per-node commit semantics, and the `DreamNode::send_reg`
-  transport leg, plus tests that drive the protocol with a constructed second
-  participant. Wiring the driver loop (a registered cluster-server process that
-  pumps `on_message` from its mailbox and executes actions) onto a live 3-node
-  cluster is G1's acceptance-harness job. See the test strategy.
+  machine, the codec, and the per-node commit semantics, plus tests that drive
+  the protocol with a constructed second participant. The live `DreamNode`
+  transport itself (`broadcast` / `send_reg`) and the inbound REG_SEND ->
+  `on_message` routing live in `dreamvm-node` / the driver, NOT in this sans-io
+  crate (which has no `dreamvm-node` dependency); wiring the driver loop (a
+  registered cluster-server process that pumps `on_message` from its mailbox and
+  executes actions) onto a live 3-node cluster is G1's acceptance-harness job.
+  See the test strategy.
 
 ## Definition of done
 
@@ -239,10 +246,15 @@ touch downward.
       (`on_nodedown`), and explicit `{hot_reload_abort, _}` all roll back.
 - [x] Wire codec: encode/decode all four message shapes to/from DREAM `Term`,
       round-trip-tested.
-- [x] `DreamNode::send_reg` transport leg (directed reg-send to one peer) for the
-      participant's `prepared` reply.
-- [x] Tests: 29 unit tests (codec round-trips incl. rollback shapes + coordinator
-      state machine + the D3 purge-state gate + rollback/reverse-migration paths)
+- [x] `ReplyToCoordinator` action for the participant's `prepared` reply (the
+      directed-reply intent). The driver maps it onto `DreamNode::send_reg` (a
+      directed REG_SEND to the coordinator's registered cluster-server name); the
+      `send_reg` transport itself lives in `dreamvm-node`, not in this sans-io
+      crate, and is exercised by the live driver path (G1), not here.
+- [x] Tests: 33 unit tests (codec round-trips incl. rollback shapes + the
+      malformed-error-Reason reject + coordinator state machine + empty-`expected`
+      immediate commit + same-id prepare-replay idempotency + the D3 purge-state
+      gate + rollback/reverse-migration paths)
       + 10 integration tests (9 active + 1 ignored live-cluster walk): 7 in
       `tests/two_pc.rs` drive the full two-participant 2PC with a constructed
       second participant, a REAL `.beam` fixture as the candidate, and a REAL
@@ -283,10 +295,13 @@ touch downward.
   asserting the commit installs the new module version into a REAL `CodeServer`
   (not a mock), using the REAL G3 `code_change/3` `.beam` fixture as the
   candidate bytecode. The message hops are the term-encoded 2PC control messages
-  the C3 broadcast / send path would carry (each round-tripped through the codec
-  to prove serialisation survives). This is the "drive the 2PC state machine with
-  a constructed second participant over the node send/route path" strategy from
-  the chunk brief; the full live 3-node assertion is left to G1.
+  the C3 broadcast / `send_reg` path would carry, each round-tripped through the
+  codec (`encode_message` -> `decode_message`) so the proof covers protocol +
+  serialisation. It does NOT exercise the live `DreamNode` send/route path: this
+  crate has no `dreamvm-node` dependency, so the messages are handed directly
+  between state machines. The live `DreamNode` send/route + inbound-routing
+  assertion is left to G1 (see the `#[ignore]`d `rolling_upgrade_live_cluster`,
+  which documents the four missing driver-wiring pieces).
 - **Abort + self-abort.** The prepare-error abort path and the bounded-prepare
   self-abort are exercised end to end (a prepared participant with no commit/abort
   rolls back on `tick` past its deadline; a late commit after self-abort is a
