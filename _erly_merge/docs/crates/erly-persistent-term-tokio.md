@@ -91,8 +91,9 @@ What this crate adds on top of the codec:
   `AsyncAdapter`.
 - `PersistentTermTokioClientError` with nine variants: `Connect`, `Adapter`,
   `BadRpc`, `UnexpectedReply`, `MissingInfoKey`, `RpcTimeout`, `NodeDown`,
-  `ZeroCreation`, `DriverGone`. The last four are async-only (blocking sibling
-  has five blocking-only variants, not `DriverGone`).
+  `ZeroCreation`, `DriverGone`. Only `DriverGone` is async-only; the blocking
+  sibling also carries `RpcTimeout`, `NodeDown`, and `ZeroCreation` (it lacks
+  only `DriverGone`, having no async driver task).
 - `From<DriveError<A::Error>>` required by `AsyncClient`.
 - `From<PersistentTermError>` so codec errors flatten naturally via `?`.
 - Re-exports of the codec's public surface so tokio-client consumers do not

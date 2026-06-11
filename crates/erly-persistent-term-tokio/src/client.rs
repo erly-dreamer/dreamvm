@@ -141,6 +141,11 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     /// value or the caller-supplied default. The codec cannot distinguish
     /// between the two cases.
     ///
+    /// Caveat: as with the codec, a stored (or default) value structurally
+    /// shaped like an RPC-error envelope (`{badrpc, _}`) is misclassified as
+    /// an RPC error rather than returned as data -- the reply path cannot
+    /// tell a user value apart from `rpc:call`'s own `{badrpc, _}` wrapper.
+    ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
     /// lines 211-216.
     pub async fn get_with_default(
