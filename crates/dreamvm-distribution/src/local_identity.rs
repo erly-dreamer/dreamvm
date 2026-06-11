@@ -152,6 +152,10 @@ impl LocalNodeIdentity {
             // extended to descend `free_vars` (and native record fields). The
             // silent fall-through is the trap: extend this arm in lockstep with
             // the encoder, with a wire test for a captured-pid closure.
+            //
+            // `EtfTerm::Export` also falls through here but is benign: its
+            // fields are `module: Atom`, `function: Atom`, `arity: u8` -- no
+            // node-bearing sub-terms, so there is nothing to walk.
             other => other,
         }
     }
