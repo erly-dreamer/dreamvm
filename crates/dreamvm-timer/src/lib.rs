@@ -397,7 +397,10 @@ impl TimerWheel {
 ///
 /// OTP analogue: `erts_get_monotonic_time` (`erl_time_sup.c`) -- a monotonic
 /// clock with a fixed offset, used by both `start_timer` argument conversion
-/// and the timer-service expiry sweep.
+/// and the timer-service expiry sweep. OTP's monotonic time is in native
+/// units (sub-millisecond, typically nanoseconds); DREAM's wheel deals only
+/// in whole milliseconds (BEAM timer resolution), so `now_ms` truncates to
+/// ms rather than matching OTP's unit.
 pub fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(std::time::Instant::now);

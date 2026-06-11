@@ -22,8 +22,9 @@ A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
 - `TimerWheel`: a `BinaryHeap<Reverse<HeapSlot>>` ordered on `(deadline, seq)`
   for next-to-fire ordering, paired with a `HashMap<ErlRef, TimerEntry>` for
   O(1) lookup by ref (cancel / read). Cancel and read are lazy: a removed
-  timer leaves a tombstone in the heap that `expire` / `next_deadline` skip,
-  avoiding an O(n) heap rebuild.
+  timer leaves a tombstone in the heap that `expire` / `next_deadline` pop
+  when it surfaces at the heap root (the heap shrinks lazily as tombstones
+  reach the top), avoiding an O(n) heap rebuild.
 - `TimerEntry { dest: Term, msg: Term, deadline: u64, kind: DeliveryKind }`.
   `dest` is stored as the caller supplied it (a pid `Term` or a registered-name
   atom `Term`); the wheel never resolves names. Name resolution happens at
@@ -34,8 +35,9 @@ A single public type, `TimerWheel`, plus a shared monotonic clock `now_ms()`:
   process past its receive block).
 - Methods: `start(now, delay_ms, dest, msg) -> ErlRef`,
   `start_abs(deadline, dest, msg) -> ErlRef`, `cancel(ref, now) -> Option<u64>`,
-  `read(ref, now) -> Option<u64>`, `expire(now) -> Vec<(dest, msg, ref)>`,
-  `next_deadline() -> Option<u64>`.
+  `read(ref, now) -> Option<u64>`,
+  `expire(now) -> Vec<(dest, msg, ref, DeliveryKind)>` (the `kind` drives the
+  delivered message shape at fire time), `next_deadline() -> Option<u64>`.
 - Timer-ref allocation: draws from the single node-wide ref counter in
   `dreamvm-term` (`next_ref_counter` / `ref_counter_words`), shared with
   `make_ref/0` and process/monitor refs in `dreamvm-bif-erlang`. The 64-bit
