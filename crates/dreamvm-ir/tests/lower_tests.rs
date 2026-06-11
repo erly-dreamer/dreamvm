@@ -1450,14 +1450,19 @@ fn factorial_ir_matches_golden_snapshot() {
         .join("fixtures");
     let snap_path = fixture_dir.join("factorial_ir.snap");
 
-    if std::env::var("DREAMVM_UPDATE_SNAPSHOT").is_ok() || !snap_path.exists() {
+    // Regeneration is opt-in via DREAMVM_UPDATE_SNAPSHOT. A missing committed
+    // snapshot is a real regression (e.g. an accidental deletion), so it must
+    // fail the gate rather than silently rewrite itself into a fresh pass.
+    if std::env::var("DREAMVM_UPDATE_SNAPSHOT").is_ok() {
         std::fs::create_dir_all(&fixture_dir).expect("create fixtures dir");
         std::fs::write(&snap_path, &snapshot).expect("write snapshot");
         return;
     }
 
-    let stored = std::fs::read_to_string(&snap_path)
-        .expect("snapshot file must exist; run with DREAMVM_UPDATE_SNAPSHOT=1 to generate");
+    let stored = std::fs::read_to_string(&snap_path).expect(
+        "committed golden snapshot factorial_ir.snap is missing; \
+         run with DREAMVM_UPDATE_SNAPSHOT=1 to regenerate it",
+    );
     assert_eq!(
         snapshot, stored,
         "factorial IR snapshot mismatch; run with DREAMVM_UPDATE_SNAPSHOT=1 to regenerate"
@@ -2873,11 +2878,12 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
 // ---------------------------------------------------------------------------
 // OTP-29 native-record opcode stubs (opcodes 187, 188, 190, 191)
 //
-// The OTP 28.3 compiler (mise-pinned) does not emit native-record opcodes.
-// Constructed-input tests verify the IR lowering arm and the always-branch
-// semantics without relying on the toolchain version. A real .beam fixture
-// would require an OTP 29+ compiler, which is not yet part of the pinned
-// toolchain; that fixture test should be added when the toolchain is bumped.
+// Native records are an experimental OTP 29 surface that the mise-pinned
+// 29.0.1 compiler does not emit under default compilation, so no real
+// fixture exercises these opcodes yet. Constructed-input tests verify the
+// IR lowering arm and the always-branch semantics without relying on the
+// experimental surface being enabled; a real .beam fixture should be added
+// once native records compile by default.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3303,7 +3309,7 @@ fn put_record_test_beam_lowers_without_error() {
 // (Elixir IO, mix release) load user_drv for real. This test pins that
 // the IR lowering handles opcode 139 and the module lowers cleanly.
 //
-// The test is gated on the mise-pinned OTP install (28.3). If absent it
+// The test is gated on the mise-pinned OTP install (29.0.1). If absent it
 // skips with a clear message rather than failing CI that lacks the
 // toolchain.
 // ---------------------------------------------------------------------------
@@ -3318,10 +3324,10 @@ fn user_drv_beam_lowers_without_error() {
         }
     };
     let beam_path = std::path::Path::new(&home)
-        .join(".local/share/mise/installs/erlang/28.3/lib/kernel-10.5/ebin/user_drv.beam");
+        .join(".local/share/mise/installs/erlang/29.0.1/lib/kernel-11.0.1/ebin/user_drv.beam");
     if !beam_path.exists() {
         eprintln!(
-            "SKIP: mise OTP 28.3 not installed ({}); run `mise install`",
+            "SKIP: mise OTP 29.0.1 not installed ({}); run `mise install`",
             beam_path.display()
         );
         return;
