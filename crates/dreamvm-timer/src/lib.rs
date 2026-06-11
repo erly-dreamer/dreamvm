@@ -111,12 +111,18 @@ pub struct TimerEntry {
 
 /// A heap entry: orders on `(deadline, seq)` only.
 ///
-/// `ErlRef` is deliberately not `Ord` in `erly-symbols` (it carries a manual
-/// `Hash`/`Eq` that ignores creation; total ordering would be a lie). So the
-/// heap cannot key on the ref directly. We order on the deadline plus a
-/// monotone `seq` tiebreaker (FIFO among equal deadlines, matching OTP's
-/// insertion order for same-deadline timers) and carry the ref as an unordered
-/// payload.
+/// `ErlRef` is deliberately not `Ord` in `erly-symbols` (its manual `Hash`/`Eq`
+/// compare node + creation + the significant id words, ignoring only the
+/// zero-padded tail; total ordering would be a lie). So the heap cannot key on
+/// the ref directly. We order on the deadline plus a monotone `seq` tiebreaker
+/// (FIFO among equal deadlines, matching OTP's insertion order for
+/// same-deadline timers) and carry the ref as an unordered payload.
+///
+/// Because `Eq`/`Hash` include the creation, a ref that crossed the dist wire
+/// (where the encode rewrite stamps the EPMD-assigned creation onto the
+/// mint-time `0`) no longer equals the wheel's stored key; the BIF layer
+/// re-mints such refs back to the creation-0 shape before lookup
+/// (`normalize_timer_ref_for_lookup` in `dreamvm-bif-erlang`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeapSlot {
     deadline: u64,

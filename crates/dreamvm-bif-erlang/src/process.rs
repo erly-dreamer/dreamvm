@@ -4339,45 +4339,38 @@ pub(crate) fn is_builtin_by_idx(
 // Timer ref normalization (cross-node cancel fix)
 // ---------------------------------------------------------------------------
 
-/// Normalize a timer ref for local wheel lookup.
-///
-/// Timer refs are minted with the `nonode@nohost` boot sentinel as their
-/// node atom. When the ref is sent over the distribution wire,
-/// `local_identity::resolve` rewrites `nonode@nohost` to the live node
-/// name before encoding. If the ref is then received back (e.g. from a
-/// remote process that bounced it), the ref now carries the live node
-/// name instead of the sentinel. The timer wheel stores the original
-/// sentinel form, so a direct lookup would miss.
-///
-/// Fix: if the ref's node matches the local node name, re-mint the ref
-/// with `nonode@nohost` for the lookup. Refs with any other node name are
-/// foreign timers (started on another node) and cannot be found locally --
-/// return `None` immediately.
-///
-/// OTP: `erl_hl_timer.c` `setup_bif_timer` always uses `erts_this_node`
-/// at mint time; `access_sched_local_btm` checks `tmr->btm.pid.node ==
-/// erts_this_node` before accepting the cancel. DREAM matches this
-/// semantics: sentinel pids/refs == local node.
 /// Map an incoming timer ref to the key the local timer wheel uses.
 ///
 /// The wheel mints refs with `self.node_atom` -- either `nonode@nohost` (the
 /// boot sentinel, when constructed via `ProcessTable::new`) or the live node
-/// atom (when constructed via `ProcessTable::with_pid_gen`).  Both forms must
-/// be accepted as "local" so that a caller can cancel a timer regardless of
-/// whether distribution was up when the ref was minted.
+/// atom (when constructed via `ProcessTable::with_pid_gen`) -- and always with
+/// creation `0`.  A ref that crossed the dist wire comes back with the
+/// EPMD-assigned creation stamped onto it (the outbound encode rewrite in
+/// `dreamvm-distribution::local_identity::resolve`, DREAM's `erts_this_node`
+/// model), and `erly_symbols::Ref`'s Eq/Hash include the creation, so the
+/// stamped shape must be re-minted back to the creation-0 key shape or a
+/// cross-node `cancel_timer` / `read_timer` always misses.
 ///
 /// The rule:
-/// - ref.node == `local_node()` (the live or sentinel name): local -- pass
-///   through as-is.  The wheel keyed the entry under this same atom.
-/// - ref.node == `nonode@nohost` AND `local_node()` is the live name: the ref
-///   was minted before distribution started (or was received from a peer that
-///   rewrote it).  It will simply miss in the wheel -- which is correct; that
-///   timer belongs to a different identity epoch and cannot be cancelled here.
-/// - ref.node is a foreign node atom: not a local timer -- return `None`.
+/// - ref.node is a foreign node atom: not a local timer -- `None`.
+/// - ref.creation is non-zero and differs from the current EPMD-assigned
+///   creation: a previous/future node incarnation -- `None`.  The id-word
+///   counter restarts on VM restart, so a stale ref's words can collide with
+///   a live timer's; the creation gate is a correctness bound, not pedantry.
+/// - ref.creation == 0 (the mint shape): pass through as-is.  The wheel keyed
+///   the entry under this exact ref.  (A `nonode@nohost` ref on a live-named
+///   node also lands here and simply misses in the wheel -- correct: that ref
+///   was minted by a different identity epoch.)
+/// - ref.creation == the live creation (the wire round-trip shape): re-mint
+///   with creation 0, preserving node atom + id words, to recover the wheel's
+///   key shape.
 ///
-/// OTP analogue: `access_sched_local_btm` (`erl_hl_timer.c:2077`) finds the
-/// timer on the owning scheduler by the ref's content; there is no rewrite
-/// step because OTP internal refs already carry `erts_this_node` at mint time.
+/// OTP analogue: `dec_is_this_node` (`external.c:3107`) accepts an inbound
+/// ref as *internal* iff `sysname == erts_this_node->sysname && creation ==
+/// erts_this_node->creation`; an internal ref then matches the timer in
+/// `access_sched_local_btm` (`erl_hl_timer.c:2077`).  A stale creation leaves
+/// the ref external, which never matches a live timer.  DREAM performs the
+/// equivalent normalization at lookup time instead of decode time.
 fn normalize_timer_ref_for_lookup(
     r: &erly_symbols::Ref,
     table: &ProcessTable,
@@ -4385,16 +4378,24 @@ fn normalize_timer_ref_for_lookup(
     const SENTINEL: &str = "nonode@nohost";
     let node_str = r.node().as_str();
     let local = table.local_node().as_str();
-    // Accept any ref whose node atom is either the current local name or the
-    // nonode@nohost sentinel (covers non-distributed VMs and refs minted
-    // before distribution started).  Return the ref as-is -- the wheel entry
-    // was keyed under that same atom.
-    if node_str == local || node_str == SENTINEL {
-        Some(r.clone())
-    } else {
+    if node_str != local && node_str != SENTINEL {
         // Foreign node: not a local timer.
-        None
+        return None;
     }
+    if r.creation() == 0 {
+        // The mint shape -- the wheel keyed the entry under this exact ref.
+        return Some(r.clone());
+    }
+    if r.creation() != crate::lifecycle::node_creation_value() {
+        // Stale incarnation (or a stamped ref before any creation was
+        // assigned): never matches a live timer, per OTP `dec_is_this_node`.
+        return None;
+    }
+    // Wire round-trip shape: strip the stamped creation back to the wheel's
+    // creation-0 key shape.  `Ref::new` only fails on an out-of-range id-word
+    // count, which `r` already satisfies; treat the impossible error as a
+    // lookup miss rather than panicking on the BIF path.
+    erly_symbols::Ref::new(r.node().clone(), 0, r.ids()).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -10096,6 +10097,146 @@ mod tests {
         assert!(
             pt.timers_mut().is_empty(),
             "timer must be removed after cancel on live-node wheel"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Timer ref creation stamp: cross-node (wire round-trip) cancellation
+    //
+    // Timer refs are minted with creation 0. On the dist wire the outbound
+    // encode rewrite (`dreamvm-distribution::local_identity::resolve`, the
+    // OTP `erts_this_node` model) stamps the EPMD-assigned creation onto the
+    // ref (node atom + id words preserved -- pinned by local_identity's
+    // `resolves_local_port_and_ref` test). A peer that echoes the ref back
+    // returns that stamped shape. `erly_symbols::Ref`'s Eq/Hash include the
+    // creation, so the stamped ref must be normalized back to the wheel's
+    // creation-0 key shape before lookup or cancel/read always miss.
+    //
+    // OTP analogue: `dec_is_this_node` (`external.c:3107`) accepts an inbound
+    // ref as *internal* iff `sysname == erts_this_node->sysname && creation ==
+    // erts_this_node->creation`; an internal ref then matches the timer in
+    // `access_sched_local_btm` (`erl_hl_timer.c:2077`). A stale creation makes
+    // the ref external, which never matches a live timer.
+    //
+    // The simulation below mirrors the resolve rewrite by hand because this
+    // crate (layer 6) cannot depend on dreamvm-distribution (layer 8); a real
+    // two-node `.beam` exercise of this path needs the acceptance cluster
+    // harness.
+    // -----------------------------------------------------------------------
+
+    /// Re-mint `r` with `creation` stamped, exactly as the dist encode rewrite
+    /// does on the outbound path (node atom + id words preserved).
+    fn wire_round_trip_ref(r: &Term, creation: u32) -> Term {
+        let Repr::Ref(wrapped) = &r.0 else {
+            panic!("expected a Ref term, got {r:?}");
+        };
+        let inner = wrapped.inner();
+        let stamped = erly_symbols::Ref::new(inner.node().clone(), creation, inner.ids())
+            .expect("re-minting with the same id words must succeed");
+        Term(Repr::Ref(dreamvm_term::Ref::new(stamped)))
+    }
+
+    /// Install a fresh per-test VM registry seeded with `creation`, mirroring
+    /// the daemon's `seed_node_creation` after `DreamNode::listen()`. The
+    /// thread-local install keeps the seed from bleeding into sibling tests
+    /// (libtest runs each test on its own thread).
+    fn install_vm_with_creation(creation: u32) {
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::lifecycle::seed_node_creation(&vm, creation);
+        crate::vm_registries::set_current_vm(vm);
+    }
+
+    /// A timer ref that took the dist wire round-trip (live creation stamped
+    /// by the encode rewrite, echoed back by a peer) must still cancel the
+    /// local timer.
+    #[test]
+    fn cancel_timer_accepts_wire_round_tripped_ref() {
+        install_vm_with_creation(3);
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
+
+        let bounced = wire_round_trip_ref(&r, 3);
+        let cancelled = bif_cancel_timer_1_inner(&caller, bounced, &mut pt).unwrap();
+        assert!(
+            matches!(&cancelled.0, Repr::Int(_)),
+            "cancel_timer on a wire-round-tripped ref must return remaining ms \
+             (not false), got {cancelled:?}"
+        );
+        assert!(
+            pt.timers_mut().is_empty(),
+            "timer must be removed after cancel via the round-tripped ref"
+        );
+    }
+
+    /// `read_timer/1` must likewise accept the wire-round-tripped shape
+    /// (non-destructive peek).
+    #[test]
+    fn read_timer_accepts_wire_round_tripped_ref() {
+        install_vm_with_creation(5);
+        let mut pt = make_named_table("n2@127.0.0.1");
+        let caller = make_pid();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
+
+        let bounced = wire_round_trip_ref(&r, 5);
+        let read = bif_read_timer_1_inner(&caller, bounced, &mut pt).unwrap();
+        assert!(
+            matches!(&read.0, Repr::Int(_)),
+            "read_timer on a wire-round-tripped ref must return remaining ms \
+             (not false), got {read:?}"
+        );
+        assert_eq!(
+            pt.timers_mut().len(),
+            1,
+            "read_timer must be non-destructive"
+        );
+    }
+
+    /// A ref from a previous node incarnation (creation mismatch) must NOT
+    /// match a live timer, even if its id words collide with a current one
+    /// (the ref counter restarts on VM restart, so collisions are real).
+    ///
+    /// OTP: `dec_is_this_node` rejects the stale creation, the ref stays
+    /// external, and `cancel_timer` returns `false`.
+    #[test]
+    fn cancel_timer_rejects_stale_incarnation_ref() {
+        install_vm_with_creation(3);
+        let mut pt = make_named_table("n3@127.0.0.1");
+        let caller = make_pid();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
+
+        // Same node name + id words, but a creation from an older incarnation.
+        let stale = wire_round_trip_ref(&r, 2);
+        let cancelled = bif_cancel_timer_1_inner(&caller, stale, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&cancelled, "false"),
+            "cancel_timer on a stale-incarnation ref must return false, got {cancelled:?}"
+        );
+        assert_eq!(
+            pt.timers_mut().len(),
+            1,
+            "the live timer must survive a stale-incarnation cancel attempt"
         );
     }
 

@@ -187,18 +187,28 @@ Source of truth: `erts/emulator/beam/erl_hl_timer.c` (pinned OTP per
 
 OTP defers atom-dest resolution to fire time, including re-resolving if a
 registered name is re-pointed at a different pid between `start_timer` and
-expiry. DREAM also resolves at fire time, so this matches. The one place DREAM
-is simpler than OTP: timer refs are local-node only, so cross-node timer refs
-are out of scope until distribution-aware timers. v0.6-IN.
+expiry. DREAM also resolves at fire time, so this matches.
 
 The wheel stamps each freshly-minted ref with a configurable `node_atom`: the
 `nonode@nohost` boot sentinel by default, or the live local node atom when a
 distributed daemon supplies it via `with_node` at construction or `set_node`
-after the node name is known. This is still local-node only -- it carries the
-*local* node's name so `erlang:ref_to_list/1` renders `0` for the node slot in
-the VM, not a remote node. Refs that reach the wire are rewritten by
+after the node name is known. It carries the *local* node's name so
+`erlang:ref_to_list/1` renders `0` for the node slot in the VM, not a remote
+node. Refs that reach the wire are rewritten by
 `dreamvm-distribution::local_identity::resolve` regardless of which shape they
 carry, so both the sentinel and the live-node atom encode correctly outbound.
+
+Cross-node ref round-trips work end-to-end: refs are minted with creation
+`0`, the outbound encode rewrite stamps the EPMD-assigned creation, and a
+peer-echoed ref is normalized back to the creation-0 key shape at
+`cancel_timer` / `read_timer` lookup time
+(`normalize_timer_ref_for_lookup` in `dreamvm-bif-erlang`, mirroring OTP's
+`dec_is_this_node` internal-ref acceptance in `external.c` -- node name AND
+creation must match the live incarnation; a stale creation never matches a
+live timer). Timer *destinations* remain local by OTP contract:
+`setup_bif_timer` (`erl_hl_timer.c:1814`) badargs on anything that is not an
+internal pid or a name atom, so a timer can never target a remote process --
+the ref is the only part of the timer surface that crosses the wire.
 
 Also v0.6-IN: port idle-poll gap (the A4 park loop bounds its sleep on the
 timer deadline only, not on port readiness -- folding port/socket readiness
@@ -228,12 +238,6 @@ Classified per `docs/stewardship/scope-and-completeness.md`.
 
 ### Deferred (with engineering reason)
 
-- **Cross-node (distribution-aware) timer refs.** Timer refs are local-node
-  only. A distribution-aware ref needs the live-node creation/identity plumbing
-  that lands with the broader distributed-timer work. Engineering reason:
-  there is no second node a timer can target until distributed timers exist;
-  the encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
-  already handles the outbound wire shape for the local-node case. v0.6-IN.
 - **Port idle-poll fold-in.** The A4 idle-park loop bounds its sleep on the
   timer deadline only, not on port/socket readiness. Engineering reason: the
   bound spans the scheduler and port subsystems, not this crate; folding
