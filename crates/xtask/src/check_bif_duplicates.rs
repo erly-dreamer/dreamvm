@@ -198,11 +198,15 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
     let mut declared: Vec<(String, String, u32, PathBuf)> = Vec::new();
 
     for file_path in &candidate_files {
-        // Skip the proc-macro crate: it contains scaffolding examples and
-        // compile-pass test fixtures, not production BIF registrations.
+        // Skip the proc-macro crate (scaffolding examples / compile-pass
+        // fixtures) and the xtask crate itself, whose `#[cfg(test)]` modules
+        // embed `#[bif(... wants_process = true)]` attribute strings in raw
+        // string literals to exercise this very scanner. Neither holds
+        // production BIF registrations. Same policy as the interp_override_ok
+        // scan (collect_interp_override_ok_mfas).
         if file_path
             .components()
-            .any(|c| c.as_os_str() == "dreamvm-bif-macro")
+            .any(|c| c.as_os_str() == "dreamvm-bif-macro" || c.as_os_str() == "xtask")
         {
             continue;
         }
@@ -292,13 +296,21 @@ fn find_candidate_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// Parse a single Rust source file's text and return all `(module, name,
 /// arity)` triples from `#[bif(...wants_process = true...)]` attributes.
 ///
+/// Recognises both attribute spellings used across the BIF crates:
+/// the imported short form `#[bif(...)]` and the fully-namespaced
+/// `#[dreamvm_bif_macro::bif(...)]` form (live `wants_process = true` BIFs use
+/// the namespaced spelling, e.g. `io:format/1`). Missing the namespaced form
+/// would let a namespaced wants_process BIF be omitted from
+/// `PROCESS_BIF_REGISTRY` without this guard catching it.
+///
 /// Handles both the multi-line form (each key on its own line) and the
 /// single-line form (`#[bif(module = "m", name = "f", arity = N, ...,
 /// wants_process = true)]`).
 ///
 /// Ignores occurrences that are inside doc comments (`///` or `//!`) or
-/// regular comments (`//`). Only `#[bif(` that starts at the beginning of the
-/// line (after optional whitespace) is treated as a real attribute.
+/// regular comments (`//`). Only a `#[bif(` / `#[dreamvm_bif_macro::bif`
+/// attribute that starts at the beginning of the line (after optional
+/// whitespace) is treated as a real attribute.
 fn extract_wants_process_bifs(source: &str) -> Vec<(String, String, u32)> {
     let mut result = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
@@ -314,8 +326,10 @@ fn extract_wants_process_bifs(source: &str) -> Vec<(String, String, u32)> {
             continue;
         }
 
-        // Look for a line that starts with `#[bif(`.
-        if !trimmed.starts_with("#[bif(") {
+        // Look for a line that starts a `#[bif(` or `#[dreamvm_bif_macro::bif`
+        // attribute. The same dual-spelling logic lives in
+        // `extract_interp_override_ok_mfas` (~:823); keep the two in sync.
+        if !is_bif_attr_start(trimmed) {
             i += 1;
             continue;
         }
@@ -364,6 +378,16 @@ fn extract_wants_process_bifs(source: &str) -> Vec<(String, String, u32)> {
 /// Return true if `line` (trimmed) contains the closing `)]` of an attribute.
 fn is_attr_closed(line: &str) -> bool {
     line.contains(")]")
+}
+
+/// Return true if a trimmed line begins a `#[bif(` or
+/// `#[dreamvm_bif_macro::bif` attribute.
+///
+/// Both spellings appear in the BIF crates: the imported short form and the
+/// fully-namespaced form. A scanner that only matches one spelling silently
+/// skips BIFs declared with the other.
+fn is_bif_attr_start(trimmed: &str) -> bool {
+    trimmed.starts_with("#[bif(") || trimmed.starts_with("#[dreamvm_bif_macro::bif")
 }
 
 /// Return true if `block` contains `wants_process = true` (tolerating spaces
@@ -820,7 +844,7 @@ pub(crate) fn extract_interp_override_ok_mfas(source: &str) -> Vec<(String, Stri
         // Check that this line starts a `#[bif]` or `#[dreamvm_bif_macro::bif]`
         // attribute block.
         let attr_line = lines[j].trim();
-        if !attr_line.starts_with("#[bif(") && !attr_line.starts_with("#[dreamvm_bif_macro::bif") {
+        if !is_bif_attr_start(attr_line) {
             i += 1;
             continue;
         }
@@ -923,6 +947,64 @@ fn dispatch_erts_internal_bif(
         let line = "        _ => None,";
         let mfas = parse_match_arm_mfas(line, "erlang");
         assert!(mfas.is_empty(), "expected empty, got: {mfas:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_wants_process_bifs -- both attribute spellings
+    // -----------------------------------------------------------------------
+
+    /// `extract_wants_process_bifs` must detect a wants_process BIF whether it
+    /// is declared with the imported short form `#[bif(...)]` or the
+    /// fully-namespaced `#[dreamvm_bif_macro::bif(...)]` form. Live
+    /// wants_process BIFs (e.g. `io:format/1`) use the namespaced spelling;
+    /// missing it would let such a BIF escape the PROCESS_BIF_REGISTRY guard.
+    #[test]
+    fn extract_wants_process_bifs_detects_both_attribute_forms() {
+        let source = r#"
+#[bif(module = "erlang", name = "short_form_bif", arity = 1, wants_process = true)]
+pub fn bif_short_form() {}
+
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "format",
+    arity = 1,
+    wants_process = true
+)]
+pub fn bif_io_format_1() {}
+"#;
+        let mut bifs = extract_wants_process_bifs(source);
+        bifs.sort();
+
+        assert_eq!(
+            bifs.len(),
+            2,
+            "both the short-form and namespaced wants_process BIFs must be \
+             detected, got: {bifs:?}"
+        );
+        assert!(
+            bifs.contains(&("erlang".to_string(), "short_form_bif".to_string(), 1)),
+            "short-form #[bif(...)] wants_process BIF must be detected: {bifs:?}"
+        );
+        assert!(
+            bifs.contains(&("io".to_string(), "format".to_string(), 1)),
+            "namespaced #[dreamvm_bif_macro::bif(...)] wants_process BIF must be \
+             detected: {bifs:?}"
+        );
+    }
+
+    /// A namespaced `#[dreamvm_bif_macro::bif(...)]` that is NOT wants_process
+    /// must be ignored -- the scanner only collects wants_process declarations.
+    #[test]
+    fn extract_wants_process_bifs_ignores_non_wants_process_namespaced() {
+        let source = r#"
+#[dreamvm_bif_macro::bif(module = "erlang", name = "plain", arity = 0, cost = 1)]
+pub fn bif_plain() {}
+"#;
+        let bifs = extract_wants_process_bifs(source);
+        assert!(
+            bifs.is_empty(),
+            "non-wants_process namespaced BIF must not be collected: {bifs:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
