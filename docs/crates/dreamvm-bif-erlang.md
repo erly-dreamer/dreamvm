@@ -366,9 +366,6 @@ RPC-style callers observing `NoConnection` via other paths are unaffected.
 
 ### Deferred at post-v0.4 audit (with engineering reasons)
 
-- **`erlang:error/3`** (EEP-54 `error_info` map): no current Phoenix-path
-  consumer. The 2-argument form covers the v0.5 acceptance test. Deferred to
-  a v0.5 BIF-surface sweep.
 - **`io:format` group-leader routing + `~p` pretty-print + `~g`
   tightening** (post-v0.4 residual). `io:*` writes straight to OS
   stdout/stderr instead of routing through the calling process's
