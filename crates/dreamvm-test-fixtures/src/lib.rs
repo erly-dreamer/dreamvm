@@ -960,6 +960,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // including it would cause registry_iter_is_deterministic_and_complete in
         // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
+        "error_handler_flag",
         "ets_basic_test",
         "ets_foldl_receive_park_test",
         "exceptions",
@@ -1010,6 +1011,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_large_iteration",
         "map_ops_test",
         "maps_fold_throw_probe",
+        "max_heap_size_flag",
+        "max_heap_size_monitor_down",
         "nested_ho_bif_test",
         "on_load_fail",
         "on_load_ok",
@@ -1040,6 +1043,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "select_arity_test",
         "sieve",
+        "system_monitor_large_heap",
+        "system_monitor_long_gc",
+        "system_monitor_long_schedule",
         "tcp_active_controlling_process_probe",
         "tcp_active_once_probe",
         "tcp_active_wait_infinity_probe",
@@ -1051,6 +1057,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_events",
         "trim_test",
         "try_catch_test",
+        "unlink_ack_protocol",
         "update_record_test",
         "wait_timeout_test",
         "writable_binary",
@@ -1208,72 +1215,61 @@ mod tests {
     }
 
     #[test]
-    fn fixture_path_non_otp_fixtures_exist_on_disk() {
-        // fixture_path only supports the flat (non-otp/) fixtures.
-        // OTP fixtures are accessed via otp_fixture_bytes() directly.
+    fn process_model_and_system_monitor_fixtures_are_registered() {
+        // These fixtures are reachable via `fixture_bytes()` and have committed
+        // sources + `.beam` outputs, but were never added to `list_fixtures()`.
+        // That omission let them escape the registry-driven coverage tests
+        // (valid-BEAM, disk-existence) and the loader's registry-completeness
+        // gate. They have distinct module names, so registering them is safe.
         for &name in &[
-            "arith",
-            "b1_app_driver",
-            "b1_simple_app",
-            "b1b_app_driver",
-            "b1b_badboot_app",
-            "b1b_badboot_driver",
-            "b1b_sup_app",
-            "b1b_teardown_app",
-            "b1b_teardown_driver",
-            "cfg_reload_cb",
-            "cfg_reload_cb_v2",
-            "cfg_reload_driver",
-            "cfg_reload_driver_v2",
-            "bignum_arith",
-            "bignum_literal",
-            "compare",
-            "cons_ops_test",
-            "ets_basic_test",
-            "exceptions",
-            "factorial",
-            "float_arith",
-            "fun_call_test",
-            "function_clause_test",
-            "g1_app",
-            "g1_counter",
-            "g1_crasher",
-            "g1_supervisor",
-            "g1_supervisor_drv",
-            "g1b_driver",
-            "g1d_statem",
-            "g1d_sup_driver",
-            "g1d_sup_probe",
-            "g1d_sup_smoke",
-            "g3_cc_error_test",
-            "g3_cc_exception_test",
-            "g3_cc_undef_test",
-            "g3_code_change_test",
-            "g4_max_restart_driver",
-            "g4_max_restart_sup",
-            "gc_stress",
-            "gen_event_probe",
-            "guards",
-            "ho_bif_oracle",
-            "jump_test",
-            "map_compare",
-            "map_large_iteration",
-            "map_ops_test",
-            "maps_fold_throw_probe",
-            "recv_marker_test",
-            "ring",
-            "select_arity_test",
-            "telemetry_handler_fire_probe",
-            "trim_test",
-            "try_catch_test",
-            "update_record_test",
-            "wait_timeout_test",
+            "unlink_ack_protocol",
+            "error_handler_flag",
+            "max_heap_size_flag",
+            "max_heap_size_monitor_down",
+            "system_monitor_large_heap",
+            "system_monitor_long_gc",
+            "system_monitor_long_schedule",
         ] {
-            let path = fixture_path(name);
             assert!(
-                path.exists(),
-                "fixture_path({name:?}) must point to an existing file: {path:?}"
+                list_fixtures().contains(&name),
+                "{name:?} is reachable via fixture_bytes() but missing from \
+                 list_fixtures(); registry coverage tests never see it"
             );
+        }
+    }
+
+    #[test]
+    fn every_flat_fixture_exists_on_disk_and_otp_fixtures_resolve() {
+        // Drive coverage off `list_fixtures()` itself rather than a hardcoded
+        // parallel list. A hardcoded list silently drifts: a fixture added to
+        // the registry but omitted from the list escapes disk-existence
+        // coverage. Iterating the registry closes that gap and matches the
+        // scope doc's "Definition of done": every name `list_fixtures()`
+        // returns resolves on disk.
+        //
+        // `fixture_path` panics on OTP-namespaced names (paths like
+        // `otp/gen_server` carry a slash and are loaded via embedded bytes),
+        // so split the two cases: flat names go through `fixture_path` (which
+        // proves the on-disk `.beam` exists); OTP names resolve their on-disk
+        // path under `fixtures/otp/` directly.
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        for &name in list_fixtures() {
+            if let Some(otp_name) = name.strip_prefix("otp/") {
+                let path = PathBuf::from(manifest_dir)
+                    .join("fixtures")
+                    .join("otp")
+                    .join(format!("{otp_name}.beam"));
+                assert!(
+                    path.exists(),
+                    "OTP fixture {name:?} must point to an existing file: {path:?}"
+                );
+            } else {
+                let path = fixture_path(name);
+                assert!(
+                    path.exists(),
+                    "fixture_path({name:?}) must point to an existing file: {path:?}"
+                );
+            }
         }
     }
 
