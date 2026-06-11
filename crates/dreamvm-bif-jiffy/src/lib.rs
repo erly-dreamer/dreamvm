@@ -304,21 +304,8 @@ mod tests {
         assert_eq!(json_str(result), "[1,2,3]");
     }
 
-    #[test]
-    fn encode_improper_list_is_badarg() {
-        // An improper list has a non-Nil tail; jiffy rejects this.
-        let improper = Term(Repr::Cons(Box::new((Term::from(1i64), Term::from(2i64)))));
-        let result = bif_encode_inner(improper);
-        assert!(result.is_err(), "improper list should raise an error");
-    }
-
-    #[test]
-    fn encode_non_utf8_binary_is_badarg() {
-        // A binary that is not valid UTF-8 cannot be serialised as a JSON string.
-        let bad = binary(&[0xFF, 0xFE]);
-        let result = bif_encode_inner(bad);
-        assert!(result.is_err(), "non-UTF-8 binary should raise an error");
-    }
+    // Error-path coverage for encode (improper list, non-UTF-8 binary) lives in
+    // the structured error-shape tests below, which pin the exact reason term.
 
     // -----------------------------------------------------------------------
     // decode tests
@@ -367,17 +354,8 @@ mod tests {
         assert_eq!(result, Term(Repr::Nil));
     }
 
-    #[test]
-    fn decode_invalid_json_is_badarg() {
-        let result = bif_decode_inner(binary(b"not json"));
-        assert!(result.is_err(), "invalid JSON should raise an error");
-    }
-
-    #[test]
-    fn decode_non_binary_arg_is_badarg() {
-        let result = bif_decode_inner(Term::from(42i64));
-        assert!(result.is_err(), "non-binary arg should raise an error");
-    }
+    // Error-path coverage for decode (invalid JSON, non-binary arg) lives in the
+    // structured error-shape tests below, which pin the exact reason term.
 
     #[test]
     fn decode_float() {
@@ -467,12 +445,8 @@ mod tests {
         assert_eq!(json_str(result), r#"{"hello":42}"#);
     }
 
-    #[test]
-    fn encode_map_with_integer_key_is_badarg() {
-        let m = map(vec![(Term::from(1i64), Term::from(2i64))]);
-        let result = bif_encode_inner(m);
-        assert!(result.is_err(), "integer map key should raise an error");
-    }
+    // Error-path coverage for an integer map key lives in the structured
+    // error-shape tests below (encode_integer_map_key_reason_is_...).
 
     #[test]
     fn decode_json_object_to_map() {
@@ -570,18 +544,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn encode_bigint_is_badarg() {
-        // BigInt cannot be encoded to JSON; must raise badarg.
-        use num_bigint::BigInt as NumBigInt;
-        use std::str::FromStr;
-        let big = Term::bigint(NumBigInt::from_str("123456789012345678901234567890").unwrap());
-        let result = bif_encode_inner(big);
-        assert!(
-            result.is_err(),
-            "encoding a BigInt to JSON should raise an error"
-        );
-    }
+    // Error-path coverage for encoding a BigInt lives in the structured
+    // error-shape tests below (encode_bigint_reason_is_invalid_ejson).
 
     // -----------------------------------------------------------------------
     // Structured error-shape tests
