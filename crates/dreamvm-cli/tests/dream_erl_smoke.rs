@@ -401,6 +401,17 @@ fn dream_erl_exits_zero_on_q() {
         status.success(),
         "`q().` must exit 0, got {status:?}; output:\n{dump}"
     );
+    // OTP ordering: `q().` evaluates to `ok` and the shell prints it via
+    // its synchronous io round-trip BEFORE the VM halts (init:stop/0 is
+    // asynchronous; the halt sits behind init's shutdown walk). The
+    // scheduler's halt-drain gives the shell its slots, so the `ok` must
+    // be in the captured output -- it was silently dropped when the halt
+    // surfaced at the requesting slot's boundary.
+    let saw_ok = dump.contains("ok\r\n") || dump.contains("ok\n");
+    assert!(
+        saw_ok,
+        "`q().` must print its `ok` result before the VM halts; output:\n{dump}"
+    );
 }
 
 /// Shim smoke: a bare `erl` symlink invocation (argv[0] = "erl", no flags)

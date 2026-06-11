@@ -903,11 +903,24 @@ direction already settled.
   Real OTP boots clean. Some DREAM-side monitor (likely around the
   user_sup/user_drv handoff) leaks a DOWN to a supervisor that never
   monitored. Cosmetic but user-visible on every REPL start.
-- **`q().` output ordering.** OTP's `q().` prints `ok` and the next
-  prompt, then the VM stops a beat later (init:stop is async).
-  DREAM halts immediately on `HaltRequested` -- the `ok` reply and
-  prompt never render. Exit code and terminal restore are correct;
-  the divergence is the missing final `ok` echo.
+- **`erlang:halt/{0,1,2}` skip pending io.** The BIF bodies call
+  `std::process::exit` directly
+  (`dreamvm-bif-erlang/src/lifecycle.rs`), while OTP's default is
+  `flush = true` (pending async io / port output drains first):
+  `io:format("bye~n"), halt().` likely drops "bye". Same output-cut
+  class as the fixed init:stop ordering, but OTP halt is *meant* to
+  be immediate apart from the flush, so lower priority. Surfaced by
+  the 2026-06-12 q()-echo investigation.
+- **Daemon banners pollute the `dream erl` UX.** "halt requested ..."
+  / "shutdown complete" / boot-path banners print to the tty where
+  OTP prints nothing. Demote to tracing (or gate on shell mode).
+- **Eshell banner reports a stale DREAM version.** The banner says
+  `Eshell V0.4.0` (fed by `erlang:system_info(version)` =
+  CARGO_PKG_VERSION, still 0.4.0 though v0.5 shipped); OTP prints the
+  ERTS version (`V17.0.1`). Two-part decision: bump the workspace
+  version, and decide whether `system_info(version)` should report a
+  DREAM version or emulate the pinned ERTS version string for tool
+  compat.
 - **d1c precedence tests no longer exercise their claimed sites.**
   `bif_precedence_over_stub.rs`'s Apply / ApplyLast / apply3 fixtures
   use literal module atoms (`M = d1c_stub, M:stub_fn(X)`); OTP 29

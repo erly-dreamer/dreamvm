@@ -29,6 +29,14 @@ use helpers::{
     max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip,
 };
 
+/// Slot budget for an armed `init:stop` halt drain (see
+/// `SchedulerIo::halt_drain`). Quiescence normally arrives within a handful
+/// of slots (the io chain after `q().` is shell -> group -> user_drv ->
+/// prim_tty); the budget only matters when a busy-looping process never
+/// parks. 100k slots keeps that worst case sub-second-ish in debug builds
+/// while leaving generous room for a deep io fan-out.
+const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
+
 impl Scheduler {
     /// Render `pid` as `<{pid:?}>` or `<{pid:?}:registered_name>` if the
     /// process holds a registered name. Used by env-gated traces
@@ -219,6 +227,16 @@ impl Scheduler {
                     // No runnable processes. Check for spawn intents from
                     // prior slots that haven't been drained yet (defensive).
                     self.drain_spawn_intents();
+                    // Quiescence is where an armed init:stop halt surfaces:
+                    // every wakeup / timer / async-io / trap-resume drain
+                    // already ran this call, so an empty run queue means the
+                    // pending message-driven work (e.g. the shell printing
+                    // `ok` after `q().`) genuinely finished -- the same
+                    // state OTP's emulator is in when `halt()` fires at the
+                    // end of init's shutdown walk.
+                    if let Some(drain) = self.io.halt_drain.take() {
+                        return RunResult::HaltRequested(drain.code);
+                    }
                     return RunResult::Drained;
                 }
             };
@@ -468,15 +486,40 @@ impl Scheduler {
         }
 
         // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
-        // request, surface it immediately. The application teardown sweep in
-        // `apply_app_master_exit_policy` / `deliver_node_teardown` is not
-        // re-run here (a `stop/reboot` call from an OTP app implies the app
-        // already intends to shut down; the daemon caller tears down after
-        // the loop exits via the existing EPMD-unregister / peer-disconnect
-        // path). A future v0.6 chunk can add a teardown drain loop here when
-        // `-shutdown_time` semantics are fully implemented.
-        if let Some(code) = self.io.pending_halt.take() {
-            return RunResult::HaltRequested(code);
+        // request, ARM a drain rather than surfacing it immediately. OTP's
+        // `init:stop/0` is asynchronous; the halt sits behind init's orderly
+        // shutdown walk, so every already-runnable process gets its slots
+        // first -- in particular the shell's synchronous io round-trip after
+        // `q().` (the `ok` echo + next prompt). The armed halt surfaces in
+        // the Drained branch above once the run queue empties, or via the
+        // slot-budget backstop below. First stop wins (OTP's init consumes
+        // one `{stop, stop}`; later ones land in a dead mailbox).
+        //
+        // The application teardown sweep in `apply_app_master_exit_policy` /
+        // `deliver_node_teardown` is not re-run here (a `stop/reboot` call
+        // from an OTP app implies the app already intends to shut down; the
+        // daemon caller tears down after the loop exits via the existing
+        // EPMD-unregister / peer-disconnect path). A future v0.6 chunk can
+        // add the full teardown walk when `-shutdown_time` semantics land.
+        if let Some(code) = self.io.pending_halt.take()
+            && self.io.halt_drain.is_none()
+        {
+            self.io.halt_drain = Some(crate::io::HaltDrain {
+                code,
+                slots_left: HALT_DRAIN_SLOT_BUDGET,
+            });
+        }
+        // Backstop: a busy-looping process must not postpone the halt
+        // forever (OTP guarantees the halt via force-kill in
+        // `init.erl::shutdown_pids`). Decrement per completed slot; on
+        // exhaustion surface the halt unconditionally.
+        if let Some(drain) = self.io.halt_drain.as_mut() {
+            drain.slots_left = drain.slots_left.saturating_sub(1);
+            if drain.slots_left == 0 {
+                let code = drain.code;
+                self.io.halt_drain = None;
+                return RunResult::HaltRequested(code);
+            }
         }
 
         // Process wakeups: re-enqueue any Waiting processes that received a message.

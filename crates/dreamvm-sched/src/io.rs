@@ -84,11 +84,37 @@ pub struct SchedulerIo {
     ///
     /// Set by the `dispatch_init` intercept (via `ProcessBifCtx::halt_request`)
     /// when a BEAM process calls one of the init shutdown functions. Drained by
-    /// `run_one` after each slot; when `Some`, `run_one` returns
-    /// `RunResult::HaltRequested(code)` immediately.
+    /// `run_one` after each slot into [`SchedulerIo::halt_drain`]; the halt
+    /// surfaces as `RunResult::HaltRequested(code)` once the run queue
+    /// empties (or the drain's slot budget expires).
     ///
     /// Convention: `>= 0` = exit code; `-1` = reboot requested.
     pub pending_halt: Option<i32>,
+
+    /// Armed halt waiting for the run queue to drain.
+    ///
+    /// OTP's `init:stop/0` is asynchronous (`init.erl`: `init ! {stop,stop}`,
+    /// returns `ok` immediately) and the actual halt sits behind init's
+    /// orderly shutdown walk -- many scheduling rounds in which every
+    /// already-runnable process gets its slots. The observable consequence:
+    /// the shell's synchronous io round-trip after `q().` always completes
+    /// (the `ok` echo and next prompt reach the tty) before the VM exits.
+    /// Surfacing the halt at the requesting slot's boundary preempted that
+    /// io, so the REPL's `q().` printed nothing.
+    ///
+    /// `slots_left` bounds the drain so a busy-looping process cannot
+    /// postpone the halt forever (OTP guarantees the halt via force-kill in
+    /// `shutdown_pids`).
+    pub halt_drain: Option<HaltDrain>,
+}
+
+/// An `init:stop`-requested halt draining toward quiescence.
+#[derive(Debug, Clone, Copy)]
+pub struct HaltDrain {
+    /// The halt code (`>= 0` = exit code; `-1` = reboot requested).
+    pub code: i32,
+    /// Remaining slot budget before the halt surfaces unconditionally.
+    pub slots_left: u32,
 }
 
 impl SchedulerIo {
@@ -102,6 +128,7 @@ impl SchedulerIo {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
+            halt_drain: None,
         }
     }
 }
