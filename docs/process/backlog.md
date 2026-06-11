@@ -514,12 +514,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   of `group_leader` lines falsely suggested the calls never ran.
   Add a `process_bif` trace site on the process-BIF dispatch path
   and (gated separately, high volume) a send-op trace target.
-- **`DREAM_LOG` has no file target.** The tracing subscriber writes
-  to stdout; under a pty harness the trace mixes with shell output
-  and throttles the VM through the pty line discipline (a traced
-  boot that takes ~20 s to a pipe did not reach the banner in 180 s
-  to a pty). Add `DREAM_LOG_FILE=<path>` routing the fmt layer to a
-  file so interactive-shell sessions can be traced.
 - **Crash-report stacktraces are shallow.** The user_drv badarg
   crash report carried `error_info` with only
   `[{gen_statem,terminate,7,[]},{proc_lib,init_p_do_apply,3,[]}]` --

@@ -9,8 +9,25 @@
 //! to the supplied default directive. `DREAM_LOG` is the DREAM-specific knob so
 //! an operator can tune VM log verbosity without disturbing an embedding
 //! application's `RUST_LOG`.
+//!
+//! `DREAM_LOG_FILE=<path>` routes the fmt layer to a file instead of stdout
+//! (the file target also disables ANSI escapes). The file is opened
+//! append-or-create -- the same stance as OTP's `logger_std_h` file handler
+//! (default modes `[raw,append,delayed_write]`, see OTP
+//! `lib/kernel/src/logger_std_h.erl`) -- so a VM restart never destroys the
+//! previous run's log. An unwritable path degrades gracefully: warn on stderr
+//! and fall back to stdout, because a bad operator-supplied path must not
+//! crash or mute the VM. Unset (or empty), output goes to stdout as before.
+//! The primary consumer is pty-hosted interactive shells, where trace output
+//! on stdout mixes with shell output and throttles the VM through the pty
+//! line discipline.
+
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 
 /// Output format for the default subscriber.
@@ -28,6 +45,9 @@ pub enum Format {
 /// - `format` selects text or JSON output.
 /// - `default_directive` is the env-filter directive used when neither
 ///   `DREAM_LOG` nor `RUST_LOG` is set (e.g. `"info"`).
+/// - `DREAM_LOG_FILE=<path>` routes output to that file (append-or-create,
+///   no ANSI); unset means stdout, and an unwritable path warns and falls
+///   back to stdout (see the module docs).
 ///
 /// Returns `true` if this call installed the subscriber, `false` if a global
 /// subscriber was already set (idempotent no-op). Never panics on the
@@ -37,13 +57,61 @@ pub fn init(format: Format, default_directive: &str) -> bool {
     let filter = build_filter(default_directive);
     let registry = tracing_subscriber::registry().with(filter);
 
+    let file = file_target_from_env();
+    // ANSI escapes are for terminals; a file target gets plain text. The
+    // stdout path keeps the fmt layer's default (ANSI on), unchanged.
+    let ansi = file.is_none();
+    let writer = match file {
+        Some(f) => BoxMakeWriter::new(f),
+        None => BoxMakeWriter::new(std::io::stdout),
+    };
+
     let result = match format {
-        Format::Text => registry.with(tracing_subscriber::fmt::layer()).try_init(),
+        Format::Text => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(ansi)
+                    .with_writer(writer),
+            )
+            .try_init(),
         Format::Json => registry
-            .with(tracing_subscriber::fmt::layer().json())
+            .with(tracing_subscriber::fmt::layer().json().with_writer(writer))
             .try_init(),
     };
     result.is_ok()
+}
+
+/// Resolve `DREAM_LOG_FILE` into an opened log-file target, if configured.
+///
+/// Unset or empty: `None` (stdout). Set but unwritable: warn on stderr and
+/// `None` (stdout fallback) -- degrade, never crash, on operator config.
+fn file_target_from_env() -> Option<Arc<File>> {
+    let path = std::env::var_os("DREAM_LOG_FILE")?;
+    if path.is_empty() {
+        return None;
+    }
+    open_log_file(Path::new(&path))
+}
+
+/// Open `path` append-or-create for the fmt layer.
+///
+/// Append (not truncate) matches OTP's `logger_std_h` default file modes
+/// (`[raw,append,delayed_write]`): a restart extends the log rather than
+/// erasing the previous run. `Arc<File>` implements `MakeWriter`; each event
+/// is written straight through (no userspace buffer to lose on a crash).
+fn open_log_file(path: &Path) -> Option<Arc<File>> {
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(f) => Some(Arc::new(f)),
+        Err(e) => {
+            // The subscriber is not installed yet, so eprintln! is the only
+            // channel that reliably reaches the operator here.
+            eprintln!(
+                "dreamvm: DREAM_LOG_FILE={} is not writable ({e}); logging to stdout instead",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// Build the env filter: `DREAM_LOG` > `RUST_LOG` > `default_directive`.
@@ -99,5 +167,59 @@ mod tests {
         // only assert it constructs without panicking; EnvFilter has no public
         // accessor for the parsed directives.
         let _ = build_filter("warn");
+    }
+
+    // `open_log_file` is tested directly with explicit paths (the crate's
+    // pattern for env-sensitive code: factor the env read out so the logic
+    // is testable without mutating process-global env). The DREAM_LOG_FILE
+    // env plumbing itself is covered end-to-end by
+    // `tests/log_file_target.rs`, which re-execs the test binary with the
+    // env set on the child `Command`.
+
+    #[test]
+    fn open_log_file_creates_a_missing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "dream-subscriber-create-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let opened = open_log_file(&path);
+        assert!(opened.is_some(), "a creatable path must open");
+        assert!(path.exists(), "the log file must be created");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_log_file_appends_to_an_existing_file() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "dream-subscriber-append-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, "previous run\n").expect("seed file");
+
+        let file = open_log_file(&path).expect("existing file must open");
+        writeln!(&*file, "this run").expect("write through the target");
+
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            contents, "previous run\nthis run\n",
+            "open must append, not truncate"
+        );
+    }
+
+    #[test]
+    fn open_log_file_degrades_to_none_on_an_unwritable_path() {
+        let path = std::env::temp_dir()
+            .join(format!("dream-subscriber-no-dir-{}", std::process::id()))
+            .join("vm.log");
+        assert!(
+            open_log_file(&path).is_none(),
+            "an unwritable path must degrade to None (stdout fallback), not error"
+        );
+        assert!(!path.exists());
     }
 }

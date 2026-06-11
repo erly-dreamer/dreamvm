@@ -393,8 +393,10 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     // 2b. Install the tracing subscriber with the resolved output format.
     //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
     //     the JSON layer. Any other value (or absent) uses the default text layer.
-    //     The `init` call is idempotent -- if a global subscriber was already
-    //     installed (e.g. in tests), it is a no-op.
+    //     `DREAM_LOG_FILE=<path>` (read inside `init`, per thin-shell
+    //     discipline) routes the layer to a file instead of stdout. The `init`
+    //     call is idempotent -- if a global subscriber was already installed
+    //     (e.g. in tests), it is a no-op.
     {
         let format = if config.logging.format.eq_ignore_ascii_case("json") {
             dreamvm_logging::Format::Json

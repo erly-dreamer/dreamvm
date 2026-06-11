@@ -89,7 +89,14 @@ The original OTP severity is preserved as a `tracing` field
   preserved `otp.level` field.
 - `tracing-subscriber` initialization: install a default subscriber (env-filter
   honoured) at VM start, overridable by the operator. Idempotent; a no-op if a
-  global subscriber is already set (library-friendly).
+  global subscriber is already set (library-friendly). `DREAM_LOG_FILE=<path>`
+  routes the fmt layer to a file (append-or-create, matching OTP
+  `logger_std_h`'s default `[raw,append,delayed_write]` modes; no ANSI);
+  unset means stdout, and an unwritable path warns on stderr and falls back
+  to stdout (degrade, never crash, on operator config). The file target
+  exists so pty-hosted interactive shells can be traced without the trace
+  mixing with shell output / throttling the VM through the pty line
+  discipline.
 - In-memory log ring buffer: bounded `VecDeque` of recent formatted events for
   CLI inspection and crashdump capture; capacity from `dreamvm-config`.
 - `gen_event` exercise: a `gen_event`-based handler path so OTP code that adds
@@ -272,7 +279,11 @@ move. See `docs/crates/dreamvm-cli.md`.
       (`level.rs::to_tracing`, captured by the bridge test).
 - [x] `tracing-subscriber` init (`subscriber::init`): text/JSON, idempotent
       (no-op if a global subscriber is set), `DREAM_LOG` > `RUST_LOG` >
-      default env filter.
+      default env filter. `DREAM_LOG_FILE=<path>` file target
+      (append-or-create, stdout fallback on an unwritable path); covered
+      end-to-end by `tests/log_file_target.rs` (re-exec child-process
+      pattern, since `init` is process-global and the workspace forbids
+      `set_var`) plus env-free `open_log_file` unit tests.
 - [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024,
       with `backend::configure` wired to the resolved `VmConfig` by both
       `dreamvm-cli` entry points (see above).
