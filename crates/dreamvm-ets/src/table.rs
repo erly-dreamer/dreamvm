@@ -1225,7 +1225,14 @@ impl Table {
             AccessMode::Protected => "protected",
             AccessMode::Private => "private",
         };
+        // `ets:info(T, name)` returns the table's name atom (the new/2 name for
+        // named tables, the most recent `rename/2` name otherwise). DREAM only
+        // stores a name for named and renamed tables today; a never-renamed
+        // unnamed table reports `undefined` (it does not retain its new/2 name).
+        // OTP source: `erl_db.c::ets_info_2` `am_name` case.
+        let name_term = self.name.clone().unwrap_or_else(|| atom_term("undefined"));
         vec![
+            ("name", name_term),
             ("size", Term(Repr::Int(nitems as i64))),
             ("type", atom_term(type_atom)),
             ("protection", atom_term(prot_atom)),

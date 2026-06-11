@@ -421,9 +421,16 @@ impl EtsRegistry {
             // A named table reports its name atom; an anonymous one reports
             // its numeric tid (mirrors OTP `ets:all/0` -> table identifier
             // which is the atom for named tables, the integer otherwise).
+            //
+            // Gate on `named_table`, NOT on `name.is_some()`: an unnamed table
+            // also carries a metadata `name` (its `ets:info(T, name)` value,
+            // and `rename/2` rewrites it), but it must still surface as its tid
+            // here. OTP `ets:all/0` lists the atom only for genuinely named
+            // tables; a renamed unnamed table stays a tid. Verified live on
+            // OTP 29.0.1.
             match &t.name {
-                Some(name_term) => out.push(name_term.clone()),
-                None => out.push(id.to_term()),
+                Some(name_term) if t.options.named_table => out.push(name_term.clone()),
+                _ => out.push(id.to_term()),
             }
         }
         out
@@ -1204,9 +1211,14 @@ impl EtsRegistry {
             }
         }
 
+        // "Named" for index purposes means the table was created with
+        // `named_table` -- NOT merely that it carries a `name` term. An
+        // unnamed table that has already been renamed once also has
+        // `name.is_some()`, but it must keep taking the unnamed branch so a
+        // second rename does not register it in the named index.
         let (is_named, old_name_str) = {
             let t = arc.read().unwrap();
-            let named = t.name.is_some();
+            let named = t.options.named_table;
             let old = t.name.as_ref().and_then(atom_name_str);
             (named, old)
         };
@@ -3465,6 +3477,71 @@ mod tests {
             .get_by_name("new_name")
             .expect("new name must be indexed");
         assert_eq!(arc.read().unwrap().id, id.0);
+    }
+
+    /// `rename/2` on an UNNAMED table updates the metadata name but must not
+    /// register it as a named table: the return value is the tid, `ets:all/0`
+    /// still lists the tid (never the synthetic atom), and `ets:info(T, name)`
+    /// reflects the new name.
+    ///
+    /// Live OTP 29.0.1: `ets:rename(Tid, newname)` returns the original tid;
+    /// `lists:member(newname, ets:all())` is `false`; `ets:info(T, name)`
+    /// returns `newname`.
+    #[test]
+    fn rename_unnamed_table_does_not_leak_into_all() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        // Unnamed table (default_opts has named_table = false).
+        let id = reg
+            .new_table(atom("orig"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.rename(&tid, &owner, atom("newname")).unwrap();
+        // Return value is the tid, not the new atom.
+        assert_eq!(result, tid, "rename of unnamed table must return the tid");
+        // ets:all/0 must list the tid, never the synthetic atom.
+        let all = reg.all_table_terms();
+        assert!(
+            all.contains(&tid),
+            "ets:all/0 must list the unnamed table's tid"
+        );
+        assert!(
+            !all.iter()
+                .any(|t| matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "newname")),
+            "ets:all/0 must NOT surface the renamed atom for an unnamed table"
+        );
+        // The new name must not be resolvable by name (not registered).
+        assert!(
+            reg.get_by_name("newname").is_none(),
+            "renamed unnamed table must not be registered in the named index"
+        );
+        // ets:info(T, name) reflects the new name metadata.
+        let name_info = reg.info_item(&tid, &owner, "name").unwrap();
+        assert!(
+            matches!(&name_info.0, Repr::Atom(a) if a.atom().as_str() == "newname"),
+            "ets:info(T, name) must reflect the renamed metadata, got {name_info:?}"
+        );
+    }
+
+    /// Renaming an unnamed table twice must keep it unnamed: after the first
+    /// rename the table carries a `name` term, but it must not become a named
+    /// table, so the second rename still returns the tid and does not register
+    /// the name in the index.
+    #[test]
+    fn rename_unnamed_table_twice_stays_unnamed() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("orig"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.rename(&tid, &owner, atom("first")).unwrap();
+        let second = reg.rename(&tid, &owner, atom("second")).unwrap();
+        assert_eq!(second, tid, "second rename must still return the tid");
+        assert!(
+            reg.get_by_name("first").is_none() && reg.get_by_name("second").is_none(),
+            "neither rename target may enter the named index"
+        );
     }
 
     /// `rename/2` rejects a non-atom new name with badarg.
