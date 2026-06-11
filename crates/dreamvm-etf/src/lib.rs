@@ -25,9 +25,9 @@
 //!
 //! # Layer
 //!
-//! Layer 5 (see `crates/xtask/src/main.rs::layer_map`). Deps: `erly-etf`,
-//! `dreamvm-term` (4), `dreamvm-error` (5, same-layer DAG), `dreamvm-atom-table`
-//! (5, same-layer DAG). The same-layer deps are acyclic: nothing at layer 5
+//! Layer 5 (see `crates/xtask/src/main.rs::layer_map`). Deps: `erly-etf` (2),
+//! `erly-symbols` (identity types), `dreamvm-term` (4), `dreamvm-atom-table`
+//! (5, same-layer DAG). The same-layer dep is acyclic: nothing at layer 5
 //! depends back on `dreamvm-etf`.
 
 mod codec;
