@@ -55,6 +55,22 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
     })
 }
 
+/// Wrap a float arithmetic result, raising `badarith` if it is non-finite.
+///
+/// OTP runs `ERTS_FP_ERROR` after every float `+`/`-`/`*` in `erts_mixed_*`
+/// (`erl_arith.c` `do_float` label, e.g. line 442) and jumps to `badarith`
+/// when the IEEE result is `inf`/`-inf`/`NaN`. DREAM matches: a non-finite
+/// product never becomes an observable float term -- the operation exits with
+/// `error:badarith` instead, so `term_to_binary` and friends never see one.
+#[inline]
+fn finite_float(v: f64) -> Result<Term, Exception> {
+    if v.is_finite() {
+        Ok(Term::from(v))
+    } else {
+        Err(Exception::badarith_no_interner())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erlang:+/2
 // ---------------------------------------------------------------------------
@@ -94,19 +110,19 @@ pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
             let result = NumBigInt::from(*x) + NumBigInt::from(*y);
             Ok(Term::bigint_or_int(result))
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa + fb)),
+        (Repr::Float(fa), Repr::Float(fb)) => finite_float(fa + fb),
         (Repr::Float(fa), _) => {
             // Float + Int/BigInt: convert integer side to f64.
             // OTP: erts_mixed_plus do_float path (line ~420).
             if let Some(bi) = as_bigint(&b) {
-                Ok(Term::from(fa + int_to_f64(&bi)))
+                finite_float(fa + int_to_f64(&bi))
             } else {
                 Err(Exception::badarith_no_interner())
             }
         }
         (_, Repr::Float(fb)) => {
             if let Some(ai) = as_bigint(&a) {
-                Ok(Term::from(int_to_f64(&ai) + fb))
+                finite_float(int_to_f64(&ai) + fb)
             } else {
                 Err(Exception::badarith_no_interner())
             }
@@ -171,17 +187,17 @@ pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
             let result = NumBigInt::from(*x) - NumBigInt::from(*y);
             Ok(Term::bigint_or_int(result))
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa - fb)),
+        (Repr::Float(fa), Repr::Float(fb)) => finite_float(fa - fb),
         (Repr::Float(fa), _) => {
             if let Some(bi) = as_bigint(&b) {
-                Ok(Term::from(fa - int_to_f64(&bi)))
+                finite_float(fa - int_to_f64(&bi))
             } else {
                 Err(Exception::badarith_no_interner())
             }
         }
         (_, Repr::Float(fb)) => {
             if let Some(ai) = as_bigint(&a) {
-                Ok(Term::from(int_to_f64(&ai) - fb))
+                finite_float(int_to_f64(&ai) - fb)
             } else {
                 Err(Exception::badarith_no_interner())
             }
@@ -213,17 +229,17 @@ pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
             let result = NumBigInt::from(*x) * NumBigInt::from(*y);
             Ok(Term::bigint_or_int(result))
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa * fb)),
+        (Repr::Float(fa), Repr::Float(fb)) => finite_float(fa * fb),
         (Repr::Float(fa), _) => {
             if let Some(bi) = as_bigint(&b) {
-                Ok(Term::from(fa * int_to_f64(&bi)))
+                finite_float(fa * int_to_f64(&bi))
             } else {
                 Err(Exception::badarith_no_interner())
             }
         }
         (_, Repr::Float(fb)) => {
             if let Some(ai) = as_bigint(&a) {
-                Ok(Term::from(int_to_f64(&ai) * fb))
+                finite_float(int_to_f64(&ai) * fb)
             } else {
                 Err(Exception::badarith_no_interner())
             }

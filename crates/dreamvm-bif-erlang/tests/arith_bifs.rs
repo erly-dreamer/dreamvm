@@ -124,6 +124,17 @@ fn add_cost_is_2() {
     assert_eq!(find_bif("+", 2).cost, 2);
 }
 
+#[test]
+fn add_float_overflow_raises_badarith() {
+    // OTP: erl_arith.c do_float runs ERTS_FP_ERROR after every float add and
+    // jumps to badarith when the result is non-finite. `1.0e308 + 1.0e308`
+    // overflows to +inf, which OTP rejects with error:badarith. DREAM must
+    // not surface a raw IEEE infinity.
+    let err = call("+", 2, &[float(1.0e308), float(1.0e308)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, badarith_term());
+}
+
 // ---------------------------------------------------------------------------
 // erlang:-/2
 // ---------------------------------------------------------------------------
@@ -161,6 +172,14 @@ fn sub_overflow_promotes_to_bigint() {
 #[test]
 fn sub_cost_is_2() {
     assert_eq!(find_bif("-", 2).cost, 2);
+}
+
+#[test]
+fn sub_float_overflow_raises_badarith() {
+    // OTP: `-1.0e308 - 1.0e308` overflows to -inf and exits with badarith.
+    let err = call("-", 2, &[float(-1.0e308), float(1.0e308)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, badarith_term());
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +225,26 @@ fn mul_overflow_promotes_to_bigint() {
 #[test]
 fn mul_cost_is_2() {
     assert_eq!(find_bif("*", 2).cost, 2);
+}
+
+#[test]
+fn mul_float_overflow_raises_badarith() {
+    // OTP: `1.0e308 * 1.0e308` overflows to +inf and exits with badarith.
+    let err = call("*", 2, &[float(1.0e308), float(1.0e308)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, badarith_term());
+}
+
+#[test]
+fn mixed_float_int_overflow_raises_badarith() {
+    // The mixed Float (*) BigInt path must also reject a non-finite product.
+    // A huge BigInt multiplied by a large float overflows to +inf in OTP and
+    // exits with badarith.
+    use num_bigint::BigInt as NumBigInt;
+    let huge = Term::bigint(NumBigInt::from(10u32).pow(400));
+    let err = call("*", 2, &[float(1.0e308), huge]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, badarith_term());
 }
 
 // ---------------------------------------------------------------------------
