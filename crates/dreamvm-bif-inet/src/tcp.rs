@@ -1582,6 +1582,23 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
     };
 
+    // OTP's owner gate: `{connected, Pid} when Pid =/= self() -> {error,
+    // not_owner}` -- only the current controlling process may transfer the
+    // socket. The caller pid is available on a scheduler slot via
+    // `owning_pid_attribution()`. If either the current owner or the caller is
+    // unknown (off-slot unit tests; a socket whose owner was never recorded),
+    // skip the gate -- there is nothing to compare against, matching the
+    // lenient stance used elsewhere when the caller pid is absent.
+    //
+    // OTP: lib/kernel/src/inet.erl:4584-4596 (`tcp_controlling_process/2`).
+    if let (Some(current_owner), Some(caller)) = (
+        socket_res.with_value(|ss| ss.owner()).unwrap_or(None),
+        async_bif::owning_pid_attribution(),
+    ) && current_owner != caller
+    {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_not_owner())));
+    }
+
     // Record the new controlling process on the resource, and -- if active-mode
     // delivery is already armed -- re-target the registry so future
     // `{tcp, Socket, _}` messages go to the new owner. `with_value` returns
@@ -3159,6 +3176,104 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&recorded2, expected2, "re-target must overwrite the owner");
+    }
+
+    /// Write a controlling pid onto a socket resource term (test helper:
+    /// simulates a socket that already has a recorded owner).
+    fn set_owner_of(socket_term: &Term, pid: dreamvm_term::Pid) {
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected a socket resource term"),
+        };
+        let res = lookup_socket(&rref).expect("socket must be registered");
+        res.with_value(|ss| ss.set_owner(pid))
+            .expect("resource open");
+    }
+
+    /// OTP's `tcp_controlling_process/2` rejects a transfer attempted by a
+    /// process that is not the current owner: `{connected, Pid} when Pid =/=
+    /// self() -> {error, not_owner}`. The caller pid is available on a
+    /// scheduler slot via `async_bif::owning_pid_attribution()`, so DREAM can
+    /// enforce the owner gate.
+    ///
+    /// OTP: lib/kernel/src/inet.erl:4584-4596 (`tcp_controlling_process/2`).
+    #[test]
+    fn controlling_process_by_non_owner_returns_not_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+        let _client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(listener_rref_t).expect("accept must succeed"));
+
+        // The socket's current owner is pid A.
+        let owner_a = pid_term(4001);
+        set_owner_of(&server, pid_of(&owner_a));
+
+        // A different process (pid B) attempts the transfer while it is the
+        // active caller -> {error, not_owner}.
+        let caller_b = pid_term(4002);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&caller_b));
+        let result = bif_controlling_process_2_inner(server.clone(), pid_term(4003));
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        let term = result.expect("controlling_process must not raise");
+        match &term.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(r)) => {
+                    assert_eq!(e.atom().as_str(), "error");
+                    assert_eq!(r.atom().as_str(), "not_owner");
+                }
+                _ => panic!("expected {{error, not_owner}}, got {term:?}"),
+            },
+            _ => panic!("expected {{error, not_owner}}, got {term:?}"),
+        }
+
+        // The owner must be unchanged after a rejected transfer.
+        let recorded = owner_of(&server).expect("owner still recorded");
+        assert_eq!(
+            recorded,
+            pid_of(&owner_a),
+            "rejected transfer must not retarget"
+        );
+    }
+
+    /// The owner itself transferring is allowed: caller == current owner.
+    #[test]
+    fn controlling_process_by_owner_succeeds() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+        let _client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(listener_rref_t).expect("accept must succeed"));
+
+        let owner = pid_term(4101);
+        set_owner_of(&server, pid_of(&owner));
+
+        // The current owner hands the socket to a new process.
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&owner));
+        let new_owner = pid_term(4102);
+        let result = bif_controlling_process_2_inner(server.clone(), new_owner.clone());
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        assert!(
+            is_ok_atom(&result.expect("must not raise")),
+            "owner-initiated transfer must return ok"
+        );
+        assert_eq!(
+            owner_of(&server).expect("owner recorded"),
+            pid_of(&new_owner),
+            "transfer must retarget to the new owner"
+        );
     }
 
     #[test]

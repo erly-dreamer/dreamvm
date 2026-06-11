@@ -123,17 +123,22 @@ caller-supplied hostname as a `string()` (char list), matching OTP's
   from `close_owned_ports` in `dreamvm-sched/src/lib.rs` alongside the TCP
   counterpart. A process that exits without calling `gen_udp:close/1` now
   releases its UDP sockets on exit.
-- **`inet:controlling_process/2` -- caller-pid check + mailbox flush
-  (partial)**: ownership transfer (`SocketState::set_owner`) and active-mode
-  re-target (`socket_delivery::set_owner`) are done. Missing: (1) OTP's
-  `{error, not_owner}` when the caller is not the current owner -- requires
-  the caller pid, which the BIF dispatch surface (`fn(&[Term]) -> ...`) does
-  not thread down at layer 6; (2) `tcp_sync_input` flush of already-queued
-  `{tcp, S, ...}` messages from the old owner's mailbox -- requires
-  cross-process mailbox access above this crate's layer. Both gaps block on
-  a cross-cutting `BifFn` extension. The acceptance path (`accept` ->
-  `controlling_process/2` before `setopts({active, once})`) works correctly
-  with the current partial implementation.
+- **`gen_tcp` / `gen_udp:controlling_process/2` -- owner gate (CLOSED) +
+  mailbox flush (deferred)**: ownership transfer (`SocketState::set_owner`)
+  and active-mode re-target (`socket_delivery::set_owner`) are done, and the
+  OTP owner gate is now enforced: a transfer attempted by a process that is
+  not the current owner returns `{error, not_owner}`
+  (`inet.erl:4584,4623`). The caller pid is read from
+  `async_bif::owning_pid_attribution()` on the scheduler slot; when either the
+  current owner or the caller pid is unknown (off-slot unit tests, a socket
+  whose owner was never recorded) the gate is skipped, matching the lenient
+  caller-pid-absent stance used elsewhere. Still deferred: the
+  `tcp_sync_input` / `udp_sync_input` flush of already-queued
+  `{tcp,S,...}` / `{udp,...}` messages from the old owner's mailbox to the new
+  owner -- that needs cross-process mailbox access, which lives in the
+  scheduler above this crate's layer (a cross-crate item, not fixable in
+  `dreamvm-bif-inet` alone). The acceptance path (`accept` ->
+  `controlling_process/2` before `setopts({active, once})`) works correctly.
 
 ### `prim_inet:open/{3,4}` -- permanent stub rationale
 
@@ -293,20 +298,18 @@ These were the v0.4 limitations the A6 follow-up chunk resolved.
   `connect_resolves_localhost_hostname` and
   `connect_unresolvable_hostname_returns_nxdomain`.
 
-- **`gen_tcp:controlling_process/2` (partial -- owner-pid re-target done).**
-  The BIF now records the new controlling process pid on the socket resource
-  (`SocketState::set_owner`) and validates `(socket, pid)` / unknown-handle
-  (`{error, einval}`) per OTP `inet.erl:4584` (`tcp_controlling_process/2`).
-  The two halves that need the scheduler/process-model integration above this
-  crate's layer are *not* in A6: the OTP owner-check (`{error, not_owner}`)
-  needs the caller pid (the `fn(&[Term]) -> ...` BIF surface does not thread it
-  down at L6), and the flush of already-queued `{tcp, Socket, _}` messages from
-  the old owner's mailbox plus the active-mode `{tcp, Socket, Data}` delivery
-  loop need cross-process mailbox access. Recording the owner pid is the
-  durable, layer-correct half: the socket carries its controlling pid for the
-  delivery loop to read once it is wired. Covered by
-  `controlling_process_records_new_owner` and the bad-arg / unknown-socket
-  tests.
+- **`gen_tcp:controlling_process/2` (owner re-target + owner gate done).**
+  The BIF records the new controlling process pid on the socket resource
+  (`SocketState::set_owner`), validates `(socket, pid)` / unknown-handle
+  (`{error, einval}`), and enforces the OTP owner gate
+  (`{error, not_owner}` when the caller is not the current owner) using the
+  caller pid from `async_bif::owning_pid_attribution()`, per OTP
+  `inet.erl:4584` (`tcp_controlling_process/2`). Covered by
+  `controlling_process_records_new_owner`,
+  `controlling_process_by_non_owner_returns_not_owner`,
+  `controlling_process_by_owner_succeeds`, and the bad-arg / unknown-socket
+  tests. The remaining `tcp_sync_input` mailbox flush is a cross-crate
+  scheduler item (see below).
 
 ## v0.5 -- active-mode socket-message delivery (A7, done)
 
@@ -332,18 +335,19 @@ Arming requires a recorded owner. The owner is set by `controlling_process/2`
 (the accept -> handler handoff Bandit / Thousand Island performs before
 `setopts({active, once})`), which the acceptance path uses.
 
-### Still deferred (caller-pid threading)
+### Still deferred (cross-crate scheduler integration)
 
-- **`controlling_process/2` owner-check + `tcp_sync_input` flush.** The OTP
-  owner-check (`{error, not_owner}` when the caller is not the current owner)
-  and the flush of already-queued `{tcp, Socket, _}` messages from the old
-  owner's mailbox to the new owner both need the *caller* pid. The merged BIF
-  dispatch surface is `fn(&[Term]) -> Result<Term, Exception>` (the cast applied
-  in `dreamvm::build_bif_table`), which threads no caller pid down to the
-  inet/ssl bodies. Threading a caller pid would change that shared `BifFn` type
-  across every BIF crate -- out of scope for one chunk. Recording the owner via
-  `controlling_process/2` plus arming active mode covers the acceptance path;
-  the owner-check/flush is additive hardening once the caller pid is wired.
+- **`controlling_process/2` `tcp_sync_input` flush.** The OTP owner gate
+  (`{error, not_owner}`) is now enforced -- the caller pid is available on the
+  scheduler slot via `async_bif::owning_pid_attribution()`, so no `BifFn`
+  signature change was needed. What remains deferred is the flush of
+  already-queued `{tcp, Socket, _}` / `{udp, ...}` messages from the old
+  owner's mailbox to the new owner (`inet:tcp_sync_input/3` /
+  `udp_sync_input/2`): that needs cross-process mailbox access, which lives in
+  the scheduler (`dreamvm-sched`) above this crate's layer. It cannot be fixed
+  in `dreamvm-bif-inet` alone and is a cross-crate item for the scheduler.
+  Recording the owner + the owner gate + arming active mode covers the
+  acceptance path; the flush is additive hardening.
 
 - **Active mode armed with no recorded owner.** If `setopts({active, _})` is
   issued before any `controlling_process/2` (a process that accepts and goes

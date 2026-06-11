@@ -1028,9 +1028,12 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
 
 /// `gen_udp:controlling_process(Socket, NewOwner) -> ok | {error, Reason}`
 ///
-/// Transfer the controlling process of a UDP socket to `NewOwner`.
+/// Transfer the controlling process of a UDP socket to `NewOwner`. OTP's
+/// `udp_controlling_process/2` rejects a transfer by a non-owner with
+/// `{error, not_owner}`, mirroring the TCP path.
 ///
-/// OTP: `lib/kernel/src/gen_udp.erl:controlling_process/2`
+/// OTP: `lib/kernel/src/gen_udp.erl:controlling_process/2` ->
+/// `lib/kernel/src/inet.erl:4623` (`udp_controlling_process/2`)
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
@@ -1041,6 +1044,17 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
     let Some(res) = lookup_udp(&rref) else {
         return Ok(error_tuple(Term::atom(atom_einval())));
     };
+
+    // Owner gate: only the current controlling process may transfer the
+    // socket. Skipped when either the current owner or the caller pid is
+    // unknown (see the TCP counterpart for the rationale).
+    if let (Some(current_owner), Some(caller)) = (
+        res.with_value(|us| us.owner()).unwrap_or(None),
+        async_bif::owning_pid_attribution(),
+    ) && current_owner != caller
+    {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_not_owner())));
+    }
 
     let delivery_id = match res.with_value(|us| {
         us.set_owner(new_owner.clone());
@@ -1846,6 +1860,55 @@ mod tests {
         let result = bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
             .expect("must not raise");
         assert!(is_ok(&result), "{result:?}");
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    fn pid_at(n: u32) -> Pid {
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    }
+
+    /// OTP's `udp_controlling_process/2` rejects a transfer by a process that
+    /// is not the current owner with `{error, not_owner}`, mirroring the TCP
+    /// path.
+    ///
+    /// OTP: lib/kernel/src/inet.erl:4623-4640 (`udp_controlling_process/2`).
+    #[test]
+    fn udp_controlling_process_by_non_owner_returns_not_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let socket_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+
+        // Record pid A as the current owner.
+        let owner_a = pid_at(5001);
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!(),
+        };
+        lookup_udp(&rref)
+            .unwrap()
+            .with_value(|us| us.set_owner(owner_a.clone()))
+            .unwrap();
+
+        // pid B (a non-owner) attempts the transfer -> {error, not_owner}.
+        async_bif::set_current_pid(pid_at(5002));
+        let result =
+            bif_udp_controlling_process_2_inner(socket_term.clone(), Term(Repr::Pid(pid_at(5003))));
+        async_bif::clear_current_pid();
+
+        let term = result.expect("must not raise");
+        match &term.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(r)) => {
+                    assert_eq!(e.atom().as_str(), "error");
+                    assert_eq!(r.atom().as_str(), "not_owner");
+                }
+                _ => panic!("expected {{error, not_owner}}: {term:?}"),
+            },
+            _ => panic!("expected {{error, not_owner}}: {term:?}"),
+        }
 
         let _ = bif_udp_close_1_inner(socket_term);
     }
