@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags); v0.6 audit pass (scope-doc resync to live code; SpawnDefaults-mutating tests serialised via a test-local mutex to kill a parallel-run race; oracle DOWN/demonitor-flush entries rewired through the live ProcessTable::exit_process signal-queue path)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -37,12 +37,14 @@ redefine it.
 - **parent** (`Option<erly_symbols::Pid>`): spawner's pid; `None` for the root.
 - **heap** (`dreamvm_gc::ProcessHeap`): generational copying GC heap.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
-- **links** (`HashSet<erly_symbols::Pid>`): bidirectional link set (local PIDs only at v0.2).
+- **links** (`BTreeSet<ErlPid>`): bidirectional link set, ascending pid
+  order to match C BEAM's `erts_link_tree` (AA-tree) iteration order. Local
+  PIDs at v0.2; remote-pid links land with the dist work.
 - **monitors_out** (`HashMap<ErlRef, ErlPid>`): monitors this process placed on others. Keyed by the ref issued at `monitor` time; lookup is by ref. Holds both local-pid and remote-pid targets (dist monitor/2 adds remote refs). **Cleanup contract (two-half invariant):** on watcher exit, local-pid refs are cleaned up by `ProcessTable::exit_process`; remote-pid refs are cleaned up by `DreamNode::exit_local_process`. The two halves are SEPARATE by design -- do NOT merge them. A `table.get_mut(remote_pid)` silently returns `None` (the remote process is not in the local table); this is correct, not a bug. See `docs/crates/dreamvm-node.md` for the `DreamNode::exit_local_process` hook.
 - **monitors_in** (`HashMap<ErlRef, ErlPid>`): monitors others placed on this process. Keyed by monitor ref; supports multiple monitors from the same observer (each with a distinct ref).
 - **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`,
   `trace_flags: u32`, `tracer: Option<ErlPid>` (Chain B trace substrate).
-- **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | Hibernated | Exiting(reason) | Exited`. `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
+- **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | ApplyFunWaiting | Hibernated | Suspended | Exiting(reason) | Exited`. `ApplyFunWaiting` parks a process that is waiting to apply a fun (e.g. across an async-BIF boundary). `Suspended` is the `erlang:suspend_process/1` park: removed from the run queue, unresponsive to messages/signals, woken only by `resume_process/1`; OTP tracks nested per-suspender counts while DREAM stores a single level (the nesting/ownership gap is a cross-crate item -- the BIF surface lives in `dreamvm-bif-erlang`). `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
 - **pending_trap** (`Option<TrapFuture>`): the per-process async-BIF completion
   slot for the trap-state-on-process refactor (#4 chunk 2). When a blocking I/O
   BIF traps, the future is installed here rather than in the global
@@ -239,10 +241,17 @@ Exit signal semantics cited from OTP source:
 - Exit signal propagation along links is BEAM-faithful (trap_exit
   flag honoured, kill bypasses trap_exit). Status: complete.
 - `DOWN` message delivery on monitored process exit. Status: complete.
-- `process_flag/2` for `trap_exit` and `min_heap_size` implemented;
-  `priority` accepted without effect. Status: complete.
-- Constructed-input unit tests: 51 + 7 signal_queue tests covering all above.
-  Status: 58/58 passing. (7 new tests added at E2)
+- `process_flag/2` for `trap_exit`, `min_heap_size`, and `priority`
+  implemented; `priority` is live (the scheduler reads
+  `ProcessFlags.priority` at every reenqueue). `error_handler`,
+  `max_heap_size`, `fullsweep_after`, `min_bin_vheap_size`,
+  `message_queue_data`, `async_dist`, `sensitive`, and `save_calls` also
+  land per the Scope section. Status: complete.
+- Constructed-input unit tests across `pid_gen`, `process`, `signals`,
+  `signal_queue`, and `table`, plus the `tests/oracle.rs` oracle suite.
+  Status: passing. (Count grew well past the original v0.2 snapshot; run
+  `cargo test -p dreamvm-process` for the live total rather than pinning a
+  number here that drifts every batch.)
 - Signal queue (E2): `Signal` enum, `SignalQueue`, `push_signal`,
   `next_signal`, `has_pending_signals`. Status: complete.
 - [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
@@ -251,26 +260,36 @@ Exit signal semantics cited from OTP source:
 
 - Spawn: under 5 microseconds per process (heap alloc + PID
   assignment + mailbox init + scheduler enqueue).
-- Spawn throughput baseline: criterion harness (C4 chunk).
+- Spawn throughput is exercised end-to-end (spawn + send + receive) by the
+  top-level `dreamvm/benches/ring.rs` Criterion harness; this crate ships no
+  separate per-crate spawn micro-bench, since the sans-io `Process::new` path
+  has no forcing consumer beyond what the ring bench already covers.
 - Exit / signal delivery: O(|links| + |monitors|) per process;
   acceptable for BEAM-scale link fan-out.
 
 ## Test strategy
 
-- **Constructed-input tests**: all 51 tests in `src/`.
+- **Constructed-input tests** in `src/`:
   - `pid_gen`: PID uniqueness and monotonicity.
-  - `process`: fresh-process field invariants.
+  - `process`: fresh-process field invariants; `SpawnDefaults`
+    inheritance. The `SpawnDefaults`-mutating tests share a test-local
+    `Mutex` (`spawn_defaults_guard`) because `Process::new` reads the
+    process-global `SPAWN_DEFAULTS`; without serialisation a sibling write
+    races the read under the parallel `--workspace` run.
   - `signals`: link/unlink, monitor/demonitor, exit delivery
-    (all four routing cases + kill), process_flag, hibernate.
+    (all routing cases + kill), process_flag, hibernate.
+  - `signal_queue`: typed-signal push/pop/drain ordering.
   - `table`: spawn, spawn_link, send, link, unlink, monitor,
     demonitor, exit propagation (normal/abnormal/monitor-DOWN),
     hibernate.
-- **Real fixtures**: a `ring.beam` fixture (C1 chunk) exercises
-  spawn + send + receive end-to-end; a link-failure `.beam` fixture
-  for exit propagation.
-- **Differential tests against C BEAM**: C3 chunk. EXIT and DOWN
-  signal semantics verified against OTP on the link / monitor
-  fixtures.
+- **Executable oracle**: `tests/oracle.rs` drives the curated
+  `tests/oracles/process_oracle.toml` against the `mise.toml`-pinned OTP
+  (29.0.1), asserting the provenance version at load. Process-lifecycle
+  bytecode behaviour (spawn + send + receive end-to-end, link-failure exit
+  propagation) is covered by the cross-crate `.beam` fixtures in the
+  interp/sched suites and the top-level `dreamvm/benches/ring.rs`; this
+  crate carries no `.beam` fixtures of its own (it is sans-io and has no
+  bytecode-execution path).
 
 ## Runtime stance
 
@@ -291,8 +310,16 @@ crates.
   `normal`, `killed`).
 - `dreamvm-error` (workspace dep). `Exception` type; used by B3's
   runtime hooks (not directly consumed in this crate yet).
+- `dreamvm-timer` (workspace dep). `TimerWheel` embedded in `ProcessTable`
+  for `receive ... after` deadline tracking.
+- `dreamvm-bif-traits` (workspace dep). `ExportLookup` -- the
+  per-`Scheduler` export-registry hook that `erlang:function_exported/3`
+  queries through `&mut ProcessTable`.
 - `erly-symbols` (workspace dep). `erly_symbols::Pid`, `erly_symbols::Ref`
   as canonical identity types per ADR 0004.
+- `tracing` (workspace dep). Send / exit instrumentation in `ProcessTable`.
+- Dev-only: `serde` + `toml` deserialise `tests/oracles/process_oracle.toml`
+  in the `tests/oracle.rs` oracle harness.
 
 ## BEAM-compat deviations
 
