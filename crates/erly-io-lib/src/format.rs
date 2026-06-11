@@ -756,6 +756,18 @@ fn flatten_chardata_at_depth(
         Term::Integer(v) if *v >= 0 => char::from_u32(*v as u32)
             .map(|ch| out.push(ch))
             .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
+        // OTP's cdata_to_chars accepts any integer codepoint via is_integer/1
+        // with no upper bound, so a bignum-encoded codepoint is valid. The erly
+        // decoder never normalises a SMALL_BIG/LARGE_BIG term down to an
+        // Integer, so a non-canonical bignum encoding of a small codepoint
+        // arrives here as a BigInt. Accept it on the same terms as the Integer
+        // arm: non-negative and a valid Unicode scalar.
+        Term::BigInt(_) => bigint_to_i64(term)
+            .filter(|v| *v >= 0)
+            .and_then(|v| u32::try_from(v).ok())
+            .and_then(char::from_u32)
+            .map(|ch| out.push(ch))
+            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
         Term::Binary(bytes) => {
             out.push_str(&decode_string_binary(bytes, unicode));
             Ok(())

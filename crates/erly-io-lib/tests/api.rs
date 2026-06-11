@@ -322,3 +322,43 @@ fn chardata_depth_exceeded() {
         "deeply nested chardata should be ChardataDepthExceeded"
     );
 }
+
+/// Build a non-negative `Term::BigInt` from a value. The erly ETF decoder
+/// never normalises a SMALL_BIG/LARGE_BIG term down to `Term::Integer`, so a
+/// codepoint that was bignum-encoded on the wire arrives as a `BigInt` even
+/// when its magnitude would fit a small int.
+fn bigint(mut v: u64) -> Term {
+    let mut digits = Vec::new();
+    if v == 0 {
+        digits.push(0);
+    }
+    while v > 0 {
+        digits.push((v & 0xFF) as u8);
+        v >>= 8;
+    }
+    Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits,
+    })
+}
+
+#[test]
+fn chardata_accepts_bigint_codepoint() {
+    // OTP's cdata_to_chars accepts any integer codepoint (is_integer/1, no
+    // upper bound). A codepoint encoded as a bignum on the wire decodes to a
+    // Term::BigInt; erly must accept it like the small-int arm, not reject it.
+    // 1024 (U+0400, Cyrillic capital Ie) bignum-encoded.
+    let cp = list(vec![bigint(1024)]);
+    assert_eq!(format("~ts", &[cp]).unwrap(), "\u{0400}");
+
+    // A bignum that is not a valid Unicode scalar (a surrogate) is rejected,
+    // matching the small-int arm's char::from_u32 guard.
+    let surrogate = list(vec![bigint(0xD800)]);
+    assert!(
+        matches!(
+            format("~ts", &[surrogate]),
+            Err(erly_io_lib::IoLibError::WrongArgumentType { .. })
+        ),
+        "a bignum surrogate codepoint should be WrongArgumentType"
+    );
+}
