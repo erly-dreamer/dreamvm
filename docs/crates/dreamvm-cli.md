@@ -136,6 +136,24 @@ surface is still future work.
     `-user dreamvm_user_io` injection so OTP's `user_sup` brings up the real
     `user_drv` / `prim_tty` stack, and set the `interactive_shell` init_arg.
     The `erl` subcommand is the discoverable alias that forces this on.
+
+    **Shell-mode output discipline (v0.6).** OTP's `erl` prints exactly one
+    banner, a blank line, the `Eshell V...` line, and the prompt. Shell mode
+    matches that: the daemon's operator-facing progress lines (`dreamvm
+    daemon: ...` banners, code-path counts, app-start progress, the
+    non-distributed note, halt/shutdown notices) are demoted to
+    `tracing::info!` (recoverable via `DREAM_LOG=info`) by the
+    `daemon_note!` / `daemon_enote!` macros in `daemon_cmd.rs`, gated on a
+    process-wide shell-mode flag. The one kept DREAM-identifying banner is
+    the shell slogan -- `erlang:system_info(system_version)`, "DREAM x.y.z
+    -- BEAM-compatible VM (OTP-x.y.z compatible)", printed by OTP's
+    `user_drv:init_shell/2` exactly as real `erl` prints its `Erlang/OTP
+    ...` line. Genuine error and warning paths (no OTP install found,
+    handshake failures, sync_nodes timeout, panics) stay loud on stderr in
+    both modes. Non-shell daemon mode keeps every line verbatim --
+    operators and the integration tests scrape them. Pinned by
+    `dream_erl_shell_boot_is_free_of_daemon_chatter` in
+    `tests/dream_erl_smoke.rs`.
   - `--crashdump-format <text|cbor|both>` -- selects how SIGUSR1 / fault-path
     crashdumps are written (resolves into `config.crashdump.format`; consumed
     by `write_crashdump_now`). The `crashdump` subcommand reads a CBOR dump and

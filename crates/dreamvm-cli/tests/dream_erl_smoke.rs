@@ -238,10 +238,20 @@ fn dream_erl_evaluates_one_plus_one() {
     );
 }
 
-/// Companion probe (always runs): boot `dream erl` for a few seconds and
-/// assert the DREAM banner reaches stdout. Catches a regression where the
-/// boot never gets as far as the daemon banner write, before the user_drv
-/// path even matters.
+/// Companion probe (always runs): boot `dream erl` and assert a
+/// DREAM-identifying line reaches the output. Shell mode demotes the CLI's
+/// daemon banners to tracing, so the line this catches is one of:
+///
+/// - the kept shell banner: the slogan `erlang:system_info(system_version)`
+///   ("DREAM x.y.z -- BEAM-compatible VM (OTP-x.y.z compatible)") printed by
+///   OTP's `user_drv:init_shell/2` -- the same machinery real `erl` uses for
+///   its `Erlang/OTP ...` banner; or
+/// - in an environment with no OTP install to discover, the loud
+///   "dreamvm daemon: interactive shell: no OTP installation found" failure
+///   note (error paths stay on stderr in both modes).
+///
+/// Either way a `dream erl` boot identifies itself; a regression where the
+/// boot dies silently before both points is caught here.
 #[test]
 fn dream_erl_prints_dream_banner_on_boot() {
     let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
@@ -251,7 +261,10 @@ fn dream_erl_prints_dream_banner_on_boot() {
     let (mut child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The banner now arrives at user_drv time (after OTP discovery + kernel
+    // boot), not at daemon-print time; give it the same margin as the
+    // zero-config eval smoke's boot wait plus slack.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut saw_banner = false;
     while Instant::now() < deadline {
         {
@@ -276,6 +289,102 @@ fn dream_erl_prints_dream_banner_on_boot() {
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(saw_banner, "expected DREAM banner on boot; got:\n{dump}");
+}
+
+/// Shell-mode boots keep the tty as clean as OTP's `erl`: the kept banner is
+/// the system_version slogan ("DREAM x.y.z -- BEAM-compatible VM (OTP-x.y.z
+/// compatible)", printed by `user_drv:init_shell/2`), and none of the daemon's
+/// operator-facing chatter -- code-path counts, lazy-load notes, app-start
+/// progress, the non-distributed note, halt/shutdown notices -- reaches the
+/// terminal. Those lines are demoted to `tracing` in shell mode (recoverable
+/// via `DREAM_LOG=info`); non-shell daemon mode keeps them verbatim.
+///
+/// The boot is driven through `q().` so the captured output covers the whole
+/// lifecycle: boot chatter AND the halt/shutdown chatter both stay off the tty.
+#[test]
+fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_erl_shell_boot_is_free_of_daemon_chatter requires mise-pinned \
+             OTP 29.0.1 (run `mise install` to provision it)"
+        );
+        return;
+    };
+    let ebins = collect_otp_ebin_dirs(&otp_root);
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "daemon".into(),
+        "--shell".into(),
+        "--start".into(),
+        "kernel".into(),
+        "--vm-args".into(),
+        "/dev/null".into(),
+        "--".into(),
+    ];
+    for ebin in &ebins {
+        args.push("-pa".into());
+        args.push(ebin.as_os_str().to_owned());
+    }
+
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
+
+    // Wait for the kept banner (the slogan) instead of a fixed boot sleep, so
+    // the chatter assertions below run against a boot that actually reached
+    // the shell. Same 20s ceiling as the banner probe.
+    let banner_deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_banner = false;
+    while Instant::now() < banner_deadline {
+        {
+            let guard = buf.lock().unwrap();
+            let text = String::from_utf8_lossy(&guard);
+            // "compatible)" is the slogan's distinctive tail; the daemon-mode
+            // banner ends in "TLS set)" so a demotion regression cannot
+            // satisfy this wait by accident.
+            if text.contains("BEAM-compatible VM (OTP-") && text.contains("compatible)") {
+                saw_banner = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Quit cleanly so the dump also captures the shutdown path.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q().\n");
+        let _ = stdin.flush();
+        std::mem::forget(stdin);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().expect("try_wait").is_none() && Instant::now() < exit_deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    for h in drain_handles {
+        let _ = h.join();
+    }
+
+    let final_buf = buf.lock().unwrap().clone();
+    let dump = String::from_utf8_lossy(&final_buf);
+    assert!(
+        saw_banner,
+        "expected the kept shell banner (system_version slogan) on boot; got:\n{dump}"
+    );
+    assert!(
+        !dump.contains("dreamvm daemon:"),
+        "shell-mode boot must not print daemon chatter \
+         (demote the offending line via daemon_note!/daemon_enote!); got:\n{dump}"
+    );
+    assert!(
+        !dump.contains("note: no node name configured"),
+        "shell-mode boot must not print the non-distributed note; got:\n{dump}"
+    );
+    assert!(
+        !dump.contains("(OTP-compat dist"),
+        "shell-mode boot must not print the daemon-mode startup banner; got:\n{dump}"
+    );
 }
 
 /// Zero-config smoke: `dream erl` with NO arguments discovers an OTP

@@ -67,6 +67,59 @@ use dreamvm_sched::Scheduler;
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
+/// True when this process is an interactive-shell boot (`dream erl` /
+/// `daemon --shell`). Set once at the top of [`run_inner`], before any
+/// banner is printed; read by [`daemon_note!`] / [`daemon_enote!`].
+///
+/// Shell mode keeps the tty as clean as OTP's `erl`, which prints exactly
+/// one banner line (`erlang:system_info(system_version)`, written by
+/// `user_drv:init_shell/2`), a blank line, the `Eshell V...` line, and the
+/// prompt. DREAM's `system_version` already reads `DREAM x.y.z --
+/// BEAM-compatible VM (OTP-x.y.z compatible)`, so the one DREAM-identifying
+/// banner the user sees arrives through the BEAM-faithful OTP path -- the
+/// CLI's own operator-facing progress lines are demoted to `tracing` and
+/// recoverable via `DREAM_LOG=info`.
+///
+/// A process-wide flag (not a threaded parameter) because daemon mode is a
+/// process-wide property and the print sites span the drive thread, the
+/// dist serve loop, and the accept-join helper.
+static SHELL_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Read the process-wide shell-mode flag (see [`SHELL_MODE`]).
+fn shell_mode() -> bool {
+    SHELL_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Operator-facing daemon progress line on stdout.
+///
+/// Daemon mode: `println!` -- operators and the integration tests scrape
+/// these lines verbatim. Shell mode: demoted to `tracing::info!` so a
+/// default `dream erl` boot prints nothing OTP's `erl` would not print.
+macro_rules! daemon_note {
+    ($($arg:tt)*) => {
+        if shell_mode() {
+            tracing::info!($($arg)*);
+        } else {
+            println!($($arg)*);
+        }
+    };
+}
+
+/// Stderr counterpart of [`daemon_note!`] for boot/shutdown notices.
+///
+/// Same shell-mode demotion; reserved for the advisory notes daemon
+/// operators read on stderr (non-distributed note, halt/SIGTERM notices).
+/// Genuine error and warning paths stay loud `eprintln!` in both modes.
+macro_rules! daemon_enote {
+    ($($arg:tt)*) => {
+        if shell_mode() {
+            tracing::info!($($arg)*);
+        } else {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// Arguments for `dreamvm-cli daemon`.
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
@@ -371,6 +424,10 @@ impl DaemonError {
 }
 
 fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
+    // 0. Publish the shell-mode flag before any banner or progress line so
+    //    `daemon_note!`/`daemon_enote!` route correctly from the first print.
+    SHELL_MODE.store(args.shell, std::sync::atomic::Ordering::Relaxed);
+
     // 1a. Attempt OTP release-layout discovery before resolving config so the
     //     discovered sys.config + vm.args can participate in the precedence fold.
     //     Discovery is opportunistic and never fatal: `None` means "no release
@@ -480,19 +537,19 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     //     `--check` dry-runs. This also ensures the announcement is visible in
     //     integration tests that use --check.
     if let Some(layout) = &release_layout {
-        println!(
+        daemon_note!(
             "dreamvm daemon: release layout: root={} vsn={}",
             layout.release_root.display(),
             layout.release_vsn
         );
         if args.vm_args.is_none() {
-            println!(
+            daemon_note!(
                 "dreamvm daemon: vm.args (release default): {}",
                 layout.vm_args.display()
             );
         }
         if args.sys_config.is_empty() {
-            println!(
+            daemon_note!(
                 "dreamvm daemon: sys.config (release default): {}",
                 layout.sys_config.display()
             );
@@ -970,7 +1027,7 @@ fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
             let c = erly_cookie::ensure_default().map_err(|e| {
                 DaemonError::usage(format!("cannot read or create ~/.erlang.cookie: {e}"))
             })?;
-            println!("dreamvm daemon: minted new ~/.erlang.cookie");
+            daemon_note!("dreamvm daemon: minted new ~/.erlang.cookie");
             Ok(c.as_atom().as_str().to_owned())
         }
         CookieMode::WarnIfMissing => {
@@ -1093,6 +1150,13 @@ fn warn_if_empty_cookie(cookie: &str) -> bool {
 }
 
 /// Print the startup banner: node name, version, OTP-compat line.
+///
+/// Shell mode demotes both lines to tracing: the one DREAM-identifying
+/// banner the user sees before the `Eshell V...` line is the shell slogan,
+/// `erlang:system_info(system_version)` ("DREAM x.y.z -- BEAM-compatible VM
+/// (OTP-x.y.z compatible)"), printed by OTP's `user_drv:init_shell/2` --
+/// the exact machinery `erl` uses for its own `Erlang/OTP ...` banner.
+/// See `crates/dreamvm-interp/src/dispatch/runtime_system_info.rs`.
 fn print_banner(config: &VmConfig) {
     let node = config.node.as_deref().unwrap_or("nonode@nohost");
     let tls = if config.dist.tls.is_some() {
@@ -1100,8 +1164,8 @@ fn print_banner(config: &VmConfig) {
     } else {
         ""
     };
-    println!("DREAM {} -- node {node}{tls}", env!("CARGO_PKG_VERSION"));
-    println!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)");
+    daemon_note!("DREAM {} -- node {node}{tls}", env!("CARGO_PKG_VERSION"));
+    daemon_note!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)");
 }
 
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
@@ -1221,7 +1285,7 @@ async fn run_node(
                 );
             }
         });
-        println!("dreamvm daemon: health probe binding on {bind_addr}");
+        daemon_note!("dreamvm daemon: health probe binding on {bind_addr}");
     }
 
     // Install signal handlers BEFORE the boot work below. A real Phoenix
@@ -1257,7 +1321,7 @@ async fn run_node(
                 Err(_) => return,
             };
             term.recv().await;
-            eprintln!("dreamvm daemon: SIGTERM during boot -- exiting");
+            daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
             std::process::exit(0);
         })
     };
@@ -1407,12 +1471,12 @@ async fn run_node(
         // explicitly so the operator can distinguish "forgot to set DREAM_NODE"
         // from "intentionally non-distributed."
         if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
-            eprintln!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
+            daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
         } else {
-            eprintln!("note: no node name configured; running non-distributed");
+            daemon_enote!("note: no node name configured; running non-distributed");
         }
         let exit_code = drive_scheduler_until_signal(scheduler, args.shutdown_time).await;
-        println!("dreamvm daemon: shutdown complete");
+        daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
     };
 
@@ -1431,7 +1495,7 @@ async fn run_node(
         Some(explicit) => explicit,
         None => match erly_cookie::read_default() {
             Ok(c) => {
-                println!("dreamvm daemon: using cookie from ~/.erlang.cookie");
+                daemon_note!("dreamvm daemon: using cookie from ~/.erlang.cookie");
                 c.as_atom().as_str().to_owned()
             }
             Err(erly_cookie::CookieError::NotFound) => {
@@ -1511,12 +1575,12 @@ async fn run_node(
     // Must happen after `listen()` -- before that, `node_creation()` returns 0.
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
     if config.dist.erl_dist_port.is_some() {
-        println!(
+        daemon_note!(
             "dreamvm daemon: {node_name} listening on dist port {bound} \
              (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
         );
     } else {
-        println!(
+        daemon_note!(
             "dreamvm daemon: {node_name} listening on dist port {bound}, \
              registered with EPMD at {epmd_addr}"
         );
@@ -1525,7 +1589,7 @@ async fn run_node(
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
     let seeds = config.cluster.seed_nodes.clone();
     if !seeds.is_empty() {
-        println!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
+        daemon_note!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
     }
 
     // kernel sync_nodes (#co-3): block until mandatory peers are connected (or
@@ -1554,7 +1618,7 @@ async fn run_node(
     } else {
         "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)"
     };
-    println!("{shutdown_msg}");
+    daemon_note!("{shutdown_msg}");
     Ok(exit_code)
 }
 
@@ -1741,9 +1805,11 @@ fn configure_code_path(
     if args.shell && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
         match discover_otp_lib_ebins() {
             Some((root, ebins)) => {
-                println!(
-                    "dreamvm daemon: interactive shell: using OTP libs from {}",
-                    root.display()
+                // Only reachable in shell mode (`args.shell` gate above);
+                // tracing keeps the REPL tty clean, `DREAM_LOG=info` recovers it.
+                tracing::info!(
+                    root = %root.display(),
+                    "interactive shell: using OTP libs from discovered install"
                 );
                 for ebin in ebins {
                     if !entries.contains(&ebin) {
@@ -1761,7 +1827,7 @@ fn configure_code_path(
 
     if !entries.is_empty() {
         scheduler.code_path_mut().set_path(entries);
-        println!(
+        daemon_note!(
             "dreamvm daemon: code path = {} ebin dir(s) (on-demand loading enabled)",
             scheduler.code_path().get_path().len()
         );
@@ -2631,7 +2697,7 @@ fn run_boot_script(
     use dreamvm_sched::BootExecutor;
 
     let Some(path) = &args.boot else {
-        eprintln!(
+        daemon_enote!(
             "dreamvm daemon: no --boot supplied; \
              continuing with lazy-load-only flow (apps must be started over the wire)"
         );
@@ -2643,7 +2709,7 @@ fn run_boot_script(
     let script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
-    println!(
+    daemon_note!(
         "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0012)",
         script.instructions.len()
     );
@@ -2652,7 +2718,7 @@ fn run_boot_script(
         .run(&script)
         .map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
 
-    println!("dreamvm daemon: .boot script complete");
+    daemon_note!("dreamvm daemon: .boot script complete");
     Ok(())
 }
 
@@ -2842,7 +2908,7 @@ fn run_start_apps(
         instructions,
     };
 
-    println!(
+    daemon_note!(
         "dreamvm daemon: auto-starting {} application(s) via ensure_all_started",
         apps.len()
     );
@@ -2852,7 +2918,7 @@ fn run_start_apps(
         .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
 
     for app in &apps {
-        println!("dreamvm daemon: started application {app}");
+        daemon_note!("dreamvm daemon: started application {app}");
     }
     Ok(())
 }
@@ -3000,7 +3066,7 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
          (OTP kernel_config:wait_nodes/2 equivalent)"
     );
     if !sync.mandatory.is_empty() {
-        println!(
+        daemon_note!(
             "dreamvm daemon: sync_nodes: waiting for mandatory peers {:?} (timeout: {}ms)",
             sync.mandatory,
             sync.timeout_ms
@@ -3009,7 +3075,7 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
         );
     }
     if !sync.optional.is_empty() {
-        println!(
+        daemon_note!(
             "dreamvm daemon: sync_nodes: attempting optional peers {:?} (best-effort)",
             sync.optional,
         );
@@ -3051,13 +3117,15 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
                     missing = ?missing_optional,
                     "sync_nodes: optional peers not connected (continuing anyway)"
                 );
-                println!(
+                daemon_note!(
                     "dreamvm daemon: sync_nodes: optional peers not connected (continuing): \
                      {missing_optional:?}"
                 );
             }
             tracing::info!("sync_nodes: mandatory nodes satisfied; entering serve loop");
-            println!("dreamvm daemon: sync_nodes: mandatory peers connected; entering serve loop");
+            daemon_note!(
+                "dreamvm daemon: sync_nodes: mandatory peers connected; entering serve loop"
+            );
             return Ok(());
         }
 
@@ -3246,7 +3314,9 @@ async fn drive_scheduler_until_signal(
                         }
                         RunResult::HaltRequested(code) => {
                             let os_code = halt_code_for_exit(code);
-                            eprintln!(
+                            // Shell mode: `q().` halts on every clean exit;
+                            // OTP's erl prints nothing here.
+                            daemon_enote!(
                                 "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                             );
                             finish(Some(os_code as i32));
@@ -3579,10 +3649,10 @@ async fn run_until_signal(
     if !seeds.is_empty() {
         let outcome = node.dial_seeds(seeds).await;
         for name in &outcome.connected {
-            println!("dreamvm daemon: connected to seed {name}");
+            daemon_note!("dreamvm daemon: connected to seed {name}");
         }
         for (name, err) in &outcome.failed {
-            println!("dreamvm daemon: seed {name} not yet reachable (will retry): {err}");
+            daemon_note!("dreamvm daemon: seed {name} not yet reachable (will retry): {err}");
         }
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
@@ -3625,7 +3695,9 @@ async fn run_until_signal(
                     }
                     RunResult::HaltRequested(code) => {
                         let os_code = halt_code_for_exit(code);
-                        eprintln!(
+                        // Shell mode: `q().` halts on every clean exit;
+                        // OTP's erl prints nothing here.
+                        daemon_enote!(
                             "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                         );
                         stop_code = Some(os_code);
@@ -3746,13 +3818,13 @@ async fn run_until_signal(
             if !seeds.is_empty() {
                 let outcome = node.dial_seeds(seeds).await;
                 for name in &outcome.connected {
-                    println!("dreamvm daemon: connected to seed {name}");
+                    daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
             // Reconnect previously-connected non-seed peers.
             let dropped = node.reconnect_dropped().await;
             for name in &dropped.connected {
-                println!("dreamvm daemon: reconnected to {name}");
+                daemon_note!("dreamvm daemon: reconnected to {name}");
             }
             next_reconnect = Instant::now() + reconnect_interval;
         }
@@ -3886,7 +3958,7 @@ async fn handle_accept_join(
                     if let Err(e) = node.register_inbound_peer(peer_node.clone(), conn).await {
                         eprintln!("warning: failed to register inbound peer {peer_node}: {e}");
                     } else {
-                        println!("dreamvm daemon: accepted inbound peer {peer_node}");
+                        daemon_note!("dreamvm daemon: accepted inbound peer {peer_node}");
                     }
                 }
                 Err(e) => eprintln!("warning: inbound handshake failed: {e}"),
