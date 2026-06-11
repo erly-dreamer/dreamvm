@@ -1,32 +1,27 @@
 //! Cross-type numeric (`==` vs `=:=`) coverage for the comparison-bearing
 //! lists BIFs.
 //!
-//! The committed `lists_oracle.toml` cannot exercise these: the shared
-//! term-notation parser in `dreamvm-test-harness` does not yet accept float
-//! literals (e.g. `1.0`), so int-vs-float oracle args are not representable.
-//! Until that parser gains float support, these constructed-input tests pin the
-//! `==`/`=:=` distinction directly against OTP 28.3-verified expectations.
-//!
-//! Verified against OTP 28.3:
+//! These constructed-input tests pin the `==`/`=:=` distinction directly,
+//! verified against live OTP 29.0.1:
 //! ```text
 //! lists:member(1, [1.0])    -> false   (=:= : int /= float)
 //! lists:member(1.0, [1])    -> false
-//! lists:usort([1, 1.0])     -> [1]      (==  : dedup across int/float)
+//! lists:sort([1.0, 1])      -> [1.0, 1]  (stable: keeps input order on ==-ties)
+//! lists:usort([1, 1.0])     -> [1]      (==  : dedup, keeps input-order rep)
 //! lists:usort([1.0, 1])     -> [1.0]
+//! lists:merge([1.0], [1])   -> [1.0, 1] (stable: List1 first on ==-tie)
 //! lists:umerge([1.0], [1])  -> [1.0]    (==  : dedup, List1 priority)
 //! lists:subtract([1.0], [1])-> [1.0]    (=:= : no removal)
 //! lists:subtract([1], [1.0])-> [1]
 //! lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}  (==)
+//! lists:keysort(1, [{1.0,a},{1,b}]) -> [{1.0,a},{1,b}]  (stable on ==-keys)
 //! ```
 //!
-//! NOTE on the usort/umerge ORDERING tie-break: OTP's sort/merge are stable and
-//! keep input order on `==`-equal-but-`=:=`-distinct elements, while DREAM's
-//! `Term` `Ord` forces `Int < Float`. So `usort([1.0, 1])` collapses to a single
-//! element here, but which representative survives follows DREAM's sort order,
-//! not OTP's. The element-*count* (the `==`-dedup behaviour these tests pin) is
-//! correct; the surviving-representative ordering is a `dreamvm-term` `Ord`
-//! concern tracked separately. These tests therefore assert dedup *cardinality*
-//! and membership, not the exact float-vs-int representative.
+//! The surviving representative on `==`-equal-but-`=:=`-distinct elements
+//! (e.g. `1` vs `1.0`) follows OTP's stable sort/merge: input order is kept.
+//! `sort.rs` achieves this with a stable sort under the BEAM `==` ordering
+//! (`cmp_equiv`), so these tests pin the exact representative, not just the
+//! dedup cardinality.
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_term::{Repr, Term};
@@ -119,13 +114,13 @@ fn member_exact_match_succeeds() {
 
 #[test]
 fn usort_dedups_int_and_float_under_loose_equality() {
-    // OTP: lists:usort([1, 1.0]) -> [1] (one element; representative per sort).
+    // OTP: lists:usort([1, 1.0]) -> [1] (input-order representative survives).
     let r = call("usort", &[list(vec![int(1), float(1.0)])]).unwrap();
-    assert_eq!(
-        list_len(&r),
-        1,
-        "usort([1, 1.0]) must collapse to one element"
-    );
+    assert_eq!(r, list(vec![int(1)]), "usort([1, 1.0]) -> [1]");
+
+    // OTP: lists:usort([1.0, 1]) -> [1.0] (the other input order).
+    let r = call("usort", &[list(vec![float(1.0), int(1)])]).unwrap();
+    assert_eq!(r, list(vec![float(1.0)]), "usort([1.0, 1]) -> [1.0]");
 }
 
 #[test]
@@ -139,18 +134,81 @@ fn usort_keeps_distinct_numbers() {
     assert_eq!(list_len(&r), 2, "usort must dedup 1/1.0 and 2/2.0 pairwise");
 }
 
+#[test]
+fn sort_keeps_input_order_on_loose_equal_numbers() {
+    // OTP: lists:sort([1.0, 1]) -> [1.0, 1]; lists:sort([1, 1.0]) -> [1, 1.0].
+    // The Int < Float Ord tie-break must NOT reorder ==-equal elements.
+    let r = call("sort", &[list(vec![float(1.0), int(1)])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![float(1.0), int(1)]),
+        "sort([1.0, 1]) -> [1.0, 1]"
+    );
+
+    let r = call("sort", &[list(vec![int(1), float(1.0)])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![int(1), float(1.0)]),
+        "sort([1, 1.0]) -> [1, 1.0]"
+    );
+
+    // OTP: lists:sort([2, 1.0, 1, 2.0]) -> [1.0, 1, 2, 2.0].
+    let r = call(
+        "sort",
+        &[list(vec![int(2), float(1.0), int(1), float(2.0)])],
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        list(vec![float(1.0), int(1), int(2), float(2.0)]),
+        "sort([2, 1.0, 1, 2.0]) -> [1.0, 1, 2, 2.0]"
+    );
+}
+
+#[test]
+fn keysort_keeps_input_order_on_loose_equal_keys() {
+    // OTP: lists:keysort(1, [{1.0,a},{1,b}]) -> [{1.0,a},{1,b}].
+    let a = tuple(vec![float(1.0), atom("a")]);
+    let b = tuple(vec![int(1), atom("b")]);
+    let r = call("keysort", &[int(1), list(vec![a.clone(), b.clone()])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![a, b]),
+        "keysort must be stable on ==-equal keys"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // umerge/2 -- BEAM `==` dedup (numeric coercion) (F-0003)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn umerge_dedups_int_and_float_under_loose_equality() {
-    // OTP: lists:umerge([1.0], [1]) -> [1.0] (one element).
+    // OTP: lists:umerge([1.0], [1]) -> [1.0] (List1 representative survives).
     let r = call("umerge", &[list(vec![float(1.0)]), list(vec![int(1)])]).unwrap();
+    assert_eq!(r, list(vec![float(1.0)]), "umerge([1.0], [1]) -> [1.0]");
+
+    // OTP: lists:umerge([1], [1.0]) -> [1].
+    let r = call("umerge", &[list(vec![int(1)]), list(vec![float(1.0)])]).unwrap();
+    assert_eq!(r, list(vec![int(1)]), "umerge([1], [1.0]) -> [1]");
+}
+
+#[test]
+fn merge_keeps_list1_first_on_loose_equal() {
+    // OTP: lists:merge([1.0], [1]) -> [1.0, 1] (List1 element first on ==-tie).
+    let r = call("merge", &[list(vec![float(1.0)]), list(vec![int(1)])]).unwrap();
     assert_eq!(
-        list_len(&r),
-        1,
-        "umerge([1.0], [1]) must collapse to one element"
+        r,
+        list(vec![float(1.0), int(1)]),
+        "merge([1.0], [1]) -> [1.0, 1]"
+    );
+
+    // OTP: lists:merge([1], [1.0]) -> [1, 1.0].
+    let r = call("merge", &[list(vec![int(1)]), list(vec![float(1.0)])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![int(1), float(1.0)]),
+        "merge([1], [1.0]) -> [1, 1.0]"
     );
 }
 

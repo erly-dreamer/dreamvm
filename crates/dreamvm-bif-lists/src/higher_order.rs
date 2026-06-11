@@ -48,6 +48,18 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
     ctx.as_deref_mut()
 }
 
+/// Convert a list argument to a `Vec`, raising `function_clause` on non-lists.
+///
+/// The higher-order `lists:*` functions are pure-Erlang wrappers whose head
+/// clauses pattern-match the list spine (`[H|T]` / `[]`). A non-list (or
+/// improper list) argument matches no clause, so OTP raises
+/// `error:function_clause` -- NOT `badarg`. Verified against live OTP 29.0.1:
+/// `lists:sort(fun(A,B)->A=<B end, foo) -> error:function_clause`;
+/// `lists:zipwith(fun(X,Y)->{X,Y} end, foo, [1]) -> error:function_clause`.
+fn list_arg_to_vec(term: &Term) -> Result<Vec<Term>, Exception> {
+    term_to_vec(term).ok_or_else(Exception::function_clause_no_interner)
+}
+
 // ---------------------------------------------------------------------------
 // Fun comparator: call Fun(A, B) -> bool
 // ---------------------------------------------------------------------------
@@ -55,9 +67,12 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
 /// Call the ordering fun `Fun(A, B)` and interpret the return as a boolean.
 ///
 /// OTP spec: "ordering function" returns `true` if `A =< B` in the ordering.
-/// Any non-`false` atom is treated as `true`, matching BEAM's general boolean
-/// convention. OTP source: `lib/stdlib/src/lists.erl` line 1886:
-/// `case Fun(X, Y) of true -> ...`.
+/// The ordering path scrutinises the result with `case Fun(X, Y) of true ->
+/// ...; false -> ... end`, so any return other than the exact atoms `true` /
+/// `false` raises `error:{case_clause, Value}`. OTP source:
+/// `lib/stdlib/src/lists.erl:1888` (`sort/2`), `:1979` (`usort/2`),
+/// `:fmerge2_1` / `:ufmerge2_*` (`merge/3`, `umerge/3`). Verified against live
+/// OTP 29.0.1: `lists:sort(fun(_,_) -> ok end, [2,1]) -> error:{case_clause,ok}`.
 fn call_ord_fun<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
@@ -67,8 +82,12 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
 ) -> Result<bool, Exception> {
     process.charge_reductions(1);
     let result = process.apply_fun(fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
-    // OTP treats any non-false atom as true (same as `if Bool ->` guards).
-    Ok(!matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "false"))
+    match &result.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" => Ok(true),
+        Repr::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+        // Any other value falls through the case in OTP's ordering clauses.
+        _ => Err(Exception::case_clause_no_interner(result)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -78,8 +97,9 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
 /// `lists:sort/2` -- sort `List` using `Fun` as the ordering comparator.
 ///
 /// `Fun(A, B)` must return `true` if `A` is less-than-or-equal to `B`.
-/// Raises `error:function_clause` if `Fun` is not a 2-arity function.
-/// Raises `error:badarg` on non-list input.
+/// Raises `error:function_clause` if `Fun` is not a 2-arity function or if
+/// `List` is not a proper list. Raises `error:{case_clause, V}` if `Fun`
+/// returns a non-boolean value.
 ///
 /// OTP source: `lib/stdlib/src/lists.erl` lines 1882-1887.
 pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
@@ -106,7 +126,7 @@ pub(crate) fn lists_sort_2_inner<P: BifProcess + ?Sized>(
     fun: &Term,
     list: &Term,
 ) -> Result<Term, Exception> {
-    let mut elems = term_to_vec(list).ok_or_else(Exception::badarg_no_interner)?;
+    let mut elems = list_arg_to_vec(list)?;
     merge_sort_by_fun(process, &mut ctx, &mut elems, fun)?;
     Ok(vec_to_list(elems))
 }
@@ -145,7 +165,7 @@ pub(crate) fn lists_usort_2_inner<P: BifProcess + ?Sized>(
     fun: &Term,
     list: &Term,
 ) -> Result<Term, Exception> {
-    let mut elems = term_to_vec(list).ok_or_else(Exception::badarg_no_interner)?;
+    let mut elems = list_arg_to_vec(list)?;
     merge_sort_by_fun(process, &mut ctx, &mut elems, fun)?;
 
     // Dedup: keep first of any equivalence class (Fun(A,B) && Fun(B,A)).
@@ -203,8 +223,8 @@ pub(crate) fn lists_merge_3_inner<P: BifProcess + ?Sized>(
     list1: &Term,
     list2: &Term,
 ) -> Result<Term, Exception> {
-    let a = term_to_vec(list1).ok_or_else(Exception::badarg_no_interner)?;
-    let b = term_to_vec(list2).ok_or_else(Exception::badarg_no_interner)?;
+    let a = list_arg_to_vec(list1)?;
+    let b = list_arg_to_vec(list2)?;
     let result = merge_sorted_vecs_by_fun(process, &mut ctx, a, b, fun)?;
     Ok(vec_to_list(result))
 }
@@ -245,8 +265,8 @@ pub(crate) fn lists_umerge_3_inner<P: BifProcess + ?Sized>(
     list1: &Term,
     list2: &Term,
 ) -> Result<Term, Exception> {
-    let a = term_to_vec(list1).ok_or_else(Exception::badarg_no_interner)?;
-    let b = term_to_vec(list2).ok_or_else(Exception::badarg_no_interner)?;
+    let a = list_arg_to_vec(list1)?;
+    let b = list_arg_to_vec(list2)?;
 
     // Merge then dedup (Fun-equivalence: Fun(X,Y) && Fun(Y,X)).
     let merged = merge_sorted_vecs_by_fun(process, &mut ctx, a, b, fun)?;
@@ -307,32 +327,31 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
     fun: &Term,
     list: &Term,
 ) -> Result<Term, Exception> {
-    let elems = term_to_vec(list).ok_or_else(Exception::badarg_no_interner)?;
+    let elems = list_arg_to_vec(list)?;
     let mut out: Vec<Term> = Vec::with_capacity(elems.len());
 
     for elem in elems {
         process.charge_reductions(1);
         let result = process.apply_fun(fun, std::slice::from_ref(&elem), reborrow_ctx(&mut ctx))?;
-        match &result.0 {
-            // false -> drop
-            Repr::Atom(a) if a.atom().as_str() == "false" => {}
-            // true -> keep original
-            Repr::Atom(a) if a.atom().as_str() == "true" => {
-                out.push(elem);
+        // OTP's `filtermap_1` scrutinises the callback result with
+        // `case F(Hd) of true -> ...; {true,Val} -> ...; false -> ... end`,
+        // so any other value raises `error:{case_clause, Value}`.
+        // OTP source: `lib/stdlib/src/lists.erl:2604-2613`. Verified against
+        // live OTP 29.0.1: `lists:filtermap(fun(_) -> ok end, [1]) ->
+        // error:{case_clause, ok}`; `{ok,1}` -> `error:{case_clause,{ok,1}}`.
+        let keep = match &result.0 {
+            Repr::Atom(a) if a.atom().as_str() == "false" => None,
+            Repr::Atom(a) if a.atom().as_str() == "true" => Some(elem),
+            Repr::Tuple(parts)
+                if parts.len() == 2
+                    && matches!(&parts[0].0, Repr::Atom(a) if a.atom().as_str() == "true") =>
+            {
+                Some(parts[1].clone())
             }
-            // {true, Val} -> keep Val
-            Repr::Tuple(parts) if parts.len() == 2 => {
-                if matches!(&parts[0].0, Repr::Atom(a) if a.atom().as_str() == "true") {
-                    out.push(parts[1].clone());
-                } else {
-                    // OTP raises function_clause for bad return from the fun.
-                    return Err(Exception::function_clause_no_interner());
-                }
-            }
-            _ => {
-                // OTP raises function_clause for unexpected return values.
-                return Err(Exception::function_clause_no_interner());
-            }
+            _ => return Err(Exception::case_clause_no_interner(result)),
+        };
+        if let Some(value) = keep {
+            out.push(value);
         }
     }
 
@@ -374,8 +393,8 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
     list1: &Term,
     list2: &Term,
 ) -> Result<Term, Exception> {
-    let xs = term_to_vec(list1).ok_or_else(Exception::badarg_no_interner)?;
-    let ys = term_to_vec(list2).ok_or_else(Exception::badarg_no_interner)?;
+    let xs = list_arg_to_vec(list1)?;
+    let ys = list_arg_to_vec(list2)?;
 
     // Default `fail` behaviour: lists must have equal length.
     if xs.len() != ys.len() {
@@ -429,9 +448,9 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
     list2: &Term,
     list3: &Term,
 ) -> Result<Term, Exception> {
-    let xs = term_to_vec(list1).ok_or_else(Exception::badarg_no_interner)?;
-    let ys = term_to_vec(list2).ok_or_else(Exception::badarg_no_interner)?;
-    let zs = term_to_vec(list3).ok_or_else(Exception::badarg_no_interner)?;
+    let xs = list_arg_to_vec(list1)?;
+    let ys = list_arg_to_vec(list2)?;
+    let zs = list_arg_to_vec(list3)?;
 
     if xs.len() != ys.len() || xs.len() != zs.len() {
         return Err(Exception::function_clause_no_interner());
@@ -614,6 +633,8 @@ mod tests {
     //   Int(5) -- (X, Y) -> X + Y (zipwith add)
     //   Int(6) -- (X, Y, Z) -> X + Y + Z (zipwith3 add)
     //   Int(7) -- (A, B) -> A =< B (same as 0, used to distinguish sort/usort)
+    //   Int(8) -- (..) -> ok (non-boolean atom: bad ordering / filtermap return)
+    //   Int(9) -- (X)  -> {ok, X} (bad two-tuple filtermap return)
 
     struct StubProcess;
 
@@ -670,9 +691,18 @@ mod tests {
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
+                Repr::Int(8) => Ok(atom_term("ok")), // non-boolean return
+                Repr::Int(9) => {
+                    // bad filtermap two-tuple: {ok, X}
+                    Ok(Term(Repr::Tuple(vec![atom_term("ok"), args[0].clone()])))
+                }
                 _ => Err(Exception::badarg_no_interner()),
             }
         }
+    }
+
+    fn atom_term(name: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
     }
 
     fn int(n: i64) -> Term {
@@ -934,5 +964,99 @@ mod tests {
         let r = merge_sorted_vecs_by_fun(&mut proc, &mut ctx, a, b, &fun(0)).unwrap();
         // Expected: [3, 4, 5, 5] -- a's 5 taken first (Fun(5,5) returns true -> take a).
         assert_eq!(r, vec![int(3), int(4), int(5), int(5)]);
+    }
+
+    // -----------------------------------------------------------------------
+    // OTP error-class fidelity (verified against live OTP 29.0.1)
+    // -----------------------------------------------------------------------
+
+    use dreamvm_error::Class;
+
+    /// Assert the exception is `error:{case_clause, ExpectedValue}`.
+    fn assert_case_clause(exc: &Exception, expected_value: Term) {
+        assert_eq!(exc.class, Class::Error, "class must be error");
+        let expected = Term(Repr::Tuple(vec![atom_term("case_clause"), expected_value]));
+        assert_eq!(
+            exc.value, expected,
+            "reason must be {{case_clause, V}} carrying the bad fun return"
+        );
+    }
+
+    /// Assert the exception is `error:function_clause`.
+    fn assert_function_clause(exc: &Exception) {
+        assert_eq!(exc.class, Class::Error, "class must be error");
+        assert_eq!(
+            exc.value,
+            atom_term("function_clause"),
+            "reason must be function_clause"
+        );
+    }
+
+    // F-0005: ordering fun returning a non-boolean raises {case_clause, V}.
+    // OTP: lists:sort(fun(_,_) -> ok end, [2,1]) -> error:{case_clause, ok}.
+    #[test]
+    fn sort_2_non_boolean_ord_fun_raises_case_clause() {
+        let mut proc = StubProcess;
+        let err = lists_sort_2_inner(&mut proc, None, &fun(8), &list(vec![2, 1])).unwrap_err();
+        assert_case_clause(&err, atom_term("ok"));
+    }
+
+    #[test]
+    fn usort_2_non_boolean_ord_fun_raises_case_clause() {
+        let mut proc = StubProcess;
+        let err = lists_usort_2_inner(&mut proc, None, &fun(8), &list(vec![2, 1, 1])).unwrap_err();
+        assert_case_clause(&err, atom_term("ok"));
+    }
+
+    #[test]
+    fn merge_3_non_boolean_ord_fun_raises_case_clause() {
+        let mut proc = StubProcess;
+        let err = lists_merge_3_inner(&mut proc, None, &fun(8), &list(vec![1]), &list(vec![2]))
+            .unwrap_err();
+        assert_case_clause(&err, atom_term("ok"));
+    }
+
+    // F-0006: a non-list argument raises function_clause (NOT badarg).
+    // OTP: lists:sort(fun(A,B)->A=<B end, foo) -> error:function_clause.
+    #[test]
+    fn sort_2_non_list_raises_function_clause() {
+        let mut proc = StubProcess;
+        let err = lists_sort_2_inner(&mut proc, None, &fun(0), &atom_term("foo")).unwrap_err();
+        assert_function_clause(&err);
+    }
+
+    #[test]
+    fn filtermap_2_non_list_raises_function_clause() {
+        let mut proc = StubProcess;
+        let err = lists_filtermap_2_inner(&mut proc, None, &fun(3), &atom_term("foo")).unwrap_err();
+        assert_function_clause(&err);
+    }
+
+    #[test]
+    fn zipwith_3_non_list_raises_function_clause() {
+        let mut proc = StubProcess;
+        let err =
+            lists_zipwith_3_inner(&mut proc, None, &fun(5), &atom_term("foo"), &list(vec![1]))
+                .unwrap_err();
+        assert_function_clause(&err);
+    }
+
+    // F-0007: filtermap callback returning a non-{false,true,{true,V}} value
+    // raises {case_clause, V}, NOT function_clause.
+    // OTP: lists:filtermap(fun(_) -> ok end, [1]) -> error:{case_clause, ok}.
+    #[test]
+    fn filtermap_2_bad_atom_return_raises_case_clause() {
+        let mut proc = StubProcess;
+        let err = lists_filtermap_2_inner(&mut proc, None, &fun(8), &list(vec![1])).unwrap_err();
+        assert_case_clause(&err, atom_term("ok"));
+    }
+
+    // OTP: lists:filtermap(fun(_) -> {ok,1} end, [1]) -> error:{case_clause, {ok,1}}.
+    #[test]
+    fn filtermap_2_bad_tuple_return_raises_case_clause() {
+        let mut proc = StubProcess;
+        let err = lists_filtermap_2_inner(&mut proc, None, &fun(9), &list(vec![1])).unwrap_err();
+        let expected = Term(Repr::Tuple(vec![atom_term("ok"), int(1)]));
+        assert_case_clause(&err, expected);
     }
 }

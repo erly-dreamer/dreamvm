@@ -125,6 +125,14 @@ function = "concat"
 args = ["[]"]
 expected_value = "[]"
 
+# Float element: OTP stringifies via float_to_list/1 ([{scientific, 20}]).
+#   lists:concat([hello, 1.5]) -> "hello1.50000000000000000000e+00"
+[[entries]]
+name = "concat_1_atom_and_float"
+function = "concat"
+args = ["[hello, 1.5]"]
+expected_value = "[104, 101, 108, 108, 111, 49, 46, 53, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 101, 43, 48, 48]"
+
 # ---------------------------------------------------------------------------
 # lists:flatten/1 -- OTP lib/stdlib/src/lists.erl:1303
 # Verified against OTP 28.3:

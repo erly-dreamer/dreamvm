@@ -13,15 +13,35 @@
 // element. We model `==` via `Term::cmp_equiv_eq`, not Rust `PartialEq`
 // (which is `=:=`).
 //
-// Caveat: the ORDERING tie-break for `==`-equal-but-`=:=`-distinct elements
-// (e.g. `1` vs `1.0`) is governed by `Term`'s `Ord`, which forces `Int <
-// Float`. OTP's sort/merge are stable and keep input order on such ties.
-// That ordering divergence lives in `dreamvm-term`'s `Ord`, not here.
+// Representative ordering for `==`-equal-but-`=:=`-distinct elements (e.g.
+// `1` vs `1.0`): OTP's sort/merge are stable and keep INPUT order on such
+// ties (`lists:sort([1.0,1]) -> [1.0,1]`, `lists:usort([1.0,1]) -> [1.0]`).
+// `Term`'s `Ord` forces `Int < Float` as a sound total-order tie-break, so
+// sorting directly under `Ord` would reorder numerically-equal elements and
+// pick the wrong surviving representative. We therefore sort/merge under the
+// BEAM `==` ordering (`cmp_equiv`, which returns Equal on numeric equality)
+// with a STABLE sort, preserving input order on ties exactly as OTP does.
+// OTP source: `lib/stdlib/src/lists.erl` sort/merge are stable; numeric
+// `==` is `erts/emulator/beam/erl_arith.c::erts_cmp` with CMP_EQ.
+
+use std::cmp::Ordering;
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::construction::{term_to_vec, vec_to_list};
+
+/// BEAM `==` ordering: like `Term::cmp` but treats `==`-equal (numeric-
+/// coercion) terms as `Equal` rather than applying the `Int < Float`
+/// tie-break. Used with a STABLE sort/merge so that numerically-equal
+/// elements keep their input order, matching OTP's stable sort/merge.
+fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
+    if a.cmp_equiv_eq(b) {
+        Ordering::Equal
+    } else {
+        a.cmp(b)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // lists:sort/1 -- OTP stdlib
@@ -33,12 +53,12 @@ use crate::construction::{term_to_vec, vec_to_list};
 /// Sort is stable (equal elements maintain relative order). Uses BEAM term
 /// ordering. Raises `badarg` on non-list input.
 ///
-/// Implementation: collect into Vec, sort with `sort_by` using BEAM `Ord`,
-/// re-build as list. Rust's `sort_by` is stable.
+/// Implementation: collect into Vec, stable-sort under BEAM `==` ordering
+/// (so numerically-equal `Int`/`Float` keep input order), re-build as list.
 #[dreamvm_bif_macro::bif(module = "lists", name = "sort", arity = 1, cost = 5)]
 pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    elems.sort();
+    elems.sort_by(cmp_equiv);
     Ok(vec_to_list(elems))
 }
 
@@ -76,7 +96,11 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
             Repr::Tuple(v) => &v[n_int - 1],
             _ => unreachable!("validated above"),
         };
-        ka.cmp(kb)
+        // BEAM `==` ordering on keys: keysort is stable and keeps input order
+        // on `==`-equal keys (`keysort(1, [{1.0,a},{1,b}]) ->
+        // [{1.0,a},{1,b}]`). Using `Term::cmp` here would apply the
+        // `Int < Float` tie-break and reorder equal-keyed tuples.
+        cmp_equiv(ka, kb)
     });
     Ok(vec_to_list(elems))
 }
@@ -93,7 +117,11 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "lists", name = "usort", arity = 1, cost = 5)]
 pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    elems.sort();
+    // Stable sort under BEAM `==` ordering so the first occurrence of an
+    // `==`-equivalence class survives in input order (`usort([1.0,1]) ->
+    // [1.0]`). A plain `Ord` sort would reorder `1`/`1.0` and keep the wrong
+    // representative.
+    elems.sort_by(cmp_equiv);
     // Dedup under BEAM `==` (numeric coercion), retaining the first occurrence.
     // OTP `lists.erl:2116` guards `usort_1(X, [Y | L]) when X == Y`.
     elems.dedup_by(|a, b| b.cmp_equiv_eq(a));
@@ -167,7 +195,11 @@ fn merge_vecs(a: Vec<Term>, b: Vec<Term>) -> Vec<Term> {
     let mut bi = b.into_iter().peekable();
     loop {
         let take_a = match (ai.peek(), bi.peek()) {
-            (Some(x), Some(y)) => x <= y,
+            // On `==`-equal elements, take from `a` (List1) first -- OTP's
+            // merge stability. `cmp_equiv` returns Equal on numeric ties so
+            // the List1 representative survives (`merge([1.0],[1]) ->
+            // [1.0,1]`).
+            (Some(x), Some(y)) => cmp_equiv(x, y) != Ordering::Greater,
             (Some(_), None) => {
                 result.extend(ai);
                 break;

@@ -325,10 +325,11 @@ fn append_1_inner(term: Term) -> Result<Term, Exception> {
 /// Example: `concat([doc, '/', file])` -> `[100,111,99,47,102,105,108,101]`
 /// (= `"doc/file"` as a charlist).
 ///
-/// v0.3 scope: atoms and integers only; list elements (string passthrough)
-/// are supported. Float support deferred (requires float-to-string formatting;
-/// not exercised by OTP gen_server / supervisor load path). Returns `badarg`
-/// on non-atom, non-integer, non-list elements.
+/// Accepts atoms, integers, floats, and (string) lists, matching OTP's
+/// `thing_to_list/1` guards. Floats stringify via `float_to_list/1`
+/// (`[{scientific, 20}]` form), so `concat([hello, 1.5])` is
+/// `"hello1.50000000000000000000e+00"`. Returns `badarg` on any other
+/// element type. OTP source: `lib/stdlib/src/lists.erl:1280-1286`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "concat", arity = 1, cost = 3)]
 pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&things).ok_or_else(Exception::badarg_no_interner)?;
@@ -363,6 +364,16 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             }
             Ok(())
         }
+        Repr::Float(f) => {
+            // float_to_list/1 semantics: C `%.20e` scientific form.
+            // OTP source: `lib/stdlib/src/lists.erl:1285`
+            // `thing_to_list(X) when is_float(X) -> float_to_list(X)`.
+            let s = float_to_list_scientific20(f);
+            for byte in s.bytes() {
+                out.push(Term::from(byte as i64));
+            }
+            Ok(())
+        }
         Repr::Nil => {
             // Empty list: nothing to append.
             Ok(())
@@ -377,6 +388,35 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Format a finite `f64` as `erlang:float_to_list/1` does: C `%.20e`
+/// scientific notation with a signed, two-or-more-digit exponent.
+///
+/// `1.5` -> `"1.50000000000000000000e+00"`, `-0.25` ->
+/// `"-2.50000000000000000000e-01"`. Rust's `{:.20e}` omits the exponent
+/// sign and the two-digit minimum width, so we fix up the exponent shape.
+///
+/// OTP source: `erts/emulator/beam/bif.c::float_to_list_1` ->
+/// `sys_double_to_chars_ext` (`erts_snprintf(..., "%.*e", 20, fp)`).
+///
+/// NOTE: `dreamvm-bif-erlang::stdlib::format_scientific_otp` carries the
+/// identical exponent fix-up. Hoisting one copy into `dreamvm-term`
+/// (a shared dep of both crates) is a cross-crate cleanup for a follow-up.
+fn float_to_list_scientific20(f: f64) -> String {
+    let rust = format!("{f:.20e}");
+    let (mantissa, exp_str) = rust
+        .split_once('e')
+        .expect("Rust's {:e} formatter always emits an 'e'");
+    let exp: i32 = exp_str
+        .parse()
+        .expect("Rust emits a signed integer exponent");
+    let (sign_char, abs_exp) = if exp < 0 {
+        ('-', (-exp) as u32)
+    } else {
+        ('+', exp as u32)
+    };
+    format!("{mantissa}e{sign_char}{abs_exp:02}")
 }
 
 // ---------------------------------------------------------------------------
