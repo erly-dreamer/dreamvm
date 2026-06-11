@@ -37,7 +37,8 @@
 //! - `pg:monitor_scope/1`: `lib/kernel/src/pg.erl` (returns `{Ref, #{Group =>
 //!   [Pid]}}`).
 //! - `pg:monitor/2`: `lib/kernel/src/pg.erl` (returns `{Ref, [Pid]}`).
-//! - `pg:demonitor/2`: `lib/kernel/src/pg.erl` (returns `ok | false`).
+//! - `pg:demonitor/2`: `lib/kernel/src/pg.erl` lines 350-352 (returns `ok`;
+//!   `unsubscribe/2` + `flush/1`, OTP 29 idempotent shape).
 //! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
 
 use std::collections::HashMap;

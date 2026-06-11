@@ -72,23 +72,33 @@ crates that completed the `#[bif]` migration (asn1, crypto, file, ssl, inet) all
 use the free-function model; pg is the single principled holdout. See
 `docs/decisions/0003-bif-macro-discipline.md`.
 
-### Test approach: Option B (mock adapter, smoke deferred)
+### Test approach
 
-Tests use `MockAsyncAdapter` from `erly-otp-harness` to drive `PgClient`
-through the BIF term-conversion wiring without a live C BEAM peer. 21
-tests cover:
-- `extract_scope_atom` arg extraction
-- `dream_to_etf_group` DREAM -> ETF conversion (happy paths + unsupported shapes)
-- `etf_pids_to_dream_list` pid-list result conversion
-- `etf_groups_to_dream_list` group-name list conversion
-- `PgClient` async round-trip through mock adapter (which_groups, get_members,
-  get_local_members)
-- `PgBifError` -> `Exception` mapping
+The client surface (v0.4 C3) uses `MockAsyncAdapter` from `erly-otp-harness`
+to drive `PgClient` through the BIF term-conversion wiring without a live
+C BEAM peer (`tests/bif_dispatch.rs`). The host surface (v0.5 C7) drives
+`PgHostBifDispatch` against a *real* supervised pg host (a spawned
+`PgHostHandle` -- no mocking of the host, `tests/host_bif_dispatch.rs`).
+Across the suite the coverage is:
+- `extract_scope_atom` / `extract_pids` / `extract_ref` arg extraction
+- `dream_to_etf_group` DREAM -> ETF group encode (atom, binary, integer, float,
+  bigint, ref, port, map, list, tuple; unsupported shapes raise)
+- `etf_to_dream_group` ETF -> DREAM group decode, symmetric with encode
+  (round-trips map and port keys)
+- `etf_pids_to_dream_list` / `etf_groups_to_dream_list` result conversion
+- host `join/leave/monitor_scope/monitor/demonitor/get_members/
+  get_local_members/which_groups` against the real host
+- subscriber-cleanup sweep on subscriber exit
+- `PgBifError` -> `Exception` mapping (error classes + reason atoms)
 
-Real integration (Option A: live C BEAM peer) defers to Z2. Engineering
-reason: the `erly-pg-tokio` client is already tested against the real OTP
-wire in its own integration tests; `dreamvm-bif-pg`'s responsibility is
-the DREAM term-conversion and dispatch wiring.
+`tests/oracle.rs` loads the committed `tests/oracles/pg_oracle.toml` and
+asserts every entry against the live host (and the client mock for the lone
+standalone-pg badarg entry) entry-by-entry, per ADR 0008.
+
+Real integration against a live C BEAM peer (Option A) is the residual gap:
+the `erly-pg-tokio` client is already tested against the real OTP wire in its
+own integration tests, so `dreamvm-bif-pg`'s responsibility is the
+DREAM-term-conversion and dispatch wiring covered here.
 
 ## Host-side pg BIFs (v0.5 C7 -- shipped)
 
@@ -119,7 +129,8 @@ stays untouched and no adapter generic threads through the host path).
 - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group =>
   [Pid]}}`.
 - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
-- `pg:demonitor/2` -- cancel a subscription; returns `ok | false`.
+- `pg:demonitor/2` -- cancel a subscription; always returns `ok` (OTP 29
+  idempotent shape: `data_publisher:unsubscribe/2` then `flush/1`, both `ok`).
 - `pg:get_members/2` / `get_local_members/2` / `which_groups/1` (host-backed)
   -- return the **merged overlay** (local + every connected peer's
   contribution), which is what OTP's `get_members` reflects.
@@ -168,35 +179,33 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
 ### Notes
 
-- **Differential oracle**: committed at `tests/oracles/pg_oracle.toml`,
-  spot-checked by `cargo xtask gen-pg-oracle` against a live single-node pg
-  scope on the pinned OTP. OTP's `pg` is a local-ETS module, so one node fully
-  exercises the read-only BIF surface (`get_members`, `get_local_members`,
-  `which_groups`) and the divergent error shapes (non-atom Scope: `[]` for the
-  members BIFs, `function_clause` for `which_groups`; unknown scope: `badarg`).
-  The `erly-pg-tokio` oracle separately covers the client RPC wire behaviour
-  against a real OTP peer. The earlier deferral to a multi-node "Z2" round-trip
-  was unnecessary: nothing in the read-only surface requires a cluster.
+- **Differential oracle**: committed at `tests/oracles/pg_oracle.toml` (13
+  entries) and asserted entry-by-entry by `tests/oracle.rs` against the live
+  pg host, per ADR 0008; `cargo xtask gen-pg-oracle` separately spot-checks the
+  entries against a live single-node pg scope on the pinned OTP. OTP's `pg` is a
+  local-ETS module, so one node fully exercises the BIF surface and its divergent
+  error shapes (non-atom Scope: `[]` for the members BIFs, `function_clause` for
+  `which_groups`; unknown scope on the client path: `badarg`). The `erly-pg-tokio`
+  oracle separately covers the client RPC wire behaviour against a real OTP peer.
 - **v0.5 Z3 coverage + H1: two former DREAM-vs-OTP divergences FIXED.** The
-  oracle gained the `join/3` argument-validation error reasons and a
-  `demonitor/2` non-divergence entry (`gen-pg-oracle` spot-checks 8-10, live
-  against OTP 28.3 / 29.0.1). Two genuine divergences surfaced at Z3 and were fixed in H1;
-  the `host_bif_dispatch.rs` reason-checking tests are now active guards (no
-  longer `#[ignore]`d):
+  oracle pins the `join/3` argument-validation error reasons, the `leave/3`
+  `ok | not_joined` shape, and the `demonitor/2` always-`ok` shape (live against
+  OTP 29.0.1). Two genuine divergences surfaced at Z3 and were fixed in H1; the
+  `host_bif_dispatch.rs` reason-checking tests are now active guards (no longer
+  `#[ignore]`d):
   - `join(Scope, Group, NonPidNonList)` (e.g. an atom): now
     `error:function_clause` -- `extract_pids` reports `PidOrPidsGuardMiss` for a
     bare non-pid/non-list arg (the join/3 head guard `when is_pid; is_list`
-    misses, kernel-10.5 `pg.erl` join/3).
+    misses, `pg.erl` join/3 line 236).
   - `join(Scope, Group, NonLocalPid)` (or a list with a non-pid): now
     `error:{nolocal, Bad}` -- a non-local pid threads through the typed
     `HostRuntimeError::PidNotLocal { pid }` (the task identifies the first
     non-local pid via the node identity), a non-pid list element through
-    `PgBifError::NotLocal(elem)` (`ensure_local/1`, kernel-10.5 `pg.erl`). The
+    `PgBifError::NotLocal(elem)` (`ensure_local/1`, `pg.erl` lines 657-668). The
     string-match on `.contains("local")` the Z3 review flagged is gone.
-  - `demonitor/2` on the simple cancel-then-unknown path matches OTP (`ok` then
-    `false`); the `flush/1`-tied return only differs with queued update
-    messages, which the read-only path has none of (deferred refinement, plan
-    open question). Recorded so a future change cannot silently regress it.
+  - `demonitor/2` always returns `ok` in OTP 29.0.1: `data_publisher:
+    unsubscribe/2` is idempotent and `flush/1` always returns `ok` (`pg.erl`
+    lines 350-352, 672-678). The OTP-28 `ok | false` shape no longer applies.
 - **Deferred (deliberate Z3 boundary):** the dist-acceptor-wire oracle and any
   cross-node hot-reload oracle are NOT in Z3 -- they defer to a follow-on
   mini-pass once C5 (TLS dist) and D3 (canary/rollback) land, since their wire/
@@ -225,12 +234,16 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   by 4 new tests (`cleanup_dead_subscriber_removes_*`, `_is_idempotent`,
   `_does_not_touch_other_subscribers`).
 
-## Dependencies (v0.4 C3)
+## Dependencies
 
 - `dreamvm-term` (workspace, layer 4). `Term`, `Repr`, `AtomIndex`.
 - `dreamvm-error` (workspace, layer 5). `Exception`.
 - `dreamvm-atom-table` (workspace, layer 5). `AtomTable` for atom interning.
+- `dreamvm-resources` (workspace, layer 5). `async_bif` trap helpers.
+- `dreamvm-bif-inet` (workspace, layer 6). Shared blocking-I/O trap helper.
 - `dreamvm-distribution` (workspace, layer 8). Term conversion helpers.
+- `dreamvm-host-runtime` (workspace, layer 8). `PgHostHandle` -- the supervised
+  host-side pg scope server backing the v0.5 C7 host BIFs.
 - `erly-symbols` (workspace). `Atom`, `Pid` identity types.
 - `erly-etf` (workspace). `Term` (wire-level ETF term).
 - `erly-pg-tokio` (workspace). `PgClient` async query surface.
@@ -238,6 +251,8 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `num-bigint` (workspace). BigInt conversion in group arg encoding.
 - `thiserror` (workspace). `PgBifError` derive.
 - `tokio` (workspace). `Handle`, `Mutex` for async bridge.
+- Dev: `dreamvm-test-harness`, `serde`, `toml` (oracle loading);
+  `erly-otp-harness` (mock adapter).
 
 ## OTP citations
 
@@ -249,13 +264,49 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `pg:which_groups/1` unknown-scope asymmetry (no `try`/`catch` around
   `ets:match`): `lib/kernel/src/pg.erl` lines 412-413.
 
-## Definition of done (v0.4 C3 -- complete)
+## Performance budget
+
+- Workload: a pg BIF call is a thin term-conversion shim plus a single
+  round-trip to the local host task (host surface) or one async RPC to a peer
+  (client surface). Membership reads (`get_members`/`which_groups`) are the hot
+  path under Phoenix.PubSub fan-out.
+- Budget: per-call cost is dominated by the host/peer round-trip, not by this
+  crate's term conversion (one allocation per pid/group in the result list).
+  No DREAM-side caching layer; the host's ETS overlay owns the membership index.
+  This crate adds no algorithmic complexity beyond O(result size) conversion.
+- Benchmarks: none crate-local yet. The cluster-level pg-mesh throughput is
+  exercised by `dreamvm-acceptance` (`just acceptance`, Phoenix.PubSub +
+  Presence convergence); a dedicated criterion bench is deferred until a
+  realistic-N pg fan-out workload is identified as a measured bottleneck.
+
+## Runtime stance
+
+Async-permitted. The client surface returns `BifReturn::Trap(future)` for pg
+RPCs so the scheduler thread is never blocked (resilience.md, ADR 0012
+amendment). The host surface issues synchronous `PgHostHandle` query methods;
+the `block_on` lives inside the handle (in `dreamvm-host-runtime`), not in a BIF
+body. Foundation-tier async-free rules do not apply -- this is a layer-8 BIF
+adapter crate.
+
+## Definition of done
+
+### v0.4 C3 (client-side, complete)
 
 - [x] `pg:which_groups/1`, `pg:get_members/2`, `pg:get_local_members/2`
-      implemented via `PgBifDispatch`.
-- [x] 21 integration tests covering term conversion, arg extraction, async
-      round-trip, and error mapping.
-- [x] Scope confirmation: client-only is correct; join/leave/monitor defer
-      to v0.5 with principled engineering reasons documented above.
+      implemented via `PgBifDispatch` (client RPC, `BifReturn::Trap`).
+- [x] Term-conversion + arg-extraction + error-mapping integration tests
+      (`tests/bif_dispatch.rs`).
+- [x] Scope confirmation: client-only is correct for v0.4; join/leave/monitor
+      deferred to v0.5 with principled engineering reasons documented above.
+
+### v0.5 C7 (host-side, complete)
+
+- [x] `pg:join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2`
+      and the host-backed read BIFs implemented via `PgHostBifDispatch` against
+      a real supervised `PgHostHandle` (`tests/host_bif_dispatch.rs`).
+- [x] Group-key encode/decode symmetric across atom, binary, integer, float,
+      bigint, ref, port, map, list, tuple (`term_conv`).
+- [x] Committed oracle `tests/oracles/pg_oracle.toml` loaded and asserted
+      entry-by-entry by `tests/oracle.rs` (ADR 0008).
 - [x] Scope doc at `Status: ready`.
 - [x] All five preflight gates green (fmt, clippy, check-layers, test, build).

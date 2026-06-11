@@ -1,31 +1,34 @@
-//! `dreamvm-bif-pg`: client-side `pg` group membership BIFs.
+//! `dreamvm-bif-pg`: OTP `pg` (process groups) BIFs.
 //!
 //! ## What this crate is
 //!
-//! Provides the BIF surface for OTP's `:pg` (process groups) module,
-//! consuming `erly-pg-tokio` for the pg query protocol. At v0.4 the scope is
-//! client-side, read-only: DREAM queries pg groups hosted on a C BEAM peer.
+//! Provides the BIF surface for OTP's `:pg` (process groups) module. It carries
+//! two dispatch surfaces:
 //!
-//! ## v0.4 scope (confirmed during C3 buildout)
+//! - **Client surface** ([`PgBifDispatch`], v0.4 C3): the read-only BIFs
+//!   (`which_groups`, `get_members`, `get_local_members`) as async RPC to a peer
+//!   pg host via `erly-pg-tokio`, returning `BifReturn::Trap(future)` so the
+//!   scheduler thread never blocks.
+//! - **Host surface** ([`PgHostBifDispatch`], v0.5 C7): the mutating BIFs OTP
+//!   keeps node-local (`join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`,
+//!   `demonitor/2`) plus the host-backed read BIFs, driven against a supervised
+//!   local pg scope server (`dreamvm-host-runtime`'s `PgHostHandle`).
 //!
-//! **Client-only against a C BEAM pg host.** This is the correct v0.4 scope.
-//!
-//! The read-only BIFs (`which_groups`, `get_members`, `get_local_members`) are
-//! implemented as RPC calls to the remote C BEAM node via `erly-pg-tokio`.
+//! ## Why the host surface exists (C7 lifted the v0.4 deferral)
 //!
 //! `pg:join`, `pg:leave`, `pg:monitor`, `pg:demonitor` **require a local pg
 //! scope process** on the DREAM node. OTP's `pg:join/3` calls
-//! `ensure_local(PidOrPids)` (which rejects non-local pids) and then calls
-//! `data_publisher:update/2` on the local scope server (`pg.erl` lines
-//! 236-238). This is a local operation, not an RPC to the remote host. DREAM
-//! cannot implement these without hosting a local `data_publisher` / pg scope
-//! process, which is the v0.5 host-side scope work. Deferral is principled.
+//! `ensure_local(PidOrPids)` (which rejects non-local pids) and then dispatches
+//! to the local scope server (`pg.erl` lines 235-238). This is a local
+//! operation, not an RPC to a remote host. At v0.4 DREAM had no local scope
+//! process, so these were deferred; C6's `dreamvm-host-runtime` now provides one
+//! and C7 implements them against it.
 //!
-//! ## BIFs shipped at v0.4 C3
+//! ## Read BIFs (`which_groups/1`, `get_members/2`, `get_local_members/2`)
 //!
-//! - `pg:which_groups/1` -- list non-empty groups in a scope.
-//! - `pg:get_members/2` -- list all pids in a group (cluster-wide).
-//! - `pg:get_local_members/2` -- list pids on the peer node in a group.
+//! - On the client surface, RPC calls to the peer pg host.
+//! - On the host surface, served from the host's merged overlay (local + every
+//!   connected peer's contribution), which is what OTP's `get_members` reflects.
 //!
 //! ## BIFs shipped at v0.5 C7 (host-side pg)
 //!
@@ -39,13 +42,11 @@
 //! - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group
 //!   => [Pid]}}`.
 //! - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
-//! - `pg:demonitor/2` -- cancel a subscription; returns `ok | false`.
+//! - `pg:demonitor/2` -- cancel a subscription; always returns `ok` (OTP 29
+//!   idempotent shape: `data_publisher:unsubscribe/2` then `flush/1`).
 //!
-//! The host-backed read BIFs (`get_members/2`, `get_local_members/2`,
-//! `which_groups/1`) return the merged overlay (local + every connected peer's
-//! contribution), which is what OTP's `get_members` reflects. The cross-node
-//! sync rides over DREAM's distribution (the scope is a registered process;
-//! discover/local_data/update cross via REG_SEND) -- see
+//! The cross-node sync rides over DREAM's distribution (the scope is a
+//! registered process; discover/local_data/update cross via REG_SEND) -- see
 //! `docs/crates/dreamvm-host-runtime.md` and `dreamvm-node`.
 //!
 //! ## Layer
@@ -57,14 +58,15 @@
 //!
 //! ## Test approach
 //!
-//! **Option B** (mock + smoke deferred). Tests use `MockAsyncAdapter` from
-//! `erly-otp-harness` to drive `PgClient::with_adapter` through the BIF
-//! dispatch layer without a live C BEAM peer. Real integration (Option A) is
-//! deferred to Z2 smoke-test alongside the full distribution acceptance
-//! criterion. Engineering reason: the BIF dispatch layer is the thing under
-//! test here; the `erly-pg-tokio` client itself is already tested against the
-//! real OTP wire in `erly-pg-tokio`'s own integration tests. Mocking the
-//! adapter at the `erly-pg-tokio` level is the right boundary.
+//! The client surface uses `MockAsyncAdapter` from `erly-otp-harness` to drive
+//! `PgClient::with_adapter` through the BIF dispatch layer without a live C BEAM
+//! peer (`tests/bif_dispatch.rs`); the `erly-pg-tokio` client itself is already
+//! tested against the real OTP wire in its own integration tests, so mocking at
+//! the adapter boundary is the right seam. The host surface drives
+//! `PgHostBifDispatch` against a *real* supervised pg host -- no mocking of the
+//! host (`tests/host_bif_dispatch.rs`). `tests/oracle.rs` loads the committed
+//! `tests/oracles/pg_oracle.toml` and asserts each entry against the live host
+//! (and the client mock for the standalone-pg badarg entry), per ADR 0008.
 //!
 //! ## OTP citations
 //!
