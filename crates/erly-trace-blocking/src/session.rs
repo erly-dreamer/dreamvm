@@ -491,7 +491,7 @@ impl<'a, A: Adapter> Iterator for TraceSession<'a, A> {
         // guard at this layer too is defensive duplication of the
         // consumer's safe arm -- see the "defensive belt-and-
         // suspenders state as load-bearing without checking the
-        // consumer's safety arm" pitfall in CLAUDE.md.
+        // consumer's safety arm" pitfall in AGENTS.md.
         match self.next_event() {
             Ok(Some(event)) => Some(Ok(event)),
             Ok(None) => None,

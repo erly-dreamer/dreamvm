@@ -817,20 +817,21 @@ opportunity, but per the trust model that is out of scope.
   `TraceClientError::Adapter` on send failure.
 - **Recv-flag match-spec** (`tests/recv_flag.rs`, 2 tests):
   setting the `recv` global flag installs a `receive`
-  match-spec via `dbg:tp(erlang, '_', '_', ...)` during
-  `start()`; omitting `recv` skips the receive match-spec
-  RPC.
+  match-spec via `erlang:trace_pattern('receive', MatchSpec, [])`
+  during `start()`; omitting `recv` skips the receive
+  match-spec RPC.
 - **Real-OTP integration** (`tests/realotp.rs`, 3 tests):
   happy-path iterate-to-completion, explicit stop
   mid-session, post-condition trace state cleared. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
   the OTP toolchain is absent; no `#[ignore]`.
 - **Inline unit tests**: `src/session.rs` (17 tests,
+  `is_badrpc` detection and reply parsing --
+  `check_trace_pattern_reply_*`, `check_setup_reply_*`,
+  `parse_listen_port_reply_*`); `src/limits.rs` (4 tests,
   `Limits` enforcement -- max_events, max_duration,
-  read_timeout, constructor rejection); `src/limits.rs`
-  (4 tests, per-limit-combination boundary cases);
-  `src/error.rs` (2 tests, `TraceClientError::Display`
-  correctness).
+  read_timeout boundary cases); `src/error.rs` (2 tests,
+  `TraceClientError::Display` correctness).
 - **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out): the wire-format and event-shape oracles are owned by
   `erly-trace-events` (which inherits `erly-etf`'s
