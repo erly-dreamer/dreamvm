@@ -226,27 +226,30 @@ In `rustix::termios` terms: `tcgetattr`, then mutate the
 `control_modes`, and `special_codes`, then `tcsetattr` with
 `OptionalActions::Drain`.
 
-### Async stdin via tokio
+### Stdin: select watcher + non-blocking read (shipped shape)
 
-`read_nif(TTY, Ref, N)` must NOT block the scheduler. The pattern is
-`BifReturn::Trap(future)` returning a `BoxFuture<Result<Term,
-Exception>>`. The future:
+`read_nif(TTY, Ref, N)` must NOT block the scheduler. The shipped
+shape mirrors the C NIF exactly (an earlier draft used a
+`BifReturn::Trap` future that awaited readability inside `read_nif`;
+that blocked the reader process from handling `disable`/`stop`
+messages and was replaced):
 
-1. Wraps `fd_in` in `tokio::io::unix::AsyncFd::new(fd)`.
-2. Awaits `async_fd.readable()`.
-3. Inside the `Ready` closure, calls `rustix::io::read(fd, &mut
-   buf)` non-blocking. Returns `Ok(<<>>)` on `EAGAIN`/`EINTR` (the
-   reader loop matches on `{ok, <<>>}` and re-loops).
-4. Returns `{ok, <<bytes...>>}` or `{error, closed}` on EOF.
+- `tty_select(TTY, Ref)` arms a ONE-SHOT readability watcher: a
+  tokio task awaiting `AsyncFd::readable()` on `fd_in` that delivers
+  `{select, TTY, Ref, ready_input}` to the calling (reader) process
+  via `inet_async_inbox` -- the `enif_select(ERL_NIF_SELECT_READ)`
+  equivalent.
+- `read_nif(TTY, Ref, N)` performs ONE synchronous non-blocking
+  `read(2)` (the fd is `O_NONBLOCK` from `tty_init/2`): `{ok, Bin}`
+  on data, `{ok, <<>>}` on EAGAIN/EINTR, `{error, closed}` on
+  EOF/EIO. On the `{ok, _}` paths it re-arms the watcher before
+  returning, matching `prim_tty_nif.c`'s fall-through `enif_select`.
+  `prim_tty.erl` `reader_loop/2` then waits for the next select
+  wake-up.
 
-DREAM's scheduler resumes the calling process when the future
-completes. The reader Erlang process loops on this, which means
-each `read` is one scheduler trap. `prim_tty.erl` `reader_read/2`
-already handles the `{ok, <<>>}` -> re-loop case.
-
-`fd_in` is the raw stdin fd (typically 0). DREAM does NOT wrap it
-in `tokio::fs::File` -- that would split ownership; the AsyncFd is
-re-created per call from the bare fd.
+`fd_in` is the raw stdin fd (typically 0), resolved to a safe
+`BorrowedFd<'static>` via `rustix::stdio` (the crate forbids
+`unsafe`).
 
 ### Synchronous fd ops
 

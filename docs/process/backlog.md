@@ -803,6 +803,29 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
+- **ETS match-spec guards reject `is_record`.** OTP's match-spec guard
+  language supports `is_record/2,3` (`erl_db_util.c` `guard_tab[]`
+  references `is_record_3`); DREAM's `dreamvm-ets` match-spec compiler
+  raises badarg on it. Surfaced by the 2026-06-11 shell layer-peel
+  review (the call-form BIFs `erlang:is_record/2,3` are now
+  implemented; the match-spec evaluator arm is the remaining gap).
+  FIX: add the guard arm in `dreamvm-ets::match_spec` delegating to
+  the same tuple-record test.
+- **`NifStartBifIntercept` panics on a Trap-returning BIF.** The
+  intra-module `-nifs([...])` intercept arm in `dreamvm-interp` only
+  handles `BifReturn::Term` and panics on `BifReturn::Trap`. Latent:
+  `prim_tty:read_nif/3` was exactly that shape until the 2026-06-11
+  reshape to a sync read dodged it. Any future async NIF-intercepted
+  BIF hits the panic the first time it is called via a local call.
+  FIX: thread the Trap future through the intercept arm the same way
+  `CallExt` does.
+- **Kernel boot logs `Supervisor received unexpected message {'DOWN',
+  Ref, process, Pid, normal}`.** Every `--start kernel` boot emits one
+  such error report (observed on all `dream erl` runs). Some DREAM
+  substrate delivers a monitor DOWN that OTP never sees (a monitor not
+  demonitored on the success path, or a DOWN routed to the wrong
+  process). Cosmetic in output but a real divergence; locate the
+  monitor's origin and fix the leak.
 - **ETS compiled match-spec must be a magic ref.** `ets:match_spec_compile/1`
   returns `{'$dream_ms', Spec}` (a tuple); OTP returns a MAGIC REF
   (`erts_db_make_match_prog_ref`), and `ets:is_compiled_ms/1` checks it.

@@ -48,29 +48,24 @@
 //! `prim_tty:load/0`'s case-clause does not crash the user_drv boot at
 //! `crates/dreamvm-interp/src/dispatch/runtime_code_loading.rs::load_nif`.
 //!
-//! ## Why still `#[ignore]`
+//! ## The last three layers (now green)
 //!
-//! After the PCRE class-quirks translation in `re:compile` and the
-//! Phase 2 terminfo NIF surface (`setupterm_nif`, `tigetnum_nif`,
-//! `tigetflag_nif`, `tigetstr_nif`, `tputs_nif`, `tinfo_nif`) landed,
-//! `user_drv:init/1` clears `prim_tty:init/1` and proceeds to register
-//! its signal handler via `gen_event:add_handler(erl_signal_server,
-//! prim_tty_sighandler, ...)`. The handler's `init/1` calls
-//! `os:set_signal/2` which DREAM does not yet provide as a BIF, so the
-//! `gen_event:server_add_handler/4` path raises `undef` and `user_drv`
-//! terminates with `{badmatch, {'EXIT', {undef, [{os, set_signal, 2,
-//! ...}, ...]}}}`. The supervisor then bails on `nouser` and boot
-//! aborts.
+//! After `os:set_signal/2` and the terminfo surface landed, three more
+//! substrate gaps stood between boot and a working REPL:
 //!
-//! This is the next gap on the interactive-shell path: wire
-//! `os:set_signal/2` (and the companion `os:signal/0`) through the
-//! `dreamvm-signal-substrate` so `prim_tty_sighandler:init/1` succeeds.
-//!
-//! ## Drop the `#[ignore]` when
-//!
-//! `os:set_signal/2` is registered as a BIF and the signal-substrate
-//! wiring routes SIGWINCH / SIGCONT into the registered handler.
-//! Re-run this test; it should print `2` within 15 seconds.
+//! 1. **`erlang:is_record/2,3` missing.** OTP 29's `erl_eval` calls
+//!    them in guard position; IR lowering failed with unknown-BIF, the
+//!    shell died `undef` on `erl_eval:new_bindings/0`, and `user_drv`
+//!    restart-looped (`*** ERROR: Shell process terminated!`).
+//! 2. **`prim_tty:tty_select/2` was a stub.** No
+//!    `{select, TTY, Ref, ready_input}` notification ever reached the
+//!    reader, so `reader_loop` never woke to read stdin. Fixed with a
+//!    one-shot readability watcher (the `enif_select` equivalent) plus
+//!    a C-faithful synchronous `read_nif` that re-arms it.
+//! 3. **Group-leader inheritance was spawn_link-only.** Plain `spawn`
+//!    dropped the parent, so every process self-reported as its own GL
+//!    and the shell's io_requests were sent to the shell itself. Fixed
+//!    in `ProcessTable::try_spawn_from`.
 
 #![cfg(unix)]
 
@@ -158,7 +153,6 @@ fn spawn_dreamvm_cli(
 /// write `1+1.\n` to stdin, and assert `2` appears on the combined
 /// stdout/stderr stream.
 #[test]
-#[ignore = "prim_tty:init/1: re:compile/2 rejects OTP ANSI regex (PCRE vs RE2 syntax); see file docs"]
 fn dream_erl_evaluates_one_plus_one() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

@@ -52,52 +52,57 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Interactive Erlang shell -- Phase 3+ smoke (`dream erl` REPL).** Phases
-1-4 of the design doc all landed: prim_tty NIF surface (Phase 1 + 1b
-async read), terminfo NIFs (Phase 2), boot-flag wiring (`dream erl`
-subcommand, Phase 4 partial). Phase 3 smoke advances layer by layer
-through each substrate gap as it surfaces. Layers cleared this batch:
-**NifStart BIF intercept** (architectural — DREAM was missing intra-
-module BIF intercept for `-nifs([..])`-declared functions; cross-module
-already worked); **PCRE preprocessor** for OTP's ANSI_REGEXP (Rust regex
-crate rejects PCRE class quirks; minimal translator); **terminfo NIF
-surface** via the `terminfo` crate (system terminfo DB); **`os:set_signal/2`**
-with tokio signal-watcher substrate (`dreamvm-resources::os_signal_inbox`
-+ scheduler drain); **`init:get_status/0`** intercept. Current blocker:
-shell process exits normally and supervisor restart-loops -- being
-investigated. After Phase 3 green, Phase 5 polish (tab completion +
-history) finishes the path.
+**Interactive Erlang shell -- Phase 5 polish + `dream erl` UX.** The
+Phase 3/4 DoD is GREEN: `dream erl` (via `daemon --shell --start
+kernel` + OTP `-pa` paths) boots the real user_drv/group/shell stack,
+prints the Eshell banner and `1>` prompt, and `1+1.` evaluates to `2`
+(`crates/dreamvm-cli/tests/dream_erl_smoke.rs` un-ignored and green).
+Remaining for the headline UX:
+
+1. **Zero-config `dream erl`.** Bare `dream erl` today boots without
+   OTP: no `--start kernel`, no OTP ebin paths, so the shell never
+   starts. Resolve the pinned/installed OTP lib dir (mise install,
+   `DREAM_OTP_ROOT`, or release layout) and auto-start kernel in
+   shell mode, so `dream erl` alone opens the REPL.
+2. **Real-pty smoke** -- the committed smoke drives pipes (dumb-mode
+   catch arm). Verify the raw-mode path under a pty (isatty=true,
+   edlin line editing) once 1 lands.
+3. **Phase 5 polish** -- tab completion, history (`group_history`),
+   ANSI prompt; per the design doc these should mostly "just work"
+   once the NIF surface is sound -- verify, do not assume.
 
 ## Up next
 
-1. **Phase 3 shell restart loop** -- under diagnosis on the pool. Root
-   cause likely: stdin EOF on the smoke test triggers shell exit; need
-   real pty or graceful single-shot eval mode.
-
-2. **Phase 1b pty test race open question** -- multi_thread runtime
+1. **Phase 1b pty test race open question** -- multi_thread runtime
    landed for one path; the second still hangs on the dev-container
    pty's master-to-slave forwarding limit. Documented; un-ignore once
    the substrate change is sound.
 
-3. **`code:atomic_load/1`** -- single-node atomic load BIF. Cluster-meaning
+2. **`code:atomic_load/1`** -- single-node atomic load BIF. Cluster-meaning
    doc landed; BIF itself queued.
 
-4. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
+3. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
    `timer:cancel` broken.
 
-5. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
+4. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
    + `Scheduler::run_one` autoload gate wired. Verify with a real
    `mix release --mode embedded` flow once Chain A AC lands.
 
 ## Last completed
 
-**Phase 15 -- interactive shell layer-peel + production surfaces.**
-Advanced the `dream erl` Phase 3 smoke through six substrate layers
-(headline: intra-module BIF intercept for `-nifs([..])`-declared
-functions via a new `NifStartBifIntercept` IR variant), closed
-several production gaps (inets step 4 green, dets ops, rebar3 cliff
-#4, erts_debug surface, crashdump round-trip, GC tracer ordering,
-HO BIF pdict drain), and closed fresh-eyes rounds v4-v10. Detail in
+**Phase 3/4 shell smoke green -- three stacked substrate fixes.**
+The `dream erl` restart-loop diagnosis bottomed out in three distinct
+bugs, each load-bearing for the REPL: (1) `erlang:is_record/2,3`
+missing -- OTP-29 `erl_eval` uses them in guards, so the module failed
+IR lowering and the shell died `undef` on every start (user_drv
+restart loop); (2) `prim_tty:tty_select/2` was a stub -- no
+`{select, ...}` wake-up ever reached the reader; now a one-shot tokio
+readability watcher delivers it via `inet_async_inbox`, and `read_nif`
+is the C-faithful ONE non-blocking read + re-arm; (3) **group-leader
+inheritance was spawn_link-only** -- plain `spawn` dropped the parent,
+so every process was its own GL and io_requests routed to the caller
+itself; fixed via `ProcessTable::try_spawn_from` (+ the dist
+`DOP_SPAWN_REQUEST` handlers now apply the wire-carried GL). Detail in
 the git log.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
