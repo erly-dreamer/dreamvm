@@ -19,10 +19,21 @@ libfuzzer-sys = "0.4"
 [dependencies.dreamvm-etf]
 path = ".."
 
+[dependencies.dreamvm-atom-table]
+path = "../../dreamvm-atom-table"
+
 # Fuzz targets are compiled as separate binaries.
 [[bin]]
 name = "decode_etf"
 path = "fuzz_targets/decode_etf.rs"
+test = false
+doc = false
+
+# Exercises the binary_to_term/2 path: safe-mode atom prescan plus depth/size
+# limit enforcement. Distinct from decode_etf, which only covers /1.
+[[bin]]
+name = "decode_etf_opts"
+path = "fuzz_targets/decode_etf_opts.rs"
 test = false
 doc = false
 

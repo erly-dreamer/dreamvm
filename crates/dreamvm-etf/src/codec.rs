@@ -262,15 +262,34 @@ pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), 
                 push_sequential(&mut stack, rest, 3, payload)?;
             }
             TAG_FUN_EXT => {
-                // NUM_FREE + pid + module atom + index + uniq + free_vars*.
-                // Module atom is at a computed offset; safest to skip pushing here
-                // and let the full decoder handle it (this tag is rejected by
-                // etf_to_dream_unindexed anyway).
+                // Legacy FUN_EXT (tag 117). DREAM's decoder (erly-etf) does not
+                // produce this shape from a modern OTP encoder and the conversion
+                // path rejects it, so there is nothing for the safe prescan to
+                // admit. Reject it here too rather than skip past unscanned bytes.
+                return Err(EtfError::UnsupportedTermShape {
+                    reason: "binary_to_term [safe]: legacy FUN_EXT not supported in safe prescan",
+                });
             }
             TAG_NEW_FUN_EXT => {
-                // 4-byte size + arity + 16-byte uniq + index + num_free
-                // + module atom + old_index + old_uniq + pid + free_vars*.
-                // Safe-mode rejects Fun terms via a separate check; skip atom push.
+                // NEW_FUN_EXT body: size(4) arity(1) uniq(16) index(4)
+                // num_free(4) module(atom) old_index(int) old_uniq(int)
+                // pid free_vars*.  The module atom and the free-variable terms
+                // can introduce new atoms, so they must pass the [safe] check
+                // exactly as OTP's `dec_atom(... flags)` does for the same fields
+                // (external.c NEW_FUN_EXT arm).  Navigate to the module atom,
+                // then step past old_index / old_uniq / pid to reach the free
+                // vars and push each onto the work stack.
+                let num_free = read_u32(payload, rest + 1 + 16 + 4)? as usize;
+                let module_at = rest + 4 + 1 + 16 + 4 + 4;
+                stack.push(module_at);
+                // old_index, old_uniq, then the creator pid (whose node atom is
+                // checked under [safe] too), then num_free free-var terms.
+                let mut p = term_byte_width(payload, module_at)?; // past module atom
+                p = term_byte_width(payload, p)?; // past old_index
+                p = term_byte_width(payload, p)?; // past old_uniq
+                stack.push(p); // creator pid -- node atom must pass [safe]
+                p = term_byte_width(payload, p)?; // past pid
+                push_sequential(&mut stack, p, num_free, payload)?;
             }
             TAG_LOCAL_EXT => { /* extension; no known child terms */ }
             TAG_COMPRESSED => {
@@ -863,6 +882,128 @@ mod tests {
         assert_eq!(bytes[1], 120, "expected V4_PORT_EXT tag 120");
         let decoded = binary_to_term(&bytes).unwrap();
         assert_eq!(decoded, term, "Port round-trip via term_to_binary");
+    }
+
+    /// External `fun M:F/A` round-trips through the full codec, emitting
+    /// EXPORT_EXT (tag 113).
+    ///
+    /// The golden byte vector is the OTP-29.0.1 differential:
+    /// `term_to_binary(fun erlang:length/1)` produces exactly these bytes (and
+    /// OTP decodes DREAM's bytes back to `fun erlang:length/1`). Verified
+    /// locally via `mise exec -- erl -noshell` against the pinned OTP.
+    #[test]
+    fn round_trip_external_fun() {
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind};
+        let module = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"erlang").unwrap(), 0, 0);
+        let function = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"length").unwrap(), 0, 0);
+        let term = Term::fun(FunClosure {
+            module,
+            function,
+            arity: 1,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        let bytes = term_to_binary(&term).unwrap();
+        // OTP golden: [131, 113, 119,6,"erlang", 119,6,"length", 97, 1].
+        let expected: &[u8] = &[
+            131, 113, 119, 6, b'e', b'r', b'l', b'a', b'n', b'g', 119, 6, b'l', b'e', b'n', b'g',
+            b't', b'h', 97, 1,
+        ];
+        assert_eq!(bytes, expected, "EXPORT_EXT bytes must match OTP exactly");
+        assert_eq!(
+            binary_to_term(&bytes).unwrap(),
+            term,
+            "external fun round-trip"
+        );
+    }
+
+    /// Local closure round-trips through the full codec, emitting NEW_FUN_EXT
+    /// (tag 112). OTP: `term_to_binary(fun() -> ok end)`.
+    #[test]
+    fn round_trip_local_fun() {
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid as DreamPid};
+        let module = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"mymod").unwrap(), 0, 0);
+        let creator = DreamPid::new(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            7,
+            0,
+            0,
+        ));
+        let term = Term::fun(FunClosure {
+            module: module.clone(),
+            function: module,
+            arity: 0,
+            fun_label: u32::MAX,
+            env: vec![Term::from(7i64)],
+            index: 2,
+            old_uniq: 11,
+            new_uniq: Some(Box::new([0x5Au8; 16])),
+            kind: FunKind::Local,
+            creator: Some(creator),
+        });
+        let bytes = term_to_binary(&term).unwrap();
+        assert_eq!(bytes[0], 131, "missing ETF version prefix");
+        assert_eq!(bytes[1], 112, "expected NEW_FUN_EXT tag 112");
+        assert_eq!(
+            binary_to_term(&bytes).unwrap(),
+            term,
+            "local fun round-trip"
+        );
+    }
+
+    /// Safe-mode rejects a NEW_FUN_EXT whose module atom is not interned, and
+    /// admits it once the atom is known -- the prescan must navigate the fun
+    /// body and apply the [safe] atom check to the module atom, matching OTP's
+    /// `dec_atom(... flags)` for NEW_FUN_EXT (external.c).
+    #[test]
+    fn safe_checks_fun_module_atom() {
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid as DreamPid};
+        let module = AtomIndex::pack(
+            erly_symbols::Atom::from_utf8(b"novel_fun_mod").unwrap(),
+            0,
+            0,
+        );
+        let creator = DreamPid::new(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+            0,
+        ));
+        let term = Term::fun(FunClosure {
+            module: module.clone(),
+            function: module,
+            arity: 0,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: Some(Box::new([0u8; 16])),
+            kind: FunKind::Local,
+            creator: Some(creator),
+        });
+        let bytes = term_to_binary(&term).unwrap();
+
+        let at = make_atom_table();
+        let rejected = binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default());
+        assert!(
+            matches!(rejected, Err(EtfError::SafeAtomRejected { .. })),
+            "safe must reject a fun whose module atom is novel, got: {rejected:?}"
+        );
+
+        // Once the node atom table knows nonode@nohost (pid node) and the
+        // module atom, the prescan admits the payload.
+        at.intern("novel_fun_mod").unwrap();
+        at.intern("nonode@nohost").unwrap();
+        let accepted = binary_to_term_with_opts(&bytes, true, &at, DecodeLimits::default());
+        assert!(
+            accepted.is_ok(),
+            "safe must accept a fun once its atoms are interned, got: {accepted:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

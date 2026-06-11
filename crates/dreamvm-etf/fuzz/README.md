@@ -8,16 +8,31 @@ Enforces the resilience.md guarantee for the ETF format-boundary tier:
 > external-term-format buffer produces `Err(EtfError::...)`, not a panic.
 > The caller decides whether to abort, log, or surface the error.
 
-Any input that causes `binary_to_term` to panic rather than return `Err` is a
-P1 bug. This fuzz target catches those before they reach production.
+Any input that causes a decode to panic rather than return `Err` is a P1 bug.
+These fuzz targets catch those before they reach production.
 
-## Entry point
+## Entry points
+
+Two targets cover the two decode paths:
+
+### `decode_etf`
 
 `dreamvm_etf::binary_to_term(bytes: &[u8]) -> Result<Term, EtfError>`
 
-Decodes a 131-prefixed OTP external-term-format buffer into a DREAM term.
-The fuzz target calls this function on arbitrary byte inputs and treats any
-Rust panic (i.e. any non-zero exit from the fuzzer child process) as a finding.
+The `binary_to_term/1` path. Decodes a 131-prefixed OTP external-term-format
+buffer into a DREAM term.
+
+### `decode_etf_opts`
+
+`dreamvm_etf::binary_to_term_with_opts(bytes, safe, &AtomTable, DecodeLimits)`
+
+The `binary_to_term/2` path. Drives the raw-byte scanners that only `/2`
+reaches -- the safe-mode atom prescan (`prescan_atoms_safe`, `term_byte_width`)
+and the depth/size guard (`check_depth`) -- with both `safe = true` and a tight
+limit set so every scanner branch is exercised.
+
+Both targets call their function on arbitrary byte inputs and treat any Rust
+panic (i.e. any non-zero exit from the fuzzer child process) as a finding.
 
 ## Corpus
 
@@ -46,7 +61,8 @@ cargo +nightly fuzz run decode_etf \
 Or from `crates/dreamvm-etf/fuzz/`:
 
 ```
-cargo +nightly fuzz run decode_etf
+cargo +nightly fuzz run decode_etf       # binary_to_term/1
+cargo +nightly fuzz run decode_etf_opts  # binary_to_term/2 (prescan + limits)
 ```
 
 To list all fuzz targets:

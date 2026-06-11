@@ -23,13 +23,22 @@
 //! free, which is strictly more capable than the old reject-Map behaviour and
 //! matches OTP (maps are distributable).
 //!
-//! Shapes with no DREAM analogue (`BitBinary`, `Export`, `NewFun`,
-//! `AtomCacheRef`, `NativeRecord`) surface as
-//! [`EtfError::UnsupportedTermShape`]. `Port` round-trips via `Repr::Port`.
+//! `Port` round-trips via `Repr::Port`. Funs round-trip too: `Export`
+//! (EXPORT_EXT, external `fun M:F/A`) and `NewFun` (NEW_FUN_EXT, local
+//! closures) map to `Repr::Fun`, and `Repr::Fun` encodes back to the matching
+//! shape (a local closure needs its `new_uniq` MD5 and `creator` pid to encode).
+//!
+//! Shapes with no DREAM analogue (`BitBinary`, `AtomCacheRef`, `NativeRecord`)
+//! surface as [`EtfError::UnsupportedTermShape`].
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term};
-use erly_etf::{BigInt as EtfBigInt, EtfFloat, Sign as EtfSign, Term as EtfTerm};
+use dreamvm_term::{
+    AtomIndex, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term,
+};
+use erly_etf::{
+    BigInt as EtfBigInt, EtfFloat, Export as EtfExport, NewFun as EtfNewFun, Sign as EtfSign,
+    Term as EtfTerm,
+};
 use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
@@ -186,13 +195,61 @@ fn etf_to_dream_with(
             Ok(Term(Repr::Port(dream_port)))
         }
 
-        EtfTerm::Export(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Export (fun M:F/A) decode not supported",
-        }),
+        // EXPORT_EXT (tag 113) -- an external `fun M:F/A` reference. Built as an
+        // external `FunClosure` with no environment; the interpreter dispatches
+        // it by MFA at call time, so `fun_label` carries the `u32::MAX`
+        // "resolve at call time" sentinel (mirrors the loader's literal-table
+        // lowering in `dreamvm-ir::lower`). OTP source:
+        // `erts/emulator/beam/external.c` `dec_term` EXPORT_EXT arm +
+        // `erl_fun.h` (`is_external_fun`).
+        EtfTerm::Export(e) => {
+            let module = AtomIndex::pack(e.module.clone(), 0, 0);
+            let function = AtomIndex::pack(e.function.clone(), 0, 0);
+            Ok(Term::fun(FunClosure {
+                module,
+                function,
+                arity: u32::from(e.arity),
+                fun_label: u32::MAX,
+                env: Vec::new(),
+                index: 0,
+                old_uniq: 0,
+                new_uniq: None,
+                kind: FunKind::External,
+                creator: None,
+            }))
+        }
 
-        EtfTerm::NewFun(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "NewFun decode not supported; deferred with code-loading",
-        }),
+        // NEW_FUN_EXT (tag 112) -- a local closure. Carries the 16-byte MD5
+        // `uniq`, the per-module `index`, the legacy `old_uniq`, the creator
+        // pid, and the free-variable environment. `fun_label` is the
+        // "resolve at call time" sentinel: an ETF-decoded fun has no entry
+        // label until it is resolved against the loaded module's fun table
+        // (OTP does this at call time via `erts_fun_entry_get_or_make_stub`).
+        // NEW_FUN_EXT carries no function-name atom, so `function` mirrors
+        // `module` as a placeholder until the entry is resolved -- the same
+        // shape `dreamvm-ir::lower` produces for ETF-sourced funs.
+        // OTP source: `erts/emulator/beam/external.c` `dec_term` NEW_FUN_EXT arm.
+        EtfTerm::NewFun(f) => {
+            let module = AtomIndex::pack(f.module.clone(), 0, 0);
+            let function = module.clone();
+            let env: Result<Vec<Term>, EtfError> = f
+                .free_vars
+                .iter()
+                .map(|v| etf_to_dream_with(v, mk_atom))
+                .collect();
+            Ok(Term::fun(FunClosure {
+                module,
+                function,
+                arity: u32::from(f.arity),
+                fun_label: u32::MAX,
+                env: env?,
+                index: f.index,
+                old_uniq: u32::try_from(f.old_uniq).unwrap_or(0),
+                new_uniq: Some(Box::new(f.uniq)),
+                kind: FunKind::Local,
+                creator: Some(DreamPid::new(f.pid.clone())),
+            }))
+        }
 
         EtfTerm::AtomCacheRef(_) => Err(EtfError::UnsupportedTermShape {
             reason: "AtomCacheRef should be resolved by the dist codec before conversion",
@@ -328,23 +385,11 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
             Ok(EtfTerm::Port(erl_port))
         }
 
-        // OTP encodes local funs as NEW_FUN_EXT and external funs as EXPORT_EXT.
-        // DREAM now carries the creator pid (`FunClosure.creator`, stamped at
-        // make_fun3 runtime) and `old_uniq`, but NOT the 16-byte MD5 `uniq` that
-        // NEW_FUN_EXT requires (`erly_etf::write_new_fun` writes `f.uniq`; OTP's
-        // fun-entry identity hashes that MD5 -- `erl_fun.c:84` memcmp on
-        // `fe->uniq`). DREAM does not compute the MD5 (it is not needed for
-        // Display or term ordering), so a faithful NEW_FUN_EXT cannot be
-        // produced without fabricating the digest -- which would make the
-        // re-decoded fun fail to match the loaded module's fun entry on the
-        // receiving node. The MD5 computation is the remaining step before the
-        // encoder can land.
-        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT path;
-        // erts/emulator/beam/erl_fun.c:60-85 (uniq is the identity key).
-        Repr::Fun(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Fun terms are not ETF-serialisable; NEW_FUN_EXT needs the \
-                     16-byte MD5 uniq DREAM does not compute",
-        }),
+        // OTP encodes external `fun M:F/A` references as EXPORT_EXT (tag 113)
+        // and local closures as NEW_FUN_EXT (tag 112).
+        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT /
+        // EXPORT_EXT paths.
+        Repr::Fun(closure) => fun_to_etf(closure),
 
         // Resources are not ETF-serialisable. OTP raises an error if Erlang
         // code attempts to pass a resource through the external term format.
@@ -388,6 +433,65 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
         sign: etf_sign,
         digits: bytes,
     })
+}
+
+/// Encode a `FunClosure` to its ETF form: EXPORT_EXT for external `fun M:F/A`
+/// references, NEW_FUN_EXT for local closures.
+///
+/// External funs need only module / function / arity, all of which the closure
+/// carries, so they always encode. Local closures need the 16-byte MD5 `uniq`
+/// (`FunClosure.new_uniq`) and the creator pid (`FunClosure.creator`) for a
+/// faithful NEW_FUN_EXT; a closure missing either cannot be encoded without
+/// fabricating identity bytes, which would make the re-decoded fun fail to
+/// match the loaded module's fun entry on the receiving node, so we return an
+/// error rather than emit a divergent term.
+///
+/// OTP source: `erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT /
+/// EXPORT_EXT paths; `erl_fun.c` (the `uniq` MD5 is the fun-entry identity key).
+fn fun_to_etf(closure: &FunClosure) -> Result<EtfTerm, EtfError> {
+    // OTP caps function arity at 255 and encodes it in a single byte on both
+    // the EXPORT_EXT and NEW_FUN_EXT wire shapes.
+    let arity = u8::try_from(closure.arity).map_err(|_| EtfError::UnsupportedTermShape {
+        reason: "fun arity exceeds the 255 ETF wire limit",
+    })?;
+
+    match closure.kind {
+        FunKind::External => Ok(EtfTerm::Export(EtfExport {
+            module: closure.module.atom().clone(),
+            function: closure.function.atom().clone(),
+            arity,
+        })),
+        FunKind::Local => {
+            let uniq = closure
+                .new_uniq
+                .as_ref()
+                .ok_or(EtfError::UnsupportedTermShape {
+                    reason: "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
+                })?;
+            let creator = closure
+                .creator
+                .as_ref()
+                .ok_or(EtfError::UnsupportedTermShape {
+                    reason: "local fun cannot be ETF-encoded without its creator pid",
+                })?;
+            let free_vars: Result<Vec<EtfTerm>, EtfError> =
+                closure.env.iter().map(dream_to_etf_inner).collect();
+            Ok(EtfTerm::NewFun(EtfNewFun {
+                // The encoder recomputes `size` from the body, so 0 is fine.
+                size: 0,
+                arity,
+                uniq: **uniq,
+                index: closure.index,
+                module: closure.module.atom().clone(),
+                // OTP emits OldIndex / OldUniq through encode_small; DREAM keeps
+                // `index` and `old_uniq` as the source of those legacy fields.
+                old_index: i32::try_from(closure.index).unwrap_or(0),
+                old_uniq: i32::try_from(closure.old_uniq).unwrap_or(0),
+                pid: creator.inner().clone(),
+                free_vars: free_vars?,
+            }))
+        }
+    }
 }
 
 /// Build a `Repr::Map` from key/value pairs, enforcing DREAM's map invariant:
@@ -591,5 +695,109 @@ mod tests {
             panic!("expected EtfTerm::Port, got {etf_out:?}");
         };
         assert_eq!(out_port, &erl_port, "round-trip preserves Port identity");
+    }
+
+    /// External `fun M:F/A` round-trips via EXPORT_EXT (tag 113).
+    ///
+    /// OTP encodes `fun erlang:length/1` as EXPORT_EXT and decodes it back to
+    /// an external fun. DREAM must do the same; before this fix the encoder
+    /// rejected every `Repr::Fun`.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` `enc_term` / `dec_term`
+    /// EXPORT_EXT arms.
+    #[test]
+    fn external_fun_round_trips() {
+        let at = atom_table();
+        let module = AtomIndex::pack(ErlAtom::from_utf8(b"erlang").unwrap(), 0, 0);
+        let function = AtomIndex::pack(ErlAtom::from_utf8(b"length").unwrap(), 0, 0);
+        let dream_in = Term::fun(FunClosure {
+            module,
+            function,
+            arity: 1,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        assert!(matches!(etf, EtfTerm::Export(_)), "got {etf:?}");
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        let Repr::Fun(ref c) = dream_out.0 else {
+            panic!("expected Repr::Fun, got {dream_out:?}");
+        };
+        assert_eq!(c.module.atom().as_str(), "erlang");
+        assert_eq!(c.function.atom().as_str(), "length");
+        assert_eq!(c.arity, 1);
+        assert_eq!(c.kind, FunKind::External);
+    }
+
+    /// Local closure round-trips via NEW_FUN_EXT (tag 112) when it carries the
+    /// 16-byte MD5 `uniq` and the creator pid.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` `enc_term` / `dec_term`
+    /// NEW_FUN_EXT arms.
+    #[test]
+    fn local_fun_round_trips() {
+        let at = atom_table();
+        let module = AtomIndex::pack(ErlAtom::from_utf8(b"mymod").unwrap(), 0, 0);
+        let creator = DreamPid::new(erly_symbols::Pid::new(
+            ErlAtom::from_utf8(b"nonode@nohost").unwrap(),
+            7,
+            0,
+            0,
+        ));
+        let dream_in = Term::fun(FunClosure {
+            module: module.clone(),
+            function: module,
+            arity: 0,
+            fun_label: u32::MAX,
+            env: vec![Term::from(42i64)],
+            index: 3,
+            old_uniq: 99,
+            new_uniq: Some(Box::new([0xABu8; 16])),
+            kind: FunKind::Local,
+            creator: Some(creator),
+        });
+
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        assert!(matches!(etf, EtfTerm::NewFun(_)), "got {etf:?}");
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        let Repr::Fun(ref c) = dream_out.0 else {
+            panic!("expected Repr::Fun, got {dream_out:?}");
+        };
+        assert_eq!(c.module.atom().as_str(), "mymod");
+        assert_eq!(c.arity, 0);
+        assert_eq!(c.index, 3);
+        assert_eq!(c.kind, FunKind::Local);
+        assert_eq!(c.new_uniq.as_deref(), Some(&[0xABu8; 16]));
+        assert_eq!(c.env, vec![Term::from(42i64)]);
+    }
+
+    /// A local closure missing its MD5 `uniq` cannot be encoded: NEW_FUN_EXT
+    /// needs the digest and DREAM must not fabricate it.
+    #[test]
+    fn local_fun_without_uniq_is_error() {
+        let at = atom_table();
+        let module = AtomIndex::pack(ErlAtom::from_utf8(b"mymod").unwrap(), 0, 0);
+        let dream_in = Term::fun(FunClosure {
+            module: module.clone(),
+            function: module,
+            arity: 0,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        assert!(matches!(
+            dream_to_etf(&dream_in, &at),
+            Err(EtfError::UnsupportedTermShape { .. })
+        ));
     }
 }
