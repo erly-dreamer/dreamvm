@@ -709,6 +709,56 @@ fn dream_to_etf_group_map_converts() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// etf_to_dream_group decode symmetry (group() :: term())
+//
+// `dream_to_etf_group` (encode) accepts Map and Port group keys, but the
+// result path `etf_groups_to_dream_list` -> `etf_to_dream_group` (decode) must
+// be able to decode every shape the encode path emits, or `which_groups/1` and
+// `monitor_scope/1` lose group keys OTP returns. OTP accepts both:
+//   #{a => 1} and a port term are valid `group()` keys round-tripped through
+//   the scope's ETS table (pg.erl `-type group() :: term().`).
+// ---------------------------------------------------------------------------
+
+/// A map group key survives the encode -> decode round-trip. OTP returns map
+/// group keys verbatim from `which_groups/1`, so the decode path must rebuild
+/// the map rather than rejecting it as an unsupported ETF shape.
+#[test]
+fn etf_to_dream_group_round_trips_map_key() {
+    let table = fresh_atom_table();
+    // #{workers => 1}
+    let original = Term::map_from_pairs(vec![(atom_term("workers"), Term(Repr::Int(1)))]);
+    let etf = dream_to_etf_group(&original).expect("map group encodes");
+    let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("map group decodes");
+    match decoded.into_repr() {
+        Repr::Cons(cell) => assert_eq!(
+            cell.0, original,
+            "decoded map group must equal the original map term"
+        ),
+        other => panic!("expected a one-element list, got {other:?}"),
+    }
+}
+
+/// A port group key survives the encode -> decode round-trip. The encode path
+/// already emits `EtfTerm::Port`; the decode path must rebuild `Repr::Port`.
+#[test]
+fn etf_to_dream_group_round_trips_port_key() {
+    let table = fresh_atom_table();
+    let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
+    let original = Term(Repr::Port(dreamvm_term::Port::new(
+        erly_symbols::Port::new(node, 7, 1),
+    )));
+    let etf = dream_to_etf_group(&original).expect("port group encodes");
+    let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("port group decodes");
+    match decoded.into_repr() {
+        Repr::Cons(cell) => assert_eq!(
+            cell.0, original,
+            "decoded port group must equal the original port term"
+        ),
+        other => panic!("expected a one-element list, got {other:?}"),
+    }
+}
+
 /// Fun group name stays unsupported: NEW_FUN_EXT needs an MD5 uniq + creator
 /// pid that DREAM's FunClosure does not carry, so a faithful encoding is
 /// impossible.

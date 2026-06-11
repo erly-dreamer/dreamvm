@@ -33,10 +33,21 @@
 //!
 //! ## Supported shapes (etf -> dream, result conversion)
 //!
+//! The decode path mirrors the encode path: every shape `dream_to_etf_group`
+//! emits decodes back, so a group key survives a `which_groups/1` /
+//! `monitor_scope/1` round-trip.
+//!
 //! - `Term::Nil` -- `Repr::Nil`
+//! - `Term::{SmallInteger,Integer}` / `Term::BigInt` -- `Repr::Int` / `BigInt`
+//! - `Term::Float` -- `Repr::Float`
 //! - `Term::Atom(Atom)` -- `Repr::Atom(AtomIndex)` via atom table lookup/intern
+//! - `Term::Binary` -- `Repr::Binary`
 //! - `Term::Pid(Pid)` -- `Repr::Pid(dreamvm_term::Pid)`
-//! - `Term::List { elements, tail }` -- proper list as `Cons` chain
+//! - `Term::Port(Port)` -- `Repr::Port(dreamvm_term::Port)`
+//! - `Term::Reference(Ref)` -- `Repr::Ref(dreamvm_term::Ref)`
+//! - `Term::Tuple` -- `Repr::Tuple`
+//! - `Term::List { elements, tail }` -- proper/improper list as `Cons` chain
+//! - `Term::Map` -- a DREAM map via `Term::map_from_pairs` (canonical key order)
 //!
 //! Used for `which_groups` results (list of group-name terms) and for building
 //! the pid-list result from `get_members` / `get_local_members`.
@@ -285,8 +296,10 @@ pub fn etf_groups_to_dream_list(
 
 /// Convert a single `erly_etf::Term` group name to a `dreamvm_term::Term`.
 ///
-/// Covers the shapes that appear as pg group names: atoms, binaries, integers,
-/// tuples, lists, pids.
+/// The inverse of [`dream_to_etf_group`]: every shape the encoder emits decodes
+/// here, so a group key survives the round-trip. `Fun` / `Export` group keys
+/// are the one gap (NEW_FUN_EXT decode is deferred with code-loading, matching
+/// the canonical `dreamvm-etf` converter); they raise `UnsupportedGroupShape`.
 fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgBifError> {
     match etf {
         EtfTerm::Nil => Ok(Term(Repr::Nil)),
@@ -342,6 +355,27 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
         }
 
         EtfTerm::Reference(r) => Ok(Term(Repr::Ref(dreamvm_term::Ref::new(r.clone())))),
+
+        // V4_PORT_EXT (tag 120) -> Repr::Port. The encode path emits ports for
+        // `Repr::Port` group keys, so the decode path must rebuild them or a
+        // port group key would be lost from `which_groups/1` / `monitor_scope/1`.
+        EtfTerm::Port(p) => Ok(Term(Repr::Port(dreamvm_term::Port::new(p.clone())))),
+
+        // MAP_EXT (tag 116) -> a DREAM map. Keys and values decode recursively;
+        // `Term::map_from_pairs` re-imposes DREAM's term-sorted key order (the
+        // same canonical order the encode path reads from), so a map group key
+        // round-trips. OTP returns map group keys verbatim from `which_groups/1`
+        // (`pg.erl` `-type group() :: term().`).
+        EtfTerm::Map(pairs) => {
+            let mut converted = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                converted.push((
+                    etf_to_dream_group(k, atom_table)?,
+                    etf_to_dream_group(v, atom_table)?,
+                ));
+            }
+            Ok(Term::map_from_pairs(converted))
+        }
 
         _ => Err(PgBifError::UnsupportedGroupShape(
             "unsupported ETF group shape",
