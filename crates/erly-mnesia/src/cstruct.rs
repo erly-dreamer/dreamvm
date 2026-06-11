@@ -623,11 +623,6 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
-        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
-        // UnknownTag, so this variant cannot appear in cstruct records.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef in Mnesia cstruct")
-        }
     }
 }
 

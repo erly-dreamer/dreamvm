@@ -71,17 +71,6 @@ pub enum Term {
     /// `NEW_FUN_EXT` (112). A compiled-fun reference with free
     /// variables.
     NewFun(NewFun),
-    /// `ATOM_CACHE_REF` (tag 82). An unresolved atom-cache reference
-    /// as used inside distribution-layer message bodies when
-    /// `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated.
-    ///
-    /// The payload byte is the per-message internal reference index
-    /// (0..N-1 from the distribution header's ref list).  The decoders
-    /// ([`decode_term`](crate::decode_term) and
-    /// [`decode_term_resolving_cache_refs`](crate::decode_term_resolving_cache_refs)) never
-    /// produce this variant directly; it is available for callers that
-    /// construct or inspect terms containing unresolved cache refs.
-    AtomCacheRef(u8),
 }
 
 /// IEEE 754 double wrapped for bit-equal `PartialEq`, `Eq`, and

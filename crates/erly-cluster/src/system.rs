@@ -290,7 +290,6 @@ fn reply_parse_error_from_system_info(
             SrcTd::Map { entries } => Cluster::Map { entries },
             SrcTd::NativeRecord { fields } => Cluster::NativeRecord { fields },
             SrcTd::Binary { bytes } => Cluster::Binary { bytes },
-            SrcTd::AtomCacheRef { index } => Cluster::AtomCacheRef { index },
             SrcTd::OtherShape => Cluster::Other,
         }
     }

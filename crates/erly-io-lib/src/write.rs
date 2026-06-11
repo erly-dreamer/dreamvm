@@ -117,11 +117,6 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
             out.push_str(itoa(i64::from(e.arity)).as_str());
         }
         Term::NewFun(_) => out.push_str("#Fun<...>"),
-        Term::AtomCacheRef(tix) => {
-            out.push_str("#AtomCacheRef<");
-            out.push_str(itoa(i64::from(*tix)).as_str());
-            out.push('>');
-        }
     }
 }
 

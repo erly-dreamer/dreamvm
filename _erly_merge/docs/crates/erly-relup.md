@@ -329,7 +329,7 @@ caveat applies.
 - **`tests/unit_term_shapes.rs`** (22 tests). Hand-constructed
   `Term` values for each low-level instruction tag; asserts the
   produced `LowLevelInstruction` shape.
-- **`tests/unit_errors.rs`** (40 tests). Per-`RelupError`-variant
+- **`tests/unit_errors.rs`** (39 tests). Per-`RelupError`-variant
   negative paths including high-level instruction tags that fire
   `HighLevelInstructionInRelup`.
 - **`tests/realfixture.rs`** (2 tests). Decode committed `.relup`

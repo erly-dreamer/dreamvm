@@ -171,9 +171,6 @@ pub(crate) fn fmt_term(
                 nf.old_uniq
             )
         }
-        // ATOM_CACHE_REF is a distribution-layer artifact; it should be
-        // resolved before a term reaches display code.
-        Term::AtomCacheRef(tix) => write!(f, "<<atom_cache_ref:{tix}>>"),
     }
 }
 

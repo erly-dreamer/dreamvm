@@ -353,11 +353,6 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
-        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
-        // DecodeError::AtomCacheRef, so this variant cannot appear in dets records.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef in DETS record")
-        }
     }
 }
 

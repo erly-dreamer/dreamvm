@@ -705,7 +705,7 @@ fn test_print_code_change_exotic_extra_surfaces_print_error() {
 
 // ---------------------------------------------------------------------------
 // PrintError -- print correctness: Float decimal point, BigInt overflow,
-// improper list with empty elements, AtomCacheRef no panic
+// improper list with empty elements
 // ---------------------------------------------------------------------------
 
 /// Float whole numbers must carry a decimal point in Erlang source (`1.0`,
@@ -793,38 +793,4 @@ fn test_print_improper_list_empty_elements_emits_tail_directly() {
         printed.contains("foo"),
         "tail atom 'foo' should appear directly in output: {printed:?}"
     );
-}
-
-/// term_type_name must not panic for Term::AtomCacheRef. Manual construction
-/// of a Relup with AtomCacheRef in a descr field would reach the push_term
-/// fallback, which calls term_type_name; it must return a type string, not
-/// unreachable!().
-#[test]
-fn test_term_type_name_atom_cache_ref_no_panic() {
-    use erly_etf::Term;
-    use erly_relup::{Relup, Version, VersionedScript, print_relup};
-
-    // AtomCacheRef with tag 0. Cannot appear from file:consult but a
-    // tool builder could construct one programmatically.
-    let atom_cache_ref = Term::AtomCacheRef(0);
-
-    let relup = Relup {
-        current_vsn: Version("1.0".to_string()),
-        upgrades: vec![VersionedScript {
-            from_or_to: Version("0.9".to_string()),
-            descr: atom_cache_ref,
-            instructions: vec![],
-        }],
-        downgrades: vec![],
-    };
-
-    // Must return Err(PrintError), not panic.
-    let result = print_relup(&relup);
-    assert!(
-        result.is_err(),
-        "expected PrintError for AtomCacheRef descr, got Ok: {:?}",
-        result.ok()
-    );
-    let err = result.unwrap_err();
-    assert_eq!(err.type_name, "atom_cache_ref");
 }

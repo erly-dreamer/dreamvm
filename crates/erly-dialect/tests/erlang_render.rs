@@ -522,20 +522,6 @@ fn erlang_term_bit_binary_full_byte() {
 }
 
 // ---------------------------------------------------------------------------
-// AtomCacheRef rendering
-// ---------------------------------------------------------------------------
-
-#[test]
-fn erlang_term_atom_cache_ref() {
-    // F-0007: AtomCacheRef is a distribution-layer artifact rendered as a
-    // diagnostic tag. Index 7 -> "<<atom_cache_ref:7>>".
-    assert_eq!(
-        erl().term(&Term::AtomCacheRef(7)).to_string(),
-        "<<atom_cache_ref:7>>"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // NewFun display -- OTP-faithful: raw module atom, old_index, old_uniq
 // ---------------------------------------------------------------------------
 

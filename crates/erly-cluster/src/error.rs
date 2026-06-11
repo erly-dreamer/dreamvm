@@ -68,18 +68,6 @@ pub enum TermDescription {
     Fun,
     /// A bit binary.
     BitBinary,
-    /// An unresolved `ATOM_CACHE_REF` index.
-    ///
-    /// The dist layer is supposed to resolve atom cache references against
-    /// the per-message attab before any term reaches this layer; arrival
-    /// here means an upstream invariant was violated. Surfaced as a
-    /// diagnostic value (rather than panicking) so the error-reporting
-    /// path stays alive and the original `ReplyParseError` reaches the
-    /// caller intact.
-    AtomCacheRef {
-        /// The unresolved cache index.
-        index: u8,
-    },
     /// Something else not listed above.
     Other,
 }
@@ -102,7 +90,6 @@ impl fmt::Display for TermDescription {
             Self::BigInt => write!(f, "bigint"),
             Self::Fun => write!(f, "fun"),
             Self::BitBinary => write!(f, "bitbinary"),
-            Self::AtomCacheRef { index } => write!(f, "atom_cache_ref({index})"),
             Self::Other => write!(f, "other"),
         }
     }
@@ -133,14 +120,6 @@ pub(crate) fn describe_term(t: &erly_etf::Term) -> TermDescription {
         Term::Port(_) => TermDescription::Port,
         Term::BitBinary(_) => TermDescription::BitBinary,
         Term::Export(_) | Term::NewFun(_) => TermDescription::Fun,
-        // Distribution-layer artifact: cluster RPC calls go through the
-        // erldist Connection, which resolves ATOM_CACHE_REF in the body
-        // against the per-message attab before any term reaches this layer.
-        // Arrival here means an upstream invariant was violated -- surface
-        // a typed diagnostic value rather than panicking on the error-
-        // reporting path so the underlying ReplyParseError still reaches
-        // the caller.
-        Term::AtomCacheRef(index) => TermDescription::AtomCacheRef { index: *index },
     }
 }
 
@@ -361,19 +340,6 @@ mod tests {
 
         let c: SessionError<ClusterError> = SessionError::NodeDown { reason: None };
         assert_ne!(a, c);
-    }
-
-    #[test]
-    fn describe_term_atom_cache_ref_does_not_panic() {
-        // Distribution-layer invariant: atom cache refs are resolved before
-        // any term reaches the cluster layer. If the invariant ever breaks,
-        // the error-reporting path must surface a diagnostic value rather
-        // than panicking and destroying the original ReplyParseError.
-        let t = erly_etf::Term::AtomCacheRef(7);
-        assert_eq!(
-            describe_term(&t),
-            TermDescription::AtomCacheRef { index: 7 }
-        );
     }
 
     #[test]

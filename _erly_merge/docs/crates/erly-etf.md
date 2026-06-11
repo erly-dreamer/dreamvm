@@ -130,10 +130,9 @@ introduced silent divergence (some local copies mis-described
   messages by every codec crate that surfaces "I got this unexpected
   shape." Variants cover Atom, Integer, Tuple { arity }, List { length },
   Pid, Port, Map { size }, NativeRecord { fields }, Binary { size },
-  `AtomCacheRef { index: u8 }` (arrived here means an upstream
-  invariant was violated; surfaced as data so forensic diagnostic
-  paths stay live), OtherShape (the catch-all for `BigInt`, `Float`,
-  `Nil`, `BitBinary`, `Reference`, `Export`, `NewFun`). Wider local
+  OtherShape (the catch-all for `BigInt`, `Float`, `BitBinary`,
+  `Reference`, `Export`, `NewFun`). `Term::Nil` maps to
+  `List { length: 0 }`, not `OtherShape`. Wider local
   variants -- e.g. `erly-erl-ast` and `erly-cluster` distinguishing
   `BitBinary`, `Reference`, etc. -- stay local to those crates because
   their absform / cluster decoders need the discrimination.
@@ -366,16 +365,7 @@ call site, not persisted.
 
 ## Open questions
 
-1. **`Term::AtomCacheRef` layering.** The variant lives in
-   `erly-etf::Term`, forcing non-dist consumer crates to write
-   match arms for a distribution-only artifact (handled via
-   `unreachable!()` in parsers and marker renders in display code).
-   Cleaner: a separate `DistTerm = Term | AtomCacheRef`, or the
-   resolving decoder returning a `Term` that by construction cannot
-   contain it. ADR-tier; earns its place when a second consumer
-   pattern hits the same shape, or before 1.0.
-
-2. **Structural-atom substitution inside Pid / Port / Reference /
+1. **Structural-atom substitution inside Pid / Port / Reference /
    NewFun / Export.** Atom-cache substitutes atoms in `Tuple` /
    `List` / `Map`, not in structured positions (node atom, module,
    function). OTP substitutes these; we exclude them in

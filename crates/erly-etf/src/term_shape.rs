@@ -58,20 +58,6 @@ pub enum TermDescription {
         /// Number of bytes in the binary.
         bytes: usize,
     },
-    /// An unresolved `ATOM_CACHE_REF` index.
-    ///
-    /// The distribution layer is responsible for resolving atom-cache
-    /// references against the per-message attab before any term reaches a
-    /// reply decoder; arrival here means an upstream invariant was violated.
-    /// Surfaced as data (rather than collapsing into `OtherShape`) so the
-    /// error-diagnostic path stays alive AND a future debugger can identify
-    /// the leaked cache index for forensic correlation against the
-    /// originating dist message.
-    #[error("atom_cache_ref({index})")]
-    AtomCacheRef {
-        /// The unresolved cache index.
-        index: u8,
-    },
     /// Any other shape not categorised above.
     ///
     /// Includes `BigInt` values: they are out-of-range for the `Integer(i64)`
@@ -113,11 +99,6 @@ pub fn describe_term(t: &Term) -> TermDescription {
         Term::BitBinary(bb) => TermDescription::Binary {
             bytes: bb.bytes().len(),
         },
-        // ATOM_CACHE_REF reaching a reply decoder is an upstream invariant
-        // violation (dist layer should have resolved it); surface as data
-        // rather than collapsing into OtherShape so the diagnostic carries
-        // the leaked index for forensic correlation.
-        Term::AtomCacheRef(index) => TermDescription::AtomCacheRef { index: *index },
         _ => TermDescription::OtherShape,
     }
 }
@@ -497,28 +478,6 @@ mod tests {
     fn describe_binary() {
         let t = Term::Binary(vec![0, 1, 2, 3]);
         assert_eq!(describe_term(&t), TermDescription::Binary { bytes: 4 });
-    }
-
-    #[test]
-    fn describe_atom_cache_ref_carries_index() {
-        // Dist layer is supposed to resolve ATOM_CACHE_REF before the term
-        // reaches reply decoders; if an unresolved one ever leaks through,
-        // the diagnostic surfaces the index instead of collapsing into
-        // OtherShape so a future forensic pass can correlate against the
-        // originating dist message's attab.
-        let t = Term::AtomCacheRef(7);
-        assert_eq!(
-            describe_term(&t),
-            TermDescription::AtomCacheRef { index: 7 }
-        );
-    }
-
-    #[test]
-    fn term_description_atom_cache_ref_display() {
-        assert_eq!(
-            TermDescription::AtomCacheRef { index: 12 }.to_string(),
-            "atom_cache_ref(12)"
-        );
     }
 
     #[test]

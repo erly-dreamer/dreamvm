@@ -521,14 +521,6 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
-        // Distribution-layer artifact: AtomCacheRef is an ETF wire-format
-        // optimisation injected by the distribution-protocol encoder. The
-        // erly_erl_term::parse_terms entry point here is a SOURCE TEXT
-        // parser (sys.config is Erlang source, not ETF wire bytes), so this
-        // variant cannot appear in terms read from disk.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef in sys.config ETF")
-        }
     }
 }
 

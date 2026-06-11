@@ -65,7 +65,7 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 ///
 /// Excludes Term::Map (order-sensitive equality / map key ordering
 /// differs between erly-etf and OTP, same exclusion as erly-erl-term's
-/// own proptest), Pid/Port/Reference/NewFun/BitBinary/AtomCacheRef
+/// own proptest), Pid/Port/Reference/NewFun/BitBinary
 /// (runtime-only, not parser-producible).
 fn arb_leaf_term() -> impl Strategy<Value = Term> {
     prop_oneof![

@@ -872,10 +872,5 @@ pub(crate) fn term_type_name(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "new_fun",
-        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
-        // UnknownTag, so this variant cannot appear in terms read from disk.
-        // Returning a static string instead of unreachable!() keeps the
-        // function panic-free for manually constructed Term values.
-        Term::AtomCacheRef(_) => "atom_cache_ref",
     }
 }

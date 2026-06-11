@@ -546,10 +546,6 @@ impl Printer {
                 self.push(&e.arity.to_string());
             }
             Term::NewFun(_) => self.push("<fun>"),
-            // Distribution-layer artifact; the marker preserves the per-message
-            // tix so a stray ref is identifiable, and the `<<...>>` shape is
-            // unambiguous (real atoms can't contain unquoted angle brackets).
-            Term::AtomCacheRef(tix) => self.push(&format!("<<atom_cache_ref:{tix}>>")),
             Term::BitBinary(bb) => {
                 let bytes = bb.bytes();
                 let bits_in_last_byte = bb.bits_in_last_byte();

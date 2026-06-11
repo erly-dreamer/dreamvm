@@ -748,9 +748,9 @@ fn collect_atoms_inner(
             }
         }
         // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,
-        // Pid, Port, Reference, NewFun, Export, AtomCacheRef - see the
-        // doc comment above; atoms in structured positions are intentionally
-        // not collected until the encoder can substitute them.
+        // Pid, Port, Reference, NewFun, Export - see the doc comment above;
+        // atoms in structured positions are intentionally not collected
+        // until the encoder can substitute them.
         _ => {}
     }
 }

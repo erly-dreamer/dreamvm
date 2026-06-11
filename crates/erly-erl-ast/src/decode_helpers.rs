@@ -40,11 +40,6 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
         Term::Reference(_) => TermDescription::Reference,
         Term::Export(_) => TermDescription::Export,
         Term::NewFun(_) => TermDescription::NewFun,
-        // Distribution-layer artifact: erly_etf::decode rejects tag 82 with
-        // UnknownTag, so this variant cannot appear in AST decode inputs.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef in Erlang abstract-format ETF")
-        }
     }
 }
 
