@@ -628,30 +628,34 @@ pub fn bif_prim_tty_write_nif(tty: Term, iovec: Term) -> Result<Term, Exception>
     })
 }
 
-/// Flatten an iovec (list of binaries) into a single Vec<u8>. Matches
-/// the iolist semantics used by `prim_buffer:write/2` etc.
+/// Flatten iodata (an arbitrarily-nested iolist or a binary) into a
+/// single `Vec<u8>`. Real iolists nest -- `prim_tty.erl`'s terminfo
+/// wrappers pass `[Char, 0]` where `Char` is itself a charlist
+/// (`tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`), and queued
+/// writer iovecs may carry nested iodata. Iterative worklist instead of
+/// recursion so a deeply-nested list cannot overflow the Rust stack
+/// (user-supplied data; resilience.md).
 fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
     let mut out = Vec::new();
-    let mut cursor = term;
-    loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(out),
+    // Depth-first worklist: pop processes the next term; cons pushes
+    // tail-then-head so the head is processed first. The bool tracks
+    // tail position: iodata() allows a byte only as a list element,
+    // never as a list tail or the top-level term.
+    let mut work: Vec<(&Term, bool)> = vec![(term, true)];
+    while let Some((cur, is_tail)) = work.pop() {
+        match &cur.0 {
+            Repr::Nil => {}
             Repr::Cons(cell) => {
                 let (head, tail) = cell.as_ref();
-                match &head.0 {
-                    Repr::Binary(v) => out.extend_from_slice(v),
-                    Repr::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
-                    _ => return Err(badarg()),
-                }
-                cursor = tail;
+                work.push((tail, true));
+                work.push((head, false));
             }
-            Repr::Binary(v) => {
-                out.extend_from_slice(v);
-                return Ok(out);
-            }
+            Repr::Binary(v) => out.extend_from_slice(v),
+            Repr::Int(n) if !is_tail && (0..=255).contains(n) => out.push(*n as u8),
             _ => return Err(badarg()),
         }
     }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -787,11 +791,17 @@ pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
 // wcwidth/1
 // ---------------------------------------------------------------------------
 
-/// `prim_tty:wcwidth(Codepoint) -> {ok, Cols} | {error, Reason}`.
+/// `prim_tty:wcwidth(Codepoint) -> Cols | {error, not_printable}`.
 ///
 /// OTP source: `prim_tty_nif.c::wcwidth_nif`. POSIX `wcwidth(wc)`
 /// returns -1 (non-printable), 0 (combining), 1 (single-column), or
-/// 2 (wide CJK / emoji).
+/// 2 (wide CJK / emoji). The C NIF returns the width as a BARE
+/// integer (`enif_make_int`) and `{error, not_printable}` for -1 --
+/// NOT an `{ok, Cols}` tuple. `prim_tty.erl::npwcwidth/2` does
+/// arithmetic directly on the return (`Cols + npwcwidth(Char)`), so a
+/// wrapped return is a badarith the first time a key is echoed in raw
+/// mode (this crashed user_drv under a real pty). `wcswidth/1` is the
+/// asymmetric sibling: that one DOES return `{ok, Cols}`.
 ///
 /// Phase 1 uses a coarse but correct-for-ASCII heuristic. A full
 /// implementation would pull `unicode-width` -- deferred to Phase 5
@@ -806,8 +816,8 @@ pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
         .and_then(char::from_u32)
         .map(width_estimate);
     match width {
-        Some(-1) => Ok(err_tuple(atom_enotsup())),
-        Some(w) => Ok(ok_tuple(Term(Repr::Int(w as i64)))),
+        Some(-1) => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
+        Some(w) => Ok(Term(Repr::Int(w as i64))),
         None => Err(badarg()),
     }
 }
@@ -1170,18 +1180,31 @@ mod tests {
     }
 
     #[test]
-    fn wcwidth_ascii_is_one() {
+    fn wcwidth_ascii_is_bare_one() {
+        // The C NIF returns a BARE int (npwcwidth does arithmetic on it).
         let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int('a' as i64))).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        assert_eq!(inner, &Term(Repr::Int(1)));
+        assert_eq!(r, Term(Repr::Int(1)));
     }
 
     #[test]
-    fn wcwidth_cjk_is_two() {
+    fn wcwidth_cjk_is_bare_two() {
         // U+4E2D '中'
         let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int(0x4E2D))).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        assert_eq!(inner, &Term(Repr::Int(2)));
+        assert_eq!(r, Term(Repr::Int(2)));
+    }
+
+    #[test]
+    fn wcwidth_control_char_is_not_printable_error() {
+        // POSIX wcwidth(-1) -> {error, not_printable}; npwcwidth's first
+        // clause matches exactly this tuple.
+        let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int(0x01))).expect("BIF return");
+        let Repr::Tuple(elems) = &r.0 else { panic!() };
+        let Repr::Atom(e) = &elems[0].0 else { panic!() };
+        let Repr::Atom(reason) = &elems[1].0 else {
+            panic!()
+        };
+        assert_eq!(e.atom().as_str(), "error");
+        assert_eq!(reason.atom().as_str(), "not_printable");
     }
 
     #[test]
@@ -1218,6 +1241,38 @@ mod tests {
     /// Skips cleanly when the host does not have terminfo installed
     /// (CI minimal containers); the same path exercises in the
     /// integration boot smoke test via `dream erl`.
+    /// The terminfo wrappers pass `[Char, 0]` where `Char` is a charlist:
+    /// `tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`. The flattener
+    /// must accept the nested head (a flat-only iovec walk badargs here,
+    /// which crashed user_drv's raw-mode init under a real pty).
+    #[test]
+    fn cap_name_accepts_nested_charlist_with_nul() {
+        // [[99,111], 0] -- exactly prim_tty.erl:1406's [Char,0] shape.
+        let inner = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(99)),
+            Term(Repr::Cons(Box::new((
+                Term(Repr::Int(111)),
+                Term(Repr::Nil),
+            )))),
+        ))));
+        let arg = Term(Repr::Cons(Box::new((
+            inner,
+            Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
+        ))));
+        assert_eq!(cap_name_from_iolist(&arg).expect("valid iolist"), "co");
+    }
+
+    /// iodata() forbids a byte in tail position (`[<<"a">> | 5]`); the
+    /// flattener must badarg, matching `enif_inspect_iovec`.
+    #[test]
+    fn flatten_iovec_rejects_int_tail() {
+        let arg = Term(Repr::Cons(Box::new((
+            Term(Repr::Binary(b"a".to_vec())),
+            Term(Repr::Int(5)),
+        ))));
+        assert!(flatten_iovec(&arg).is_err(), "int tail must badarg");
+    }
+
     #[test]
     fn terminfo_xterm_256color_helpers() {
         let Ok(db) = terminfo::Database::from_name("xterm-256color") else {
