@@ -74,7 +74,8 @@ impl PartitionView {
     /// is empty.
     ///
     /// `unreachable` and `skipped` are left empty: this constructor takes
-    /// only the answering peers' views. [`FleetSession::partition_view`]
+    /// only the answering peers' views.
+    /// [`FleetSession::partition_view`](crate::FleetSession::partition_view)
     /// uses [`PartitionView::compute_with_outcomes`] to carry the failed
     /// and skipped peers alongside the consensus.
     pub fn compute(views_by_node: HashMap<NodeName, Vec<NodeName>>) -> Self {
