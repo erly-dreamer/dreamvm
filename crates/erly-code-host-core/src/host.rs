@@ -247,13 +247,21 @@ impl<M> CodeHost<M> {
     /// reply) for unrecognised calls (`code_server.erl:373-375`), so callers
     /// must not send when `None` is returned.
     ///
-    /// Only `get_object_code` is served here. `code:is_loaded/1` is NOT a
-    /// code_call op in OTP -- it is a direct ETS lookup
-    /// (`code.erl:755` -> `code_server.erl:75-79`), so `{is_loaded, Mod}`
+    /// `get_object_code` and `all_loaded` are served here. `all_loaded` is a
+    /// bare atom request (`code_server:call(all_loaded)`, `code_server.erl:354`),
+    /// not a `{Op, Module}` tuple, so it is matched before the tuple shape.
+    ///
+    /// `code:is_loaded/1` is NOT a code_call op in OTP -- it is a direct ETS
+    /// lookup (`code.erl:755` -> `code_server.erl:75-79`), so `{is_loaded, Mod}`
     /// has no `handle_call/3` clause and hits the catch-all. The host stays
     /// faithful: `is_loaded` over code_call or gen_call falls through to the
     /// no-reply path. Consumers query loaded status via [`CodeHost::is_loaded`].
     fn dispatch_request(&self, request: &Term) -> Option<Term> {
+        // `all_loaded` is a bare atom request, not a {Op, Module} tuple.
+        if matches!(request, Term::Atom(a) if a.as_str() == "all_loaded") {
+            return Some(self.all_loaded());
+        }
+
         let elements = match request {
             Term::Tuple(e) if e.len() == 2 => e,
             _ => return None,
@@ -287,6 +295,40 @@ impl<M> CodeHost<M> {
                 Term::Tuple(vec![Term::Atom(module.clone()), binary, filename])
             }
             None => error_atom(),
+        }
+    }
+
+    /// `code:all_loaded/0` implementation (host-side `code_server:all_loaded/1`).
+    ///
+    /// Returns a list of `{Module, Filename}` tuples, one per module in the
+    /// host's snapshot table. `Filename` is the module's `source_path` encoded
+    /// as an OTP charlist, the same encoding [`is_loaded`](Self::is_loaded)
+    /// uses for `{file, Filename}`.
+    ///
+    /// OTP's `all_loaded/1` selects every `{Module, Loaded}` row from the code
+    /// ETS table (`code_server.erl:1427-1429`), where `Loaded` is the loaded
+    /// filename or one of the special atoms `preloaded` / `cover_compiled`
+    /// (`code.erl:466-467`, `code.erl:794-797`). The read-only snapshot table
+    /// carries no preloaded or cover-compiled modules -- every entry has a real
+    /// `source_path` -- so the host emits the filename for every module.
+    ///
+    /// Iteration order follows the `HashMap` and is unspecified, matching OTP:
+    /// `ets:select/2` imposes no ordering on `all_loaded`.
+    pub fn all_loaded(&self) -> Term {
+        let elements: Vec<Term> = self
+            .table
+            .values()
+            .map(|entry| {
+                let filename = path_to_charlist(&entry.source_path);
+                Term::Tuple(vec![Term::Atom(entry.module.clone()), filename])
+            })
+            .collect();
+        if elements.is_empty() {
+            return Term::Nil;
+        }
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
         }
     }
 

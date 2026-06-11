@@ -80,6 +80,13 @@ load-bearing"; for code-host it is, for the same two reasons:
   - `is_loaded(&Atom) -> Term` -- `{file, Filename}` on hit, `false` on miss.
     Direct-API only: NOT served over the `{code_call, ...}` or `GenCall`
     paths (see Design notes).
+  - `all_loaded() -> Term` -- `[{Module, Filename}]`, one tuple per snapshot
+    module, each `Filename` an OTP charlist matching `is_loaded`'s. Served over
+    both protocol paths: `all_loaded` is a bare atom request
+    (`code_server:call(all_loaded)`, `code_server.erl:354`), not a
+    `{Op, Module}` tuple. Empty table returns `[]`. The read-only snapshot
+    carries no preloaded / cover-compiled modules, so every entry emits a real
+    filename (`code.erl:466-467,794-797`).
 - `ModuleEntry` (public struct): `module: Atom`, `object_code: Vec<u8>`,
   `source_path: PathBuf`.
 - `CodeHostEvent::Replied { caller: Pid }` -- surfaced when a `{code_call, ...}`
@@ -99,9 +106,6 @@ load-bearing"; for code-host it is, for the same two reasons:
   `purge`, `soft_purge`, `delete`, and the full module-state lifecycle. The
   host exposes a read-only snapshot table. Trigger: a consumer needing
   hot-load via a custom protocol.
-- **Loaded-module enumeration**: OTP's `code:all_loaded/0` returns
-  `[{Module, Filename}]`. Not yet wired in the gen_call branch. Trigger: a
-  consumer needing peer `code:all_loaded/0`.
 - **Sticky-directory enforcement**: the read-only table has no replacement
   story; sticky-directory machinery has nothing to gate. Trigger: dynamic
   loading lands.
@@ -137,10 +141,12 @@ v0.1 ships:
   atom on miss, over both code_call and gen_call paths.
 - **`is_loaded`**: `{file, Filename}` on hit, `false` on miss, as a direct
   API only (not wired on code_call / gen_call paths per OTP's design).
+- **`all_loaded`**: `[{Module, Filename}]` over both code_call and gen_call
+  paths (`all_loaded` is a bare atom request), `[]` on an empty table.
 - **No-reply on unrecognised requests**: faithful to `code_server:handle_call/3`
   catch-all (`code_server.erl:373-375`).
 - **`ModuleEntry`**, **`CodeHostEvent`**, **`CodeHostError<E>`** as specified.
-- **Unit tests via `StubSubstrate`** in `tests/dispatch.rs`: 14 tests covering
+- **Unit tests via `StubSubstrate`** in `tests/dispatch.rs`: 16 tests covering
   all dispatch shapes (happy paths, no-reply paths, miss paths) without any
   concrete-Node dependency.
 - **Bridge integration tests**: 11 tests in each bridge crate against a real

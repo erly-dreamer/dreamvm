@@ -22,6 +22,8 @@
 //!   requests.
 //! - `handle_event(GenCall {...})` dispatches `get_object_code` and records a
 //!   `GenCallReply` op on the stub.
+//! - `handle_event(GenCall {all_loaded})` returns `[{Module, Filename}]` for
+//!   every snapshot module; empty table returns `[]` (nil).
 //! - `handle_event(GenCall {...})` sends no reply for `is_loaded` (no-reply
 //!   faithfulness).
 //! - `handle_event(Message(...))` silently ignores unrecognised message shapes.
@@ -345,6 +347,94 @@ fn handle_event_gen_call_get_object_code_records_gen_call_reply() {
             "expected {{Module, Binary, Filename}}; got {reply:?}"
         );
     }
+}
+
+/// `code:all_loaded/0` over gen_call returns `[{Module, Filename}]` for every
+/// module in the host's snapshot table.
+///
+/// `all_loaded` is a bare atom request (`code_server:call(all_loaded)`,
+/// `code_server.erl:354`), not a `{Op, Module}` tuple, so the envelope carries
+/// `Term::Atom(all_loaded)` directly rather than going through the tuple helper.
+#[test]
+fn handle_event_gen_call_all_loaded_returns_module_filename_list() {
+    let mut stub = test_stub();
+    let modules = vec![
+        ModuleEntry {
+            module: Atom::known("mod_a"),
+            object_code: beam_bytes(),
+            source_path: PathBuf::from("/usr/lib/erlang/mod_a.beam"),
+        },
+        ModuleEntry {
+            module: Atom::known("mod_b"),
+            object_code: beam_bytes(),
+            source_path: PathBuf::from("/usr/lib/erlang/mod_b.beam"),
+        },
+    ];
+    let mut host = CodeHost::with_substrate(&mut stub, modules).expect("creates ok");
+
+    let caller_pid = stub.local_pid();
+    let tag_ref = stub.local_ref();
+    let envelope = GenCallEnvelope {
+        from_pid: caller_pid.clone(),
+        tag: GenCallTag::Mref(tag_ref),
+        request: Term::Atom(Atom::known("all_loaded")),
+    };
+    let event = SubstrateEvent::GenCall { envelope };
+    host.handle_event(&mut stub, event)
+        .expect("dispatch should not error");
+
+    let ops = stub.ops();
+    let replies: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert_eq!(replies.len(), 1, "expected one GenCallReply; got {ops:?}");
+
+    let StubSubstrateOp::GenCallReply { to, reply } = &replies[0] else {
+        unreachable!("filtered to GenCallReply");
+    };
+    assert_eq!(to, &caller_pid);
+
+    // The reply is a proper list of {Module, Filename} 2-tuples.
+    let Term::List { elements, tail } = reply else {
+        panic!("expected a list reply; got {reply:?}");
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil), "expected proper list");
+    assert_eq!(elements.len(), 2, "one entry per snapshot module");
+
+    let mut seen: Vec<Atom> = Vec::new();
+    for elem in elements {
+        let Term::Tuple(fields) = elem else {
+            panic!("expected a 2-tuple; got {elem:?}");
+        };
+        assert_eq!(fields.len(), 2, "{{Module, Filename}}");
+        let Term::Atom(module) = &fields[0] else {
+            panic!("first field must be the module atom; got {:?}", fields[0]);
+        };
+        // The filename is the same charlist is_loaded emits inside {file, F}.
+        let Term::Tuple(loaded) = host.is_loaded(module) else {
+            panic!("is_loaded should return {{file, Filename}} for a known module");
+        };
+        assert_eq!(
+            fields[1], loaded[1],
+            "all_loaded filename matches is_loaded"
+        );
+        seen.push(module.clone());
+    }
+    seen.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    assert_eq!(
+        seen,
+        vec![Atom::known("mod_a"), Atom::known("mod_b")],
+        "every snapshot module appears exactly once"
+    );
+}
+
+/// `code:all_loaded/0` against an empty snapshot table returns `[]` (nil).
+#[test]
+fn all_loaded_empty_table_returns_nil() {
+    let mut stub = test_stub();
+    let host = CodeHost::with_substrate(&mut stub, vec![]).expect("creates ok");
+    assert_eq!(host.all_loaded(), Term::Nil);
 }
 
 /// `gen_call` for `is_loaded` produces no reply (no-reply faithfulness).
