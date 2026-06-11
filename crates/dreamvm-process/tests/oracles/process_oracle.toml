@@ -1,7 +1,8 @@
 # Differential oracle for dreamvm-process.
 #
 # Spot-checked by: cargo xtask gen-process-oracle
-# Curated input set manually verified against OTP 28.3.
+# Curated input set manually verified against OTP 29.0.1
+# (the mise.toml-pinned reference; provenance block below).
 # Re-spot-check with: cargo xtask gen-process-oracle
 #
 # IMPORTANT: These values are curated and spot-checked, NOT machine-generated.
@@ -32,7 +33,7 @@ xtask_command = "cargo xtask gen-process-oracle"
 # ---------------------------------------------------------------------------
 # spawn -- process exists in table after spawn
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   Pid = spawn(fun() -> ok end),
 #   is_process_alive(Pid).
 #   -> true
@@ -51,7 +52,7 @@ expected_value = "true"
 # ---------------------------------------------------------------------------
 # linked exit propagates exit signal
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   A links B. A exits with reason `boom`. B (trap_exit=false) dies.
 #
 # BEAM: handle_exit_signal (line 4633): abnormal reason + non-trapping ->
@@ -67,7 +68,7 @@ expected_value = "Exiting"
 # ---------------------------------------------------------------------------
 # trap_exit converts exit signal to message
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   A sets trap_exit=true. B sends exit signal with reason `boom` to A.
 #   A receives {'EXIT', BPid, boom}.
 #
@@ -84,7 +85,7 @@ expected_value = "1"
 # ---------------------------------------------------------------------------
 # normal exit silently consumed (trap_exit=false)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   A links B (trap_exit=false). A exits normally. B is unaffected.
 #
 # BEAM: handle_exit_signal (line 4741): normal reason + non-trapping ->
@@ -101,42 +102,52 @@ expected_value = "0"
 # ---------------------------------------------------------------------------
 # monitor receives DOWN on target exit
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   O = self(), Ref = monitor(process, T).
 #   T exits. O's mailbox contains {'DOWN', Ref, process, TPid, normal}.
 #
 # BEAM: erl_proc_sig_queue.c line 1767:
 #   TUPLE5(hp, am_DOWN, s_ref, from_type, s_from, s_reason)
+#
+# DREAM (this crate's boundary): ProcessTable::exit_process enqueues ONE
+# Signal::Down into the observer's signal queue. The Signal::Down ->
+# {'DOWN', Ref, process, Pid, Reason} mailbox conversion is dreamvm-interp's
+# drain_signals (layer 7), pinned by the interp/sched signal-drain suites.
+# This entry asserts the queued-Signal::Down count the live exit path emits.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "monitor_receives_down_on_target_exit"
-description = "when a monitored process exits, observer receives {'DOWN', Ref, process, Pid, Reason}"
-expected_kind = "mailbox_len"
+description = "a monitored process exit enqueues one Signal::Down (ref+pid) on the observer"
+expected_kind = "signal_down_count"
 expected_value = "1"
 
 # ---------------------------------------------------------------------------
 # demonitor with flush removes pending DOWN
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   Ref = monitor(process, T). T exits (DOWN queued).
 #   demonitor(Ref, [flush]).
 #   Mailbox is empty (DOWN was flushed).
 #
-# BEAM: demonitor/2 with [flush] scans the mailbox and removes any
-# {'DOWN', Ref, process, _, _} already queued.
+# BEAM: demonitor/2 with [flush] removes any already-queued DOWN for Ref.
+#
+# DREAM (this crate's boundary): demonitor(Ref, [flush]) calls
+# SignalQueue::flush_down_signal, scrubbing the in-flight Signal::Down from
+# the observer's signal queue. This entry asserts the queued-Signal::Down
+# count drops to zero after the flush.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "demonitor_flush_removes_pending_down"
-description = "demonitor(Ref, [flush]) removes a pending {'DOWN', Ref, ...} from the mailbox"
-expected_kind = "mailbox_len"
+description = "demonitor(Ref, [flush]) scrubs the pending Signal::Down from the signal queue"
+expected_kind = "signal_down_count"
 expected_value = "0"
 
 # ---------------------------------------------------------------------------
 # kill signal bypasses trap_exit (direct exit/2 kill)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   process_flag(trap_exit, true). exit(self(), kill) (or exit(Pid, kill)
 #   from another process) terminates the target unconditionally; the EXIT
 #   message is NOT delivered. The recorded exit reason is `killed`.
@@ -157,7 +168,7 @@ expected_value = "Exiting"
 # ---------------------------------------------------------------------------
 # normal exit with trap_exit=true delivers an EXIT message
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   process_flag(trap_exit, true). A linked process exits normally.
 #   The trapping process receives {'EXIT', From, normal} and stays alive.
 #

@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    ExitReason, PidGenerator, Process, ProcessStatus, ProcessTable, SignalDispatch, SpawnOpts,
+    ExitReason, PidGenerator, Process, ProcessStatus, ProcessTable, Signal, SignalDispatch,
+    SpawnOpts,
 };
-use dreamvm_term::{Pid, Ref, Repr, Term};
+use dreamvm_term::{Pid, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -75,6 +76,40 @@ fn make_ref(n: u32) -> erly_symbols::Ref {
 
 fn make_process(pid: Pid) -> Process {
     Process::new(pid, SpawnOpts::default())
+}
+
+/// Count the `Signal::Down` entries queued on `observer_pid` that match the
+/// given monitor `ref` + exited `target`, without consuming the queue.
+///
+/// Drains the observer's signal queue, tallies matching `Signal::Down`
+/// signals, and re-pushes every signal so FIFO order is preserved for any
+/// later inspection. The live `ProcessTable::exit_process` enqueues
+/// `Signal::Down` here; the queue-to-mailbox conversion is `dreamvm-interp`'s
+/// job (layer 7), so the queued signal is the boundary this crate owns.
+fn count_down_signals(
+    table: &mut ProcessTable,
+    observer_pid: &erly_symbols::Pid,
+    monitor_ref: &erly_symbols::Ref,
+    target: &erly_symbols::Pid,
+) -> usize {
+    let observer = table
+        .get_mut(observer_pid)
+        .expect("observer must still be in the table");
+    let mut drained = Vec::new();
+    let mut count = 0;
+    while let Some(sig) = observer.next_signal() {
+        if let Signal::Down { ref_id, pid, .. } = &sig
+            && ref_id == monitor_ref
+            && pid.inner() == target
+        {
+            count += 1;
+        }
+        drained.push(sig);
+    }
+    for sig in drained {
+        observer.push_signal(sig);
+    }
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -206,92 +241,76 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "monitor_receives_down_on_target_exit" => {
-            // Build observer and target.
-            let mut observer = make_process(make_pid());
-            let mut target = make_process(make_pid());
-            let r = make_ref(1);
-            SignalDispatch::monitor(&mut observer, &mut target, r.clone());
-
-            // Simulate target exit: deliver DOWN to observer's mailbox.
-            // In BEAM this is driven by exit_process walking monitors_in;
-            // at v0.2 (synchronous dispatch) we trigger it directly via
-            // the ProcessTable exit path.
+            // Drive the LIVE path: ProcessTable::exit_process walks the
+            // target's monitors_in and enqueues a Signal::Down into each
+            // observer's signal queue. We assert on that queued signal --
+            // the shape this crate actually owns -- rather than hand-building
+            // a mailbox tuple. The Signal::Down -> {'DOWN', Ref, process, Pid,
+            // Reason} mailbox conversion happens in `dreamvm-interp`'s
+            // drain_signals at the observer's next LoopRec (layer 7); it is
+            // pinned by the interp/sched signal-drain suites, not here.
             //
-            // Inline the DOWN construction (mirrors SignalDispatch::exit_process
-            // which is a ProcessTable-level operation). Confirmed against
-            // erl_proc_sig_queue.c:1767 TUPLE5 shape.
-            let down_atom = at.intern("DOWN").unwrap();
-            let process_atom = at.intern("process").unwrap();
-            let normal_atom = at.intern("normal").unwrap();
-            let down_ref = Ref::new(r.clone());
-            let down_msg = Term(Repr::Tuple(vec![
-                Term(Repr::Atom(down_atom)),
-                Term(Repr::Ref(down_ref)),
-                Term(Repr::Atom(process_atom)),
-                Term(Repr::Pid(target.pid.clone())),
-                Term(Repr::Atom(normal_atom)),
-            ]));
-            observer.push_with_token(down_msg, None);
+            // OTP: ERTS_SIG_Q_OP_MONITOR_DOWN routed through the signal queue
+            // (erl_proc_sig_queue.c:1720-1770).
+            let mut table = ProcessTable::new(Arc::clone(at));
+            let observer_pid = table.spawn(SpawnOpts::default());
+            let target_pid = table.spawn(SpawnOpts::default());
+            let r = make_ref(1);
+            table
+                .monitor(&observer_pid, &target_pid, r.clone())
+                .expect("monitor must register");
 
-            let expected_len: usize = entry.expected_value.parse().unwrap_or_else(|_| {
+            table.exit_process(&target_pid, ExitReason::Normal);
+
+            let down = count_down_signals(&mut table, &observer_pid, &r, &target_pid);
+            let expected: usize = entry.expected_value.parse().unwrap_or_else(|_| {
                 panic!(
                     "oracle entry {:?}: expected_value is not a usize: {:?}",
                     entry.name, entry.expected_value
                 )
             });
             assert_eq!(
-                observer.mailbox.len(),
-                expected_len,
-                "oracle entry {:?}: mailbox_len expected {}, got {}; {}",
-                entry.name,
-                expected_len,
-                observer.mailbox.len(),
-                entry.description
+                down, expected,
+                "oracle entry {:?}: queued Signal::Down count expected {}, got {}; {}",
+                entry.name, expected, down, entry.description
             );
         }
 
         "demonitor_flush_removes_pending_down" => {
-            let mut observer = make_process(make_pid());
-            let mut target = make_process(make_pid());
+            // Drive the LIVE path: monitor, exit the target so a Signal::Down
+            // is queued, then demonitor(Ref, [flush]). The flush must scrub
+            // the in-flight Signal::Down from the observer's signal queue
+            // (SignalQueue::flush_down_signal), so the queued-DOWN count drops
+            // back to zero -- matching OTP's demonitor(Ref, [flush]) contract.
+            let mut table = ProcessTable::new(Arc::clone(at));
+            let observer_pid = table.spawn(SpawnOpts::default());
+            let target_pid = table.spawn(SpawnOpts::default());
             let r = make_ref(2);
-            let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+            let mref = table
+                .monitor(&observer_pid, &target_pid, r.clone())
+                .expect("monitor must register");
 
-            // Inject a DOWN message (simulating what exit_process delivers).
-            let down_atom = at.intern("DOWN").unwrap();
-            let process_atom = at.intern("process").unwrap();
-            let normal_atom = at.intern("normal").unwrap();
-            let down_ref = Ref::new(r.clone());
-            let down_msg = Term(Repr::Tuple(vec![
-                Term(Repr::Atom(down_atom)),
-                Term(Repr::Ref(down_ref)),
-                Term(Repr::Atom(process_atom)),
-                Term(Repr::Pid(target.pid.clone())),
-                Term(Repr::Atom(normal_atom)),
-            ]));
-            observer.push_with_token(down_msg, None);
+            table.exit_process(&target_pid, ExitReason::Normal);
             assert_eq!(
-                observer.mailbox.len(),
+                count_down_signals(&mut table, &observer_pid, &r, &target_pid),
                 1,
-                "pre-condition: DOWN must be in mailbox before demonitor"
+                "pre-condition: a Signal::Down must be queued before demonitor"
             );
 
-            // demonitor with flush: removes the DOWN from the mailbox.
-            SignalDispatch::demonitor(&mut observer, &mut target, &mref, true);
+            table.demonitor(&observer_pid, &target_pid, &mref, true);
 
-            let expected_len: usize = entry.expected_value.parse().unwrap_or_else(|_| {
+            let down = count_down_signals(&mut table, &observer_pid, &r, &target_pid);
+            let expected: usize = entry.expected_value.parse().unwrap_or_else(|_| {
                 panic!(
                     "oracle entry {:?}: expected_value is not a usize: {:?}",
                     entry.name, entry.expected_value
                 )
             });
             assert_eq!(
-                observer.mailbox.len(),
-                expected_len,
-                "oracle entry {:?}: mailbox_len after demonitor(flush) expected {}, got {}; {}",
-                entry.name,
-                expected_len,
-                observer.mailbox.len(),
-                entry.description
+                down, expected,
+                "oracle entry {:?}: queued Signal::Down after demonitor(flush) \
+                 expected {}, got {}; {}",
+                entry.name, expected, down, entry.description
             );
         }
 
