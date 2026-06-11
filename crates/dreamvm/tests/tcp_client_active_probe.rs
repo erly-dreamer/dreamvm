@@ -1,19 +1,46 @@
 //! connect/4 + send + {active, once} + receive probe (httpc_handler scenario).
 //!
 //! Mirrors the httpc_handler side of the inets step 4 round-trip.
+//!
+//! ## Why this test drives the scheduler directly (not via `BootExecutor`)
+//!
+//! The probe round-trip is two in-VM processes exchanging data over a real
+//! loopback socket: a client (`connect/4` -> `send` -> `setopts({active,
+//! once})` -> `receive`) and the main process (`accept` -> `recv` -> `send` ->
+//! `receive`). Both park on `receive ... after 5000`. The `{tcp, Socket, Data}`
+//! delivery is asynchronous: `setopts({active, once})` arms a tokio reader task
+//! that pushes the payload into the socket-delivery registry, and the scheduler
+//! drains that registry into the owner's mailbox at the top of each `run_one`
+//! slot (`deliver_async_io_messages`).
+//!
+//! Driving this fixture through `BootExecutor::run` is flaky under heavy
+//! parallel load: when neither process is `TrapWaiting` (the client armed
+//! active-once and is now parked on its `receive`-after) but a socket delivery
+//! is still in flight, `BootExecutor`'s `Drained` handler commits to a single
+//! `sleep` all the way to the nearest `receive`-after deadline -- here, the
+//! fixture's 5000 ms failsafe. It does not re-drive `run_one` until that
+//! deadline, so the in-flight delivery is not drained, the timer wins, and the
+//! main process trips `main_timeout_waiting_for_client` at exactly ~5.0 s. That
+//! coarse-sleep gap is a `dreamvm-sched` `drive_until_exit` bug (surfaced as a
+//! cross-crate item); it is not a defect in this fixture or in active-once
+//! delivery itself.
+//!
+//! This test drives the fixture on a real `Scheduler` with a poll loop that
+//! re-drives `run_one` on a tight 1 ms cadence whenever the run queue drains.
+//! That keeps the socket-delivery drain prompt regardless of CPU contention, so
+//! the test is deterministic under load. The wait polls the actual readiness
+//! condition -- the probe process exiting -- under a generous wall-clock bound,
+//! rather than relying on a fixed sleep. It uses a real `.beam` fixture on a
+//! real scheduler; nothing is mocked.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
 use dreamvm_ir::{AtomLowerer, DreamModule};
-use dreamvm_sched::{BootExecutor, Scheduler};
-use erly_symbols::Atom;
-
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
+use dreamvm_process::ExitReason;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
     struct L<'a>(&'a AtomTable);
@@ -29,6 +56,49 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
     sched.register_module(Arc::new(module));
 }
 
+/// Drive `sched` until `entry` reaches a terminal state, polling the readiness
+/// condition (the process exiting) rather than sleeping a fixed wall-clock span.
+///
+/// On `Drained` (run queue empty, the probe parked on async socket delivery)
+/// this sleeps a tight 1 ms and retries so the scheduler's
+/// `deliver_async_io_messages` drain runs promptly when the reader task pushes
+/// the `{tcp, Socket, Data}` payload. The wall-clock bound is generous (well
+/// above the fixture's own 5000 ms failsafe) so a genuine delivery failure
+/// still surfaces -- as the fixture's own `{error, ...}` exit -- rather than
+/// hanging the suite.
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &erly_symbols::Pid,
+) -> Result<dreamvm_term::Term, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match sched.run_one() {
+            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return Ok(value),
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                return Err(format!("probe exited abnormally: {reason:?}"));
+            }
+            RunResult::Exception(pid, exc) if &pid == entry => {
+                return Err(format!("probe raised: {exc:?}"));
+            }
+            RunResult::Drained => {
+                // Run queue empty but the probe is parked on an in-flight async
+                // socket delivery. Re-drive on a tight cadence so the next
+                // `run_one` drains the delivery registry the moment the reader
+                // task pushes the payload.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Other process exited / yielded / waiting -- keep driving.
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "probe did not exit within 30s\n{}",
+                sched.render_process_snapshot()
+            ));
+        }
+    }
+}
+
 #[test]
 fn tcp_client_active_probe() {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
@@ -42,21 +112,27 @@ fn tcp_client_active_probe() {
         .expect("tokio runtime");
     let _guard = runtime.handle().enter();
 
-    let script = BootScript {
-        name: "tcp_client_active_probe".into(),
-        version: "1.0".into(),
-        instructions: vec![BootInstruction::Apply(ApplyEntry {
-            module: atom("tcp_client_active_probe"),
-            function: atom("run"),
+    let run_fn = sched.atom_table().intern("run").expect("atom table cap");
+    let module_idx = sched
+        .atom_table()
+        .intern("tcp_client_active_probe")
+        .expect("atom table cap");
+    let module = sched
+        .module_table()
+        .get(&module_idx)
+        .map(Arc::clone)
+        .expect("tcp_client_active_probe module registered");
+
+    let entry = sched.spawn(
+        (*module).clone(),
+        EntryPoint {
+            function: run_fn,
             args: vec![],
-        })],
-    };
+        },
+        SpawnOpts::default(),
+    );
 
-    let outcome = BootExecutor::new(&mut sched)
-        .with_apply_slot_budget(10_000_000)
-        .run(&script);
-
-    if let Err(e) = outcome {
+    if let Err(e) = drive_to_exit(&mut sched, &entry) {
         panic!(
             "tcp_client_active_probe failed: {e}\n\
              This indicates connect/4 + send + active-once delivery is broken.\n\
