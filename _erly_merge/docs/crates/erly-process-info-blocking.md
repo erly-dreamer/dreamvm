@@ -43,11 +43,11 @@ owns the connection-driving wrapper:
 - `ProcessInfoClientError` -- the blocking error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<ProcessInfoError>`) and blocking-only failures
-  (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). Includes
-  `BadRpc` lifted from the codec for top-level visibility.
-- **Async sibling.** Out of scope here; a `erly-process-info-tokio`
-  crate will provide the async surface when a long-running server
-  consumer needs non-blocking I/O (per ADR 0028).
+  (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
+  Includes `BadRpc` lifted from the codec for top-level visibility.
+- **Async sibling.** Lives in `erly-process-info-tokio`, which has
+  shipped and provides the async surface for long-running server
+  consumers that need non-blocking I/O (per ADR 0028).
 
 Tool builders that want only the encoders / decoders without
 the I/O stack compose against `erly-process-info` directly;
@@ -108,9 +108,9 @@ What this crate adds on top of the codec:
   blocking method).
 - The three blocking methods (`info`, `info_items`,
   `list_processes`).
-- The four blocking-only `ProcessInfoClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
-  the codec for top-level visibility.
+- The five blocking-only `ProcessInfoClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
+  lifted from the codec for top-level visibility.
 - `From<ProcessInfoError> for ProcessInfoClientError` so codec
   errors flatten naturally into the blocking error.
 
@@ -122,8 +122,8 @@ What this crate adds on top of the codec:
   and the codec error type live in `erly-process-info`.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
-- **Async surface.** Lives in the future `erly-process-info-tokio`
-  crate (ADR 0028); out of domain for this blocking crate.
+- **Async surface.** Lives in the `erly-process-info-tokio` crate
+  (ADR 0028), which has shipped; out of domain for this blocking crate.
 
 ### Deferred (with engineering reason)
 
