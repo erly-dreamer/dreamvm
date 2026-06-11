@@ -309,6 +309,16 @@ pub fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
 
+/// `is_function(Fun, Arity)` -- true iff `t` is a fun of exactly `arity`.
+///
+/// Mirrors the BEAM guard the OTP higher-order `maps:*` clauses use to
+/// validate their callback **before** any map lookup or iteration. A term
+/// that is not a fun, or a fun of the wrong arity, fails the guard.
+#[inline]
+pub fn is_function_of_arity(t: &Term, arity: u32) -> bool {
+    matches!(&t.0, Repr::Fun(f) if f.arity == arity)
+}
+
 /// Build a proper list (Cons chain) from a Vec of Terms.
 ///
 /// `[a, b, c]` becomes `Cons(a, Cons(b, Cons(c, Nil)))`.

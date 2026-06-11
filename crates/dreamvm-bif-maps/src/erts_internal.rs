@@ -33,13 +33,10 @@
 //! - integer `0`: emit the full slice from index 0.
 //! - integer `N > 0`: emit the slice from index `N` (for resume calls
 //!   that future incremental work might generate).
-//!
-//! We do NOT implement the ordered-iterator mode where `Path` is a list
-//! of keys; `maps:fold/3` and the typical Phoenix / OTP paths go
-//! through `maps:iterator(Map) -> [0 | Map]` (the integer path form).
-//! An ordered-iterator-using consumer falls through to badarg, which
-//! signals the missing surface clearly rather than producing wrong
-//! results.
+//! - list of keys (ordered/reversed/fun iterators): visit the keys in the
+//!   order they appear in the path. Matching OTP's `ordered_badarg` branch, a
+//!   key in the path that is **absent** from the map, or an **improper tail**,
+//!   raises `badarg` -- it is not silently skipped or truncated.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -173,7 +170,7 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
         // Only iterator mode is supported for list paths; list-mode
         // accumulator is not needed for ordered iterators in practice.
         if is_iterator_atom(&mode) {
-            return Ok(build_iterator_chain_list_path(&pairs, &path));
+            return build_iterator_chain_list_path(&pairs, &path);
         } else {
             return Err(Exception::badarg_no_interner());
         }
@@ -205,15 +202,19 @@ fn path_to_index(path: &Term) -> Result<usize, Exception> {
 
 /// Build the iterator chain for a list-path (ordered/reversed/fun iterator).
 ///
-/// `keys_path` is a proper list of key terms; the iterator visits those keys
-/// in the order they appear in the list, looking each up in `pairs`.
+/// `keys` is a proper list of key terms; the iterator visits those keys in the
+/// order they appear in the list, looking each up in `pairs`.
 ///
 /// In iterator mode: returns the nested `{K, V, NextIter}` chain.
-/// Missing keys (key in path but not in map) are silently skipped,
-/// matching OTP's behaviour for maps that have been modified after the
-/// iterator was created.
-fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Term {
-    // Collect the remaining keys.
+///
+/// OTP (`erts/emulator/beam/erl_map.c::erts_internal_map_next_3`, the
+/// `is_list(path)` branch) raises `badarg` if a key in the path is **not
+/// present** in the map (`if (!value) goto ordered_badarg`) or if the path is
+/// an **improper list** (`is_nil`/`is_list` exhausted but tail non-nil). DREAM
+/// matches that: a stale or malformed ordered-iterator path is a hard error,
+/// not a silent skip/truncate.
+fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result<Term, Exception> {
+    // Collect the keys in visit order; every key must resolve in the map.
     let mut key_list = keys;
     let mut ordered_pairs: Vec<(Term, Term)> = Vec::new();
     loop {
@@ -221,12 +222,15 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Term {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let k = &cell.0;
-                if let Some(v) = crate::helpers::map_get(pairs, k) {
-                    ordered_pairs.push((k.clone(), v.clone()));
+                match crate::helpers::map_get(pairs, k) {
+                    Some(v) => ordered_pairs.push((k.clone(), v.clone())),
+                    // Key in the path but absent from the map: OTP raises badarg.
+                    None => return Err(Exception::badarg_no_interner()),
                 }
                 key_list = &cell.1;
             }
-            _ => break, // Improper list tail -- stop.
+            // Improper list tail (e.g. `[1 | 2]`): OTP raises badarg.
+            _ => return Err(Exception::badarg_no_interner()),
         }
     }
     // Build the nested-tuple chain in reverse.
@@ -234,7 +238,7 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Term {
     for (k, v) in ordered_pairs.into_iter().rev() {
         acc = Term(Repr::Tuple(vec![k, v, acc]));
     }
-    acc
+    Ok(acc)
 }
 
 fn none_atom_owned() -> Term {
@@ -415,5 +419,42 @@ mod tests {
         let m = map_of(vec![(atom("a"), int(1))]);
         let r = bif_map_next_inner(int(0), m, atom("unknown_mode"));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_path_well_formed_builds_chain_in_path_order() {
+        // [2, 1] visits key 2 then key 1.
+        let m = map_of(vec![(int(1), int(10)), (int(2), int(20))]);
+        let path = Term(Repr::Cons(Box::new((
+            int(2),
+            Term(Repr::Cons(Box::new((int(1), Term(Repr::Nil))))),
+        ))));
+        let r = bif_map_next_inner(path, m, atom("iterator")).unwrap();
+        let Repr::Tuple(parts) = &r.0 else {
+            panic!("expected 3-tuple, got {:?}", r.0);
+        };
+        assert_eq!(parts[0], int(2), "path order: key 2 visited first");
+        assert_eq!(parts[1], int(20));
+    }
+
+    #[test]
+    fn list_path_missing_key_raises_badarg() {
+        // OTP: a key in the path but absent from the map raises badarg
+        // (erl_map.c `if (!value) goto ordered_badarg`).
+        let m = map_of(vec![(int(1), int(10))]);
+        // path [2] -- key 2 is not in the map.
+        let path = Term(Repr::Cons(Box::new((int(2), Term(Repr::Nil)))));
+        let r = bif_map_next_inner(path, m, atom("iterator"));
+        assert!(r.is_err(), "missing key in path must raise badarg");
+    }
+
+    #[test]
+    fn list_path_improper_tail_raises_badarg() {
+        // OTP: an improper-list path (e.g. [1 | 2]) raises badarg.
+        let m = map_of(vec![(int(1), int(10))]);
+        // path [1 | 2] -- improper list.
+        let path = Term(Repr::Cons(Box::new((int(1), int(2)))));
+        let r = bif_map_next_inner(path, m, atom("iterator"));
+        assert!(r.is_err(), "improper-list path must raise badarg");
     }
 }

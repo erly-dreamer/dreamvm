@@ -75,66 +75,71 @@ pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
 ///
 /// `Order` can be:
 /// - `undefined` -- any order (same as `iterator/1`). Returns `[0 | Map]`.
-/// - `ordered`   -- ascending BEAM term order. DREAM's map is already sorted,
-///                  so returns `[0 | Map]` (same as `undefined`).
+/// - `ordered`   -- ascending BEAM term order. Returns `[Keys | Map]` where
+///                  `Keys` is the key list in ascending sorted order.
 /// - `reversed`  -- descending BEAM term order. Returns `[RevKeys | Map]`
 ///                  where `RevKeys` is the key list in reverse sorted order.
 /// - `Fun(A, B) -> bool` -- custom ordering. Returns `[SortedKeys | Map]`
 ///                          where `SortedKeys` is the key list sorted by Fun.
+///                          Handled via the HO path in `higher_order.rs`.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Raises `error:badarg` if `Order` is invalid.
+/// Raises `error:badarg` if `Map` is not a map OR `Order` is invalid. Note
+/// this differs from `iterator/1`, which raises `{badmap, Map}`: OTP's
+/// `iterator/2` clauses all guard on `is_map(M)`, so a non-map falls through
+/// to the final `iterator(M, Order) -> badarg` clause.
 ///
-/// OTP source: `lib/stdlib/src/maps.erl:1055`:
-/// `iterator(M, undefined) when is_map(M) -> [0 | M]`.
-/// `iterator(M, ordered) when is_map(M) -> [Keys | M]` (sorted keys).
-/// etc.
+/// OTP source: `lib/stdlib/src/maps.erl:1057-1075`:
+/// ```erlang
+/// iterator(M, undefined) when is_map(M) -> [0 | M];
+/// iterator(M, ordered)  when is_map(M) -> [lists:sort(maps:keys(M)) | M];
+/// iterator(M, reversed) when is_map(M) -> [reverse-sorted keys | M];
+/// iterator(M, CmpFun)   when is_map(M), is_function(CmpFun, 2) -> [Keys | M];
+/// iterator(M, Order) -> badarg_with_info([M, Order]).
+/// ```
 ///
 /// ## DREAM note on `ordered`
 ///
-/// OTP's `ordered` path calls `erts_internal:cmp_term(A, B) =< 0` via
-/// `lists:sort(CmpFun, maps:keys(M))`. DREAM's `Repr::Map` is maintained
-/// in sorted BEAM term order, so `ordered` == `undefined` == integer-path
-/// iterator. Returning `[0 | Map]` is semantically correct.
+/// OTP's `ordered` path sorts `maps:keys(M)` via `erts_internal:cmp_term`.
+/// DREAM's `Repr::Map` is already maintained in sorted BEAM term order, so
+/// the key list is the map's key sequence as-is. The iterator term `[Keys | M]`
+/// is **observable from Erlang** (pattern-matchable before `next/1`), so DREAM
+/// must materialise the key list -- returning `[0 | M]` would be a visible
+/// divergence from OTP.
 ///
 /// ## Fun-comparator path
 ///
-/// When `Order` is a fun, we sort the key list using it synchronously (via
-/// `apply_fun` on the process). This means `iterator/2` with a fun is a
-/// higher-order operation -- it lives in `higher_order.rs` as a separate
-/// `maps_iterator_2_with_fun_ho` helper. The pure-BIF form here handles
-/// `undefined`, `ordered`, and `reversed` only. The interpreter dispatch
-/// must check if Order is a fun and route accordingly.
-///
-/// For the pure-BIF form (non-fun Order), this BIF covers `undefined`,
-/// `ordered`, and `reversed`. Fun-Order is handled in `higher_order.rs`.
+/// When `Order` is a fun, the key list is sorted using it synchronously (via
+/// `apply_fun` on the process). This is a higher-order operation living in
+/// `higher_order.rs` (`maps_iterator_2_fun_ho`); the interpreter routes Fun
+/// Order there. The pure-BIF form here raises `badarg` on `Repr::Fun` because
+/// it has no process context to call the comparator.
 #[dreamvm_bif_macro::bif(module = "maps", name = "iterator", arity = 2, cost = 3)]
 pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
+    // Non-map raises badarg (NOT badmap): every OTP iterator/2 clause guards
+    // on is_map(M), so a non-map falls to the final badarg clause.
+    let pairs = as_map(&map).ok_or_else(badarg)?;
 
     match &order.0 {
-        // undefined: any order -- integer path
+        // undefined: any order -- integer path.
         Repr::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(make_iterator(Term(Repr::Int(0)), map))
         }
-        // ordered: ascending BEAM term order -- DREAM map is already sorted
+        // ordered: ascending BEAM term order. DREAM's Vec is already sorted,
+        // so the key sequence is the keys as-is. Return [Keys | Map].
         Repr::Atom(a) if a.atom().as_str() == "ordered" => {
-            Ok(make_iterator(Term(Repr::Int(0)), map))
+            let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
+            let key_list = vec_to_list(keys);
+            Ok(make_iterator(key_list, map))
         }
-        // reversed: descending order -- reverse the key list
+        // reversed: descending order -- reverse the key list.
         Repr::Atom(a) if a.atom().as_str() == "reversed" => {
             let rev_keys: Vec<Term> = pairs.iter().rev().map(|(k, _)| k.clone()).collect();
             let key_list = vec_to_list(rev_keys);
             Ok(make_iterator(key_list, map))
         }
-        // Fun: handled by HO path; pure-BIF form raises badarg.
-        // The interpreter dispatches to maps_iterator_2_with_fun_ho for Fun terms.
-        Repr::Fun(_) => {
-            // This arm is reached only when the dispatcher sends here instead of
-            // the HO path (e.g. unit tests calling the inner function directly).
-            // Return badarg -- the real flow goes through HoBifTable.
-            Err(badarg())
-        }
+        // Fun: handled by the HO path; pure-BIF form raises badarg.
+        // The interpreter dispatches Fun Order to maps_iterator_2_fun_ho.
+        Repr::Fun(_) => Err(badarg()),
         // Unknown order atom or non-fun/non-atom.
         _ => Err(badarg()),
     }
@@ -271,14 +276,38 @@ mod tests {
     }
 
     #[test]
-    fn iterator_2_ordered_returns_integer_path() {
-        // DREAM map is already sorted; ordered == undefined in DREAM.
-        let m = map_from_int_pairs(vec![(1, 10), (2, 20)]);
+    fn iterator_2_ordered_returns_sorted_key_list_path() {
+        // OTP: iterator(M, ordered) -> [Keys | M] where Keys is the
+        // ascending-sorted key list. The iterator term is observable, so the
+        // head must be the key list, NOT the integer 0.
+        let m = map_from_int_pairs(vec![(2, 20), (1, 10)]);
         let r = maps_iterator_2_inner(m.clone(), atom("ordered")).unwrap();
         let Repr::Cons(cell) = &r.0 else {
             panic!("expected Cons");
         };
-        assert_eq!(cell.0, int(0));
+        let keys = crate::helpers::list_to_vec(&cell.0).expect("path must be a proper list");
+        assert_eq!(keys, vec![int(1), int(2)], "ordered keys must be ascending");
+        assert_eq!(cell.1, m, "tail must be the map");
+    }
+
+    #[test]
+    fn iterator_2_empty_ordered_returns_nil_key_list() {
+        // OTP: maps:iterator(#{}, ordered) -> [[] | #{}].
+        let m = map_from_int_pairs(vec![]);
+        let r = maps_iterator_2_inner(m.clone(), atom("ordered")).unwrap();
+        let Repr::Cons(cell) = &r.0 else {
+            panic!("expected Cons");
+        };
+        assert!(matches!(cell.0.0, Repr::Nil), "empty map: key list is []");
+        assert_eq!(cell.1, m);
+    }
+
+    #[test]
+    fn iterator_2_non_map_raises_badarg_not_badmap() {
+        // OTP: iterator/2 guards on is_map(M), so a non-map falls to the
+        // final badarg clause -- NOT {badmap, M} (which is iterator/1 only).
+        let r = maps_iterator_2_inner(int(42), atom("ordered"));
+        assert!(r.is_err());
     }
 
     #[test]

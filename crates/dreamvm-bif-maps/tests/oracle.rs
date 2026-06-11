@@ -12,9 +12,10 @@
 //! current term-notation oracle format (no map literal syntax yet). The
 //! oracle TOML uses `oracle_tag` strings to route each entry to a
 //! hand-constructed call in this test; the TOML carries the expected values
-//! and exception shapes verified against OTP 28.3.
+//! and exception shapes verified against the pinned OTP 29.0.1 (the
+//! provenance pin is enforced below).
 //!
-//! # v0.3 scope
+//! # Scope
 //!
 //! - Size-returning results: compared via `str::parse::<i64>`.
 //! - Boolean atom results (`"true"` / `"false"`): compared via atom term.
@@ -38,6 +39,11 @@ struct MapsOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// Exact exception reason term (e.g. `badarg`, `{badmap, 99}`). When set
+    /// alongside `expected_exception`, the oracle asserts the raised reason
+    /// matches -- catching a wrong-reason regression the class check misses.
+    #[serde(default)]
+    expected_reason: Option<String>,
     #[serde(default)]
     oracle_tag: Option<String>,
 }
@@ -320,21 +326,88 @@ fn dispatch_by_tag(
         }
 
         // --- iterator/2 ---
-        "map_iterator_2_ordered_is_cons" => {
+        "map_iterator_2_ordered_empty_keylist" => {
+            // OTP: maps:iterator(#{}, ordered) -> [[] | #{}]. The head is the
+            // (empty) key list, NOT integer 0. Assert head is nil.
             let result = bif_table.dispatch(bif_ref, &[map_empty(), make_atom("ordered")]);
             return Some(result.map(|br| {
                 let iter = unwrap_br(br);
                 match &iter.0 {
-                    Repr::Cons(_) => Term::from(1i64),
+                    Repr::Cons(cell) => match &cell.0.0 {
+                        Repr::Nil => Term::from(1i64),
+                        other => panic!(
+                            "iterator/2 ordered on #{{}} must have head [] (key list), got {other:?}"
+                        ),
+                    },
                     _ => panic!("iterator/2 ordered must return a Cons, got {iter:?}"),
                 }
             }));
         }
-        "map_iterator_2_badmap" => {
+        "map_iterator_2_ordered_keylist_head" => {
+            // OTP: maps:iterator(#{1=>10,2=>20,3=>30}, ordered) -> [[1,2,3] | M].
+            // The observable head must be the ascending key list, not integer 0.
+            let result = bif_table.dispatch(bif_ref, &[map_three(), make_atom("ordered")]);
+            return Some(result.map(|br| {
+                let iter = unwrap_br(br);
+                let Repr::Cons(cell) = &iter.0 else {
+                    panic!("iterator/2 ordered must return a Cons, got {iter:?}");
+                };
+                // Head must be the proper list [1, 2, 3].
+                let keys = list_to_vec_or_panic(&cell.0);
+                assert_eq!(
+                    keys,
+                    vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)],
+                    "iterator/2 ordered head must be the ascending key list [1,2,3]"
+                );
+                Term::from(1i64)
+            }));
+        }
+        "map_iterator_2_badarg_nonmap" => {
+            // OTP: iterator/2 on a non-map raises badarg (NOT badmap): every
+            // iterator/2 clause guards on is_map(M).
             bif_table.dispatch(bif_ref, &[not_a_map(), make_atom("reversed")])
         }
         "map_iterator_2_badarg" => {
             bif_table.dispatch(bif_ref, &[map_empty(), make_atom("unknown_order")])
+        }
+
+        // --- to_list/1 (accepts map OR iterator) ---
+        "map_to_list_from_ordered_iterator" => {
+            // maps:to_list(maps:iterator(#{1=>10,2=>20}, ordered)) -> [{1,10},{2,20}].
+            let m = map_of_two_int_entries();
+            let iter = bif_table
+                .dispatch(
+                    bif_table.lookup("maps", "iterator", 2).expect("iterator/2"),
+                    &[m, make_atom("ordered")],
+                )
+                .map(unwrap_br)
+                .expect("iterator/2 ordered must succeed");
+            let result = bif_table.dispatch(bif_ref, &[iter]);
+            return Some(result.map(|br| {
+                // Count the pairs to confirm the iterator was consumed.
+                let list = unwrap_br(br);
+                Term::from(list_to_vec_or_panic(&list).len() as i64)
+            }));
+        }
+        "map_to_list_none_is_empty" => {
+            // maps:to_list(none) -> [].
+            let result = bif_table.dispatch(bif_ref, &[make_atom("none")]);
+            return Some(result.map(|br| {
+                let list = unwrap_br(br);
+                Term::from(list_to_vec_or_panic(&list).len() as i64)
+            }));
+        }
+        "map_to_list_map_three_count" => {
+            // maps:to_list(#{1=>10,2=>20,3=>30}) -> 3 pairs.
+            let result = bif_table.dispatch(bif_ref, &[map_three()]);
+            return Some(result.map(|br| {
+                let list = unwrap_br(br);
+                Term::from(list_to_vec_or_panic(&list).len() as i64)
+            }));
+        }
+        "map_to_list_badmap" => {
+            // maps:to_list(99) -> {badmap, 99} (neither map nor iterator).
+            bif_table.dispatch(bif_ref, &[not_a_map()])
         }
 
         // --- next/1 ---
@@ -445,6 +518,22 @@ fn list_length(t: &Term) -> Term {
                 cur = &cell.1;
             }
             _ => panic!("list_length: not a proper list: {t:?}"),
+        }
+    }
+}
+
+/// Collect a proper list into a Vec, panicking on an improper list.
+fn list_to_vec_or_panic(t: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = t;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return out,
+            Repr::Cons(cell) => {
+                out.push(cell.0.clone());
+                cur = &cell.1;
+            }
+            _ => panic!("list_to_vec_or_panic: not a proper list: {t:?}"),
         }
     }
 }
@@ -595,8 +684,24 @@ fn maps_oracle_passes() {
                 );
             }
 
-            (Err(_), None, Some(_class_str)) => {
-                // Exception raised as expected.
+            (Err(e), None, Some(_class_str)) => {
+                // Exception raised as expected. When the entry pins an
+                // `expected_reason`, assert the exact reason term so a
+                // regression from `{badmap, M}` to `badarg`, or `{badkey, K}`
+                // to another reason, is caught -- not just "some error".
+                if let Some(reason_str) = &entry.expected_reason {
+                    let expected_reason = parse_term_notation(reason_str).unwrap_or_else(|err| {
+                        panic!(
+                            "oracle entry {:?}: cannot parse expected_reason {reason_str:?}: {err}",
+                            entry.name
+                        )
+                    });
+                    assert_eq!(
+                        e.value, expected_reason,
+                        "oracle entry {:?}: maps:{}/{} -- expected exception reason {:?}, got {:?}",
+                        entry.name, entry.function, entry.arity, reason_str, e.value
+                    );
+                }
             }
 
             (Err(e), Some(expected_str), None) => {

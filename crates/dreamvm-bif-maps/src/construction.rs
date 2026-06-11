@@ -56,19 +56,54 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 
 /// `maps:to_list/1` -- return the key-value pairs as a list of `{Key, Value}` tuples.
 ///
-/// Raises `error:{badmap, Map}` if the argument is not a map.
+/// Accepts either a map or a `maps:iterator/1,2` iterator (OTP's
+/// `MapOrIterator :: map() | iterator()`). For a map, the pairs come out in
+/// sorted key order (DREAM's `Repr::Map` Vec is already sorted). For an
+/// iterator, the pairs come out in iterator order.
 ///
-/// OTP: `lib/stdlib/src/maps.erl` line 503: `to_list/1` delegates to
-/// `erts_internal:map_next/3`; the result is a list of `{Key, Value}` pairs
-/// in the map's internal order. For flatmaps this is sorted key order.
-/// DREAM returns sorted order directly (the Vec is already sorted by key).
+/// Raises `error:{badmap, MapOrIterator}` if the argument is neither a map nor
+/// a valid iterator.
+///
+/// OTP source: `lib/stdlib/src/maps.erl:526-537`:
+/// ```erlang
+/// to_list(Map) when is_map(Map) -> ... map_next ...;
+/// to_list(Iter) ->
+///     try to_list_from_iterator(next(Iter))
+///     catch error:_ -> error_with_info({badmap, Iter}, [Iter]) end.
+/// ```
 #[dreamvm_bif_macro::bif(module = "maps", name = "to_list", arity = 1, cost = 2)]
 pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    let tuples: Vec<Term> = pairs
-        .iter()
-        .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
-        .collect();
+    // Fast path: a direct map term.
+    if let Some(pairs) = as_map(&map) {
+        let tuples: Vec<Term> = pairs
+            .iter()
+            .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
+            .collect();
+        return Ok(vec_to_list(tuples));
+    }
+    // Iterator path: walk via maps:next/1. Any error becomes {badmap, Iter}.
+    to_list_from_iterator(&map).map_err(|_| badmap(map.clone()))
+}
+
+/// Drain an iterator into a list of `{K, V}` tuples by repeatedly calling
+/// `maps:next/1`, mirroring OTP's `to_list_from_iterator/1`.
+fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
+    let mut tuples: Vec<Term> = Vec::new();
+    let mut cur = iter.clone();
+    loop {
+        let stepped = crate::iteration::maps_next_inner(cur)?;
+        match &stepped.0 {
+            // {K, V, NextIter}: collect the pair, continue.
+            Repr::Tuple(parts) if parts.len() == 3 => {
+                tuples.push(Term(Repr::Tuple(vec![parts[0].clone(), parts[1].clone()])));
+                cur = parts[2].clone();
+            }
+            // none: exhausted.
+            Repr::Atom(a) if a.atom().as_str() == "none" => break,
+            // Anything else is not a valid iterator step.
+            _ => return Err(badmap(iter.clone())),
+        }
+    }
     Ok(vec_to_list(tuples))
 }
 
@@ -213,5 +248,52 @@ mod tests {
             matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "false"),
             "absent key must return false"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // to_list/1 accepts iterators (OTP: MapOrIterator :: map() | iterator())
+    // -----------------------------------------------------------------------
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn int_map(pairs: Vec<(i64, i64)>) -> Term {
+        make_map_from_unsorted(pairs.into_iter().map(|(k, v)| (int(k), int(v))).collect())
+    }
+
+    /// `maps:to_list(maps:iterator(#{2=>20,1=>10}, ordered))` -> `[{1,10},{2,20}]`.
+    #[test]
+    fn to_list_accepts_ordered_iterator() {
+        let m = int_map(vec![(2, 20), (1, 10)]);
+        let iter = crate::iteration::maps_iterator_2_inner(m, atom("ordered")).unwrap();
+        let r = maps_to_list_inner(iter).expect("to_list must accept an iterator");
+        // Expect [{1,10}, {2,20}].
+        let items = list_to_vec(&r).expect("result is a proper list");
+        assert_eq!(items.len(), 2);
+        let Repr::Tuple(t0) = &items[0].0 else {
+            panic!("expected tuple");
+        };
+        assert_eq!(t0[0], int(1));
+        assert_eq!(t0[1], int(10));
+        let Repr::Tuple(t1) = &items[1].0 else {
+            panic!("expected tuple");
+        };
+        assert_eq!(t1[0], int(2));
+        assert_eq!(t1[1], int(20));
+    }
+
+    /// `maps:to_list(none)` -> `[]` (an exhausted iterator).
+    #[test]
+    fn to_list_accepts_none_iterator() {
+        let r = maps_to_list_inner(atom("none")).expect("to_list(none) must succeed");
+        assert!(matches!(r.0, Repr::Nil), "to_list(none) is []");
+    }
+
+    /// `maps:to_list/1` on a non-map, non-iterator raises `{badmap, _}`.
+    #[test]
+    fn to_list_non_map_non_iterator_raises_badmap() {
+        let r = maps_to_list_inner(int(42));
+        assert!(r.is_err());
     }
 }

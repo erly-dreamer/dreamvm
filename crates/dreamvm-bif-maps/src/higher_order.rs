@@ -33,7 +33,10 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
 use dreamvm_term::Term;
 
-use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put, map_repr, map_repr_get};
+use crate::helpers::{
+    as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put, map_repr,
+    map_repr_get,
+};
 use dreamvm_term::Repr;
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
@@ -102,9 +105,15 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     let key = &args[0];
     let fun_term = &args[1];
     let map = &args[2];
-    // Use map_repr for the existence check -- O(log n) for both representations,
-    // no O(n log n) sort on the HamtMap path just to discover a missing key.
+    // OTP guard: update_with(Key, Fun, Map) when is_function(Fun, 1), is_map(Map).
+    // On guard failure, error_type(Map) picks the class: {badmap, Map} if Map is
+    // not a map, else badarg. So check map first (badmap), then Fun arity
+    // (badarg) -- BEFORE the key lookup, so a missing key with an invalid Fun
+    // raises badarg, not badkey.
     let repr = map_repr(map).ok_or_else(|| badmap(map.clone()))?;
+    if !is_function_of_arity(fun_term, 1) {
+        return Err(badarg());
+    }
     let old_value = match map_repr_get(&repr, key) {
         Some(v) => v.clone(),
         None => return Err(badkey(key.clone())),
@@ -182,9 +191,14 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     let fun_term = &args[1];
     let init = &args[2];
     let map = &args[3];
-    // Use map_repr for the existence check -- O(log n); avoids O(n log n) sort
-    // just to discover the key is absent (the common "insert Init" path).
+    // OTP guard: update_with(Key, Fun, Init, Map) when is_function(Fun, 1),
+    // is_map(Map). The guard is checked even on the absent-key (insert-Init)
+    // path, so a valid map + invalid Fun raises badarg before Init is inserted.
+    // Class on guard failure: {badmap, Map} if not a map, else badarg.
     let repr = map_repr(map).ok_or_else(|| badmap(map.clone()))?;
+    if !is_function_of_arity(fun_term, 1) {
+        return Err(badarg());
+    }
     let found_value = map_repr_get(&repr, key).cloned();
     // Materialise sorted Vec only when needed (key present) for the continuation.
     // Absent-key path inserts Init directly without a sort on HamtMap.
@@ -284,11 +298,16 @@ pub fn resume_maps_update_with_4(
 ///                                       is_function(Combiner, 3) ->
 ///   ... Iterator = maps:iterator(Map2); merge_with_1(maps:next(Iterator), Map1, Combiner)
 /// ```
-/// OTP iterates over the smaller map to minimise Fun calls. We iterate over
-/// all of Map1's pairs and check Map2, which is equivalent.
+/// We seed the result with Map1's pairs, then iterate over Map2: for each key
+/// also in Map1 we call `Combiner(K, V1, V2)` (V1 from Map1, V2 from Map2);
+/// keys only in Map2 are inserted as-is. The combiner always sees the OTP
+/// argument order regardless of map sizes. (OTP iterates the smaller map and
+/// reverses the combiner to do the same; DREAM does not size-optimise -- see
+/// the perf note in the scope doc.)
 ///
+/// Raises `error:badarg` if `Combiner` is not a 3-arity fun (checked first,
+/// before the maps -- matching OTP's `error_type_merge_intersect`).
 /// Raises `error:{badmap, M}` if Map1 or Map2 is not a map.
-/// Raises `error:badarg` if `Combiner` is not a 3-arity fun.
 pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -299,7 +318,14 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     let map1 = &args[1];
     let map2 = &args[2];
 
-    // Guard checks matching OTP: both maps, combiner is fun/3.
+    // OTP guard: merge_with(Combiner, Map1, Map2) when is_map(Map1),
+    // is_map(Map2), is_function(Combiner, 3). On guard failure,
+    // error_type_merge_intersect raises badarg if the Combiner is not a 3-fun
+    // (regardless of map validity), else {badmap, _}. So validate the Combiner
+    // FIRST: an invalid combiner with a bad map must raise badarg, not badmap.
+    if !is_function_of_arity(combiner, 3) {
+        return Err(badarg());
+    }
     let pairs1 = as_map(map1).ok_or_else(|| badmap(map1.clone()))?;
     let pairs2 = as_map(map2).ok_or_else(|| badmap(map2.clone()))?;
 
@@ -368,6 +394,13 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     let map1 = &args[1];
     let map2 = &args[2];
 
+    // OTP guard: intersect_with(Combiner, Map1, Map2) when is_map(Map1),
+    // is_map(Map2), is_function(Combiner, 3). Same error precedence as
+    // merge_with: an invalid Combiner raises badarg regardless of map validity,
+    // so validate the Combiner FIRST.
+    if !is_function_of_arity(combiner, 3) {
+        return Err(badarg());
+    }
     let pairs1 = as_map(map1).ok_or_else(|| badmap(map1.clone()))?;
     let pairs2 = as_map(map2).ok_or_else(|| badmap(map2.clone()))?;
 
@@ -405,7 +438,9 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
 /// `Keys = lists:sort(CmpFun, maps:keys(M))`.
 /// `[Keys | M]`.
 ///
-/// Raises `error:{badmap, Map}` if Map is not a map.
+/// Raises `error:badarg` if `Map` is not a map or `Fun` is not a 2-arity fun.
+/// (Unlike `iterator/1`, the `iterator/2` clauses all guard on `is_map(M)`, so
+/// a non-map falls through to the final `badarg` clause -- not `{badmap, M}`.)
 pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -415,7 +450,12 @@ pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     let map = &args[0];
     let fun = &args[1];
 
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
+    // OTP: iterator(M, CmpFun) when is_map(M), is_function(CmpFun, 2). A non-map
+    // or a non-2-fun falls to the final `iterator(M, Order) -> badarg` clause.
+    let pairs = as_map(map).ok_or_else(badarg)?;
+    if !is_function_of_arity(fun, 2) {
+        return Err(badarg());
+    }
 
     // Collect keys and sort using Fun as comparator.
     let mut keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
@@ -537,30 +577,56 @@ mod tests {
             args: &[Term],
             _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
-            match &fun_term.0 {
+            // The HO BIFs now guard on `is_function(Fun, N)`, so the real
+            // dispatch path only ever calls `apply_fun` with a `Repr::Fun`.
+            // The stub encodes the "which fun" code in `FunClosure::index`.
+            let code = match &fun_term.0 {
+                Repr::Fun(f) => f.index,
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            match code {
                 // arity-1 fun: (V) -> V + 100 (used by update_with tests)
-                Repr::Int(6) => match &args[0].0 {
+                6 => match &args[0].0 {
                     Repr::Int(v) => Ok(Term(Repr::Int(v + 100))),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 3-arity combiner: (K, V1, V2) -> V1 + V2 (sum values)
-                Repr::Int(7) => match (&args[1].0, &args[2].0) {
+                7 => match (&args[1].0, &args[2].0) {
                     (Repr::Int(v1), Repr::Int(v2)) => Ok(Term(Repr::Int(v1 + v2))),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 3-arity combiner: (K, V1, V2) -> V1 * V2 (product values)
-                Repr::Int(8) => match (&args[1].0, &args[2].0) {
+                8 => match (&args[1].0, &args[2].0) {
                     (Repr::Int(v1), Repr::Int(v2)) => Ok(Term(Repr::Int(v1 * v2))),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 2-arity ordering fun: (A, B) -> A =< B
-                Repr::Int(9) => match (&args[0].0, &args[1].0) {
+                9 => match (&args[0].0, &args[1].0) {
                     (Repr::Int(a), Repr::Int(b)) => Ok(bool_atom(*a <= *b)),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 _ => Err(Exception::badarg_no_interner()),
             }
         }
+    }
+
+    /// Build a real `Repr::Fun` of the given arity. The `code` is stashed in
+    /// `FunClosure::index` so `StubProcess::apply_fun` can dispatch on it.
+    fn fun_of_arity(code: u32, arity: u32) -> Term {
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind};
+        let m = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"stub").unwrap(), 0, 0);
+        Term::fun(FunClosure {
+            module: m.clone(),
+            function: m,
+            arity,
+            fun_label: 0,
+            env: vec![],
+            index: code,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        })
     }
 
     fn true_term() -> Term {
@@ -579,8 +645,9 @@ mod tests {
         Term(Repr::Int(n))
     }
 
-    fn fun(code: i64) -> Term {
-        Term(Repr::Int(code))
+    /// A 3-arity combiner fun (for merge_with / intersect_with tests).
+    fn fun(code: u32) -> Term {
+        fun_of_arity(code, 3)
     }
 
     fn make_map(pairs: Vec<(Term, Term)>) -> Term {
@@ -620,7 +687,8 @@ mod tests {
         let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
         let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
         let expected = make_map(vec![(a.clone(), int(101)), (b.clone(), int(2))]);
-        let result = maps_update_with_3_ho(&mut proc, None, &[a, int(6), input]).unwrap();
+        let result =
+            maps_update_with_3_ho(&mut proc, None, &[a, fun_of_arity(6, 1), input]).unwrap();
         // Stub process: synchronous path returns BifReturn::Term.
         let result_term = match result {
             BifReturn::Term(t) => t,
@@ -635,7 +703,7 @@ mod tests {
         let missing = Term::atom(erly_symbols::Atom::from_utf8(b"missing").unwrap());
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a, int(1))]);
-        let result = maps_update_with_3_ho(&mut proc, None, &[missing, int(6), input]);
+        let result = maps_update_with_3_ho(&mut proc, None, &[missing, fun_of_arity(6, 1), input]);
         assert!(result.is_err(), "must raise badkey when key absent");
     }
 
@@ -643,7 +711,7 @@ mod tests {
     fn maps_update_with_3_raises_badmap_on_non_map() {
         let mut proc = StubProcess;
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let result = maps_update_with_3_ho(&mut proc, None, &[key, int(6), int(42)]);
+        let result = maps_update_with_3_ho(&mut proc, None, &[key, fun_of_arity(6, 1), int(42)]);
         assert!(result.is_err(), "must raise badmap on non-map");
     }
 
@@ -657,7 +725,9 @@ mod tests {
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
         let expected = make_map(vec![(a.clone(), int(101))]);
-        let result = maps_update_with_4_ho(&mut proc, None, &[a, int(6), int(999), input]).unwrap();
+        let result =
+            maps_update_with_4_ho(&mut proc, None, &[a, fun_of_arity(6, 1), int(999), input])
+                .unwrap();
         let result_term = match result {
             BifReturn::Term(t) => t,
             other => panic!("expected BifReturn::Term, got {:?}", other),
@@ -673,8 +743,12 @@ mod tests {
         let missing = Term::atom(erly_symbols::Atom::from_utf8(b"new").unwrap());
         let input = make_map(vec![(a.clone(), int(1))]);
         let expected = make_map(vec![(a, int(1)), (missing.clone(), int(42))]);
-        let result =
-            maps_update_with_4_ho(&mut proc, None, &[missing, int(6), int(42), input]).unwrap();
+        let result = maps_update_with_4_ho(
+            &mut proc,
+            None,
+            &[missing, fun_of_arity(6, 1), int(42), input],
+        )
+        .unwrap();
         let result_term = match result {
             BifReturn::Term(t) => t,
             other => panic!("expected BifReturn::Term, got {:?}", other),
@@ -766,6 +840,129 @@ mod tests {
     fn intersect_with_raises_badmap_on_non_map() {
         let mut proc = StubProcess;
         let r = maps_intersect_with_3_ho(&mut proc, None, &[fun(8), int(42), int_map(vec![])]);
+        assert!(r.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Early callback validation (OTP guards is_function(...) before any work).
+    // A bad fun is rejected even when no fun call would otherwise happen.
+    // -----------------------------------------------------------------------
+
+    /// `maps:update_with(K, BadFun, #{})` raises badarg (valid map, invalid Fun)
+    /// before the key lookup -- NOT badkey.
+    #[test]
+    fn update_with_3_invalid_fun_raises_badarg_not_badkey() {
+        let mut proc = StubProcess;
+        let k = Term::atom(erly_symbols::Atom::from_utf8(b"k").unwrap());
+        let bad_fun = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let r = maps_update_with_3_ho(&mut proc, None, &[k, bad_fun, int_map(vec![])]);
+        assert!(r.is_err(), "valid map + invalid Fun must raise badarg");
+    }
+
+    /// `update_with/3` with a fun of the WRONG arity (2 instead of 1) raises badarg.
+    #[test]
+    fn update_with_3_wrong_arity_fun_raises_badarg() {
+        let mut proc = StubProcess;
+        let k = Term::atom(erly_symbols::Atom::from_utf8(b"k").unwrap());
+        let r = maps_update_with_3_ho(&mut proc, None, &[k, fun_of_arity(6, 2), int_map(vec![])]);
+        assert!(
+            r.is_err(),
+            "Fun of arity 2 must fail the is_function(_,1) guard"
+        );
+    }
+
+    /// `maps:update_with(NewKey, BadFun, Init, #{a=>1})` raises badarg on the
+    /// absent-key path: OTP's guard checks is_function before inserting Init.
+    #[test]
+    fn update_with_4_invalid_fun_absent_key_raises_badarg() {
+        let mut proc = StubProcess;
+        let new = Term::atom(erly_symbols::Atom::from_utf8(b"new").unwrap());
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let bad_fun = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let input = make_map(vec![(a, int(1))]);
+        let r = maps_update_with_4_ho(&mut proc, None, &[new, bad_fun, int(42), input]);
+        assert!(
+            r.is_err(),
+            "absent key + invalid Fun must raise badarg, not insert Init"
+        );
+    }
+
+    /// `maps:merge_with(BadFun, BadMap, #{})` raises badarg: an invalid combiner
+    /// takes precedence over the bad map (OTP error_type_merge_intersect).
+    #[test]
+    fn merge_with_invalid_combiner_raises_badarg_over_badmap() {
+        let mut proc = StubProcess;
+        let bad_fun = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let r = maps_merge_with_3_ho(&mut proc, None, &[bad_fun, int(99), int_map(vec![])]);
+        assert!(r.is_err());
+    }
+
+    /// `maps:merge_with(BadFun, #{}, #{})` (disjoint/empty, no collision) still
+    /// raises badarg: the guard rejects the combiner up front.
+    #[test]
+    fn merge_with_invalid_combiner_empty_maps_raises_badarg() {
+        let mut proc = StubProcess;
+        let bad_fun = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let r = maps_merge_with_3_ho(
+            &mut proc,
+            None,
+            &[bad_fun, int_map(vec![]), int_map(vec![])],
+        );
+        assert!(
+            r.is_err(),
+            "invalid combiner rejected even with no collisions"
+        );
+    }
+
+    /// `maps:intersect_with(BadFun, #{}, #{})` (disjoint/empty) raises badarg
+    /// up front.
+    #[test]
+    fn intersect_with_invalid_combiner_empty_maps_raises_badarg() {
+        let mut proc = StubProcess;
+        let bad_fun = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let r = maps_intersect_with_3_ho(
+            &mut proc,
+            None,
+            &[bad_fun, int_map(vec![]), int_map(vec![])],
+        );
+        assert!(r.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // iterator/2 fun-order (maps_iterator_2_fun_ho)
+    // -----------------------------------------------------------------------
+
+    /// Fun-order iterator returns `[SortedKeys | Map]`, keys sorted by the fun.
+    #[test]
+    fn iterator_2_fun_sorts_keys_and_returns_key_list_path() {
+        let mut proc = StubProcess;
+        let m = int_map(vec![(2, 20), (1, 10), (3, 30)]);
+        // fun(9): (A, B) -> A =< B -- ascending order.
+        let r = maps_iterator_2_fun_ho(&mut proc, None, &[m.clone(), fun_of_arity(9, 2)]).unwrap();
+        let Repr::Cons(cell) = &r.0 else {
+            panic!("expected [Keys | Map] Cons");
+        };
+        let keys = crate::helpers::list_to_vec(&cell.0).expect("path is a proper key list");
+        assert_eq!(keys, vec![int(1), int(2), int(3)]);
+        assert_eq!(cell.1, m, "tail must be the map");
+    }
+
+    /// Fun-order iterator on a non-map raises badarg (NOT badmap): iterator/2
+    /// clauses guard on is_map(M).
+    #[test]
+    fn iterator_2_fun_non_map_raises_badarg() {
+        let mut proc = StubProcess;
+        let r = maps_iterator_2_fun_ho(&mut proc, None, &[int(42), fun_of_arity(9, 2)]);
+        assert!(r.is_err());
+    }
+
+    /// Fun-order iterator with a wrong-arity comparator raises badarg.
+    #[test]
+    fn iterator_2_fun_wrong_arity_raises_badarg() {
+        let mut proc = StubProcess;
+        let m = int_map(vec![(1, 10)]);
+        // arity-3 fun fails the is_function(_, 2) guard.
+        let r = maps_iterator_2_fun_ho(&mut proc, None, &[m, fun_of_arity(9, 3)]);
         assert!(r.is_err());
     }
 }
