@@ -393,3 +393,42 @@ fn to_beam_tuple_throw_class() {
     let expected = tuple3(atom_term(&j, "throw"), Term::from(7i64), Term(Repr::Nil));
     assert_eq!(tuple, expected);
 }
+
+// ---------------------------------------------------------------------------
+// Interner-free tuple-reason constructors carry their OTP reason-code index.
+//
+// OTP encodes these in `freason` via the indexed exception table and expands
+// the visible reason through `expand_error_value`
+// (`erts/emulator/beam/beam_common.c:759-768`). `badkey` and `try_clause` are
+// both in OTP's `{atom, value}` expansion set and have dedicated indices in
+// `error.h`; the prior implementation hand-rolled their flags and dropped the
+// index, leaving them indistinguishable from a generic `EXC_ERROR` in the
+// process-local layout. The sibling tuple-reason constructors all carry their
+// index, so these two were the lone gap.
+// ---------------------------------------------------------------------------
+
+/// `try_clause_no_interner` carries OTP's `EXC_TRY_CLAUSE` index 16.
+///
+/// OTP: `error.h:162` (`EXC_TRY_CLAUSE = (16 << EXC_OFFSET) | EXC_ERROR`);
+/// `beam_common.c:382` table slot 16 = `am_try_clause`.
+#[test]
+fn try_clause_reason_code_index_is_16() {
+    let ex = Exception::try_clause_no_interner(Term::from(7i64));
+    assert_eq!(ex.class, Class::Error);
+    assert_eq!(ex.flags.reason_code_index(), 16);
+    assert!(ex.flags.is_savetrace());
+    assert!(ex.flags.is_log());
+}
+
+/// `badkey_no_interner` carries OTP's `EXC_BADKEY` index 19.
+///
+/// OTP: `error.h:168` (`EXC_BADKEY = (19 << EXC_OFFSET) | EXC_ERROR`);
+/// `beam_common.c:382` table slot 19 = `am_badkey`.
+#[test]
+fn badkey_reason_code_index_is_19() {
+    let ex = Exception::badkey_no_interner(Term::from(1i64));
+    assert_eq!(ex.class, Class::Error);
+    assert_eq!(ex.flags.reason_code_index(), 19);
+    assert!(ex.flags.is_savetrace());
+    assert!(ex.flags.is_log());
+}

@@ -525,7 +525,10 @@ impl Exception {
     /// Raised by `try_case_end/1` when none of the `of` branches in a `try`
     /// expression match the caught value.
     ///
-    /// OTP source: `erts/emulator/beam/beam_common.c`, opcode 107 handler.
+    /// OTP: `EXC_TRY_CLAUSE` (index 16); `error.h:162`. `expand_error_value`
+    /// wraps the saved value in `TUPLE2(am_try_clause, Value)`
+    /// (`beam_common.c:759-768`); slot 16 of `error_atom` is `am_try_clause`
+    /// (`beam_common.c:382`).
     pub fn try_clause_no_interner(v: Term) -> Self {
         use std::sync::OnceLock;
         static TRY_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -534,20 +537,7 @@ impl Exception {
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
         let value = Term(Repr::Tuple(vec![tag, v]));
-        // Use EXC_ERROR generic flags (no dedicated error code).
-        let flags = crate::flags::ExceptionFlags::new().with_bits(
-            crate::flags::ExceptionFlags::FLAG_SAVETRACE | crate::flags::ExceptionFlags::FLAG_LOG,
-        );
-        Self {
-            class: crate::class::Class::Error,
-            flags,
-            value,
-            stack_trace: crate::stack_trace::StackTrace::empty(),
-            top_frame_args: None,
-            synthetic_top_frame: None,
-            captured_stack: None,
-            top_frame_error_info: None,
-        }
+        Self::error_with_code(value, 16)
     }
 
     /// `error:if_clause` -- no `if` clause matched.
@@ -604,8 +594,11 @@ impl Exception {
 
     /// `error:{badkey, V}` -- map key absent in `put_map_exact` or map match.
     ///
-    /// OTP: maps with a missing key in `:=` update raise `{badkey, Key}`.
-    /// `erts/emulator/beam/erl_map.c`: `erts_maps_update` returns `BADKEY`.
+    /// OTP: `EXC_BADKEY` (index 19); `error.h:168`. Maps with a missing key in
+    /// a `:=` update raise `{badkey, Key}` via `erts_maps_update` returning
+    /// `BADKEY`; `expand_error_value` wraps the saved key in
+    /// `TUPLE2(am_badkey, Value)` (`beam_common.c:759-768`), and slot 19 of
+    /// `error_atom` is `am_badkey` (`beam_common.c:382`).
     pub fn badkey_no_interner(key: Term) -> Self {
         use std::sync::OnceLock;
         static BADKEY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -614,20 +607,7 @@ impl Exception {
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
         let value = Term(Repr::Tuple(vec![tag, key]));
-        // Use EXC_ERROR generic flags (no dedicated error code for badkey in BEAM).
-        let flags = crate::flags::ExceptionFlags::new().with_bits(
-            crate::flags::ExceptionFlags::FLAG_SAVETRACE | crate::flags::ExceptionFlags::FLAG_LOG,
-        );
-        Self {
-            class: crate::class::Class::Error,
-            flags,
-            value,
-            stack_trace: crate::stack_trace::StackTrace::empty(),
-            top_frame_args: None,
-            synthetic_top_frame: None,
-            captured_stack: None,
-            top_frame_error_info: None,
-        }
+        Self::error_with_code(value, 19)
     }
 
     /// `error:{badmap, V}` -- a map operation received a non-map argument.
