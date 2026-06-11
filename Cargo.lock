@@ -1229,6 +1229,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
+ "inventory",
  "proc-macro2",
  "quote",
  "syn",

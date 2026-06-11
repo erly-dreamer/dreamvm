@@ -20,6 +20,10 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 erly-symbols = { workspace = true }
+# Required because the default (non-process) `#[bif]` expansion emits
+# `::inventory::submit!`; the non_process.rs compile-pass test depends on it
+# the same way a real consumer crate must.
+inventory = { workspace = true }
 
 [lints]
 workspace = true

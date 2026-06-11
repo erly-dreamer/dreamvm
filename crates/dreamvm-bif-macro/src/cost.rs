@@ -134,11 +134,29 @@ impl CostExpr {
                 let prefixed = format_ident!("_{}", params[*idx - 1]);
                 Ok(quote! {
                     {
-                        // len(argN): length of a list or binary term.
-                        // Calls as_list_len() on Term; returns 1 for
-                        // non-list/non-binary terms (safe fallback per
-                        // bif-integration/discussion.md's cost model).
-                        #prefixed.as_list_len().unwrap_or(1) as u32
+                        // len(argN): length of a list or binary term, walked
+                        // over the live `Term` representation. The cost
+                        // function borrows its args (`&Term`), so this matches
+                        // on `&term.0` (the public `Repr`) rather than
+                        // consuming the term. A proper or improper list counts
+                        // its cons cells; a binary counts its bytes; any other
+                        // term falls back to 1 (a non-zero base cost, so a BIF
+                        // declared with `len(argN)` never charges zero).
+                        match &#prefixed.0 {
+                            ::dreamvm_term::Repr::Binary(__b) => {
+                                ::core::cmp::min(__b.len(), u32::MAX as usize) as u32
+                            }
+                            ::dreamvm_term::Repr::Cons(_) => {
+                                let mut __n: u32 = 0;
+                                let mut __cur: &::dreamvm_term::Term = #prefixed;
+                                while let ::dreamvm_term::Repr::Cons(__cell) = &__cur.0 {
+                                    __n = __n.saturating_add(1);
+                                    __cur = &__cell.1;
+                                }
+                                __n
+                            }
+                            _ => 1u32,
+                        }
                     }
                 })
             }

@@ -46,3 +46,9 @@ fn wants_process_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/wants_process.rs");
 }
+
+#[test]
+fn non_process_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/non_process.rs");
+}
