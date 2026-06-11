@@ -2220,10 +2220,13 @@ dependencies = [
 name = "erly-release"
 version = "0.0.0"
 dependencies = [
+ "erly-app-resource",
  "erly-appup",
  "erly-beam-format",
+ "erly-boot-script",
  "erly-erl-term",
  "erly-etf",
+ "erly-relup",
  "erly-symbols",
  "flate2",
  "proptest",

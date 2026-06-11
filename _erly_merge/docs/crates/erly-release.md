@@ -3,8 +3,12 @@
 Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `erly-symbols`,
-`erly-etf`, `erly-beam-format` for module byte exposure, and
-`erly-appup` for the re-exported `ApplicationStartType`)
+`erly-etf`, `erly-beam-format` for module byte exposure,
+`erly-appup` for the re-exported `ApplicationStartType`,
+`erly-erl-term` for source-text term parsing, and the sibling
+parsers `erly-boot-script` / `erly-relup` / `erly-app-resource`
+for the typed accessors -- all layer 2-3, same-layer DAGs per
+ADR 0009)
 
 ## What this crate is
 
@@ -104,12 +108,21 @@ composes `erly_erl_term::parse_term` with `from_rel_term`.
 Source-position errors from the term parser surface as
 `ReleaseError::SourceParse`.
 
-`.script`, `.boot`, `relup`, `sys.config`, and `vm.args`
-parsing is **not in v0.1** -- those entries surface as raw
-byte slices that consumers parse with `erly-relup` (for
-`relup`) or their own term parser (for `sys.config`, `vm.args`,
-`.script`). Boot-script typed parsing lands in a follow-on
-crate when a consumer demands it (see Out of scope / Deferred).
+Typed accessors compose the ready sibling parsers: `Release::boot`
+(`.boot` ETF via `erly-boot-script`), `Release::script` (`.script`
+source text via `erly-erl-term` + `erly-boot-script::from_term`),
+`Release::relup` (`relup` source text via `erly-relup`), and
+`ApplicationDir::app` (`<App>.app` source text via
+`erly-app-resource`). Each returns `Option<Result<T, ReleaseError>>`
+-- `None` when the entry is absent, `Some(Ok(_))` on a successful
+parse, `Some(Err(_))` carrying the typed sibling error. The raw
+byte slices remain public for consumers that want to parse
+differently or feed the bytes elsewhere.
+
+`sys.config` and `vm.args` parsing is **not in v0.1** -- those
+entries surface as raw byte slices (`sys.config` is an Erlang
+proplist file, `vm.args` is line-based shell-style args; each is a
+separate parser -- see Out of scope / Deferred).
 
 ### Output shape
 
@@ -139,6 +152,16 @@ pub struct Release<'a> {
     pub extras: BTreeMap<String, &'a [u8]>,
 }
 
+impl Release<'_> {
+    /// Parse `relup_bytes` (Erlang source text) via `erly-relup`.
+    pub fn relup(&self) -> Option<Result<Relup, ReleaseError>>;
+    /// Parse `boot_bytes` (ETF) via `erly-boot-script`.
+    pub fn boot(&self) -> Option<Result<BootScript, ReleaseError>>;
+    /// Parse `script_bytes` (source text) via `erly-erl-term` +
+    /// `erly-boot-script::from_term`.
+    pub fn script(&self) -> Option<Result<BootScript, ReleaseError>>;
+}
+
 pub struct ApplicationDir<'a> {
     pub name: Atom,
     pub vsn: String,
@@ -155,6 +178,11 @@ pub struct ApplicationDir<'a> {
     /// `ebin/<App>.appup`. Includes `priv/`, `src/` (if shipped),
     /// custom files.
     pub extras: BTreeMap<String, &'a [u8]>,
+}
+
+impl ApplicationDir<'_> {
+    /// Parse `app_file_bytes` (source text) via `erly-app-resource`.
+    pub fn app(&self) -> Option<Result<App, ReleaseError>>;
 }
 
 pub struct RelSpec {
@@ -201,12 +229,21 @@ None`).
 ```text
 pub use erly_beam_format::ParsedBeam;
 pub use erly_beam_format::BeamError;
+pub use erly_boot_script::BootScript;
+pub use erly_relup::Relup;
+pub use erly_app_resource::App;
 ```
 
 `ParsedBeam` and `BeamError` are re-exported so consumers that want
 to parse the BEAM bytes in `ApplicationDir::beams` do not need a
 direct `erly-beam-format` dependency. `ParsedBeam` is the primary
 entry point for BEAM-chunk analysis; `BeamError` is its error type.
+
+`BootScript`, `Relup`, and `App` are re-exported so consumers
+pattern-matching the values returned by the typed accessors
+(`Release::boot` / `Release::script`, `Release::relup`,
+`ApplicationDir::app`) can name the types without adding the sibling
+parser crates as direct dependencies.
 
 ### `ReleaseError`
 
@@ -259,6 +296,14 @@ pub enum ReleaseError {
     /// `from_rel_source_bytes` failed at the erly-erl-term layer.
     /// The typed ParseError preserves source position (line, col) and kind.
     SourceParse { source: erly_erl_term::ParseError },
+    /// `Release::boot` / `Release::script` failed; the typed
+    /// erly-boot-script error is preserved.
+    BootScript { source: erly_boot_script::BootScriptError },
+    /// `Release::relup` failed; the typed erly-relup error is preserved.
+    Relup { source: erly_relup::RelupError },
+    /// `ApplicationDir::app` failed; the typed erly-app-resource error
+    /// is preserved.
+    AppResource { source: erly_app_resource::AppResourceError },
 }
 ```
 
@@ -307,29 +352,20 @@ but semantically invalid per OTP.
   generating a release reach for OTP's `systools` or
   `rebar3 release` directly.
 
+### Implemented typed accessors
+
+The typed `.boot` / `.script`, `relup`, and `<App>.app` accessors
+are **implemented**, not deferred: `Release::boot`,
+`Release::script`, `Release::relup`, and `ApplicationDir::app`
+compose the ready sibling parsers (`erly-boot-script`,
+`erly-relup`, `erly-app-resource`). Each returns
+`Option<Result<T, ReleaseError>>`. The earlier "mechanical
+follow-up wiring" framing was a weak deferral (no engineering
+blocker); per the scope-and-completeness discipline the wiring is
+done in-release. See the Output shape and Re-exports sections.
+
 ### Deferred (with engineering reason)
 
-- **Typed `.script` and `.boot` accessor on `Release`.**
-  Tool-builder test: a consumer wants to inspect what the
-  boot sequence does (which kernel processes, which `apply`
-  calls, etc.) directly off the release rather than fetching
-  raw bytes and re-parsing. The typed parser ships in
-  `erly-boot-script` (Status: ready); what is missing is the
-  accessor wiring on `Release`. Engineering reason: this is
-  the same shape as the `Release::relup` and `Release::app`
-  deferrals -- mechanical follow-up wiring rather than fresh
-  design. v0.1 ships the raw bytes via the boot-script slot;
-  the typed accessor lands as a follow-up.
-- **Typed `relup` accessor on `Release` (`Release::relup`).**
-  Tool-builder test: a release tarball with a `relup` should
-  expose the parsed `Relup` directly via
-  `Release::relup -> Option<Result<Relup, RelupError>>`.
-  The codec lives in `erly-relup` (Status: ready);
-  dependency already in place. Engineering reason: accessor-
-  wiring follow-up. Once landed, the wiring is mechanical
-  (decode the raw bytes via `erly-etf::decode_term`, then
-  `erly-relup::from_term`). Skipping at v0.1 kept the crate
-  boundaries clean while the sibling stabilised.
 - **Typed `sys.config` and `vm.args`.** Tool-builder test:
   a consumer wants to know which Erlang nodes the release
   configures, which kernel parameters, etc. Engineering
@@ -444,9 +480,14 @@ Same-access caveat: a user walking their own release.
 
 ## Test strategy
 
-- **`tests/unit_rel_term.rs`** (17 tests). Hand-constructed
+- **`tests/unit_rel_term.rs`** (19 tests). Hand-constructed
   `Term` values for per-`RelApplication`-arity shapes; asserts
-  the produced `RelSpec`.
+  the produced `RelSpec`. Includes `Term::BigInt` charlist
+  codepoint coverage (positive in-range and negative rejection).
+- **`tests/accessors.rs`** (7 tests). Round-trips the committed
+  fixtures' `.boot` (ETF), `.script` (source text), `relup`, and
+  `<App>.app` slices through the typed accessors; covers the
+  `None` (absent-entry) arms and a typed-parse-error surface.
 - **`tests/unit_walk_errors.rs`** (21 tests). Per-`ReleaseError`-
   variant paths from hand-constructed malformed tarballs.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
@@ -495,26 +536,18 @@ parse our `beams.values()` further), `erly-appup`
    and using indices instead of slices) lands later if
    consumers surface ergonomics complaints. v0.1 ships
    borrowed; the same trade-off `erly-beam-format` made.
-2. **Typed `.app` file accessor on `ApplicationDir`.** Each
-   `ApplicationDir` exposes `app_file_bytes`. The typed
-   parser lives in `erly-app-resource` (Status: ready);
-   what is missing is the accessor wiring on
-   `ApplicationDir`. Mechanical follow-up: add
-   `app() -> Option<Result<AppResource, ReleaseError>>`,
-   same shape as the `Release::relup` and
-   `Release::boot_script` accessor follow-ups.
-3. **Path-canonicalisation policy.** v0.1 stores tarball
+2. **Path-canonicalisation policy.** v0.1 stores tarball
    paths as the strings the tar headers carried, with
    `../` and absolute paths rejected. Policy questions
    surfaced by real fixtures: trailing-slash entries,
    case-folding on paths, symlink entries. Document and
    decide as the corpus grows.
-4. **Fixture regeneration.** The xtask `gen-release-
+3. **Fixture regeneration.** The xtask `gen-release-
    fixtures` runs a multi-step probe escript that compiles
    test apps and invokes `systools:make_tar`. Reasonably
    non-trivial; document the recipe in
    `tests/fixtures/README.md`.
-5. **Mix release shape variations.** Mix releases include
+4. **Mix release shape variations.** Mix releases include
    `releases/COOKIE`, `releases/start_erl.data`, and a
    slightly different `.app` file shape. v0.1 surfaces
    Mix-specific files as `extras`; if a Mix-targeting

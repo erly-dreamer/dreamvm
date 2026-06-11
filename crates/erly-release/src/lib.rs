@@ -111,3 +111,17 @@ pub use erly_beam_format::ParsedBeam;
 /// Re-exported from `erly_beam_format`. Error type for [`ParsedBeam`]
 /// parsing.
 pub use erly_beam_format::BeamError;
+
+// Re-exports for the typed accessors on `Release` / `ApplicationDir`, so
+// consumers pattern-matching the returned values can name the types without
+// adding the sibling parser crates as direct dependencies.
+
+/// Re-exported from `erly_boot_script`. Returned by [`Release::boot`] and
+/// [`Release::script`].
+pub use erly_boot_script::BootScript;
+
+/// Re-exported from `erly_relup`. Returned by [`Release::relup`].
+pub use erly_relup::Relup;
+
+/// Re-exported from `erly_app_resource`. Returned by [`ApplicationDir::app`].
+pub use erly_app_resource::App;

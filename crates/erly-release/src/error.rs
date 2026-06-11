@@ -177,4 +177,42 @@ pub enum ReleaseError {
         /// The structured parse error, including source position and kind.
         source: erly_erl_term::ParseError,
     },
+
+    /// A typed [`crate::Release::boot`] or [`crate::Release::script`] accessor
+    /// failed to parse the boot-script bytes via `erly-boot-script`.
+    ///
+    /// The typed [`erly_boot_script::BootScriptError`] is preserved so callers
+    /// can inspect the structured failure (ETF decode, source-text parse, or
+    /// structural shape) without string-parsing the message.
+    #[error("boot-script parse failed: {source}")]
+    BootScript {
+        /// The structured boot-script error.
+        #[source]
+        source: erly_boot_script::BootScriptError,
+    },
+
+    /// The typed [`crate::Release::relup`] accessor failed to parse the
+    /// `relup` source bytes via `erly-relup`.
+    ///
+    /// The typed [`erly_relup::RelupError`] is preserved so callers can
+    /// inspect the structured failure without string-parsing the message.
+    #[error("relup parse failed: {source}")]
+    Relup {
+        /// The structured relup error.
+        #[source]
+        source: erly_relup::RelupError,
+    },
+
+    /// The typed [`crate::ApplicationDir::app`] accessor failed to parse the
+    /// `<App>.app` source bytes via `erly-app-resource`.
+    ///
+    /// The typed [`erly_app_resource::AppResourceError`] is preserved so
+    /// callers can inspect the structured failure without string-parsing the
+    /// message.
+    #[error("app-resource parse failed: {source}")]
+    AppResource {
+        /// The structured app-resource error.
+        #[source]
+        source: erly_app_resource::AppResourceError,
+    },
 }

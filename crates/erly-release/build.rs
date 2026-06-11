@@ -226,7 +226,12 @@ fn build_comprehensive_tar_gz() -> Vec<u8> {
     let sys_config_bytes = b"[{kernel, []}, {myapp, [{port, 8080}]}].\n" as &[u8];
     let vm_args_bytes = b"-name myapp@localhost\n-setcookie secret\n" as &[u8];
     let script_bytes = b"{script, {\"myapp\", \"2.0.0\"}, []}.\n" as &[u8];
-    let boot_bytes = b"\x83placeholder_boot_bytes" as &[u8];
+    // Valid ETF for `{script, {"myapp", "2.0.0"}, []}` (the source-text form
+    // above, `term_to_binary`-encoded). OTP writes `.boot` as ETF via
+    // `file:write_file(BootFile, term_to_binary(Script))`, so the fixture must
+    // be real ETF for `Release::boot` to parse it. Generated with
+    // `erly_boot_script::encode_bytes`.
+    let boot_bytes = b"\x83\x68\x03\x77\x06\x73\x63\x72\x69\x70\x74\x68\x02\x6b\x00\x05\x6d\x79\x61\x70\x70\x6b\x00\x05\x32\x2e\x30\x2e\x30\x6a" as &[u8];
     let cookie_bytes = b"SECRETCOOKIE\n" as &[u8];
     let start_erl_bytes = b"14.0 2.0.0\n" as &[u8];
 

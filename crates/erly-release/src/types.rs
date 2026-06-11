@@ -8,8 +8,13 @@
 
 use std::collections::BTreeMap;
 
+use erly_app_resource::App;
 use erly_appup::ApplicationStartType;
+use erly_boot_script::BootScript;
+use erly_relup::Relup;
 use erly_symbols::Atom;
+
+use crate::error::ReleaseError;
 
 // ---------------------------------------------------------------------------
 // Top-level release value
@@ -60,6 +65,72 @@ pub struct Release<'a> {
     pub extras: BTreeMap<String, &'a [u8]>,
 }
 
+impl Release<'_> {
+    /// Parse the `relup` upgrade script into a typed [`Relup`], if present.
+    ///
+    /// Returns `None` when the release has no `relup` entry.  When present,
+    /// the raw [`Self::relup_bytes`] are parsed via
+    /// [`erly_relup::from_source_bytes`] -- OTP writes `relup` as
+    /// period-terminated Erlang source text (`systools_relup:write_relup_file/2`
+    /// emits it with `io:format(Fd, "%% ~s~n~tp.~n", ...)`), not ETF.  Parse
+    /// failures surface as [`ReleaseError::Relup`] carrying the typed
+    /// `erly-relup` error.
+    ///
+    /// The parse runs on each call; consumers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn relup(&self) -> Option<Result<Relup, ReleaseError>> {
+        self.relup_bytes.map(|bytes| {
+            erly_relup::from_source_bytes(bytes).map_err(|source| ReleaseError::Relup { source })
+        })
+    }
+
+    /// Parse the compiled boot file (`.boot`) into a typed [`BootScript`], if
+    /// present.
+    ///
+    /// Returns `None` when the release has no `.boot` entry.  When present, the
+    /// raw [`Self::boot_bytes`] are parsed via [`erly_boot_script::parse_bytes`]
+    /// -- OTP writes `.boot` files as ETF (`systools_make.erl` calls
+    /// `file:write_file(BootFile, term_to_binary(Script))`).  Parse failures
+    /// surface as [`ReleaseError::BootScript`] carrying the typed
+    /// `erly-boot-script` error.
+    ///
+    /// The parse runs on each call; consumers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn boot(&self) -> Option<Result<BootScript, ReleaseError>> {
+        self.boot_bytes.map(|bytes| {
+            erly_boot_script::parse_bytes(bytes)
+                .map_err(|source| ReleaseError::BootScript { source })
+        })
+    }
+
+    /// Parse the boot-script source file (`.script`) into a typed
+    /// [`BootScript`], if present.
+    ///
+    /// Returns `None` when the release has no `.script` entry.  `.script` is
+    /// the rendered source-text twin of `.boot`: the same
+    /// `{script, {Name, Vsn}, Instructions}` term written as period-terminated
+    /// Erlang source (`systools_make.erl` writes both forms).  The raw
+    /// [`Self::script_bytes`] are parsed by composing
+    /// [`erly_erl_term::parse_term`] (source text -> `Term`) with
+    /// [`erly_boot_script::from_term`].  Parse failures surface as
+    /// [`ReleaseError::BootScript`] carrying the typed `erly-boot-script` error;
+    /// source-text lexing failures surface as [`ReleaseError::SourceParse`].
+    ///
+    /// `systools:make_tar` does NOT ship `.script` files -- only the binary
+    /// `start.boot` -- so this is `None` for standard OTP tarballs and only
+    /// populated when a non-OTP tool includes a `.script` entry.
+    ///
+    /// The parse runs on each call; consumers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn script(&self) -> Option<Result<BootScript, ReleaseError>> {
+        self.script_bytes.map(|bytes| {
+            let term = erly_erl_term::parse_term(bytes)
+                .map_err(|source| ReleaseError::SourceParse { source })?;
+            erly_boot_script::from_term(term).map_err(|source| ReleaseError::BootScript { source })
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-application directory
 // ---------------------------------------------------------------------------
@@ -89,6 +160,27 @@ pub struct ApplicationDir<'a> {
     ///
     /// Includes `priv/`, `src/` (if shipped), custom files.
     pub extras: BTreeMap<String, &'a [u8]>,
+}
+
+impl ApplicationDir<'_> {
+    /// Parse the `<App>.app` resource file into a typed [`App`], if present.
+    ///
+    /// Returns `None` when the directory has no `<App>.app` entry (rare; OTP
+    /// ships one per application).  When present, the raw
+    /// [`Self::app_file_bytes`] are parsed via
+    /// [`erly_app_resource::from_source_bytes`] -- `.app` files are
+    /// `file:consult/1` source text (`{application, Name, Properties}`).  Parse
+    /// failures surface as [`ReleaseError::AppResource`] carrying the typed
+    /// `erly-app-resource` error.
+    ///
+    /// The parse runs on each call; consumers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn app(&self) -> Option<Result<App, ReleaseError>> {
+        self.app_file_bytes.map(|bytes| {
+            erly_app_resource::from_source_bytes(bytes)
+                .map_err(|source| ReleaseError::AppResource { source })
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,9 @@ erly-etf = { path = "../erly-etf" }
 erly-beam-format = { path = "../erly-beam-format" }
 erly-appup = { path = "../erly-appup" }
 erly-erl-term = { path = "../erly-erl-term" }
+erly-boot-script = { path = "../erly-boot-script" }
+erly-relup = { path = "../erly-relup" }
+erly-app-resource = { path = "../erly-app-resource" }
 # Default features: miniz_oxide pure-Rust backend, no system libz.
 flate2 = { workspace = true }
 tar = { workspace = true }
@@ -34,3 +37,5 @@ flate2 = { workspace = true }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# Used by tests/accessors.rs to build a malformed-boot tarball in-memory.
+tar = { workspace = true }
