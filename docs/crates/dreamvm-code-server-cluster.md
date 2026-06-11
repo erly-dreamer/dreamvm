@@ -243,10 +243,14 @@ touch downward.
       participant's `prepared` reply.
 - [x] Tests: 29 unit tests (codec round-trips incl. rollback shapes + coordinator
       state machine + the D3 purge-state gate + rollback/reverse-migration paths)
-      + 7 integration tests that drive the full 2PC with a constructed second
-      participant, a REAL `.beam` fixture as the candidate, and a REAL
+      + 10 integration tests (9 active + 1 ignored live-cluster walk): 7 in
+      `tests/two_pc.rs` drive the full two-participant 2PC with a constructed
+      second participant, a REAL `.beam` fixture as the candidate, and a REAL
       `CodeServer` two-version registry (forward commit as an Upgrade; rollback
-      re-promotes the prior generation; reverse-migration rejection).
+      re-promotes the prior generation; reverse-migration rejection); 3 in
+      `tests/rolling_upgrade_2pc.rs` extend the same machinery to a three-node
+      rolling upgrade (happy-path atomic commit, prepare-failure abort-all, and
+      the `#[ignore]`d live-cluster walk).
 - [x] **D3 purge-state gate (`SlotStatus`):** a `Blocked` forward prepare votes
       `{error, not_purged}` before staging; `prepared` implies can-commit. Closes
       D2's commit-time `NotPurged` partial-commit hole.
