@@ -27,7 +27,9 @@
 //! ## RSA padding
 //!
 //! `public_encrypt/4` + `private_decrypt/4`: `{rsa_padding, rsa_pkcs1_padding}`
-//! (default PKCS1v1.5) or `{rsa_padding, rsa_pkcs1_oaep_padding}` (OAEP-SHA256).
+//! (default PKCS1v1.5) or `{rsa_padding, rsa_pkcs1_oaep_padding}` (OAEP). The
+//! OAEP digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` ->
+//! OpenSSL SHA-1); only `{rsa_oaep_md, sha}` / `{rsa_mgf1_md, sha}` are accepted.
 //!
 //! `sign/4` + `verify/5`: PKCS1v1.5.
 //!
@@ -173,7 +175,7 @@ fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 
 /// `crypto:public_encrypt(rsa, PlainText, PublicKey, Options) -> CipherText`
 ///
-/// RSA PKCS1v1.5 (default) or OAEP-SHA256 encryption.
+/// RSA PKCS1v1.5 (default) or OAEP (SHA-1, matching OTP's default) encryption.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:public_encrypt/4`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "public_encrypt", arity = 4, cost = 100)]
@@ -199,8 +201,9 @@ pub fn bif_public_encrypt_4(
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
         RsaPadding::Oaep => {
+            // OTP/OpenSSL default OAEP digest is SHA-1 (rsa_oaep_md = NULL).
             use rsa::oaep::EncryptingKey;
-            EncryptingKey::<sha2::Sha256>::new(pub_key)
+            EncryptingKey::<sha1::Sha1>::new(pub_key)
                 .encrypt_with_rng(&mut OsRng, &pt)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
@@ -239,8 +242,9 @@ pub fn bif_private_decrypt_4(
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
         RsaPadding::Oaep => {
+            // OTP/OpenSSL default OAEP digest is SHA-1 (rsa_oaep_md = NULL).
             use rsa::oaep::DecryptingKey;
-            DecryptingKey::<sha2::Sha256>::new(priv_key)
+            DecryptingKey::<sha1::Sha1>::new(priv_key)
                 .decrypt_with_rng(&mut OsRng, &ct)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
@@ -266,6 +270,15 @@ enum RsaPadding {
     Oaep,
 }
 
+/// Parse the RSA `Options` proplist for `public_encrypt/4` / `private_decrypt/4`.
+///
+/// OTP defaults `rsa_padding` to `rsa_pkcs1_padding`. For OAEP the OTP NIF
+/// leaves `rsa_oaep_md = NULL`, which OpenSSL resolves to **SHA-1** (not
+/// SHA-256), and it only accepts `sha` for the `rsa_oaep_md` / `rsa_mgf1_md`
+/// options -- any other digest atom raises `badarg`. We mirror that: OAEP uses
+/// SHA-1 and the only accepted explicit OAEP/MGF1 md is `sha`.
+///
+/// OTP source: `lib/crypto/c_src/pkey.c:1180-1285` (`get_pkey_crypt_options`).
 fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
     let mut padding = RsaPadding::Pkcs1;
     let mut cursor = options;
@@ -277,15 +290,30 @@ fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
                 if let Repr::Tuple(pair) = &head.0
                     && pair.len() == 2
                     && let (Repr::Atom(k), Repr::Atom(v)) = (&pair[0].0, &pair[1].0)
-                    && k.atom().as_str() == "rsa_padding"
                 {
-                    padding = match v.atom().as_str() {
-                        "rsa_pkcs1_padding" => RsaPadding::Pkcs1,
-                        "rsa_pkcs1_oaep_padding" => RsaPadding::Oaep,
-                        _ => {
-                            return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                    match k.atom().as_str() {
+                        "rsa_padding" | "rsa_pad" => {
+                            padding = match v.atom().as_str() {
+                                "rsa_pkcs1_padding" => RsaPadding::Pkcs1,
+                                "rsa_pkcs1_oaep_padding" => RsaPadding::Oaep,
+                                // x931 / sslv23 / no_padding etc. are not wired
+                                // (and partly notsup in OTP itself); reject as
+                                // notsup rather than silently mis-padding.
+                                _ => {
+                                    return Err(Exception::error(Term::atom(
+                                        atom_notsup().clone(),
+                                    )));
+                                }
+                            };
                         }
-                    };
+                        // OTP only supports `sha` for these; anything else is badarg.
+                        "rsa_oaep_md" | "rsa_mgf1_md" => {
+                            if v.atom().as_str() != "sha" {
+                                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 cursor = tail;
             }
@@ -373,19 +401,56 @@ pub fn bif_verify_5(
 // Data helpers
 // ---------------------------------------------------------------------------
 
-/// Extract message bytes: `iodata()` or `{digest, Binary}`.
-fn get_message_bytes(data: &Term) -> Result<Vec<u8>, Exception> {
-    match &data.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => {
-            if let Repr::Atom(a) = &parts[0].0
-                && a.atom().as_str() == "digest"
-            {
-                return flatten_iodata(&parts[1]);
-            }
-            flatten_iodata(data)
-        }
-        _ => flatten_iodata(data),
+/// Signing/verification input after unwrapping the OTP `Msg` argument.
+///
+/// OTP accepts `Msg :: iodata() | {digest, iodata()}`. The plaintext form is
+/// hashed by the signature primitive; the `{digest, _}` form is treated as the
+/// already-computed digest and fed to the primitive directly (no second hash).
+/// OTP source: `lib/crypto/c_src/pkey.c:get_pkey_sign_digest`.
+enum SignInput {
+    /// Plaintext to be hashed with the named digest before signing.
+    Plaintext(Vec<u8>),
+    /// Pre-computed digest bytes, signed/verified directly (no re-hash).
+    Prehashed(Vec<u8>),
+}
+
+/// Extract the signing input: `iodata()` (plaintext) or `{digest, Binary}`
+/// (pre-hashed). OTP source: `lib/crypto/c_src/pkey.c:get_pkey_sign_digest`.
+fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
+    if let Repr::Tuple(parts) = &data.0
+        && parts.len() == 2
+        && let Repr::Atom(a) = &parts[0].0
+        && a.atom().as_str() == "digest"
+    {
+        return Ok(SignInput::Prehashed(flatten_iodata(&parts[1])?));
     }
+    Ok(SignInput::Plaintext(flatten_iodata(data)?))
+}
+
+/// Expected digest length in bytes for a named OTP digest type.
+///
+/// OTP validates `{digest, Bin}` against `EVP_MD_size(md)` and raises `badarg`
+/// on a size mismatch (`lib/crypto/c_src/pkey.c:get_pkey_sign_digest`).
+fn digest_len(digest_type: &str) -> Option<usize> {
+    match digest_type {
+        "sha" | "sha1" => Some(20),
+        "sha224" => Some(28),
+        "sha256" => Some(32),
+        "sha384" => Some(48),
+        "sha512" => Some(64),
+        _ => None,
+    }
+}
+
+/// Validate that a pre-hashed digest matches the named digest's output length,
+/// mirroring OTP's `EVP_MD_size` check.
+fn check_prehash_len(digest_type: &str, prehash: &[u8]) -> Result<(), Exception> {
+    if let Some(expected) = digest_len(digest_type)
+        && prehash.len() != expected
+    {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -397,18 +462,31 @@ fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excepti
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let msg = get_message_bytes(data)?;
+    let input = get_sign_input(data)?;
     let priv_key = parse_rsa_private_key(key)?;
 
     use rand::rngs::OsRng;
     use rsa::signature::RandomizedSigner;
+    use rsa::signature::SignatureEncoding;
+    use rsa::signature::hazmat::PrehashSigner;
 
+    // Plaintext: hash with the named digest, then sign (`sign_with_rng`).
+    // `{digest, Bin}`: sign the digest bytes directly (`sign_prehash`), after
+    // validating the size, to match OTP's `get_pkey_sign_digest`.
     macro_rules! do_sign {
         ($D:ty) => {{
             use rsa::pkcs1v15::SigningKey;
             let sk = SigningKey::<$D>::new(priv_key);
-            use rsa::signature::SignatureEncoding;
-            sk.sign_with_rng(&mut OsRng, &msg).to_bytes().to_vec()
+            match &input {
+                SignInput::Plaintext(msg) => sk.sign_with_rng(&mut OsRng, msg).to_bytes().to_vec(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    sk.sign_prehash(prehash)
+                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+                        .to_bytes()
+                        .to_vec()
+                }
+            }
         }};
     }
 
@@ -433,11 +511,12 @@ fn rsa_verify(
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let msg = get_message_bytes(data)?;
+    let input = get_sign_input(data)?;
     let sig_bytes = flatten_iodata(signature)?;
     let pub_key = parse_rsa_public_key(key)?;
 
     use rsa::signature::Verifier;
+    use rsa::signature::hazmat::PrehashVerifier;
 
     macro_rules! do_verify {
         ($D:ty) => {{
@@ -445,7 +524,13 @@ fn rsa_verify(
             let vk = VerifyingKey::<$D>::new(pub_key);
             let sig = Signature::try_from(sig_bytes.as_slice())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            vk.verify(&msg, &sig).is_ok()
+            match &input {
+                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    vk.verify_prehash(prehash, &sig).is_ok()
+                }
+            }
         }};
     }
 
@@ -469,7 +554,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let msg = get_message_bytes(data)?;
+    let input = get_sign_input(data)?;
 
     let items = collect_list(key)?;
     if items.len() < 2 {
@@ -484,18 +569,34 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
     match (curve.as_str(), dt.as_str()) {
         ("secp256r1" | "prime256v1", "sha256") => {
             use p256::ecdsa::signature::Signer;
+            use p256::ecdsa::signature::hazmat::PrehashSigner;
             use p256::ecdsa::{Signature, SigningKey};
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig: Signature = sk.sign(&msg);
+            let sig: Signature = match &input {
+                SignInput::Plaintext(msg) => sk.sign(msg),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    sk.sign_prehash(prehash)
+                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+                }
+            };
             Ok(Term(Repr::Binary(sig.to_der().as_bytes().to_vec())))
         }
         ("secp384r1", "sha384") => {
             use p384::ecdsa::signature::Signer;
+            use p384::ecdsa::signature::hazmat::PrehashSigner;
             use p384::ecdsa::{Signature, SigningKey};
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let sig: Signature = sk.sign(&msg);
+            let sig: Signature = match &input {
+                SignInput::Plaintext(msg) => sk.sign(msg),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    sk.sign_prehash(prehash)
+                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+                }
+            };
             Ok(Term(Repr::Binary(sig.to_der().as_bytes().to_vec())))
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -512,7 +613,7 @@ fn ecdsa_verify(
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let msg = get_message_bytes(data)?;
+    let input = get_sign_input(data)?;
     let sig_bytes = flatten_iodata(signature)?;
 
     let items = collect_list(key)?;
@@ -531,21 +632,35 @@ fn ecdsa_verify(
     match (curve.as_str(), dt.as_str()) {
         ("secp256r1" | "prime256v1", "sha256") => {
             use p256::ecdsa::signature::Verifier;
+            use p256::ecdsa::signature::hazmat::PrehashVerifier;
             use p256::ecdsa::{Signature, VerifyingKey};
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let sig = Signature::from_der(&sig_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            Ok(vk.verify(&msg, &sig).is_ok())
+            Ok(match &input {
+                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    vk.verify_prehash(prehash, &sig).is_ok()
+                }
+            })
         }
         ("secp384r1", "sha384") => {
             use p384::ecdsa::signature::Verifier;
+            use p384::ecdsa::signature::hazmat::PrehashVerifier;
             use p384::ecdsa::{Signature, VerifyingKey};
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let sig = Signature::from_der(&sig_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            Ok(vk.verify(&msg, &sig).is_ok())
+            Ok(match &input {
+                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(&dt, prehash)?;
+                    vk.verify_prehash(prehash, &sig).is_ok()
+                }
+            })
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }

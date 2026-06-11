@@ -285,8 +285,66 @@ fn generate_key_rsa_2048_round_trip() {
 
     // Round-trip: encrypt a short message with the public key, decrypt with private.
     let plaintext: Vec<u8> = b"hello dreamvm rsa".to_vec();
+
+    // --- OAEP round-trip (default OAEP digest is SHA-1, matching OTP/OpenSSL) ---
+    // Reuse the freshly generated key to avoid a second slow 2048-bit keygen.
+    let oaep_opts = cons(
+        tuple2(
+            atom_term("rsa_padding"),
+            atom_term("rsa_pkcs1_oaep_padding"),
+        ),
+        nil(),
+    );
+    let oaep_ct = unwrap_or_panic(
+        bif_table.dispatch(
+            enc_ref,
+            &[
+                atom_term("rsa"),
+                bin_term(plaintext.clone()),
+                pub_list_term.clone(),
+                oaep_opts.clone(),
+            ],
+        ),
+        "public_encrypt OAEP",
+    );
+    let oaep_pt = unwrap_or_panic(
+        bif_table.dispatch(
+            dec_ref,
+            &[atom_term("rsa"), oaep_ct, priv_list_term.clone(), oaep_opts],
+        ),
+        "private_decrypt OAEP",
+    );
+    assert_eq!(
+        binary_bytes(oaep_pt, "OAEP decrypted"),
+        plaintext,
+        "RSA OAEP (SHA-1 default) round-trip must recover the plaintext"
+    );
+
+    // OTP only supports `sha` for rsa_oaep_md; any other digest atom is badarg.
+    let bad_md_opts = cons(tuple2(atom_term("rsa_oaep_md"), atom_term("sha256")), nil());
+    let bad_md = bif_table.dispatch(
+        enc_ref,
+        &[
+            atom_term("rsa"),
+            bin_term(plaintext.clone()),
+            pub_list_term.clone(),
+            bad_md_opts,
+        ],
+    );
+    match bad_md {
+        Err(e) => match &e.value.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "badarg",
+                "an unsupported rsa_oaep_md must raise error:badarg"
+            ),
+            other => panic!("expected badarg atom, got {other:?}"),
+        },
+        Ok(_) => panic!("unsupported rsa_oaep_md must raise badarg, not succeed"),
+    }
+
+    // --- PKCS1v1.5 round-trip (Options = [], the default padding) ---
     let pt_term = bin_term(plaintext.clone());
-    // Options = [] (default PKCS1v1.5 padding).
     let opts = nil();
 
     let ciphertext_term = unwrap_or_panic(
@@ -565,4 +623,43 @@ fn generate_key_unknown_type_returns_notsup() {
     );
 
     eprintln!("generate_key_unknown_type_returns_notsup: error:notsup as expected");
+}
+
+/// OTP only defines `generate_key(rsa, Params, PrivKeyIn)` for
+/// `PrivKeyIn = undefined`; any other third argument matches no clause and
+/// raises `function_clause`. DREAM must not silently ignore the argument and
+/// generate a fresh key.
+///
+/// Verified against OTP 29.0.1:
+///   catch crypto:generate_key(rsa, {256, 65537}, 7)
+///     -> {'EXIT', {function_clause, ...}}
+///
+/// Uses a small modulus so that, if the guard were missing, the bug would still
+/// surface quickly rather than spending seconds on a 2048-bit keygen.
+#[test]
+fn generate_key_rsa_3arity_non_undefined_is_function_clause() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 3)
+        .expect("generate_key/3 registered");
+
+    let params = tuple2(int_term(256), int_term(65537));
+    let result =
+        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("rsa"), params, int_term(7)]));
+
+    let err = result.expect_err("rsa/3 with non-undefined PrivKeyIn must raise");
+    let reason = match err.value.into_repr() {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        other => panic!("expected atom reason, got {other:?}"),
+    };
+    assert_eq!(
+        reason, "function_clause",
+        "rsa generate_key/3 with a non-undefined third arg must raise \
+         error:function_clause, matching OTP's missing-clause behaviour"
+    );
+
+    eprintln!(
+        "generate_key_rsa_3arity_non_undefined_is_function_clause: \
+         error:function_clause as expected"
+    );
 }
