@@ -112,7 +112,13 @@ No conversion to `SystemTime` is attempted (calendar-to-unix-epoch
 conversion requires a timezone, which we do not assume; posix-to-SystemTime
 is a one-liner for callers who want it).
 
-`FileInfo` fields (13, mirroring the 13 data fields in OTP's `#file_info{}` record -- the `file_info` tag atom is wire-format only):
+`FileInfo` fields (13, mirroring the 13 data fields in OTP's `#file_info{}` record -- the `file_info` tag atom is wire-format only). All
+13 fields are non-optional concrete types: a successful
+`read_file_info/1` on a named file sets every field, so none are wrapped
+in `Option`. (OTP's `#file_info{}` record types each field as
+`| 'undefined'`, but those `undefined` values arise only for the
+fd-/device-specific paths this crate does not surface; the named-file
+read path always populates them.)
 - `size: u64` -- file size in bytes.
 - `file_type: FileType` -- see `FileType` enum.
 - `access: Access` -- see `Access` enum.
@@ -391,11 +397,12 @@ typed-error paths for all three parse functions. Covers:
 **Inline error tests** (`src/error.rs`, 8 tests): per-`FileError`-
 variant `Display` and `From` impl coverage.
 
-**Realotp integration tests** (`tests/realotp.rs`): drive all three
-BIFs against a real BEAM node where one is available (self-skip via
-`OtpNodeSpec` when no BEAM is present). These tests confirm the
-encoder/decoder pipeline against actual OTP wire replies, covering the
-gap that synthetic unit tests cannot.
+**Realotp integration tests** live in the sibling `erly-file-blocking`
+crate (`erly-file-blocking/tests/realotp.rs`), not here. This sans-io
+codec crate carries only the constructed-input unit tests
+(`tests/encoding.rs`, `tests/decoding.rs`); the BIF-against-real-BEAM
+differential runs through the `-blocking` client, which owns the
+transport and the `OtpNodeSpec` self-skip wiring.
 
 **Round-trip property tests are not the discipline here.** The encoders
 produce `RpcEnvelope` (a request to send); the decoders consume `Term`
