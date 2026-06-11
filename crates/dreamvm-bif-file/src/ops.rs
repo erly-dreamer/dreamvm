@@ -155,7 +155,7 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 /// reply shape -- it is purely a transport hint on the BEAM-side).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
-    read_file_info_with_time(&filename, time_format_from_opts(&opts))
+    read_file_info_with_time(&filename, time_format_from_opts(&opts)?)
 }
 
 fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
@@ -182,33 +182,54 @@ fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, E
     }
 }
 
-/// Parse the `{time, _}` entry from a proplist, defaulting to `local`.
+/// Resolve the `{time, _}` entry from `Opts`, defaulting to `local`.
 ///
-/// OTP `prim_file.erl:650` reads `proplist_get_value(time, Opts, local)`;
-/// unknown atoms fall through to the default. Anything that isn't a
-/// proper list (improper list, atom, anything else) reads as the default
-/// -- there is no badarg path for malformed Opts here, because OTP's
-/// `proplist_get_value` is itself tolerant.
-fn time_format_from_opts(opts: &Term) -> TimeFormat {
-    let mut cur = opts.clone();
+/// OTP `read_file_info/2` (and `read_link_info/2`) evaluate
+/// `proplist_get_value(time, Opts, local)` as a *call argument*, so it runs
+/// before the body's `try`/`catch` and is NOT demoted to `{error, badarg}`.
+/// `proplist_get_value/3` (`erts/preloaded/src/prim_file.erl:885-892`) is
+/// defined only over `[]` and cons cells:
+///
+/// ```erlang
+/// proplist_get_value(_Key, [], Default) -> Default;
+/// proplist_get_value(Key, [{Key, Value} | _], _Default) -> Value;
+/// proplist_get_value(Key, [Key | _], _Default) -> true;
+/// proplist_get_value(Key, [_Other | Rest], Default) -> proplist_get_value(Key, Rest, Default).
+/// ```
+///
+/// So a non-list `Opts` (atom, tuple, integer, ...) -- or an improper tail
+/// reached mid-traversal -- matches no clause and raises `function_clause`.
+/// A proper list whose entries do not match `{time, _}` falls through to the
+/// `local` default. We mirror that exactly: `Err(function_clause)` for the
+/// no-clause cases, `Ok(TimeFormat)` otherwise.
+fn time_format_from_opts(opts: &Term) -> Result<TimeFormat, Exception> {
+    let mut cur = opts;
     loop {
-        let Repr::Cons(pair) = &cur.0 else {
-            return TimeFormat::Local;
-        };
-        if let Repr::Tuple(elems) = &pair.0.0
-            && elems.len() == 2
-            && let Repr::Atom(key) = &elems[0].0
-            && key.atom().as_str() == "time"
-            && let Repr::Atom(val) = &elems[1].0
-        {
-            match val.atom().as_str() {
-                "posix" => return TimeFormat::Posix,
-                "universal" => return TimeFormat::Universal,
-                "local" => return TimeFormat::Local,
-                _ => return TimeFormat::Local,
+        match &cur.0 {
+            // proplist_get_value(_, [], Default) -> Default.
+            Repr::Nil => return Ok(TimeFormat::Local),
+            Repr::Cons(pair) => {
+                // Match `{time, Value}` (the `[{Key, Value} | _]` clause).
+                if let Repr::Tuple(elems) = &pair.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(key) = &elems[0].0
+                    && key.atom().as_str() == "time"
+                {
+                    return Ok(match &elems[1].0 {
+                        Repr::Atom(val) => match val.atom().as_str() {
+                            "posix" => TimeFormat::Posix,
+                            "universal" => TimeFormat::Universal,
+                            _ => TimeFormat::Local,
+                        },
+                        _ => TimeFormat::Local,
+                    });
+                }
+                // Any other head: recurse on the tail (`[_Other | Rest]`).
+                cur = &pair.1;
             }
+            // Non-list `Opts`, or an improper tail: no clause matches.
+            _ => return Err(Exception::function_clause_no_interner()),
         }
-        cur = pair.1.clone();
     }
 }
 
@@ -580,7 +601,7 @@ pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception>
 /// lstat with optional `{time, posix | local | universal}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
-    read_link_info_with_time(&filename, time_format_from_opts(&opts))
+    read_link_info_with_time(&filename, time_format_from_opts(&opts)?)
 }
 
 fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {

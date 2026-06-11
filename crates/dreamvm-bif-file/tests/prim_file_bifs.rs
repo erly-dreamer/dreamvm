@@ -343,6 +343,62 @@ fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
 }
 
 #[test]
+fn prim_file_read_file_info_2_non_list_opts_is_function_clause() {
+    // OTP `read_file_info/2` evaluates `proplist_get_value(time, Opts, local)`
+    // as a call argument before the body's `try`/`catch`. `proplist_get_value/3`
+    // (`erts/preloaded/src/prim_file.erl:885-892`) is defined only over `[]` and
+    // cons cells, so a non-list `Opts` (here the bare atom `notalist`) matches
+    // no clause and raises `function_clause` -- NOT `{error, badarg}`. The path
+    // is valid, so the failure can only come from the Opts argument.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "fc.txt", b"x");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let exc = (bif.func)(&[arg, atom_term("notalist")])
+        .expect_err("non-list Opts must raise, not return a tuple");
+    assert_eq!(
+        exc.value,
+        atom_term("function_clause"),
+        "non-list Opts must raise error:function_clause"
+    );
+}
+
+#[test]
+fn prim_file_read_link_info_2_non_list_opts_is_function_clause() {
+    // Same proplist_get_value/3 contract as read_file_info/2
+    // (`erts/preloaded/src/prim_file.erl:654-655`).
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "fc_link.txt", b"x");
+
+    let bif = lookup("prim_file", "read_link_info", 2);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let exc = (bif.func)(&[arg, atom_term("foo")])
+        .expect_err("non-list Opts must raise, not return a tuple");
+    assert_eq!(exc.value, atom_term("function_clause"));
+}
+
+#[test]
+fn prim_file_read_file_info_2_unknown_proper_list_opts_defaults_local() {
+    // A proper list whose entries do not match `{time, _}` falls through to the
+    // `local` default in proplist_get_value/3 -- it must NOT raise.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "deflt.txt", b"x");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let opts = list([
+        atom_term("raw"),
+        tuple([atom_term("other"), atom_term("v")]),
+    ]);
+    let reply = expect_term((bif.func)(&[arg, opts]).expect("proper-list Opts must not raise"));
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer tuple");
+    };
+    assert_eq!(outer[0], atom_term("ok"), "valid file + proper Opts -> ok");
+}
+
+#[test]
 fn prim_file_read_file_info_2_default_time_is_local_calendar() {
     // OTP `prim_file.erl:650` defaults to `{time, local}` when Opts omits
     // the entry -- the empty opts list MUST yield calendar tuples, not
