@@ -684,16 +684,23 @@ the surface without grepping the registry.
 
 ### iter 49
 
-- `io:setopts/{1,2}` -- always returns `ok`. **v0.6 BEAM-compat gap**:
-  DREAM has no real `standard_io` io_server, so the user-module path
-  would hang in `gen_server:call`. Trigger: parity sweep (io-server
-  architecture). Source: `src/io_format.rs`.
-- `erlang:process_flag(monitor_nodes, Bool)` -- returns `0` (integer)
-  instead of `false` (atom). **v0.6 BEAM-compat gap**: Real OTP tracks
-  the prior subscription count in `MONITOR_NODES(c_p)`; DREAM returns
-  `0` ("no prior subscriptions") pending a per-process counter.
-  Trigger: parity sweep. See `backlog.md` *Known bugs (latent)*
-  `Spawn-restart loop class`. Source: `src/process.rs`.
+- `io:setopts/{1,2}` and `io:getopts/1` -- for the recognised local
+  devices (`standard_io`, `standard_error`, `user`) and the
+  `{file_descriptor, prim_file, _}` fd tuple, store/read the caller's
+  per-process options. An atom device that names a registered process
+  forwards the `io_request`; an unregistered atom device returns
+  `{error, arguments}`, matching OTP's `io:request/3` -> `whereis/1`
+  path (`stdlib/src/io.erl:653-654,1656-1661`). **Remaining gap**:
+  DREAM has no real `standard_io` io_server, so a user-module device
+  that expects the full `io_server` protocol is not driven end-to-end.
+  Trigger: parity sweep (io-server architecture). Source:
+  `src/io_format.rs`.
+- `erlang:process_flag(monitor_nodes, Bool)` -- returns the prior
+  per-process subscription count as an integer, matching OTP:
+  `erts_monitor_nodes` returns `erts_make_integer(old_value, c_p)`
+  (`erts/emulator/beam/dist.c`), i.e. an integer refcount, NOT a
+  boolean. The real counter lives on `ProcessFlags.monitor_nodes_count`.
+  Source: `src/process.rs`.
 
 ### iter 50
 

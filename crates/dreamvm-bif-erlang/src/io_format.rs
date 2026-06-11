@@ -996,8 +996,17 @@ pub fn bif_io_setopts_2(
         let request = Term(Repr::Tuple(vec![term_atom("setopts"), opts]));
         return send_io_request_to_pid(caller, &io, request, false, table);
     }
-    // Non-Pid device: store locally (stdout/stderr/prim_file fast-path).
-    apply_setopts(caller, &opts, table).map(BifReturn::Term)
+    match resolve_io_device(&io, table) {
+        // Recognised local device: store opts on the caller (fast-path).
+        IoDeviceTarget::LocalStore => apply_setopts(caller, &opts, table).map(BifReturn::Term),
+        // Registered name: forward the io_request to the resolved process.
+        IoDeviceTarget::Pid(pid) => {
+            let request = Term(Repr::Tuple(vec![term_atom("setopts"), opts]));
+            send_io_request_to_pid(caller, &pid, request, false, table)
+        }
+        // Unregistered/invalid device: OTP returns {error, arguments}.
+        IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
+    }
 }
 
 /// `io:setopts/1` -- configure the default io-server's options.
@@ -1054,8 +1063,16 @@ pub fn bif_io_getopts_1(
         // getopts returns the opts list verbatim; use IoReplyPassthrough (passthrough = true).
         return send_io_request_to_pid(caller, &io, term_atom("getopts"), true, table);
     }
-    // Non-Pid device: return caller's stored getopts (fast-path).
-    Ok(BifReturn::Term(build_getopts_reply(caller, table)))
+    match resolve_io_device(&io, table) {
+        // Recognised local device: return the caller's stored getopts.
+        IoDeviceTarget::LocalStore => Ok(BifReturn::Term(build_getopts_reply(caller, table))),
+        // Registered name: forward the getopts request to the resolved process.
+        IoDeviceTarget::Pid(pid) => {
+            send_io_request_to_pid(caller, &pid, term_atom("getopts"), true, table)
+        }
+        // Unregistered/invalid device: OTP returns {error, arguments}.
+        IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
+    }
 }
 
 /// `io:getopts/0` -- read back the default io-server's options.
@@ -1196,6 +1213,62 @@ fn list_of_pairs(pairs: Vec<(AtomIndex, Term)>) -> Term {
 /// Intern an atom name as a `Term`.
 fn term_atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+}
+
+/// What a non-`Pid` `io` device argument resolves to for `setopts`/`getopts`.
+///
+/// OTP's `io:request/3` (`lib/stdlib/src/io.erl:653-654`) handles atom devices
+/// by resolving them through `whereis/1`: a registered name forwards to that
+/// process, an unregistered name returns `{error, arguments}`
+/// (`io.erl:1656-1661`). DREAM keeps a per-process fast path for the standard
+/// devices (`standard_io`, `standard_error`, `user`) and the
+/// `{file_descriptor, prim_file, _}` fd tuple, but must not treat an arbitrary
+/// atom as a silent local store.
+enum IoDeviceTarget {
+    /// A recognised local device: read/write the caller's per-process options.
+    LocalStore,
+    /// An atom name registered to a live process: forward the io_request to it.
+    Pid(Term),
+    /// An atom device that names no registered process: `{error, arguments}`.
+    Unknown,
+}
+
+/// Classify a non-`Pid` `io` device for the `setopts`/`getopts` fast path.
+fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
+    match &io.0 {
+        // The standard devices map to the caller's per-process option store.
+        Repr::Atom(a) => match a.atom().as_str() {
+            "standard_io" | "standard_error" | "user" => IoDeviceTarget::LocalStore,
+            // Any other atom is a registered-name reference: resolve via
+            // whereis. A live process forwards; an unregistered name is an
+            // error, matching OTP's request/3 -> whereis/1 -> {error, arguments}.
+            _ => match table.whereis_name(a) {
+                Some(dreamvm_process::RegName::Pid(p)) => {
+                    IoDeviceTarget::Pid(Term(Repr::Pid(Pid::new(p))))
+                }
+                _ => IoDeviceTarget::Unknown,
+            },
+        },
+        // The {file_descriptor, prim_file, _} fd tuple is a local handle.
+        Repr::Tuple(elems)
+            if elems.len() == 3
+                && matches!(&elems[0].0, Repr::Atom(t) if t.atom().as_str() == "file_descriptor")
+                && matches!(&elems[1].0, Repr::Atom(m) if m.atom().as_str() == "prim_file") =>
+        {
+            IoDeviceTarget::LocalStore
+        }
+        // Anything else (a list, number, malformed tuple, ...) is not a valid
+        // device; treat it like an unregistered name -> {error, arguments}.
+        _ => IoDeviceTarget::Unknown,
+    }
+}
+
+/// The OTP `{error, arguments}` reply for an unknown io device.
+fn io_error_arguments() -> Term {
+    Term(Repr::Tuple(vec![
+        term_atom("error"),
+        term_atom("arguments"),
+    ]))
 }
 
 /// Build an `AtomIndex` for a literal name via a fresh `AtomTable`.
@@ -2035,15 +2108,14 @@ mod phase4_iter_tests {
     }
 
     #[test]
-    fn setopts_2_ignores_device_arg() {
-        // Non-Pid device argument: accepted and opts stored on caller (fast-path).
-        // A non-pid atom device falls through to the per-process storage path.
+    fn setopts_2_known_device_stores_on_caller() {
+        // `standard_io` is one of DREAM's recognised per-process devices; it
+        // stores opts on the caller and reads them back via getopts.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
-        // A bogus atom device: falls through to per-process storage.
         let r = unwrap_term(bif_io_setopts_2_inner(
             &caller,
-            atom("not_a_real_device"),
+            atom("standard_io"),
             opts,
             &mut table,
         ));
@@ -2054,6 +2126,42 @@ mod phase4_iter_tests {
             &mut table,
         ));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
+    }
+
+    #[test]
+    fn setopts_2_unknown_atom_device_is_error_arguments() {
+        // OTP routes io:setopts/2 through request/3, which resolves an atom
+        // device via whereis/1 and returns {error, arguments} when no process
+        // is registered under that name (io.erl:653-654,1656-1661). An unknown
+        // atom device must NOT silently mutate the caller's option store.
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let r = unwrap_term(bif_io_setopts_2_inner(
+            &caller,
+            atom("not_a_real_device"),
+            opts,
+            &mut table,
+        ));
+        assert_eq!(
+            r,
+            Term(Repr::Tuple(vec![atom("error"), atom("arguments")])),
+            "unknown atom device must return {{error, arguments}}"
+        );
+    }
+
+    #[test]
+    fn getopts_1_unknown_atom_device_is_error_arguments() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = unwrap_term(bif_io_getopts_1_inner(
+            &caller,
+            atom("not_a_real_device"),
+            &mut table,
+        ));
+        assert_eq!(
+            r,
+            Term(Repr::Tuple(vec![atom("error"), atom("arguments")])),
+            "unknown atom device must return {{error, arguments}}"
+        );
     }
 
     #[test]
