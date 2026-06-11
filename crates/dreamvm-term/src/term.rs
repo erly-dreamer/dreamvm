@@ -2296,6 +2296,94 @@ mod display_tests {
         );
     }
 
+    fn hash_of(t: &Term) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        t.hash(&mut h);
+        h.finish()
+    }
+
+    /// `Hash`/`Eq` contract for LOCAL funs: equality is keyed on
+    /// module -> index -> old_uniq -> env (OTP `utils.c:1257-1268`,
+    /// `entry.fun` pointer plus env). `function` and `arity` are derived
+    /// from the entry and do NOT participate in `=:=`. Two local funs that
+    /// are `=:=` must therefore hash equal even if `function`/`arity` differ.
+    #[test]
+    fn fun_local_hash_matches_eq_ignoring_function_arity() {
+        let a = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("real_name"),
+            arity: 2,
+            fun_label: 0,
+            env: vec![Term::int(7)],
+            index: 5,
+            old_uniq: 99,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        // Same module/index/old_uniq/env, different (derived) function + arity.
+        let b = Term::fun(FunClosure {
+            module: atom_idx("m"),
+            function: atom_idx("different_name"),
+            arity: 7,
+            fun_label: u32::MAX,
+            env: vec![Term::int(7)],
+            index: 5,
+            old_uniq: 99,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        assert_eq!(a, b, "local funs equal on module/index/old_uniq/env");
+        assert_eq!(
+            hash_of(&a),
+            hash_of(&b),
+            "Hash/Eq contract: =:= local funs must hash equal"
+        );
+    }
+
+    /// `Hash`/`Eq` contract for EXTERNAL funs: equality is keyed on
+    /// module -> function -> arity (OTP `utils.c:1269-1272`, `entry.exp`
+    /// pointer). External funs carry no env, and `index`/`old_uniq` do not
+    /// participate. Two external funs that are `=:=` must hash equal even if
+    /// `env`/`index`/`old_uniq` differ.
+    #[test]
+    fn fun_external_hash_matches_eq_ignoring_env_index() {
+        let a = Term::fun(FunClosure {
+            module: atom_idx("lists"),
+            function: atom_idx("map"),
+            arity: 2,
+            fun_label: 0,
+            env: vec![Term::int(1)],
+            index: 3,
+            old_uniq: 4,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        // Same MFA, different env/index/old_uniq (not part of external =:=).
+        let b = Term::fun(FunClosure {
+            module: atom_idx("lists"),
+            function: atom_idx("map"),
+            arity: 2,
+            fun_label: u32::MAX,
+            env: vec![],
+            index: 99,
+            old_uniq: 100,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        assert_eq!(a, b, "external funs equal on module/function/arity");
+        assert_eq!(
+            hash_of(&a),
+            hash_of(&b),
+            "Hash/Eq contract: =:= external funs must hash equal"
+        );
+    }
+
     /// Repr::Resource Display: DREAM-specific form `#Resource<type_name>`.
     /// An additive extension; pure-BEAM code does not produce Resource terms.
     /// See Display doc-comment on Display for Term (resource section).
@@ -2857,6 +2945,11 @@ impl Hash for Term {
     ///
     /// - `Atom(a)`: hashed via `AtomIndex`'s `Hash` (canonical atom id).
     ///
+    /// - `Fun`: hashed on exactly the fields that define `=:=`, keyed on the
+    ///   fun kind so the Hash/Eq contract holds. Local funs hash module +
+    ///   index + old_uniq + env; external funs hash module + function + arity.
+    ///   OTP citation: `utils.c` lines 1257-1278.
+    ///
     /// - `Ref`: hashed on node atom + significant id words (trailing zeros
     ///   stripped), matching `compare_refs` which defines `Eq` for refs.
     ///   OTP citation: `utils.c` lines 2262-2287.
@@ -2896,15 +2989,34 @@ impl Hash for Term {
                 2u8.hash(state);
                 a.hash(state);
             }
-            // Fun: hash module + function + arity + env (the fields that define
-            // structural equality). Discriminant 13u8 (outside 0..12 used above).
+            // Fun: hash exactly the fields that define `=:=`, keyed on the fun
+            // kind so the Hash/Eq contract holds (`a =:= b => hash(a) == hash(b)`).
+            // OTP `eq` (`utils.c:1257-1278`):
+            //   - local funs: `entry.fun` pointer (module + index + old_uniq)
+            //     plus the env elements. `function` and `arity` are derived from
+            //     the entry, so they do NOT participate in equality.
+            //   - external funs: `entry.exp` pointer (module + function + arity);
+            //     they carry no env, and index/old_uniq do not participate.
+            // The `kind` discriminant is hashed first so a local and an external
+            // fun (never `=:=`) need not collide. Discriminant 13u8 (outside
+            // 0..12 used above).
             Repr::Fun(c) => {
                 13u8.hash(state);
-                c.module.hash(state);
-                c.function.hash(state);
-                c.arity.hash(state);
-                c.env.hash(state);
-                c.index.hash(state);
+                match c.kind {
+                    FunKind::Local => {
+                        0u8.hash(state);
+                        c.module.hash(state);
+                        c.index.hash(state);
+                        c.old_uniq.hash(state);
+                        c.env.hash(state);
+                    }
+                    FunKind::External => {
+                        1u8.hash(state);
+                        c.module.hash(state);
+                        c.function.hash(state);
+                        c.arity.hash(state);
+                    }
+                }
             }
             // Ref: hash only the fields that define equality: node atom and
             // the significant id words (trailing zeros stripped), matching
