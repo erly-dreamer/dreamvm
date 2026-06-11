@@ -246,8 +246,19 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
 ///
 /// Both are legal `erl_flags` vectors; the existing parser handles them.
 /// The `-extra ...` convention (everything after `-extra` goes to
-/// `init:get_plain_arguments/0`) is preserved because the flags parser
-/// recognises `-extra` as a terminator and stops consuming flags.
+/// `init:get_plain_arguments/0`) is preserved because
+/// `erl_flags_to_vm_args_text` keeps every post-`-extra` token on the
+/// `-extra` line, and `configure_init_args` routes that line's args into
+/// `plain_args`.
+///
+/// ## Shell default: interactive unless suppressed
+///
+/// OTP's `erl` opens an interactive shell unless a flag suppresses or
+/// replaces it, so the shim mirrors that via `erl_shim_wants_shell`.
+/// The Elixir family is unaffected: `bin/elixir` always injects
+/// `-noshell` (and `iex` adds `-user elixir`, which the explicit-`-user`
+/// precedence in `init:get_argument(user)` honours), and `mix` is an
+/// `elixir` escript.
 pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
     let args = DaemonArgs {
         config: None,
@@ -265,7 +276,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         shutdown_time: None,
         healthz_addr: None,
         check: false,
-        shell: false,
+        shell: erl_shim_wants_shell(&erl_flags),
         crashdump_format: None,
         erl_flags,
     };
@@ -276,6 +287,65 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
             std::process::ExitCode::from(code)
         }
     }
+}
+
+/// Decide whether an argv[0]=`erl` shim invocation boots the interactive
+/// shell. OTP's `erl` defaults to a shell; the decision is a fold over the
+/// flag list in `user_sup:check_flags/3` -- **last match wins**, and each
+/// clause matches only at its exact arity (`{noshell, []}` does not match
+/// a `-noshell` that picked up a value token). Verified empirically
+/// against OTP 29: `erl -noshell foo`, `erl -noshell -oldshell`, bare
+/// `erl -user`, and `erl -extra -noshell` all open a shell.
+///
+/// Suppressors (matching `check_flags/3` plus the flags `erlexec.c`
+/// rewrites into `-noshell` before init ever sees them):
+///
+/// - `-noshell` / `-noinput` (zero values) -- shell suppressed; noinput
+///   also disables stdin
+/// - `-nouser` (zero values) -- no user process at all
+/// - `-user Mod` / `-master Node` (exactly one value) -- custom user
+///   program (Elixir's `iex` passes `-user elixir`) / relay to a master
+/// - `-oldshell` (zero values) -- re-selects an interactive shell, except
+///   when `-detached` appears anywhere (the `keymember(detached, ...)`
+///   gate in `user_sup:get_user/1`)
+/// - `-detached` -- erlexec injects `-noshell -noinput`
+/// - `-make` / `-compile` / `-S script` -- erlexec injects `-noshell`;
+///   `-S` also ends erlexec's own flag scan, so scanning stops there
+/// - `-configfd 0` -- config arrives on stdin; erlexec injects
+///   `-noshell -noinput` (other fds do not suppress)
+///
+/// Scanning stops at `-extra`: everything after it belongs to
+/// `init:get_plain_arguments/0`, not the flag set.
+fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
+    let is_flag = |t: &str| t.starts_with('-') || t.starts_with('+');
+    let detached = erl_flags
+        .iter()
+        .take_while(|t| *t != "-extra")
+        .any(|t| t == "-detached");
+    let mut wants = true;
+    let mut i = 0;
+    while i < erl_flags.len() {
+        let tok = erl_flags[i].as_str();
+        if tok == "-extra" {
+            break;
+        }
+        // This flag's values: the consecutive non-flag tokens after it.
+        let values = erl_flags[i + 1..]
+            .iter()
+            .take_while(|t| !is_flag(t))
+            .count();
+        match (tok, values) {
+            ("-noshell" | "-noinput" | "-nouser", 0) => wants = false,
+            ("-oldshell", 0) if !detached => wants = true,
+            ("-user" | "-master", 1) => wants = false,
+            ("-detached" | "-make" | "-compile", _) => wants = false,
+            ("-S", _) => return false,
+            ("-configfd", _) if erl_flags.get(i + 1).is_some_and(|v| v == "0") => wants = false,
+            _ => {}
+        }
+        i += 1 + values;
+    }
+    wants
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
@@ -844,10 +914,19 @@ fn read_vm_args_recursive(
 /// non-flag tokens are that flag's arguments. Leading non-flag tokens (none in
 /// well-formed input) are dropped. This is the bridge between an `erl`-style
 /// command line and the line-oriented `vm.args` parser B2 consumes.
+///
+/// `-extra` terminates flag recognition (`init.erl::parse_boot_args/1`:
+/// everything after it is a plain argument for
+/// `init:get_plain_arguments/0`, even tokens that look like flags). All
+/// remaining tokens stay on the `-extra` line so `configure_init_args`
+/// routes them into `plain_args` instead of minting phantom flags --
+/// real OTP opens a shell on `erl -extra -noshell`.
 fn erl_flags_to_vm_args_text(tokens: &[String]) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let mut in_extra = false;
     for tok in tokens {
-        if tok.starts_with('-') || tok.starts_with('+') {
+        if !in_extra && (tok.starts_with('-') || tok.starts_with('+')) {
+            in_extra = tok == "-extra";
             lines.push(tok.clone());
         } else if let Some(last) = lines.last_mut() {
             last.push(' ');
@@ -4966,6 +5045,23 @@ mod tests {
         assert_eq!(text, "-name n@h\n");
     }
 
+    /// `-extra` ends flag recognition: every later token -- flag-shaped or
+    /// not -- stays on the `-extra` line, so the downstream `-extra` arm in
+    /// `configure_init_args` routes them all into plain args. Real OTP
+    /// treats `erl -extra -noshell` as a shell boot with one plain arg.
+    #[test]
+    fn extra_terminates_flag_recognition_in_reshape() {
+        let tokens = vec![
+            "-name".to_string(),
+            "n@h".to_string(),
+            "-extra".to_string(),
+            "-noshell".to_string(),
+            "plain".to_string(),
+        ];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        assert_eq!(text, "-name n@h\n-extra -noshell plain\n");
+    }
+
     #[test]
     fn tls_params_mutual_builds_mutual_auth_config() {
         // Smoke: the C5 seam maps the verify posture onto the right constructor.
@@ -5586,6 +5682,122 @@ mod tests {
             sched.init_args().interactive_shell,
             "InitArgs::interactive_shell must be true after --shell is supplied"
         );
+    }
+
+    // -- erl_shim_wants_shell: OTP's shell-unless-suppressed default ----------
+
+    fn flags(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// Bare `erl` (no flags) opens a shell, exactly like OTP.
+    #[test]
+    fn erl_shim_bare_invocation_wants_shell() {
+        assert!(erl_shim_wants_shell(&[]));
+    }
+
+    /// Distribution flags alone do not suppress the shell:
+    /// `erl -sname fred` is still interactive in OTP.
+    #[test]
+    fn erl_shim_distribution_flags_keep_shell() {
+        assert!(erl_shim_wants_shell(&flags(&[
+            "-sname",
+            "fred",
+            "-setcookie",
+            "biscuits"
+        ])));
+    }
+
+    /// Each user_sup-recognised suppressor (at its matching arity) turns
+    /// the shell off, plus the flags erlexec rewrites into `-noshell`.
+    #[test]
+    fn erl_shim_suppressor_flags_disable_shell() {
+        let suppressors: &[&[&str]] = &[
+            &["-noshell"],
+            &["-noinput"],
+            &["-nouser"],
+            &["-detached"],
+            &["-user", "elixir"],
+            &["-master", "n@h"],
+            &["-make"],
+            &["-compile", "mod.erl"],
+            &["-S", "escript", "main"],
+            &["-configfd", "0"],
+        ];
+        for tokens in suppressors {
+            assert!(
+                !erl_shim_wants_shell(&flags(tokens)),
+                "{tokens:?} must suppress the interactive shell"
+            );
+        }
+    }
+
+    /// `user_sup:check_flags/3` clauses match at exact arity only:
+    /// a suppressor that picked up unexpected value tokens falls through
+    /// to the interactive default. Verified against real OTP 29:
+    /// `erl -noshell foo` and bare `erl -user` both open a shell.
+    #[test]
+    fn erl_shim_arity_mismatched_suppressors_keep_shell() {
+        let non_suppressors: &[&[&str]] = &[
+            &["-noshell", "foo"],
+            &["-user"],
+            &["-user", "a", "b"],
+            &["-master"],
+            &["-configfd", "1"],
+        ];
+        for tokens in non_suppressors {
+            assert!(
+                erl_shim_wants_shell(&flags(tokens)),
+                "{tokens:?} must NOT suppress the shell (arity mismatch falls through)"
+            );
+        }
+    }
+
+    /// The fold is last-match-wins: `-oldshell` after `-noshell`
+    /// re-selects an interactive shell (verified against real OTP 29) --
+    /// unless `-detached` appears anywhere, which gates the `-oldshell`
+    /// clause off entirely.
+    #[test]
+    fn erl_shim_last_match_wins_and_detached_gates_oldshell() {
+        assert!(erl_shim_wants_shell(&flags(&["-noshell", "-oldshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&["-oldshell", "-noshell"])));
+        assert!(!erl_shim_wants_shell(&flags(&[
+            "-noshell",
+            "-oldshell",
+            "-detached"
+        ])));
+    }
+
+    /// The Elixir-family invocations stay headless: `elixir` always injects
+    /// `-noshell`, and `iex` adds `-user elixir` on top.
+    #[test]
+    fn erl_shim_elixir_and_iex_invocations_disable_shell() {
+        // bin/elixir line ~229: erl -noshell -elixir_root ... -pa ...
+        assert!(!erl_shim_wants_shell(&flags(&[
+            "-noshell",
+            "-elixir_root",
+            "/lib",
+            "-pa",
+            "/lib/elixir/ebin"
+        ])));
+        // bin/iex: elixir --no-halt --erl "-user elixir" +iex
+        assert!(!erl_shim_wants_shell(&flags(&[
+            "-noshell", "-user", "elixir", "+iex"
+        ])));
+    }
+
+    /// `-extra` terminates flag scanning: a `-noshell` token after it is a
+    /// plain argument for `init:get_plain_arguments/0`, not a flag.
+    #[test]
+    fn erl_shim_extra_terminates_flag_scan() {
+        assert!(erl_shim_wants_shell(&flags(&["-extra", "-noshell"])));
+    }
+
+    /// `-oldshell` is still an interactive shell in OTP; it must not
+    /// suppress.
+    #[test]
+    fn erl_shim_oldshell_keeps_shell() {
+        assert!(erl_shim_wants_shell(&flags(&["-oldshell"])));
     }
 
     /// `configure_init_args` seeds a real filesystem path (or the "dream"

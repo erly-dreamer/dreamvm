@@ -447,6 +447,27 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `-args_file` chaining (landed for daemon; not exposed on the
   bare-erl path yet); `.erlang` startup file; `-eval` full
   dispatch (Chain C second half).
+- **Inline `-args_file <file>` in erl_flags is never expanded** --
+  only `--vm-args` / release-discovered files go through
+  `read_vm_args`; an `-args_file` token on the command line is
+  recorded as an inert init flag, so a `-noshell` inside the file is
+  invisible to both the shell decision and `init:get_argument/1`.
+  Surfaced by the 2026-06-11 erl-shim review.
+- **erlexec value-consuming flags vs the shim shell scan** -- the
+  shim's `erl_shim_wants_shell` groups values by the "non-flag tokens
+  follow their flag" rule, but erlexec knows per-flag arity: real OTP
+  treats `-env FOO -noshell` as `-env` with two values (shell stays
+  ON); the shim reads `-noshell` as a fresh flag and suppresses.
+  Faithful fix needs an erlexec-arity table. Known divergence,
+  documented here per beam-compatibility loudness; revisit if a real
+  tool trips it.
+- **Direct bare `iex`/`mix` symlink invocation semantics** -- all
+  four shim basenames share the shell-unless-suppressed default, so
+  a *direct* bare `iex` (not via Elixir's launcher script, which
+  always injects `-noshell`) now opens an Erlang REPL rather than
+  idling headless. Right behaviour is an IEx shell -- that rides the
+  "Elixir release bundle" item below; basename-aware dispatch is the
+  seam when it lands.
 - **`epmd`** -- erly has `erly-epmd-tokio` (client); decision on
   shipping our own daemon vs piggybacking on system epmd.
 - **`heart`** -- heartbeat auto-restart binary.

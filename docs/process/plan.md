@@ -74,11 +74,18 @@ Remaining for the headline UX:
    committed pty smoke yet (pre_exec is unsafe; the workspace
    forbids it) -- candidates: a python-driven CI harness or a
    rustix-pty fork helper.
-3. **erl-shim interactive default** -- the argv[0]=erl symlink path
-   (`run_as_erl`) still hardcodes `shell: false`; OTP's `erl`
-   defaults to a shell unless `-noshell` is passed. Flip the shim
-   default to shell-unless-noshell once the iex/elixir/mix flows are
-   checked against it.
+3. **erl-shim interactive default: DONE.** `run_as_erl` now decides
+   via `erl_shim_wants_shell`, a faithful model of OTP's
+   `user_sup:check_flags/3` fold (last-match-wins, arity-gated
+   clauses, `-extra` terminator, plus the erlexec-injected
+   suppressors), verified empirically against OTP 29 edge cases.
+   Elixir flows unaffected (`bin/elixir` always injects `-noshell`;
+   `iex`'s explicit `-user elixir` wins over the injection). The
+   `-extra` reshape bug in `erl_flags_to_vm_args_text` (post-`-extra`
+   tokens minted phantom flags) fixed in the same pass. Known
+   divergences (erlexec value-arity scan, inline `-args_file`, bare
+   direct-`iex` semantics) recorded in `backlog.md` Compat-binary
+   tree.
 4. **Phase 5 polish** -- tab completion, history (`group_history`),
    ANSI prompt; per the design doc these should mostly "just work"
    once the NIF surface is sound -- verify, do not assume. Known

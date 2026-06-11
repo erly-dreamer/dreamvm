@@ -325,3 +325,65 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
         "expected `2` from a zero-config `dream erl` after `1+1.\\n`; got:\n{dump}"
     );
 }
+
+/// Shim smoke: a bare `erl` symlink invocation (argv[0] = "erl", no flags)
+/// defaults to the interactive shell, exactly like OTP's `erl`. This is
+/// the shell-unless-suppressed default in `run_as_erl` taken end-to-end:
+/// symlink the binary as `erl`, run it with no arguments, send `1+1.\n`,
+/// expect `2`.
+///
+/// Skips when no working `erl` is on PATH (OTP discovery has nothing to
+/// find; CI without `mise install`).
+#[test]
+fn erl_symlink_bare_invocation_opens_shell() {
+    use std::os::unix::fs::symlink;
+
+    let erl_present = std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("erl").is_file()));
+    if !erl_present {
+        eprintln!("skip: erl_symlink_bare_invocation requires an `erl` on PATH for OTP discovery");
+        return;
+    }
+
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let tmp = tempfile::TempDir::new().expect("create tempdir");
+    let erl_path = tmp.path().join("erl");
+    symlink(&bin, &erl_path).expect("create erl symlink");
+
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&erl_path, &[]).expect("failed to spawn erl symlink");
+
+    // Same margin as the zero-config smoke: discovery adds an `erl`
+    // subprocess round-trip on top of the boot.
+    std::thread::sleep(Duration::from_secs(8));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"1+1.\n");
+        let _ = stdin.flush();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_two = false;
+    while Instant::now() < deadline {
+        {
+            let guard = buf.lock().unwrap();
+            if guard.windows(2).any(|w| w == b"2\r" || w == b"2\n") {
+                saw_two = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    for h in drain_handles {
+        let _ = h.join();
+    }
+
+    let final_buf = buf.lock().unwrap().clone();
+    let dump = String::from_utf8_lossy(&final_buf);
+    assert!(
+        saw_two,
+        "expected `2` from a bare `erl` symlink invocation after `1+1.\\n`; got:\n{dump}"
+    );
+}
