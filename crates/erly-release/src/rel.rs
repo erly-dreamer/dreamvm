@@ -287,6 +287,13 @@ pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
                 .map(|e| match e {
                     Term::SmallInteger(b) => Some(char::from(*b)),
                     Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
+                    // ETF picks the integer variant by wire tag, not magnitude:
+                    // a valid codepoint can arrive as SMALL_BIG_EXT / LARGE_BIG_EXT
+                    // (`Term::BigInt`) in a programmatically-constructed charlist.
+                    // Convert a non-negative bignum that fits a Unicode scalar;
+                    // negative or out-of-range bignums fall through to `None`,
+                    // surfacing as `RelMalformed` (no silent coercion).
+                    Term::BigInt(b) => bigint_codepoint(b).and_then(char::from_u32),
                     _ => None,
                 })
                 .collect();
@@ -301,6 +308,28 @@ pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
         Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         _ => None,
     }
+}
+
+/// Convert a non-negative [`erly_etf::BigInt`] into a `u32` codepoint value.
+///
+/// `digits` are little-endian base-256.  Returns `None` for a negative sign or
+/// a magnitude that does not fit in a `u32` (the caller then rejects the
+/// charlist as malformed rather than coercing).  `char::from_u32` at the call
+/// site rejects values above `0x10FFFF` and surrogate-pair codepoints.
+fn bigint_codepoint(b: &erly_etf::BigInt) -> Option<u32> {
+    if b.sign != erly_etf::Sign::Positive && !b.digits.iter().all(|&d| d == 0) {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for (i, &digit) in b.digits.iter().enumerate() {
+        if digit == 0 {
+            continue;
+        }
+        let shift = i.checked_mul(8)?;
+        let placed = u32::from(digit).checked_shl(u32::try_from(shift).ok()?)?;
+        value = value.checked_add(placed)?;
+    }
+    Some(value)
 }
 
 /// Try to parse a term as an `ApplicationStartType` atom.

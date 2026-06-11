@@ -3,7 +3,7 @@
 //! Exercises all four `RelApplication` wire forms, mandatory core-app
 //! enforcement, and structural validation of the top-level tuple.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_release::{ApplicationStartType, RelSpec, RelWarning, ReleaseError, from_rel_term};
 use erly_symbols::Atom;
 
@@ -496,4 +496,78 @@ fn test_app4_empty_inc_apps() {
     let myapp = spec.applications.last().unwrap();
     assert_eq!(myapp.start_type, ApplicationStartType::None);
     assert!(myapp.included_apps.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: BigInt charlist codepoints
+// ---------------------------------------------------------------------------
+
+/// Build a non-negative `Term::BigInt` from a `u32` codepoint, stored as
+/// little-endian base-256 digits.  The ETF decoder picks the integer variant
+/// by wire tag (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`), not by magnitude, so a
+/// programmatically-constructed charlist can carry a valid codepoint as a
+/// `Term::BigInt`.
+fn bigint_codepoint(cp: u32) -> Term {
+    let mut digits = cp.to_le_bytes().to_vec();
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}
+
+/// A charlist whose elements are `Term::BigInt` codepoints must decode the
+/// same as `Term::SmallInteger` / `Term::Integer` codepoints. Regression
+/// guard: the parser previously dropped `Term::BigInt` charlist elements
+/// to the catch-all `None`, rejecting the whole `.rel` as `RelMalformed`.
+#[test]
+fn test_bigint_charlist_codepoints_in_release_name() {
+    // "Aok" plus a high-plane scalar (grinning face, U+1F600) -- all carried
+    // as Term::BigInt to exercise the previously-missing arm.
+    let name = Term::List {
+        elements: vec![
+            bigint_codepoint(u32::from('A')),
+            bigint_codepoint(u32::from('o')),
+            bigint_codepoint(u32::from('k')),
+            bigint_codepoint(0x1F600),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+
+    let term = Term::Tuple(vec![
+        atom_t("release"),
+        Term::Tuple(vec![name, string_t("1.0.0")]),
+        Term::Tuple(vec![atom_t("erts"), string_t("14.0")]),
+        list_t(vec![app2("kernel", "9.0"), app2("stdlib", "5.0")]),
+    ]);
+
+    let spec = from_rel_term(&term).expect("BigInt charlist codepoints should parse");
+    assert_eq!(spec.name, "Aok\u{1F600}");
+}
+
+/// A negative `Term::BigInt` codepoint is out of range for a charlist and
+/// must surface as `RelMalformed`, never silently coerced.
+#[test]
+fn test_negative_bigint_charlist_rejected() {
+    let name = Term::List {
+        elements: vec![Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![65],
+        })],
+        tail: Box::new(Term::Nil),
+    };
+
+    let term = Term::Tuple(vec![
+        atom_t("release"),
+        Term::Tuple(vec![name, string_t("1.0.0")]),
+        Term::Tuple(vec![atom_t("erts"), string_t("14.0")]),
+        list_t(vec![app2("kernel", "9.0"), app2("stdlib", "5.0")]),
+    ]);
+
+    assert!(matches!(
+        from_rel_term(&term),
+        Err(ReleaseError::RelMalformed { .. })
+    ));
 }
