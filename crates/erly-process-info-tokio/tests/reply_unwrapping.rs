@@ -83,10 +83,12 @@ async fn list_processes_empty_returns_empty() {
 
 /// Adapter send error surfaces as `NodeDown` in the async tier.
 ///
-/// When `send` fails, the driver drains wakers with `Status::Unknown`, which
-/// the client receives as `NodeDown`. Unlike the blocking path (where the typed
-/// adapter error is returned directly), the async path funnels adapter send
-/// failures through the node-down waker drain.
+/// Drives the client against `MockAsyncAdapter::failing()`, whose `send`
+/// errors out: the async path funnels that adapter failure into `NodeDown`
+/// (unlike the blocking path, which returns the typed adapter error
+/// directly). This asserts the failing-adapter -> `NodeDown` mapping at the
+/// client boundary; the underlying `Status::Unknown` drain-waker mechanism
+/// that produces it is exercised at the `erly-rpc-tokio` tier.
 #[tokio::test]
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();

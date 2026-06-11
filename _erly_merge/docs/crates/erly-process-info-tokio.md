@@ -103,7 +103,7 @@ pub enum ProcessInfoTokioClientError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeItem { call: &'static str, item: Item, got: TermDescription },
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: erly_rpc_tokio::ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone { call: &'static str },
 }
