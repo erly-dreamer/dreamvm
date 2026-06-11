@@ -13567,13 +13567,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // and derive the class from X[0].
         let class_term = self.process.x_regs[0].clone();
         let reason = self.process.x_regs[1].clone();
+        // OTP validates the class. Only `error` / `exit` / `throw` re-raise;
+        // any other term makes the `raw_raise` opcode set `x(0) = am_badarg`
+        // and fall through to the next instruction -- `erlang:raise/3` RETURNS
+        // the atom `badarg` as a value, it does not raise.
+        // (OTP `erts/emulator/beam/emu/instrs.tab:1253-1262`; the class check
+        // mirrors `erlang:raise/3` at `erts/emulator/beam/bif.c:1539-1563`.)
         let class = match &class_term.0 {
             Repr::Atom(idx) => match idx.atom().as_str() {
+                "error" => dreamvm_error::Class::Error,
                 "exit" => dreamvm_error::Class::Exit,
                 "throw" => dreamvm_error::Class::Throw,
-                _ => dreamvm_error::Class::Error,
+                _ => {
+                    self.process.x_regs[0] =
+                        Term::atom(erly_symbols::Atom::from_utf8(b"badarg").expect("valid atom"));
+                    self.process.ip += 1;
+                    return Ok(DispatchStep::Continue);
+                }
             },
-            _ => dreamvm_error::Class::Error,
+            _ => {
+                self.process.x_regs[0] =
+                    Term::atom(erly_symbols::Atom::from_utf8(b"badarg").expect("valid atom"));
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
         };
         // Construct the exception using the appropriate class constructor.
         // Stacktrace (X[2]) is dropped at v0.4 (no real trace support).
@@ -16476,6 +16493,52 @@ mod tests {
             Term::from(42i64),
             "outer catch must see Y(2)=42, not NIL: \
              y_stack watermark must preserve slots across inner-catch shrink"
+        );
+    }
+
+    // raw_raise with an invalid class atom returns the atom `badarg` as a
+    // VALUE, it does not raise.
+    //
+    // OTP `erts/emulator/beam/emu/instrs.tab:1253-1262`: the `raw_raise`
+    // opcode (which `erlang:raise/3` compiles to) calls the `raw_raise`
+    // helper; on a class that is not `error` / `exit` / `throw` the helper
+    // returns non-zero and the opcode sets `x(0) = am_badarg` and FALLS
+    // THROUGH to the next instruction. A live OTP 29 shell confirms
+    // `catch erlang:raise(foo, bar, [])` returns `badarg` -- the value, not a
+    // raised exception.
+    #[test]
+    fn raw_raise_invalid_class_returns_badarg_value() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let bad_class = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
+        let reason = Term::atom(erly_symbols::Atom::from_utf8(b"bar").unwrap());
+        let badarg = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
+
+        let module = minimal_module(vec![
+            Instruction::Move {
+                src: Operand::Literal(bad_class),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(reason),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term(Repr::Nil)),
+                dst: Register::X(2),
+            },
+            Instruction::RawRaise,
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None)
+            .expect("invalid-class raise must NOT raise; it returns badarg as a value");
+        assert_eq!(
+            result, badarg,
+            "raw_raise with an invalid class atom must return the atom badarg \
+             (OTP instrs.tab raw_raise sets x(0)=am_badarg and falls through), \
+             not reclassify the reason as an error exception"
         );
     }
 
