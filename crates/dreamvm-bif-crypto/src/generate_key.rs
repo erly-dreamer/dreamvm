@@ -439,7 +439,15 @@ fn dispatch_generate_key(
             }
         }
         "rsa" => {
-            // PrivKey ignored for RSA (always generates fresh key per OTP).
+            // OTP only defines the RSA 3-arity clause for `PrivKeyIn = undefined`
+            // (`crypto:generate_key(rsa, {ModulusSize, PublicExponent}, undefined)`,
+            // lib/crypto/src/crypto.erl). Any other third argument matches no
+            // clause and raises `function_clause`. The `/2` BIF passes
+            // `undefined`, so it always proceeds; only `/3` with a non-undefined
+            // PrivKeyIn hits this guard.
+            if !is_undefined(priv_in) {
+                return Err(Exception::function_clause_no_interner());
+            }
             rsa_generate(params)
         }
         "dh" => dh_generate(params, priv_in),
