@@ -1,10 +1,21 @@
 //! `dreamvm-cli`: the DREAM command-line entry point.
 //!
-//! Realizes the v0.1 success criterion:
+//! The original v0.1 success criterion still holds --
 //!   `dreamvm-cli run factorial.beam factorial:fact/1 20`
-//! prints `2432902008176640000` and exits 0.
+//! prints `2432902008176640000` and exits 0 -- but the binary now also
+//! ships the operator/runtime surface: the `daemon` node-runner (erl-style
+//! flag parsing, sys.config/vm.args ingestion, release-layout discovery,
+//! dist/TLS, signal handling), the `erl` interactive-shell alias, the
+//! `cluster` and `doctor` probes, `crashdump` inspection, and argv[0]-aware
+//! OTP-shim dispatch (`erl`/`iex`/`elixir`/`mix` symlinks).
 //!
 //! See `docs/crates/dreamvm-cli.md` for scope and design rationale.
+
+// The CLI is pure-safe glue over the runtime crates; no `unsafe` is permitted
+// here (the Definition of Done in the scope doc requires this). `missing_docs`
+// keeps the public surface documented as it grows.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use clap::{Parser, Subcommand};
 use dreamvm_term::Repr;
@@ -355,13 +366,32 @@ fn make_atom_term(
     Ok(dreamvm::Term(Repr::Atom(idx)))
 }
 
-/// Split a comma-separated element string respecting brackets/braces.
+/// Split a comma-separated element string respecting brackets/braces and
+/// quoted atoms.
+///
+/// Commas inside `'quoted atoms'` are literal atom-name characters, not
+/// element separators -- the splitter must skip them. OTP's term reader
+/// treats a single-quoted region as opaque until the closing quote (with `\'`
+/// as an escaped quote inside the atom). Tracking only bracket depth split
+/// `{'a,b'}` into `'a` and `b'`, rejecting a valid two-character atom literal.
 fn split_elements(s: &str) -> Vec<String> {
     let mut elems = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
+    let mut in_quote = false;
+    let mut prev_backslash = false;
     for (i, c) in s.char_indices() {
+        if in_quote {
+            // Inside a quoted atom: only an unescaped `'` closes it; brackets
+            // and commas are literal atom-name characters.
+            if c == '\'' && !prev_backslash {
+                in_quote = false;
+            }
+            prev_backslash = c == '\\' && !prev_backslash;
+            continue;
+        }
         match c {
+            '\'' => in_quote = true,
             '[' | '{' | '(' => depth += 1,
             ']' | '}' | ')' => depth -= 1,
             ',' if depth == 0 => {
@@ -370,6 +400,7 @@ fn split_elements(s: &str) -> Vec<String> {
             }
             _ => {}
         }
+        prev_backslash = false;
     }
     // Last element.
     let tail = s[start..].trim();
@@ -723,9 +754,14 @@ struct IrAtomLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
 
 impl<'a> dreamvm_ir::AtomLowerer for IrAtomLowerer<'a> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        // The lowerer only references atoms drawn from the loaded module's atom
+        // table, which `cmd_inspect_ir` pre-interns before lowering. Every call
+        // here is therefore an idempotent lookup of an already-present atom that
+        // cannot exceed the cap. The `AtomLowerer` trait is infallible by
+        // contract; this invariant keeps it total without a panic on bad input.
         self.0
             .intern(atom.as_str())
-            .expect("atom table cap exceeded in inspect ir")
+            .expect("atom pre-interned by cmd_inspect_ir cannot exceed the cap")
     }
 }
 
@@ -754,6 +790,23 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
     // Inspect helper -- one-shot diagnostic; atoms are scoped to this call and
     // never shared with any scheduler. No need to thread the canonical table.
     let atom_table = dreamvm_atom_table::AtomTable::default();
+
+    // Pre-intern every atom the module declares. A `.beam` may declare more
+    // distinct atoms than the table cap (the atom count is an unbounded u32 in
+    // the chunk); interning them up front surfaces that as a clean load error
+    // instead of a panic deep inside the infallible `AtomLowerer`. After this
+    // succeeds, every `lower_atom` call is an idempotent lookup that cannot
+    // exceed the cap.
+    for atom in &module_repr.atoms {
+        if let Err(e) = atom_table.intern(atom.as_str()) {
+            eprintln!(
+                "error: {}: {e} (the module declares more atoms than the table holds)",
+                beam_file.display()
+            );
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    }
+
     // Use the full merged BIF table so IR lowering recognises every native BIF,
     // not just the built-in `erlang:*` set. Mirrors the daemon-path BIF table.
     let bif_table = dreamvm::build_bif_table();
@@ -767,9 +820,13 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
             }
         };
 
-    let func_atom = atom_table
-        .intern(&function_name)
-        .expect("atom table cap exceeded");
+    let func_atom = match atom_table.intern(&function_name) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("error: {}: {e}", beam_file.display());
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
 
     let func_ir = dream_module
         .functions
@@ -951,6 +1008,38 @@ mod unit_tests {
             t,
             Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]))
         );
+    }
+
+    /// Regression: a comma inside a quoted atom is part of the atom name, not
+    /// an element separator. `{'a,b'}` is a 1-tuple holding the atom `'a,b'`.
+    ///
+    /// Before the fix, `split_elements` tracked only bracket depth and split
+    /// on the inner comma, producing the fragments `'a` and `b'` -- both of
+    /// which fail to parse as terms, so the whole literal was rejected.
+    #[test]
+    fn parse_tuple_with_quoted_atom_containing_comma() {
+        let table = AtomTable::default();
+        let t = parse_term_arg("{'a,b'}", &table).unwrap();
+        let expected_atom = table.intern("a,b").unwrap();
+        assert_eq!(t, Term(Repr::Tuple(vec![Term(Repr::Atom(expected_atom))])));
+    }
+
+    /// A quoted atom holding a comma sits correctly alongside other elements:
+    /// `['a,b', ok]` is a two-element list, not three fragments.
+    #[test]
+    fn parse_list_with_quoted_atom_containing_comma() {
+        let table = AtomTable::default();
+        let t = parse_term_arg("['a,b', ok]", &table).unwrap();
+        let comma_atom = table.intern("a,b").unwrap();
+        let ok_atom = table.intern("ok").unwrap();
+        let expected = Term(Repr::Cons(Box::new((
+            Term(Repr::Atom(comma_atom)),
+            Term(Repr::Cons(Box::new((
+                Term(Repr::Atom(ok_atom)),
+                Term(Repr::Nil),
+            )))),
+        ))));
+        assert_eq!(t, expected);
     }
 
     #[test]

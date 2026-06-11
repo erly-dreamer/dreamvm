@@ -5,7 +5,8 @@
 //!
 //! Checks:
 //! 1. EPMD reachable at the configured or default `127.0.0.1:4369`.
-//! 2. Cookie file present and readable (`~/.erlang.cookie`).
+//! 2. Cookie file present and readable (OTP two-tier search:
+//!    `$HOME/.erlang.cookie` then the XDG path -- matches the daemon).
 //! 3. `mise.toml` OTP version toolchain present on `PATH`.
 //! 4. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
 
@@ -122,11 +123,16 @@ fn check_epmd(addr_str: &str) -> Check {
     }
 }
 
-/// Check 2: `~/.erlang.cookie` present, readable, and owner-only.
+/// Check 2: a DREAM-resolvable cookie file is present, readable, and owner-only.
 ///
-/// DREAM falls back to `~/.erlang.cookie` when no cookie is supplied via
-/// `--cookie` / `DREAM_COOKIE` / `dream.toml`. A missing, unreadable, or
-/// world/group-readable cookie file is flagged as FAIL.
+/// DREAM falls back to OTP's two-tier cookie search when no cookie is supplied
+/// via `--cookie` / `DREAM_COOKIE` / `dream.toml`: first `$HOME/.erlang.cookie`,
+/// then the XDG path (`$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back to
+/// `$HOME/.config/erlang/.erlang.cookie`). The daemon resolves through
+/// `erly_cookie::read_default()`; the doctor probe must accept exactly the same
+/// configurations so it does not FAIL a setup the daemon would happily boot
+/// with. A missing-from-both, unreadable, or world/group-readable cookie file
+/// is flagged as FAIL.
 ///
 /// Permission check mirrors OTP `auth.erl::check_cookie_permissions/1`
 /// (`lib/kernel/src/auth.erl`): the file must satisfy `mode & 0o077 == 0`
@@ -134,57 +140,116 @@ fn check_epmd(addr_str: &str) -> Check {
 /// set. DREAM surfaces the same condition as a `FAIL` here so operators
 /// catch it with `dreamvm doctor` before runtime.
 ///
-/// OTP reference: `lib/kernel/src/auth.erl::read_cookie/0` reads
-/// `[home_dir, ".erlang.cookie"]` as the default path.
+/// OTP reference: `lib/kernel/src/auth.erl:432-477` -- the two-tier
+/// `$HOME/.erlang.cookie` then XDG search.
 fn check_cookie_file() -> Check {
-    let home = match home_dir() {
-        Some(h) => h,
-        None => {
-            return Check::fail(
-                "cookie file",
-                "could not determine home directory ($HOME unset)",
-            );
-        }
-    };
+    let home = home_dir();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let candidates = cookie_search_paths(home.as_deref(), xdg.as_deref());
+    check_cookie_at(&candidates)
+}
 
-    let path = home.join(".erlang.cookie");
-    match erly_cookie::read_from_path(&path) {
-        Ok(cookie) => {
-            let len = cookie.as_atom().as_str().len();
-            Check::pass(
-                "cookie file",
-                format!(
-                    "{} present, owner-only permissions ({len} chars)",
-                    path.display()
-                ),
-            )
-        }
-        Err(erly_cookie::CookieError::NotFound) => Check::fail(
-            "cookie file",
-            format!(
-                "{} not found; create it with \
-                 `openssl rand -base64 20 | tr -d '\\n=/+' | head -c 20 \
-                 > ~/.erlang.cookie && chmod 0400 ~/.erlang.cookie`",
-                path.display()
-            ),
-        ),
-        Err(erly_cookie::CookieError::BadPermissions { mode }) => Check::fail(
-            "cookie file",
-            format!(
-                "{} has world/group-readable bits set (mode {mode:#o}); \
-                 OTP requires owner-only -- fix with: chmod 0600 ~/.erlang.cookie",
-                path.display()
-            ),
-        ),
-        Err(erly_cookie::CookieError::EmptyCookie) => Check::fail(
-            "cookie file",
-            format!(
-                "{} exists but is empty or contains only whitespace",
-                path.display()
-            ),
-        ),
-        Err(e) => Check::fail("cookie file", format!("{}: {e}", path.display())),
+/// Build the ordered cookie search-path list, mirroring
+/// `erly_cookie::read_default()`'s OTP two-tier resolution.
+///
+/// 1. `$HOME/.erlang.cookie` (when `$HOME` is set).
+/// 2. The XDG path: `$XDG_CONFIG_HOME/erlang/.erlang.cookie` when
+///    `$XDG_CONFIG_HOME` is set, else `$HOME/.config/erlang/.erlang.cookie`.
+///
+/// Pulling the env reads into this pure helper lets the doctor check be tested
+/// with explicit paths -- `#![forbid(unsafe_code)]` blocks `set_var`, so we
+/// cannot swap `$HOME` inside a test.
+fn cookie_search_paths(
+    home: Option<&std::path::Path>,
+    xdg: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(h) = home {
+        paths.push(h.join(".erlang.cookie"));
     }
+    let xdg_base = match (xdg, home) {
+        (Some(x), _) if !x.as_os_str().is_empty() => Some(x.to_path_buf()),
+        (_, Some(h)) => Some(h.join(".config")),
+        _ => None,
+    };
+    if let Some(base) = xdg_base {
+        paths.push(base.join("erlang").join(".erlang.cookie"));
+    }
+    paths
+}
+
+/// Probe the ordered cookie candidates and report the doctor `Check`.
+///
+/// Resolution mirrors `erly_cookie::read_default()`: try each candidate in
+/// order, returning the first non-`NotFound` outcome (an existing file with a
+/// permission or content problem is reported, not skipped). If every candidate
+/// is absent the check FAILs with the standard create-cookie remedy.
+fn check_cookie_at(candidates: &[PathBuf]) -> Check {
+    if candidates.is_empty() {
+        return Check::fail(
+            "cookie file",
+            "could not determine a cookie path ($HOME and $XDG_CONFIG_HOME both unset)",
+        );
+    }
+
+    for (i, path) in candidates.iter().enumerate() {
+        let is_last = i + 1 == candidates.len();
+        match erly_cookie::read_from_path(path) {
+            Ok(cookie) => {
+                let len = cookie.as_atom().as_str().len();
+                return Check::pass(
+                    "cookie file",
+                    format!(
+                        "{} present, owner-only permissions ({len} chars)",
+                        path.display()
+                    ),
+                );
+            }
+            // Absent here: fall through to the next candidate, matching
+            // read_default's enoent-only fall-through. Only when the *last*
+            // candidate is also absent do we report the not-found FAIL.
+            Err(erly_cookie::CookieError::NotFound) if !is_last => continue,
+            Err(erly_cookie::CookieError::NotFound) => {
+                let searched = candidates
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Check::fail(
+                    "cookie file",
+                    format!(
+                        "no cookie file found (searched: {searched}); create one with \
+                         `openssl rand -base64 20 | tr -d '\\n=/+' | head -c 20 \
+                         > ~/.erlang.cookie && chmod 0400 ~/.erlang.cookie`"
+                    ),
+                );
+            }
+            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
+                return Check::fail(
+                    "cookie file",
+                    format!(
+                        "{} has world/group-readable bits set (mode {mode:#o}); \
+                         OTP requires owner-only -- fix with: chmod 0600 {}",
+                        path.display(),
+                        path.display()
+                    ),
+                );
+            }
+            Err(erly_cookie::CookieError::EmptyCookie) => {
+                return Check::fail(
+                    "cookie file",
+                    format!(
+                        "{} exists but is empty or contains only whitespace",
+                        path.display()
+                    ),
+                );
+            }
+            Err(e) => return Check::fail("cookie file", format!("{}: {e}", path.display())),
+        }
+    }
+
+    // Unreachable: the loop always returns on the last candidate.
+    Check::fail("cookie file", "no cookie path could be probed")
 }
 
 /// Check 3: `mise.toml` OTP version toolchain present.
@@ -477,5 +542,112 @@ mod tests {
     fn doctor_cookie_check_non_unix_skips_perm_check() {
         // No-op: the doctor check's BadPermissions arm is unix-gated in
         // erly_cookie::read_from_path. This test documents the expectation.
+    }
+
+    // -- cookie search-path resolution (XDG fallback parity with the daemon) ---
+    //
+    // These drive `cookie_search_paths` / `check_cookie_at` with explicit paths.
+    // `#![forbid(unsafe_code)]` blocks `set_var`, so the env reads are factored
+    // into `cookie_search_paths`; the probe core takes the resolved candidates.
+
+    #[test]
+    fn cookie_search_paths_home_first_then_xdg() {
+        let home = PathBuf::from("/home/u");
+        let xdg = PathBuf::from("/cfg");
+        let paths = cookie_search_paths(Some(&home), Some(&xdg));
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.erlang.cookie"),
+                PathBuf::from("/cfg/erlang/.erlang.cookie"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cookie_search_paths_xdg_defaults_to_home_config() {
+        let home = PathBuf::from("/home/u");
+        let paths = cookie_search_paths(Some(&home), None);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.erlang.cookie"),
+                PathBuf::from("/home/u/.config/erlang/.erlang.cookie"),
+            ]
+        );
+    }
+
+    /// Regression: a node configured with an XDG-only cookie (no
+    /// `$HOME/.erlang.cookie`) boots fine via the daemon's `read_default()`.
+    /// The doctor probe must PASS that same setup -- not FAIL it because the
+    /// `$HOME` file is missing.
+    ///
+    /// Before the fix, `check_cookie_file` hard-coded `$HOME/.erlang.cookie`
+    /// and reported `<home>/.erlang.cookie not found`, contradicting the live
+    /// daemon resolver.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_accepts_xdg_only_cookie() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // $HOME has no cookie at all.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // XDG config holds an owner-only cookie.
+        let xdg = tmp.path().join("xdg");
+        let erlang_dir = xdg.join("erlang");
+        std::fs::create_dir_all(&erlang_dir).unwrap();
+        let cookie_path = erlang_dir.join(".erlang.cookie");
+        std::fs::write(&cookie_path, b"XDGONLYCOOKIE").unwrap();
+        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let candidates = cookie_search_paths(Some(&home), Some(&xdg));
+        let check = check_cookie_at(&candidates);
+        assert!(
+            check.pass,
+            "an XDG-only cookie the daemon accepts must PASS the doctor probe: {:?}",
+            check.reason
+        );
+    }
+
+    /// When neither candidate exists, the FAIL message names every path it
+    /// searched so the operator knows where DREAM looked.
+    #[test]
+    fn doctor_cookie_check_not_found_lists_both_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        let candidates = cookie_search_paths(Some(&home), Some(&xdg));
+        let check = check_cookie_at(&candidates);
+        assert!(!check.pass, "no cookie anywhere must FAIL");
+        assert!(
+            check.reason.contains("erlang/.erlang.cookie"),
+            "FAIL must name the XDG candidate it searched: {:?}",
+            check.reason
+        );
+    }
+
+    /// A `$HOME` cookie still takes precedence over XDG (read_default order).
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_prefers_home_cookie() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home_cookie = home.join(".erlang.cookie");
+        std::fs::write(&home_cookie, b"HOMECOOKIE").unwrap();
+        std::fs::set_permissions(&home_cookie, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let candidates = cookie_search_paths(Some(&home), None);
+        let check = check_cookie_at(&candidates);
+        assert!(check.pass, "home cookie must PASS: {:?}", check.reason);
+        assert!(
+            check.reason.contains(".erlang.cookie"),
+            "PASS reason names the cookie path: {:?}",
+            check.reason
+        );
     }
 }
