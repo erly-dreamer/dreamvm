@@ -76,16 +76,18 @@ pub enum AtomTableError {
         /// The configured cap that was reached.
         cap: u32,
     },
-    /// The atom name exceeds the BEAM maximum of 255 bytes.
+    /// The atom name exceeds the BEAM maximum of 255 characters.
     ///
-    /// OTP enforces a hard 255-byte limit on atom names. This variant
-    /// surfaces that specific rejection rather than collapsing it into
-    /// `CapExceeded`, which carries a different semantic (table-level
-    /// resource exhaustion vs per-atom length invariant).
+    /// OTP's cap is `MAX_ATOM_CHARACTERS = 255` *Unicode codepoints*, not
+    /// bytes (`erts/emulator/beam/atom.h:29`); a multi-byte name can be far
+    /// longer than 255 bytes and still be a valid atom. This variant surfaces
+    /// that specific rejection rather than collapsing it into `CapExceeded`,
+    /// which carries a different semantic (table-level resource exhaustion vs
+    /// per-atom length invariant).
     NameTooLong {
-        /// The byte length of the rejected name.
+        /// The codepoint count of the rejected name (same unit as `max`).
         len: usize,
-        /// The maximum permitted length (255 per BEAM invariant).
+        /// The maximum permitted length (255 codepoints per BEAM invariant).
         max: usize,
     },
 }
@@ -97,7 +99,7 @@ impl std::fmt::Display for AtomTableError {
                 write!(f, "atom table cap exceeded ({cap} atoms)")
             }
             Self::NameTooLong { len, max } => {
-                write!(f, "atom name too long ({len} bytes; max {max})")
+                write!(f, "atom name too long ({len} characters; max {max})")
             }
         }
     }
@@ -244,14 +246,16 @@ impl AtomTable {
         );
 
         // Length guard before any table mutation. OTP caps atom names at 255
-        // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h); names
-        // beyond that are rejected with a typed error, never a panic. Without
-        // this guard, pack_index's `name.parse::<Atom>().expect(...)` panics on
-        // an overlong name. Match the Latin-1 path's reporting convention:
-        // `len` is the byte length, `max` is the 255-character limit.
-        if name.chars().count() > 255 {
+        // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h:29);
+        // names beyond that are rejected with a typed error, never a panic.
+        // Without this guard, pack_index's `name.parse::<Atom>().expect(...)`
+        // panics on an overlong name. `len` reports the codepoint count, the
+        // same unit as `max`, so the error never mixes bytes against a
+        // character limit.
+        let char_count = name.chars().count();
+        if char_count > 255 {
             return Err(AtomTableError::NameTooLong {
-                len: name.len(),
+                len: char_count,
                 max: 255,
             });
         }
@@ -440,14 +444,16 @@ impl AtomTable {
     /// the canonical UTF-8 form (2-byte sequences) is used, matching BEAM's
     /// `hashpjw` Latin-1 clutch.
     ///
-    /// Returns `Err(NameTooLong)` if `bytes` exceeds 255 (the BEAM atom
-    /// length limit). Returns `Err(CapExceeded)` if the table is at its cap
-    /// and the decoded name is new.
+    /// Returns `Err(NameTooLong)` if `bytes` exceeds 255 codepoints (the BEAM
+    /// atom length limit). Returns `Err(CapExceeded)` if the table is at its
+    /// cap and the decoded name is new.
     pub fn intern_latin1(&self, bytes: &[u8]) -> Result<AtomIndex, AtomTableError> {
         // `Atom::from_latin1` handles the Latin-1 -> UTF-8 decoding and the
-        // 255-byte cap validation. Map the distinct error categories:
-        // TooLong -> NameTooLong (per-atom invariant); other errors cannot
-        // arise for from_latin1 (no InvalidUtf8 path there).
+        // 255-character cap validation. For Latin-1 input each byte is exactly
+        // one codepoint, so `bytes.len()` is the codepoint count -- the same
+        // unit `NameTooLong.max` is expressed in. Map the distinct error
+        // categories: TooLong -> NameTooLong (per-atom invariant); other
+        // errors cannot arise for from_latin1 (no InvalidUtf8 path there).
         let atom = Atom::from_latin1(bytes).map_err(|e| match e {
             erly_symbols::AtomError::TooLong => AtomTableError::NameTooLong {
                 len: bytes.len(),
@@ -729,6 +735,29 @@ mod tests {
                 Err(AtomTableError::NameTooLong { len: 256, max: 255 })
             ),
             "expected NameTooLong(256, 255), got {result:?}"
+        );
+    }
+
+    #[test]
+    fn name_too_long_reports_codepoint_count_not_byte_length() {
+        // OTP's cap is MAX_ATOM_CHARACTERS = 255 *characters*, not bytes
+        // (erts/emulator/beam/atom.h:29). A 256-codepoint atom built from a
+        // 2-byte UTF-8 character is 512 bytes long. The rejection must report
+        // the codepoint count (256) against the codepoint limit (255), so the
+        // `len` and `max` fields share the same unit. Reporting `name.len()`
+        // (512 bytes) against a 255 limit mixes units and lies about why the
+        // atom was rejected.
+        let too_long: String = "\u{00e9}".repeat(256); // 256 chars, 512 bytes
+        assert_eq!(too_long.chars().count(), 256);
+        assert_eq!(too_long.len(), 512);
+        let table = AtomTable::default();
+        let result = table.intern(&too_long);
+        assert!(
+            matches!(
+                result,
+                Err(AtomTableError::NameTooLong { len: 256, max: 255 })
+            ),
+            "expected NameTooLong(len: 256 codepoints, max: 255), got {result:?}"
         );
     }
 
