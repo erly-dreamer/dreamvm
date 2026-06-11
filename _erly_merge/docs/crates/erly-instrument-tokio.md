@@ -175,7 +175,7 @@ pub enum InstrumentTokioClientError {
     /// Round-trip exceeded the per-call timeout.
     RpcTimeout { call: &'static str },
     /// Dist channel closed before the reply arrived.
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     /// `HandshakeIdentity` carried `creation == 0` (ADR 0012).
     ZeroCreation(ZeroCreation),
     /// The async driver task exited unexpectedly while the call was
@@ -291,7 +291,7 @@ oracle file at this tier.
   with same-layer DAG edge to `erly-erldist-tokio` (ADR 0009).
 - 11 unit tests in `src/error.rs` covering per-variant
   `Display`, `From<DriveError<_>>` mapping, and `From<SpawnNotNegotiated>`.
-- 10 integration tests in `tests/reply_unwrapping.rs` using
+- 13 integration tests in `tests/reply_unwrapping.rs` using
   `MockAsyncAdapter`: `allocations` and `carriers` success paths,
   `{error, not_enabled}` -> `NotEnabled`, bare-atom and
   other-error-reason -> `UnexpectedReply`, `{badrpc, _}` -> `BadRpc`,
@@ -330,7 +330,7 @@ typed-error-mapped; no panics on malformed remote responses.
   error variant include the relevant context (`call` name, adapter
   message); `From<DriveError<_>>` mapping; `From<SpawnNotNegotiated>`
   conversion.
-- **`MockAsyncAdapter`-backed integration tests** (10,
+- **`MockAsyncAdapter`-backed integration tests** (13,
   `tests/reply_unwrapping.rs`): drive the full `AsyncClient` ->
   pre-check -> static-parser path end-to-end for each reply
   shape. Covers `allocations` and `carriers` success paths,
