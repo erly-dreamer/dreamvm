@@ -66,7 +66,8 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   to map `ProcessPriority` flags.
 - `EntryPoint`: carries the function atom index and arguments for the
   initial scheduler-side function call.
-- `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`).
+- `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
+  `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from
   `DreamNode::poll_all` to the scheduler without handing a `&mut ProcessTable`
   across the crate boundary. `Scheduler` holds `dist_inbox_tx: DistInboxSender`
@@ -158,6 +159,9 @@ pub enum RunResult {
     Yielded(ErlPid),
     Exited(ErlPid, ExitReason, Term),
     Exception(ErlPid, InterpError),
+    Waiting(ErlPid),         // blocked on receive with no matching message; parked
+    NodeTerminated(Term),    // app-master exit took the node down (B1b policy)
+    HaltRequested(i32),      // init:stop(N)/init:reboot(); payload is the OS exit code
 }
 // The `Exited` `Term` field carries X[0] at normal exit; it is a
 // DREAM-specific additive extension (C BEAM discards top-level return
@@ -253,35 +257,77 @@ and other scheduler state.
 
 ## Dependencies
 
+The scheduler grew from a core-only run-queue (v0.2) into the runtime hub
+that owns code loading, ports, sockets, logging, timers, and ETF boot
+execution (v0.5/v0.6). The shipped non-dev dependency set:
+
+Core execution + identity:
 - `dreamvm-interp` (layer 7, same-layer allowed). Provides
   `SchedulingPolicy`, `LatencyPolicy`, `ProcessImpl<P>`,
-  `Dispatcher<P>`, `AtomTableInterner`, `InterpError`.
+  `Dispatcher<P>`, `InterpError`.
 - `dreamvm-process` (layer 6). Provides `ProcessTable`, `ProcessStatus`,
   `SpawnOpts`, `ExitReason`, `ProcessPriority`. `Process` is no longer
   directly held in `Task<P>`; `ProcessTable` is the canonical record.
 - `dreamvm-atom-table` (layer 5). Provides `AtomTable`, wrapped in
-  `Arc<AtomTable>` and shared between `Scheduler` and `ProcessTable`
-  so atom indices compare correctly across both subsystems.
-- `dreamvm-bif-erlang` (layer 6). Provides `BifTable` for BIF dispatch
-  during `Dispatcher::run()`.
-- `dreamvm-ir` (layer 6). Provides `DreamModule`, `Instruction`,
-  `FunctionIr`, `Label` for module storage and entry-function resolution.
-- `dreamvm-term` (layer 4). Provides `Term`, `AtomIndex`, `Pid`.
-- `erly-symbols` (erly foundation). Provides `Pid as ErlPid` as the
-  canonical process identity key.
+  `Arc<AtomTable>` and shared between `Scheduler` and `ProcessTable`.
+- `dreamvm-ir` (layer 6). Provides `DreamModule` and bytecode types for
+  module storage and entry-function resolution.
+- `dreamvm-term` (layer 4). Provides `Term`, `Repr`, `AtomIndex`, `Pid`.
+- `dreamvm-gc`. Provides `ForceCloseResourceDropHook` only -- the resource
+  drop hook passed into `gc_minor`/`hibernate` at the slot-boundary GC
+  path. (`gc_minor`/`gc_major`/`hibernate` themselves are methods on
+  `ProcessHeap` from `dreamvm-process`, not symbols exported by
+  `dreamvm-gc`.)
+- `erly-symbols`, `erly-etf`, `erly-app-resource` (erly foundation).
+  `Pid as ErlPid` is the canonical process identity key.
+
+BIF + runtime surface dispatched through `ProcessBifCtx`:
+- `dreamvm-bif-erlang` (layer 6). `BifTable` and the process-BIF registry.
+- `dreamvm-bif-lists`, `dreamvm-bif-maps`. Higher-order BIF tables.
+- `dreamvm-ets`. ETS registry + ETS BIF dispatch.
+- `dreamvm-persistent-term`. Per-VM `PersistentTermTable` on `Scheduler`.
+
+Boot, code loading, and I/O hub:
+- `dreamvm-code-server`, `dreamvm-loader`. On-demand code loading on a
+  cross-module dispatch miss (the `error_handler` auto-load hook).
+- `dreamvm-port`. `PortTable` for `open_port`/`port_command`/etc.
+- `dreamvm-resources`. Resource table for `Repr::Resource` terms.
+- `dreamvm-bif-inet`, `dreamvm-bif-ssl`. Owner-EOL socket/listener
+  cleanup and the `gen_tcp`/`ssl` BIF surface.
+- `dreamvm-logging`. Preloads `dream_log_handler.beam` for the OTP logger.
+- `dreamvm-timer`. Receive-after / timer wakeups.
+- `dreamvm-etf`. Decodes `.boot` apply/kernelProcess ETF directives into
+  Terms before spawning (unconditional since ADR 0012).
+- `dreamvm-config`, `dreamvm-error`. `SchedulerInfo` config and the
+  shared error type.
+
+Async substrate:
+- `tokio`, `futures-util`. See **Runtime stance** below for the precise
+  shape of the async dependency.
+- `thiserror`, `tracing`.
 
 Dev-dependencies (test only):
-- `dreamvm-loader` -- loads `.beam` fixture bytes (reserved for future
-  real-fixture tests).
-- `dreamvm-test-fixtures` -- committed `.beam` bytes (reserved for
-  future real-fixture tests; C1 chunk wires the `ring.beam` fixture).
+- `dreamvm-loader`, `dreamvm-test-fixtures`, `dreamvm-test-harness`,
+  `serde`, `toml` -- `.beam` fixtures, oracle loading, and TOML parsing
+  for the integration + oracle suites.
 
 ## Tests
 
-21 tests across 3 modules. All are constructed-input unit tests
-(no `.beam` fixtures at B2; `ring.beam` fixture deferred to C1).
+Two layers. **In-source unit tests** (114): constructed-input
+invariants over the run-queue, pool, scheduler, and application
+controller -- `queue` (16), `pool` (6), `lib` (50), and
+`controllers/application` (42). **Integration tests** (29 binaries
+under `tests/`): real-`.beam`-fixture and oracle-driven suites
+exercising the scheduler end-to-end -- including `oracle_gc.rs`,
+`fairness_oracle.rs`, `signal_propagation_oracle.rs`,
+`system_monitor_hooks.rs`, `async_bif_trap.rs`, `port_bif_wiring.rs`,
+and `autoload_code_path.rs`.
 
-### `queue` (10 tests)
+The unit-test enumeration below covers the core run-queue/pool/scheduler
+modules; the `controllers/application` and integration suites are listed
+by file, not test-by-test.
+
+### `queue` (16 tests)
 
 - `empty_queue_dequeues_none` -- dequeue on empty queue returns `None`.
 - `single_enqueue_dequeues_same_pid` -- enqueue/dequeue round-trip.
@@ -298,6 +344,19 @@ Dev-dependencies (test only):
   runs before a Low process (count 8) queued ahead of it.
 - `lone_low_priority_process_runs_immediately` -- an isolated Low process
   runs on the first dequeue (`p == rpq->last` short-circuit).
+- `remove_by_pid_scrubs_middle_entry` -- `remove_by_pid` deletes a PID
+  from the middle of a priority lane.
+- `remove_by_pid_absent_returns_false` -- removing a PID not in the queue
+  returns `false`.
+- `remove_by_pid_works_across_priority_lanes` -- removal targets the
+  correct lane regardless of priority.
+- `enqueue_front_places_pid_ahead_of_existing_normal_entry` -- front
+  enqueue jumps the PID ahead of queued Normal entries.
+- `enqueue_front_multiple_children_precede_existing_entry` -- multiple
+  front enqueues preserve their relative order ahead of the existing
+  entry.
+- `enqueue_front_works_for_high_priority` -- front enqueue is honoured
+  in the High lane.
 
 ### `pool` (6 tests)
 
@@ -311,7 +370,10 @@ Dev-dependencies (test only):
 - `empty_dequeue_returns_none` -- dequeue on pool with no runnable
   processes.
 
-### `lib` (12 tests, top-level `Scheduler`)
+### `lib` (50 tests, top-level `Scheduler`)
+
+The core scheduler invariants are listed below; the full set also covers
+GC root-extent, autoload dispatch, halt/teardown, and signal-drain paths.
 
 - `new_scheduler_is_empty` -- `process_count == 0`, empty process table.
 - `spawn_enqueues_runnable_task` -- PID is in process table and pool
@@ -340,8 +402,16 @@ Dev-dependencies (test only):
 - `park_blocks_process_wake_unblocks_it` -- park removes PID from run
   queue; wake re-enqueues at stored priority.
 
-Real `.beam` fixture integration deferred to C1 (`ring.beam` multi-
-process correctness fixture with C BEAM differential).
+### `controllers/application` (42 tests)
+
+Application-controller behaviour: start-type policy, app-master exit
+verdicts, node-teardown ordering, and the `AcDispatch` surface (ADR
+0012). Listed by suite rather than test-by-test.
+
+Real `.beam` fixture integration ships in the `tests/` tree (29 binaries,
+including the `gc_stress` and signal-propagation oracles). The `ring.beam`
+multi-process reduction-count oracle remains deferred pending the K3
+reduction-accounting cluster (see the K3 deferral below).
 
 ## Open questions
 
@@ -353,14 +423,14 @@ process correctness fixture with C BEAM differential).
    ownership use cases.
 
 2. **GC trigger -- RESOLVED at v0.3 D2.** `Scheduler::run_one`
-   calls `process.heap.gc_minor(roots, None)` at every slot boundary
+   calls `proc.heap.gc_minor(&roots, Some(&hook))` at every slot boundary
    (after the wakeup drain, before the spawn-intent drain). The
    `gc_minor` impl auto-escalates to `gc_major` per the same logic
    as `~/github/erlang/otp/erts/emulator/beam/erl_gc.c:800` --
    `if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))`.
-   The `ResourceDropHook` parameter slot is in place (`Option<&dyn
-   ResourceDropHook>` on `gc_minor`'s signature) and passed as `None`
-   pending the `Term::Resource` variant addition at A6+. The
+   The `ResourceDropHook` slot is wired to `ForceCloseResourceDropHook`
+   (imported from `dreamvm-gc`), which closes any `Repr::Resource` term
+   the GC collects so the wrapped Rust value drops deterministically. The
    GC-stress differential oracle ships at `crates/dreamvm-sched/
    tests/oracle_gc.rs` with 4 entries from `gc_stress.beam`.
 
@@ -419,6 +489,37 @@ process correctness fixture with C BEAM differential).
   Observable: more clones + more old-gen survival pressure than BEAM.
   The root set narrows to the live-tagged subset when `dreamvm-interp`
   threads the `live` operand through (K3 work).
+
+- **`erlang:garbage_collect/0` on self runs at the next slot boundary, not
+  synchronously** (K3, v0.6-IN). OTP performs the collection "at once" in
+  the BIF body via `erts_garbage_collect` (`bif.c` `garbage_collect_0`;
+  `erlang.erl:3045-3047`). DREAM's BIF sets `ProcessFlags::gc_requested`
+  and returns; the scheduler runs the collection at the next slot's GC
+  path. Two observable consequences: (1) if the process exits in the same
+  slot, the self-GC never runs at all; (2) by slot boundary `deallocate`
+  has dropped `y_top`, so frame-rooted Y-stack data can be reaped and a
+  GC-triggered `large_heap` monitor message may not fire. The
+  `system_monitor_large_heap_fires` integration test is `#[ignore]`d
+  against exactly this. A correct fix needs either GC inside the BIF body
+  (the BIF layer does not own the register file -- a `dreamvm-process` /
+  dispatcher change) or an immediate-yield `garbage_collect/0` (blocked on
+  `erlang:yield/0` preemption wiring). Cross-crate; tracked in the K3
+  cluster. OTP ref: `bif.c:4067-4079`, `erl_gc.c:953`.
+
+- **`system_monitor` `large_heap`/`long_gc` payload fields are partly
+  approximate** (v0.6-IN). OTP's monitor message carries the full heap
+  proplist (`old_heap_block_size, heap_block_size, mbuf_size, stack_size,
+  old_heap_size, heap_size`, `erl_trace.c:1611-1618`). DREAM emits the
+  correct *trigger* (the message fires exactly when OTP's
+  `size >= erts_system_monitor_large_heap` check fires, `erl_gc.c:884-888`),
+  and `mbuf_size = 0` is exact (no off-heap message buffers). But
+  `heap_block_size`/`old_heap_block_size` collapse to the live size --
+  DREAM's `Vec`-backed `ProcessHeap` has no separate allocated block size
+  with free headroom -- and `stack_size = 0` because no Y-stack-depth
+  accessor is exposed at the emit callsite. A process that receives the
+  message and reads those fields sees under-reported values. Exact block/
+  stack sizes need accessors on `dreamvm-process`/`dreamvm-gc`
+  (cross-crate). See `run_loop/helpers.rs` `emit_gc_monitor_messages`.
 
 - **Idle-process timer wakeup (park/unpark) -- RESOLVED at A4.** `run()` /
   `run_entry()` no longer return `Drained` the moment the run queue empties:
@@ -583,7 +684,7 @@ process correctness fixture with C BEAM differential).
   (interim shape; K3 will replace with carry-forward + reduction-oracle).
 - Status updated in `ProcessTable` after each slot; GC trigger wired at
   v0.3 D2 (per Open Q #2 above: slot-boundary call to
-  `proc.heap.gc_minor(&roots, None)` with auto-escalation to major).
+  `proc.heap.gc_minor(&roots, Some(&hook))` with auto-escalation to major).
 - `AtomTable` shared via `Arc<AtomTable>` between `Scheduler` and
   `ProcessTable` -- no disjoint-table bug.
 - `Task<P>` holds execution-side state only; lifecycle state is the
@@ -594,25 +695,65 @@ process correctness fixture with C BEAM differential).
 - `Scheduler::spawn` derives priority from `opts.priority`.
 - Framework invariant violations in `run_one` (task missing from map
   after dequeue) panic immediately per resilience.md.
-- 28 constructed-input unit tests passing.
+- 114 in-source unit tests + 29 integration/oracle binaries passing
+  (see the Tests section). One integration test,
+  `system_monitor_large_heap_fires`, is `#[ignore]`d pending the
+  `garbage_collect/0` deferred-GC fix in the K3 cluster (see the K3
+  deferral below); it does not block the gate.
 - Gates: `cargo fmt -p dreamvm-sched -p dreamvm-process`,
   `cargo build -p dreamvm-sched`,
   `cargo clippy -p dreamvm-sched --all-targets -- -D warnings`,
   `cargo test -p dreamvm-sched`, `cargo test -p dreamvm-process`,
   `cargo xtask check-layers` -- all green.
-- [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
+
+### ADR 0005 release-readiness checklist
+
+1. Every Scope-section public-API claim exists in code (functions named,
+   error variants reachable). RunResult's 7 variants, the `Scheduler`/
+   `Pool` surface, and the dependency inventory are reconciled with the
+   shipped crate.
+2. Every Definition-of-done bullet is shipped or moved to a deferral.
+3. Tests enumerated match the shipped surface (counts reconciled above).
+4. Dependencies documented match `Cargo.toml`.
+5. BEAM-compat deviations are listed and each carries a v0.6 disposition.
+6. Open questions are resolved or carry a real engineering reason.
+7. Runtime stance reflects the actual async substrate.
 
 ## Performance budget
 
-- Scheduler overhead per reduction slot: under 500ns (run queue
-  dequeue + dispatcher drive + re-enqueue). Baseline measurements land
-  in C4 criterion harness.
-- Spawn throughput: criterion harness (C4 chunk); target from the
-  `ring.beam` C1 acceptance workload.
+These are **targets, not measured baselines.** The crate ships no
+`benches/` directory; the numbers below are design budgets pending an
+in-crate Criterion harness. They must not be cited as verified
+measurements until that harness lands and records a baseline.
+
+- Scheduler overhead per reduction slot (target): under 500ns (run queue
+  dequeue + dispatcher drive + re-enqueue).
+- Spawn throughput (target): from the `ring.beam` acceptance workload.
 - GC trigger latency: see `dreamvm-gc` performance budget.
 
 ## Runtime stance
 
-Sans-io. The scheduler loop is synchronous; it drives the interpreter
-without async. No `tokio` in this crate. Per ADR 0002, async adapters
-(timer, epoll) attach via the wakeup hook interface (`Pool::wake`).
+The dispatch core is synchronous: `run_one` drives the interpreter for a
+slot without `await`. ADR 0002's sans-io rule binds the foundation,
+protocol, and codec tiers; the scheduler is layer 7 and is the runtime
+boundary where the synchronous core meets the async substrate, so it
+depends on `tokio` directly.
+
+Where tokio appears, and why:
+- **Park / wakeup.** `park_until_next_timer` and `park_for_io`
+  (`run_loop/mod.rs`) use `tokio::select!` over `tokio::time::sleep` so an
+  idle scheduler wakes early on port data or a receive-after timer instead
+  of busy-looping. This is the async edge of `Pool::wake`.
+- **Dist + I/O notify.** `SchedulerIo` owns `Arc<tokio::sync::Notify>`;
+  the public `dist_inbox_notify()` accessor returns it so the node layer
+  can wake the scheduler when a distribution event lands.
+- **Owner-EOL cleanup.** `close_owned_ports` reaches the current tokio
+  runtime via `Handle::try_current()` to drive socket teardown.
+- **Trap futures.** `futures-util::noop_waker_ref` polls per-process
+  `TrapFuture`s for blocking-I/O BIFs (the K1 trap/resume arm).
+
+The discipline that *does* hold: no `Handle::block_on` inside a BIF body
+(it would freeze every BEAM process on the scheduler thread). Genuine
+async BIFs return `BifReturn::Trap(future)`; sync syscalls wrapped in
+tokio types use `std::net` directly. See `docs/stewardship/resilience.md`
+and ADR 0012's amendment of ADR 0011.

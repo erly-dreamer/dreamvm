@@ -31,9 +31,10 @@
 //! # Oracle curation policy
 //!
 //! The oracle file (`tests/oracles/gc_stress_oracle.toml`) is curated and
-//! verified manually against OTP 28.3.  This test does NOT regenerate the
-//! file; per ADR 0008, regeneration happens only via
-//! `cargo xtask gen-gc-oracle` when the OTP version is bumped.
+//! verified manually against the `mise.toml`-pinned OTP (29.0.1, matching the
+//! file's `[provenance]` block).  This test does NOT regenerate the file; per
+//! ADR 0008, regeneration happens only via `cargo xtask gen-gc-oracle` when
+//! the OTP version is bumped.
 
 use dreamvm_term::{Repr, Term};
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};

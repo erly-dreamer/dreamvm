@@ -210,10 +210,15 @@ pub(super) fn emit_gc_monitor_messages(
     //     comparison OTP does: `size >= erts_system_monitor_large_heap`
     //     where `size = OLD_HEAP(p) ? HEAP_TOP(p)-HEAP_START(p) + ... : ...`.
     //     See `erl_gc.c:884-888`.
-    //   - `mbuf_size` = 0 (DREAM does not use off-heap message buffers).
-    //   - `stack_size` = 0 (y_stack depth is not available at this callsite
-    //     without an additional table lookup; acceptable per scope doc deferred
-    //     list).
+    //   - `mbuf_size` = 0 (DREAM does not use off-heap message buffers; this
+    //     field is exact, not an approximation).
+    //   - `stack_size` = 0. OTP reports the Y-stack word count
+    //     (`STACK_START(p) - p->stop`). DREAM's ProcessHeap exposes no Y-stack
+    //     depth accessor here, so this is under-reported pending a
+    //     `dreamvm-process`/`dreamvm-gc` accessor (cross-crate). The trigger
+    //     comparison OTP does ignores stack_size, so the monitor still fires
+    //     correctly; only the reported payload field is approximate.
+    // Documented as a BEAM-compat deviation in docs/crates/dreamvm-sched.md.
     let heap_stat_pairs: &[(&str, Term)] = &[
         ("old_heap_block_size", Term(Repr::Int(old_words as i64))),
         ("heap_block_size", Term(Repr::Int(young_words as i64))),
