@@ -190,3 +190,57 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
 // they are not chain-bypassing -- they're called by `proc_lib:crash_report`
 // to depth-limit reported terms before formatting. Native is faster and
 // produces identical output.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Repr;
+
+    /// `error_logger:get_format_depth/0` returns the atom `unlimited`.
+    ///
+    /// OTP `error_logger.erl:986-992`: `get_format_depth/0` reads
+    /// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
+    /// returns `unlimited` when the key is unset (its default). DREAM's native
+    /// accessor does not yet read the application env (that requires a
+    /// scheduler/ETS handle the native BIF surface does not carry), so it
+    /// always returns the default `unlimited`. This test pins that contract so
+    /// the eventual env-aware wiring is a deliberate, tested change.
+    #[test]
+    fn get_format_depth_returns_unlimited_atom() {
+        let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
+        match &got.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),
+            other => panic!("expected atom `unlimited`, got {other:?}"),
+        }
+    }
+
+    /// `error_logger:limit_term/1` is identity while the format depth is
+    /// `unlimited`.
+    ///
+    /// OTP `error_logger.erl:964-968`: `limit_term/1` returns the term
+    /// unchanged when `get_format_depth/0` is `unlimited`, and only applies
+    /// `io_lib:limit_term/2` truncation when the depth is an integer. With
+    /// DREAM's depth fixed at `unlimited`, `limit_term/1` is always identity.
+    #[test]
+    fn limit_term_is_identity_at_unlimited_depth() {
+        // A small atom term: identity must return the same value.
+        let input = Term::atom(Atom::from_utf8(b"some_report").expect("static atom"));
+        let got = bif_error_logger_limit_term_1_inner(input.clone()).expect("infallible accessor");
+        assert_eq!(
+            got, input,
+            "limit_term/1 must be identity at unlimited depth"
+        );
+
+        // A nested structure must also pass through untouched (no truncation).
+        let nested = Term::map_from_pairs(vec![(
+            Term::atom(Atom::from_utf8(b"k").expect("static atom")),
+            Term::nil(),
+        )]);
+        let got_nested =
+            bif_error_logger_limit_term_1_inner(nested.clone()).expect("infallible accessor");
+        assert_eq!(
+            got_nested, nested,
+            "nested term must pass through unchanged"
+        );
+    }
+}

@@ -11,7 +11,7 @@
 //! 2. Seed the kernel `logger` env to suppress OTP's default `logger_std_h`
 //!    handler (its `logger_olp` / `logger_sup` supervision is substrate
 //!    DREAM does not fully wire).
-//!    ADR 0012: use `ets:insert(ac_tab, ...)` directly instead of
+//!    Use `ets:insert(ac_tab, ...)` directly instead of
 //!    `application:set_env/3`, which requires the `application_controller`
 //!    gen_server to be running. Since `ac_tab` is a named public ETS table
 //!    pre-created by `Scheduler::new`, a direct `ets:insert` writes the env
@@ -50,7 +50,7 @@ pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction>
             args: vec![],
         }));
     }
-    // ADR 0012: seed `kernel.logger` directly into `ac_tab` via `ets:insert`
+    // Seed `kernel.logger` directly into `ac_tab` via `ets:insert`
     // instead of `application:set_env/3` (which requires the
     // `application_controller` gen_server to be running -- it isn't yet at
     // preamble time). The format matches OTP's `ac_tab` object shape:
