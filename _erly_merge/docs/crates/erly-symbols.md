@@ -234,8 +234,10 @@ implemented or classified as out-of-domain above.
   encode; UTF-8 -> Atom -> UTF-8 by identity; ModuleRef across
   Erlang / Elixir / Gleam encode-decode; `Pid` / `Port` / `Ref`
   constructor -> accessor round-trip (field values survive the
-  `new()`/accessor cycle); `Ref` trailing-zero normalisation
-  (same significant prefix with different zero padding is equal);
+  `new()`/accessor cycle); `Ref` length preservation
+  (`ids.len()` is preserved exactly, so `[1, 2]` and
+  `[1, 2, 0, 0, 0]` are DISTINCT -- OTP rejects refs whose
+  `len != ERTS_PID_REF_NUMBERS`, so wire arity is significant);
   `NodeName` `parse` -> `name()`/`host()`/`as_str()` round-trip.
   ETF byte-level round-trip (encoding `Pid`/`Port`/`Ref` and
   decoding via `binary_to_term/1`) belongs in `erly-etf`.
