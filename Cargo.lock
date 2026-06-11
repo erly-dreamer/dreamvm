@@ -1443,6 +1443,8 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1813,6 +1815,7 @@ name = "dreamvm-types"
 version = "0.4.0"
 dependencies = [
  "dreamvm-term",
+ "erly-symbols",
  "num-bigint",
  "num-traits",
 ]
