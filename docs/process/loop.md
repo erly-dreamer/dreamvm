@@ -3,7 +3,9 @@
 How to make progress on DREAM. Read end-to-end at session start; the
 loop is short by design.
 
-Target: <=200 lines. Content over budget is a smell, not a victory.
+Kept short because it is read whole every session: each addition
+charges reader cost forever. It changes only through deliberate loop
+revisions (see the final section), never incremental accretion.
 
 ## At a glance
 
@@ -208,13 +210,14 @@ milestones.
 
 ## Anti-rot
 
-- **Length budget.** loop.md targets <=200 lines; plan.md targets
-  <=250. Queued work that would bloat `plan.md` goes to `backlog.md`
-  (cross-cutting) or a crate scope doc (per-crate), not pruned away
-  -- the budget separates the rolling plan from the durable queue.
-  `backlog.md` has no line budget; grooming rides milestone
-  boundaries (and the occasional maintainer-triggered cross-cutting
-  audit).
+- **Length budget.** `plan.md` targets <=250 lines: it is rewritten
+  every session, and the budget is the overflow valve -- queued work
+  that would bloat it goes to `backlog.md` (cross-cutting) or a
+  crate scope doc (per-crate), not pruned away. `backlog.md` has no
+  line budget; grooming rides milestone boundaries (and the
+  occasional maintainer-triggered cross-cutting audit). loop.md
+  carries no numeric budget: it changes only through deliberate
+  revisions, and each revision defends its reader cost in review.
 - **Stale plan = stop.** A stale plan is worse than no plan.
   Reconcile first; do not work against it.
 - **Routine answers = skipping.** If reflection answers start
