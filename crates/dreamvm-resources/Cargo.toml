@@ -16,7 +16,6 @@ dreamvm-term = { path = "../dreamvm-term" }
 # uses to build the `{error, closed}` resume term without an atom interner
 # (content-addressed atoms). Identity types live once in erly-symbols (ADR 0004).
 erly-symbols = { workspace = true }
-tracing = { workspace = true }
 
 # Loom: model-checking concurrency harness for the tests/loom_*.rs suite.
 # Activated by `RUSTFLAGS="--cfg loom" cargo test --test loom_socket_delivery`.
