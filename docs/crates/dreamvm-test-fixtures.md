@@ -1,36 +1,49 @@
 # dreamvm-test-fixtures
 
 Status: ready
-Milestone: v0.2 (ring.erl / ring.beam fixture added at C1)
+Milestone: grown continuously v0.2-v0.6 as the test-fixture spine
 Layer: exempt -- test infra (per ADR 0001)
 
 ## What this crate is
 
 The committed fixture library for the DREAM test suite. Owns three
-things: `.erl` (and later `.ex`, `.gleam`) source files committed
-under `sources/` for human readability and re-generation; compiled
-`.beam` outputs committed under `fixtures/` for test stability
-between `cargo test` runs; and a small Rust loader API that returns
-fixture bytes or paths by name. The `cargo xtask gen-fixtures`
-subcommand recompiles every source in `sources/` against the
-mise-pinned OTP toolchain and writes the results back to `fixtures/`,
-recording provenance in `fixtures/.provenance.toml`. Both inputs and
-outputs travel together in source control: the sources so the next
-reader can understand what a fixture does, the binaries so tests
-never depend on a live OTP installation to run.
+things: `.erl` source files (plus a small number of hand-written `.S`
+BEAM-assembly sources) committed under `sources/` for human
+readability and re-generation; compiled `.beam` outputs committed
+under `fixtures/` for test stability between `cargo test` runs; and a
+Rust loader API that returns fixture bytes or paths by name. The
+corpus has grown well past the v0.1 starter set: it now embeds well
+over a hundred flat fixtures (arithmetic, guards, exceptions, process
+model, supervision, gen_statem, telemetry, TCP active-mode probes,
+system-monitor probes, and more) plus a namespaced set of verbatim OTP
+behaviour modules under `fixtures/otp/` (`gen_server`, `supervisor`,
+`proc_lib`, `logger`, etc.).
+
+The `cargo xtask gen-fixtures` subcommand recompiles every `.erl`
+source in `sources/` against the mise-pinned OTP toolchain and writes
+the results back to `fixtures/`, recording provenance in
+`fixtures/.provenance.toml`. Both inputs and outputs travel together
+in source control: the sources so the next reader can understand what
+a fixture does, the binaries so tests never depend on a live OTP
+installation to run.
 
 ## Scope
 
 ### Directory layout
 
-- `crates/dreamvm-test-fixtures/sources/` -- `.erl`, `.ex` (v0.2+),
-  `.gleam` (v0.3+) source files. Each file is a complete, compilable
-  module. Committed.
+- `crates/dreamvm-test-fixtures/sources/` -- `.erl` source files, each
+  a complete compilable module, plus a small number of hand-written
+  `.S` BEAM-assembly sources for opcodes the compiler will not emit
+  directly. Committed. (`.ex` / `.gleam` sources are reserved
+  extensions the toolchain recognises but ships none of yet -- see
+  Deferred.)
 - `crates/dreamvm-test-fixtures/fixtures/` -- `.beam` outputs compiled
   from `sources/` via `cargo xtask gen-fixtures`. Committed alongside
-  `fixtures/.provenance.toml`.
+  `fixtures/.provenance.toml`. The `fixtures/otp/` subdirectory holds
+  verbatim copies of OTP behaviour modules from the pinned OTP
+  installation (not compiled from local sources).
 - `crates/dreamvm-test-fixtures/src/lib.rs` -- the Rust loader API
-  (three public functions; see below).
+  (five public functions; see below).
 
 ### v0.1 fixture set
 
@@ -61,21 +74,34 @@ All five `.beam` outputs are committed under `fixtures/`.
 ```rust
 /// Returns the compiled .beam bytes for the named fixture.
 /// Bytes are embedded at compile time via `include_bytes!`.
-/// Panics on unknown name -- this is test-only infrastructure;
-/// a structured error type is not warranted.
+/// Accepts both flat names (`"factorial"`) and OTP-namespaced names
+/// (`"otp/gen_server"`). Panics on unknown name -- this is test-only
+/// infrastructure; a structured error type is not warranted.
 pub fn fixture_bytes(name: &str) -> &'static [u8];
 
 /// Returns the on-disk path to the named fixture's .beam file.
-/// O(1): returns a const-derived `PathBuf`. For tests that load
-/// via filesystem rather than embedded bytes.
+/// O(1): joins `CARGO_MANIFEST_DIR` with `fixtures/<name>.beam`. No
+/// filesystem access. Flat names only -- panics on OTP-namespaced
+/// names (`otp/...`); load those via `fixture_bytes` instead.
 pub fn fixture_path(name: &str) -> PathBuf;
 
-/// Returns all fixture names in deterministic (sorted) order.
+/// Returns all flat fixture names in deterministic (sorted) order.
+/// Includes the `otp/<mod>` namespaced names as well.
 pub fn list_fixtures() -> &'static [&'static str];
+
+/// Returns the .beam bytes for an OTP behaviour module by bare name
+/// (`"gen_server"`, not `"otp/gen_server"`). Returns `None` for an
+/// unknown name rather than panicking, so callers can enumerate.
+pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]>;
+
+/// Returns the bare names of all OTP behaviour fixtures, sorted.
+pub fn list_otp_fixtures() -> &'static [&'static str];
 ```
 
-Fixture names are the stem of the `.erl` file without extension
-(e.g. `"factorial"`, `"arith"`).
+Flat fixture names are the stem of the source file without extension
+(e.g. `"factorial"`, `"arith"`). OTP behaviour modules are addressed
+as `"otp/<mod>"` through `fixture_bytes` / `list_fixtures`, or by bare
+`<mod>` through `otp_fixture_bytes` / `list_otp_fixtures`.
 
 ### xtask `gen-fixtures` subcommand
 
@@ -84,32 +110,48 @@ Lives in `crates/xtask/src/main.rs`. Invoked as
 
 Behaviour:
 
-- Walks `crates/dreamvm-test-fixtures/sources/`.
+- Walks `crates/dreamvm-test-fixtures/sources/` (and the sibling
+  fixture locations under other crates that the task knows about).
 - For each `.erl`: runs `mise exec -- erlc -o <fixtures-dir> <source.erl>`.
-- For each `.ex` (v0.2+): runs
-  `mise exec -- elixirc -o <fixtures-dir> <source.ex>`.
-- For each `.gleam` (v0.3+): runs
-  `mise exec -- gleam compile-package` with appropriate flags.
-- Fails immediately if `mise` is not installed or if the active
-  toolchain version does not match the pin in `mise.toml`.
-- After successful compilation writes
-  `fixtures/.provenance.toml` with:
+- `.S` (hand-written BEAM assembly) sources are NOT recompiled here --
+  their `.beam` is committed pre-built -- but they DO carry provenance
+  so an edit to a `.S` source is still caught by the freshness gate.
+- `.ex` / `.gleam` sources are recognised but skipped with a warning;
+  no Elixir or Gleam compilation path is wired yet (see Deferred).
+- Requires `mise` on `PATH` and fails immediately if it is absent.
+  Every compile runs through `mise exec`, which activates the pinned
+  toolchain; the task does not independently assert the active OTP
+  version equals the `mise.toml` pin (the pinned version is read and
+  recorded into provenance, and `verify-otp-fixtures` is the gate that
+  catches OTP drift on the committed `otp/` copies).
+- After successful compilation it writes `fixtures/.provenance.toml`.
+  Provenance carries the pinned OTP version, a generation timestamp,
+  the `git` HEAD, and a `[sources]` table of per-source SHA-256 hashes
+  (so a stale `.beam` -- source edited without re-running the
+  compiler -- is detected by `check-fixture-provenance` without
+  re-running OTP). The header reflects the writing command;
+  `refresh-fixture-provenance` (hash-only, no OTP needed) is the
+  faster path when only the hashes need refreshing:
 
 ```toml
-# Generated by: cargo xtask gen-fixtures
-# Do not hand-edit. Regenerate via the same command.
+# Generated by: cargo xtask refresh-fixture-provenance
+# Do not hand-edit. Regenerate via `cargo xtask gen-fixtures` (recompiles)
+# or `cargo xtask refresh-fixture-provenance` (hash-only, no OTP needed).
 
-otp_version  = "28.3"           # matched against mise.toml pin
-generated_at = "2026-05-26"     # ISO 8601 date
-git_commit   = "abc1234"        # HEAD at generation time
+otp_version  = "29.0.1"                  # the mise.toml pin
+generated_at = "2026-06-11T01:15:08Z"    # ISO 8601 timestamp
+git_commit   = "abc1234..."              # HEAD at generation time
+
+[sources]
+arith = "d29cc628..."                    # sha256 of sources/arith.erl
+# ... one entry per provenance-bearing source
 ```
 
 Running `gen-fixtures` twice on the same source tree with the same
-toolchain pin must produce bit-identical `.beam` outputs (erlc is
-deterministic for the v0.1 fixture set). Idempotence is verified by
-the `gen-fixtures` subcommand itself: it recompiles unconditionally
-rather than skipping unchanged files to keep the logic simple and
-the provenance header always current.
+toolchain pin produces bit-identical `.beam` outputs (erlc is
+deterministic). The task recompiles unconditionally rather than
+skipping unchanged files, keeping the logic simple and the provenance
+hashes current.
 
 ## Out of scope
 
@@ -122,66 +164,71 @@ the provenance header always current.
   with those inputs belongs to the crate asserting behavioural
   equivalence.
 - **Fixture compilation logic.** Compilation is delegated entirely to
-  `erlc` / `elixirc` / `gleam` via `mise exec`. DREAM does not
+  the upstream toolchain via `mise exec` (`erlc` today; `elixirc` /
+  `gleam` if those source paths are ever wired). DREAM does not
   reimplement any compiler; the xtask subcommand is a thin shell
   driver, not a compiler facade.
-- **The differential test harness.** BDD-style helpers, the
-  `run_differential_test` orchestration, and the oracle-comparison
-  infrastructure live in `dreamvm-test-harness`. This crate is the
-  fixture store; the harness is the test driver.
+- **The differential test harness.** BDD-style helpers (the `Harness`
+  driver, `assert_matches_oracle`, scheduled-run support) and the
+  oracle-comparison infrastructure live in `dreamvm-test-harness`.
+  This crate is the fixture store; the harness is the test driver.
 
 ### Deferred (with engineering reason)
 
-- **`.gleam` fixtures.** The Gleam compilation path in `gen-fixtures`
-  is wired but the `sources/` directory ships no `.gleam` files yet.
-  *Engineering reason:* Gleam BIF coverage is v0.6-IN per the
-  BEAM-compat tree (the compatibility-binary tree includes Gleam).
-  Gleam fixtures land when a Gleam-specific code path forces a
-  differential oracle entry. Elixir fixtures are present
-  (`Elixir.*.beam` files committed for v0.5 Phoenix acceptance).
+- **`.ex` and `.gleam` fixtures.** Both extensions are reserved: the
+  `gen-fixtures` task recognises them but ships no compilation path,
+  and `sources/` contains no `.ex` or `.gleam` files. *Engineering
+  reason:* Gleam BIF coverage is v0.6-IN per the BEAM-compat tree (the
+  compatibility-binary tree includes Gleam); a Gleam fixture lands
+  when a Gleam-specific code path forces a differential oracle entry.
+  Elixir/Phoenix acceptance has been driven through the `dreamvm-
+  acceptance` flow against an external Phoenix project rather than
+  committed `Elixir.*.beam` fixtures in this crate.
 - **Fuzz-generated fixtures.** Programmatically generated `.beam`
   files targeting edge cases in the loader / disassembler. *Engineering
   reason:* fuzz infrastructure (`cargo-fuzz` / `libfuzzer` setup) is
-  not part of v0.1; the five hand-curated fixtures cover the v0.1
-  instruction surface. Fuzz-generated fixtures land when the fuzz
-  harness does.
+  not yet wired; the hand-curated corpus covers the instruction surface
+  the interpreter exercises today. Fuzz-generated fixtures land when
+  the fuzz harness does.
 
-## Definition of done (v0.1)
+## Definition of done
 
-- Five `.erl` sources committed under `sources/`:
-  `factorial.erl`, `arith.erl`, `compare.erl`, `guards.erl`,
-  `exceptions.erl`.
-- All five corresponding `.beam` outputs committed under `fixtures/`.
-- `fixtures/.provenance.toml` committed and matches the current
-  `mise.toml` OTP pin.
-- Loader API (`fixture_bytes`, `fixture_path`, `list_fixtures`)
-  public and doc-commented.
-- `cargo xtask gen-fixtures` recompiles all five fixtures cleanly
+- Each fixture has a committed source under `sources/` (`.erl`, or
+  `.S` for the hand-written assembly fixtures) and a committed `.beam`
+  under `fixtures/` (or `fixtures/otp/` for the verbatim OTP modules).
+- `fixtures/.provenance.toml` committed, carrying the `mise.toml` OTP
+  pin plus a `[sources]` SHA-256 table; `check-fixture-provenance`
+  passes (no stale `.beam`).
+- Loader API (`fixture_bytes`, `fixture_path`, `list_fixtures`,
+  `otp_fixture_bytes`, `list_otp_fixtures`) public and doc-commented.
+- `cargo xtask gen-fixtures` recompiles every `.erl` fixture cleanly
   and is idempotent (two successive runs produce identical `.beam`
-  bytes and an updated `generated_at` in `.provenance.toml`).
+  bytes; the provenance hashes are unchanged).
 - Crate-internal tests: every name returned by `list_fixtures()`
-  resolves without panic via `fixture_bytes` and `fixture_path`,
-  and the bytes are non-empty.
-- Integration test (in `dreamvm-loader`): load each fixture via
-  `fixture_bytes`, parse via `dreamvm-loader`, confirm module name
-  and exports match expectations (e.g., `factorial` exports
-  `{fact, 1}`).
-- Scope doc bumped to `Status: ready` after the release-readiness
-  walk per ADR 0005.
+  resolves without panic via `fixture_bytes` (non-empty, BEAM magic),
+  flat names resolve on disk via `fixture_path`, and every name
+  reachable through `fixture_bytes` is in the registry (no orphaned
+  fixture escapes coverage).
+- Integration test (in `dreamvm-loader`): the registry-completeness
+  gate parses every fixture from `fixture_bytes` and asserts the
+  module count equals `list_fixtures().len()` (distinct module names).
+- Scope doc kept current with the shipped surface per ADR 0005.
 
 ## Performance budget
 
 - `fixture_bytes`: O(1). Bytes are embedded via `include_bytes!` at
   compile time; the call is a bounds-checked table lookup plus a
   pointer return. No I/O at runtime.
-- `fixture_path`: O(1). Returns a `PathBuf` derived from the crate's
-  manifest path constant. No filesystem access.
-- `list_fixtures`: O(1). Returns a reference to a `&'static` slice
-  of string literals.
-- `gen-fixtures` whole run: under 30 seconds for the v0.1 set of
-  five fixtures. The bound is `erlc` startup latency times the number
-  of fixtures; five sequential `erlc` invocations on current hardware
-  run well inside this budget.
+- `fixture_path`: O(1) in fixture count. Joins the `CARGO_MANIFEST_DIR`
+  constant with `fixtures/<name>.beam`; one heap allocation for the
+  formatted path string, no filesystem access.
+- `list_fixtures` / `list_otp_fixtures`: O(1). Each returns a
+  reference to a `&'static` slice of string literals.
+- `gen-fixtures` whole run: dominated by `erlc` startup latency times
+  the number of `.erl` sources (the compiles run sequentially). The
+  corpus has grown well past five fixtures, so the run is no longer a
+  sub-30-second operation; it is a developer-invoked regeneration
+  task, not a per-`cargo test` cost.
 
 No benchmark harness is needed for the loader API; the O(1) claims
 follow from the `include_bytes!` / static-slice implementation and
@@ -192,10 +239,14 @@ signal to revisit.
 
 ## Test strategy
 
-- **Crate-internal unit tests**: verify loader API correctness. Each
-  name in `list_fixtures()` must resolve via `fixture_bytes` (non-
-  empty bytes returned, no panic) and `fixture_path` (path exists on
-  disk). These tests are fast and have no external dependencies.
+- **Crate-internal unit tests**: verify loader API correctness. Every
+  name in `list_fixtures()` resolves via `fixture_bytes` (non-empty,
+  BEAM magic, no panic); every flat (non-`otp/`) name resolves on disk
+  via `fixture_path`, and every OTP-namespaced name resolves to a file
+  under `fixtures/otp/`. A registration test asserts every fixture
+  reachable through `fixture_bytes` is listed (no orphaned fixture
+  escapes coverage). These tests are fast and have no external
+  dependencies.
 - **Integration consumers**: `dreamvm-loader`, `dreamvm-interp`, and
   `dreamvm-bif-erlang` use these fixtures as their primary real-input
   source. Those crates' tests are the functional validation; this
@@ -207,7 +258,7 @@ signal to revisit.
 ## Runtime stance
 
 Sans-io. The crate has no runtime: it is a compile-time-embedded
-byte store plus two trivial accessor functions. No `tokio`,
+byte store plus a handful of trivial accessor functions. No `tokio`,
 `async-std`, or I/O dependencies. Per ADR 0002, the sans-io
 discipline is primarily about runtime tier; this crate has no
 runtime tier at all. The `gen-fixtures` xtask lives in
@@ -216,11 +267,10 @@ compiled output.
 
 ## Dependencies
 
-- No DREAM-crate runtime dependencies. This crate sits at the base
-  of the test-infra graph.
-- `erly-beam-format` (workspace dep, optional): may be used in
-  crate-internal sanity checks to confirm embedded bytes parse as
-  valid IFF chunks. Not required for the loader API itself.
+- No dependencies at all. The manifest's `[dependencies]` table is
+  empty; the crate sits at the base of the test-infra graph and
+  validates embedded bytes with an inline BEAM-magic check rather than
+  pulling in a parser.
 - The xtask `gen-fixtures` consumer (in `crates/xtask/`) uses
   `std::process::Command` to drive `mise exec`; no additional
   crate-level dependencies are introduced here.
@@ -234,26 +284,11 @@ compiled output.
   add `try_fixture_bytes` alongside without changing the panicking
   default.
 - **Idempotence tolerance for `.provenance.toml`.** The `generated_at`
-  date field will differ if `gen-fixtures` is run on two different
-  days. This is acceptable: the idempotence guarantee is on the
-  `.beam` bytes, not the provenance file. Document this distinction
-  in the xtask subcommand output.
-- **Binary size at compile time.** Five small `.beam` files embedded
-  via `include_bytes!` are negligible. If the fixture set grows to
-  hundreds of files, the embedded approach becomes a compile-time
-  cost. Track total embedded size; switch to filesystem loading if it
-  crosses ~5 MB.
-
-### v0.3 post-mortem follow-ups (v0.4 pickup)
-
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
-
-- **`.provenance.toml` lacks source-file hashes** (post-mortem T).
-  Only stores OTP version + generation timestamp. If a `.erl` is
-  edited but `gen-fixtures` not re-run, the committed `.beam` is
-  silently stale -- the workspace builds + tests pass but exercise
-  outdated bytecode. Fix: extend `gen-fixtures` xtask to compute
-  `sha256` of every `.erl` and write `[fixtures.<name>] source_hash
-  = "<sha>"` next to the `.beam`. Add a `check-fixture-freshness`
-  xtask that re-hashes sources and compares; wire into preflight.
+  field differs if provenance is regenerated on two different days.
+  This is acceptable: the idempotence guarantee is on the `.beam`
+  bytes and the `[sources]` hashes, not the timestamp.
+- **Binary size at compile time.** The corpus is now well into the
+  hundreds of `include_bytes!`-embedded `.beam` files. This has not
+  yet been a measurable compile-time problem, but the original
+  ~5 MB switch-to-filesystem-loading trigger still stands: track
+  total embedded size and revisit if it crosses that bound.
