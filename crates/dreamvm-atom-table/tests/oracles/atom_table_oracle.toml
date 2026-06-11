@@ -29,7 +29,12 @@
 [provenance]
 otp_version    = "29.0.1"
 generated_at   = "2026-06-06T00:00:00Z"
-xtask_command  = "erl -noshell -eval '...' (see file header)"
+# No `gen-atom-table-oracle` xtask subcommand exists yet (cross-crate xtask
+# item; see the crate scope doc Open questions). The `ord0` values are
+# hand-captured against the pinned OTP using the `Ord0` snippet in the header
+# above -- the same convention as the `gen-bif-oracle` probe. To refresh after
+# an OTP bump, re-run that snippet against the newly pinned OTP and diff.
+xtask_command  = "hand-captured via the Ord0 erl snippet in the file header"
 
 # ---------------------------------------------------------------------------
 # Section 1: basic insert-order sequence [foo, bar, baz, foo, baz, quux]

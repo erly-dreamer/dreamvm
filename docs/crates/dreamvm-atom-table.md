@@ -1,8 +1,9 @@
 # dreamvm-atom-table
 
 Status: ready
-Milestone: v0.1; post-v0.4 audit (>255-byte NameTooLong guard was a panic, ord0
-  collation formula corrected, ADR-0004 AtomId->Atom doc fix)
+Milestone: v0.1; post-v0.4 audit (>255-char NameTooLong guard was a panic, ord0
+  collation formula corrected, ADR-0004 AtomId->Atom doc fix); round-2 audit
+  (scope doc realigned to shipped API; NameTooLong reports codepoints, not bytes)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -21,46 +22,81 @@ in-VM shape; the split resolves the circular dep that would arise if
 
 ## Scope
 
-- **`pub struct AtomTable`** -- the top-level table. Internally:
-  - `by_name: ShardedHashMap<AtomName, AtomIndex>` -- name-to-index
-    lookup. Per-shard rwlocks (64-256 shards; configurable). Write
-    path acquires the relevant shard lock; read path acquires the same
-    shard lock for reads (lock-free path deferred to v0.2 per the
-    progression below).
-  - `by_index: SegmentedArray<AtomEntry>` -- index-to-entry lookup.
-    Mirrors BEAM's segmented pointer array (`seg_table`); segments
-    are 1024 entries.
-  - `free_indices: ConcurrentQueue<AtomIndex>` -- recycled indices
-    available to the allocator.
-  - `next_index: AtomicU32`, `total_atoms: AtomicU32`, `cap: u32`.
-- **`pub struct AtomEntry`** -- per-atom data:
+- **`pub struct AtomTable`** -- the top-level table. All internals are
+  private; the public surface is the methods below. Internally:
+  - `shards: Box<[Shard]>` -- a fixed `SHARD_COUNT = 16` shards. Shard
+    selection is `hash(name) & 0xF`. Each shard holds its state behind
+    a single `RwLock<ShardState>`; the read path takes the shard read
+    lock, the write path takes the shard write lock (a true lock-free
+    read path is deferred to v0.2 per the progression below).
+  - `cap: u32` -- maximum distinct atoms across all shards.
+  - `total_count: AtomicU32` -- live atom count across all shards
+    (maintained atomically; a conservative lower bound under
+    concurrent write pressure).
+- **`ShardState`** (private) -- per-shard mutable state behind the
+  `RwLock`:
+  - `by_name: HashMap<Arc<str>, u32>` -- name to *shard-local* index
+    (not the global packed index). The key is the same `Arc<str>` as
+    the entry's `name`, so interning a new atom allocates the string
+    once.
+  - `entries: Vec<AtomEntry>` -- shard-local-index to entry. Grows as
+    atoms are allocated.
+  - `freelist: Vec<u32>` -- recycled shard-local indices available to
+    the allocator.
+- **`AtomEntry`** (private) -- per-atom data. Not part of the public
+  surface; exposed only through the lookup methods:
   - `name: Arc<str>` -- canonical UTF-8 name stored as an `Arc<str>`
     so `by_index` returns a cheap clone (one atomic refcount bump,
     no heap allocation) rather than allocating a new `String` per
     lookup.
-  - `ord0: u32` -- first 3-4 bytes packed for fast lexicographic
-    comparison (preserves BEAM's ord0-then-memcmp ordering). Assigned
-    in intern-time order at v0.1; v0.2+ may reorder for full
-    lexicographic sort.
-  - `generation: u16` -- incremented on recycle; ABA detection.
+  - `ord0: u32` -- first up-to-4 bytes packed with OTP's staggered-
+    shift formula for fast lexicographic comparison (preserves BEAM's
+    ord0-then-memcmp ordering).
+  - `generation: u16` -- bumped on free; ABA detection.
   - `gc_mark: AtomicU8` -- set by the root walker; cleared at GC
     cycle start. Placeholder at v0.1 (always 0); wired at v0.2+.
+- **`pub fn new(cap: u32) -> Self`** / **`impl Default`** -- construct
+  a table with the given cap (max atom count). `Default` uses the
+  OTP-default cap (1,048,576). `cap` must be positive and at most
+  `16_777_215` (the 24-bit index ceiling); debug builds assert,
+  release builds clamp defensively. There is no `TenantId` constructor
+  argument: the tenant hook is a per-call parameter on
+  `intern_in_tenant`, not a table-construction argument.
 - **`pub fn intern(name: &str) -> Result<AtomIndex, AtomTableError>`**
-  -- the public intern path. Hash name; check `by_name`; if found,
-  return existing `AtomIndex`. If not found: pop from `free_indices`
-  (recycled slot) or allocate next sequential index; insert into
-  `by_name` + `by_index`; enforce cap; return new `AtomIndex`. Cap
-  exceeded surfaces as `AtomTableError::CapExceeded`.
+  -- the public intern path; equivalent to `intern_in_tenant(name,
+  TenantId(0))`. Hash name; check the shard's `by_name`; if found,
+  return the existing `AtomIndex`. If not found: enforce the cap with
+  an atomic compare-exchange, pop a recycled shard-local index from
+  the freelist (or allocate a fresh one), insert into `by_name` +
+  `entries`, and return the new `AtomIndex`. Cap exceeded surfaces as
+  `AtomTableError::CapExceeded`; a name over the 255-character limit
+  surfaces as `AtomTableError::NameTooLong`.
+- **`pub fn intern_in_tenant(name: &str, tenant: TenantId) -> Result<
+  AtomIndex, AtomTableError>`** -- the per-tenant intern path that
+  `intern` delegates to. `tenant` must be `TenantId(0)` (per-tenant
+  dispatch is OUT of scope for DREAM; the parameter reserves the API
+  surface). The tenant value is not stored on the entry.
 - **`pub fn by_index(idx: AtomIndex) -> Option<Arc<str>>`** -- index-
   to-name lookup. Returns a cloned `Arc<str>` (one atomic refcount
   bump; no heap allocation). Validates generation match before
   returning; returns `None` on generation mismatch (stale reference
   after GC recycle).
+- **`pub fn by_raw_index(raw: u32) -> Option<Arc<str>>`** -- name
+  lookup for a raw global index *without* a generation check, used by
+  `erlang:list_to_ref/1` / `list_to_port/1` when parsing the numeric
+  channel-number slot in `"#Ref<N.X.Y.Z>"` format (the caller obtained
+  `N` from a string, not a live in-VM reference, so no ABA guard
+  applies). Returns `None` for an out-of-range or empty slot. (See the
+  cross-crate note in *Open questions* on channel-number density vs
+  OTP's dense `atom_val`.)
 - **`pub fn ord0(idx: AtomIndex) -> Option<u32>`** -- returns the
   `ord0` field for a live `AtomIndex`. Returns `None` on generation
   mismatch or out-of-range index (same gate as `by_index`).
 - **`pub fn by_name(name: &str) -> Option<AtomIndex>`** -- name-to-
   index lookup. Returns `None` if atom is not interned.
+- **`pub fn len(&self) -> u32`** / **`pub fn is_empty(&self) -> bool`**
+  -- current live atom count across all shards (the atomic
+  `total_count`; a conservative lower bound under concurrent writes).
 - **Index-recycling allocator with 16-bit generation counter** -- on
   GC recycle the freed `AtomEntry`'s `generation` is incremented;
   the new `AtomIndex` carries the incremented generation. A stale
@@ -69,20 +105,32 @@ in-VM shape; the split resolves the circular dep that would arise if
   65536 recycle cycles before wraparound -- sufficient for years of
   continuous operation; the invariant is a real safety guarantee, not
   a heuristic.
-- **Atom GC root walker** -- `pub fn walk_roots(&self, mark: impl
-  FnMut(AtomIndex))`. Called by the GC subsystem to mark live atoms
-  before sweep. At v0.1 the API is defined and compiles; it is not
-  invoked because v0.1 has no GC pressure (no `dreamvm-gc` crate
-  yet). The walker itself traverses `by_index`, calls `mark` for
-  entries with a live `gc_mark`.
+- **Atom GC root walker** -- `pub fn walk_roots<F: FnMut(AtomIndex)>(
+  &self, f: F)`. Intended for the GC subsystem to mark live atoms
+  before sweep. At v0.1 the API is defined and compiles but is a
+  no-op: it does not traverse the entries and ignores the callback,
+  because v0.1 has no GC pressure (no `dreamvm-gc` crate yet). The
+  live-atom traversal -- walk `entries`, invoke `f` for live entries --
+  is wired at v0.2+ when the GC caller exists.
 - **Atom-creation rate limiter** -- `cap: u32` enforced at intern
   time. Default cap: 1 048 576 (matching OTP's `+t` atom table limit).
   Configurable up to 16 777 215 (the 24-bit index ceiling; callers
   MUST pass cap <= 2^24-1; release builds silently clamp as a
   defensive measure, debug builds assert). When cap is exceeded:
   returns `AtomTableError::CapExceeded` (structured error); does not
-  panic; does not crash the VM. When an atom name exceeds 255 bytes
-  (the OTP per-atom invariant): returns `AtomTableError::NameTooLong`
+  panic. This is a *deliberate additive divergence* from OTP: OTP's
+  `index_put_entry` calls `erts_exit(ERTS_DUMP_EXIT, ...)` and aborts
+  the whole emulator when the atom table is full
+  (`erts/emulator/beam/index.c:75-90`). DREAM instead follows the
+  resilience doctrine of hard caps as correctness bounds
+  (`docs/stewardship/resilience.md`): the crate returns a typed error,
+  and the BIF caller (`dreamvm-bif-erlang`) is responsible for
+  terminating the *offending process* with a `system_limit` exit
+  rather than destabilizing the VM. The crate itself never decides to
+  continue or abort -- it reports the bound and lets the caller route
+  the BEAM-level outcome. When an atom name exceeds 255 *characters*
+  (the OTP `MAX_ATOM_CHARACTERS` per-atom invariant, measured in
+  Unicode codepoints, not bytes): returns `AtomTableError::NameTooLong`
   rather than `CapExceeded` to distinguish per-atom rejection from
   table-level resource exhaustion.
 - **Latin-1 and UTF-8 hashing path** -- `intern` accepts `&str`
@@ -93,11 +141,15 @@ in-VM shape; the split resolves the circular dep that would arise if
   Cross-node atom encoding via ETF is correct because both nodes
   intern the same canonical name.
 - **`pub struct TenantId(u32)` newtype** -- per-tenant partitioning
-  hook. At v0.1 the only valid value is `TenantId(0)` (the sentinel).
-  `AtomTable::new()` accepts a `TenantId`; calls with `TenantId(0)`
-  give the single global table. Per-tenant atom partitioning is OUT of
-  scope for DREAM; the sentinel exists for future flexibility but no
-  per-tenant dispatch is planned.
+  hook. The only valid value is `TenantId(0)` (the sentinel), passed
+  as the `tenant` argument to `intern_in_tenant`; `intern` supplies it
+  implicitly. It is *not* a constructor argument -- `AtomTable::new`
+  takes only `cap`. Per-tenant atom partitioning is OUT of scope for
+  DREAM; the sentinel exists for future flexibility but no per-tenant
+  dispatch is planned, so a non-zero tenant is an internal-contract
+  violation that cannot arise from `.beam` input in single-tenant
+  DREAM (debug builds assert; release builds proceed against the
+  single global table).
 
 ## Out of scope
 
@@ -157,7 +209,8 @@ in-VM shape; the split resolves the circular dep that would arise if
 - `walk_roots` API defined and compiles; not wired to a GC caller.
 - Atom-creation cap enforced in `intern`; `CapExceeded` variant
   reachable and tested. `NameTooLong` variant surfaces for atoms
-  exceeding the 255-byte BEAM limit; reachable and tested.
+  exceeding the 255-character BEAM limit (codepoints, not bytes);
+  reachable and tested.
 - Latin-1 intern path (`intern_latin1`) implemented; canonical
   UTF-8 collapse tested against a curated OTP-derived expected (see
   Test strategy below).
@@ -211,7 +264,14 @@ also v0.2 work once the lock-free read path lands.
   collation keys for insert-order, edge cases, Unicode atoms, and the
   255-character max-length atom, plus round-trip / duplicate-of /
   max-length-guard checks and a Latin-1 / UTF-8 canonical-form companion
-  test. Per ADR 0008.
+  test. Per ADR 0008. The `ord0` values are hand-captured against the
+  pinned OTP (each carries the `Ord0` snippet in the file header), the
+  same convention as `gen-bif-oracle` -- a from-scratch regenerator
+  would have to reconstruct the formula exactly, so the committed
+  hand-captured values with their OTP citation are the proof. A
+  toolchain-probe `gen-atom-table-oracle` xtask subcommand (mirroring
+  `gen-bif-oracle`) is the missing authoritative-refresh entry point;
+  it is a cross-crate `xtask` item (see *Open questions*).
 
 ## Runtime stance
 
@@ -226,6 +286,34 @@ tier (layers 4-5).
 
 ## Open questions
 
+- **Channel-number index space vs OTP's dense `atom_val` (cross-crate).**
+  DREAM's public global index is `(shard_id << 20) | shard_local_index`,
+  so e.g. shard 1 slot 0 is `0x100000` (1 048 576). OTP's external
+  channel number for a remote node is the *dense* atom index
+  `atom_val(sysname)` (a monotonic `0..MAX_ATOM_INDEX` counter, with 0
+  reserved for the local node;
+  `erl_node_container_utils.h:101-116`), and `erts_channel_no_to_dist_entry`
+  only accepts dense live atom indices (`cno >= atom_table_size()` /
+  `atom_tab(cno) == NULL` reject;
+  `erl_node_tables.c:316-334`). `dreamvm-bif-erlang`'s ref/pid/port
+  formatting (`process.rs::ref_node_slot`) uses `idx.index()` as the
+  channel number and resolves the inverse via `by_raw_index`, so
+  `ref_to_list/1` / `pid_to_list/1` / `port_to_list/1` can emit a
+  channel number OTP would never print for the same remote node, and
+  `list_to_ref/1` / `list_to_port/1` parse DREAM's number space back.
+  This is a real BEAM-observable divergence in ref/pid/port textual
+  round-tripping. The fix spans this crate's index layout (a dense
+  monotonic global counter instead of shard-packing), `dreamvm-term`'s
+  `AtomIndex::pack` / decode, and `dreamvm-bif-erlang`'s channel-number
+  plumbing -- an architectural change beyond this crate's scope.
+  Surfaced for the PM as a cross-crate item; not fixed here.
+- **`gen-atom-table-oracle` xtask probe (cross-crate).** ADR 0008
+  §48-53 names a dedicated `cargo xtask gen-<crate>-oracle` as the
+  single authoritative refresh path for a committed oracle. The
+  atom-table oracle has none; the precedent (`gen-bif-oracle`) is a
+  toolchain probe, not a regenerator, that re-checks the pinned OTP is
+  present and answering. Adding the equivalent `gen-atom-table-oracle`
+  probe touches `crates/xtask/` -- a cross-crate item for the PM.
 - **Shard count default.** 64 vs 256 shards -- needs a benchmark
   under concurrent write workloads to settle. Deferred to v0.2 when
   the lock-free read path lands and contention matters.

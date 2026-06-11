@@ -70,8 +70,16 @@ pub struct TenantId(pub u32);
 pub enum AtomTableError {
     /// The table is at its cap; the new atom cannot be created.
     ///
-    /// Matches OTP's behaviour when the `+t` limit is exceeded: the
-    /// operation returns an error; the VM continues running.
+    /// This is a deliberate additive divergence from OTP. OTP's
+    /// `index_put_entry` calls `erts_exit(ERTS_DUMP_EXIT, ...)` and aborts
+    /// the whole emulator when the atom table is full
+    /// (`erts/emulator/beam/index.c:75-90`). DREAM instead follows the
+    /// resilience doctrine of hard caps as correctness bounds
+    /// (`docs/stewardship/resilience.md`): this crate returns a typed error
+    /// and never aborts the VM. The BIF caller (`dreamvm-bif-erlang`) is
+    /// responsible for surfacing this to the BEAM level as a `system_limit`
+    /// exit on the *offending process*, terminating the offending unit
+    /// cleanly rather than destabilizing the VM.
     CapExceeded {
         /// The configured cap that was reached.
         cap: u32,
