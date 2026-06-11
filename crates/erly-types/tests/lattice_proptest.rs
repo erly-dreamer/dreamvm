@@ -9,7 +9,8 @@
 //! `inf` commutativity, associativity, and idempotence; identity /
 //! annihilation laws; double-negation involution; `a <: b iff
 //! is_empty(a & ~b)`; `is_empty(t) iff is_subtype(t, none())`; union /
-//! intersection absorption.
+//! intersection absorption (same-operation and cross-operation); De
+//! Morgan over both union and intersection.
 //!
 //! Limits (deliberate, for a seconds-not-minutes harness): no Param /
 //! UserType / Opaque generation (those need a populated body table,
@@ -468,6 +469,63 @@ proptest! {
         let ab = ops::inf(&ctx, a, b);
         let abb = ops::inf(&ctx, a, ab);
         prop_assert_eq!(ab, abb);
+    }
+
+    /// Cross-operation absorption (meet over join): `inf(a, sup(a, b)) == a`.
+    /// One of the two lattice absorption identities; the same-operation
+    /// `union_absorbs_duplicate_member` above does not cover it. Checked by
+    /// mutual subtyping rather than index equality: the canonical handle for
+    /// `a & (a | b)` can differ from `a`'s while denoting the same value-set.
+    #[test]
+    fn meet_absorbs_join(a_shape in arb_shape(), b_shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let lhs = ops::inf(&ctx, a, ops::sup(&ctx, a, b));
+        prop_assert!(ops::is_subtype(&ctx, lhs, a), "a & (a | b) <: a");
+        prop_assert!(ops::is_subtype(&ctx, a, lhs), "a <: a & (a | b)");
+    }
+
+    /// Cross-operation absorption (join over meet): `sup(a, inf(a, b)) == a`.
+    /// The dual of `meet_absorbs_join`. Checked by mutual subtyping for the
+    /// same canonical-handle reason.
+    #[test]
+    fn join_absorbs_meet(a_shape in arb_shape(), b_shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let lhs = ops::sup(&ctx, a, ops::inf(&ctx, a, b));
+        prop_assert!(ops::is_subtype(&ctx, lhs, a), "a | (a & b) <: a");
+        prop_assert!(ops::is_subtype(&ctx, a, lhs), "a <: a | (a & b)");
+    }
+
+    /// De Morgan over intersection: `~(a & b) == ~a | ~b`. The proptest
+    /// counterpart to the concrete `de_morgan_negation_of_intersection` in
+    /// algebra.rs. Checked by mutual subtyping: the negation of a meet and
+    /// the join of negations reach distinct-but-equivalent canonical handles.
+    #[test]
+    fn de_morgan_intersection(a_shape in arb_shape(), b_shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let lhs = ops::negate(&ctx, ops::inf(&ctx, a, b));
+        let rhs = ops::sup(&ctx, ops::negate(&ctx, a), ops::negate(&ctx, b));
+        prop_assert!(ops::is_subtype(&ctx, lhs, rhs), "~(a & b) <: ~a | ~b");
+        prop_assert!(ops::is_subtype(&ctx, rhs, lhs), "~a | ~b <: ~(a & b)");
+    }
+
+    /// De Morgan over union: `~(a | b) == ~a & ~b`. The dual of
+    /// `de_morgan_intersection`; counterpart to the concrete
+    /// `de_morgan_negation_of_union` in algebra.rs.
+    #[test]
+    fn de_morgan_union(a_shape in arb_shape(), b_shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let lhs = ops::negate(&ctx, ops::sup(&ctx, a, b));
+        let rhs = ops::inf(&ctx, ops::negate(&ctx, a), ops::negate(&ctx, b));
+        prop_assert!(ops::is_subtype(&ctx, lhs, rhs), "~(a | b) <: ~a & ~b");
+        prop_assert!(ops::is_subtype(&ctx, rhs, lhs), "~a & ~b <: ~(a | b)");
     }
 
     /// `sup` is associative: `(a | b) | c` has the same value-set as
