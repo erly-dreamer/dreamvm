@@ -23,5 +23,4 @@ erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }

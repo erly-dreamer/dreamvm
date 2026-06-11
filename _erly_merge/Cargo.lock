@@ -2491,7 +2491,6 @@ dependencies = [
 name = "erly-trace-blocking"
 version = "0.0.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
