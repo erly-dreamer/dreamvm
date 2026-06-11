@@ -251,23 +251,17 @@ impl DistTlsConfig {
     /// rustls config: always present this node's cert, and (in `MutualAuth`)
     /// require + verify the initiator's client cert against the CA.
     ///
-    /// The [`ClientSidePinVerifier`] is always injected when `MutualAuth`; it
-    /// passes through (peer_node is `None` at TLS time) but is the hook point
-    /// for post-handshake pin checks. When `node_name_pin` is `false`, a
-    /// `tracing::warn!` is emitted.
+    /// The [`ClientSidePinVerifier`] is always injected when `MutualAuth`, but
+    /// it is a no-op at the CN/SAN layer regardless of `node_name_pin`: the
+    /// peer node name is `None` at TLS time, so the acceptor cannot pin to a
+    /// specific node. This matches OTP's acceptor default (empty allowed-host
+    /// list = accept any CA-valid client cert; `inet_tls_dist.erl:486-488`).
+    /// The CA gate (mutual-auth cert verification) is the active control on
+    /// this side. `node_name_pin` governs only the initiator-side pin.
     pub(crate) fn build_server(&self) -> Result<TlsServerConfig, DistError> {
         use crate::cn_san_verifier::ClientSidePinVerifier;
 
         ensure_crypto_provider();
-
-        if !self.node_name_pin {
-            tracing::warn!(
-                "TLS dist: node_name_pin = false -- CN/SAN-to-node-name check is DISABLED \
-                 on the acceptor side. Any node with a CA-issued cert can impersonate any \
-                 cluster member. OTP ref: inet_tls_dist.erl verify_client/3. \
-                 Enable pin for production safety."
-            );
-        }
 
         let mode = match self.mode {
             PeerVerifyMode::ServerAuth => TlsServerMode::ServerAuth,

@@ -17,8 +17,23 @@
 //! `verify_server/3`): OTP's TLS distribution supports a custom `verify_fun`
 //! in `ssl_dist_opts`. The verify_fun receives the peer cert after chain
 //! validation passes and can apply additional constraints -- CN/host matching
-//! is the canonical use. DREAM makes this mandatory by default (configurable
-//! via `[tls] node_name_pin = false` in `dream.toml` for legacy deployments).
+//! is the canonical use. Note the asymmetry OTP itself has: the *initiator*
+//! (`verify_server`) knows the node it dialed and pins the server cert to it;
+//! the *acceptor* (`verify_client`) does not know the connecting peer's node
+//! identity at TLS time, so it checks the cert against a configured allowed-host
+//! list and, when that list is empty, allows any CA-valid client cert
+//! (`inet_tls_dist.erl:486-488`, the `{[],_}` "Allow all hosts" clause).
+//!
+//! DREAM mirrors this asymmetry. The initiator-side pin (`node_name_pin`,
+//! default `true`, configurable via `[tls] node_name_pin = false`) is enforced
+//! during the TLS handshake by [`ServerSidePinVerifier`]. The acceptor side has
+//! no per-node pin: like OTP's empty-allowed-list default, a CA-valid client
+//! cert is accepted regardless of node name (the CA gate is the active control).
+//! [`ClientSidePinVerifier`] is the structural hook for this side but is a
+//! no-op at the CN/SAN layer because the peer node name is unavailable at TLS
+//! time. A per-node acceptor pin would require resolving the peer's claimed
+//! node name post-handshake and re-checking the cert -- an extension OTP does
+//! not perform; not implemented.
 //!
 //! # How pinning works
 //!
@@ -66,13 +81,12 @@ use x509_parser::prelude::*;
 /// Because the node name is not available at TLS time (it arrives in the
 /// dist `send_name` frame post-handshake), `peer_node` is always `None`
 /// here. The verifier delegates to the CA chain (already run by rustls)
-/// and is a no-op at the CN/SAN layer. The real pinning on the acceptor
-/// side requires a post-handshake check (wired at the dist-handshake
-/// layer, not the TLS layer) -- this struct is the hook point, present
-/// so the code path is exercised and can be extended without restructuring.
-///
-/// When `peer_node` becomes available (post-dist-handshake), callers should
-/// call [`verify_node_name_pin`] directly.
+/// and is a no-op at the CN/SAN layer -- matching OTP's acceptor default
+/// (empty allowed-host list = accept any CA-valid cert). There is **no**
+/// post-handshake acceptor pin wired today; this struct is the hook point,
+/// present so the code path is exercised and a future per-node acceptor
+/// check could call [`verify_node_name_pin`] once the peer node name is
+/// known (an extension beyond OTP's acceptor behaviour).
 #[derive(Debug)]
 pub(crate) struct ClientSidePinVerifier {
     /// When `true`, a warn is emitted if `peer_node` is `None` (indicating

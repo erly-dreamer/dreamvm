@@ -171,9 +171,17 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   `DIST_FRAG_CONT='F'`); `erts/emulator/beam/dist.h`
   (`DFLAG_FRAGMENTS=0x800000`, `ERTS_DIST_FRAGMENT_SIZE=64*1024`).
 
-- **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY` (opcodes 29-32).** Deferred: requires
-  the remote-spawn substrate (`erpc:call`, `peer:start` test harness). No local
-  consumer on the acceptance path. v0.6-IN.
+- **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY` (opcodes 29-32). DONE.** Both
+  directions are implemented: `collect_dist_events` maps `DistMessage::SpawnRequest`
+  / `SpawnReply` to `DistEvent::SpawnRequest` / `SpawnReply`; `apply_events_to_table`
+  spawns the local process (optionally linked), records the MFA spawn intent, and
+  parks a `DOP_SPAWN_REPLY` in `ApplyOutcome::replies`; `DistClient::send_spawn_request`
+  emits outbound `DOP_SPAWN_REQUEST` frames. The loopback acceptor test
+  (`tests/loopback_acceptor.rs`) exercises the request/reply round-trip.
+  Option coverage is currently narrow: only the `link` option is honoured on
+  receive; `monitor`, group-leader threading, arity validation, and outbound
+  spawn options are not yet wired (the spawn-option substrate lives in the
+  process model; tracked for the full `spawn_request/5` + `erpc` surface).
 
 - **`DOP_ALIAS_SEND` (opcodes 33-34). DONE.** Wire-level alias delivery is
   implemented: `collect_dist_events` converts `DistMessage::AliasSend` to
@@ -184,9 +192,21 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   registry itself (`erlang:alias/1`, `monitor/3` alias option) lives in the
   process-model; this crate consumes it read-only via the table lookup.
 
-- **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37).** Deferred: new unified signal
-  opcode not advertised in DREAM's `DFLAG` set; OTP falls back to the individual
-  signal opcodes. v0.6-IN for full OTP-29 compat.
+- **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37). DONE (partial).** DREAM
+  advertises `DFLAG_ALTACT_SIG` in `default_dflags()` (asserted by the
+  handshake-flag unit tests), and the router decomposes op 37 into the existing
+  `DistEvent` paths: message signals to a pid / name / alias map to `Send` /
+  `RegSend` / `AliasSend`, and exit signals to a pid map to `Exit` (EXIT2
+  semantics). `collect_dist_events` + `apply_events_to_table` and the legacy
+  `route_message` path both handle these. Known gaps: name-targeted and
+  alias-targeted *exit* signals over op 37 are not yet delivered on the
+  inbox-driven (live node) path -- there is no `DistEvent` variant for a
+  name/alias-resolved exit, so `collect_dist_events` returns `false` and the
+  scheduler drain drops them (the legacy `route_message` path resolves
+  name-targeted exits but also drops alias-targeted exits). OTP resolves both
+  and dispatches the exit (`dist.c:2649-2683`). Tracked as a cross-crate
+  follow-up (new `DistEvent::RegExit` / `AliasExit` variants in
+  `dreamvm-resources` + scheduler drain arms).
 
 - **Auto-reconnect after `net_tick_timeout`. DONE.** `DreamNode::nodedown_fanout`
   records dropped nodes in `DreamNode::dropped_peers`. The daemon's periodic

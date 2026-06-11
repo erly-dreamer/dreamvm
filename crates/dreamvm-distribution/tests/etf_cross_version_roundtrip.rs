@@ -2,9 +2,10 @@
 //!
 //! Rationale
 //! ---------
-//! erly upstream is built against OTP 29.0.1; DREAM is pinned to OTP 28.3.
-//! A value that erly-etf encodes with the wrong tag byte for the OTP-28
-//! decoder would silently misdecode in a mixed-version cluster.  This test
+//! DREAM and its erly upstream are both pinned to OTP 29.0.1 (`mise.toml`).
+//! A value that erly-etf encodes with the wrong tag byte would silently
+//! misdecode for any peer -- and in a mixed-version cluster, a tag an older
+//! decoder (e.g. OTP 28) does not recognise corrupts the message.  This test
 //! covers every boundary the G.4 investigation flagged:
 //!
 //!   - SMALL_INTEGER_EXT(97) vs INTEGER_EXT(98) -- integer tag selection

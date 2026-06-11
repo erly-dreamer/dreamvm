@@ -58,7 +58,7 @@ use crate::transport::DistTransport;
 /// `DFLAG_DIST_MANDATORY_26`.  An OTP 26+ peer rejects any initiator whose
 /// advertised flags lack a mandatory bit (`dist.c:5175`:
 /// `if (~flags & DFLAG_DIST_MANDATORY) ... goto badarg`), replying
-/// `not_allowed`.  The pinned reference node is OTP 28.3, so `DFLAG_V4_NC`
+/// `not_allowed`.  The pinned reference node is OTP 29.0.1, so `DFLAG_V4_NC`
 /// is required for any handshake in the development environment.
 ///
 /// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
@@ -1626,7 +1626,7 @@ mod tests {
         let flags = default_dflags(false);
         assert!(
             flags.contains(DFlag::V4Nc),
-            "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 28.3 node \
+            "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 29.0.1 node \
              rejects an initiator that omits it"
         );
         assert!(
