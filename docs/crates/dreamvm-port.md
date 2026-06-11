@@ -29,16 +29,17 @@ process's mailbox.
 - `ops`: BIF bodies (`open_port`, `port_command`, `port_close`, `port_info_1`,
   `port_info_2`) plus message-shape builders.
 - `dispatch`: BIF registry + `BifTable` (mirrors `dreamvm-persistent-term`
-  shape). Port BIFs are registered but dispatched out-of-band at v0.3 (see
-  deferral note below).
+  shape). The registry remains for introspection, but the port BIFs are
+  dispatched through `try_intercept_port` in the interpreter dispatch loop
+  (see "Implemented" below); the registry stubs are bypassed.
 
 ### Owner-exit handling
 
-`PortTable::close_ports_for_owner(owner_id)` is the owner-EOL integration point.
-The API is present and callable; no production caller exists at v0.3.
-Scheduler wiring lands at G1 (OTP behaviour acceptance) when
-`application:boot/1` surfaces a real lifecycle test. Owner ID is a `u64`
-(the numeric field from `erly_symbols::Pid`).
+`PortTable::close_ports_for_owner(owner)` is the owner-EOL integration point.
+The scheduler calls it when a process exits, closing every port the process
+owned and delivering `{Port, closed}` to the (now-dead) owner per OTP.
+The owner is stored as a full `erly_symbols::Pid` so matching is by identity
+equality rather than a raw numeric `u64`.
 
 ### Async integration
 
@@ -48,19 +49,13 @@ channel each slot via `PortTable::drain_port_messages` and converts each message
 to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
 `{Port, {exit_status, N}}` / `{Port, closed}`), delivering it to the owner.
 
-> Wiring note (A7): `drain_port_messages` existed since v0.3 but was never
-> actually called in `Scheduler::run_one` -- so port stdout never reached a
-> mailbox. A7 wired the call (alongside the new socket active-mode delivery),
-> closing the *delivery-wiring* gap. The separate *idle-poll* gap is NOT
-> closed: `run_one` only drains while the scheduler is already slotting, and
-> the park loop wakes on timer deadlines only (A4), not on async-IO arrival.
-> A fully-idle node (no pending timers) will not loop back to drain a
-> late-arriving port/socket message until something else schedules it. In
-> practice a live node always has pending timers (net_ticktime, gen_server
-> timeouts, heartbeats) keeping the scheduler slotting, so delivery works --
-> but incidentally, not by design. Closing the idle-poll gap (park wakes on
-> async-IO arrival) is tracked as a follow-up (A8). Delivery wiring is covered
-> by `port_stdout_delivered_to_owner_mailbox` in
+> Wiring note: the scheduler calls `drain_port_messages` each slot, and the
+> *idle-poll* gap is closed. `PortTable` exposes a shared `tokio::sync::Notify`
+> (`data_notify`) that each reader task fires on every channel send; the
+> scheduler's park paths (`park_until_next_timer`, `park_for_io`) `select!` on
+> it, so a fully-idle node wakes immediately on late-arriving port data rather
+> than waiting for the next timer deadline. Delivery is covered by
+> `port_stdout_delivered_to_owner_mailbox` in
 > `dreamvm-sched/tests/async_io_delivery.rs`.
 
 Stdin writes: async via `trap_io` / `BifReturn::Trap(future)` (v0.6-IN block_on
@@ -81,9 +76,13 @@ command.
 - `port_close/1`: close the port; delivers `{Port, closed}` to owner.
 - `port_connect/2`: transfer port ownership to a new Pid. Registered in BIF
   registry; delivery of `{Port, connected}` to old owner is caller-driven.
-- `port_info/1`: returns `[{connected,Pid},{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
+- `port_info/1`: returns
+  `[{name,Charlist},{links,[]},{id,N},{connected,Pid},{input,0},{output,0},{os_pid,N}]`.
+  `name` is a charlist (OTP `buf_to_intlist`), not a binary.
 - `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
-  `id`, `name`, `os_pid`, `links`.
+  `id`, `name` (charlist), `os_pid`, `links`, plus the `input`/`output`/`memory`/
+  `queue_size`/`monitors`/`monitored_by`/`registered_name`/`parallelism`/
+  `locking` keys (some stubbed -- see BEAM-compat deviations).
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
 - `PortTable::close_ports_for_owner`: owner-EOL hook (wired in scheduler).
@@ -105,22 +104,6 @@ command.
   unicode codepoints). OTP's `os:find_executable/1` returns charlists, so
   this is load-bearing for peer and any OTP code that builds exec paths.
 
-## Scope (legacy section, preserved for reference)
-
-- `open_port/2` for `{spawn, Cmd}` and `{spawn_executable, Path}` port types.
-- Port option parsing: `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`,
-  `exit_status`, `{packet, N}`. Unknown options raise `badarg` per OTP.
-- `port_command/2`: write binary/iolist to stdin.
-- `port_close/1`: close the port; delivers `{Port, closed}` to owner.
-- `port_connect/2`: transfer port ownership.
-- `port_info/1`: returns `[{connected,Pid},{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
-- `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
-  `id`, `name`, `os_pid`, `links`.
-- Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
-  `{Port, {exit_status, N}}`.
-- `PortTable::close_ports_for_owner`: owner-EOL hook.
-- Differential oracle: 8 entries verifying message shapes against OTP 29.0.1.
-
 ## Out of scope
 
 ### Out of domain
@@ -132,16 +115,6 @@ command.
 
 ### Deferred (with engineering reason)
 
-- **`#[bif]` dispatch integration -- DONE (v0.6 peer chunk).** Port BIFs are
-  now dispatched through `try_intercept_port` in the interp dispatch loop;
-  the `ProcessBifCtx::port_table` field carries `&mut PortTable` from the
-  scheduler into each slot. The BIF registry (`dispatch.rs`) remains for
-  introspection but the stubs are bypassed by the intercept. The `#[bif]`
-  macro extension (`wants_context = true`) is still not implemented, but it
-  is no longer needed for port BIF dispatch since the intercept path covers
-  the full surface.
-- **`{packet, N}` framing.** Deferred to v0.4. Engineering reason: not required
-  by any v0.3 consumer.
 - **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.
 - **Port descriptors / port_set_data / port_get_data.** Niche; no v0.3 consumer.
 - **Criterion benchmark for pipe throughput.** Deferred to C4 (v0.3 benchmark
@@ -176,10 +149,11 @@ command.
 
 ## Test strategy
 
-- **45 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
-  and `cat`, write/read, close, connect, info query (including `connected` key),
-  message shape, iodata flattening, owner-exit cleanup, spawn shell-mode,
-  packet mode framing, `{args, [...]}` badarg for spawn mode.
+- **61 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
+  and `cat`, write/read, close, connect, info query (including `connected` key
+  and `name`-as-charlist), message shape, iodata flattening, owner-exit cleanup,
+  spawn shell-mode, packet mode framing, `stderr_to_stdout` merge, `{args, [...]}`
+  badarg for spawn mode.
 - **3 integration / oracle tests** (tests/oracle.rs): oracle shape tests +
   `integration_cat_echo` (spawn /bin/cat, write "line\n", read back via
   `drain_port_messages`).
@@ -192,41 +166,28 @@ command.
 Async (tokio). Layer-7 crate. Tokio runtime handle injected at call site (not
 pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
 
-## Dependencies (v0.3)
+## Dependencies
 
 - `dreamvm-term` (path dep) -- `Term`, `Port` wrapper type.
+- `dreamvm-bif-inet` (path dep) -- `trap_io`: `Port::write` routes the async
+  stdin write through it so the caller parks until the write completes.
 - `dreamvm-mailbox` (path dep) -- declared for completeness; message delivery
-  is caller-driven at v0.3 (scheduler deposits via `drain_port_messages`).
+  is caller-driven (scheduler deposits via `drain_port_messages`).
 - `dreamvm-process` (path dep) -- declared for completeness; owner-exit hook
   is via `close_ports_for_owner` (no direct process-struct mutation).
 - `dreamvm-atom-table` (path dep) -- atom interning for BIF helper functions.
-- `dreamvm-error` (path dep) -- `Exception::badarg_no_interner()`.
-- `erly-symbols` (workspace dep) -- `erly_symbols::Port` identity type.
-- `tokio = "1"` (version = "1"; NOT in workspace.deps at v0.3 -- added to
-  per-crate Cargo.toml. The erly family uses tokio "1"; keeping it consistent.)
+- `dreamvm-error` (path dep) -- `Exception::badarg_no_interner()`, `BifReturn`.
+- `erly-symbols` (workspace dep) -- `erly_symbols::Port` / `Pid` identity types.
+- `tokio = "1"` (per-crate Cargo.toml; the erly family uses tokio "1", kept
+  consistent).
+- Dev-dependencies: `dreamvm-resources`, `dreamvm-test-harness`, `serde`,
+  `toml` (oracle harness).
 
 ## Open questions
 
-- **`#[bif(wants_context = true)]` extension shape**: when the port BIFs get
-  wired through `#[bif]` at v0.4, the macro needs a way to inject `&mut PortTable`
-  and `&tokio::runtime::Handle`. The E1 `wants_process = true` extension is the
-  precedent; the port variant may need a separate context trait or a combined
-  scheduler-context argument. Decision at v0.4 B3-integration point.
-- **stderr routing**: stderr is currently `Stdio::inherit()` (surfaces to the
-  DREAM process stderr). OTP routes stderr through a separate port message type
-  (`{Port, {data, ...}}` with a stderr tag in some configurations). At v0.3
-  inherit is correct for debugging; v0.4 can add explicit stderr capture if a
-  Phoenix workload requires it.
-
-### v0.3 post-mortem follow-ups (v0.4 pickup)
-
-Items surfaced during the v0.3 buildout that don't block v0.3
-release but need v0.4 attention.
-
-- **`RwLock` contention on `PortTable`** (post-mortem F, cross-
-  ref). Single global `RwLock<HashMap<u64, Port>>` per scheduler.
-  Acceptable at v0.3 single-pool; v0.4 multi-pool may surface
-  writer-starvation if port-spawn workloads compete.
+None outstanding. Port BIF dispatch goes through `try_intercept_port`
+(the `#[bif]` macro context extension was not needed), and `stderr_to_stdout`
+now merges child stderr into the port data stream (see "Implemented").
 
 ## BEAM-compat deviations
 
@@ -247,6 +208,16 @@ the engineering reason for deferral, and the milestone target.
   `port_command(Port, {command, {connect, Pid}})` as a command-form of ownership
   transfer. The standalone `port_connect/2` BIF is implemented; the command form
   is deferred as no v0.6 consumer requires it yet.
+
+- **`port_info` `input` / `output` byte counters stubbed at 0.** OTP returns
+  `prt->bytes_in` / `prt->bytes_out` (`erts/emulator/beam/erl_bif_info.c`,
+  `am_input` / `am_output` branches). DREAM does not yet instrument per-port
+  byte counters, so `erlang:port_info(Port, input)` and `(Port, output)` always
+  return `0`. The shape (`{input, N}` / `{output, N}`) is correct; only the
+  value is a stub. Wiring real counters requires threading byte accounting
+  through the stdin-write and stdout-reader paths -- tracked in backlog. The
+  `memory`, `queue_size`, `monitors`, `monitored_by`, `parallelism`, and
+  `locking` keys are similarly stubbed with OTP-faithful shapes.
 
 ## Release-readiness checklist (ADR 0005 7-item walk)
 

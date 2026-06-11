@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-port.
 #
-# Manually curated against OTP 28.3.  Full automated differential testing is
+# Manually curated against OTP 29.0.1.  Full automated differential testing is
 # constrained for port BIFs: OS-process behaviour is environment-dependent
 # (the child's stdout, exit status, and timing are not reproducible without
 # a hermetic test environment).
@@ -13,7 +13,7 @@
 # exit-status propagation) defers to v0.4 when a hermetic test harness with
 # scripted child programs can be committed to the fixtures directory.
 #
-# HOW EACH ENTRY WAS VERIFIED (OTP 28.3, nonode@nohost):
+# HOW EACH ENTRY WAS VERIFIED (OTP 29.0.1, nonode@nohost):
 #
 #   open_port message shape:
 #     1> P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
@@ -45,7 +45,7 @@ xtask_command = "manual -- see header"
 # ---------------------------------------------------------------------------
 # Port data message shape
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
 #   receive {P, {data, _}} -> data_shape_ok end.  %% -> data_shape_ok
 #
@@ -74,7 +74,7 @@ expected_value = "data"
 # ---------------------------------------------------------------------------
 # Port closed message shape
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   P = open_port({spawn_executable, "/bin/cat"}, []).
 #   port_close(P).
 #   receive {P, closed} -> closed_shape_ok end.  %% -> closed_shape_ok
