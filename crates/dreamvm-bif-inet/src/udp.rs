@@ -391,11 +391,15 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                     };
                 }
                 "active" => {
-                    // Record the last active value; bad values are handled
-                    // gracefully (accept-and-ignore for open opts, unlike
-                    // setopts which returns {error, einval}).
-                    if let Some(mode) = parse_active_value(&elems[1]) {
-                        o.active = Some(mode);
+                    // OTP's option encoder (prim_inet:enc_opt_val) throws
+                    // einval for a type-mismatched {active, Val}; the public
+                    // gen_udp:open/2 path surfaces that as badarg. Reject the
+                    // bad value rather than silently creating a passive socket.
+                    //
+                    // OTP: erts/preloaded/src/prim_inet.erl:2401-2427.
+                    match parse_active_value(&elems[1]) {
+                        Some(mode) => o.active = Some(mode),
+                        None => return Err(badarg()),
                     }
                 }
                 _ => {} // unknown option: accept-and-ignore
@@ -406,6 +410,16 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
     Ok(())
 }
 
+/// Parse a UDP `active` option value, returning `None` for values OTP rejects
+/// with `einval` (which the public API surfaces as `badarg` on open and as
+/// `{error, einval}` on setopts).
+///
+/// OTP's `prim_inet:enc_opt_val` accepts any integer `N` in `[-32768, 32767)`
+/// (`erts/preloaded/src/prim_inet.erl:2403`); `inet_drv.c` adds `N` to the
+/// running `active_count`, so a fresh socket with `N <= 0` ends up passive.
+/// DREAM's UDP active machinery tracks an absolute count, not a running delta,
+/// so non-positive `N` maps to `Passive` (the equivalent end state for a fresh
+/// socket) and positive `N` to `Multi(N)`.
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match &val.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -414,8 +428,8 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
             "once" => Some(ActiveMode::Once),
             _ => None,
         },
-        Repr::Int(n) if (0..=32767).contains(n) => {
-            if *n == 0 {
+        Repr::Int(n) if (-32768..=32767).contains(n) => {
+            if *n <= 0 {
                 Some(ActiveMode::Passive)
             } else {
                 Some(ActiveMode::Multi(*n as u32))
@@ -1603,6 +1617,23 @@ mod tests {
         assert!(
             bif_udp_open_1_inner(int(70000)).is_err(),
             "port 70000 must badarg"
+        );
+    }
+
+    /// OTP's option encoder (`prim_inet:enc_opt_val`) throws `einval` for a
+    /// type-mismatched `{active, Val}`; the public `gen_udp:open/2` path
+    /// surfaces that as `badarg`. DREAM previously silently dropped the bad
+    /// value and created a passive socket the caller never asked for.
+    ///
+    /// OTP: erts/preloaded/src/prim_inet.erl:2401-2427.
+    #[test]
+    fn udp_open_invalid_active_value_raises_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let opts = list(vec![tuple(vec![atom_term("active"), atom_term("foo")])]);
+        assert!(
+            bif_udp_open_2_inner(int(0), opts).is_err(),
+            "{{active, foo}} must badarg, matching OTP einval -> badarg"
         );
     }
 
