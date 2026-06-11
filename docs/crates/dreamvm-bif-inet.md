@@ -157,25 +157,66 @@ OTP source: `erts/preloaded/src/prim_inet.erl` `open/6:99-123`.
 
 ## Test strategy
 
-- Integration tests: listen on a local port; connect from a thread;
-  send and receive bytes; close. Verifies the full round-trip.
-- No differential oracle at v0.4 scope (socket I/O is not
-  deterministically reproducible against OTP); oracle deferred to Z1.
+- Integration tests: bind a local port; connect / send / recv / close over a
+  real socket; verify the full round-trip. The UDP suite adds open / send /
+  recv, hostname + service-name resolution, active-mode delivery, and
+  multicast options. Argument-validation invariants (option shapes, bad
+  `{active, _}` values, port ranges) are exercised with constructed inputs.
+- **No differential oracle, and none is deferred.** Socket I/O is not
+  deterministically reproducible against a live OTP node (kernel-assigned
+  ports, non-deterministic accept/connect timing, OS resolver state), so the
+  ADR 0008 oracle discipline does not apply here. The xtask oracle tooling
+  intentionally has no `inet` generator. Behaviour that *is* fixed -- BIF
+  return shapes, posix error atoms, `hostent` field types, option validation
+  -- is pinned by the inline tests and cross-checked against OTP source
+  citations in the code (`gen_tcp.erl`, `gen_udp.erl`, `inet.erl`,
+  `prim_inet.erl`).
+
+## Performance budget
+
+- **Per-BIF call overhead**: O(1) dispatch via the hand-rolled `BifTable`
+  (mirrors the rest of the BIF surface); MFA lookup is a `HashMap` hit at VM
+  startup, then a function-pointer call per invocation.
+- **Wait-bearing BIFs trap, they do not block.** `accept`, `connect`, `recv`,
+  `send`, and the UDP send/recv + `gethostbyname` paths return
+  `BifReturn::Trap(future)`: the I/O future is driven on a tokio worker thread
+  while the scheduler parks the caller, so a parked socket op never occupies a
+  scheduler slot. Non-waiting ops (`listen`, `close`, `peername`, `sockname`,
+  `port`, bind) stay synchronous and use `std::net` types directly -- no
+  `block_on` on a scheduler thread.
+- **Reduction costs are fixed baselines, not proportional to payload size.**
+  Each BIF charges a flat cost from `dispatch.rs`; precise per-byte accounting
+  against the C `inet_drv` is a perf-bar item, not meaningful until measured
+  against a realistic-N workload.
+- **No DNS cache.** `gethostbyname` resolves fresh on every call via
+  `getaddrinfo`, matching OTP, which deliberately does not cache hostnames in
+  this path (`inet.erl:2416-2422`: caching breaks plug-and-play / DHCP
+  scenarios). A positive cache would be a BEAM-visible divergence (stale
+  answers after a resolver-state change), so DREAM does not add one.
+- **Benchmarks**: no inet-specific criterion harness yet; the residual is a
+  perf-bar item shared with the rest of the BIF surface.
 
 ## Runtime stance
 
-I/O-bearing. TCP sockets require async I/O. Per ADR 0002, the BIF
+I/O-bearing. TCP and UDP sockets require async I/O. Per ADR 0002, the BIF
 surface is sans-io (terms in, terms out) but the backing implementation
-uses `tokio::net` or an erly adapter.
+uses `tokio::net` directly.
 
 ## Dependencies
 
 - `dreamvm-term` (workspace dep). `Term`, `Repr`.
-- `dreamvm-error` (workspace dep). `Exception`.
+- `dreamvm-error` (workspace dep). `Exception`, `BifReturn`.
+- `dreamvm-bif-macro` (workspace dep). The `#[bif]` registration macro.
 - `dreamvm-bif-traits` (workspace dep). BIF surface traits.
-- `dreamvm-resources` (workspace dep). `Resource<T>`, `ResourceRef`.
+- `dreamvm-resources` (workspace dep). `Resource<T>`, `ResourceRef`,
+  `async_bif`, `socket_delivery`.
 - `erly-symbols` (workspace dep). `Atom`.
-- `tokio` (workspace dep). `TcpListener`, `TcpStream`.
+- `inventory` (workspace dep). BIF registration collection (used by `#[bif]`).
+- `tracing` (workspace dep). Trap / delivery diagnostics.
+- `tokio` (workspace dep). `TcpListener`, `TcpStream`, `UdpSocket`,
+  `lookup_host`.
+- `socket2` (workspace dep). Multicast `setsockopt` operations not exposed by
+  `std`/`tokio` (`IP_MULTICAST_IF`, membership).
 
 ## Implementation notes (A6)
 
@@ -204,13 +245,22 @@ uses `tokio::net` or an erly adapter.
   scheduling. A typed `ResourceTable` API in `dreamvm-resources` remains the
   future cleanup.
 - **BIF dispatch.** `BIF_REGISTRY: &[BifEntry]` + `BifTable` +
-  `BifResolver` trait in `dispatch.rs`. 13 shim functions, one per BIF.
+  `BifResolver` trait in `dispatch.rs`. One macro-generated shim per BIF;
+  the registry now covers the `gen_tcp:*` / `inet:*` TCP surface plus the
+  v0.6 `gen_udp:*`, `inet:gethostbyname/{1,2}`, and `prim_inet:*` stub
+  entries (~30 entries; the registry is the source of truth for the count).
 
 ## Definition of done (v0.4 A6) -- complete
 
-- `gen_tcp` + `inet` BIF list implemented (13 BIFs).
-- 9 integration tests exercising listen/accept/connect/send/recv/close,
-  peername/sockname, setopts/getopts, port query.
+- `gen_tcp` + `inet` BIF list implemented. The v0.4 surface (listen, accept,
+  connect, send, recv, close, controlling_process, setopts, getopts, peername,
+  sockname, port) shipped; v0.5/v0.6 added the trap stance, `gen_udp:*`,
+  `inet:gethostbyname/{1,2}`, multicast options, and the `prim_inet:*` stubs.
+  `dispatch.rs::BIF_REGISTRY` is the authoritative list (~30 entries).
+- Integration tests exercising listen/accept/connect/send/recv/close,
+  peername/sockname, setopts/getopts, port query, the UDP round-trip, and
+  hostname/service-name resolution. The inline suites in `tcp.rs` and `udp.rs`
+  are the authoritative count (`cargo test -p dreamvm-bif-inet`).
 - Layer 6 confirmed; check-layers green.
 - Scope doc at `Status: ready`.
 - All five preflight gates green.
