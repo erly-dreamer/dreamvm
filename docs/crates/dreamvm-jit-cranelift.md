@@ -34,18 +34,20 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
   functions rather than inlining Term operations (Term is a fat
   heap-allocated enum and cannot be passed through Cranelift registers).
 - Native code emission via `cranelift-jit`.
-- `JitCache`: two-bucket design (compiled / interpreter-only). Functions
-  with unsupported opcodes fall back permanently to the interpreter.
+- `JitCache`: two-bucket design (compiled / interpreter-only), keyed on
+  the module-qualified `{module, function, arity}` triple so the same
+  `function/arity` in two modules never collides. Functions with
+  unsupported opcodes fall back permanently to the interpreter.
 - `run_or_interpret`: unified entry point that compiles on first call and
   routes to native or interpreter thereafter.
 - `unsafe-jit` Cargo feature gate (default off) per ADR 0009; compilation
   is always safe, only execution requires the gate.
-- Integration tests: 22 tests -- 15 in `tests/compile_and_run.rs`
+- Integration tests: 24 tests -- 17 in `tests/compile_and_run.rs`
   (compilation, fallback, cache invariants, `FunctionNotFound`, the
-  Y-register deopt pre-scan, function-slice boundary, scratch-slot
-  isolation, `select_val` exact-equality) and 7 interpreter-vs-JIT
-  equivalence tests in `tests/equivalence.rs`. Plus 2 cache-key unit
-  tests in `src/compiler.rs`.
+  Y-register deopt pre-scan, function-slice boundary, module-qualified
+  cache key, scratch-slot isolation, `select_val` exact-equality) and 7
+  interpreter-vs-JIT equivalence tests in `tests/equivalence.rs`. Plus 3
+  cache-key unit tests in `src/compiler.rs`.
 - Criterion benchmark: `arith_jit` bench measuring JIT vs interpreter for
   `arith:add/2` (a genuine Tier 1 leaf function).
 

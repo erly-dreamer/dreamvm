@@ -142,27 +142,35 @@ unsafe impl Sync for CompiledFunction {}
 // JitCache
 // ---------------------------------------------------------------------------
 
-/// Cache key: canonical atom identity + arity.
+/// Cache key: module identity + function identity + arity.
+///
+/// The key is module-qualified. A function is identified inside the VM by its
+/// `{Module, Function, Arity}` triple, not by `{Function, Arity}` alone: two
+/// modules can each define `foo/1` with different bodies. Keying on only
+/// `(function, arity)` would let one module's compiled native body (or its
+/// interpreter-only mark) bleed into a different module's call with the same
+/// name and arity -- a silent wrong-answer under `unsafe-jit`, exactly the
+/// class of divergence BEAM-compatibility forbids.
 ///
 /// `AtomIndex`'s `Eq` and `Hash` delegate to the wrapped `erly_symbols::Atom`
 /// (see `dreamvm_term::AtomIndex` -- its `PartialEq` / `Hash` impls compare
-/// and hash `self.atom`, not `self.packed`). Using `AtomIndex` directly as
-/// the key therefore gives correct deduplication across module reloads and
+/// and hash `self.atom`, not `self.packed`). Using `AtomIndex` directly in the
+/// key therefore gives correct deduplication across module reloads and
 /// differing generation/index values that represent the same atom name.
 ///
-/// The previous key was `(name.as_packed(), arity)`, which compared raw u64
-/// packed bits. Two `AtomIndex` values wrapping the same atom but carrying
-/// different generation counters (e.g. after a reload) or different table
-/// indices (e.g. table-free `pack(a, 0, 0)` vs. intern-assigned `pack(a, N,
-/// G)`) would hash and compare differently, causing spurious cache misses or
-/// stale interpreter-only marks for the same logical function.
-type CacheKey = (AtomIndex, u32);
+/// The original key was `(name.as_packed(), arity)`, which both dropped the
+/// module and compared raw u64 packed bits: two `AtomIndex` values wrapping
+/// the same atom but carrying different generation counters (e.g. after a
+/// reload) or different table indices (table-free `pack(a, 0, 0)` vs.
+/// intern-assigned `pack(a, N, G)`) would hash and compare differently,
+/// causing spurious cache misses or stale interpreter-only marks.
+type CacheKey = (AtomIndex, AtomIndex, u32);
 
-fn cache_key(name: &AtomIndex, arity: u32) -> CacheKey {
-    (name.clone(), arity)
+fn cache_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> CacheKey {
+    (module.clone(), name.clone(), arity)
 }
 
-/// Cache mapping `(function_atom, arity)` to compiled or interpreter entries.
+/// Cache mapping `{module, function, arity}` to compiled or interpreter entries.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
     pub compiled: HashMap<CacheKey, CompiledFunction>,
@@ -180,24 +188,31 @@ impl JitCache {
     }
 
     /// True if the function has been compiled or attempted.
-    pub fn is_known(&self, name: &AtomIndex, arity: u32) -> bool {
-        let k = cache_key(name, arity);
+    pub fn is_known(&self, module: &AtomIndex, name: &AtomIndex, arity: u32) -> bool {
+        let k = cache_key(module, name, arity);
         self.compiled.contains_key(&k) || self.interpreter_only.contains_key(&k)
     }
 
     /// Mark a function as interpreter-only.
-    pub fn mark_interpreter_only(&mut self, name: &AtomIndex, arity: u32) {
-        self.interpreter_only.insert(cache_key(name, arity), ());
+    pub fn mark_interpreter_only(&mut self, module: &AtomIndex, name: &AtomIndex, arity: u32) {
+        self.interpreter_only
+            .insert(cache_key(module, name, arity), ());
     }
 
     /// Get the compiled entry if available.
-    pub fn get_compiled(&self, name: &AtomIndex, arity: u32) -> Option<&CompiledFunction> {
-        self.compiled.get(&cache_key(name, arity))
+    pub fn get_compiled(
+        &self,
+        module: &AtomIndex,
+        name: &AtomIndex,
+        arity: u32,
+    ) -> Option<&CompiledFunction> {
+        self.compiled.get(&cache_key(module, name, arity))
     }
 
     /// True if the function is interpreter-only.
-    pub fn is_interpreter_only(&self, name: &AtomIndex, arity: u32) -> bool {
-        self.interpreter_only.contains_key(&cache_key(name, arity))
+    pub fn is_interpreter_only(&self, module: &AtomIndex, name: &AtomIndex, arity: u32) -> bool {
+        self.interpreter_only
+            .contains_key(&cache_key(module, name, arity))
     }
 }
 
@@ -1462,17 +1477,19 @@ pub fn run_or_interpret(
     args: &[Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
-    if cache.is_interpreter_only(&function, arity) {
+    if cache.is_interpreter_only(&module.name, &function, arity) {
         return call_function(module, function, args, bif_table);
     }
 
-    if !cache.is_known(&function, arity) {
+    if !cache.is_known(&module.name, &function, arity) {
         match compiler.compile_function(module, function.clone(), arity) {
             Ok(compiled) => {
-                cache.compiled.insert(cache_key(&function, arity), compiled);
+                cache
+                    .compiled
+                    .insert(cache_key(&module.name, &function, arity), compiled);
             }
             Err(_) => {
-                cache.mark_interpreter_only(&function, arity);
+                cache.mark_interpreter_only(&module.name, &function, arity);
                 return call_function(module, function, args, bif_table);
             }
         }
@@ -1481,7 +1498,10 @@ pub fn run_or_interpret(
     #[cfg(feature = "unsafe-jit")]
     {
         // Get the code pointer without holding a borrow into the cache.
-        if let Some(code_ptr) = cache.get_compiled(&function, arity).map(|c| c.code_ptr) {
+        if let Some(code_ptr) = cache
+            .get_compiled(&module.name, &function, arity)
+            .map(|c| c.code_ptr)
+        {
             return execute_jit(code_ptr, function.clone(), arity, module, args, bif_table);
         }
     }
@@ -1596,8 +1616,11 @@ mod tests {
         );
         assert_eq!(idx_a, idx_b, "AtomIndex Eq must delegate to canonical atom");
 
-        let key_a = cache_key(&idx_a, 2);
-        let key_b = cache_key(&idx_b, 2);
+        let m: erly_symbols::Atom = "my_mod".parse().expect("valid atom");
+        let m_idx = AtomIndex::pack(m, 1, 0);
+
+        let key_a = cache_key(&m_idx, &idx_a, 2);
+        let key_b = cache_key(&m_idx, &idx_b, 2);
 
         assert_eq!(
             key_a, key_b,
@@ -1608,17 +1631,37 @@ mod tests {
         // Verify HashMap deduplication: inserting under idx_a and looking up
         // under idx_b must find the same entry.
         let mut map: HashMap<CacheKey, &'static str> = HashMap::new();
-        map.insert(cache_key(&idx_a, 2), "compiled");
+        map.insert(cache_key(&m_idx, &idx_a, 2), "compiled");
         assert_eq!(
-            map.get(&cache_key(&idx_b, 2)).copied(),
+            map.get(&cache_key(&m_idx, &idx_b, 2)).copied(),
             Some("compiled"),
             "lookup under different-packed-bits AtomIndex must hit the same entry"
         );
 
         // Different arity still misses.
         assert!(
-            !map.contains_key(&cache_key(&idx_b, 3)),
+            !map.contains_key(&cache_key(&m_idx, &idx_b, 3)),
             "different arity must not collide"
+        );
+    }
+
+    /// The same `{function, arity}` in two different modules must produce
+    /// distinct cache keys: a compiled body or interpreter-only mark from one
+    /// module must never satisfy a lookup for a different module.
+    #[test]
+    fn cache_key_distinguishes_modules() {
+        let func: erly_symbols::Atom = "foo".parse().expect("valid");
+        let func_idx = AtomIndex::pack(func, 1, 0);
+
+        let mod_a: erly_symbols::Atom = "mod_a".parse().expect("valid");
+        let mod_b: erly_symbols::Atom = "mod_b".parse().expect("valid");
+        let mod_a_idx = AtomIndex::pack(mod_a, 1, 0);
+        let mod_b_idx = AtomIndex::pack(mod_b, 1, 0);
+
+        assert_ne!(
+            cache_key(&mod_a_idx, &func_idx, 1),
+            cache_key(&mod_b_idx, &func_idx, 1),
+            "same function/arity in different modules must not collide"
         );
     }
 
@@ -1633,9 +1676,12 @@ mod tests {
         let idx_foo = AtomIndex::pack(foo, 1, 0);
         let idx_bar = AtomIndex::pack(bar, 1, 0);
 
+        let m: erly_symbols::Atom = "m".parse().expect("valid");
+        let m_idx = AtomIndex::pack(m, 1, 0);
+
         assert_ne!(
-            cache_key(&idx_foo, 1),
-            cache_key(&idx_bar, 1),
+            cache_key(&m_idx, &idx_foo, 1),
+            cache_key(&m_idx, &idx_bar, 1),
             "different atoms must produce different cache keys"
         );
     }

@@ -175,11 +175,11 @@ fn factorial_falls_back_to_interpreter() {
 
     // After the call: fact/1 must be marked interpreter-only.
     assert!(
-        cache.is_interpreter_only(&fact_atom, 1),
+        cache.is_interpreter_only(&module.name, &fact_atom, 1),
         "factorial/1 must be marked interpreter-only (contains Call opcode)"
     );
     assert!(
-        cache.get_compiled(&fact_atom, 1).is_none(),
+        cache.get_compiled(&module.name, &fact_atom, 1).is_none(),
         "factorial/1 must not appear in the compiled cache"
     );
 }
@@ -201,7 +201,10 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
     // First call: arith:add/2 is not yet known.
-    assert!(!cache.is_known(&add_atom, 2), "initially not known");
+    assert!(
+        !cache.is_known(&arith_module.name, &add_atom, 2),
+        "initially not known"
+    );
 
     let add_result = run_or_interpret(
         &mut cache,
@@ -216,11 +219,13 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
 
     assert_eq!(add_result, Term(Repr::Int(42)), "add(10, 32) must equal 42");
     assert!(
-        cache.get_compiled(&add_atom, 2).is_some(),
+        cache
+            .get_compiled(&arith_module.name, &add_atom, 2)
+            .is_some(),
         "arith:add/2 must be in the compiled cache"
     );
     assert!(
-        !cache.is_interpreter_only(&add_atom, 2),
+        !cache.is_interpreter_only(&arith_module.name, &add_atom, 2),
         "arith:add/2 must not be interpreter-only"
     );
 
@@ -636,11 +641,11 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     );
 
     assert!(
-        cache.is_interpreter_only(&func_atom, 1),
+        cache.is_interpreter_only(&module.name, &func_atom, 1),
         "Y-reg SelectVal function must be marked interpreter-only after failed compile"
     );
     assert!(
-        cache.get_compiled(&func_atom, 1).is_none(),
+        cache.get_compiled(&module.name, &func_atom, 1).is_none(),
         "Y-reg SelectVal function must not appear in the compiled cache"
     );
 }
@@ -1055,4 +1060,151 @@ fn leaf_function_does_not_absorb_following_function() {
         "early/0 is a JIT-safe leaf; its slice must not absorb late/0's unsupported CallExtOnly",
     );
     assert_eq!(compiled.arity, 0, "compiled arity must be 0");
+}
+
+// ---------------------------------------------------------------------------
+// Cache must key on module identity, not just function name + arity
+//
+// The JIT cache is consulted with a full `DreamModule` on every call. If the
+// cache key omits the module identity, two modules that each define a function
+// with the same name and arity collide: the second module's call hits the
+// first module's compiled body (a silent wrong-answer under `unsafe-jit`) or
+// inherits the first's interpreter-only mark (skipping JIT for a JIT-safe
+// function, observable without the feature).
+//
+// This builds two single-function modules, `mod_a` and `mod_b`, both defining
+// `foo/0`. `mod_a:foo/0` is a JIT-safe leaf (Move literal -> X0, Return);
+// `mod_b:foo/0` contains an unsupported `CallExtOnly` and must fall back to
+// the interpreter. After routing `mod_b:foo/0` (interpreter-only) and then
+// `mod_a:foo/0` through the same cache, `mod_a:foo/0` must be compiled, NOT
+// inherit `mod_b`'s interpreter-only mark.
+// ---------------------------------------------------------------------------
+
+/// Two modules each defining `foo/0` must not share a cache entry. The
+/// JIT-safe `mod_a:foo/0` must compile even after the unsupported
+/// `mod_b:foo/0` was marked interpreter-only under the same cache.
+#[test]
+fn cache_keys_on_module_identity_not_just_name_arity() {
+    use dreamvm_ir::ExtFunc;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let mod_a_atom = atom_table.intern("mod_a").expect("intern mod_a");
+    let mod_b_atom = atom_table.intern("mod_b").expect("intern mod_b");
+    let foo_atom = atom_table.intern("foo").expect("intern foo");
+    let callee_atom = atom_table.intern("callee").expect("intern callee");
+
+    // mod_a:foo/0 -- JIT-safe leaf: Move Lit(1) -> X0, Return.
+    let build_leaf = |module_atom: &AtomIndex| {
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module_atom.clone(),
+                function: foo_atom.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(Term(Repr::Int(1))),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0);
+        label_offsets.insert(Label(2), 2);
+        DreamModule::with_defaults(
+            module_atom.clone(),
+            vec![FunctionIr {
+                name: foo_atom.clone(),
+                arity: 0,
+                entry: Label(2),
+            }],
+            instrs,
+            label_offsets,
+        )
+    };
+
+    let mod_a = build_leaf(&mod_a_atom);
+
+    // mod_b:foo/0 -- contains an unsupported CallExtOnly: interpreter-only.
+    let mod_b = {
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: mod_b_atom.clone(),
+                function: foo_atom.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::CallExtOnly {
+                arity: 0,
+                dest: ExtFunc {
+                    module: mod_b_atom.clone(),
+                    function: callee_atom,
+                    arity: 0,
+                },
+            },
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0);
+        label_offsets.insert(Label(2), 2);
+        DreamModule::with_defaults(
+            mod_b_atom.clone(),
+            vec![FunctionIr {
+                name: foo_atom.clone(),
+                arity: 0,
+                entry: Label(2),
+            }],
+            instrs,
+            label_offsets,
+        )
+    };
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    // Route mod_b:foo/0 first -- it fails to compile and is marked
+    // interpreter-only. (The interpreter then errors on the synthetic
+    // CallExtOnly to a nonexistent callee; we only care about the cache state.)
+    let _ = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &mod_b,
+        foo_atom.clone(),
+        0,
+        &[],
+        bif_table.as_ref(),
+    );
+
+    // mod_a:foo/0 must still be eligible for compilation -- it must NOT have
+    // inherited mod_b:foo/0's interpreter-only mark via a name+arity collision.
+    let a_result = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &mod_a,
+        foo_atom.clone(),
+        0,
+        &[],
+        bif_table.as_ref(),
+    )
+    .expect("mod_a:foo/0 is a JIT-safe leaf and must run");
+
+    assert_eq!(
+        a_result,
+        Term(Repr::Int(1)),
+        "mod_a:foo/0 must return its own body's result (1)"
+    );
+    assert!(
+        cache.get_compiled(&mod_a.name, &foo_atom, 0).is_some(),
+        "the compiled cache must hold a foo/0 entry for mod_a"
+    );
+    assert!(
+        !cache.is_interpreter_only(&mod_a.name, &foo_atom, 0),
+        "mod_a:foo/0 must not be interpreter-only: that mark belongs to mod_b:foo/0"
+    );
+    assert!(
+        cache.is_interpreter_only(&mod_b.name, &foo_atom, 0),
+        "mod_b:foo/0 must remain interpreter-only"
+    );
 }
