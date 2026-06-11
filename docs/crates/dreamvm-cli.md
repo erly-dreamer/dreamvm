@@ -27,12 +27,32 @@ command surface as of v0.5:
   node-runner G1 spawns to form a cluster.
 - `cluster` (v0.5 Z1, v0.6 #cc-1) -- operator probe: `ping` / `nodes` / `status` against a peer.
 - `doctor` (v0.6 #cc-3) -- local health-check battery: EPMD, cookie, OTP toolchain, /etc/services.
+- `erl` (v0.6) -- discoverable alias for `daemon --shell` that targets the
+  interactive Erlang shell. Forces `--shell` on and routes to the daemon
+  path; suppresses the default `-user dreamvm_user_io` injection so OTP's
+  `user_sup` boots the real `user_drv` / `prim_tty` stack. **Known gap:** the
+  REPL does not yet evaluate input end-to-end -- `user_drv` boot reaches
+  `prim_tty_sighandler:init/1`, which calls `os:set_signal/2`, a BIF DREAM
+  does not yet provide (cross-crate: `dreamvm-interp` / signal-substrate). The
+  `dream_erl_smoke` test is `#[ignore]`d with this reason; the CLI-side wiring
+  (flag -> shell boot path) is correct, the blocker is below the CLI layer.
+
+In addition, when the binary is invoked under an OTP-shim name
+(`erl`/`iex`/`elixir`/`mix`, e.g. via a `bin/erl` symlink), `argv[0]`-aware
+dispatch bypasses clap and feeds the entire argv into the daemon's OTP-flag
+parser (v0.6 #erl-1).
 
 This crate is the CLI skin over the `dreamvm` library and the runtime
 crates (`dreamvm-sched`, `dreamvm-node`, `dreamvm-config`); it owns the
-top-level command surface and the flag-definition + wiring layer, but no
-VM logic and no config-precedence logic itself (that lives in B2). A
-later `run-release` / `migrate` surface is still future work.
+top-level command surface and the flag-definition + wiring layer. The
+canonical config *precedence mapping* and parse live in `dreamvm-config`
+(B2). The CLI does, however, own the daemon's runtime *orchestration*:
+release-layout precedence resolution, multi-source `.app` / `sys.config`
+stacking into the env table, code-path assembly, init-arg layering, the
+scheduler/node boot sequence, `.boot` / synthetic-app-start execution, and
+the canonical scheduler drive loop. It applies B2's resolved values; it
+does not re-derive the precedence rules. A later `run-release` / `migrate`
+surface is still future work.
 
 ## Scope
 
@@ -111,7 +131,18 @@ later `run-release` / `migrate` surface is still future work.
     port.
   - `--check` -- resolve config + init logging + print banner, then exit 0
     without binding any socket (the G1 health-check / config-validation
-    hook).
+    hook). Validates the same `sys.config` it would launch with.
+  - `--shell` -- boot the interactive Erlang shell: suppress the default
+    `-user dreamvm_user_io` injection so OTP's `user_sup` brings up the real
+    `user_drv` / `prim_tty` stack, and set the `interactive_shell` init_arg.
+    The `erl` subcommand is the discoverable alias that forces this on.
+  - `--crashdump-format <text|cbor|both>` -- selects how SIGUSR1 / fault-path
+    crashdumps are written (resolves into `config.crashdump.format`; consumed
+    by `write_crashdump_now`). The `crashdump` subcommand reads a CBOR dump and
+    prints it as JSON.
+  - `--healthz-addr <ADDR>` -- enable the built-in HTTP health probe on
+    `ADDR`. Highest-precedence rung; beats `DREAM_HEALTH_BIND` and
+    `dream.toml [health] bind`. See the health-probe note below.
 
   **Cookie fallback (v0.6).** When no cookie is supplied via `--cookie` /
   `DREAM_COOKIE` / `dream.toml`, the daemon falls back to
@@ -163,9 +194,9 @@ later `run-release` / `migrate` surface is still future work.
   | `RELEASE_DISTRIBUTION` | `none` -> non-distributed even if DREAM_NODE set; `name`/`sname` -> preserve node name |
   | `RELEASE_VSN/ROOT/TMP/PROG/COMMAND/NODE` | Forwarded as init_args flags for `init:get_argument/1` readback |
 
-  **`-heart` flag stub (v0.6).** Production `mix release` scripts pass
-  `-heart` on every boot. DREAM accepts the flag without crashing: the flag
-  is filtered out of `init_args` before being stored, so OTP's
+  **`-heart` flag stub (v0.6, additive extension).** Production `mix release`
+  scripts pass `-heart` on every boot. DREAM accepts the flag without crashing:
+  the flag is filtered out of `init_args` before being stored, so OTP's
   `heart.erl::check_start_heart/0` sees `error` from `init:get_argument(heart)`
   and throws `no_heart` -- the OTP-idiomatic "heart not configured" path
   (`lib/kernel/src/heart.erl`). The external `heart(1)` binary is never spawned.
@@ -173,6 +204,15 @@ later `run-release` / `migrate` surface is still future work.
   is disabled. Use systemd/Docker restart policies instead until the real
   heart protocol lands (v0.7 target). Reference: `docs/process/backlog.md`
   "Other resilience".
+
+  This is an **additive extension** per
+  `docs/stewardship/beam-compatibility.md`: on C BEAM, `check_start_heart/0`
+  sees `{ok, [[]]}` and *attempts* to spawn `heart(1)` (which fails with an OS
+  error in environments without a real heart binary); DREAM takes the
+  `no_heart` branch before any spawn. The observable difference is confined to
+  the heart-bootstrap path, which has no `heart(1)` available in either case
+  here; pure-BEAM application code does not observe it. When the real heart
+  protocol lands (v0.7) this stub is removed and full OTP semantics restored.
 
   **`HEART_COMMAND` env var (v0.6).** `HEART_COMMAND` is read at daemon
   startup and stored in `VmConfig::heart_command`. The value is logged at
@@ -210,11 +250,46 @@ later `run-release` / `migrate` surface is still future work.
   issue #51245). Enable the `oom-hook` feature on nightly or once the feature
   stabilises. OTP reference: `erts/emulator/beam/erl_alloc.c::erts_alloc_error`.
 
-  **sd_notify READY=1 (v0.6).** After OTP boot completes (all start_apps
-  started), `READY=1` is emitted on `$NOTIFY_SOCKET` (the `sd_notify(3)`
-  protocol). No-op when `NOTIFY_SOCKET` is unset. Required for `Type=notify`
-  systemd units and k8s readiness probes via the systemd protocol. Abstract-
-  socket `NOTIFY_SOCKET` paths are not yet supported (uncommon in practice).
+  **sd_notify READY=1 / STOPPING=1 (v0.6).** After OTP boot completes (all
+  start_apps started), `READY=1` is emitted on `$NOTIFY_SOCKET` (the
+  `sd_notify(3)` protocol). On the way down -- before both the teardown drain
+  and the signal-shutdown drain -- `STOPPING=1` is emitted so `Type=notify`
+  units see the daemon leave the ready state before the process exits. Both are
+  no-ops when `NOTIFY_SOCKET` is unset. Required for `Type=notify` systemd
+  units and k8s readiness probes via the systemd protocol. Abstract-socket
+  `NOTIFY_SOCKET` paths are not yet supported (uncommon in practice).
+
+  **Built-in HTTP health probe (#77, v0.6).** When health is enabled (CLI
+  `--healthz-addr <ADDR>`, beating the `DREAM_HEALTH_BIND` env var, beating
+  `dream.toml [health]` with `enabled` + `bind` keys), the daemon spawns a
+  lightweight HTTP/1.1 server before boot exposing `GET /healthz` (always 200
+  once the listener is up -- liveness) and `GET /readyz` (503 until app start
+  completes, then 200 -- readiness, gated by a shared `ReadyFlag` flipped after
+  start_apps). Any other path is 404. This complements the systemd `sd_notify`
+  path for k8s deployments that probe over HTTP rather than the systemd socket.
+  Implementation: `health_probe.rs`.
+
+  **sync_nodes boot policy (v0.6).** When `sys.config` carries kernel
+  `sync_nodes_mandatory` / `sync_nodes_optional` (+ `sync_nodes_timeout`), the
+  daemon -- after binding the dist listener -- polls for the listed nodes
+  before continuing boot: mandatory nodes must all connect within the timeout
+  (else the boot fails loud), optional nodes are best-effort. This mirrors
+  OTP's `kernel_config:sync_nodes/0` + `wait_nodes/2`. `extract_sync_nodes_config`
+  reads the policy from the resolved sys.config sources; `wait_sync_nodes`
+  drives the 250ms polling loop. (Cross-crate note: the kernel-side
+  `sync_nodes` *validation* lives partly in the config layer; the CLI is the
+  caller that enforces the boot-time wait.)
+
+  **Release-layout auto-discovery (v0.6).** A `mix release` / `rebar3 release`
+  tree (`releases/start_erl.data` + `releases/<vsn>/{sys.config,vm.args}` with
+  a sibling `lib/`) is discovered automatically when `--sys-config` /
+  `--vm-args` are not given explicitly. The release root resolves on a
+  three-rung precedence chain: `--release-root <DIR>` > `DREAM_RELEASE_ROOT`
+  env var > auto-detect by walking upward from the binary's directory for a
+  `releases/` + `lib/` sibling pair. `start_erl.data` is parsed for the active
+  release version, then `sys.config` / `vm.args` for that version feed the
+  normal config path. `DREAM_RELEASE_ROOT` therefore drives this discovery (not
+  merely an `init:get_argument/1` readback). Implementation: `release_layout.rs`.
 
   **`dream.toml [logging] format` (v0.6).** `format = "json"` selects
   structured JSON output (overridden at the env rung by `DREAM_LOG_FORMAT`).
@@ -278,6 +353,7 @@ later `run-release` / `migrate` surface is still future work.
   | `+Q <N>`   | Max ports                    | Logged; port table cap not yet exposed. |
   | `+S <N>`   | Scheduler count              | Logged; v0.6 multi-scheduler target. |
   | `+t <N>`   | Atom table size              | Logged; not runtime-settable. |
+  | `+e <N>`   | Max ETS tables               | Yes. Wires `EtsRegistry::set_max_tables`. |
   | `+A <N>`   | Async pool size              | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
   | `+zdbbl <N>` | Dist buffer busy limit     | Yes. Wires `set_dist_buf_busy_limit`. |
   | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Logged; handler fixed at v0.5. |
@@ -368,8 +444,10 @@ later `run-release` / `migrate` surface is still future work.
   node prerequisites. Prints `PASS`/`FAIL` + one-line reason for each check;
   exits non-zero on any failure.
   - EPMD reachable: TCP connect to `--epmd-address` (default `127.0.0.1:4369`).
-  - Cookie file: `~/.erlang.cookie` present, readable, non-empty.
-    (OTP ref: `auth.erl::read_cookie/0`.)
+  - Cookie file: a DREAM-resolvable cookie present, readable, owner-only, and
+    non-empty. Searches the same two-tier path the daemon does --
+    `$HOME/.erlang.cookie` then the XDG path -- so an XDG-only setup the daemon
+    accepts is not falsely flagged. (OTP ref: `auth.erl:432-477`.)
   - `mise.toml` OTP version: reads `[tools] erlang` version, verifies active
     `erl` on PATH reports a matching major version.
   - `/etc/services` readable: required for `getservbyname(3)` in `inet` BIFs.
@@ -396,8 +474,20 @@ later `run-release` / `migrate` surface is still future work.
   | 3    | Load error: malformed `.beam`, missing module or export. |
   | 4    | Internal DREAM bug; structured diagnostic on stderr. |
 
-- **Error reporting:** human-readable on stderr. Exit code always
-  reflects the error class above.
+  Exit code 4 is reserved for genuine internal faults. The `EXIT_INTERNAL`
+  paths exist (interpreter fault, IR lowering failure, scheduler error) but
+  have no stable trigger from normal CLI usage -- hitting one requires a real
+  internal bug or a specially-crafted corrupt `.beam`. Operators should treat
+  it as "file a bug", not as a routine outcome to script against. See the
+  Deferred "exit-code-4 integration test" entry.
+
+- **Error reporting:** human-readable on stderr, prefixed `error:`. This is a
+  DREAM CLI convention, not C BEAM's `** exception error:` runtime format --
+  the two are emitted by different layers (the CLI front-end vs. the BEAM
+  runtime's error_logger), so there is no shape to match. The interpreter-level
+  exception *shape* (class + reason) still matches C BEAM; only the CLI's own
+  top-level diagnostic line is DREAM-styled. Exit code always reflects the
+  error class above.
 
 - **Arg parser:** `clap` (workspace dep). Chosen over argh for its
   nested-subcommand ergonomics.
@@ -528,11 +618,6 @@ later `run-release` / `migrate` surface is still future work.
   scheduler borrow; reading it from a separate async task races partially-
   mutated state. Deferred until the multi-scheduler substrate lands a safe
   snapshot API.
-- **HTTP `/healthz` + `/readyz` built-in endpoint (v0.6 optional).** Lightweight
-  k8s liveness/readiness probes. Substantial; not done. The `sd_notify READY=1`
-  path covers systemd + k8s probes via the systemd protocol. A built-in HTTP
-  endpoint is the Phase 8b backlog item; its scope requires a small tokio HTTP
-  listener and a readiness predicate (AC started + dist mesh connected).
 - **Exit-code-4 integration test** -- exit 4 is reachable today only
   via an interpreter fault path that has no stable way to trigger from
   the CLI without a specially crafted corrupt `.beam`. At v0.1 there is
@@ -618,8 +703,11 @@ later `run-release` / `migrate` surface is still future work.
 - `#![forbid(unsafe_code)]` holds; `cargo xtask check-layers` clean (the
   cli->node edge is a same-layer L9 DAG; sched/application/ets/distribution
   are downward).
-- Thin-shell discipline: no config-precedence logic in the CLI; the mapping
-  lives in B2, the runtime in `dreamvm-sched` / `dreamvm-node`.
+- Config-precedence discipline: the precedence *mapping* lives in B2
+  (`dreamvm-config`); the CLI applies B2's resolved values. The CLI does own
+  the daemon's runtime *orchestration* (release-layout resolution, env-table
+  stacking, code-path/init-arg assembly, boot sequence, drive loop) -- see
+  "What this crate is". It does not re-derive the precedence rules.
 
 ## Performance budget
 
@@ -644,8 +732,15 @@ persistent VM process or prewarmed state).
   Cover happy path and error exit codes 0-3.
 - **Arg parser unit tests:** inline; integer/atom/list/tuple round-
   trips; edge cases: `[]`, nested tuples, negative integers.
-- **No differential testing at the CLI layer.** Correctness is
-  validated in `dreamvm-interp`; CLI tests confirm binary wiring only.
+- **Bytecode-execution correctness lives in `dreamvm-interp`, not here.**
+  The interpreter owns the differential oracle against C BEAM (ADR 0008); the
+  CLI suite does not re-run bytecode differentially. What the CLI suite *does*
+  own and assert is the binary-observable behaviour the CLI itself implements
+  -- exit codes, daemon config/banner precedence, lifecycle and signal
+  shutdown, OTP-shim `erl` dispatch, release-layout discovery, and the
+  `sync_nodes` boot policy. That is the right altitude: the CLI does not need a
+  BEAM oracle to test wiring it owns, but the test strategy is no longer "wiring
+  only" -- it covers the CLI-owned runtime orchestration described above.
 - **Daemon lifecycle (v0.5 Z1):** the real binary is driven for the
   `--check` dry-run (config resolution + banner), for malformed-config
   fail-fast, and -- via `std::process::Command` + `/bin/kill -TERM` -- for a
