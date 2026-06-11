@@ -274,25 +274,16 @@ impl Port {
             .stdout(Stdio::piped())
             .kill_on_drop(true); // prevent child leak on Port drop or panic unwind
 
-        // `stderr_to_stdout`: redirect child stderr into the same pipe as
-        // stdout so port owners receive stderr output as port data on the
-        // stdout channel. Without it, stderr inherits the parent (DREAM)
-        // process stderr so child errors surface naturally in logs.
+        // `stderr_to_stdout`: merge the child's stderr into the same stream the
+        // owner receives as port data, so stderr output is delivered as
+        // `{Port, {data, Bytes}}` alongside stdout.  We pipe stderr and drain it
+        // in a dedicated reader task that forwards bytes through the same
+        // message channel (see below).  Without the option, stderr inherits the
+        // parent (DREAM) process stderr so child errors surface in logs.
         //
-        // OTP: `erts/preloaded/src/erlang.erl` `stderr_to_stdout` option.
+        // OTP: `erts/preloaded/src/erlang.erl` `stderr_to_stdout` option; the
+        // driver dups the child's fd 2 onto fd 1 so both land on the same pipe.
         if config.stderr_to_stdout {
-            // Note: `Stdio::piped()` was applied to stdout above; rewiring
-            // stderr to dup that pipe requires a post-spawn step. We do it
-            // through `Stdio::from(stdout.try_clone().unwrap())` by cloning
-            // the stdout child handle. The cleanest tokio-friendly equivalent
-            // is to use `Stdio::piped()` on stderr and merge in the reader
-            // task, but that doubles the reader budget and changes ordering.
-            // Use the simpler approach: route stderr to the same pipe via
-            // `Stdio::piped()` plus a merge in the reader (deferred). At
-            // v0.6 we accept the option and document the BEAM-compat gap:
-            // stderr will be inherited rather than merged into stdout. peer.erl
-            // tolerates this (it ignores stderr_to_stdout if the child stays
-            // alive).
             cmd.stderr(Stdio::piped());
         } else {
             cmd.stderr(Stdio::inherit());
@@ -333,9 +324,29 @@ impl Port {
         let os_pid = child.id();
         let stdin = child.stdin.take();
         let stdout: Option<ChildStdout> = child.stdout.take();
+        // When `stderr_to_stdout` is set we piped stderr above; take the handle
+        // so a dedicated reader task can forward it into the same data channel.
+        let stderr: Option<tokio::process::ChildStderr> = if config.stderr_to_stdout {
+            child.stderr.take()
+        } else {
+            None
+        };
 
         // Create channel for messages from the reader task.
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
+
+        // `stderr_to_stdout`: drain stderr in raw mode and forward each chunk
+        // as a `PortMessage::Data` through the same channel, matching OTP's
+        // fd-level merge.  Spawned before the stdout reader so an early stderr
+        // write is not lost.  Holds its own `tx` clone; the stdout reader's EOF
+        // path still drives child reaping and exit/eof emission.
+        if let Some(stderr) = stderr {
+            let tx_err = tx.clone();
+            let notify_err = Arc::clone(&data_notify);
+            handle.spawn(async move {
+                read_stderr_raw(stderr, &tx_err, &notify_err).await;
+            });
+        }
 
         // Spawn the stdout-reader task.
         //
@@ -578,6 +589,35 @@ async fn read_raw(
                 notify.notify_one();
             }
             Err(_) => return true, // read error -- treat as EOF
+        }
+    }
+}
+
+/// Drain a child's stderr (raw) and forward each chunk as `PortMessage::Data`.
+///
+/// Used only when the `stderr_to_stdout` option is set: OTP merges fd 2 onto
+/// fd 1 so stderr arrives on the same stream as stdout.  We mirror that by
+/// sending stderr bytes through the same channel as `Data` frames.  Framing
+/// (`{packet, N}`) is not applied to the stderr side: a merged stream has no
+/// well-defined per-source framing, and OTP's merge is a raw fd dup.
+///
+/// Fires `notify.notify_one()` after each successful send.
+async fn read_stderr_raw(
+    mut stderr: tokio::process::ChildStderr,
+    tx: &mpsc::Sender<PortMessage>,
+    notify: &Notify,
+) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match stderr.read(&mut buf).await {
+            Ok(0) => return, // EOF on stderr
+            Ok(n) => {
+                if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
+                    return; // receiver dropped
+                }
+                notify.notify_one();
+            }
+            Err(_) => return,
         }
     }
 }
@@ -843,6 +883,49 @@ mod tests {
             !cfg.stderr_to_stdout,
             "default stderr_to_stdout must be false"
         );
+    }
+
+    #[test]
+    fn stderr_to_stdout_merges_child_stderr_into_data_stream() {
+        // OTP's `stderr_to_stdout` option routes the child's stderr into the
+        // same stream the owner receives as port data.  Validated against OTP
+        // 29.0.1: `open_port({spawn, "echo err 1>&2"}, [stderr_to_stdout])`
+        // delivers `{P, {data, <<"err\n">>}}`.
+        //
+        // OTP: `erts/preloaded/src/erlang.erl` `stderr_to_stdout` option.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo err 1>&2".to_string()],
+            binary_mode: true,
+            stderr_to_stdout: true,
+            ..Default::default()
+        };
+        let id = make_port_id(6);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let msgs = port.drain_messages();
+        let merged: Vec<u8> = msgs
+            .iter()
+            .filter_map(|m| {
+                if let PortMessage::Data(b) = m {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            merged, b"err\n",
+            "stderr_to_stdout must merge child stderr into the port data stream"
+        );
+
+        port.close(&handle);
     }
 
     #[test]
