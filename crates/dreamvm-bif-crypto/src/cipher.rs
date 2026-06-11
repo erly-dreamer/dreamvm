@@ -17,25 +17,13 @@
 //! PT        = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, CT, AAD, Tag, false),
 //! ```
 //!
-//! ## DREAM streaming AEAD extension
+//! ## AEAD is one-shot only
 //!
 //! OTP's `crypto_init/{3,4}` explicitly rejects AEAD ciphers (OTP source:
-//! `lib/crypto/c_src/api_ng.c:get_init_args`, flag check `AEAD_CIPHER`).
-//! DREAM provides streaming AEAD via `crypto_init/4` as an extension on top
-//! of the same resource handle, matching the additive-extension policy.
-//!
-//! Semantics:
-//! - `crypto_init(AeadCipher, Key, IV, EncFlag)` initialises an AEAD streaming
-//!   state with an empty AAD (`<<>>`).  `EncFlag` is `true` (encrypt) or
-//!   `false` (decrypt).
-//! - `crypto_update(State, Data)` appends `Data` to an internal buffer and
-//!   returns `<<>>` (no output until `crypto_final`).
-//! - `crypto_final(State)` flushes:
-//!   - Encrypt: returns `{CipherText, Tag}` (tuple matching `crypto_one_time_aead/7`).
-//!   - Decrypt: strips the trailing `tag_len` bytes from the buffer as the tag,
-//!     verifies, and returns `PlainText` (or raises `error:decrypt_error`).
-//!
-//! The default tag length is 16 bytes for all supported AEAD ciphers.
+//! `lib/crypto/c_src/api_ng.c`, `AEAD_CIPHER` flag check). DREAM matches: the
+//! streaming `crypto_init` / `crypto_one_time` paths recognise AEAD cipher
+//! atoms only to reject them with `badarg`. AEAD encryption/decryption runs
+//! through the dedicated `crypto_one_time_aead/{6,7}` BIFs.
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:crypto_init/3,4`, `crypto_update/2`,
 //!             `crypto_final/1`, `crypto_one_time/4,5`,
@@ -43,18 +31,18 @@
 //!
 //! ## Implemented ciphers
 //!
-//! | OTP atom            | Mode     |
-//! |---------------------|----------|
-//! | `aes_128_cbc`       | CBC      |
-//! | `aes_192_cbc`       | CBC      |
-//! | `aes_256_cbc`       | CBC      |
-//! | `aes_128_ctr`       | CTR      |
-//! | `aes_192_ctr`       | CTR      |
-//! | `aes_256_ctr`       | CTR      |
-//! | `aes_128_gcm`       | GCM AEAD |
-//! | `aes_192_gcm`       | GCM AEAD |
-//! | `aes_256_gcm`       | GCM AEAD |
-//! | `chacha20_poly1305` | AEAD     |
+//! | OTP atom            | Mode     | Path                          |
+//! |---------------------|----------|-------------------------------|
+//! | `aes_128_cbc`       | CBC      | streaming + one-shot          |
+//! | `aes_192_cbc`       | CBC      | streaming + one-shot          |
+//! | `aes_256_cbc`       | CBC      | streaming + one-shot          |
+//! | `aes_128_ctr`       | CTR      | streaming + one-shot          |
+//! | `aes_192_ctr`       | CTR      | streaming + one-shot          |
+//! | `aes_256_ctr`       | CTR      | streaming + one-shot          |
+//! | `aes_128_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
+//! | `aes_192_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
+//! | `aes_256_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
+//! | `chacha20_poly1305` | AEAD     | `crypto_one_time_aead` only   |
 //!
 //! Generic aliases `aes_cbc`, `aes_ctr`, `aes_gcm` are resolved by key length,
 //! matching OTP `alias/2` semantics.
@@ -67,8 +55,11 @@
 //!
 //! ## Padding
 //!
-//! No-padding path only (data must be block-aligned for CBC). PKCS7 padding
-//! is deferred; documented in scope doc.
+//! No-padding path only (data must be block-aligned for CBC). Padding-bearing
+//! `{padding, _}` modes (`pkcs_padding`, `zero`, `random`) are rejected with
+//! `error:notsup` rather than silently ignored -- silently dropping the option
+//! would emit ciphertext OTP cannot round-trip. Only `{padding, none}` /
+//! `{padding, undefined}` are accepted. Documented in the scope doc.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -133,127 +124,14 @@ impl CtrState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AeadStreamState -- buffered streaming AEAD (DREAM extension)
-// ---------------------------------------------------------------------------
-
-/// Identifies which AEAD cipher is in use.
-#[derive(Clone)]
-enum AeadCipherKind {
-    Aes128Gcm,
-    Aes192Gcm,
-    Aes256Gcm,
-    ChaCha20Poly1305,
-}
-
-/// Streaming AEAD state.
-///
-/// AEAD ciphers cannot produce partial authenticated output; all input is
-/// buffered in `payload` and the actual encrypt/decrypt happens in
-/// `finalize()`.  `crypto_update` always returns `<<>>`.
-///
-/// Encrypt final: `{CipherText, Tag}`.
-/// Decrypt final: verifies and returns `PlainText`, or raises
-/// `error:decrypt_error` on auth failure.
-///
-/// Default tag length: 16 bytes (matches OTP `default_aead_tag_len/1`).
-#[derive(Clone)]
-struct AeadStreamState {
-    kind: AeadCipherKind,
-    key: Vec<u8>,
-    iv: Vec<u8>,
-    encrypt: bool,
-    /// Buffer accumulating `crypto_update` chunks.
-    payload: Vec<u8>,
-    /// Default 16; no override path in `crypto_init/4` (no tag-len option).
-    tag_len: usize,
-}
-
-impl AeadStreamState {
-    fn new(kind: AeadCipherKind, key: Vec<u8>, iv: Vec<u8>, encrypt: bool) -> Self {
-        Self {
-            kind,
-            key,
-            iv,
-            encrypt,
-            payload: Vec::new(),
-            tag_len: 16,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.payload.extend_from_slice(data);
-    }
-
-    fn finalize(self) -> Result<Term, Exception> {
-        // Empty AAD -- no AAD in the crypto_init streaming path.
-        let aad: &[u8] = &[];
-        if self.encrypt {
-            aead_stream_encrypt(
-                &self.kind,
-                &self.key,
-                &self.iv,
-                &self.payload,
-                aad,
-                self.tag_len,
-            )
-        } else {
-            // Split buffered content into ciphertext and trailing tag.
-            if self.payload.len() < self.tag_len {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            let ct_len = self.payload.len() - self.tag_len;
-            let ct = &self.payload[..ct_len];
-            let tag_bytes = &self.payload[ct_len..];
-            let tag_term = Term(Repr::Binary(tag_bytes.to_vec()));
-            aead_stream_decrypt(&self.kind, &self.key, &self.iv, ct, aad, tag_term)
-        }
-    }
-}
-
-fn aead_stream_encrypt(
-    kind: &AeadCipherKind,
-    key: &[u8],
-    iv: &[u8],
-    plaintext: &[u8],
-    aad: &[u8],
-    tag_len: usize,
-) -> Result<Term, Exception> {
-    let tag_or_len = Term(Repr::Int(tag_len as i64));
-    match kind {
-        AeadCipherKind::Aes128Gcm => aes_128_gcm_op(key, iv, plaintext, aad, tag_or_len, true),
-        AeadCipherKind::Aes192Gcm => aes_192_gcm_op(key, iv, plaintext, aad, tag_or_len, true),
-        AeadCipherKind::Aes256Gcm => aes_256_gcm_op(key, iv, plaintext, aad, tag_or_len, true),
-        AeadCipherKind::ChaCha20Poly1305 => {
-            chacha20_poly1305_op(key, iv, plaintext, aad, tag_or_len, true)
-        }
-    }
-}
-
-fn aead_stream_decrypt(
-    kind: &AeadCipherKind,
-    key: &[u8],
-    iv: &[u8],
-    ciphertext: &[u8],
-    aad: &[u8],
-    tag: Term,
-) -> Result<Term, Exception> {
-    match kind {
-        AeadCipherKind::Aes128Gcm => aes_128_gcm_op(key, iv, ciphertext, aad, tag, false),
-        AeadCipherKind::Aes192Gcm => aes_192_gcm_op(key, iv, ciphertext, aad, tag, false),
-        AeadCipherKind::Aes256Gcm => aes_256_gcm_op(key, iv, ciphertext, aad, tag, false),
-        AeadCipherKind::ChaCha20Poly1305 => {
-            chacha20_poly1305_op(key, iv, ciphertext, aad, tag, false)
-        }
-    }
-}
-
+// `CtrState` carries the full AES key schedule, so the enum is large. It lives
+// behind an `Arc<Mutex<>>` resource and is allocated once per cipher state;
+// boxing the variant would add indirection without a real win.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum CipherStateInner {
     Cbc(CbcState),
     Ctr(CtrState),
-    Aead(AeadStreamState),
 }
 
 impl CipherStateInner {
@@ -261,24 +139,6 @@ impl CipherStateInner {
         match self {
             Self::Cbc(s) => s.update(data),
             Self::Ctr(s) => Ok(s.update(data)),
-            Self::Aead(s) => {
-                s.update(data);
-                Ok(vec![])
-            }
-        }
-    }
-
-    /// Finalize the cipher state.
-    ///
-    /// For non-AEAD ciphers: returns an empty binary (no-padding path).
-    /// For AEAD ciphers: returns `{CT, Tag}` on encrypt, or `PT` on decrypt.
-    ///
-    /// `is_aead` is set to `true` when the inner state is AEAD so the caller
-    /// (`bif_crypto_final_1`) can wrap the result appropriately.
-    fn finalize_term(self) -> Result<Term, Exception> {
-        match self {
-            Self::Cbc(_) | Self::Ctr(_) => Ok(Term(Repr::Binary(vec![]))),
-            Self::Aead(s) => s.finalize(),
         }
     }
 }
@@ -303,23 +163,28 @@ impl CipherStateResource {
 
     fn update(&self, data: &[u8]) -> Result<Vec<u8>, Exception> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // The state is consumed only by `force_close` (resource cleanup); normal
+        // CBC/CTR finalization leaves it intact, matching OTP. A stale handle
+        // raises `badarg`, never a VM crash.
         guard
             .as_mut()
-            .expect("crypto_update on finalized cipher state")
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?
             .update(data)
     }
 
-    /// Consume the inner state and finalize.
+    /// Finalize the cipher state.
     ///
-    /// For non-AEAD: returns `Term(Repr::Binary(vec![]))` (no-padding path).
-    /// For AEAD encrypt: returns `Term(Repr::Tuple([CT, Tag]))`.
-    /// For AEAD decrypt: returns `Term(Repr::Binary(plaintext))`.
+    /// Only non-AEAD (CBC/CTR) ciphers reach the streaming API. Finalization
+    /// returns `<<>>` (no-padding path) and leaves the state usable, matching
+    /// OTP -- a later `crypto_update/2` or `crypto_final/1` continues to work
+    /// (OTP source: `lib/crypto/c_src/api_ng.c`; a non-AEAD `crypto_final` does
+    /// not free the state). A stale handle (after `force_close`) raises `badarg`.
     fn finalize_term(&self) -> Result<Term, Exception> {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let inner = guard
-            .take()
-            .expect("crypto_final on already-finalized cipher state");
-        inner.finalize_term()
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(_) => Ok(Term(Repr::Binary(vec![]))),
+            None => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
     }
 
     fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
@@ -376,10 +241,29 @@ fn parse_encrypt_flag(flag: &Term) -> Result<bool, Exception> {
                         if let Repr::Tuple(pair) = &head.0
                             && pair.len() == 2
                             && let (Repr::Atom(k), Repr::Atom(v)) = (&pair[0].0, &pair[1].0)
-                            && k.atom().as_str() == "encrypt"
                         {
-                            encrypt = v.atom().as_str() == "true";
-                            // `padding` option is accepted but ignored (no-padding path).
+                            match k.atom().as_str() {
+                                "encrypt" => encrypt = v.atom().as_str() == "true",
+                                // Only the no-padding path is wired. OTP's
+                                // padding-bearing modes (`pkcs_padding`, `zero`,
+                                // `random`) buffer partial blocks and emit/strip a
+                                // padded final block -- silently ignoring them would
+                                // produce ciphertext OTP cannot round-trip. Fail
+                                // loud with `notsup` instead (resilience doctrine:
+                                // a flagged deviation beats a silent wrong answer).
+                                // OTP padding semantics:
+                                // lib/crypto/src/crypto.erl:1522-1540,
+                                // lib/crypto/c_src/api_ng.c.
+                                "padding" => match v.atom().as_str() {
+                                    "none" | "undefined" => {}
+                                    _ => {
+                                        return Err(Exception::error(Term::atom(
+                                            atom_notsup().clone(),
+                                        )));
+                                    }
+                                },
+                                _ => {}
+                            }
                         }
                         cursor = tail;
                     }
@@ -414,8 +298,11 @@ enum CipherKind {
     Aes128Ctr,
     Aes192Ctr,
     Aes256Ctr,
-    /// AEAD ciphers -- only valid for streaming via DREAM extension.
-    Aead(AeadCipherKind),
+    /// AEAD ciphers (GCM / ChaCha20-Poly1305). Recognised only so the streaming
+    /// (`crypto_init`) and one-shot (`crypto_one_time`) paths can reject them
+    /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
+    /// through the dedicated `crypto_one_time_aead/{6,7}` BIFs.
+    Aead,
 }
 
 fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
@@ -438,16 +325,9 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             32 => Ok(CipherKind::Aes256Ctr),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
-        "aes_128_gcm" => Ok(CipherKind::Aead(AeadCipherKind::Aes128Gcm)),
-        "aes_192_gcm" => Ok(CipherKind::Aead(AeadCipherKind::Aes192Gcm)),
-        "aes_256_gcm" => Ok(CipherKind::Aead(AeadCipherKind::Aes256Gcm)),
-        "aes_gcm" => match key_len {
-            16 => Ok(CipherKind::Aead(AeadCipherKind::Aes128Gcm)),
-            24 => Ok(CipherKind::Aead(AeadCipherKind::Aes192Gcm)),
-            32 => Ok(CipherKind::Aead(AeadCipherKind::Aes256Gcm)),
-            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
-        },
-        "chacha20_poly1305" => Ok(CipherKind::Aead(AeadCipherKind::ChaCha20Poly1305)),
+        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "chacha20_poly1305" => {
+            Ok(CipherKind::Aead)
+        }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -498,40 +378,11 @@ fn build_cipher_state(
                 iv.into(),
             ))))
         }
-        CipherKind::Aead(aead_kind) => {
-            // DREAM extension: streaming AEAD via crypto_init/4.
-            // AES-GCM requires 12-byte IV (96-bit nonce per NIST SP 800-38D).
-            // ChaCha20-Poly1305 also uses 12-byte nonce.
-            // Both OTP and the RustCrypto crates enforce 12 bytes.
-            match &aead_kind {
-                AeadCipherKind::Aes128Gcm => {
-                    if key.len() != 16 || iv.len() != 12 {
-                        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-                    }
-                }
-                AeadCipherKind::Aes192Gcm => {
-                    if key.len() != 24 || iv.len() != 12 {
-                        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-                    }
-                }
-                AeadCipherKind::Aes256Gcm => {
-                    if key.len() != 32 || iv.len() != 12 {
-                        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-                    }
-                }
-                AeadCipherKind::ChaCha20Poly1305 => {
-                    if key.len() != 32 || iv.len() != 12 {
-                        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-                    }
-                }
-            }
-            Ok(CipherStateInner::Aead(AeadStreamState::new(
-                aead_kind,
-                key.to_vec(),
-                iv.to_vec(),
-                encrypt,
-            )))
-        }
+        // AEAD ciphers never reach the streaming state machine: `crypto_init`
+        // and `crypto_one_time` reject them with `badarg` (OTP's `AEAD_CIPHER`
+        // guard) before calling here, and AEAD operations run through
+        // `crypto_one_time_aead/{6,7}`. Defensive arm keeps the match total.
+        CipherKind::Aead => Err(Exception::error(Term::atom(atom_badarg().clone()))),
     }
 }
 
@@ -583,10 +434,16 @@ fn crypto_init_impl(
     let encrypt = parse_encrypt_flag(&flag_or_opts)?;
 
     let kind = resolve_cipher(&name, key_bytes.len())?;
-    // DREAM extension: AEAD ciphers are supported via the streaming path
-    // (OTP rejects them in ng_crypto_init_nif; DREAM adds them as an
-    // additive extension -- pure-BEAM code that avoids AEAD in this path
-    // observes unchanged semantics).
+    // OTP rejects AEAD ciphers in the streaming init path: `ng_crypto_init_nif`
+    // raises `badarg` via the `AEAD_CIPHER` guard
+    // (lib/crypto/c_src/api_ng.c:240-251). Accepting AEAD here would NOT be an
+    // additive extension -- it changes the observable result of a pure-BEAM
+    // `crypto_init(aes_128_gcm, ...)` call from `badarg` to success, which
+    // violates BEAM-compat. AEAD is reached only through the dedicated
+    // `crypto_one_time_aead/{6,7}` MFAs (which OTP also uses).
+    if matches!(kind, CipherKind::Aead) {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
     let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, encrypt)?;
     let arc = CipherStateResource::new(inner);
     Ok(Term::resource(arc.into_resource_ref()))
@@ -686,7 +543,7 @@ fn one_time_impl(
 
     let kind = resolve_cipher(&name, key_bytes.len())?;
     // AEAD ciphers must use crypto_one_time_aead/{6,7} for one-shot use.
-    if matches!(kind, CipherKind::Aead(_)) {
+    if matches!(kind, CipherKind::Aead) {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
     let mut inner = build_cipher_state(kind, &key_bytes, &iv_bytes, encrypt)?;
