@@ -1178,13 +1178,12 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   integer value is accepted and `0` is returned (the current count).
 ///
 /// - `schedulers_online` -- runtime-adjustable online scheduler count.
-///   DREAM is single-scheduler (count is always 1). Accepts any positive
-///   integer in `[1, scheduler_count]`; stores the value in a static cell
-///   for honest read-back and returns the prior value.
+///   DREAM is single-scheduler (count is always 1), so `1` is the only valid
+///   value: any `N < 1` or `N > 1` raises `badarg`, matching OTP's
+///   `erts_set_schedulers_online` EINVAL bounds check
+///   (`erl_process.c:8241-8246`). Returns the prior online count, always `1`.
 ///   OTP: `bif.c::system_flag_2` `am_schedulers_online` ->
-///   `erts_set_schedulers_online`.
-///   STUB: actual scheduler pool resize not implemented; the stored value is
-///   advisory. The OTP-observable prior is always 1.
+///   `erts_set_schedulers_online`. Pool resize is a no-op (single-scheduler).
 ///
 /// - `cpu_topology` -- set the CPU topology used by the scheduler bind logic.
 ///   Deprecated in OTP 17, removed in OTP 18, but still present in some
@@ -1308,24 +1307,29 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                 // integer.
                 //
                 // DREAM is single-scheduler: the count is always 1 and pool
-                // resize is not implemented. We accept any positive integer
-                // (badarg on 0 or negative, matching OTP EINVAL path), store
-                // the value for honest read-back, and return the prior value.
+                // resize is not implemented. OTP validates the request against
+                // the scheduler count -- `erts_set_schedulers_online`
+                // (erl_process.c:8241-8246) returns ERTS_SCHDLR_SSPND_EINVAL
+                // (-> badarg) for `N < 1` and for `N > erts_no_schedulers`.
+                // For a single-scheduler VM that means `1` is the only valid
+                // value; we reject anything else with badarg and return the
+                // prior online count (always 1).
                 //
                 // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
-                // line 5005-5026 (ERTS_SCHDLR_SSPND_DONE path).
+                // line 5005-5026 (ERTS_SCHDLR_SSPND_DONE path);
+                // erl_process.c::erts_set_schedulers_online line 8241-8246
+                // (EINVAL bounds check).
                 // ----------------------------------------------------------
                 "schedulers_online" => {
-                    static SCHEDULERS_ONLINE: OnceLock<Mutex<i64>> = OnceLock::new();
+                    // DREAM has exactly one scheduler.
+                    const SCHEDULER_COUNT: i64 = 1;
                     let n = term_to_non_neg_integer(&value)?;
-                    if n < 1 {
+                    if n < 1 || n > SCHEDULER_COUNT {
                         return Err(Exception::badarg_no_interner());
                     }
-                    let cell = SCHEDULERS_ONLINE.get_or_init(|| Mutex::new(1));
-                    let mut guard = cell.lock().expect("schedulers_online lock poisoned");
-                    let prev = std::mem::replace(&mut *guard, n);
-                    // STUB: pool resize not implemented; value is advisory.
-                    Ok(Term::from(prev))
+                    // The prior online count is always 1 on a single-scheduler
+                    // VM; nothing to resize.
+                    Ok(Term::from(SCHEDULER_COUNT))
                 }
 
                 // ----------------------------------------------------------
@@ -6326,6 +6330,24 @@ mod phase4_iter_tests {
     fn system_flag_schedulers_online_rejects_atom() {
         let r = bif_system_flag_2_inner(atom("schedulers_online"), atom("bad"));
         assert!(r.is_err(), "schedulers_online=atom must be badarg");
+    }
+
+    #[test]
+    fn system_flag_schedulers_online_rejects_above_scheduler_count() {
+        // OTP's erts_set_schedulers_online (erl_process.c:8245) returns
+        // ERTS_SCHDLR_SSPND_EINVAL -> badarg when N > erts_no_schedulers.
+        // DREAM is single-scheduler, so any N > 1 must raise badarg rather
+        // than being silently accepted.
+        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(2));
+        assert!(
+            r.is_err(),
+            "schedulers_online > 1 must be badarg on a single-scheduler VM"
+        );
+        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(64));
+        assert!(
+            r.is_err(),
+            "schedulers_online=64 must be badarg on a single-scheduler VM"
+        );
     }
 
     // -- cpu_topology --
