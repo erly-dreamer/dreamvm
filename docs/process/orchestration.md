@@ -83,8 +83,9 @@ that item, not a second plan stream.
 
 Per merge batch, in order:
 
-1. **Review first.** The fresh-eyes review per loop Q10 has happened
-   -- in the agent's own pass or by a separate reviewer -- before
+1. **Review first.** The fresh-eyes review per loop Q10 -- a
+   review subagent, dispatched either by the working agent or by
+   the orchestrator; never self-review -- has happened before
    integration, and its findings are addressed.
 2. **Verify your own state.** `pwd` + `git log` before merging.
    After worktree hopping, the shell's CWD is often not where you

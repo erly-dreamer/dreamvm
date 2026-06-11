@@ -219,8 +219,8 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - `re:` PCRE2 engine (currently RE2; no lookahead / lookbehind /
   backreferences). PCRE2-only options are discarded with a warning.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
-  shadow OTP `io.beam`, now that the real `io_server` protocol
-  substrate (phases A-D) is in place and solid.
+  shadow OTP `io.beam`. The io_server protocol substrate (phases
+  A-D) is in place; confirm it has proven solid before retiring.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
 - `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
   consumer touch (the common surface is implemented via flate2).
@@ -637,6 +637,7 @@ across other clusters. This section names them as a coherent set.
   harness sharing VmRegistries across tests. Workaround:
   `cargo test ... -- --test-threads=1` for trace tests, or serialize
   via `serial_test` per-binary mutex.
+
 # Erly consumption
 
 Net-new erly crates DREAM should consume for v0.6. Each names a
@@ -1036,7 +1037,7 @@ work but block external evaluators and BEAM-user migration.
   Distinct blockers: `apply_fun` for ExUnit, `telemetry` for
   instrumented tests, `code:load_binary/3` for `meck`.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
-  fold into `docs/profilers.md` when closed.
+  fold into `docs/profilers-guide.md` when closed.
 
 ---
 

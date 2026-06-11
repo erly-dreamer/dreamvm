@@ -274,6 +274,10 @@ not yet implemented, or the correct status if it is).
 
 For each STATUS-MISMATCH or STALE finding: correct the row.
 
+Then run the per-surface key parity re-checks (section 7 under
+"What changes when OTP bumps") -- on any bump, not just major ones;
+`bif-gap-sweep` does not cover new keys on existing BIFs.
+
 ### Step 6: Check the opcode table (major bumps only)
 
 Diff `genop.tab` between old and new OTP.  If opcodes were added,
@@ -411,12 +415,12 @@ cargo xtask verify-otp-fixtures   # must be clean
 cargo xtask gen-all-oracles       # review every FAIL
 cargo xtask gen-asn1-oracle       # full regen; git diff and review
 
-# 5. Compat matrix
+# 5. Compat matrix + per-surface key parity re-checks (any bump;
+#    see "What changes" section 7)
 cargo xtask bif-gap-sweep
 cargo xtask check-compat-matrix
 
 # 6. Opcode table (major bumps only; in erly, not DREAM)
-#    + per-surface key parity re-checks (see "What changes" section 7)
 
 # 7. Full gate
 just preflight
