@@ -319,9 +319,12 @@ pub enum EprofClientError {
    timeout variants: `stop_profiling_with_timeout`, `analyze_with_timeout`,
    `analyze_procs_with_timeout`. Set the deadline generously: these are
    one-time per-profile bookend steps.
-10. **Temp file path is fixed.** `/tmp/erly_eprof_blocking_<peer>.log` is used
-   for `eprof:log/1` and `file:read_file/1`. Tool builders run one
-   profiling pass at a time; concurrent sessions are not supported.
+10. **Temp file path is per-peer / derived from the peer node name.**
+   `/tmp/erly_eprof_blocking_<peer>.log` (the `<peer>` segment is the
+   connection's peer node name, sanitised) is used for `eprof:log/1` and
+   `file:read_file/1`. The path is not caller-configurable. Tool builders
+   run one profiling pass at a time per peer; concurrent sessions against
+   the same peer are not supported.
 
 ## Out of scope
 
