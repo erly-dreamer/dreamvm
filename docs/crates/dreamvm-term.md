@@ -11,10 +11,12 @@ newtype that every other DREAM crate uses as the currency of
 values, plus the in-VM identity wrappers (`AtomIndex`, `Pid`, `Ref`,
 `Port`, `BifRef`) that appear inside `Repr` variants.
 
-Sits at the bottom of the DREAM stack, consuming only `erly-
-symbols` for canonical identity types. Per ADR 0004, the identity
-types are wrapped here for in-VM packing but never forked; the
-canonical identity remains in erly.
+Sits at the bottom of the DREAM stack with no DREAM-crate
+dependencies. It consumes `erly-symbols` for canonical identity
+types, plus `num-bigint` / `num-traits` (the `BigInt` variant) and
+`imbl` (the large-map HAMT). Per ADR 0004, the identity types are
+wrapped here for in-VM packing but never forked; the canonical
+identity remains in erly.
 
 ## Scope
 
@@ -32,7 +34,8 @@ canonical identity remains in erly.
   - `Float(f64)`
   - `Pid(Pid)`, `Ref(Ref)`, `Port(Port)`
   - `Resource(ResourceRef)` -- opaque resource handle (v0.4 P1). Identity-compared;
-    not ETF-serialisable. Lives at layer 4 alongside `Port` in the term ordering.
+    not ETF-serialisable. Ranks with references (rank 2) in the term ordering,
+    matching OTP's magic-reference implementation of NIF resources.
   - `Cons(Box<(Term, Term)>)` -- list cell
   - `Nil`
   - `Tuple(Vec<Term>)`
@@ -69,9 +72,14 @@ canonical identity remains in erly.
   layout: 24-bit index + 16-bit generation + 24-bit reserved. The
   Rust enum discriminant for `Repr::Atom` is compiler-managed; v0.1
   does not manually pack a tag into `AtomIndex`.
-- **`Pid`, `Ref`, `Port`, `NodeName`** -- in-VM wrappers over
-  `erly_symbols` canonical types. Carry the data layout DREAM
-  needs internally; identity semantics delegate to `erly-symbols`.
+- **`Pid`, `Ref`, `Port`** -- `#[repr(transparent)]` in-VM wrappers over
+  the `erly_symbols` canonical types. They appear inside `Repr` variants,
+  so they carry DREAM's in-VM packing while delegating identity semantics
+  to `erly-symbols` (ADR 0004).
+- **`NodeName`** -- a bare `pub use erly_symbols::NodeName` re-export, not a
+  wrapper. Unlike `Pid`/`Ref`/`Port` it is never a `Repr` variant (it does
+  not appear inside `Term`), so there is no in-VM packing to add; wrapping
+  it would be an empty newtype. The canonical type is used directly.
 - **`next_ref_counter()` / `ref_counter_words()`** -- the single
   node-wide unique-reference source. Every ref minted anywhere in a
   DREAM node draws from one `AtomicU64`: `make_ref/0`
@@ -103,9 +111,14 @@ canonical identity remains in erly.
   `Term`. `Eq` matches BEAM's `=:=` (exact equality: same type AND same
   value; `Int` never equals `Float`). `Ord` is BEAM's total term ordering
   (number < atom < ref < fun < port < pid < tuple < map < nil < list <
-  binary), extended with a deterministic tie-break (`Int < Float` on
-  numeric equality; bit-pattern comparison for `±0.0`) to satisfy Rust's
-  `Ord` contract. `Hash` is consistent with `=:=`.
+  binary; resources rank with refs), extended with a deterministic
+  tie-break (`Int < Float` on numeric equality; bit-pattern comparison for
+  `±0.0`) to satisfy Rust's `Ord` contract. `Hash` is consistent with `=:=`.
+  Atom-vs-atom ordering is lexicographic on the UTF-8 atom name (via
+  `AtomIndex::Ord` -> `erly_symbols::Atom`), matching OTP's `erts_cmp_atoms`
+  used by `<`/`>` and `compare/2`; the atom-table-index order OTP uses for
+  *flatmap key layout* is a separate path (`otp_map_key_cmp`). See the Open
+  questions section for the full OTP citation.
 - **Named constructors** (v0.5 A1 widened the public surface):
   `Term::int(i64)`, `Term::binary(Vec<u8>)`, `Term::match_context(..)`,
   plus accessors `Term::as_binary() -> Option<&[u8]>`,
@@ -126,9 +139,10 @@ canonical identity remains in erly.
   (alias for `is_function()`), `is_resource()` (internal/DREAM-additive),
   `is_non_value()` (sentinel check).
 
-  `Term::bigint()` now carries a `debug_assert!` that the value is genuinely
-  outside i64 range, catching any caller that bypasses the eager-demote logic.
-  Without the invariant a non-normalised `BigInt(5)` would cmp-equal but not
+  `Term::bigint()` enforces the normalise-to-`Int` invariant unconditionally:
+  it runs `n.to_i64()` and returns `Repr::Int` when the value fits, so a
+  `Repr::BigInt` can never hold an i64-range value regardless of build mode.
+  Without that invariant a non-normalised `BigInt(5)` would cmp-equal but not
   eq-equal to `Int(5)`, silently breaking the `Ord` contract and all three
   comparison paths (`=:=`, `==`, ETS guards).
 
@@ -230,17 +244,16 @@ canonical identity remains in erly.
   float16(0..4) tie entries (the `known_divergence` marker removed) PLUS three
   `float16_edge` entries (subnormal / overflow / double-rounding) whose expected
   bytes come from live OTP and which fail against the old f32-hop code.
-- **Differential oracle for term ordering (`cargo xtask gen-term-oracle`).**
-  Deferred to v0.2. *Engineering reason:* BEAM term ordering across
-  mixed types (number vs atom vs ref vs pid vs tuple etc.) is transitively
-  exercised by the dreamvm-interp and dreamvm-bif-erlang C2 oracles via real
-  `.beam` execution; a standalone term-ordering oracle requires driving
-  `erl -noshell` with mixed-type comparison inputs that are not expressible
-  in v0.1's integer-only `parse_term_notation`. The atom/float/pid/tuple
-  comparison cases become individually testable against OTP once `Term`
-  has a `Display` impl and `parse_term_notation` supports atoms. *Trigger:*
-  v0.2 term notation parser lands and `dreamvm-term` adds `BigInt` and
-  float comparison edge cases.
+- **Standalone differential oracle for term ordering.** Not built, and not
+  planned as a separate generator. *Engineering reason:* BEAM term ordering
+  across mixed types (number vs atom vs ref vs pid vs tuple etc.) is already
+  exercised against the pinned OTP transitively, through real `.beam`
+  execution in the dreamvm-interp and dreamvm-bif-erlang C2 oracles. A
+  standalone term-ordering oracle would re-verify the same behaviour through
+  a narrower path; the cross-type ordering it would check is covered by the
+  bytecode oracles plus the algebraic property suite here. (There is no
+  `cargo xtask gen-term-oracle` command and no `tests/fixtures/` directory
+  in this crate.)
 
 - **Bigint variant.** `Repr::BigInt(num_bigint::BigInt)` landed at v0.4 P2
   alongside arith BIF promotion. No allocator required: num_bigint manages
@@ -287,66 +300,76 @@ canonical identity remains in erly.
   standalone term) is a deliberate, documented deferral, and it is not on
   the v0.5 acceptance path.
 
-## Definition of done (v0.1)
+## Definition of done
+
+The crate is `Status: ready`. The shipped surface as of v0.5:
 
 - `Term`, `Repr`, `AtomIndex`, `Pid`, `Ref`, `Port`, `BifRef`,
   `NodeName` types defined and public.
-- `Repr` covers `Atom`, `Int(i64)`, `Float(f64)`, `Pid`, `Ref`,
-  `Port`, `Cons`, `Nil`, `Tuple`. Map and Binary variants exist
-  with placeholder representations. `NonValue` sentinel variant
-  added at v0.2 B3a for `#[bif]`-generated wrapper signalling.
+- `Repr` covers the full BEAM term universe plus DREAM-internal
+  sentinels: `Atom`, `Int(i64)`, `BigInt`, `Float(f64)`, `Pid`, `Ref`,
+  `Port`, `Resource`, `Cons`, `Nil`, `Tuple`, `Map(SortedMap)` /
+  `HamtMap` (small/large maps), `Binary` (byte-granular), `Fun`
+  (local + external), `NonValue` (BIF-exception sentinel), and
+  `MatchContext` (binary-match cursor).
 - Conversion helpers (`From` / `Into` impls) between `Term` and
   identity types, between `Term` and primitive Rust types where
   unambiguous.
-- BEAM term ordering implemented on `PartialOrd` / `Ord`.
-- Differential oracle: deferred to v0.2 (see Deferred section).
-  BEAM term ordering is transitively verified by the C2 dreamvm-interp
-  and dreamvm-bif-erlang oracles via real execution paths.
-- Real-fixture tests via `erly-etf` round-trip (encode `Term`,
-  decode via OTP's `binary_to_term/1`, compare): deferred to v0.2.
-  See Open questions / future work below. Constructed-input conversion
-  round-trips and the property-test suite for term ordering cover the
-  v0.1 surface; ETF I/O has no v0.1 consumer.
-- Scope doc bumped to `Status: ready` after the release-readiness
-  walk per ADR 0005.
+- BEAM term ordering on `PartialEq` / `Eq` / `PartialOrd` / `Ord`, plus
+  a `Hash` consistent with `=:=`. Verified differentially via the C2
+  dreamvm-interp and dreamvm-bif-erlang `.beam` oracles plus the
+  algebraic property suite (`tests/term_ordering_property.rs`).
+- Binary match (`BinaryMatchContext`) and construct (`BinaryBuilder`)
+  surfaces with bit-exact integer/float/UTF handling against OTP's
+  `erl_bits.c`; `format_float` matching OTP's Ryu `to_chars` layout.
+- Constructed-input conversion round-trips and the property suite cover
+  the term surface. ETF round-trip real-fixture tests via `erly-etf`
+  remain a v0.6-IN follow-on (no conversion consumer yet; see Open
+  questions).
+- Scope doc at `Status: ready` per ADR 0005.
 
 ## Performance budget
 
-- **Term construction**: zero-cost. `Term::from(Int(42))` is a
+There is no measured per-operation budget yet: this crate has no
+`benches/` directory and no committed Criterion artifact. The hot-path
+operations and their *expected* (not measured) cost shape:
+
+- **Term construction**: expected zero-cost. `Term::from(Int(42))` is a
   `mov` plus a discriminant set; no allocation.
-- **Term comparison** (same-tag, same-rank): under 5ns on the
-  hot path. Integer / float / atom comparisons are direct.
-- **Term comparison** (cross-tag): under 20ns. Pays a small
-  branch cost for the type-rank lookup.
-- **AtomIndex equality**: under 2ns. `#[repr(transparent)]`
-  wrapper over `erly_symbols::AtomId`; the comparison is the
-  same op.
+- **Term comparison** (same-tag, same-rank): expected single-digit ns --
+  integer / float / atom comparisons are direct.
+- **Term comparison** (cross-tag): expected a small constant branch cost
+  for the type-rank lookup on top of the same-rank cost.
+- **AtomIndex equality**: expected ~the cost of a `u64` compare;
+  `#[repr(transparent)]` over `erly_symbols::AtomId`.
 
-Cold-path workloads (BigInt construction, Tuple cloning) are
-"don't be embarrassing" -- not measured at v0.1.
-
-The hot-path numbers above are projections from the `#[repr(transparent)]`
-layout and discriminant-match cost; they are not measured at v0.1. The
-criterion harness lands with v0.2 alongside the bigint variant. The
-budget is "don't be embarrassing" pending that measurement.
+These are projections from the `#[repr(transparent)]` layout and the
+discriminant-match cost, NOT benchmark numbers. Cold-path workloads
+(BigInt construction, Tuple cloning) are "don't be embarrassing." A
+Criterion harness with real numbers is a v0.6 performance-parity item;
+until it lands the stance here is "don't be embarrassing," not a budget
+to certify against.
 
 ## Test strategy
 
-- **Real fixtures**: ETF round-trip. Generate a curated set of
-  Erlang terms via `term_to_binary/1` on the pinned OTP; commit
-  the binaries; tests assert `decode -> Term -> encode` returns
-  the same bytes. Lives in `dreamvm-test-fixtures`.
-- **Constructed-input tests**: term ordering invariants
-  (reflexivity, antisymmetry, transitivity), `AtomIndex` equality
-  (two `AtomIndex(same_atom_id)` are equal), conversion
-  round-trips (`Term::from(x).try_into().unwrap() == x`).
-- **Property tests**: term-ordering invariants over generated
-  inputs (use `proptest` against a `proptest::strategy::Strategy`
-  for `Term`).
-- **Differential tests against C BEAM**: BEAM term ordering on
-  the curated input set. Oracle deferred to v0.2 (see below); the
-  C2 oracle pass covers dreamvm-bif-erlang and dreamvm-interp, which
-  transitively exercise term ordering on real `.beam` execution paths.
+- **Unit tests**: large in-module suites in `term.rs`, `atom_index.rs`,
+  `binary_builder.rs`, and `match_context.rs` cover ordering arms,
+  `=:=`/`==` semantics, the Hash/Eq contract, fun local-vs-external
+  rules, map comparison, and bit-exact binary match/construct paths.
+  The float / f16 golden values are pinned against the mise-pinned OTP
+  (`float_fmt.rs`, `binary_builder.rs`).
+- **Property tests**: `tests/term_ordering_property.rs` checks the
+  algebraic order invariants (reflexivity, antisymmetry, transitivity,
+  totality) over generated terms, plus deep-cons-chain regression tests
+  that the iterative Hash/Eq/Ord/Drop impls do not overflow the stack.
+  `tests/map_sort_invariant.rs` and `tests/match_context_property.rs`
+  cover the map sort invariant and binary extraction.
+- **Differential tests against C BEAM**: BEAM term ordering across mixed
+  types is exercised transitively through the C2 dreamvm-interp and
+  dreamvm-bif-erlang `.beam` oracles, which run real bytecode against the
+  pinned OTP. There is no standalone term-ordering oracle generator.
+- **ETF round-trip real-fixture tests**: a v0.6-IN follow-on, triggered
+  when a `Term <-> erly_etf::Term` conversion consumer exists.
 
 ## Runtime stance
 
@@ -359,6 +382,7 @@ foundation tier.
 - `erly-symbols` (workspace dep). Identity types.
 - `num-bigint` (workspace dep). Bigint variant (v0.4 P2).
 - `num-traits` (workspace dep). `ToPrimitive` for BigInt-to-f64 in mixed comparisons.
+- `imbl` (workspace dep). Persistent HAMT backing `Repr::HamtMap` (large maps, >32 entries).
 
 No DREAM-crate dependencies; this is the foundation.
 
@@ -467,13 +491,18 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
 
 ### v0.4 P1 open questions
 
-- **Resource term ordering position.** DREAM assigns `Repr::Resource`
-  rank 4 (shared with Port; Port < Resource within the rank). OTP does
-  not define a canonical term ordering slot for NIF resources (they are
-  not exposed to Erlang's `<`/`>` operators in the C NIF model). The
-  pointer-address tiebreak within rank 4 gives a deterministic total
-  order. If a future OTP release defines a canonical resource rank,
-  revisit at G2 alongside the exception-class audit.
+- **Resource term ordering position. RESOLVED.** DREAM ranks
+  `Repr::Resource` with references (rank 2): OTP implements NIF resources
+  as magic references carrying the `_TAG_HEADER_REF` header, and
+  `tag_val_def` maps them to `REF_DEF` (`erl_term.h:1452`), the same type
+  tag ordinary refs use in `compare_terms` (`utils.c:2255`). Resources
+  therefore sort after atoms (rank 1) and before funs (rank 3); within the
+  rank an ordinary ref sorts before a resource, and resource-vs-resource
+  ties break on `Arc`-pointer order. OTP does not expose resource-vs-ref
+  ordering to Erlang's `<`/`>` operators (the C NIF model), so this is a
+  deterministic DREAM-internal total order rather than an OTP-observable
+  one. (The earlier rank-4/shared-with-Port note was superseded when the
+  rank moved to refs; see `term_rank` and `resource_ranks_with_references`.)
 
 - **Resource `Display` format.** LANDED at G2-prep. DREAM prints
   `#Resource<type_name>`. OTP stores NIF resources as magic references

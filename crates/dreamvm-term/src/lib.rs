@@ -25,13 +25,15 @@
 //! - Exception machinery (`dreamvm-error`).
 //! - BIF dispatch table population (`dreamvm-bif-erlang` and family).
 //! - ETF encode / decode (`erly-etf`).
-//! - Map and binary heap layout -- deferred to v0.2 with `dreamvm-gc`.
-//! - Bigint arithmetic -- deferred to v0.2 with the allocator subsystem.
+//! - The GC binary heap (refc / sub-binary) layout. `Repr::Binary` is
+//!   byte-granular here; the bit-level heap-binary rework lives with the
+//!   GC binary work (see the scope doc's Deferred section).
 //!
 //! # Layer
 //!
-//! Layer 4 (foundation). Depends only on `erly-symbols`. No DREAM
-//! crate dependencies. Pure data + algorithms; no async, no I/O.
+//! Layer 4 (foundation). No DREAM crate dependencies; depends only on
+//! the workspace `erly-symbols`, `num-bigint`, `num-traits`, and `imbl`
+//! crates. Pure data + algorithms; no async, no I/O.
 //!
 //! # BEAM term ordering
 //!
@@ -41,8 +43,7 @@
 //! number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
 //! ```
 //!
-//! Fun and binary are absent in v0.1; the rank slots are reserved in
-//! the ordering code. See `term::term_rank` for the mapping.
+//! Resources rank with refs. See `term::term_rank` for the full mapping.
 
 mod atom_index;
 mod bif_ref;

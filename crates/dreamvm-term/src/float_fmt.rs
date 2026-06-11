@@ -23,7 +23,8 @@
 //!
 //! Rust's standard library uses a Ryu-derived shortest-digits algorithm for `{}`
 //! and `{:e}` on `f64`, producing the *same* digit sequence as OTP's Ryu (verified
-//! empirically against OTP-28 across the golden cases in the tests below). We
+//! empirically against the mise-pinned OTP 29.0.1 across the golden cases in the
+//! tests below). We
 //! therefore lean on `{:e}` to obtain `(sign, digits, scientific_exponent)` and
 //! then apply OTP's `to_chars()` layout rules verbatim. We do not re-implement
 //! Ryu's digit generation -- only OTP's layout decision on top of it.
@@ -40,7 +41,8 @@
 //! - `sci_exp` (the `{:e}` exponent) equals OTP's `scientific_exponent`.
 //! - hence `ryu_exponent = sci_exp - (olength - 1)`.
 
-/// Formats an `f64` exactly as OTP-28's `io_lib:format("~w", [F])` would.
+/// Formats an `f64` exactly as OTP's `io_lib:format("~w", [F])` would
+/// (verified against the mise-pinned OTP 29.0.1; see the golden tests).
 ///
 /// NaN and the infinities are not representable as Erlang floats and cannot occur
 /// in a `Repr::Float` carrying a value produced by BEAM bytecode. We still format
@@ -184,12 +186,12 @@ fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_ex
 mod tests {
     use super::format_float;
 
-    /// Golden values captured from OTP-28 (mise erlang 28.3) via
+    /// Golden values captured from the mise-pinned OTP 29.0.1 via
     /// `erl -noshell -eval 'io:format("~w~n",[F]), halt().'`.
     ///
-    /// Each pair is `(input f64, exact OTP-28 string)`. These pin the
+    /// Each pair is `(input f64, exact OTP string)`. These pin the
     /// `io_lib:format("~w"/"~p", [F])` output shape against the reference VM.
-    const OTP28_GOLDEN: &[(f64, &str)] = &[
+    const OTP_GOLDEN: &[(f64, &str)] = &[
         // --- task-specified key cases ---
         (1.0, "1.0"),
         (0.0, "0.0"),
@@ -248,12 +250,12 @@ mod tests {
     ];
 
     #[test]
-    fn matches_otp28_golden_values() {
-        for (input, expected) in OTP28_GOLDEN {
+    fn matches_otp_golden_values() {
+        for (input, expected) in OTP_GOLDEN {
             let got = format_float(*input);
             assert_eq!(
                 &got, expected,
-                "format_float({input:?}) = {got:?}, OTP-28 expects {expected:?}"
+                "format_float({input:?}) = {got:?}, OTP 29.0.1 expects {expected:?}"
             );
         }
     }
@@ -261,7 +263,7 @@ mod tests {
     #[test]
     fn integer_valued_floats_keep_trailing_dot_zero() {
         // The core gap over Rust's `{}`: a float never prints as a bare integer.
-        for (input, _) in OTP28_GOLDEN {
+        for (input, _) in OTP_GOLDEN {
             let s = format_float(*input);
             assert!(
                 s.contains('.') || s.contains('e'),
@@ -280,7 +282,7 @@ mod tests {
     fn every_output_round_trips_to_the_same_bits() {
         // The whole point of the shortest-round-trip algorithm: parsing the string
         // back yields the identical f64. (Erlang's lexer accepts this float syntax.)
-        for (input, _) in OTP28_GOLDEN {
+        for (input, _) in OTP_GOLDEN {
             let s = format_float(*input);
             let reparsed: f64 = s.parse().expect("OTP float syntax parses as Rust f64");
             assert_eq!(

@@ -456,7 +456,7 @@ fn bigint_to_f64(n: &NumBigInt) -> f64 {
 /// matching C BEAM exactly: a single-rounding `f64 -> f16` conversion,
 /// round-to-nearest, ties-to-even.
 ///
-/// On the targets the pinned OTP 28.3 ships on (x86-64, where `_Float16` is
+/// On the targets the pinned OTP 29.0.1 ships on (x86-64, where `_Float16` is
 /// available, `erts/emulator/beam/erl_bits.c:45-53`), BEAM converts a
 /// `Float:16` value with `FP16_FROM_FP64(x)` = `(_Float16) x` -- a SINGLE
 /// IEEE rounding from f64 straight to f16 (lines 47, 1404-1411). The software
@@ -472,7 +472,7 @@ fn bigint_to_f64(n: &NumBigInt) -> f64 {
 /// FULL dropped f64 tail (guard + sticky), ties-to-even; saturate to +/-inf
 /// when the f16 exponent reaches 31 (including a rounding carry); handle
 /// subnormals (unbiased exponent < -14) and underflow to signed zero.
-/// Differentially verified against live OTP 28.3 over 2000 random f64 values
+/// Differentially verified against live OTP 29.0.1 over 2000 random f64 values
 /// plus the boundary set in the unit tests.
 ///
 /// OTP source: `erts/emulator/beam/erl_bits.c` `FP16_FROM_FP64` (lines 45-53,
@@ -743,7 +743,7 @@ mod tests {
     /// `<<F:16/float>>` round-to-nearest, ties-to-even, matching C BEAM.
     ///
     /// The values are `1.0 + N*(0.5/1024)` -- the same inputs the interp f16
-    /// oracle pins against OTP 28.3. N=1 and N=3 are exact half-ulp TIES that
+    /// oracle pins against OTP 29.0.1. N=1 and N=3 are exact half-ulp TIES that
     /// must round to the EVEN mantissa (0 and 2 respectively), which a
     /// truncating conversion gets wrong (it would give 0 and 1).
     ///
@@ -771,7 +771,7 @@ mod tests {
         }
     }
 
-    /// `f64_to_f16_bits` against values verified against LIVE OTP 28.3 that
+    /// `f64_to_f16_bits` against values verified against LIVE OTP 29.0.1 that
     /// distinguish single-rounding (the `_Float16` hardware path) from the
     /// f64->f32->f16 double-rounding software fallback, and exercise the
     /// subnormal / overflow / NaN edges.
