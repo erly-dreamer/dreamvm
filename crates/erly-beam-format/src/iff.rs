@@ -600,8 +600,11 @@ fn decode_atu8_entries(
 ///
 /// Returns `None` for values >= 0x800 (>= 2048); this matches
 /// `beam_lib:decode_arg_val/1`'s documented 2047-byte cap, which is
-/// sufficient for any atom-name length that OTP permits (max 255 bytes
-/// for the binary representation, even after UTF-8 expansion).
+/// sufficient for any atom-name length that OTP permits. OTP caps atom
+/// names at `MAX_ATOM_CHARACTERS` = 255 *Unicode characters*
+/// (`erts/emulator/beam/atom.h`), with a theoretical UTF-8 byte bound
+/// of `MAX_ATOM_SZ_LIMIT` = 4 * 255 = 1020 bytes; the 2047-byte cap
+/// clears both.
 fn decode_beam_arg_val(data: &[u8], pos: usize) -> Option<(usize, usize)> {
     let b = *data.get(pos)?;
     if b & 0x08 == 0 {
