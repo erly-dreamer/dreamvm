@@ -477,45 +477,49 @@ fn layer_map() -> HashMap<&'static str, u32> {
     entries.iter().copied().collect()
 }
 
-fn cmd_check_layers() -> Result<(), String> {
-    let metadata = MetadataCommand::new()
-        .exec()
-        .map_err(|e| format!("cargo metadata failed: {e}"))?;
-
-    let layers = layer_map();
-
-    // Build-time and test-only crates are exempt from layer enforcement.
-    // `xtask` is the build-time runner; `dreamvm-test-harness` and
-    // `dreamvm-test-fixtures` are test infrastructure consumed only as
-    // [dev-dependencies] of the runtime crates. `dreamvm-bif-macro` is a
-    // proc-macro crate (compile-time tooling); it sits outside the runtime
-    // layer graph per ADR 0001.
-    let excluded: HashSet<&str> = [
+/// Crates exempt from layer enforcement (build-time / test-only / proc-macro).
+///
+/// `xtask` is the build-time runner; `dreamvm-test-harness`,
+/// `dreamvm-test-fixtures`, and `dreamvm-test-epmd` are test infrastructure
+/// consumed only as [dev-dependencies] of the runtime crates;
+/// `dreamvm-bif-macro` is a proc-macro crate (compile-time tooling); and
+/// `dreamvm-acceptance` drives the shipped `dreamvm-cli` binary as OS processes
+/// over real sockets. All sit outside the runtime layer graph per ADR 0001.
+///
+/// Single source of truth so `cmd_check_layers`, the same-layer-DAG check, and
+/// the coverage test agree on the exempt set.
+fn layer_excluded_crates() -> HashSet<&'static str> {
+    [
         "xtask",
         "dreamvm-test-harness",
         "dreamvm-test-fixtures",
         "dreamvm-test-epmd",
         "dreamvm-bif-macro",
-        // v0.5 G1: the whole-system acceptance harness. It links no runtime
-        // crate -- it drives the shipped `dreamvm-cli` binary as OS processes
-        // and speaks the wire over real sockets -- so it sits outside the
-        // runtime layer graph, like the other test-infra crates above.
         "dreamvm-acceptance",
     ]
     .iter()
     .copied()
-    .collect();
+    .collect()
+}
 
-    let workspace_names: HashSet<String> = metadata
-        .workspace_packages()
-        .iter()
-        .map(|p| p.name.to_string())
-        .collect();
-
+/// Detect upward layer violations in a workspace dependency graph.
+///
+/// Pure logic, decoupled from `cargo_metadata` so it can be exercised with a
+/// planted graph. `deps_by_crate` maps each in-workspace crate to its
+/// runtime (non-dev/non-build) workspace dependency names. Returns one error
+/// string per problem: a crate missing from the layer map, a dependency
+/// missing from the layer map, or a dependency that sits at a higher layer
+/// than its dependent (the upward violation ADR 0001 forbids).
+fn check_upward_violations(
+    layers: &HashMap<&str, u32>,
+    excluded: &HashSet<&str>,
+    workspace_names: &HashSet<String>,
+    deps_by_crate: &[(String, Vec<String>)],
+) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
 
-    for package in metadata.workspace_packages() {
-        let name = package.name.as_str();
+    for (name, deps) in deps_by_crate {
+        let name = name.as_str();
         if excluded.contains(name) {
             continue;
         }
@@ -527,13 +531,8 @@ fn cmd_check_layers() -> Result<(), String> {
             continue;
         };
 
-        for dep in &package.dependencies {
-            // Dev-dependencies and build-dependencies are exempt: they do
-            // not enter the published runtime dep graph. See ADR 0001.
-            if dep.kind == DependencyKind::Development || dep.kind == DependencyKind::Build {
-                continue;
-            }
-            let dep_name = dep.name.as_str();
+        for dep_name in deps {
+            let dep_name = dep_name.as_str();
             // We only enforce against workspace crates. External deps
             // are always allowed.
             if !workspace_names.contains(dep_name) {
@@ -557,6 +556,45 @@ fn cmd_check_layers() -> Result<(), String> {
             }
         }
     }
+
+    errors
+}
+
+fn cmd_check_layers() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+
+    let layers = layer_map();
+    let excluded = layer_excluded_crates();
+
+    let workspace_names: HashSet<String> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+
+    // Collect each crate's runtime (non-dev/non-build) workspace dependencies,
+    // then run the pure violation check.
+    let deps_by_crate: Vec<(String, Vec<String>)> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|package| {
+            let deps = package
+                .dependencies
+                .iter()
+                .filter(|dep| {
+                    // Dev-dependencies and build-dependencies are exempt: they
+                    // do not enter the published runtime dep graph. See ADR 0001.
+                    dep.kind != DependencyKind::Development && dep.kind != DependencyKind::Build
+                })
+                .map(|dep| dep.name.to_string())
+                .collect();
+            (package.name.to_string(), deps)
+        })
+        .collect();
+
+    let mut errors = check_upward_violations(&layers, &excluded, &workspace_names, &deps_by_crate);
 
     // ------------------------------------------------------------------
     // Same-layer DAG acyclicity check (post-mortem #8).
@@ -709,21 +747,100 @@ mod tests {
             .exec()
             .expect("cargo metadata must succeed in the workspace");
         let layers = layer_map();
-        let excluded: HashSet<&str> = [
-            "xtask",
-            "dreamvm-test-harness",
-            "dreamvm-test-fixtures",
-            "dreamvm-bif-macro",
-        ]
-        .iter()
-        .copied()
-        .collect();
+        let excluded = layer_excluded_crates();
 
         let result = check_same_layer_dag(&metadata, &layers, &excluded);
         assert!(
             result.is_ok(),
             "same-layer cycle detected in workspace: {:?}",
             result.err()
+        );
+    }
+
+    /// Every workspace crate must appear in `layer_map` (or be on the exempt
+    /// list). The layer map is the authoritative layer assignment for the whole
+    /// workspace; a crate missing from it makes `check-layers` emit a "not in
+    /// the layer map" error. This test catches a freshly-added crate that was
+    /// never given a layer -- before it ever reaches the `just gate` run.
+    #[test]
+    fn every_workspace_crate_is_in_layer_map_or_excluded() {
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .exec()
+            .expect("cargo metadata must succeed in the workspace");
+        let layers = layer_map();
+        let excluded = layer_excluded_crates();
+
+        let missing: Vec<String> = metadata
+            .workspace_packages()
+            .iter()
+            .map(|p| p.name.to_string())
+            .filter(|name| !excluded.contains(name.as_str()) && !layers.contains_key(name.as_str()))
+            .collect();
+
+        assert!(
+            missing.is_empty(),
+            "workspace crate(s) absent from layer_map (and not excluded): {missing:?}. \
+             Add each to `layer_map` in crates/xtask/src/main.rs or to \
+             `layer_excluded_crates` if it is build/test-only."
+        );
+    }
+
+    /// `check_upward_violations` must flag a planted upward edge: a low-layer
+    /// crate depending on a higher-layer crate. This is the exact violation
+    /// ADR 0001 forbids and the gate exists to catch.
+    #[test]
+    fn check_upward_violations_flags_planted_upward_edge() {
+        let layers: HashMap<&str, u32> =
+            [("low-crate", 4), ("high-crate", 7)].into_iter().collect();
+        let excluded: HashSet<&str> = HashSet::new();
+        let workspace_names: HashSet<String> = ["low-crate", "high-crate"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        // low-crate (layer 4) depends on high-crate (layer 7): upward violation.
+        let deps_by_crate = vec![
+            ("low-crate".to_string(), vec!["high-crate".to_string()]),
+            ("high-crate".to_string(), vec![]),
+        ];
+
+        let errors = check_upward_violations(&layers, &excluded, &workspace_names, &deps_by_crate);
+        assert_eq!(
+            errors.len(),
+            1,
+            "expected exactly one violation: {errors:?}"
+        );
+        assert!(
+            errors[0].contains("upward layer violation")
+                && errors[0].contains("low-crate")
+                && errors[0].contains("high-crate"),
+            "violation message must name the offending edge: {errors:?}"
+        );
+    }
+
+    /// The mirror case: a downward edge (high layer -> low layer) is allowed
+    /// and produces no violation. Guards against a sign-flip regression in the
+    /// comparison that would make the gate reject every legal dependency.
+    #[test]
+    fn check_upward_violations_allows_downward_edge() {
+        let layers: HashMap<&str, u32> =
+            [("low-crate", 4), ("high-crate", 7)].into_iter().collect();
+        let excluded: HashSet<&str> = HashSet::new();
+        let workspace_names: HashSet<String> = ["low-crate", "high-crate"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        // high-crate (7) depends on low-crate (4): cleanly downward, no error.
+        let deps_by_crate = vec![
+            ("high-crate".to_string(), vec!["low-crate".to_string()]),
+            ("low-crate".to_string(), vec![]),
+        ];
+
+        let errors = check_upward_violations(&layers, &excluded, &workspace_names, &deps_by_crate);
+        assert!(
+            errors.is_empty(),
+            "downward dependency must not produce a violation: {errors:?}"
         );
     }
 }
