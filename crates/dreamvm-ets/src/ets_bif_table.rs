@@ -905,8 +905,9 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 40 BIFs covering the OTP `ets:*` surface
-/// needed for OTP-behaviour and Phoenix acceptance (including the
+/// Static ETS BIF registry: 39 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
+/// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
 /// Phoenix.Tracker.State requires, plus `select_count/2`, `rename/2`,
 /// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
