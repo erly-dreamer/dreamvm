@@ -11940,6 +11940,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if y_idx < y_top {
             self.process.y_stack[y_top - 1 - y_idx] = Term(Repr::Nil);
         }
+        // `try_case` is only reached through exception unwinding, which sets
+        // X[0] to NON_VALUE; OTP guards this with `ASSERT(is_non_value(x(0)))`
+        // (debug-only). Mirror it with a `debug_assert!`: in a debug/test build
+        // a stray X[0] value here means an interpreter bug routed control into
+        // a handler without unwinding, which the class-atom move below would
+        // silently clobber. Compiled out in release, like OTP's ASSERT.
+        debug_assert!(
+            self.process.x_regs[0].is_non_value(),
+            "try_case entered with a live X[0] ({:?}); only exception unwinding \
+             reaches try_case, and it sets X[0] = NON_VALUE",
+            self.process.x_regs[0]
+        );
         // Move class atom from X[3] to X[0].
         // OTP try_case: x(0) = x(3);
         self.process.x_regs[0] = self.process.x_regs[3].clone();
