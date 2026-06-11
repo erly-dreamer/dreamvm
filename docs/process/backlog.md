@@ -933,13 +933,13 @@ direction already settled.
 - **Daemon banners pollute the `dream erl` UX.** "halt requested ..."
   / "shutdown complete" / boot-path banners print to the tty where
   OTP prints nothing. Demote to tracing (or gate on shell mode).
-- **Eshell banner reports a stale DREAM version.** The banner says
-  `Eshell V0.4.0` (fed by `erlang:system_info(version)` =
-  CARGO_PKG_VERSION, still 0.4.0 though v0.5 shipped); OTP prints the
-  ERTS version (`V17.0.1`). Two-part decision: bump the workspace
-  version, and decide whether `system_info(version)` should report a
-  DREAM version or emulate the pinned ERTS version string for tool
-  compat.
+- **Workspace Cargo version is stale (0.4.0; v0.5 shipped).** Leaks
+  into the DREAM-identity surfaces only: `system_version`, the CLI
+  boot/daemon banners, and the CBOR crashdump header.
+  (`system_info(version)` no longer leaks it -- that key now reports
+  the emulated ERTS version per the 2026-06-12 compat survey.) Bump
+  `Cargo.toml workspace.package.version` when v0.6 versioning is
+  decided; the strings self-heal.
 
 - **Interp-level intercepts unreachable via dynamic apply
   (PARTIALLY RESOLVED).** The `dispatch_runtime_bif` family
