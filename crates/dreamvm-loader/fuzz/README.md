@@ -4,7 +4,7 @@
 
 Enforces the resilience.md guarantee for the loader tier:
 
-> A malformed `.beam` file produces `Err(LoadError::...)`, not a panic.
+> A malformed `.beam` file produces `Err(LoaderError::...)`, not a panic.
 > The caller decides whether to abort, log, or surface the error.
 
 Any input that causes `parse_beam` to panic rather than return `Err` is a
