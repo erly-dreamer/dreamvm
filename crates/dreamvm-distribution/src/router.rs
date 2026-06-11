@@ -950,32 +950,17 @@ pub fn collect_dist_events(
                     });
                     Ok(true)
                 }
-                (true, AltactTarget::Name(name)) => {
-                    // Name pre-filter: skip for unknown names.
-                    if atom_table.by_name(name.as_str()).is_none() {
-                        return Ok(false);
-                    }
-                    let reason_term = etf_to_dream(payload, atom_table)
-                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
-                    // Carry the name as a RegSend-style string; the apply path
-                    // resolves whereis and delivers the exit via DistEvent::Exit.
-                    // There is no DistEvent::RegExit, so we defer the name
-                    // resolution to the route_message shim (apply via
-                    // DistEvent is not feasible without a new variant).
-                    // For now push an Exit only if the name is interned and
-                    // the apply path will resolve it; since collect has no
-                    // ProcessTable, this arm falls through to Ok(false) so the
-                    // route_message fallback handles it.
-                    //
-                    // Suppress the unused variable warning while the fallback
-                    // path is in place.
-                    let _ = reason_term;
-                    Ok(false) // route_message fallback handles name-targeted exit
-                }
-                // Alias-targeted exit or unknown future variant: silently drop.
-                // ProcessTable has no alias -> exit mapping; OTP's alias exit
-                // is intercepted at the owner via the alias registry which DREAM
-                // does not yet expose to the exit path.
+                // Name- and alias-targeted exits need a ProcessTable to resolve
+                // the target, which the collect path does not have. There is no
+                // `DistEvent::RegExit` / `AliasExit` variant, so these cannot be
+                // represented on the inbox-driven (live node) path and return
+                // `false` here. The synchronous `route_message` path (used by
+                // the single-peer client/server drivers) DOES resolve and
+                // deliver both -- see the `(true, AltactTarget::Name | Alias)`
+                // arms there. Delivering these on the inbox path is a tracked
+                // cross-crate follow-up (new resources `DistEvent` variants +
+                // scheduler drain arms). OTP resolves both and dispatches the
+                // exit (`dist.c:2649-2683`).
                 _ => Ok(false),
             }
         }
@@ -2493,8 +2478,21 @@ pub fn route_message(
                     let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
                     push_exit_signal(table, &target, from.clone(), exit_reason, false)
                 }
-                // Alias-targeted exit or future AltactTarget variant: silently drop.
-                // DREAM's ProcessTable has no alias-exit routing path.
+                (true, AltactTarget::Alias(alias)) => {
+                    // Alias-targeted exit: resolve the alias ref to its owning
+                    // pid and deliver the exit (EXIT2 semantics, not
+                    // link-propagated). OTP passes the alias ref straight to
+                    // `erts_proc_sig_send_dist_exit`, which resolves it to the
+                    // owner at delivery time (`dist.c:2649-2683`). A
+                    // deregistered / unaliased ref is a no-op.
+                    let Some(owner) = table.alias_table.get(&alias).cloned() else {
+                        return RouteOutcome::Dropped;
+                    };
+                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
+                    push_exit_signal(table, &owner, from.clone(), exit_reason, false)
+                }
+                // Future AltactTarget variant (the enum is #[non_exhaustive]):
+                // silently drop until DREAM learns to route it.
                 _ => RouteOutcome::Dropped,
             }
         }
@@ -5115,12 +5113,15 @@ mod tests {
         }
     }
 
-    /// ALTACT_SIG_SEND with is_exit=true, Alias target is silently dropped.
+    /// ALTACT_SIG_SEND with is_exit=true, Alias target resolves the alias ref
+    /// to its owning pid and delivers a (non-link-propagated) exit signal.
     ///
-    /// DREAM's ProcessTable has no alias-exit routing path; the alias-targeted
-    /// exit case is dropped matching the erly-node-blocking behaviour.
+    /// OTP passes the alias ref straight to `erts_proc_sig_send_dist_exit`,
+    /// which resolves it to the owning process at delivery time
+    /// (`dist.c:2649-2683`). A BEAM process that handed out an alias and
+    /// expects a remote peer to `exit(Alias, Reason)` must see the exit.
     #[test]
-    fn altact_sig_send_alias_exit_is_dropped() {
+    fn altact_sig_send_alias_exit_delivers_to_owner() {
         let at = atom_table();
         let mut table = process_table(&at);
         let owner = spawn_pid(&mut table);
@@ -5138,13 +5139,49 @@ mod tests {
 
         let outcome = route_message(msg, &mut table, &at);
         assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "ALTACT_SIG_SEND alias-targeted exit must be dropped (no alias-exit \
-             path in DREAM ProcessTable); got {outcome:?}"
+            matches!(outcome, RouteOutcome::SignalPushed { .. }),
+            "ALTACT_SIG_SEND alias-targeted exit must push an exit to the owner; \
+             got {outcome:?}"
         );
-        // Owner mailbox and signal queue must be untouched.
-        let proc = table.get(&owner).unwrap();
-        assert_eq!(proc.signal_queue.len(), 0, "no signals pushed");
+        let proc = table.get_mut(&owner).unwrap();
+        assert_eq!(
+            proc.signal_queue.len(),
+            1,
+            "one exit signal queued for owner"
+        );
+        match proc.signal_queue.pop().unwrap() {
+            Signal::Exit { link_exit, .. } => {
+                assert!(
+                    !link_exit,
+                    "ALTACT_SIG alias exit must NOT be link-propagated (EXIT2 semantics)"
+                );
+            }
+            other => panic!("expected Signal::Exit; got {other:?}"),
+        }
+    }
+
+    /// ALTACT_SIG_SEND alias-targeted exit to a deregistered/unknown alias ref
+    /// is a no-op (OTP drops it; the owner is gone or the alias was cleared).
+    #[test]
+    fn altact_sig_send_alias_exit_unknown_alias_is_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let unknown_alias = make_erl_ref(77);
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Alias(unknown_alias),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "exit to an unknown alias ref must be dropped; got {outcome:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
