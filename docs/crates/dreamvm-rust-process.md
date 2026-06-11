@@ -6,10 +6,17 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-Lets a Rust struct act as a first-class BEAM process: the struct
-implements a trait that receives messages from the scheduler mailbox,
-sends messages to other processes, and participates in supervision
-trees exactly like a BEAM process.
+Lets a Rust struct act as a BEAM process: the struct implements a
+trait that receives messages from its mailbox, may mutate its state,
+and returns reply terms. The process is registered in the process
+table with a real `Pid`, so other processes can address it, and it
+exits through the same `ProcessTable::exit_process` path that
+propagates exit signals to links and delivers `DOWN` to monitors.
+
+At v0.4 the trait body itself cannot establish links/monitors or send
+to peers from inside `handle_message`; full supervision-tree
+participation (a Rust process linking to and monitoring its own peers
+from its body) is deferred to G1 -- see *Deferred from v0.4 scope*.
 
 This is the first real consumer of `dreamvm-resources` (post-mortem
 item #9 from the v0.3 post-mortem): a Rust process wraps its state in
@@ -28,8 +35,10 @@ Per plan.md B2: Rust-as-process; first real consumer of
 ### v0.4 deliverable
 
 - `RustProcess` trait: `handle_message(&mut self, msg: Term) -> Vec<Term>`.
-- Spawn integration: a `RustProcess` impl can be spawned via the
-  scheduler, receiving a `Pid` and appearing in the process table.
+- Spawn integration: a `RustProcess` impl is spawned via
+  `spawn_rust_process`, receiving a `Pid` and appearing in the process
+  table (full `Scheduler` run-queue integration deferred -- see
+  *Runtime stance*).
 - `Resource<T>` wrapping of process state: GC drop hook fires on
   process exit.
 - Mailbox integration: messages sent to the process's `Pid` arrive via
@@ -62,36 +71,48 @@ Per plan.md B2: Rust-as-process; first real consumer of
 
 ## Test strategy
 
-- Unit tests: spawn a `RustProcess`, send it a message, assert
-  `handle_message` sees the message.
-- Integration test: `RustProcess` sends a message back to the spawning
-  process; spawner receives it via mailbox.
+- Unit tests: spawn a `RustProcess`, send it a message via
+  `ProcessTable::send`, drive the host, and assert `handle_message`
+  saw the message (delivery and arrival order).
+- Reply test: `handle_message` returns reply terms; `host.drive`
+  surfaces them to the caller. (At v0.4 replies are returned to the
+  driving caller, not routed into a second process's mailbox -- the
+  trait body cannot send to peers yet; that lands with G1 linking.)
 - Drop-hook test: verify the `ResourceDropHook` fires when the process
   exits (addresses post-mortem #5 + #9).
 
 ## Runtime stance
 
-Async-capable. Depends on `tokio` indirectly via `dreamvm-sched`.
-The `RustProcess` trait body is free to perform I/O.
+Synchronous at v0.4: the `RustProcessHost` is driven directly by the
+caller via `host.drive(&mut table)`, which flushes pending mailbox
+messages through `handle_message`. The crate does not depend on
+`tokio` or `dreamvm-sched` (see the manifest); full `Scheduler` run-
+queue integration is deferred to the milestone that needs it. The
+`RustProcess` trait body must not block the driving thread (see the
+`handle_message` contract in `trait_def.rs`).
 
-## Dependencies (planned for B2)
+## Dependencies
 
-- `dreamvm-term` (workspace dep). `Term`, `Repr`, `Pid`,
-  `ResourceRef`, `ErasedResource` (relocated here at P1).
-- `dreamvm-resources` (workspace dep). `Resource<T>` typed wrapper.
-- `dreamvm-gc` (workspace dep). `ResourceDropHook`,
-  `NoopResourceDropHook` -- B2 ships a non-noop hook impl that
-  replaces the P1-installed stub at the two production call sites.
-- `dreamvm-process` (workspace dep). `ProcessTable`.
-- `dreamvm-mailbox` (workspace dep). `Mailbox`.
+- `dreamvm-term` (path dep). `Term`, `Repr`, `ResourceRef`.
+- `dreamvm-resources` (path dep). `Resource<T>` typed wrapper.
+- `dreamvm-gc` (path dep). `ForceCloseResourceDropHook` -- the non-noop
+  hook re-exported from here that replaces the P1-installed
+  `NoopResourceDropHook` at the two production call sites.
+- `dreamvm-process` (path dep). `ProcessTable`, `SpawnOpts`,
+  `ExitReason`.
+- `dreamvm-mailbox` (path dep). `RecvResult` (mailbox drain).
+- `dreamvm-atom-table` (path dep). `AtomTable` for constructing a
+  `ProcessTable` (load-bearing in spawn/tests).
+- `erly-symbols` (workspace dep). Canonical `Pid` (ADR 0004 -- identity
+  types live in `erly-symbols`; this crate does not wrap them).
 
 ## Definition of done (v0.4 B2)
 
 - [x] `RustProcess` trait implemented and unit-tested.
-- [x] Spawn + message + exit lifecycle covered by 13 unit tests +
+- [x] Spawn + message + exit lifecycle covered by 14 unit tests +
   1 doctest.
 - [x] Drop-hook fires on process exit (addresses post-mortem #5 + #9);
-  `force_close_resource_drop_hook_fires_on_resource_term` test verifies
+  `force_close_resource_drop_hook_gates_on_last_reference` test verifies
   the GC hook path directly.
 - [x] `NoopResourceDropHook` replaced at the two P1-stubbed sites
   (`dreamvm-sched` `gc_minor`, `dreamvm-process` `hibernate`);
