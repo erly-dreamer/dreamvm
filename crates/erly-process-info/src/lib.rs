@@ -35,7 +35,7 @@ pub use encoding::{
     RpcEnvelope, encode_process_info_call, encode_process_info_items_call, encode_processes_call,
 };
 pub use error::{ProcessInfoError, TermDescription};
-pub use items::Item;
+pub use items::{Item, QueryForm};
 pub use types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,

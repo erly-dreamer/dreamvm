@@ -6,7 +6,7 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_process_info::{
-    Item, ProcessInfo, encode_process_info_call, encode_process_info_items_call,
+    Item, ProcessInfo, QueryForm, encode_process_info_call, encode_process_info_items_call,
     encode_processes_call, parse_process_info_reply, parse_processes_reply,
 };
 use erly_rpc::Rpc;
@@ -96,7 +96,8 @@ impl<A: Adapter> ProcessInfoClient<A> {
     /// constant.
     pub fn info(&mut self, pid: &Pid) -> Result<Option<ProcessInfo>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_process_info_call(pid))?;
-        parse_process_info_reply(reply, "erlang:process_info", &[]).map_err(Into::into)
+        parse_process_info_reply(reply, "erlang:process_info", QueryForm::Default, &[])
+            .map_err(Into::into)
     }
 
     /// Query `erlang:process_info(Pid, [Items])` for a specific subset.
@@ -112,7 +113,8 @@ impl<A: Adapter> ProcessInfoClient<A> {
         items: &[Item],
     ) -> Result<Option<ProcessInfo>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_process_info_items_call(pid, items))?;
-        parse_process_info_reply(reply, "erlang:process_info", items).map_err(Into::into)
+        parse_process_info_reply(reply, "erlang:process_info", QueryForm::ItemList, items)
+            .map_err(Into::into)
     }
 
     /// Enumerate all live processes via `erlang:processes/0`.

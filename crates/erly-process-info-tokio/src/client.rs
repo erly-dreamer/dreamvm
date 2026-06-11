@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_process_info::{
-    Item, ProcessInfo, encode_process_info_call, encode_process_info_items_call,
+    Item, ProcessInfo, QueryForm, encode_process_info_call, encode_process_info_items_call,
     encode_processes_call, parse_process_info_reply, parse_processes_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
@@ -101,7 +101,8 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
         pid: &Pid,
     ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
         let reply = self.0.run_rpc(encode_process_info_call(pid)).await?;
-        parse_process_info_reply(reply, "erlang:process_info", &[]).map_err(Into::into)
+        parse_process_info_reply(reply, "erlang:process_info", QueryForm::Default, &[])
+            .map_err(Into::into)
     }
 
     /// Query `erlang:process_info(Pid, [Items])` for a specific subset.
@@ -117,7 +118,8 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
             .0
             .run_rpc(encode_process_info_items_call(pid, items))
             .await?;
-        parse_process_info_reply(reply, "erlang:process_info", items).map_err(Into::into)
+        parse_process_info_reply(reply, "erlang:process_info", QueryForm::ItemList, items)
+            .map_err(Into::into)
     }
 
     /// Enumerate all live processes via `erlang:processes/0`.

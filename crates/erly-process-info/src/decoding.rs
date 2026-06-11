@@ -43,12 +43,23 @@ use crate::{Item, ProcessInfoError};
 /// - `Ok(Some(info))` when the BIF returned a proplist.
 /// - `Err(...)` on shape mismatch or per-item decode failure.
 ///
+/// `form` names the OTP arity that produced the reply (see [`QueryForm`]).
+/// It is load-bearing for the empty-list case: the default `/1` form never
+/// returns a bare `[]` for a live process (it always includes `status`,
+/// `links`, and the rest of the default items), so a top-level `[]` there is
+/// a typed `UnexpectedReply`; the explicit `/2` list form with an empty item
+/// list legitimately returns `[]`, decoding to `Ok(Some(default))`. The reply
+/// term alone cannot distinguish the two, hence the explicit `form`.
+///
 /// `requested_items` is the slice passed to `info_items`; empty for `info`.
 /// Used to identify `DictionaryKey(K)` entries by position so their values
 /// land in `ProcessInfo::dictionary_keys` with the original key term.
+///
+/// [`QueryForm`]: crate::QueryForm
 pub fn parse_process_info_reply(
     term: Term,
     call: &'static str,
+    form: crate::QueryForm,
     requested_items: &[crate::Item],
 ) -> Result<Option<ProcessInfo>, ProcessInfoError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -59,7 +70,20 @@ pub fn parse_process_info_reply(
     }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        Term::Nil => return Ok(Some(ProcessInfo::default())),
+        // A bare `[]` is a legitimate empty result only for the explicit
+        // `/2` list form (`process_info(Pid, [])`). For the default `/1`
+        // form OTP never returns `[]` for a live process, so a top-level
+        // `[]` there is rejected rather than fabricated into an all-`None`
+        // `ProcessInfo`. See `QueryForm`.
+        Term::Nil => match form {
+            crate::QueryForm::ItemList => return Ok(Some(ProcessInfo::default())),
+            crate::QueryForm::Default => {
+                return Err(ProcessInfoError::UnexpectedReply {
+                    call,
+                    term: Box::new(term),
+                });
+            }
+        },
         Term::List { .. } => {}
         _ => {
             return Err(ProcessInfoError::UnexpectedReply {

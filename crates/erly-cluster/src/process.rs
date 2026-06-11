@@ -29,7 +29,7 @@
 
 use erly_etf::Term;
 use erly_process_info::{
-    ProcessInfoError, encode_process_info_items_call, parse_process_info_reply,
+    ProcessInfoError, QueryForm, encode_process_info_items_call, parse_process_info_reply,
 };
 use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid, Port};
@@ -223,7 +223,8 @@ pub fn info(
     let requested = keys.0.clone();
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {
-        parse_process_info_reply(t, label, &requested).map_err(reply_parse_error_from_process_info)
+        parse_process_info_reply(t, label, QueryForm::ItemList, &requested)
+            .map_err(reply_parse_error_from_process_info)
     });
     Ok((id, msg, parser))
 }

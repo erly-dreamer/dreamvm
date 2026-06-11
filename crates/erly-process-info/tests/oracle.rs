@@ -23,7 +23,7 @@
 //! See ADR 0008 for the oracle discipline.
 
 use erly_etf::{Term, decode_with_prefix};
-use erly_process_info::{Item, parse_process_info_reply, parse_processes_reply};
+use erly_process_info::{Item, QueryForm, parse_process_info_reply, parse_processes_reply};
 
 const ORACLE_TOML: &str = include_str!("fixtures/process_info_oracle.toml");
 
@@ -174,7 +174,7 @@ fn assert_processes(entry: &Entry, reply: Term) {
 ///   error_handler, priority, group_leader, total_heap_size,
 ///   heap_size, stack_size, reductions, garbage_collection.
 fn assert_all_items(entry: &Entry, reply: Term) {
-    let info = parse_process_info_reply(reply, "erlang:process_info/1", &[])
+    let info = parse_process_info_reply(reply, "erlang:process_info/1", QueryForm::Default, &[])
         .unwrap_or_else(|e| {
             panic!(
                 "{}: parse_process_info_reply failed: {e:?}",
@@ -224,14 +224,15 @@ fn assert_single_item(entry: &Entry, reply: Term) {
         entry.description
     );
     let item = items[0].clone();
-    let info = parse_process_info_reply(reply, "erlang:process_info/2", &items)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        })
-        .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
+    let info =
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            })
+            .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
     // Assert the queried item decoded into a non-None field.
     assert_item_present(&info, &item, entry);
@@ -245,14 +246,15 @@ fn assert_multi_item(entry: &Entry, reply: Term) {
         "{}: expected multiple items in extra",
         entry.description
     );
-    let info = parse_process_info_reply(reply, "erlang:process_info/2", &items)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        })
-        .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
+    let info =
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            })
+            .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
     for item in &items {
         assert_item_present(&info, item, entry);
@@ -262,14 +264,15 @@ fn assert_multi_item(entry: &Entry, reply: Term) {
 /// `erlang:process_info(NamedPid, [registered_name])` -- returns the atom.
 fn assert_named_pid(entry: &Entry, reply: Term) {
     let items = [Item::RegisteredName];
-    let info = parse_process_info_reply(reply, "erlang:process_info/2", &items)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        })
-        .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
+    let info =
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            })
+            .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
     // `registered_name` field is `Option<Atom>`: `Some(atom)` = registered.
     // The probe registered the pid as `oracle_named`.
@@ -294,14 +297,15 @@ fn assert_named_pid(entry: &Entry, reply: Term) {
 /// (`decode_registered_name` returns `Ok(None)` for `Term::Nil`).
 fn assert_unregistered_name(entry: &Entry, reply: Term) {
     let items = [Item::RegisteredName];
-    let info = parse_process_info_reply(reply, "erlang:process_info/2", &items)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        })
-        .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
+    let info =
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            })
+            .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
     // `registered_name` is `Option<Atom>`. OTP returns `[]` for an unregistered
     // process; the decoder maps `[]` -> `None`. This scenario verifies the
@@ -322,14 +326,15 @@ fn assert_unregistered_name(entry: &Entry, reply: Term) {
 /// non-empty list of `(Term, Term)` pairs from the real OTP wire shape.
 fn assert_dict_pid(entry: &Entry, reply: Term) {
     let items = [Item::Dictionary];
-    let info = parse_process_info_reply(reply, "erlang:process_info/2", &items)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        })
-        .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
+    let info =
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            })
+            .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
     let dict = info
         .dictionary
@@ -347,12 +352,13 @@ fn assert_dict_pid(entry: &Entry, reply: Term) {
 fn assert_dead_pid(entry: &Entry, reply: Term) {
     let items = [Item::Memory];
     let result =
-        parse_process_info_reply(reply, "erlang:process_info/2", &items).unwrap_or_else(|e| {
-            panic!(
-                "{}: parse_process_info_reply failed: {e:?}",
-                entry.description
-            )
-        });
+        parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: parse_process_info_reply failed: {e:?}",
+                    entry.description
+                )
+            });
     assert!(
         result.is_none(),
         "{}: dead pid must decode to None (BIF returns undefined), got {:?}",

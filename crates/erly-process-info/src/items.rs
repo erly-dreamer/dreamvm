@@ -6,6 +6,39 @@
 use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
+// QueryForm
+// ---------------------------------------------------------------------------
+
+/// Which OTP arity produced a `process_info` reply.
+///
+/// The two arities have different empty-list semantics, and the reply alone
+/// cannot tell them apart -- both can arrive as a bare `[]` (`Term::Nil`):
+///
+/// - [`QueryForm::Default`] (`erlang:process_info/1`) is spec'd
+///   `[InfoTuple] | undefined` (`erts/preloaded/src/erlang.erl:5573-5576`).
+///   A live process always yields a non-empty proplist (it always includes
+///   `status`, `links`, and the other default items), never a bare `[]`. A
+///   top-level `[]` is therefore not a valid `/1` reply and surfaces as a
+///   typed [`ProcessInfoError::UnexpectedReply`] rather than a fabricated,
+///   all-`None` `ProcessInfo`.
+///
+/// - [`QueryForm::ItemList`] (`erlang:process_info/2`, list form) is spec'd
+///   `InfoTupleList | [] | undefined` (`erts/preloaded/src/erlang.erl:8684-8692`).
+///   An explicit empty item list (`process_info(Pid, [])`) legitimately
+///   returns `[]`, which decodes to `Ok(Some(ProcessInfo::default()))`.
+///
+/// [`ProcessInfoError::UnexpectedReply`]: crate::ProcessInfoError::UnexpectedReply
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryForm {
+    /// `erlang:process_info(Pid)` -- the default-item form. A bare `[]` reply
+    /// is rejected as `UnexpectedReply`.
+    Default,
+    /// `erlang:process_info(Pid, ItemList)` -- the explicit list form. A bare
+    /// `[]` reply (from an empty item list) is a legitimate empty result.
+    ItemList,
+}
+
+// ---------------------------------------------------------------------------
 // Item enum
 // ---------------------------------------------------------------------------
 

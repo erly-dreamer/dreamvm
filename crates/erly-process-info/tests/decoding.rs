@@ -18,7 +18,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_process_info::{
     Item, LastCall, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
-    ProcessStatus, parse_process_info_reply, parse_processes_reply,
+    ProcessStatus, QueryForm, parse_process_info_reply, parse_processes_reply,
 };
 use erly_symbols::{Pid, Port};
 
@@ -42,7 +42,7 @@ fn proplist_reply(key: &str, value: Term) -> Term {
 
 /// Decode a single-item proplist reply and unwrap the `ProcessInfo`.
 fn query_one(item: Item, reply: Term) -> Result<ProcessInfo, ProcessInfoError> {
-    parse_process_info_reply(reply, PROCESS_INFO, &[item])?
+    parse_process_info_reply(reply, PROCESS_INFO, QueryForm::ItemList, &[item])?
         .ok_or_else(|| panic!("expected Some(info)"))
 }
 
@@ -1587,9 +1587,14 @@ fn dictionary_key_value_decoded() {
         elements: vec![Term::Tuple(vec![tuple_key, value.clone()])],
         tail: Box::new(Term::Nil),
     };
-    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])
-        .unwrap()
-        .unwrap();
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(key.clone())],
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(info.dictionary_keys.len(), 1);
     assert_eq!(info.dictionary_keys[0].key, key);
     assert_eq!(info.dictionary_keys[0].value, Some(value));
@@ -1604,9 +1609,14 @@ fn dictionary_key_undefined_value() {
         elements: vec![Term::Tuple(vec![tuple_key, atom_term("undefined")])],
         tail: Box::new(Term::Nil),
     };
-    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])
-        .unwrap()
-        .unwrap();
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(key.clone())],
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(info.dictionary_keys.len(), 1);
     assert_eq!(info.dictionary_keys[0].value, None);
 }
@@ -1623,9 +1633,14 @@ fn bare_undefined_in_proplist_leaves_field_none() {
         elements: vec![Term::Atom(atom("undefined"))],
         tail: Box::new(Term::Nil),
     };
-    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::CurrentFunction])
-        .unwrap()
-        .unwrap();
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::CurrentFunction],
+    )
+    .unwrap()
+    .unwrap();
     assert!(info.current_function.is_none());
 }
 
@@ -1643,7 +1658,7 @@ fn unknown_atom_key_is_ignored() {
         tail: Box::new(Term::Nil),
     };
     // Should succeed without DecodeItem error.
-    let info = parse_process_info_reply(reply, PROCESS_INFO, &[])
+    let info = parse_process_info_reply(reply, PROCESS_INFO, QueryForm::Default, &[])
         .unwrap()
         .unwrap();
     let _ = info; // All fields remain None.
@@ -1660,7 +1675,7 @@ fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
         elements: vec![bad_entry.clone()],
         tail: Box::new(Term::Nil),
     };
-    let err = parse_process_info_reply(reply, PROCESS_INFO, &[]).unwrap_err();
+    let err = parse_process_info_reply(reply, PROCESS_INFO, QueryForm::Default, &[]).unwrap_err();
     match err {
         ProcessInfoError::UnexpectedReply { term, .. } => {
             assert_eq!(*term, bad_entry, "should carry full entry, not just key");
@@ -1670,27 +1685,45 @@ fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Term::Nil reply yields empty ProcessInfo
+// Bare Nil reply: form-dependent (default rejects, item-list accepts)
 // ---------------------------------------------------------------------------
 
-/// OTP can return `[]` (Term::Nil) as the reply to process_info when all
-/// requested items are unavailable but the process is still alive. The
-/// decoder must produce `Ok(Some(ProcessInfo { .. all None .. }))`.
+/// `process_info(Pid)` (default `/1`) is spec'd `[InfoTuple] | undefined`
+/// (`erts/preloaded/src/erlang.erl:5573-5576`): a live process always yields
+/// a non-empty proplist (it always includes `status`, `links`, and the rest
+/// of the default items), never a bare `[]`. A top-level `Term::Nil` is
+/// therefore not a valid `/1` reply -- it must surface as a typed
+/// `UnexpectedReply`, not be fabricated into an all-`None` `ProcessInfo`.
 #[test]
-fn nil_reply_yields_empty_process_info() {
-    let result = parse_process_info_reply(Term::Nil, PROCESS_INFO, &[]);
-    let info = result
-        .expect("Nil reply must not error")
-        .expect("Nil reply: process alive, all fields None");
-    // All fields should be None -- the Nil path returns Default.
-    assert!(info.status.is_none(), "status should be None for Nil reply");
+fn nil_reply_default_form_is_unexpected_reply() {
+    let err =
+        parse_process_info_reply(Term::Nil, PROCESS_INFO, QueryForm::Default, &[]).unwrap_err();
+    match err {
+        ProcessInfoError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, Term::Nil, "should carry the bare nil reply");
+        }
+        other => panic!("expected UnexpectedReply for a bare nil /1 reply, got {other:?}"),
+    }
+}
+
+/// `process_info(Pid, [])` (explicit `/2` empty item list) is spec'd
+/// `InfoTupleList | [] | undefined` (`erts/preloaded/src/erlang.erl:8684-8692`):
+/// an empty item list legitimately returns `[]`, which decodes to an
+/// all-`None` `ProcessInfo`. Distinguished from the default form purely by
+/// `QueryForm::ItemList`; the reply term is identical.
+#[test]
+fn nil_reply_item_list_form_yields_empty_process_info() {
+    let info = parse_process_info_reply(Term::Nil, PROCESS_INFO, QueryForm::ItemList, &[])
+        .expect("empty-item-list nil reply must not error")
+        .expect("empty-item-list nil reply: process alive, all fields None");
+    assert!(info.status.is_none(), "status should be None");
     assert!(
         info.registered_name.is_none(),
-        "registered_name should be None for Nil reply"
+        "registered_name should be None"
     );
     assert!(
         info.current_function.is_none(),
-        "current_function should be None for Nil reply"
+        "current_function should be None"
     );
 }
 
@@ -1706,7 +1739,9 @@ fn improper_proplist_tail_surfaces_unexpected_reply() {
         elements: vec![Term::Tuple(vec![atom_term("status"), atom_term("waiting")])],
         tail: Box::new(Term::Integer(99)), // non-Nil tail
     };
-    let err = parse_process_info_reply(improper, PROCESS_INFO, &[Item::Status]).unwrap_err();
+    let err =
+        parse_process_info_reply(improper, PROCESS_INFO, QueryForm::ItemList, &[Item::Status])
+            .unwrap_err();
     assert!(
         matches!(err, ProcessInfoError::UnexpectedReply { .. }),
         "expected UnexpectedReply for improper proplist, got {err:?}"
@@ -1746,7 +1781,8 @@ fn badrpc(reason: Term) -> Term {
 #[test]
 fn process_info_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
-    let err = parse_process_info_reply(reply, "erlang:process_info", &[]).unwrap_err();
+    let err = parse_process_info_reply(reply, "erlang:process_info", QueryForm::Default, &[])
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -1762,8 +1798,13 @@ fn process_info_badrpc_nodedown_surfaces_bad_rpc() {
 #[test]
 fn process_info_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
-    let err =
-        parse_process_info_reply(badrpc(reason.clone()), "erlang:process_info", &[]).unwrap_err();
+    let err = parse_process_info_reply(
+        badrpc(reason.clone()),
+        "erlang:process_info",
+        QueryForm::Default,
+        &[],
+    )
+    .unwrap_err();
     let ProcessInfoError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc");
     };

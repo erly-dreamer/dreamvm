@@ -80,9 +80,15 @@ pub struct RpcEnvelope {
     pub label: &'static str,
 }
 
+// Query-form discriminator (which OTP arity produced the reply).
+pub enum QueryForm {
+    Default,  // erlang:process_info/1
+    ItemList, // erlang:process_info/2 (list form)
+}
+
 // Decoders.
 pub fn parse_process_info_reply(
-    term: Term, call: &'static str, requested: &[Item],
+    term: Term, call: &'static str, form: QueryForm, requested: &[Item],
 ) -> Result<Option<ProcessInfo>, ProcessInfoError>;
 
 pub fn parse_processes_reply(
@@ -94,7 +100,21 @@ The `requested` slice on `parse_process_info_reply` lets the
 decoder distinguish "item was queried but the BIF returned
 `undefined`" from "item was not queried" -- per behavioural
 guarantee 4 below. An empty slice means "decode whatever items
-the proplist carries" (the BIF-default form).
+the proplist carries."
+
+The `form` discriminator is load-bearing for the empty-list case.
+A bare `[]` (`Term::Nil`) reply is ambiguous on the wire: the
+default `/1` form is spec'd `[InfoTuple] | undefined`
+(`erts/preloaded/src/erlang.erl:5573-5576`) and never returns `[]`
+for a live process (it always carries `status`, `links`, and the
+rest of the default items), so a top-level `[]` there is a typed
+`UnexpectedReply`, not a fabricated all-`None` `ProcessInfo`. The
+explicit `/2` list form is spec'd `InfoTupleList | [] | undefined`
+(`erts/preloaded/src/erlang.erl:8684-8692`): an empty item list
+(`process_info(Pid, [])`) legitimately returns `[]`, decoding to
+`Ok(Some(default))`. `QueryForm::Default` selects the first
+reading, `QueryForm::ItemList` the second; the reply term alone
+cannot distinguish them, hence the explicit argument.
 
 ### Item enum (41 variants)
 
@@ -199,6 +219,15 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
    When `requested` is empty the decoder accepts whatever
    items appear; otherwise items not in `requested` are
    diagnostic noise but not fatal.
+5. **No fabrication of a live process from a bare `[]`.** A
+   top-level `[]` (`Term::Nil`) reply is only a legitimate
+   empty result for the explicit `/2` list form
+   (`QueryForm::ItemList`); the default `/1` form
+   (`QueryForm::Default`) never returns `[]` for a live process,
+   so a bare `[]` there is a typed `UnexpectedReply` rather than
+   an all-`None` `ProcessInfo`. The two forms are distinguished
+   by the `QueryForm` argument, not inferred from the reply
+   (which is identical in both cases).
 
 ## Out of scope
 
