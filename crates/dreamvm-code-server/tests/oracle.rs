@@ -209,7 +209,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             let bytes = build_boot(vec![instr]);
             let script = parse_boot_script(&bytes).expect("parse");
             match &script.instructions[0] {
-                BootInstruction::Progress(info) if info.as_str() == "started" => "ok".to_string(),
+                BootInstruction::Progress(info) if *info == atom_etf("started") => "ok".to_string(),
                 other => format!("unexpected: {other:?}"),
             }
         }

@@ -129,10 +129,8 @@ pub struct ApplyEntry {
 ///
 /// Covers the seven instructions defined in `init.erl::eval_script/2`
 /// (lines 1317-1358). This is DREAM's projection of
-/// `erly_boot_script::Instruction`; the difference is that DREAM's `Progress`
-/// carries the info as an [`Atom`] (OTP only ever writes atom progress
-/// markers), and the MFA-bearing variants flatten erly's `ApplyMfa` into
-/// explicit fields.
+/// `erly_boot_script::Instruction`; the MFA-bearing variants flatten erly's
+/// `ApplyMfa` into explicit fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootInstruction {
     /// `{preLoaded, [Module]}` -- list of pre-loaded module names.
@@ -140,12 +138,16 @@ pub enum BootInstruction {
     /// OTP: `init.erl:1321`.
     PreLoaded(Vec<Atom>),
 
-    /// `{progress, Info}` -- informational progress marker.
+    /// `{progress, Info}` -- progress marker.
     ///
-    /// OTP: `init.erl:1317`. Info is rendered to an atom; in practice OTP
-    /// only writes atoms here (`preloaded`, `kernel_load_completed`,
-    /// `started`, ...).
-    Progress(Atom),
+    /// OTP: `init.erl:1317-1319`. `Info` is an arbitrary `term()`: `eval_script`
+    /// forwards it verbatim to `init`, which stores it as the `ProvidedStatus`
+    /// half of `init:get_status/0` (documented `term()`, `init.erl:446,450`).
+    /// In practice `systools` only emits atoms (`preloaded`,
+    /// `kernel_load_completed`, `started`, ...), but a hand-written `.script`
+    /// may carry any term, and `get_status/0` must report it unchanged --
+    /// so we preserve the full term rather than coercing to an atom.
+    Progress(EtfTerm),
 
     /// `{path, [Dir]}` -- code path entries.
     ///
@@ -241,7 +243,7 @@ fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
     use erly_boot_script::Instruction as EI;
     match instr {
         EI::PreLoaded(mods) => BootInstruction::PreLoaded(mods),
-        EI::Progress(info) => BootInstruction::Progress(progress_atom(&info)),
+        EI::Progress(info) => BootInstruction::Progress(info),
         EI::Path(dirs) => BootInstruction::Path(dirs),
         EI::PrimLoad(mods) => BootInstruction::PrimLoad(mods),
         EI::KernelLoadCompleted => BootInstruction::KernelLoadCompleted,
@@ -256,21 +258,6 @@ fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
             function: mfa.function,
             args: mfa.args,
         }),
-    }
-}
-
-/// Render a `progress` info term to an atom.
-///
-/// OTP's grammar types progress info as `term()`, but in practice every
-/// `progress` marker `systools` emits is an atom. We keep DREAM's `Progress`
-/// atom-typed (the informational consumers only match atom markers); a
-/// non-atom term is rendered to its display form so no information is lost
-/// in the rare event one appears.
-fn progress_atom(info: &EtfTerm) -> Atom {
-    match info {
-        EtfTerm::Atom(a) => a.clone(),
-        other => Atom::from_utf8(format!("{other:?}").as_bytes())
-            .unwrap_or_else(|_| Atom::from_utf8(b"progress").expect("static atom is valid")),
     }
 }
 
@@ -297,10 +284,13 @@ pub trait BootContext {
     /// Returns an error string if the apply fails; otherwise `Ok(())`.
     fn apply(&mut self, entry: &ApplyEntry) -> Result<(), String>;
 
-    /// Handle a `progress` notification (informational).
+    /// Handle a `progress` notification.
+    ///
+    /// `info` is the verbatim `term()` from the `{progress, Info}` directive
+    /// (OTP forwards it unchanged into `init:get_status/0`'s `ProvidedStatus`).
     ///
     /// Default: no-op.
-    fn progress(&mut self, _info: &Atom) {}
+    fn progress(&mut self, _info: &EtfTerm) {}
 
     /// Handle a `preLoaded` list (informational).
     ///
@@ -436,7 +426,33 @@ mod tests {
         let bytes = encode_boot(vec![instr]);
         let script = parse_boot_script(&bytes).expect("must parse");
         match &script.instructions[0] {
-            BootInstruction::Progress(info) => assert_eq!(info.as_str(), "started"),
+            BootInstruction::Progress(info) => {
+                assert_eq!(
+                    *info,
+                    atom_term("started"),
+                    "atom progress preserved verbatim"
+                )
+            }
+            other => panic!("expected Progress, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_progress_preserves_non_atom_term() {
+        // A hand-written .script may carry a non-atom progress term. OTP forwards
+        // it verbatim into init:get_status/0's ProvidedStatus, so DREAM must not
+        // coerce it to an atom.
+        let info = EtfTerm::Tuple(vec![atom_term("phase"), atom_term("two")]);
+        let instr = EtfTerm::Tuple(vec![atom_term("progress"), info.clone()]);
+        let bytes = encode_boot(vec![instr]);
+        let script = parse_boot_script(&bytes).expect("must parse");
+        match &script.instructions[0] {
+            BootInstruction::Progress(got) => {
+                assert_eq!(
+                    *got, info,
+                    "non-atom progress term preserved, not stringified"
+                )
+            }
             other => panic!("expected Progress, got {other:?}"),
         }
     }
@@ -590,8 +606,12 @@ mod tests {
             Ok(())
         }
 
-        fn progress(&mut self, info: &Atom) {
-            self.progress_events.push(info.as_str().to_string());
+        fn progress(&mut self, info: &EtfTerm) {
+            let label = match info {
+                EtfTerm::Atom(a) => a.as_str().to_string(),
+                other => format!("{other:?}"),
+            };
+            self.progress_events.push(label);
         }
 
         fn pre_loaded(&mut self, modules: &[Atom]) {
