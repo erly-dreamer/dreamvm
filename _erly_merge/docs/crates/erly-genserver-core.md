@@ -127,6 +127,9 @@ fn apply_outcome<St, S: NodeSubstrate>(&mut S, Outcome<St>) -> ApplyResult<St>
 
 // error.rs
 enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
+
+// lib.rs (re-exports)
+pub use erly_node_substrate::SystemMessage;
 ```
 
 ## Out of scope
@@ -181,7 +184,7 @@ enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
 
 ## ADR-0008 oracle posture
 
-**N/A** (citing ADR 0036, host-crate oracle carve-out).
+**N/A** (no wire format or protocol at this tier).
 
 genserver-core is a pure callback-dispatch state machine: it routes
 inbound `SubstrateEvent`s to consumer callbacks, maps reply variants to
