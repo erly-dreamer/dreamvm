@@ -47,7 +47,7 @@
 //! post-`dream_to_etf` rewrite, applied only on the wire-send primitives, with
 //! the identity threaded down from the L9 `DreamNode` coordinator that owns it.
 
-use erly_etf::Term as EtfTerm;
+use erly_etf::{NativeRecord as EtfNativeRecord, NewFun as EtfNewFun, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 /// The registered local-node identity used to resolve local pids/ports/refs at
@@ -138,24 +138,35 @@ impl LocalNodeIdentity {
                     .map(|(k, v)| (self.resolve(k), self.resolve(v)))
                     .collect(),
             ),
-            // Scalars and non-container shapes carry no nested node container.
+            // A local closure (NEW_FUN_EXT) carries node-bearing sub-terms: its
+            // creator `pid` and its captured environment `free_vars`. A closure
+            // capturing `self()` sent cross-node would otherwise leak a
+            // `nonode@nohost` pid -- a silent BEAM divergence, since a peer keys
+            // monitors/links/replies on the sender node. `dream_to_etf` now
+            // emits these (`Repr::Fun` -> NEW_FUN_EXT), so the walk descends
+            // both. OTP resolves `erts_this_node` per-term during `enc_term`,
+            // including a fun's environment, so this mirrors that.
+            EtfTerm::NewFun(f) => EtfTerm::NewFun(EtfNewFun {
+                pid: self.resolve_pid(f.pid),
+                free_vars: f.free_vars.into_iter().map(|v| self.resolve(v)).collect(),
+                ..f
+            }),
+            // A native record's field values can likewise carry local pids; the
+            // field-name atoms cannot, so only the values are walked.
+            EtfTerm::NativeRecord(r) => EtfTerm::NativeRecord(EtfNativeRecord {
+                fields: r
+                    .fields
+                    .into_iter()
+                    .map(|(name, value)| (name, self.resolve(value)))
+                    .collect(),
+                ..r
+            }),
+            // Scalars and remaining non-container shapes carry no nested node
+            // container.
             //
-            // TRACKING (fun-over-dist): two shapes that *can* carry pids are NOT
-            // walked here because `dream_to_etf` cannot yet emit them --
-            // `EtfTerm::NewFun` (`NewFun.free_vars: Vec<Term>`, a closure's
-            // captured environment) and `EtfTerm::NativeRecord`
-            // (`NativeRecord.fields: Vec<Term>`). They are unreachable on DREAM's
-            // outbound path today (the encoder rejects `Repr::Fun` /
-            // resources -- see `dreamvm-etf`). But when NEW_FUN_EXT encoding
-            // lands, a closure capturing `self()` sent cross-node would leak a
-            // `nonode@nohost` pid through this fall-through unless the walk is
-            // extended to descend `free_vars` (and native record fields). The
-            // silent fall-through is the trap: extend this arm in lockstep with
-            // the encoder, with a wire test for a captured-pid closure.
-            //
-            // `EtfTerm::Export` also falls through here but is benign: its
-            // fields are `module: Atom`, `function: Atom`, `arity: u8` -- no
-            // node-bearing sub-terms, so there is nothing to walk.
+            // `EtfTerm::Export` falls through here but is benign: its fields are
+            // `module: Atom`, `function: Atom`, `arity: u8` -- no node-bearing
+            // sub-terms, so there is nothing to walk.
             other => other,
         }
     }
@@ -334,6 +345,78 @@ mod tests {
         assert_eq!(rr.creation(), 42);
         // id words preserved exactly (count is load-bearing for alias-pid-refs).
         assert_eq!(rr.ids(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn resolves_local_pid_captured_in_a_closure() {
+        use erly_etf::NewFun;
+
+        // A local closure capturing `self()`: the captured pid lands in
+        // `free_vars`, and the creator pid (`NewFun.pid`) is also local. Both
+        // are `nonode@nohost` at mint time. Sent cross-node, OTP encodes them
+        // with `erts_this_node`, so the peer keys monitors/links/replies on the
+        // live node. A `nonode@nohost` pid leaking through the fall-through is a
+        // silent BEAM divergence -- the peer cannot address the sender.
+        let id = identity();
+        let new_fun = EtfTerm::NewFun(NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [0u8; 16],
+            index: 0,
+            module: "mod".parse().unwrap(),
+            old_index: 0,
+            old_uniq: 0,
+            pid: local_pid(3), // creator pid, locally minted
+            free_vars: vec![EtfTerm::Pid(local_pid(7))], // captured self()
+        });
+
+        let EtfTerm::NewFun(f) = id.resolve(new_fun) else {
+            panic!("expected new_fun");
+        };
+
+        // Creator pid rewritten to the live node + creation.
+        assert_eq!(f.pid.node().as_str(), "dream@host");
+        assert_eq!(f.pid.creation(), 42);
+        assert_eq!(f.pid.id(), 3);
+
+        // Captured free var rewritten too.
+        let EtfTerm::Pid(captured) = &f.free_vars[0] else {
+            panic!("expected captured pid");
+        };
+        assert_eq!(captured.node().as_str(), "dream@host");
+        assert_eq!(captured.creation(), 42);
+        assert_eq!(captured.id(), 7);
+    }
+
+    #[test]
+    fn resolves_local_pid_in_a_native_record_field() {
+        use erly_etf::NativeRecord;
+
+        // A native record field carrying a locally-minted pid must be rewritten
+        // for the same reason: the field value crosses the wire and the peer
+        // keys on the sender node.
+        let id = identity();
+        let record = EtfTerm::NativeRecord(NativeRecord {
+            module: "mod".parse().unwrap(),
+            name: "rec".parse().unwrap(),
+            is_exported: false,
+            fields: vec![
+                ("owner".parse().unwrap(), EtfTerm::Pid(local_pid(9))),
+                ("tag".parse().unwrap(), EtfTerm::Atom("ok".parse().unwrap())),
+            ],
+        });
+
+        let EtfTerm::NativeRecord(r) = id.resolve(record) else {
+            panic!("expected native_record");
+        };
+        let EtfTerm::Pid(owner) = &r.fields[0].1 else {
+            panic!("expected owner pid");
+        };
+        assert_eq!(owner.node().as_str(), "dream@host");
+        assert_eq!(owner.creation(), 42);
+        assert_eq!(owner.id(), 9);
+        // The non-pid field is untouched.
+        assert_eq!(r.fields[1].0.as_str(), "tag");
     }
 
     #[test]

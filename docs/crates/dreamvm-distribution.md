@@ -91,7 +91,11 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   registered node atom + EPMD-assigned creation before erly serialises an
   outbound frame -- DREAM's `erts_this_node` stand-in (`LocalNodeIdentity`,
   threaded from `dreamvm-node`). A non-registered node leaves local terms at
-  `nonode@nohost` / `0`.
+  `nonode@nohost` / `0`. The rewrite walks nested containers (tuples, lists,
+  maps), a closure's creator pid + captured `free_vars` (NEW_FUN_EXT), and
+  native-record field values, so a local pid nested anywhere in the payload --
+  not just the top-level `From` -- is resolved, matching OTP's per-term
+  `erts_this_node` resolution during `enc_term`.
 - ETF-encoded term transport via `erly-etf` + `erly-erldist-tokio`.
 - RPC support: `rpc:call/4` encoding and reply decode via `erly-rpc-tokio` (C3).
 - v0.4 P2: bignum wire format. ETF `SMALL_BIG_EXT` (tag 110) +
