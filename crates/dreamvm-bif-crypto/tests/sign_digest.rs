@@ -185,6 +185,58 @@ fn ecdsa_digest_form_sign_verifies_against_plaintext() {
 }
 
 // ---------------------------------------------------------------------------
+// ECDSA: a private scalar shorter than the curve field width signs cleanly.
+//
+// OTP accepts a `key_integer()` private scalar of any width and left-pads it to
+// the curve field size (verified live against OTP 29.0.1: both `[16#1234,
+// secp256r1]` and a 31-byte binary scalar sign without error). DREAM stripped
+// leading zeroes via `key_integer_to_biguint(..).to_bytes_be()`, then handed the
+// short slice to `p256::ecdsa::SigningKey::from_bytes(slice.into())`. The `.into()`
+// is `GenericArray::from(&[u8])`, which panics `assert_eq!(len, 32)` on a 31-byte
+// slice instead of returning `badarg` -- a process-killing panic on a valid key.
+//
+// This is RNG-dependent (a freshly generated scalar has a leading zero byte ~1/256
+// of the time), which is why it flaked only under the full parallel run. Here we
+// pin it deterministically with a scalar whose big-endian encoding is 31 bytes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ecdsa_short_private_scalar_signs_without_panic() {
+    let tbl = BifTable::new();
+
+    let sign = tbl.lookup("crypto", "sign", 4).expect("sign/4 registered");
+
+    // A 31-byte scalar (one byte short of P-256's 32-byte field width). Leading
+    // byte is non-zero so the binary itself is 31 bytes after the BigUint
+    // round-trip; OTP would left-pad this to 32 and sign.
+    let short_scalar = {
+        let mut v = vec![0u8; 31];
+        v[0] = 0x12;
+        v[30] = 0x34;
+        v
+    };
+    let priv_key = list2(bin_term(short_scalar), atom_term("secp256r1"));
+
+    let digest = vec![0xABu8; 32]; // valid SHA-256-length digest
+    let res = tbl.dispatch(
+        sign,
+        &[
+            atom_term("ecdsa"),
+            atom_term("sha256"),
+            tuple2(atom_term("digest"), bin_term(digest)),
+            priv_key,
+        ],
+    );
+    // Must not panic; must produce a signature (a DER-encoded binary).
+    let sig = unwrap_term(res, "ecdsa sign with 31-byte private scalar");
+    let sig_bytes = binary_bytes(sig, "ecdsa signature from short scalar");
+    assert!(
+        !sig_bytes.is_empty(),
+        "short private scalar must left-pad and sign, not panic"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // ECDSA: a wrong-sized digest under {digest, _} raises badarg (OTP EVP_MD_size)
 // ---------------------------------------------------------------------------
 

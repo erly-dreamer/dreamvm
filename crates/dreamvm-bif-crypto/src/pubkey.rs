@@ -549,6 +549,27 @@ fn rsa_verify(
 // ECDSA sign / verify
 // ---------------------------------------------------------------------------
 
+/// Left-pad a big-endian scalar to exactly `width` bytes, mirroring OTP's
+/// acceptance of a `key_integer()` private scalar of any width (OpenSSL's
+/// `EC_KEY` left-pads the BN to the field order size). `key_integer_to_biguint`
+/// strips leading zeroes, so a scalar with a high zero byte yields a short
+/// big-endian encoding; handing that directly to `SigningKey::from_bytes`
+/// (whose `GenericArray` conversion asserts an exact length) panics instead of
+/// signing. Returns `badarg` if the scalar is *wider* than the field order --
+/// `from_bytes` would reject an out-of-range scalar anyway, so the over-width
+/// case is a genuine bad key.
+///
+/// Verified against OTP 29.0.1: `crypto:sign(ecdsa, sha256, {digest, H},
+/// [16#1234, secp256r1])` and a 31-byte binary scalar both sign without error.
+fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
+    if scalar.len() > width {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let mut padded = vec![0u8; width - scalar.len()];
+    padded.extend_from_slice(scalar);
+    Ok(padded)
+}
+
 fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
     let dt = match &digest_type.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -560,7 +581,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
     if items.len() < 2 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let priv_bytes = key_integer_to_biguint(&items[0])?.to_bytes_be();
+    let priv_bytes_raw = key_integer_to_biguint(&items[0])?.to_bytes_be();
     let curve = match &items[1].0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -571,6 +592,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
             use p256::ecdsa::signature::Signer;
             use p256::ecdsa::signature::hazmat::PrehashSigner;
             use p256::ecdsa::{Signature, SigningKey};
+            let priv_bytes = pad_scalar_be(&priv_bytes_raw, 32)?;
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let sig: Signature = match &input {
@@ -587,6 +609,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
             use p384::ecdsa::signature::Signer;
             use p384::ecdsa::signature::hazmat::PrehashSigner;
             use p384::ecdsa::{Signature, SigningKey};
+            let priv_bytes = pad_scalar_be(&priv_bytes_raw, 48)?;
             let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let sig: Signature = match &input {
