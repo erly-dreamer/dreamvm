@@ -306,6 +306,44 @@ fn sendfile_nonempty_headers_returns_enotsup() {
     close_fd(&fd);
 }
 
+/// A non-integer `Bytes` argument returns `{error, badarg}`.
+///
+/// OTP's `prim_inet:sendfile/4` guards `not is_integer(Length) -> {error,
+/// badarg}` (`erts/preloaded/src/prim_inet.erl:729-735`), and
+/// `prim_file:sendfile/8` wraps the call in `catch error:badarg -> {error,
+/// badarg}` (`erts/preloaded/src/prim_file.erl:432-437`). The atom `infinity`
+/// is NOT a whole-file shorthand -- only the integer `0` is.
+#[test]
+fn sendfile_atom_bytes_is_badarg() {
+    let _guard = rt().enter();
+    let dir = TempDir::new().unwrap();
+    let fd = open_fixture(&dir, "atombytes.txt", b"data");
+    let (server_sock, _client) = make_socket_pair();
+
+    let sendfile_bif = lookup_file_bif("prim_file", "sendfile", 8);
+    let reply = expect_bif_term(
+        (sendfile_bif.func)(&[
+            fd.clone(),
+            server_sock,
+            int_term(0),
+            atom_term("infinity"), // non-integer Bytes -> badarg, NOT whole-file
+            int_term(0),
+            nil(),
+            nil(),
+            nil(),
+        ])
+        .expect("BIF should not raise"),
+    );
+    if let Repr::Tuple(elems) = &reply.0 {
+        assert_eq!(elems[0], atom_term("error"), "expected error tuple");
+        assert_eq!(elems[1], atom_term("badarg"), "expected badarg");
+    } else {
+        panic!("expected error tuple, got {reply:?}");
+    }
+
+    close_fd(&fd);
+}
+
 /// Calling `sendfile/8` on an already-closed file handle returns `{error, ebadf}`.
 #[test]
 fn sendfile_closed_fd_returns_ebadf() {

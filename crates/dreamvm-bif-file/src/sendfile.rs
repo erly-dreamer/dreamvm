@@ -10,7 +10,10 @@
 //! DREAM does the same). Returns `{ok, BytesSent}` or `{error, Reason}`.
 //!
 //! `Bytes = 0` means "send the whole file from Offset to EOF", matching OTP's
-//! `sendfile_1/4` which maps 0 -> `(1 bsl 63) - 1`.
+//! `sendfile_1/4` which maps 0 -> `(1 bsl 63) - 1`. `Bytes` must be an integer:
+//! OTP's `prim_inet:sendfile/4` guards `not is_integer(Length) -> {error,
+//! badarg}`, so a non-integer (e.g. an atom) yields `{error, badarg}`, not a
+//! whole-file send.
 //!
 //! OTP reference:
 //! - `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
@@ -105,18 +108,22 @@ pub(crate) fn sendfile(
     let socket_fd: Arc<OwnedFd> = dreamvm_bif_inet::extract_socket_fd(socket_term)
         .ok_or_else(Exception::badarg_no_interner)?;
 
-    // Offset: integer or 0.
-    let offset: u64 = match &offset_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
-        _ => return Err(Exception::badarg_no_interner()),
+    // OTP `prim_inet:sendfile/4` guards `not is_integer(Offset)` /
+    // `not is_integer(Length)` -> `{error, badarg}`, and `prim_file:sendfile/8`
+    // wraps the call in `catch error:badarg -> {error, badarg}`
+    // (`erts/preloaded/src/prim_inet.erl:729-735`,
+    // `erts/preloaded/src/prim_file.erl:432-437`). So a non-integer Offset or
+    // Bytes yields the tuple `{error, badarg}`, not a raised exception.
+    let (Repr::Int(offset_n), Repr::Int(bytes_n)) = (&offset_term.0, &bytes_term.0) else {
+        return Ok(BifReturn::Term(error_term(atom_badarg())));
     };
-
-    // Bytes to send: 0 means "whole file from offset".
-    let byte_count: u64 = match &bytes_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => 0,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    if *offset_n < 0 || *bytes_n < 0 {
+        return Ok(BifReturn::Term(error_term(atom_badarg())));
+    }
+    let offset = *offset_n as u64;
+    // Bytes = 0 is OTP's whole-file sentinel (`prim_inet.erl:767`); there is no
+    // `infinity` shorthand -- a non-integer Bytes is rejected above.
+    let byte_count = *bytes_n as u64;
 
     // Dispatch the blocking I/O as a tokio task so the scheduler thread is
     // not wedged for the duration of the transfer.
@@ -360,6 +367,10 @@ fn rustix_errno_to_posix(e: rustix::io::Errno) -> PosixError {
 
 fn atom_enotsup() -> Atom {
     Atom::from_utf8(b"enotsup").expect("static atom")
+}
+
+fn atom_badarg() -> Atom {
+    Atom::from_utf8(b"badarg").expect("static atom")
 }
 
 fn atom_ebadf() -> Atom {
