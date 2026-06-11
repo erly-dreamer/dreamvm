@@ -109,6 +109,19 @@ Per `docs/stewardship/scope-and-completeness.md`:
   (466 slots); BEAM starts at 0. Subtle but observable.
 - **GC reduction-count differential oracle.** Scaffold landed;
   required to guard the K3 items above against regression.
+- **`erlang:garbage_collect/0` deferred-GC bug.** The BIF sets
+  `proc.flags.gc_requested = true` and returns; the slot runs the rest
+  of the function (post-`call_ext` instructions: gc_bif, send, deallocate,
+  return) before the run loop triggers GC at the slot boundary. By that
+  point `deallocate` has dropped `y_top` to 0, so the GC root scan sees
+  no Y-stack data and reaps frame-rooted heap allocations. Observable:
+  `system_monitor_large_heap_fires` is `#[ignore]`'d because the heap
+  shrinks below the `large_heap` threshold before the monitor check.
+  Fixes: run GC inside the BIF body (requires BIF-layer register-set
+  access -- currently impractical) or make `garbage_collect/0` yield the
+  slot immediately so GC runs with the call-site frame intact. The yield
+  path depends on completing preemption wiring (`erlang:yield/0` is a
+  no-op stub today).
 - **`max_heap_size` kill path structural gap.** The enforcement
   (`kill=true`) and `error_logger` warning (`kill=false`) are wired.
   What remains: GC has no process-table reference to deliver the
