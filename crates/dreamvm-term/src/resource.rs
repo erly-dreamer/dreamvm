@@ -200,3 +200,102 @@ impl std::fmt::Debug for ResourceRef {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Minimal `ErasedResource` carrying a `u32` payload behind the `Any`
+    /// view and a close flag, so the tests can exercise downcast and the
+    /// close path without pulling in `dreamvm-resources`.
+    struct TestResource {
+        closed: AtomicBool,
+        payload: u32,
+    }
+
+    impl ErasedResource for TestResource {
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Relaxed)
+        }
+        fn force_close(&self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn make_ref(payload: u32) -> ResourceRef {
+        let inner: Arc<dyn ErasedResource> = Arc::new(TestResource {
+            closed: AtomicBool::new(false),
+            payload,
+        });
+        ResourceRef::from_erased(inner, "test::TestResource")
+    }
+
+    /// `close()` is visible through every clone that shares the allocation,
+    /// and is idempotent. This is the explicit-close contract the GC drop
+    /// hook relies on.
+    #[test]
+    fn close_is_visible_across_clones_and_idempotent() {
+        let a = make_ref(7);
+        let b = a.clone();
+        assert!(!a.is_closed());
+        assert!(!b.is_closed());
+
+        a.close();
+        assert!(a.is_closed(), "closing one handle closes the allocation");
+        assert!(b.is_closed(), "the close is visible through a clone");
+
+        // Idempotent: a second close on either handle is a harmless no-op.
+        b.close();
+        assert!(a.is_closed());
+    }
+
+    /// `strong_count` tracks the live `Arc` handles to the allocation.
+    #[test]
+    fn strong_count_tracks_live_handles() {
+        let a = make_ref(1);
+        assert_eq!(a.strong_count(), 1);
+        let b = a.clone();
+        assert_eq!(a.strong_count(), 2);
+        assert_eq!(b.strong_count(), 2);
+        drop(b);
+        assert_eq!(a.strong_count(), 1);
+    }
+
+    /// `ptr_eq` is true for clones of the same allocation and false for
+    /// independently-constructed resources, even with identical payloads.
+    /// This is the identity contract behind `Repr::Resource` `=:=`.
+    #[test]
+    fn ptr_eq_is_arc_identity_not_value_equality() {
+        let a = make_ref(42);
+        let same = a.clone();
+        let other = make_ref(42);
+        assert!(a.ptr_eq(&same), "clones share the allocation");
+        assert!(
+            !a.ptr_eq(&other),
+            "distinct allocations are not identity-equal even with equal payloads"
+        );
+    }
+
+    /// `as_erased_any` round-trips through a typed downcast, the path BIF
+    /// bodies use to recover their concrete state from a `Repr::Resource`.
+    #[test]
+    fn as_erased_any_downcasts_to_concrete_type() {
+        let a = make_ref(99);
+        let concrete = a
+            .as_erased_any()
+            .downcast_ref::<TestResource>()
+            .expect("downcast to the concrete resource type");
+        assert_eq!(concrete.payload, 99);
+    }
+
+    /// `type_name` returns the name handed to `from_erased`.
+    #[test]
+    fn type_name_is_preserved() {
+        let a = make_ref(0);
+        assert_eq!(a.type_name(), "test::TestResource");
+    }
+}
