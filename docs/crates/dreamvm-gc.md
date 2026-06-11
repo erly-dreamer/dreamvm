@@ -283,9 +283,9 @@ the `ResourceInner` destructor for the leftover allocation.
 
 ### Wire-up status
 
-The GC implementation is correct in isolation against its 17 unit
+The GC implementation is correct in isolation against its 28 unit
 tests + 1 doctest. **v0.3 D2 wired the runtime trigger**:
-`Scheduler::run_one` calls `proc.heap.gc_minor(&roots, None)` at
+`Scheduler::run_one` calls `proc.heap.gc_minor(&roots, ...)` at
 every slot boundary; `gc_minor` auto-escalates to `gc_major` on
 counter saturation or old-gen-full. The GC-stress oracle at
 `crates/dreamvm-sched/tests/oracle_gc.rs` plus the `gc_stress.beam`
@@ -297,11 +297,14 @@ u16::MAX` does not naturally saturate on integer-accumulator
 workloads. A force-escalation oracle entry lands when `SpawnOpts`
 gains a `max_minor_gcs` knob (deferred to v0.3+ interp grow).
 
-The `ResourceDropHook` parameter slot is in place on `gc_minor`'s
-signature but passed as `None` at the scheduler call site, pending
-the `Term::Resource` variant addition (A6+ work in `dreamvm-term`).
-The gating is the term variant, not `dreamvm-resources` itself --
-that crate is already at `Status: ready`.
+The `ResourceDropHook` slot is wired: B2 (`dreamvm-rust-process`)
+ships `ForceCloseResourceDropHook` (in this crate), and the runtime
+installs it at the GC call sites -- `dreamvm-sched`'s per-slot
+trigger and `dreamvm-process`'s hibernate path. Paths that cannot
+hold `Repr::Resource` terms, and this crate's own unit tests, pass
+`None`. The hook runs a resource term's destructor when the GC
+collects its last reference (`strong_count() == 1`), matching OTP's
+`enif_release_resource` refcount semantics.
 
 See `crates/dreamvm-sched.md` "BEAM-compat deviations" for the
 two interim shapes this wire-up ships: trigger-on-every-slot
@@ -311,12 +314,13 @@ narrow at v0.3+ when the relevant interp grow items land.
 
 ## Test strategy
 
-- **Constructed-input tests (v0.2)**: allocation fills young gen; minor
+- **Constructed-input tests**: allocation fills young gen; minor
   GC promotes survivors; major GC reclaims dead old-gen; pointer fixup
   is correct (no dangling references); `ResourceDropHook` fires exactly
-  once per dead term; escalation to major on counter saturation; hibernate
-  collapses heap; hibernate fires drop hook for dead terms. 17 unit tests
-  + 1 doctest. All pass.
+  once per dead term; escalation to major on counter saturation; major
+  GC shrinks `old_limit` when survivors collapse below the 25% threshold
+  (matching `adjust_after_fullsweep`); hibernate collapses heap; hibernate
+  fires drop hook for dead terms. 28 unit tests + 1 doctest. All pass.
 - **Real fixtures**: a GC-stress `.beam` fixture (compiled from `.erl`
   against pinned OTP) that allocates heavily and exercises promotion.
   Committed under `dreamvm-test-fixtures` at C3.

@@ -42,9 +42,10 @@
 //! ## `ResourceDropHook`
 //!
 //! Before a dead term is dropped, the heap calls the registered
-//! [`ResourceDropHook`] (if any). The hook is wired up by
-//! `dreamvm-process` (B1), which holds both the heap and a resource
-//! registry. At v0.2, the hook slot defaults to `None`.
+//! [`ResourceDropHook`] (if any). The runtime installs
+//! `ForceCloseResourceDropHook` at the GC call sites (`dreamvm-sched`
+//! per-slot trigger, `dreamvm-process` hibernate); paths that cannot
+//! hold resource terms -- and this crate's unit tests -- pass `None`.
 //!
 //! OTP citations:
 //! - `H_DEFAULT_SIZE = 233` -- `erts/emulator/beam/erl_vm.h:66`.

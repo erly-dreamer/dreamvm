@@ -23,8 +23,11 @@
 //! # BEAM-default constants (OTP source)
 //!
 //! - Initial heap: 233 words (`erl_vm.h:66`, `H_DEFAULT_SIZE`).
-//! - Growth factor: ~1.5x (OTP uses a Fibonacci-like table `heap_sizes[]`
-//!   in `erl_gc.c`; DREAM uses 1.5x directly for clarity).
+//! - Growth: OTP's precomputed `heap_sizes[]` table (`erl_gc.c:265-291`)
+//!   -- Fibonacci+1 for the low entries, then 20% growth. DREAM ports the
+//!   exact 138-entry 64-bit table and the `erts_next_heap_size` search so
+//!   the `process_info`-observable heap sizes match C BEAM rather than the
+//!   old flat 1.5x approximation.
 //! - Max minor GCs before forced major: `u16::MAX` (`erl_init.c:839`).
 //!
 //! # Layer
@@ -41,5 +44,5 @@ mod hook;
 mod stats;
 
 pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
-pub use hook::{ForceCloseResourceDropHook, NoopResourceDropHook, ResourceDropHook};
+pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use stats::GcStats;

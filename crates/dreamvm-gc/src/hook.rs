@@ -9,14 +9,15 @@
 //!
 //! The trait is defined here (layer 6, `dreamvm-gc`) rather than in
 //! `dreamvm-resources` (layer 5) because the GC is the consumer: it
-//! calls the hook, not the other way around. `dreamvm-resources` will
-//! implement this trait for its concrete `ResourceRef` type. The wiring
-//! happens in `dreamvm-process` (B1), which holds both a `ProcessHeap`
-//! and a resource registry.
+//! calls the hook, not the other way around. The runtime installs
+//! [`ForceCloseResourceDropHook`] at the GC call sites in `dreamvm-sched`
+//! (per-slot trigger) and `dreamvm-process` (hibernate), so a dropped
+//! `Repr::Resource` term runs its destructor when its last reference is
+//! collected.
 //!
-//! At v0.2 the hook is optional. [`ProcessHeap`][crate::ProcessHeap]
-//! accepts `None` for the hook slot, which is the correct value until
-//! `dreamvm-resources` is wired up.
+//! The hook slot is still optional: [`ProcessHeap`][crate::ProcessHeap]
+//! accepts `None` for paths that cannot hold resource terms (and for the
+//! crate's own unit tests).
 
 use dreamvm_term::{Repr, Term};
 
@@ -50,52 +51,6 @@ pub trait ResourceDropHook: Send + 'static {
 }
 
 // ---------------------------------------------------------------------------
-// NoopResourceDropHook
-// ---------------------------------------------------------------------------
-
-/// A no-op `ResourceDropHook` implementation.
-///
-/// Installed at `gc_minor` / `gc_major` / `hibernate` call sites where the
-/// scheduler or process state CAN in principle hold `Repr::Resource` terms
-/// once B2 (`dreamvm-rust-process`) ships, but no real `Resource` consumer
-/// exists yet.
-///
-/// ## Why a stub rather than `None`
-///
-/// The P1 audit (post-mortem #5) flagged that every call site passed `None`,
-/// which means any `Repr::Resource` terms that somehow arrived on a heap would
-/// be collected without triggering the `force_close` path. Using
-/// `NoopResourceDropHook` documents the intent -- "this site needs a real hook
-/// when B2 lands" -- and makes the `Some(&hook)` wiring visible in the diff.
-///
-/// ## When to replace with a real hook
-///
-/// Replace `NoopResourceDropHook` with a real `ResourceDropHook` implementation
-/// at B2 (`dreamvm-rust-process`), when the first real `Repr::Resource` consumer
-/// exists. The real hook should call `resource_ref.close()` on any
-/// `Repr::Resource` term it receives, triggering the explicit-close path.
-///
-/// ## Thread safety
-///
-/// `NoopResourceDropHook` is `Send + Sync`. It has no state; multiple callers
-/// can share a reference.
-pub struct NoopResourceDropHook;
-
-impl ResourceDropHook for NoopResourceDropHook {
-    /// No-op: no real `Resource` consumer ships until B2.
-    ///
-    /// If a `Repr::Resource` term somehow reaches this hook (which cannot
-    /// happen at v0.4 before B2 because no BIF creates resource terms), it
-    /// will be silently dropped. The explicit-close path (`force_close`) will
-    /// NOT be called. This is intentionally documented as the acceptable
-    /// trade-off for the v0.4 period: no real resource consumers exist, so
-    /// no leak can occur.
-    fn on_term_dropped(&self, _term: &Term) {
-        // No-op. Replace with a real hook at B2.
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ForceCloseResourceDropHook
 // ---------------------------------------------------------------------------
 
@@ -103,8 +58,7 @@ impl ResourceDropHook for NoopResourceDropHook {
 /// GC collects the *last* term reference to it -- matching OTP's NIF-resource
 /// destructor semantics.
 ///
-/// This is the production hook installed at B2 (`dreamvm-rust-process`).
-/// It replaces `NoopResourceDropHook` at the two P1-stubbed call sites:
+/// This is the production hook installed at the GC call sites:
 /// - `dreamvm-sched`: `gc_minor` in the per-slot GC trigger.
 /// - `dreamvm-process::SignalDispatch::hibernate`.
 ///
