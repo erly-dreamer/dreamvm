@@ -202,6 +202,37 @@ fn use_quoted_atom_module_is_captured() {
 }
 
 // ---------------------------------------------------------------------------
+// `as:` rename on atom-style alias/require (elixir_expand:alias allows `as`
+// for any Ref, including atoms)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alias_atom_module_captures_as_rename() {
+    let src = "defmodule M do\n  alias :\"my-module\", as: M\nend";
+    let result = extract(src);
+    let call = &result.modules[0].alias_calls[0];
+    assert_eq!(call.module.parts, ["my-module"]);
+    assert_eq!(
+        call.as_alias.as_ref().map(|a| a.parts.clone()),
+        Some(vec!["M".to_owned()]),
+        "atom-style alias must capture the as: rename"
+    );
+}
+
+#[test]
+fn require_atom_module_captures_as_rename() {
+    let src = "defmodule M do\n  require :\"my-module\", as: M\nend";
+    let result = extract(src);
+    let call = &result.modules[0].require_calls[0];
+    assert_eq!(call.module.parts, ["my-module"]);
+    assert_eq!(
+        call.as_alias.as_ref().map(|a| a.parts.clone()),
+        Some(vec!["M".to_owned()]),
+        "atom-style require must capture the as: rename"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Non-literal module names are silently skipped
 // ---------------------------------------------------------------------------
 

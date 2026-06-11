@@ -535,13 +535,15 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         "atom" | "quoted_atom" => {
             // `alias :math` / `alias :"my-module"` -- Erlang module referenced
             // by atom; delegate to the shared extract_module_name helper for
-            // consistent (quoted and unquoted) atom parsing.
+            // consistent (quoted and unquoted) atom parsing. `as:` is valid
+            // for any Ref including atoms (elixir_expand:alias), so capture it.
             let Some(module) = extract_module_name(first_arg, source) else {
                 return Vec::new();
             };
+            let as_alias = extract_as_alias(arguments, source);
             vec![AliasCall {
                 module,
-                as_alias: None,
+                as_alias,
                 span: call_span,
                 line: call_line,
             }]
@@ -754,12 +756,15 @@ fn try_extract_require(call: tree_sitter::Node<'_>, source: &str) -> Vec<Require
         }
         "atom" | "quoted_atom" => {
             // `require :calendar` / `require :"my-module"` -- Erlang atom module.
+            // `require` accepts the same `as:` option as `alias` (it routes
+            // through `alias()` in elixir_expand), so capture the rename.
             let Some(module) = extract_module_name(first_arg, source) else {
                 return Vec::new();
             };
+            let as_alias = extract_as_alias(arguments, source);
             vec![RequireCall {
                 module,
-                as_alias: None,
+                as_alias,
                 span: call_span,
                 line: call_line,
             }]
