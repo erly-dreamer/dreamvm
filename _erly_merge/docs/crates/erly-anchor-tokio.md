@@ -112,7 +112,7 @@ pub enum AnchorTokioClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     // Tokio-specific additions:
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str, status: erly_rpc::Status },
+    NodeDown { call: &'static str, status: Box<erly_rpc::Status>, reason: ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone { call: &'static str },
 }
