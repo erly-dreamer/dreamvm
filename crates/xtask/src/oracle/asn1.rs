@@ -17,8 +17,13 @@
 //!   30, 31, 40, 41, 42, 43, 45, 46, 47) plus combinations and the
 //!   malformed-opcode error path.
 //! - `decode_ber_tlv`: primitive, constructed, context/private tags, trailing
-//!   bytes, and several decode-error positions.
+//!   bytes.
 //! - `roundtrip`: decode-then-encode byte-equality for representative TLVs.
+//! - `decode_error`: malformed BER inputs OTP rejects with
+//!   `exit({error, {asn1, {Reason, Pos}}})` -- the reason atom and byte
+//!   position are pinned against OTP.
+//! - `encode`: direct `encode_ber_tlv/1` inputs DREAM never decoded itself,
+//!   including the out-of-`u32`-tag and bad-value `{error, -1}` paths.
 //!
 //! The DREAM-side oracle test (`tests/ber_oracle.rs`) replays every entry
 //! against DREAM's codec and asserts equality.
@@ -46,12 +51,46 @@ struct RoundtripCase {
     input: &'static str,
 }
 
+/// A BER decode-error fixture: a malformed input that OTP rejects with
+/// `exit({error, {asn1, {Reason, Pos}}})`. The generator records the reason
+/// atom and byte position OTP reports so the oracle can pin the failure shape.
+struct DecodeErrCase {
+    name: &'static str,
+    input: &'static str,
+}
+
+/// The TLV value of a direct `encode_ber_tlv/1` fixture. Each variant maps to
+/// exactly one Erlang term (generator side) and one DREAM `Repr` (harness
+/// side), so both build the identical input -- no model-vs-model duplication.
+enum EncodeValue {
+    /// A primitive value: `<<bytes>>` / `Repr::Binary`. Bytes are the same
+    /// comma-separated decimal literal form used by the other fixtures.
+    Primitive(&'static str),
+    /// A constructed value with no children: `[]` / `Repr::Nil`.
+    EmptyConstructed,
+    /// A value OTP rejects: a bare integer where a binary/list is required
+    /// (`{Tag, 1}`). Exercises the `ASN1_ERROR -> {error, -1}` value path.
+    BadValueInt,
+}
+
+/// A direct `encode_ber_tlv/1` fixture: a `{Tag, Value}` term encoded by OTP.
+/// Unlike `roundtrip`, this drives `encode_ber_tlv/1` on inputs DREAM never
+/// produced itself, so it differentially pins the encoder's tag/value handling
+/// (including the out-of-range-tag `{error, -1}` path).
+struct EncodeCase {
+    name: &'static str,
+    /// The TLV tag uint. `i64` so out-of-`u32` and negative tags are
+    /// expressible (OTP rejects both with `{error, -1}`).
+    tag: i64,
+    value: EncodeValue,
+}
+
 /// The committed asn1 oracle path, relative to the workspace root.
 const ASN1_ORACLE_REL: &str = "crates/dreamvm-bif-asn1/tests/oracles/asn1_ber_oracle.toml";
 
 /// The rendered oracle plus metadata: `(toml, otp_version, (per, decode,
-/// roundtrip) entry counts)`.
-type Asn1OracleBuild = (String, String, (usize, usize, usize));
+/// roundtrip, decode_error, encode) entry counts)`.
+type Asn1OracleBuild = (String, String, (usize, usize, usize, usize, usize));
 
 /// Run the gen-asn1-oracle generator: regenerate the oracle TOML from the
 /// pinned OTP NIF and write it to disk.
@@ -63,10 +102,11 @@ pub fn gen_asn1_oracle() -> Result<(), String> {
     std::fs::write(&oracle_path, toml)
         .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
 
-    let (per, dec, rt) = counts;
+    let (per, dec, rt, derr, enc) = counts;
     eprintln!(
         "gen-asn1-oracle: regenerated {} from OTP {otp_version} \
-         ({per} PER + {dec} decode + {rt} roundtrip entries)",
+         ({per} PER + {dec} decode + {rt} roundtrip + {derr} decode-error \
+         + {enc} encode entries)",
         oracle_path.display(),
     );
     Ok(())
@@ -286,6 +326,79 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
         },
     ];
 
+    // Malformed BER inputs that OTP rejects with
+    // `exit({error, {asn1, {Reason, Pos}}})`. These pin the decode failure
+    // shape (reason atom + byte position) -- a BEAM-observable surface ADR 0008
+    // requires the oracle to cover, not just DREAM-side unit tests.
+    let decode_err_cases: &[DecodeErrCase] = &[
+        DecodeErrCase {
+            name: "decode_err_truncated_tag",
+            input: "2",
+        },
+        DecodeErrCase {
+            name: "decode_err_length_overrun",
+            input: "2,5,0",
+        },
+        DecodeErrCase {
+            name: "decode_err_indefinite_primitive",
+            input: "2,128,0,0",
+        },
+        DecodeErrCase {
+            name: "decode_err_bad_long_tag",
+            input: "31,255,255,255",
+        },
+        DecodeErrCase {
+            name: "decode_err_lenoflen_overflow",
+            input: "2,136,255,255,255,255,255,255,255,255",
+        },
+    ];
+
+    // Direct `encode_ber_tlv/1` inputs -- TLV terms DREAM never decoded itself,
+    // so the encoder's tag/value handling is differentially pinned (including
+    // the out-of-range-tag and bad-value `{error, -1}` paths).
+    let encode_cases: &[EncodeCase] = &[
+        EncodeCase {
+            name: "encode_primitive_int",
+            tag: 2,
+            value: EncodeValue::Primitive("0"),
+        },
+        EncodeCase {
+            name: "encode_primitive_octets",
+            tag: 4,
+            value: EncodeValue::Primitive("1,2,3"),
+        },
+        EncodeCase {
+            name: "encode_constructed_empty",
+            tag: 16,
+            value: EncodeValue::EmptyConstructed,
+        },
+        EncodeCase {
+            name: "encode_long_tag",
+            tag: 31,
+            value: EncodeValue::Primitive("255"),
+        },
+        EncodeCase {
+            name: "encode_max_u32_tag",
+            tag: 4_294_967_295,
+            value: EncodeValue::Primitive(""),
+        },
+        EncodeCase {
+            name: "encode_oversized_tag",
+            tag: 4_294_967_296,
+            value: EncodeValue::Primitive(""),
+        },
+        EncodeCase {
+            name: "encode_neg_tag",
+            tag: -1,
+            value: EncodeValue::Primitive(""),
+        },
+        EncodeCase {
+            name: "encode_bad_value_int",
+            tag: 2,
+            value: EncodeValue::BadValueInt,
+        },
+    ];
+
     // Build one Erlang program that prints a flat, parseable record per case.
     // Format per line: "KIND|NAME|<payload>". All per-case work is pushed into
     // helper funs so each invocation has its own variable scope -- `erl -eval`
@@ -320,6 +433,24 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
          RE = asn1rt_nif:encode_ber_tlv(TLV), \
          io:format(\"RT|~s|~s~n\", [N, Hex(RE)]) end, ",
     );
+    // DErrLine: name, binary -> decode a malformed input, catch the exit, and
+    // print "Reason Pos". `decode_ber_tlv/1` raises `exit({error,{asn1,{R,P}}})`.
+    prog.push_str(
+        "DErrLine = fun(N, Bin) -> \
+         R = try asn1rt_nif:decode_ber_tlv(Bin), throw(no_error) \
+             catch exit:{error,{asn1,{Reason,Pos}}} -> \
+                 io_lib:format(\"~p ~p\", [Reason, Pos]) end, \
+         io:format(\"DERR|~s|~s~n\", [N, R]) end, ",
+    );
+    // EncLine: name, term -> encode a direct TLV term, print "ok HEX" or
+    // "err CODE". `encode_ber_tlv/1` returns `{error,-1}` (a value) on failure.
+    prog.push_str(
+        "EncLine = fun(N, Term) -> \
+         P = case asn1rt_nif:encode_ber_tlv(Term) of \
+         B when is_binary(B) -> io_lib:format(\"ok ~s\", [Hex(B)]); \
+         {error,C} -> io_lib:format(\"err ~p\", [C]) end, \
+         io:format(\"ENC|~s|~s~n\", [N, P]) end, ",
+    );
 
     for c in per_cases {
         prog.push_str(&format!("PerLine(\"{}\", <<{}>>), ", c.name, c.input));
@@ -329,6 +460,16 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
     }
     for c in roundtrip_cases {
         prog.push_str(&format!("RtLine(\"{}\", <<{}>>), ", c.name, c.input));
+    }
+    for c in decode_err_cases {
+        prog.push_str(&format!("DErrLine(\"{}\", <<{}>>), ", c.name, c.input));
+    }
+    for c in encode_cases {
+        prog.push_str(&format!(
+            "EncLine(\"{}\", {}), ",
+            c.name,
+            encode_term_literal(c)
+        ));
     }
     prog.push_str("halt(0).");
 
@@ -351,28 +492,55 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
         per_cases,
         decode_cases,
         roundtrip_cases,
+        decode_err_cases,
+        encode_cases,
         &stdout,
     )?;
 
     Ok((
         toml,
         otp_version,
-        (per_cases.len(), decode_cases.len(), roundtrip_cases.len()),
+        (
+            per_cases.len(),
+            decode_cases.len(),
+            roundtrip_cases.len(),
+            decode_err_cases.len(),
+            encode_cases.len(),
+        ),
     ))
 }
 
+/// Render a single `encode_ber_tlv/1` fixture as the Erlang `{Tag, Value}`
+/// term literal the generator feeds to the NIF. The same structured fields
+/// drive the harness-side DREAM `Repr`, so both sides build the identical input.
+fn encode_term_literal(c: &EncodeCase) -> String {
+    let value = match c.value {
+        EncodeValue::Primitive(bytes) => format!("<<{bytes}>>"),
+        EncodeValue::EmptyConstructed => "[]".to_string(),
+        EncodeValue::BadValueInt => "1".to_string(),
+    };
+    format!("{{{}, {}}}", c.tag, value)
+}
+
 /// Render the oracle TOML from the OTP transcript lines.
+#[allow(clippy::too_many_arguments)]
 fn render_toml(
     otp_version: &str,
     per_cases: &[PerCase],
     decode_cases: &[DecodeCase],
     roundtrip_cases: &[RoundtripCase],
+    decode_err_cases: &[DecodeErrCase],
+    encode_cases: &[EncodeCase],
     transcript: &str,
 ) -> Result<String, String> {
     use std::collections::HashMap;
     let mut per: HashMap<String, String> = HashMap::new();
     let mut dec: HashMap<String, (String, String, String, String)> = HashMap::new();
     let mut rt: HashMap<String, String> = HashMap::new();
+    // decode-error: name -> (reason atom, position).
+    let mut derr: HashMap<String, (String, String)> = HashMap::new();
+    // encode: name -> "ok HEX" or "err CODE".
+    let mut enc: HashMap<String, String> = HashMap::new();
 
     for line in transcript.lines() {
         let line = line.trim();
@@ -397,6 +565,17 @@ fn render_toml(
             }
             ["RT", name, hex] => {
                 rt.insert(name.to_string(), hex.trim().to_string());
+            }
+            ["DERR", name, payload] => {
+                // payload is "Reason Pos", e.g. "invalid_value 0".
+                let payload = payload.trim();
+                let (reason, pos) = payload
+                    .split_once(' ')
+                    .ok_or_else(|| format!("unparseable DERR payload for {name}: {payload:?}"))?;
+                derr.insert(name.to_string(), (reason.to_string(), pos.to_string()));
+            }
+            ["ENC", name, payload] => {
+                enc.insert(name.to_string(), payload.trim().to_string());
             }
             _ => return Err(format!("unparseable transcript line: {line:?}")),
         }
@@ -478,6 +657,59 @@ fn render_toml(
         s.push_str("bif = \"roundtrip\"\n");
         s.push_str(&format!("input_hex = \"{input_hex}\"\n"));
         s.push_str(&format!("expected_roundtrip_hex = \"{hex}\"\n"));
+        s.push('\n');
+    }
+
+    // Decode-error entries.
+    for c in decode_err_cases {
+        let (reason, pos) = derr
+            .get(c.name)
+            .ok_or_else(|| format!("missing decode-error result for {}", c.name))?;
+        let input_hex = bytes_to_hex(c.input);
+        s.push_str("[[entries]]\n");
+        s.push_str(&format!("name = \"{}\"\n", c.name));
+        s.push_str("bif = \"decode_error\"\n");
+        s.push_str(&format!("input_hex = \"{input_hex}\"\n"));
+        s.push_str(&format!("expected_decode_error_reason = \"{reason}\"\n"));
+        s.push_str(&format!("expected_decode_error_pos = {pos}\n"));
+        s.push('\n');
+    }
+
+    // Direct encode entries.
+    for c in encode_cases {
+        let payload = enc
+            .get(c.name)
+            .ok_or_else(|| format!("missing encode result for {}", c.name))?;
+        s.push_str("[[entries]]\n");
+        s.push_str(&format!("name = \"{}\"\n", c.name));
+        s.push_str("bif = \"encode\"\n");
+        // The encode input is the structured TLV (encode_tag/value) the harness
+        // rebuilds verbatim; the byte-oriented `input_hex` is unused here but
+        // the schema keeps it required, so emit an empty value.
+        s.push_str("input_hex = \"\"\n");
+        s.push_str(&format!("encode_tag = {}\n", c.tag));
+        let (kind, value_field) = match c.value {
+            EncodeValue::Primitive(bytes) => (
+                "primitive",
+                format!("encode_value_hex = \"{}\"\n", bytes_to_hex(bytes)),
+            ),
+            EncodeValue::EmptyConstructed => ("empty_constructed", String::new()),
+            EncodeValue::BadValueInt => ("bad_value_int", String::new()),
+        };
+        s.push_str(&format!("encode_value_kind = \"{kind}\"\n"));
+        s.push_str(&value_field);
+        if payload == "ok" {
+            s.push_str("expected_output_hex = \"\"\n");
+        } else if let Some(rest) = payload.strip_prefix("ok ") {
+            s.push_str(&format!("expected_output_hex = \"{}\"\n", rest.trim()));
+        } else if let Some(code) = payload.strip_prefix("err ") {
+            s.push_str(&format!("expected_encode_error_code = {}\n", code.trim()));
+        } else {
+            return Err(format!(
+                "unparseable ENC payload for {}: {payload:?}",
+                c.name
+            ));
+        }
         s.push('\n');
     }
 
