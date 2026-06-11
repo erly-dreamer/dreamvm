@@ -118,4 +118,13 @@ pub use process::{
     // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
     do_exit_2,
 };
+/// `erlang:is_record/3` as a plain function (`fn(Term, Term, Term) ->
+/// Result<Term, Exception>`, no process context).
+///
+/// The match-spec guard `{is_record, E, Tag, Size}` in `dreamvm-ets`
+/// delegates here so the tuple-record predicate lives in exactly one place
+/// -- mirroring OTP, where `guard_tab[]` points straight at `is_record_3`
+/// (`erl_db_util.c` line 671). The `_inner` item is the `#[bif]` macro's
+/// name for the user-written body; re-exported under the canonical name.
+pub use type_tests::bif_is_record_3_inner as bif_is_record_3;
 pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};
