@@ -958,14 +958,29 @@ direction already settled.
   are still unreachable via dynamic apply -- e.g.
   `apply(persistent_term, get, [K])` from erl_eval. Sweep those
   families the same way.
-- **ETS match-spec guards reject `is_record`.** OTP's match-spec guard
-  language supports `is_record/2,3` (`erl_db_util.c` `guard_tab[]`
-  references `is_record_3`); DREAM's `dreamvm-ets` match-spec compiler
-  raises badarg on it. Surfaced by the 2026-06-11 shell layer-peel
-  review (the call-form BIFs `erlang:is_record/2,3` are now
-  implemented; the match-spec evaluator arm is the remaining gap).
-  FIX: add the guard arm in `dreamvm-ets::match_spec` delegating to
-  the same tuple-record test.
+- **Match-spec body-position guard BIFs missing crate-wide.** OTP's
+  `DBIF_ALL` flag makes every `guard_tab[]` BIF body-legal --
+  `[{is_record,'$1',foo,3}]` in body position returns booleans
+  (probed: `[false,false,true]` on OTP 29). DREAM's
+  `compile_expr_call` supports none of the type tests in body
+  position; pre-existing divergence for the whole class. Surfaced by
+  the 2026-06-12 is_record guard landing (the guard-position arm is
+  now done).
+- **Match-spec `IsFunctionArity` requires a literal N at compile
+  time.** OTP compiles guard-BIF args as general expressions, so
+  `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM
+  compile error. Unverified -- probe first, same family as the
+  is_record landing.
+- **`xtask gen-ets-oracle` spot-checks are hardcoded 1-13.** An
+  is_record spot-check (entry 14) would extend coverage; xtask was
+  outside the is_record chunk's crate constraint.
+- **Hoist a `Term`-level tuple-record predicate.** The is_record
+  guard arm added a layer-legal but heavy `dreamvm-ets` ->
+  `dreamvm-bif-erlang` dep edge (pulls loader/flate2/chrono into
+  ets's build closure). The established sharing pattern for type
+  tests is a `Term::is_*` helper in `dreamvm-term`; moving the
+  tuple-record predicate there and pointing both consumers at it
+  drops the edge. Three-crate refactor; deliberately deferred.
 - **`NifStartBifIntercept` panics on a Trap-returning BIF.** The
   intra-module `-nifs([...])` intercept arm in `dreamvm-interp` only
   handles `BifReturn::Term` and panics on `BifReturn::Trap`. Latent:

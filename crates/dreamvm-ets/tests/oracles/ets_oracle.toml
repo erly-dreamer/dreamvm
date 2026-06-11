@@ -13,9 +13,10 @@
 # - erts/emulator/beam/erl_db_tree.c (AVL backend for ordered_set)
 # - lib/stdlib/src/ets.erl (user-facing module)
 #
-# Each entry carries a `bif` field naming the ETS operation, plus
-# `args` (Erlang term notation strings) and `expected_value` or
-# `expected_exception`.
+# Each entry carries a `bif` field naming the ETS operation, a
+# `description`, an `otp_verification` script (runnable verbatim in the
+# pinned erl), and the scenario fields the harness consumes (see
+# tests/oracle.rs for the per-scenario shapes).
 
 [provenance]
 otp_version = "29.0.1"
