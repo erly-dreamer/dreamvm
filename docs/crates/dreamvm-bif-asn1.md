@@ -107,10 +107,43 @@ ASN.1 compiler-generated Erlang modules when encoding.
   `asn1rt_nif:{encode_per_complete,decode_ber_tlv,encode_ber_tlv}/1` over a
   fixed fixture table. Covers every PER instruction opcode (0, 1, 2, 10, 20,
   21, 30, 31, 40, 41, 42, 43, 45, 46, 47 + combinations + the malformed-opcode
-  error path) plus the BER decode/roundtrip vectors. No hand-edits; the provenance header
-  carries the regeneration command. Per ADR 0008.
+  error path) plus BER decode/roundtrip vectors, BER decode-error shapes
+  (`{error, {asn1, {Reason, Pos}}}` reason atom + byte position), and direct
+  `encode_ber_tlv/1` inputs (including the out-of-`u32`-tag and bad-value
+  `{error, -1}` paths). No hand-edits; the provenance header carries the
+  regeneration command. Per ADR 0008.
 - No mocked inputs; real DER bytes from OTP's public_key test suite informed
   the BER vector selection.
+
+## Definition of done
+
+- All three `asn1rt_nif` BIFs (`encode_per_complete/1`, `decode_ber_tlv/1`,
+  `encode_ber_tlv/1`) registered via `#[bif]` and resolvable through the
+  crate's `BifTable`.
+- BER decode/encode produce byte-identical results to OTP's `asn1rt_nif` on
+  the differential fixture table, including the constructed/primitive form
+  distinction and long-form tag/length handling.
+- BER decode failures raise `exit({error, {asn1, {Reason, Pos}}})` with the
+  OTP reason atom and byte position; `encode_ber_tlv/1` returns `{error, -1}`
+  (a value, not an exception) on malformed input, matching the NIF contract.
+- PER `encode_per_complete/1` packs every implemented instruction opcode
+  byte-identically to OTP and returns `{error, Code}` on a malformed stream.
+- Differential oracle committed and green, regenerable via
+  `cargo xtask gen-asn1-oracle` against the `mise.toml`-pinned OTP (ADR 0008).
+
+## Performance budget
+
+- Workload: BER TLV decode/encode of X.509 certificates during TLS handshake
+  (the `:public_key` / `:ssl` certificate path), plus PER bit-stream packing
+  for ASN.1-compiler-generated modules.
+- Budget: no dedicated budget. The codec is a straight-line, allocation-light
+  transcription of OTP's C NIF (single pass over the input, no backtracking);
+  certificate-sized inputs are small (single-digit KB) and decode is not on a
+  measured hot path. If a future profile flags it, the named workload above is
+  the one to benchmark.
+- Benchmarks: none committed. The differential oracle is the correctness gate;
+  no criterion harness exists for this crate (no observed bottleneck to
+  justify one pre-1.0).
 
 ## Runtime stance
 

@@ -61,7 +61,7 @@ use crate::iolist::flatten_iolist;
 /// (`asn1_erl_nif.c:1220-1222`). The `ASN1_COMPL_ERROR` path (`{error, 0}`,
 /// line 1224) is the C NIF's allocation-failure branch (`complete_len == 0`),
 /// which cannot occur in DREAM's allocating `Vec` model -- so the observable
-/// error code is always 49. Verified against OTP 28.3:
+/// error code is always 49. Verified against OTP 29.0.1:
 /// `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}` (a value,
 /// not an exit -- the exported function is the NIF itself).
 const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
@@ -79,7 +79,7 @@ const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 /// the NIF (see the `-nifs([...])` attribute in `asn1rt_nif.erl`), so the
 /// `handle_error`/`exit` Erlang clauses in that module are dead code. The
 /// observable behaviour is a normal `{error, Code}` return -- verified against
-/// OTP 28.3: `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}`
+/// OTP 29.0.1: `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}`
 /// as a value, not an exit.
 #[dreamvm_bif_macro::bif(
     module = "asn1rt_nif",
@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(complete(&[]), Vec::<u8>::new());
     }
 
-    /// Single 1-bit -> 0x80. (Differential: OTP 28.3 `<<1>>` -> `<<128>>`.)
+    /// Single 1-bit -> 0x80. (Differential: OTP 29.0.1 `<<1>>` -> `<<128>>`.)
     #[test]
     fn single_one_bit() {
         assert_eq!(complete(&[1]), vec![0x80]);
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(complete(&[1, 1, 1, 1, 1, 1, 1, 1]), vec![0xFF]);
     }
 
-    /// Align flushes a partial byte. (OTP 28.3 `<<1,1,2,1,1>>` -> `<<192,192>>`.)
+    /// Align flushes a partial byte. (OTP 29.0.1 `<<1,1,2,1,1>>` -> `<<192,192>>`.)
     #[test]
     fn align_flushes() {
         assert_eq!(complete(&[1, 1, 2, 1, 1]), vec![0xC0, 0xC0]);

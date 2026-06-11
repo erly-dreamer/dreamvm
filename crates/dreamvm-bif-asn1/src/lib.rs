@@ -37,7 +37,7 @@
 //! ## OTP citations
 //!
 //! All codec logic is cited against
-//! `lib/asn1/c_src/asn1_erl_nif.c` (OTP 28.3).
+//! `lib/asn1/c_src/asn1_erl_nif.c` (OTP 29.0.1).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
