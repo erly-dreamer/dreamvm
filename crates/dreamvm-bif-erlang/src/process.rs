@@ -132,6 +132,11 @@ use crate::trace::{
 // `crate::trace::trace_info_body`.  Its shim is imported separately so the
 // `PROCESS_BIF_REGISTRY` entry below can reference it.
 use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
+// `erlang:binary_to_term/2` is `wants_process = true` (the `safe` option needs
+// the node atom table for lookup-only atom resolution); its shim lives in
+// `crate::term_to_binary` and is wired into PROCESS_BIF_REGISTRY here so the
+// BIF is reachable from BEAM bytecode (binary_to_term/1 is a plain BIF).
+use crate::term_to_binary::bif_binary_to_term_2_shim;
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
@@ -6798,6 +6803,16 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: 1,
         func: bif_node_0_shim,
+    },
+    // erlang:binary_to_term/2 is wants_process (the `safe` option resolves
+    // atoms lookup-only against the node atom table). binary_to_term/1 is a
+    // plain BIF; the /2 form must live here or it is unreachable from bytecode.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "binary_to_term",
+        arity: 2,
+        cost: 1,
+        func: bif_binary_to_term_2_shim,
     },
     // ref_to_list / pid_to_list / port_to_list read the local node atom
     // for the OTP `0`-for-local-slot rule. Were plain BIFs comparing

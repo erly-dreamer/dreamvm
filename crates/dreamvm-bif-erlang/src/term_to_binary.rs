@@ -363,10 +363,11 @@ pub fn bif_binary_to_term_1(bin: Term) -> Result<Term, Exception> {
 /// Any other option or a non-proper option list is `badarg`.
 ///
 /// OTP source: `external.c` `binary_to_term_2`.
-// The macro-generated `bif_binary_to_term_2_inner` is only called from the
-// `#[cfg(test)]` module via `b2t_2`; suppress the dead_code lint at the outer
-// scope where the generated fn is not visible as "used" without cfg(test).
-#[allow(dead_code)]
+///
+/// `wants_process = true`, so the `#[bif]` macro does not submit it to the BIF
+/// inventory; the generated `bif_binary_to_term_2_shim` is wired into
+/// `PROCESS_BIF_REGISTRY` (in `process.rs`) so the BIF is reachable from BEAM
+/// bytecode.
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_term",
