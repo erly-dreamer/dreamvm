@@ -338,6 +338,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
   OTP AC boot to spawn `file_server.beam` as a registered process).
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread.
+- `{time, T}` badarg parity in `prim_file:read_{file,link}_info/2`:
+  unknown time value coerced to `local` instead of OTP's stat-first
+  `{error, badarg}`; fix delegates time rendering to erly's
+  `fs_ops` and retires the duplicate chrono conversion. See
+  `docs/crates/dreamvm-bif-file.md` Deferred.
 
 ## Code loading
 
