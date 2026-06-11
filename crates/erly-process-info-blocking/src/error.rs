@@ -1,8 +1,10 @@
 //! Error type for the blocking process-info wrapper.
 //!
 //! Wraps `erly_process_info::ProcessInfoError` (the sans-io codec
-//! error) and adds the four blocking-drive-loop failure modes:
-//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. Per ADR 0017's
+//! error) and adds the blocking-tier failure modes the codec cannot
+//! express: the drive-loop modes `Connect`, `Adapter`, `RpcTimeout`,
+//! and `NodeDown`, plus the identity-validation mode `ZeroCreation`
+//! (caller `creation == 0`, ADR 0012). Per ADR 0017's
 //! API-stability commitment, the variant set is the same as the
 //! pre-split `ProcessInfoClientError`; `From<ProcessInfoError>`
 //! flattens decoder errors into the matching variants so call sites
