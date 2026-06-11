@@ -100,6 +100,13 @@ wrapper) is the shape.
   signature surface on `SupervisedPgHost`.
 - `dreamvm-rust-process` (workspace, layer 7) -- the supervising DREAM process
   (`RustProcess` impl; `spawn_rust_process` registers it in the `ProcessTable`).
+- `dreamvm-atom-table` (workspace, layer 5) -- the VM's shared `AtomTable`, held
+  by `SupervisedPgHost` so `handle_message` resolves the inbound REG_SEND DREAM
+  term against the same interned atoms the coordinator's router used.
+- `dreamvm-distribution` (workspace, layer 8) -- `term_conv::dream_to_etf`, the
+  DREAM-term -> `erly_etf::Term` conversion `SupervisedPgHost::handle_message`
+  runs before feeding an inbound REG_SEND into the host's peer-broadcast state
+  machine. Same-layer edge (both at layer 8), no cycle.
 - `erly-pg-host-tokio` (workspace) -- the host scope server being adapted, plus
   the erly types its API speaks: `erly-node-tokio` (`Node`, `AsyncMailbox`,
   `MailboxEvent`), `erly-etf` (`Term`), `erly-symbols` (`Pid` / `Ref` / `Atom`).
@@ -190,6 +197,43 @@ that the handle/task surfaces speak, so they are direct, not transitive-only.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] Scope doc flipped to `Status: ready` with the ADR-0005 release-readiness
       walk clean.
+
+## Command contract: queries vs best-effort controls
+
+`PgHostHandle` exposes two distinct kinds of command, and they make different
+promises about what their return value means.
+
+- **Query methods** (`join`, `leave`, `monitor_scope`, `monitor`, `demonitor`,
+  `get_members`, `get_local_members`, `which_groups`) carry a `oneshot` reply
+  the handle `block_on`s. Their `Ok`/`Err` *is* the host-side outcome: a
+  `PgHostError` (e.g. a non-local pid) surfaces as the typed
+  `HostRuntimeError` the BIF turns into the OTP exception. These are the paths
+  whose result the caller must inspect.
+
+- **Peer-control methods** (`enable_peer_broadcast`, `peer_message`,
+  `peer_connected`, `peer_disconnected`) are **best-effort fire-and-forget**.
+  They only enqueue a `HostCommand`; there is no reply path. The
+  `Result<(), HostRuntimeError>` they return signals *one* thing -- whether the
+  command channel was still open (`Ok`) or the host task is gone
+  (`Err(HostGone)`). It does **not** report host-side success. Once the command
+  crosses into the task, any host-side error is intentionally dropped and the
+  host degrades to a safe local-only state:
+  - `enable_peer_broadcast`: a failed scope-name register (e.g. a duplicate)
+    leaves the host local-only rather than crashing the task.
+  - `peer_message`: a non-protocol or undecodable inbound term is dropped. This
+    matches OTP's `data_publisher` catch-all `handle_info/2`, which returns
+    `{noreply, State}` for an unrecognised message rather than crashing the
+    scope `gen_server` (`lib/kernel/src/data_publisher.erl`).
+  - `peer_connected` / `peer_disconnected`: a malformed node name is ignored;
+    the underlying `handle_event(NodeUp)` / `handle_peer_disconnected` are the
+    `{nodeup, Node}` / `{nodedown, Node}` info messages OTP's pg services as
+    casts with no reply (`lib/kernel/src/pg.erl`).
+
+  This is deliberate: these four entry points model OTP info/cast messages, not
+  `gen_server:call`s, so adding a reply path would diverge from the semantics
+  they mirror. The production coordinator call sites in `dreamvm-node` discard
+  the result (`let _ = host.peer_connected(...)`) precisely because the only
+  actionable error is `HostGone`, which the supervising process already owns.
 
 ## C4 nodedown wiring seam (for C4 / C7)
 
