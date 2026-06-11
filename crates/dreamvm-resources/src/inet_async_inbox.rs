@@ -7,6 +7,13 @@
 //! scheduler drains at slot entry to deliver them to the waiting caller's
 //! mailbox.
 //!
+//! The mechanism is shape-agnostic (a `(Pid, Term)` pair delivered
+//! verbatim), and `prim_tty`'s select watcher (`dreamvm-bif-erlang::
+//! prim_tty::arm_select_watcher`) rides the same channel for its
+//! `{select, TTY, Ref, ready_input}` notifications -- the `enif_select`
+//! equivalent. If a third non-inet producer appears, rename this module
+//! to reflect the generic task-to-mailbox delivery role.
+//!
 //! # Why it lives here (layer placement)
 //!
 //! The producer is a tokio task spawned inside `dreamvm-bif-inet` (layer 6)

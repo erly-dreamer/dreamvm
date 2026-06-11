@@ -15,15 +15,19 @@
 //! - `tty_window_size/1`   -- TIOCGWINSZ via `rustix::termios::tcgetwinsize`
 //! - `tty_encoding/1`      -- returns `utf8` (DREAM is UTF-8 internally)
 //! - `setlocale/1`         -- probes LC_CTYPE for UTF-8
-//! - `tty_select/2`        -- registers reader interest (sync stub for now)
+//! - `tty_select/2`        -- registers reader interest and arms a
+//!   one-shot readability watcher (tokio task awaiting
+//!   `AsyncFd::readable()`) that delivers `{select, TTY, Ref,
+//!   ready_input}` to the reader process via `inet_async_inbox` -- the
+//!   `enif_select(ERL_NIF_SELECT_READ)` equivalent.
 //! - `write_nif/2`         -- iovec write to the TTY fd
-//! - `read_nif/3`          -- async read via `BifReturn::Trap(future)`
-//!   backed by `tokio::io::unix::AsyncFd`. Awaits stdin readability,
-//!   then performs one non-blocking read and returns `{ok, Binary}` on
-//!   data, `{ok, <<>>}` on `EINTR` (OTP-compatible bounce through Erlang),
-//!   re-arms the reactor on `EAGAIN` (avoids round-trip; matches OTP's
-//!   fall-through to zero-byte result but without the Erlang bounce), or
-//!   `{error, closed}` on EOF/EIO.
+//! - `read_nif/3`          -- ONE synchronous non-blocking read,
+//!   mirroring the C NIF: `{ok, Binary}` on data, `{ok, <<>>}` on
+//!   EAGAIN/EINTR (both re-arm the select watcher before returning),
+//!   `{error, closed}` on EOF/EIO (no re-arm). The read never blocks
+//!   (fd is `O_NONBLOCK` from `tty_init/2`), so no scheduler trap is
+//!   needed and the reader process stays responsive to `disable` /
+//!   `stop` messages.
 //! - `sizeof_wchar/0`      -- returns 4 (Unix glibc/musl)
 //! - `isprint/1`           -- POSIX printability test (libc-equivalent via
 //!   Rust's `char::is_alphanumeric` family)
@@ -78,10 +82,9 @@
 
 use std::any::Any;
 use std::os::fd::BorrowedFd;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, SortedMap, Term};
 use rustix::termios::{self, OptionalActions, Termios};
 
@@ -155,10 +158,6 @@ struct ShellState {
     saved_termios: Mutex<Option<Termios>>,
     /// `true` once `tty_init/2` has applied raw mode.
     raw_active: Mutex<bool>,
-    /// Reader-process ref recorded by `tty_select/2`. Used by the
-    /// `read_nif` future (Phase 1b) to address the reader process when
-    /// data arrives.
-    reader_ref: Mutex<Option<Term>>,
 }
 
 impl ShellState {
@@ -168,7 +167,6 @@ impl ShellState {
             fd_out,
             saved_termios: Mutex::new(None),
             raw_active: Mutex::new(false),
-            reader_ref: Mutex::new(None),
         })
     }
 
@@ -524,19 +522,81 @@ pub fn bif_prim_tty_setlocale(_tty: Term) -> Result<Term, Exception> {
 
 /// `prim_tty:tty_select(TTY, ReaderRef) -> ok`.
 ///
-/// OTP source: `prim_tty_nif.c::tty_select_nif`. The C NIF registers
-/// the fd with `enif_select` so the calling process receives a
-/// `{select, TTY, Ref, ready_input}` message when input is ready.
+/// OTP source: `prim_tty_nif.c::tty_select_nif`. The C NIF records the
+/// calling process as the reader (`enif_self`) and registers the input
+/// fd with `enif_select(ERL_NIF_SELECT_READ)`: a one-shot readiness
+/// subscription that sends `{select, TTY, Ref, ready_input}` to the
+/// reader when input becomes available. `read_nif/3` re-arms it after
+/// every read; without the notification the Erlang `reader_loop`
+/// (`lib/kernel/src/prim_tty.erl`) never wakes to call `read_nif`.
 ///
-/// Phase 1 records the ref and returns ok. The Phase 1b read_nif
-/// upgrade reads this ref to address the wake-up message. With the
-/// synchronous Phase 1 read_nif stub the ref is observed but unused.
+/// DREAM's equivalent: record the ref, then arm a one-shot tokio
+/// watcher that awaits readability on the input fd and delivers the
+/// same message via `inet_async_inbox` (drained into process mailboxes
+/// by the scheduler at slot entry).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_select", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_select(tty: Term, reader_ref: Term) -> Result<Term, Exception> {
-    with_state(&tty, |state| {
-        *state.reader_ref.lock().unwrap_or_else(|p| p.into_inner()) = Some(reader_ref.clone());
-        Ok(atom_ok())
-    })
+    // Validate the TTY handle before arming anything (badarg parity with
+    // the C NIF's enif_get_resource check).
+    with_state(&tty, |_state| Ok(()))?;
+    arm_select_watcher(&tty, &reader_ref);
+    Ok(atom_ok())
+}
+
+/// Arm one readiness watcher for the TTY input fd: when the fd becomes
+/// readable, deliver `{select, TTY, Ref, ready_input}` to the calling
+/// process (the prim_tty reader). One call mirrors one
+/// `enif_select(ERL_NIF_SELECT_READ)` registration -- one-shot, re-armed
+/// by the next `read_nif/3`.
+///
+/// Arms nothing when called outside a scheduler slot (no pid
+/// attribution) or outside a tokio runtime; both only happen in direct
+/// unit-test invocations of the BIFs.
+///
+/// If the reader process dies with a watcher armed, the watcher fires at
+/// the next readability edge and pushes to a dead pid; the scheduler
+/// drain skips dead-pid deliveries, so at most one stale task lingers
+/// (the C NIF clears its select via a process monitor; DREAM accepts the
+/// one-shot leak instead of growing a monitor surface here).
+fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
+    let Some(to) = dreamvm_resources::async_bif::owning_pid_attribution() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(fd_in_raw) = with_state(tty, |s| Ok(s.fd_in)) else {
+        return;
+    };
+    let tty = tty.clone();
+    let reader_ref = reader_ref.clone();
+    handle.spawn(async move {
+        if await_readable(std_borrowed_fd(fd_in_raw)).await {
+            let msg = Term(Repr::Tuple(vec![
+                cached_atom!(SELECT, b"select"),
+                tty,
+                reader_ref,
+                cached_atom!(READY_INPUT, b"ready_input"),
+            ]));
+            dreamvm_resources::inet_async_inbox::push(to, msg);
+        }
+        // Reactor registration failure / shutdown: deliver nothing. The
+        // reader stays parked and is reaped at teardown. Pushing here
+        // instead would busy-loop the reader through {ok, <<>>} bounces.
+    });
+}
+
+/// Await one readability edge on `fd`. Returns `true` when the fd is
+/// readable (including HUP/EOF, which epoll reports as readable so the
+/// subsequent `read(2)` can observe the close), `false` when the fd
+/// cannot be registered with the reactor (reactor shutdown).
+async fn await_readable(fd: BorrowedFd<'_>) -> bool {
+    let async_fd = match tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+    {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    async_fd.readable().await.is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -595,46 +655,32 @@ fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// read_nif/3 -- async trap via tokio::io::unix::AsyncFd
+// read_nif/3 -- one non-blocking read + select re-arm
 // ---------------------------------------------------------------------------
 
 /// `prim_tty:read_nif(TTY, Ref, N) -> {ok, Binary} | {error, Reason}`.
 ///
-/// OTP source: `prim_tty_nif.c::tty_read_nif`. The C NIF reads up to
-/// `min(N, 1024)` bytes non-blocking and re-arms `enif_select` on the fd
-/// for the next round; the Erlang `reader_loop` waits for the next
-/// `select` message to call `read_nif` again.
+/// OTP source: `prim_tty_nif.c::tty_read_nif`. The C NIF performs ONE
+/// non-blocking `read(2)` of up to `min(N, 1024)` bytes -- it never
+/// waits for data -- and then re-arms `enif_select` on the fd before
+/// returning, so the Erlang `reader_loop` gets the next
+/// `{select, TTY, Ref, ready_input}` wake-up when more input arrives:
 ///
-/// DREAM does not have a dirty-IO scheduler or `enif_select` glue; the
-/// equivalent shape is `BifReturn::Trap(future)`. The future:
+/// - data read     -> `{ok, Binary}`, select re-armed
+/// - EAGAIN/EINTR  -> `{ok, <<>>}` (the C `res = 0` fall-through),
+///   select re-armed; the reader loops back into its receive
+/// - EOF (read 0)  -> `{error, closed}`, NO re-arm (the C code returns
+///   before the `enif_select` line)
+/// - hard error    -> `{error, Reason}`, NO re-arm
 ///
-/// 1. Wraps the cached input fd in `tokio::io::unix::AsyncFd::new(fd)`.
-/// 2. Awaits readability (`async_fd.readable().await`).
-/// 3. Reads up to `min(N, 1024)` bytes via `rustix::io::read`.
-/// 4. Returns `{ok, Binary}` on data, `{ok, <<>>}` on `EAGAIN` / `EINTR`
-///    (lets the Erlang `reader_read/2` clause loop the same way the OTP
-///    NIF does), or `{error, closed}` on `read == 0` (EOF).
-///
-/// The fd is borrowed via `rustix::stdio::stdin()` (safe
-/// `BorrowedFd<'static>`); the future itself owns the cap-1024 buffer.
-///
-/// ## Cancellation
-///
-/// If the calling Erlang process is killed mid-await, the scheduler
-/// drops the trap future. `AsyncFd::drop` unregisters the fd from the
-/// tokio reactor; the buffer is freed; no fd is leaked. The fd itself
-/// is a global stdio borrow with `'static` lifetime, so dropping the
-/// future never closes it.
-///
-/// ## O_NONBLOCK
-///
-/// `AsyncFd::readable()` is level-triggered: a spurious wakeup or a
-/// second consumer draining the buffer before our read can yield
-/// `EAGAIN` on the actual `read(2)`. The fd is set non-blocking inside
-/// `tty_init/2` so the read never blocks. We treat `EAGAIN` / `EINTR`
-/// as `{ok, <<>>}`, matching the OTP NIF's `res = 0` fall-through.
+/// DREAM mirrors that shape exactly: a synchronous non-blocking read
+/// (the fd is set `O_NONBLOCK` in `tty_init/2`) plus
+/// [`arm_select_watcher`] as the `enif_select` equivalent. Because the
+/// read never blocks, no scheduler trap is needed -- this also keeps the
+/// reader process able to handle `disable` / `stop` messages instead of
+/// being parked inside a BIF.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "read_nif", arity = 3, cost = 1)]
-pub fn bif_prim_tty_read_nif(tty: Term, _ref: Term, n: Term) -> Result<BifReturn, Exception> {
+pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Term, Exception> {
     // Match OTP's cap: `n = n > 1024 ? 1024 : n;` (prim_tty_nif.c).
     let n_req = match &n.0 {
         Repr::Int(i) if *i >= 0 => (*i as usize).min(1024),
@@ -642,141 +688,55 @@ pub fn bif_prim_tty_read_nif(tty: Term, _ref: Term, n: Term) -> Result<BifReturn
     };
 
     let fd_in_raw = with_state(&tty, |state| Ok(state.fd_in))?;
-
-    // Q1 (trap design): the scheduler polls `pending_trap` with a noop
-    // waker, so an `AsyncFd::readable()` future polled directly would
-    // never make progress (it needs a real reactor wake). The trap_io
-    // shape (see `crates/dreamvm-bif-inet/src/trap.rs`) sidesteps this
-    // by spawning the I/O work as a tokio task and wrapping the
-    // `JoinHandle` -- the handle is already-ready by the time the
-    // scheduler polls the trap. We replicate that shape here.
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(badarg()),
-    };
-    let join = handle.spawn(read_nif_future(fd_in_raw, n_req));
-    let pinned: Pin<
-        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(AbortOnDrop(Some(join)));
-    Ok(BifReturn::Trap(pinned))
-}
-
-/// Wraps a `JoinHandle<Term>` in a future that, when dropped before
-/// completion, aborts the spawned task. This is the cancellation
-/// contract: if the Erlang process awaiting `read_nif` is killed, the
-/// scheduler drops the trap future. Without `abort()`, the tokio task
-/// would linger forever holding the stdin `AsyncFd`. With it, the task
-/// is cancelled at the next await point (typically inside
-/// `readable().await`), `AsyncFd::drop` unregisters the fd from the
-/// reactor, and the buffer is freed.
-struct AbortOnDrop(Option<tokio::task::JoinHandle<Term>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(j) = self.0.as_ref() {
-            j.abort();
-        }
+    let (result, rearm) = read_once(std_borrowed_fd(fd_in_raw), n_req);
+    if rearm {
+        arm_select_watcher(&tty, &reader_ref);
     }
+    Ok(result)
 }
 
-impl std::future::Future for AbortOnDrop {
-    type Output = Result<Term, Exception>;
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let Some(handle) = self.0.as_mut() else {
-            // Already-resolved (should not re-poll). Defensive: surface
-            // `{error, closed}` to keep the Erlang reader-loop driven.
-            return std::task::Poll::Ready(Ok(err_tuple(atom_closed())));
-        };
-        match Pin::new(handle).poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Ok(term)) => {
-                // Task done; clear handle so Drop does not abort a
-                // completed handle (cheap no-op, but tidier).
-                self.0 = None;
-                std::task::Poll::Ready(Ok(term))
-            }
-            std::task::Poll::Ready(Err(_join_err)) => {
-                self.0 = None;
-                // Task was cancelled (e.g., abort from a previous drop
-                // of this future during scheduler shutdown) or panicked.
-                // Either way, surface `{error, closed}` so the reader
-                // loop forwards `eof` upstream.
-                std::task::Poll::Ready(Ok(err_tuple(atom_closed())))
-            }
-        }
-    }
-}
-
-/// The trap-future body. Awaits readability on `fd_in_raw`, performs
-/// one non-blocking `read(2)`, and returns the result term in OTP's
-/// `read_nif` shape.
-async fn read_nif_future(fd_in_raw: i32, n_req: usize) -> Term {
-    // Resolve a safe `BorrowedFd<'static>` for the raw fd. The crate
-    // forbids unsafe, so we cannot construct a `BorrowedFd` from an
-    // arbitrary int; route the standard fds through `rustix::stdio`.
-    let fd: BorrowedFd<'static> = match fd_in_raw {
+/// Resolve a safe `BorrowedFd<'static>` for a raw standard fd. The crate
+/// forbids `unsafe`, so we cannot construct a `BorrowedFd` from an
+/// arbitrary int; route the standard fds through `rustix::stdio`.
+/// Non-standard fds are not supported by `tty_create/1` and are
+/// defensively treated as stdin.
+fn std_borrowed_fd(fd_raw: i32) -> BorrowedFd<'static> {
+    match fd_raw {
         0 => rustix::stdio::stdin(),
         1 => rustix::stdio::stdout(),
         2 => rustix::stdio::stderr(),
         _ => rustix::stdio::stdin(),
-    };
-    read_nif_via_async_fd(fd, n_req).await
+    }
 }
 
-/// Async core of `read_nif` parameterised on an arbitrary `BorrowedFd`.
+/// One non-blocking `read(2)` in OTP's `read_nif` result shape. The
+/// bool is the C NIF's fall-through-to-`enif_select` flag: re-arm on
+/// data and on EAGAIN/EINTR; no re-arm on EOF or hard errors.
+///
 /// Factored out so PTY tests can drive it against a slave fd without
 /// touching the real stdin. The fd must already be in non-blocking
-/// mode -- `tty_init/2` sets `O_NONBLOCK` for production; tests set
-/// it on the pty slave directly.
-async fn read_nif_via_async_fd(fd: BorrowedFd<'_>, n_req: usize) -> Term {
-    let async_fd = match tokio::io::unix::AsyncFd::new(fd) {
-        Ok(a) => a,
-        Err(_) => return err_tuple(atom_enotsup()),
-    };
-
+/// mode -- `tty_init/2` sets `O_NONBLOCK` for production; tests set it
+/// on the pty slave directly.
+fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
     let mut buf = vec![0u8; n_req];
-    loop {
-        let mut guard = match async_fd.readable().await {
-            Ok(g) => g,
-            // The reactor is shutting down or the fd is gone; treat
-            // as EOF so the Erlang reader loop terminates cleanly.
-            Err(_) => return err_tuple(atom_closed()),
-        };
-
-        match rustix::io::read(async_fd.get_ref(), &mut buf[..]) {
-            Ok(0) => return err_tuple(atom_closed()),
-            Ok(n) => {
-                buf.truncate(n);
-                return ok_tuple(Term(Repr::Binary(buf)));
-            }
-            Err(rustix::io::Errno::AGAIN) => {
-                // Spurious wakeup or another consumer drained the
-                // buffer. Clear readiness and re-await so we do not
-                // busy-spin. Matches the OTP NIF's `errno == EAGAIN ->
-                // res = 0` fall-through, but with a re-arm instead of a
-                // bounce through Erlang to save the round trip.
-                guard.clear_ready();
-            }
-            Err(rustix::io::Errno::INTR) => {
-                // EINTR: signal interrupted the read. Return `{ok, <<>>}`
-                // so the Erlang reader loop re-arms the select and retries.
-                // OTP does the same (falls through to `res = 0` path then
-                // returns `{ok, <<>>}`). Unlike EAGAIN (which we handle by
-                // re-arming and re-awaiting here to save a round-trip),
-                // EINTR bounces back through Erlang.
-                return ok_tuple(Term(Repr::Binary(Vec::new())));
-            }
-            // Linux pty slave returns EIO when the master is closed
-            // rather than the regular-file EOF=0 contract. Treat as
-            // `{error, closed}` -- the same shape the Erlang
-            // `reader_loop` forwards upstream as `eof`.
-            Err(rustix::io::Errno::IO) => return err_tuple(atom_closed()),
-            Err(_) => return err_tuple(atom_enotsup()),
+    match rustix::io::read(fd, &mut buf[..]) {
+        Ok(0) => (err_tuple(atom_closed()), false),
+        Ok(n) => {
+            buf.truncate(n);
+            (ok_tuple(Term(Repr::Binary(buf))), true)
         }
+        // The C NIF maps both EAGAIN and EINTR to `res = 0`, returns
+        // `{ok, <<>>}`, and still re-arms the select; the Erlang
+        // reader_loop bounces back into its receive.
+        Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
+            (ok_tuple(Term(Repr::Binary(Vec::new()))), true)
+        }
+        // Linux pty slave returns EIO when the master is closed rather
+        // than the regular-file EOF=0 contract. Map to `{error, closed}`
+        // -- the shape the Erlang `reader_loop` forwards upstream as
+        // `eof`.
+        Err(rustix::io::Errno::IO) => (err_tuple(atom_closed()), false),
+        Err(_) => (err_tuple(atom_enotsup()), false),
     }
 }
 
@@ -1545,10 +1505,12 @@ mod tests {
         }
     }
 
-    /// Round-trip: write bytes into the master end of a pty pair and
-    /// assert `read_nif_via_async_fd` returns them on the slave end.
-    /// Exercises the full trap-future path: `AsyncFd::readable().await`
-    /// followed by a non-blocking `read(2)`.
+    /// Round-trip: arm the readability watcher core (`await_readable`)
+    /// on the slave end of a pty pair, write bytes into the master end,
+    /// and assert the watcher fires and `read_once` then returns the
+    /// bytes. This is the select-then-read protocol the Erlang
+    /// `reader_loop` drives: `{select, ...}` wake-up first, `read_nif`
+    /// second.
     ///
     /// The write happens from a background OS thread that sleeps briefly
     /// to let the tokio reactor arm the epoll interest on the slave fd
@@ -1558,7 +1520,7 @@ mod tests {
     /// `readable()` to park indefinitely even though data is sitting in
     /// the pty buffer.
     #[test]
-    fn read_nif_round_trips_through_pty() {
+    fn select_then_read_round_trips_through_pty() {
         use std::os::fd::AsFd;
 
         let Some((master, slave)) = open_nonblocking_pty() else {
@@ -1572,6 +1534,7 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
+            .enable_time()
             .build()
             .expect("runtime");
 
@@ -1584,9 +1547,20 @@ mod tests {
             master // keep alive until thread exits so the pty stays open
         });
 
-        let result = rt.block_on(read_nif_via_async_fd(slave.as_fd(), 1024));
+        let fired = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                await_readable(slave.as_fd()),
+            )
+            .await
+            .expect("watcher timed out waiting for master write (2 s)")
+        });
+        assert!(fired, "await_readable must report readable, not failure");
+
+        let (result, rearm) = read_once(slave.as_fd(), 1024);
         let master = writer.join().expect("writer thread panicked");
 
+        assert!(rearm, "a data read must request a select re-arm");
         let Repr::Tuple(elems) = &result.0 else {
             panic!("expected {{ok, _}} tuple, got {result:?}");
         };
@@ -1601,26 +1575,23 @@ mod tests {
         drop(master);
     }
 
-    /// EOF: close the master end and assert the slave's `read_nif`
-    /// returns `{error, closed}`. OTP source:
-    /// `prim_tty_nif.c::tty_read_nif` (`res == 0` -> `{error, closed}`).
+    /// EOF: close the master end and assert the slave's `read_once`
+    /// returns `{error, closed}` with no re-arm. OTP source:
+    /// `prim_tty_nif.c::tty_read_nif` (`res == 0` -> `{error, closed}`,
+    /// returned before the `enif_select` re-arm line).
     #[test]
-    fn read_nif_returns_closed_on_eof() {
+    fn read_once_returns_closed_on_eof_without_rearm() {
         use std::os::fd::AsFd;
 
         let Some((master, slave)) = open_nonblocking_pty() else {
             return;
         };
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-            .expect("runtime");
-
         drop(master);
 
-        let result = rt.block_on(read_nif_via_async_fd(slave.as_fd(), 1024));
+        let (result, rearm) = read_once(slave.as_fd(), 1024);
 
+        assert!(!rearm, "EOF must not re-arm the select watcher");
         let Repr::Tuple(elems) = &result.0 else {
             panic!("expected tuple, got {result:?}");
         };
@@ -1632,18 +1603,42 @@ mod tests {
         drop(slave);
     }
 
-    /// Cancellation: build a read trap future, poll it once (no data
-    /// available -> Pending), then drop it. Asserts no panic and that
-    /// the slave fd is still usable for a subsequent read (verifies the
-    /// `AsyncFd` registration was cleanly unregistered from the tokio
-    /// reactor so another consumer can reattach).
-    ///
-    /// The write for the second read comes from a background OS thread
-    /// (same pattern as `read_nif_round_trips_through_pty`): the thread
-    /// sleeps briefly so that the new `AsyncFd` has time to register
-    /// epoll interest before the write lands in the pty buffer.
+    /// No data: `read_once` on an empty pty returns `{ok, <<>>}` (the
+    /// C `res = 0` EAGAIN fall-through) and requests a re-arm so the
+    /// reader loop waits for the next select wake-up.
     #[test]
-    fn read_nif_future_drops_cleanly() {
+    fn read_once_with_no_data_returns_empty_and_rearms() {
+        use std::os::fd::AsFd;
+
+        let Some((master, slave)) = open_nonblocking_pty() else {
+            return;
+        };
+
+        let (result, rearm) = read_once(slave.as_fd(), 1024);
+
+        assert!(rearm, "EAGAIN must re-arm the select watcher");
+        let Repr::Tuple(elems) = &result.0 else {
+            panic!("expected tuple, got {result:?}");
+        };
+        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        assert_eq!(a.atom().as_str(), "ok");
+        let Repr::Binary(bytes) = &elems[1].0 else {
+            panic!("expected empty binary, got {:?}", elems[1])
+        };
+        assert!(bytes.is_empty(), "EAGAIN read must yield <<>>");
+
+        drop(slave);
+        drop(master);
+    }
+
+    /// Cancellation: park `await_readable` with no data, drop it via a
+    /// timeout, then re-arm it. Asserts no panic and that the second
+    /// watcher still fires (verifies the first `AsyncFd` registration
+    /// was cleanly unregistered from the tokio reactor so another
+    /// watcher can reattach). This covers the armed-watcher-dropped
+    /// path that scheduler shutdown or reader death exercises.
+    #[test]
+    fn select_watcher_drops_cleanly() {
         use std::os::fd::AsFd;
 
         let Some((master, slave)) = open_nonblocking_pty() else {
@@ -1679,25 +1674,28 @@ mod tests {
         });
 
         rt.block_on(async {
-            // First trap: no data yet -> the future is parked on
-            // `readable().await`. Drop it by letting the timeout fire.
-            let read_fut = read_nif_via_async_fd(slave.as_fd(), 1024);
-            let timed = tokio::time::timeout(std::time::Duration::from_millis(20), read_fut).await;
+            // First watcher: no data yet -> parked on `readable().await`.
+            // Drop it by letting the timeout fire.
+            let watch = await_readable(slave.as_fd());
+            let timed = tokio::time::timeout(std::time::Duration::from_millis(20), watch).await;
             assert!(
                 timed.is_err(),
-                "expected the first trap to time out (no data yet)"
+                "expected the first watcher to time out (no data yet)"
             );
 
-            // After the dropped future the fd must still work. The writer
-            // thread will deliver bytes after a short sleep -- guard with a
-            // generous timeout so a delayed OS scheduler does not hang the
-            // test silently on a loaded CI runner.
-            let result = tokio::time::timeout(
+            // After the dropped watcher the fd must still register. The
+            // writer thread will deliver bytes after a short sleep --
+            // guard with a generous timeout so a delayed OS scheduler
+            // does not hang the test silently on a loaded CI runner.
+            let fired = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                read_nif_via_async_fd(slave.as_fd(), 1024),
+                await_readable(slave.as_fd()),
             )
             .await
-            .expect("second read_nif timed out waiting for writer thread (2 s)");
+            .expect("second watcher timed out waiting for writer thread (2 s)");
+            assert!(fired, "second watcher must fire after the master write");
+
+            let (result, _rearm) = read_once(slave.as_fd(), 1024);
             let Repr::Tuple(elems) = &result.0 else {
                 panic!("expected tuple, got {result:?}")
             };
