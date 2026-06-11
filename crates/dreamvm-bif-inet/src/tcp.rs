@@ -816,8 +816,11 @@ pub fn bif_connect_3(
 ) -> Result<BifReturn, Exception> {
     let host = parse_connect_host(&host_term)?;
 
+    // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
+    // type-valid; the connect simply fails at the OS level with an
+    // `{error, _}` value, not a raised `badarg`.
     let port: u16 = match &port_term.0 {
-        Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
+        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
         _ => return Err(badarg()),
     };
 
@@ -908,8 +911,11 @@ pub fn bif_connect_4(
 ) -> Result<BifReturn, Exception> {
     let host = parse_connect_host(&host_term)?;
 
+    // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
+    // type-valid; the connect simply fails at the OS level with an
+    // `{error, _}` value, not a raised `badarg`.
     let port: u16 = match &port_term.0 {
-        Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
+        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
         _ => return Err(badarg()),
     };
 
@@ -2953,6 +2959,29 @@ mod tests {
         }
 
         let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// OTP's `gen_tcp:connect/3` accepts the full `inet:port_number()` range
+    /// (`0..65535`); port 0 is type-valid, and the connect fails at the OS
+    /// level with an `{error, _}` value (e.g. `econnrefused`), not a raised
+    /// `badarg`. DREAM previously rejected port 0 with the `(1..=65535)` guard.
+    ///
+    /// OTP: lib/kernel/src/inet.erl:377 (`port_number() :: 0..65535`); a live
+    /// `gen_tcp:connect("127.0.0.1", 0, [], 1000)` returns `{error, econnrefused}`.
+    #[test]
+    fn connect_port_zero_is_a_value_error_not_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        // Port 0 must not raise -- it resolves to an OS connect that fails.
+        let result = t_connect_3(atom_term("loopback"), int(0), nil())
+            .expect("port 0 must not raise badarg");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => assert!(
+                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                "port 0 connect must return an {{error, _}} value: {result:?}"
+            ),
+            _ => panic!("expected {{error, _}}: {result:?}"),
+        }
     }
 
     /// An out-of-range octet in an IPv4 tuple raises `badarg`.
