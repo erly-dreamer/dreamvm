@@ -52,56 +52,13 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Interactive Erlang shell -- Phase 5 polish + `dream erl` UX.** The
-Phase 3/4 DoD is GREEN: `dream erl` (via `daemon --shell --start
-kernel` + OTP `-pa` paths) boots the real user_drv/group/shell stack,
-prints the Eshell banner and `1>` prompt, and `1+1.` evaluates to `2`
-(`crates/dreamvm-cli/tests/dream_erl_smoke.rs` un-ignored and green).
-Remaining for the headline UX:
-
-1. **Zero-config `dream erl`: DONE.** Shell mode discovers an OTP
-   root (`DREAM_OTP_ROOT`, else `code:root_dir()` from the `erl` on
-   PATH with anti-recursion guards), appends `lib/*/ebin` after any
-   user-supplied paths, and defaults `--start kernel` when no boot
-   source exists. Bare `dream erl` opens the REPL; zero-config smoke
-   committed.
-2. **Raw-mode (real pty) REPL: DONE.** Three layers peeled: nested
-   iolists in the terminfo cap-name path (flatten_iovec), wcwidth's
-   bare-int return shape (npwcwidth does arithmetic on it), and the
-   is_map guard missing Repr::HamtMap (io_ansi's capability map).
-   Verified by hand under a pty: prompt, edlin editing with ANSI
-   redraws, multi-expression eval, q(). halts with exit 0. No
-   committed pty smoke yet (pre_exec is unsafe; the workspace
-   forbids it) -- candidates: a python-driven CI harness or a
-   rustix-pty fork helper.
-3. **erl-shim interactive default: DONE.** `run_as_erl` now decides
-   via `erl_shim_wants_shell`, a faithful model of OTP's
-   `user_sup:check_flags/3` fold (last-match-wins, arity-gated
-   clauses, `-extra` terminator, plus the erlexec-injected
-   suppressors), verified empirically against OTP 29 edge cases.
-   Elixir flows unaffected (`bin/elixir` always injects `-noshell`;
-   `iex`'s explicit `-user elixir` wins over the injection). The
-   `-extra` reshape bug in `erl_flags_to_vm_args_text` (post-`-extra`
-   tokens minted phantom flags) fixed in the same pass. Known
-   divergences (erlexec value-arity scan, inline `-args_file`, bare
-   direct-`iex` semantics) recorded in `backlog.md` Compat-binary
-   tree.
-4. **Phase 5 polish: VERIFIED + warts fixed.** Driven under a real
-   pty (python harness) against OTP 29 side-by-side: tab completion
-   (`erlang:lengt<TAB>` -> `erlang:length(`), in-session up/down
-   history, and the plain `1> ` prompt are byte-identical to real
-   erl (OTP's default prompt has no ANSI; nothing to add). History
-   persistence works end-to-end with `-kernel shell_history enabled`
-   (disk_log writes + cross-session recall; OTP's default is
-   disabled, matched). Two REPL-blocking bugs found and fixed: (a)
-   `q().` printed "halt requested" but never exited -- the
-   non-distributed daemon waited on SIGTERM only; now races
-   drive_done; (b) the system_info-undef wart -- runtime intercepts
-   now reachable through all five dynamic-apply sites, plus the
-   apply/2 register-corruption and undef-vs-badfun fixes
-   (`erlang_runtime_bifs.rs` has per-site fixtures). Residuals
-   (boot-noise DOWN report, missing final `ok` echo on q(),
-   apply_fun_inner HO path) are in `backlog.md`.
+**`code:atomic_load/1`** -- single-node atomic load BIF. The
+cluster-meaning doc landed; the BIF itself is queued. DoD: the BIF
+loads a list of prepared/file modules atomically (all-or-nothing per
+`code.erl` semantics), real-`.beam`-fixture tests cover the success
+and partial-failure paths, and behaviour matches the OTP reference
+(`lib/kernel/src/code.erl::atomic_load/1` +
+`code_server.erl` handling).
 
 ## Up next
 
@@ -110,31 +67,29 @@ Remaining for the headline UX:
    pty's master-to-slave forwarding limit. Documented; un-ignore once
    the substrate change is sound.
 
-2. **`code:atomic_load/1`** -- single-node atomic load BIF. Cluster-meaning
-   doc landed; BIF itself queued.
-
-3. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
+2. **Timer cross-node refs** -- currently `nonode@nohost`; cross-node
    `timer:cancel` broken.
 
-4. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
+3. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
    + `Scheduler::run_one` autoload gate wired. Verify with a real
    `mix release --mode embedded` flow once Chain A AC lands.
 
 ## Last completed
 
-**Phase 3/4 shell smoke green -- three stacked substrate fixes.**
-The `dream erl` restart-loop diagnosis bottomed out in three distinct
-bugs, each load-bearing for the REPL: (1) `erlang:is_record/2,3`
-missing -- OTP-29 `erl_eval` uses them in guards, so the module failed
-IR lowering and the shell died `undef` on every start (user_drv
-restart loop); (2) `prim_tty:tty_select/2` was a stub -- no
-`{select, ...}` wake-up ever reached the reader; now a one-shot tokio
-readability watcher delivers it via `inet_async_inbox`, and `read_nif`
-is the C-faithful ONE non-blocking read + re-arm; (3) **group-leader
-inheritance was spawn_link-only** -- plain `spawn` dropped the parent,
-so every process was its own GL and io_requests routed to the caller
-itself; fixed via `ProcessTable::try_spawn_from` (+ the dist
-`DOP_SPAWN_REQUEST` handlers now apply the wire-carried GL). Detail in
+**Interactive Erlang shell arc CLOSED -- `dream erl` is a working,
+OTP-faithful REPL.** Zero-config boot (OTP discovery + kernel
+auto-start), raw-mode pty operation, and the erl-shim
+shell-unless-suppressed default (a faithful `user_sup:check_flags/3`
+fold, empirically verified against OTP 29 including `-extra` /
+arity-gated / last-match-wins edge cases). Phase 5 polish verified
+byte-identical to real erl under a side-by-side pty harness: tab
+completion, in-session history, prompt, and `shell_history`
+persistence (disk_log write + cross-session recall). Three
+REPL-blocking bugs fixed along the way: `q().` never exited the
+process (signal-only wait), `erlang:system_info/1` undef via every
+dynamic-apply site (runtime intercepts now wired through all five),
+and apply/2's register-corrupting AutoloadNeeded re-run
+(badfun-instead-of-undef). Residuals are in `backlog.md`. Detail in
 the git log.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
