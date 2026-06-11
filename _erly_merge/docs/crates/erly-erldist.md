@@ -1449,9 +1449,12 @@ crate does.
     non-TT scenarios above so both opcode forms share
     coverage for each variant.
   - A keepalive tick frame.
-  - A peer-emitted unsupported op (a hand-crafted
-    `DOP_UNLINK` op 4, obsolete since OTP 26) -> `UnsupportedOp` event,
-    channel stays open.
+  - A peer-emitted obsolete op (a hand-crafted `DOP_UNLINK`
+    op 4, obsolete since OTP 26's mandatory unlink-id) ->
+    fatal `BadFrame { BadOp(4) }` event, connection fails.
+    OTP routes op 4 through `goto invalid_message` ->
+    `erts_kill_dist_connection`, so erly tears the connection
+    down rather than keeping the channel open.
   - A peer-emitted fragmented header on a
     `DFLAG_FRAGMENTS`-negotiated connection -> reassembly
     path; final fragment delivers a `Message` event.
