@@ -226,10 +226,11 @@ pub struct ParseError {
 - **`mix.lock` / `rebar.lock` parsing.** Lockfile parsing is a
   format-crate concern (Erlang term, but with deep tool-
   specific semantics: `{:hex, _, "1.4.2", "...", ...}` tuples
-  for Mix). It belongs in a focused format crate
-  (`erly-mix-lock`, `erly-rebar-lock` if and when one
-  appears) or as a dedicated extension to `erly-project`. This
-  crate is for what the build *tool* tells us, via subprocess.
+  for Mix). It lives in `erly-project-lock`, the focused format
+  crate that parses both `mix.lock` and `rebar.lock` into a
+  shared `Lockfile` view (`parse_mix_lock` / `parse_rebar_lock`).
+  This crate is for what the build *tool* tells us, via
+  subprocess.
 - **Calling the build tool to fetch / compile / publish.** This
   crate runs read-only diagnostic subcommands. Triggering builds
   is the consumer's job.
