@@ -294,6 +294,111 @@ mod ez_archive_loading {
         archive_path
     }
 
+    /// Build a `.ez` archive containing both a `.beam` module and a sibling
+    /// `.app` resource under `<app_dir>/ebin/`.
+    fn make_ez_bytes_with_app(
+        app_dir: &str,
+        module: &str,
+        beam_bytes: &[u8],
+        app_name: &str,
+        app_bytes: &[u8],
+    ) -> Vec<u8> {
+        use std::io::Cursor;
+        let mut buf = Vec::new();
+        {
+            let cursor = Cursor::new(&mut buf);
+            let mut zip_writer = zip::ZipWriter::new(cursor);
+            zip_writer
+                .add_directory(
+                    format!("{}/ebin/", app_dir),
+                    zip::write::FileOptions::default(),
+                )
+                .expect("add_directory");
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            zip_writer
+                .start_file(format!("{}/ebin/{}.beam", app_dir, module), opts)
+                .expect("start_file beam");
+            zip_writer.write_all(beam_bytes).expect("write beam");
+
+            zip_writer
+                .start_file(format!("{}/ebin/{}", app_dir, app_name), opts)
+                .expect("start_file app");
+            zip_writer.write_all(app_bytes).expect("write app");
+
+            zip_writer.finish().expect("zip finish");
+        }
+        buf
+    }
+
+    /// `where_is_file` must resolve a `.app` resource inside a `.ez` archive.
+    ///
+    /// Regression guard: `which`/`read_module_bytes` already honoured `.ez`
+    /// archive entries, but `where_is_file` only scanned the real filesystem and
+    /// the primary escript archive. An archived `.beam` would load while the
+    /// sibling `.app` in the same archive was invisible to `application:load/1`'s
+    /// `where_is_file(AppName ++ ".app")`. OTP resolves through `erl_prim_loader`,
+    /// which is archive-aware (`erl_prim_loader.erl::archive_split/3`).
+    #[test]
+    fn where_is_file_resolves_app_resource_from_direct_ez_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let factorial_bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let app_src = b"{application, factorial, [{vsn, \"1.0\"}, {modules, [factorial]}]}.";
+        let ez_bytes = make_ez_bytes_with_app(
+            "factorial-1.0",
+            "factorial",
+            factorial_bytes,
+            "factorial.app",
+            app_src,
+        );
+        let archive_path = tmp.path().join("factorial-1.0.ez");
+        std::fs::write(&archive_path, ez_bytes).expect("write .ez archive");
+
+        let path = CodePath::from_dirs(vec![archive_path.clone()]);
+
+        let resolved = path.where_is_file("factorial.app");
+        assert!(
+            resolved.is_some(),
+            "where_is_file must resolve `factorial.app` inside a direct .ez code-path entry"
+        );
+        let resolved = resolved.unwrap();
+        assert!(
+            resolved.starts_with(&archive_path),
+            "resolved path must be a virtual path under the archive, got {resolved:?}"
+        );
+    }
+
+    /// `where_is_file` must also resolve through a virtual `<archive>.ez/<app>/ebin`
+    /// code-path entry.
+    #[test]
+    fn where_is_file_resolves_app_resource_from_virtual_ez_subpath() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let factorial_bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let app_src = b"{application, factorial, [{vsn, \"1.0\"}]}.";
+        let ez_bytes = make_ez_bytes_with_app(
+            "factorial-1.0",
+            "factorial",
+            factorial_bytes,
+            "factorial.app",
+            app_src,
+        );
+        let archive_path = tmp.path().join("factorial-1.0.ez");
+        std::fs::write(&archive_path, ez_bytes).expect("write .ez archive");
+
+        let virtual_ebin = archive_path.join("factorial-1.0/ebin");
+        let path = CodePath::from_dirs(vec![virtual_ebin]);
+
+        assert!(
+            path.where_is_file("factorial.app").is_some(),
+            "where_is_file must resolve `factorial.app` from a virtual .ez/app/ebin entry"
+        );
+        assert!(
+            path.where_is_file("ghost.app").is_none(),
+            "where_is_file must return None for a non-existent archive entry"
+        );
+    }
+
     /// Case 1: code-path entry IS the `.ez` file directly.
     ///
     /// `code:add_patha("/lib/myapp-1.0.ez")` -- the archive is the code-path

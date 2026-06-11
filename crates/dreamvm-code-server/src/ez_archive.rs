@@ -155,6 +155,69 @@ pub(crate) fn try_resolve_from_archive_entry(dir: &Path, module: &str) -> Option
     None
 }
 
+/// Attempt to resolve an arbitrary verbatim filename from a code-path entry
+/// that may be or contain a `.ez` archive.
+///
+/// This is the `where_is_file/1` analogue of [`try_resolve_from_archive_entry`]:
+/// it takes the filename exactly as given (e.g. `"myapp.app"`) rather than
+/// synthesising `<module>.beam`. The two cases mirror the module resolver:
+///
+/// 1. `dir` IS the `.ez` file directly -- scan top-level subdirs for
+///    `<top_dir>/ebin/<filename>`.
+/// 2. `dir` contains a `.ez/` component -- split at the boundary and read
+///    `<in_archive_prefix>/<filename>`.
+///
+/// Returns the in-archive path of the matched entry (relative to the archive
+/// root), so the caller can build a virtual `<archive>/<entry>` path that
+/// matches OTP's `erl_prim_loader` archive paths. Bytes are not returned --
+/// `where_is_file` reports a path, not contents.
+///
+/// OTP reference: `code:where_is_file/1` resolves through
+/// `erl_prim_loader:read_file_info/1`, which transparently reads `.ez`
+/// archive entries (`erl_prim_loader.erl::archive_split/3`).
+pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<String> {
+    let dir_str = dir.to_string_lossy();
+
+    // Case 1: the dir IS the .ez file directly.
+    if dir_str.ends_with(ARCHIVE_EXTENSION) && dir.is_file() {
+        return scan_top_level_for_entry(dir, filename);
+    }
+
+    // Case 2: the dir contains a .ez component in it.
+    if (dir_str.contains(&format!("{}/", ARCHIVE_EXTENSION))
+        || dir_str.contains(&format!("{}\\", ARCHIVE_EXTENSION)))
+        && let Some((archive, prefix)) = split_at_archive(dir)
+    {
+        let entry = format!("{}/{}", prefix.trim_end_matches('/'), filename);
+        // Confirm the entry exists before reporting it.
+        if read_entry(&archive, &entry).is_some() {
+            return Some(entry);
+        }
+    }
+
+    None
+}
+
+/// Scan the top-level directories in a `.ez` archive for a verbatim filename
+/// under any `<top_dir>/ebin/` path, returning the in-archive entry name.
+fn scan_top_level_for_entry(archive_path: &Path, filename: &str) -> Option<String> {
+    let raw = std::fs::read(archive_path).ok()?;
+    let cursor = Cursor::new(raw.as_slice());
+    let zip = zip::ZipArchive::new(cursor).ok()?;
+
+    let target_suffix = format!("/ebin/{}", filename);
+    zip.file_names()
+        .find(|n| {
+            if !n.ends_with(&*target_suffix) {
+                return false;
+            }
+            // Exactly one leading component (the app-vsn directory).
+            let prefix = &n[..n.len() - target_suffix.len()];
+            !prefix.contains('/')
+        })
+        .map(|n| n.to_string())
+}
+
 /// Scan the top-level directories in a `.ez` archive looking for `<module>.beam`
 /// under any `<top_dir>/ebin/` path.
 ///

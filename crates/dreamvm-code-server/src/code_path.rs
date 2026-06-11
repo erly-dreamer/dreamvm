@@ -396,9 +396,31 @@ impl CodePath {
     /// wins; the filename is taken verbatim (no extension appended).
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
         for dir in &self.dirs {
+            // Case 1: regular directory.
             let candidate = dir.join(filename);
             if candidate.is_file() {
                 return Some(candidate);
+            }
+            // Case 2: `.ez` archive entry (direct archive file or virtual path
+            // containing a `.ez` component). Symmetric with `which`/`read_module_bytes`
+            // Case 2, but for an arbitrary verbatim filename rather than
+            // `<module>.beam`. Without this, an `.app` resource sibling inside a
+            // `.ez` archive is unresolvable through `application:load/1`'s
+            // `where_is_file(AppName ++ ".app")` even though the `.beam` modules
+            // in the same archive load fine. OTP's `where_is_file/1` resolves
+            // through `erl_prim_loader`, which is archive-aware.
+            if is_or_contains_archive(dir)
+                && let Some(entry) = ez_archive::where_is_file_in_archive(dir, filename)
+            {
+                // Return a virtual path. For a direct `.ez` entry the matched
+                // entry name is relative to the archive root, so join onto the
+                // archive file path; for a `.ez/<app>/ebin` entry the dir already
+                // includes the in-archive prefix, so join the filename onto dir.
+                let dir_str = dir.to_string_lossy();
+                if dir_str.ends_with(ez_archive::ARCHIVE_EXTENSION) {
+                    return Some(dir.join(entry));
+                }
+                return Some(dir.join(filename));
             }
         }
         // Primary-archive fallback: an escript-packaged app's .app resource
