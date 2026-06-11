@@ -106,8 +106,8 @@ ASN.1 compiler-generated Erlang modules when encoding.
   `cargo xtask gen-asn1-oracle`, which drives OTP 29.0.1's
   `asn1rt_nif:{encode_per_complete,decode_ber_tlv,encode_ber_tlv}/1` over a
   fixed fixture table. Covers every PER instruction opcode (0, 1, 2, 10, 20,
-  21, 30, 31, 40, 45 + combinations + the malformed-opcode error path) plus
-  the BER decode/roundtrip vectors. No hand-edits; the provenance header
+  21, 30, 31, 40, 41, 42, 43, 45, 46, 47 + combinations + the malformed-opcode
+  error path) plus the BER decode/roundtrip vectors. No hand-edits; the provenance header
   carries the regeneration command. Per ADR 0008.
 - No mocked inputs; real DER bytes from OTP's public_key test suite informed
   the BER vector selection.

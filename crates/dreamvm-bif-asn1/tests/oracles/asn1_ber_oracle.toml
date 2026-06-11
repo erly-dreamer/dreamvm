@@ -145,6 +145,36 @@ input_hex = "2d1002abcd"
 expected_output_hex = "abcd"
 
 [[entries]]
+name = "per_op41_2byte_nb"
+bif = "encode_per_complete"
+input_hex = "29030003010001"
+expected_output_hex = "a0"
+
+[[entries]]
+name = "per_op42_2byte_dl"
+bif = "encode_per_complete"
+input_hex = "2a000303010001"
+expected_output_hex = "a0"
+
+[[entries]]
+name = "per_op43_2byte_dl_nb"
+bif = "encode_per_complete"
+input_hex = "2b00030003010001"
+expected_output_hex = "a0"
+
+[[entries]]
+name = "per_op46_2byte_dl"
+bif = "encode_per_complete"
+input_hex = "2e000801ff"
+expected_output_hex = "ff"
+
+[[entries]]
+name = "per_op47_2byte_dl_nb"
+bif = "encode_per_complete"
+input_hex = "2f00080001ff"
+expected_output_hex = "ff"
+
+[[entries]]
 name = "per_combo"
 bif = "encode_per_complete"
 input_hex = "011402dead0a040f"

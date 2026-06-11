@@ -14,7 +14,8 @@
 //! # Coverage
 //!
 //! - `encode_per_complete`: every PER instruction opcode (0, 1, 2, 10, 20, 21,
-//!   30, 31, 40, 45) plus combinations and the malformed-opcode error path.
+//!   30, 31, 40, 41, 42, 43, 45, 46, 47) plus combinations and the
+//!   malformed-opcode error path.
 //! - `decode_ber_tlv`: primitive, constructed, context/private tags, trailing
 //!   bytes, and several decode-error positions.
 //! - `roundtrip`: decode-then-encode byte-equality for representative TLVs.
@@ -145,6 +146,33 @@ pub fn gen_asn1_oracle() -> Result<(), String> {
         PerCase {
             name: "per_op45_2byte_in",
             input: "45,16,2,171,205",
+        },
+        // Opcodes 41/42/43 mirror op40 (octets-as-bits, exact length) with wider
+        // desired-length / num-bytes count fields; 46/47 mirror op45 (bits-as-bits).
+        PerCase {
+            name: "per_op41_2byte_nb",
+            // DL=3, NB=3 (2-byte), bytes 1,0,1 -- same shape as per_op40_exact.
+            input: "41,3,0,3,1,0,1",
+        },
+        PerCase {
+            name: "per_op42_2byte_dl",
+            // DL=3 (2-byte), NB=3, bytes 1,0,1.
+            input: "42,0,3,3,1,0,1",
+        },
+        PerCase {
+            name: "per_op43_2byte_dl_nb",
+            // DL=3 (2-byte), NB=3 (2-byte), bytes 1,0,1.
+            input: "43,0,3,0,3,1,0,1",
+        },
+        PerCase {
+            name: "per_op46_2byte_dl",
+            // DL=8 (2-byte), NB=1, byte 255 -- same shape as per_op45_full.
+            input: "46,0,8,1,255",
+        },
+        PerCase {
+            name: "per_op47_2byte_dl_nb",
+            // DL=8 (2-byte), NB=1 (2-byte), byte 255.
+            input: "47,0,8,0,1,255",
         },
         PerCase {
             name: "per_combo",
