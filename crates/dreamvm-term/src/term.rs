@@ -722,21 +722,14 @@ impl Term {
     /// would cmp-equal but not eq-equal to `Term::int(5)`, violating the
     /// `Ord` contract that `a.cmp(&b) == Equal => a == b`.
     ///
-    /// A `debug_assert!` fires in debug builds if the value is in i64 range,
-    /// catching any caller that bypasses the demote logic and would silently
-    /// produce a non-normalised BigInt (which breaks all comparison paths).
+    /// The demote is unconditional: the `to_i64()` branch runs in every build
+    /// mode, so a `Repr::BigInt` produced here can never hold an i64-range
+    /// value. No assert is needed -- the invariant is enforced by construction.
     #[inline]
     pub fn bigint(n: NumBigInt) -> Term {
-        if let Some(i) = n.to_i64() {
-            Term(Repr::Int(i))
-        } else {
-            debug_assert!(
-                n.to_i64().is_none(),
-                "Term::bigint called with i64-range value {n}; use Term::int instead. \
-                 A Repr::BigInt holding an i64-range value breaks Ord/Eq consistency \
-                 (BigInt(5) cmp-equals but does not eq-equal Int(5))."
-            );
-            Term(Repr::BigInt(n))
+        match n.to_i64() {
+            Some(i) => Term(Repr::Int(i)),
+            None => Term(Repr::BigInt(n)),
         }
     }
 
