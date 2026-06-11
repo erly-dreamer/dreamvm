@@ -444,10 +444,35 @@ impl ProcessHeap {
         // Replace old generation with the compacted survivors.
         self.old = new_old;
 
-        // Recalibrate old limit: grow until it comfortably exceeds current
-        // occupancy. This mirrors BEAM's `adjust_after_fullsweep`.
-        while self.old.len() >= self.old_limit {
-            self.old_limit = grow(self.old_limit);
+        // Recalibrate old limit to match the post-sweep occupancy, mirroring
+        // BEAM's `adjust_after_fullsweep` (erl_gc.c:2031-2066). `old_limit` is
+        // DREAM's analogue of OTP's post-fullsweep `HEAP_SIZE`; `old.len()` is
+        // the analogue of `need_after`. The grow and shrink branches are
+        // mutually exclusive (occupancy is either at/over the limit, or well
+        // under it, never both).
+        let need_after = self.old.len();
+        if need_after >= self.old_limit {
+            // Too small: grow until the limit comfortably exceeds occupancy.
+            while self.old.len() >= self.old_limit {
+                self.old_limit = grow(self.old_limit);
+            }
+        } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
+            // Survivors need under 25% of capacity: shrink toward `2 *
+            // need_after`, snapped to an OTP table entry, floored at the
+            // minimum heap size. Mirrors the shrink branch:
+            //   wanted = 2 * need_after;
+            //   sz = wanted < min_heap_size ? min_heap_size
+            //                               : next_heap_size(wanted, 0);
+            // OTP only commits the shrink when `sz < HEAP_SIZE(p)`.
+            let wanted = 2 * need_after;
+            let shrunk = if wanted < INITIAL_HEAP_SIZE {
+                INITIAL_HEAP_SIZE
+            } else {
+                next_heap_size(wanted, 0)
+            };
+            if shrunk < self.old_limit {
+                self.old_limit = shrunk;
+            }
         }
 
         // Reset minor GC counter.
@@ -872,6 +897,79 @@ mod tests {
             "hook fired for all 3 dead terms during hibernate"
         );
         assert_eq!(heap.old_len(), 0, "no survivors when roots is empty");
+    }
+
+    #[test]
+    fn gc_major_shrinks_old_limit_when_occupancy_collapses() {
+        // OTP's `adjust_after_fullsweep` (erl_gc.c:2031-2066) shrinks the
+        // post-sweep heap when the survivors need less than 25% of the current
+        // capacity: `4 * need_after < HEAP_SIZE(p) && HEAP_SIZE(p) > H_MIN_SIZE`.
+        // DREAM's `old_limit` is the analogue of OTP's post-fullsweep
+        // `HEAP_SIZE`, so a major GC that collapses occupancy must shrink it.
+        // `process_info(total_heap_size)` reads `young_limit + old_limit`, so a
+        // missing shrink leaves that counter inflated vs C BEAM.
+        let mut heap = ProcessHeap::new();
+
+        // Promote a large live set so `old_limit` grows well above its initial
+        // 466 floor. 600 survivors push it to the next table entry past 600.
+        let roots: Vec<Term> = (0..600).map(int).collect();
+        for r in &roots {
+            heap.alloc(r.clone());
+        }
+        heap.gc_minor(&roots, None);
+        let grown_limit = heap.old_limit();
+        assert!(
+            grown_limit > INITIAL_HEAP_SIZE * 2,
+            "promotion should have grown old_limit above its 466 floor, got {grown_limit}"
+        );
+        assert_eq!(heap.old_len(), 600);
+
+        // Major GC retaining a single root: occupancy collapses to 1, far under
+        // 25% of `grown_limit`. OTP would shrink; DREAM must too.
+        let one = vec![int(0)];
+        heap.gc_major(&one, None);
+
+        assert_eq!(heap.old_len(), 1, "only the single root survives");
+        assert!(
+            heap.old_limit() < grown_limit,
+            "major GC must shrink old_limit when survivors collapse: \
+             stayed at {} (was {grown_limit})",
+            heap.old_limit()
+        );
+        // OTP shrinks toward `2 * need_after`, snapped to a table entry, with
+        // the min-heap floor (`INITIAL_HEAP_SIZE`). need_after = 1 here, so the
+        // floor wins.
+        assert_eq!(
+            heap.old_limit(),
+            INITIAL_HEAP_SIZE,
+            "single survivor shrinks old_limit to the INITIAL_HEAP_SIZE floor"
+        );
+    }
+
+    #[test]
+    fn gc_major_does_not_shrink_above_quarter_threshold() {
+        // OTP only shrinks when survivors need < 25% of capacity. A major GC
+        // whose survivors still occupy a healthy fraction of the limit must
+        // leave the limit alone (no thrashing).
+        let mut heap = ProcessHeap::new();
+        let roots: Vec<Term> = (0..600).map(int).collect();
+        for r in &roots {
+            heap.alloc(r.clone());
+        }
+        heap.gc_minor(&roots, None);
+        let grown_limit = heap.old_limit();
+
+        // Retain half the survivors: 300 of 600. `4 * 300 = 1200` is not less
+        // than `grown_limit` (752), so OTP would not shrink.
+        let keep: Vec<Term> = (0..300).map(int).collect();
+        heap.gc_major(&keep, None);
+
+        assert_eq!(heap.old_len(), 300);
+        assert_eq!(
+            heap.old_limit(),
+            grown_limit,
+            "occupancy above the 25% threshold must not trigger a shrink"
+        );
     }
 
     // ------------------------------------------------------------------

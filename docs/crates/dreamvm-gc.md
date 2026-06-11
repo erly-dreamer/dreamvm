@@ -51,6 +51,23 @@ concurrent phases.
   the start of a minor-GC call*. Promotion that pushes old past its
   limit mid-minor-GC grows the limit instead of escalating (single-pass
   minor is simpler and correct at v0.2 scale).
+- **Post-fullsweep heap resize (grow + shrink).** After a major GC
+  compacts survivors, `old_limit` (DREAM's analogue of OTP's post-sweep
+  `HEAP_SIZE`) is recalibrated to occupancy, mirroring
+  `adjust_after_fullsweep` (`erl_gc.c:2031-2066`): grow when survivors
+  meet or exceed the limit, and **shrink** when survivors need under 25%
+  of the limit (`4 * need_after < old_limit`), down to a table entry near
+  `2 * need_after`, floored at `INITIAL_HEAP_SIZE`. Without the shrink,
+  `process_info(total_heap_size)` (`young_limit + old_limit`) stays
+  inflated vs C BEAM after a heap that grew then collapsed. `hibernate`
+  shrinks more aggressively, to the minimal root footprint.
+- **`next_heap_size` saturation vs `erts_exit`.** When a requested size
+  exceeds the largest table entry, C BEAM calls `erts_exit(...)`
+  (`erl_gc.c:335`). DREAM saturates at the top table entry instead --
+  a deliberate resilience choice (resilience.md): DREAM degrades
+  gracefully on user-supplied bytecode rather than aborting the VM, and
+  a heap that large is already past the multi-tenant ceiling deferred to
+  v0.6+. This is the one intentional deviation in the size policy.
 
 ### Algorithm at v0.2
 
