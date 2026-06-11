@@ -124,6 +124,15 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Term representation
 
+- **Native-record "always false" site inventory.** DREAM has no
+  native-record (OTP 29) representation; the stance is encoded in
+  FOUR places that must all flip together when the repr lands:
+  `erlang:is_record/1,2,3` (dreamvm-bif-erlang `type_tests.rs`) and
+  the `is_any_native_record` / `is_native_record` /
+  `get_record_elements` / `is_record_accessible` opcode arms
+  (dreamvm-interp). Each site cites this stance; this entry is the
+  single list so the native-record chunk misses none.
+
 - **Bit-level binary / sub-binary representation.** Non-byte-
   aligned bitstrings surface as `UnsupportedInstruction`. Affects
   `bs_match`, `bs_get_binary2`, `bs_create_bin`, `bs_get_tail`,
@@ -134,6 +143,32 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Distribution
 
+- **Dist `SPAWN_REQUEST` link arm always fails for remote parents.**
+  Both handlers (sched `drain.rs` and distribution `router.rs`) call
+  `try_spawn_link(&from_inner, ...)` with the REMOTE requester pid;
+  `ProcessTable::spawn_link` requires the parent in the local table,
+  so a remote pid always yields `Ok(None)` and the request is
+  rejected (drain replies `system_limit`, router replies `badarg` --
+  the two also disagree on the error). Net effect:
+  `spawn_link(Node, M, F, A)` / `spawn_request` with the link option
+  from a C BEAM peer into DREAM never succeeds. FIX: spawn locally
+  without requiring the remote parent in the table, record the
+  remote pid in the child's link set (links carry full ErlPids;
+  exit propagation crosses dist via the router), and confirm via the
+  reply's `link_setup` flag. Differential-test against C BEAM per
+  ADR 0008. Surfaced by the 2026-06-11 shell-arc GL review; the GL
+  fix in the same handlers applies to both arms once the link arm
+  can succeed.
+- **Converge the duplicated SPAWN_REQUEST application paths.** The
+  legacy single-peer path (`dreamvm-distribution::router.rs`) and
+  the live daemon path (`dreamvm-sched::run_loop/drain.rs` via
+  `DistEvent`) each carry a full copy of the spawn-request handler.
+  They have already diverged once (router replies `badarg`, drain
+  replies `system_limit` for the same `Ok(None)` failure) and both
+  needed the same group-leader fix applied twice. Same structural
+  cause as the existing "Distribution live-path name/alias
+  resolution" entry. One application function, two transport
+  adapters; fold the link-arm fix above into the converged path.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
@@ -173,6 +208,22 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## BIF surface gap-fill (erlang module)
 
+- **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
+  `erts_internal`, anything implemented from a C NIF reading).** Two
+  shipped `prim_tty` BIFs had invented contracts that their own unit
+  tests then pinned: `wcwidth/1` returned `{ok, Cols}` where the C
+  NIF returns a BARE int (badarith in `npwcwidth`'s arithmetic the
+  first time a key was echoed), and the terminfo cap-name path only
+  accepted flat iolists where the Erlang wrappers pass nested
+  `[Char, 0]`. Both passed tests because the tests drove inner
+  helpers with pre-flattened, self-invented shapes instead of the
+  registered BIF with the OTP wrapper's exact call shape. Sweep the
+  other NIF surfaces (`prim_buffer`, `prim_file` paths, `prim_inet`
+  shims, `erts_internal`) for the same class: for each BIF, locate
+  the C `nif_funcs[]` implementation + the Erlang wrapper call
+  shape, and pin BOTH the argument acceptance and the return shape
+  in a test that calls the registered BIF. See the test-discipline
+  stewardship note added 2026-06-11.
 - `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
   return wrong values silently if dispatched outside Bif1 override).
 - `phash2` for Resources (DREAM-additive extension; stable zero
@@ -434,6 +485,28 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Observability / introspection (BEAM-shaped only)
 
+- **Dispatch-trace blind spots: process BIFs and sends.** The
+  `dreamvm_interp=trace` surface logs CallExt outcomes for pure
+  BIFs / intercepts / user modules but NOT process-BIF dispatches
+  (zero `group_leader` or `spawn` lines in a full boot trace) and
+  not message sends. During the 2026-06-11 GL diagnosis the absence
+  of `group_leader` lines falsely suggested the calls never ran.
+  Add a `process_bif` trace site on the process-BIF dispatch path
+  and (gated separately, high volume) a send-op trace target.
+- **`DREAM_LOG` has no file target.** The tracing subscriber writes
+  to stdout; under a pty harness the trace mixes with shell output
+  and throttles the VM through the pty line discipline (a traced
+  boot that takes ~20 s to a pipe did not reach the banner in 180 s
+  to a pty). Add `DREAM_LOG_FILE=<path>` routing the fmt layer to a
+  file so interactive-shell sessions can be traced.
+- **Crash-report stacktraces are shallow.** The user_drv badarg
+  crash report carried `error_info` with only
+  `[{gen_statem,terminate,7,[]},{proc_lib,init_p_do_apply,3,[]}]` --
+  no frames from the actual raising site, and `[]` where OTP carries
+  file/line annotations. Each raw-mode shell layer this session
+  needed a full dispatch trace to localise what OTP's crash report
+  states directly. Audit DREAM's stacktrace capture depth +
+  annotation pass-through on the exception path.
 - **`:dbg`** -- verification probe added; pure Erlang on top of
   `erlang:trace/3` (landed). Full smoke including IP-tracer port
   wiring is the remaining open scope.

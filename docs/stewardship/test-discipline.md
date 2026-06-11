@@ -68,6 +68,22 @@ The line: if the property is about DREAM's own internal model
 (types, encodings, structural invariants), constructed inputs are
 fine. If the property is about BEAM behaviour, use a real `.beam`.
 
+### NIF-surface BIFs: pin the wrapper's exact shapes
+
+A BIF that reimplements a C NIF (`prim_tty`, `prim_buffer`,
+`erts_internal`, ...) has two contracts to honour: the argument
+shape its Erlang wrapper actually sends, and the return shape the C
+implementation actually produces. Tests that drive an inner Rust
+helper with a self-invented shape pin the fabrication, not the
+contract -- `prim_tty:wcwidth/1` shipped returning `{ok, Cols}`
+where the C NIF returns a bare int, and its cap-name path rejected
+the wrappers' nested `[Char, 0]` iolists; both had green unit tests
+and both crashed the real boot. For every such BIF: cite the C
+`nif_funcs[]` implementation for the return shape, cite the Erlang
+wrapper call site for the argument shape, and write at least one
+test that calls the *registered BIF* with the wrapper's literal
+shape. A helper-level test may exist in addition, never instead.
+
 ## Property tests
 
 For invariants over large input spaces, property tests are valuable
