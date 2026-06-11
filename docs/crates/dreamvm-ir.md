@@ -21,10 +21,14 @@ directly.
 
 ## Scope
 
-- **`pub enum Instruction`** -- the fixed-size IR instruction. v0.1
-  covers the opcode set required for the five fixture modules (factorial,
-  arith, compare, guards, exceptions). Each variant carries its operands
-  as typed Rust fields, not a variable-length operand list. Named variants:
+- **`pub enum Instruction`** -- the fixed-size IR instruction. The opcode
+  set has grown well past the original v0.1 five-fixture seed (factorial,
+  arith, compare, guards, exceptions) to cover the process model (v0.2),
+  the stacktrace and exception surfaces (v0.4), and binary match/
+  construction plus float arithmetic (v0.5); see the milestone line and
+  the dedicated binary/float sections below. Each variant carries its
+  operands as typed Rust fields, not a variable-length operand list.
+  Representative variants:
   - `FuncInfo { module: AtomIndex, function: AtomIndex, arity: u32 }`
   - `Label { n: u32 }` -- label marker in the flat instruction stream
   - `Line { index: u32 }` -- source location hint; carried raw
@@ -54,8 +58,11 @@ directly.
   use `Operand` (see below), not raw `Term`. This is required: a raw `Term`
   cannot carry an X-register reference.
 
-  Variants outside the v0.1 set produce `IrError::UnsupportedOpcode` at
-  lowering time; they do not silently succeed.
+  Opcodes the lowerer does not yet handle produce
+  `IrError::UnsupportedOpcode` at lowering time; they do not silently
+  succeed. The handled set spans the v0.2-v0.5 surfaces above (process
+  model, exceptions, binary match/construction, float arithmetic); the
+  remaining gap is full BEAM opcode coverage, tracked under Deferred.
 
 - **`pub enum Operand`** -- an IR source operand.
   - `Literal(Term)` -- a resolved literal value (integer, atom, nil, etc.)
@@ -112,12 +119,24 @@ directly.
 - **`pub struct DreamModule`** -- the post-lowering in-memory module.
   Contains: `name: AtomIndex`, `functions: Vec<FunctionIr>` (per-function
   metadata in code order), `instructions: Vec<Instruction>` (all
-  instructions from all functions, concatenated in code order), and
+  instructions from all functions, concatenated in code order),
   `label_offsets: HashMap<Label, usize>` (built during lowering; the
-  interpreter uses this for jump dispatch). This flat-module design is
-  optimal for the interpreter's hot dispatch path: a single index into
-  `instructions` advances the program counter; no per-function boundary
-  crossing is needed. `DreamModule` derives `Debug`.
+  interpreter uses this for jump dispatch), and `metadata: ModuleMetadata`
+  (reflection metadata from the module's chunks; see below). This
+  flat-module design is optimal for the interpreter's hot dispatch path:
+  a single index into `instructions` advances the program counter; no
+  per-function boundary crossing is needed. `DreamModule` derives `Debug`.
+  - **`pub fn function_at_ip(&self, ip: usize) -> Option<&FunctionIr>`** --
+    resolves an instruction-pointer offset to its containing function. Uses
+    a `FuncInfo` fast path with a largest-entry-label fallback. The
+    stacktrace-capture path in `dreamvm-interp` calls this at exception-
+    raise time.
+
+- **`pub struct ModuleMetadata`** -- module reflection metadata populated
+  by `lower()` from the Attr/CInf/ExpT chunks. Public fields: `exports:
+  Vec<(AtomIndex, u32)>` (the export list), `attributes: Option<Term>` and
+  `compile: Option<Term>` (the decoded Attr/CInf ETF terms, or `None` when
+  the chunk is absent), and `md5: [u8; 16]` (the module's compiled MD5).
 
 - **`pub fn lower(module: &ModuleRepr, atom_lowerer: &impl AtomLowerer, bif_resolver: &impl BifResolver) -> Result<DreamModule, IrError>`**
   -- the canonical lowering entry point. Walks `module.functions`, maps
@@ -127,10 +146,16 @@ directly.
   `IrError` on any operand shape mismatch, unknown opcode, unresolved BIF
   MFA, or dangling label reference.
 
+- **`pub fn opcode_name(opcode: u32) -> &'static str`** -- maps a BEAM
+  genop number to its canonical name (per `genop.tab`). A diagnostic helper
+  for error messages and tracing; the lowerer matches on the disassembler's
+  resolved opcode name, not this table.
+
 - **`pub trait AtomLowerer`** -- trait for interning atoms at lowering time.
-  Converts an `erly_symbols::Atom` reference into a DREAM `AtomIndex`.
-  The canonical implementor is `dreamvm_atom_table::AtomTable` (via a
-  wrapper).
+  Converts an `erly_symbols::Atom` reference into a DREAM `AtomIndex`
+  (which wraps the canonical `erly_symbols` atom identity per ADR 0004;
+  the trait does not fork the identity type). The canonical implementor is
+  `dreamvm_atom_table::AtomTable` (via a wrapper).
 
 - **`pub trait BifResolver`** (re-exported from `dreamvm-term`) -- trait for
   resolving BIF MFA triples to `BifRef` indices. Defined in `dreamvm-term`
@@ -165,6 +190,14 @@ directly.
     `BigInteger` variant -- it previously raised `IntegerTooWide`.)
   - Unknown or mis-shaped operand combinations produce
     `IrError::OperandMismatch`.
+  - Three module-private helpers decode the variable-length structures the
+    binary and metadata surfaces carry: `lower_bs_match_commands` walks the
+    flat `bs_match` operand list into a `Vec<BsMatchCommand>` (see the
+    binary-match section), `lower_bs_create_bin_segments` walks the
+    `bs_create_bin` 6-operand groups into a `Vec<BsConstructSegment>` (see
+    the binary-construction section), and `convert_etf_to_term` decodes the
+    Attr/CInf chunks into `Term`s for `ModuleMetadata` (raising
+    `IrError::ChunkDecode` on a malformed chunk).
 
 - **`pub enum IrError`** -- the error type. Variants:
   - `UnsupportedOpcode(erly_beam_disasm::Opcode)` -- opcode not in the
@@ -176,6 +209,9 @@ directly.
     BIF MFA not registered in the resolver
   - `LabelOutOfRange { label: u32 }` -- a label reference in an
     instruction does not appear in `label_offsets`
+  - `ChunkDecode { chunk, reason }` -- a whole-chunk ETF decode failure
+    while building `ModuleMetadata` (the Attr and CInf chunks), raised by
+    `convert_etf_to_term` during metadata lowering
   Derives `thiserror::Error`.
 
 ### Binary-match lowering (v0.5 A1)
@@ -184,8 +220,16 @@ directly.
   list, decoded from the flat operand sequence per
   `resolve_bs_match_commands` (`lib/compiler/src/beam_disasm.erl:1462`):
   `EnsureAtLeast`, `EnsureExactly`, `Integer`, `Binary` (size `Option<u64>`;
-  `None` = `all`), `Eq` (literal compare), `Skip`, `GetTail`
-  (`{Live, Unit, Dst}` per `beam_ssa_codegen.erl:2865`).
+  `None` = `all`), `Eq` (literal compare), `Skip`, `GetTail`. The
+  `get_tail` command carries `{Live, Unit, Dst}`: codegen emits the middle
+  field as the bits-per-`Unit` (`beam_ssa_codegen.erl`
+  `bs_translate_instr({bs_ensured_get_tail,Live,Ctx,Unit,Dst}) ->
+  {get_tail,Live,Unit,Dst}`). `beam_disasm.erl`
+  (`resolve_bs_match_commands`) names the same positional field `Src` in
+  its clause head, but the value is the unit count, not a register -- the
+  emulator and JIT generators both discard the middle field
+  (`emu/generators.tab` `am_get_tail` reads only Ctx + Dst;
+  `jit/beam_jit_bs.cpp` reads only `current[0]`/`current[2]`).
 - **`pub struct BsFieldFlags`** -- `little`/`signed`/`native`, decoded from
   the raw `BSF_*` bitfield (`erl_bits.h:461-465`); the interpreter maps it
   onto `dreamvm_term::FieldFlags`.
@@ -283,7 +327,15 @@ directly.
   exact shape the simplicity discipline deletes. Lands with the GC
   trigger work. OTP source: `erts/emulator/beam/emu/instrs.tab` (`AH`).
 
-## Definition of done (v0.1)
+## Definition of done
+
+The original v0.1 definition-of-done is below and is met. Subsequent
+milestones (the surfaces in the milestone line) extend the opcode set
+incrementally; each lands with its real-fixture and constructed-input
+tests rather than re-stating a full DoD. `Status: ready` means the scope
+doc and its public-API claims match the shipped code per the ADR 0005
+readiness walk, not that BEAM opcode coverage is complete (that growth is
+tracked under Deferred).
 
 - `Instruction` (with `Operand` and `Register` as operand types),
   `Label`, `ExtFunc`, `FunctionIr`, `DreamModule`, `AtomLowerer`,
@@ -301,11 +353,15 @@ directly.
 - Golden snapshot: the lowered instruction sequence for `factorial.beam`
   matches `crates/dreamvm-ir/tests/fixtures/factorial_ir.snap`. The
   snapshot uses stable atom-name rendering (not hash-derived AtomIndex
-  values) and pins BifRef indices to the sequential BIF_REGISTRY positions
-  from `dreamvm-bif-erlang`.
+  values) and renders BIFs as `module:function/arity` names rather than
+  raw `BifRef` registry indices, since those indices shift whenever a new
+  BIF is inserted into `dreamvm-bif-erlang`'s registry.
 - Per-opcode unit tests: constructed `erly_beam_disasm::Instruction`
-  inputs exercise each lowering function's operand shape validation,
-  including malformed-input paths.
+  inputs exercise the operand shape validation, including malformed-input
+  paths, for the lowering functions whose operand shapes the real fixtures
+  do not already exercise. The broader opcode surface is covered through
+  real `.beam` fixture lowering rather than a dedicated per-opcode test for
+  every variant.
 - BIF resolver integration: `lower()` takes `&impl BifResolver`; unknown
   BIF MFA returns `IrError::UnknownBif`; `dreamvm-bif-erlang::BifTable`
   implements `BifResolver`.
@@ -317,22 +373,25 @@ directly.
 
 ## Performance budget
 
-- **`lower()` per module:** <100us for a small module (factorial-class,
-  ~5 functions, ~50 instructions). <10ms for a Phoenix.Endpoint-class
-  module (~500 functions, ~5000 instructions). Not measured at v0.1;
-  the criterion harness under `crates/dreamvm-ir/benches/` lands at
-  v0.2 alongside the v0.2 opcode-coverage expansion that will exercise
-  realistic application-module sizes. The factorial-class lowering
-  pass is dominated by per-opcode `match` arms; the numeric bound is
-  a projection, not a measurement.
+- **`lower()` per module:** not microbenchmarked. Lowering is a single
+  forward pass: each `erly_beam_disasm::Instruction` maps to its DREAM
+  variant through a `match`, atoms intern via the `AtomLowerer`, and a
+  final label-resolution pass walks the flat stream once. Cost is linear
+  in instruction count with a small constant; there is no quadratic or
+  super-linear step. The earlier `<100us` (factorial-class) / `<10ms`
+  (Phoenix.Endpoint-class) figures are design targets, not measurements,
+  and no criterion harness exists under `crates/dreamvm-ir/benches/` yet.
+  Because lowering runs once per module at load time and never on the hot
+  dispatch path, a microbenchmark has not been a forcing function; it
+  should be added if module-load latency ever shows up in a real profile.
 - The hot-path cost of reading `Instruction` values in the interpreter
   dispatch loop is `dreamvm-interp`'s concern; `dreamvm-ir`'s budget is
   decode time only.
 - Memory: the fixed-size instruction encoding costs more than a
-  variable-length alternative. At the scale of a small module this is
-  negligible; at Phoenix scale it is measurable but acceptable
-  (decision-deck #5 documents the trade-off explicitly). Memory cost
-  not measured at v0.1.
+  variable-length alternative. At small-module scale this is negligible;
+  at Phoenix scale it is measurable but accepted (decision-deck #5
+  documents the trade-off explicitly). The per-variant size is bounded by
+  the largest variant; memory has not been microbenchmarked.
 
 ## Test strategy
 
@@ -348,14 +407,22 @@ directly.
   `crates/dreamvm-ir/tests/`.
 - **Golden snapshot (regression detection):** golden `DreamModule`
   snapshot committed at `crates/dreamvm-ir/tests/fixtures/factorial_ir.snap`.
-  Regenerated via `DREAMVM_UPDATE_SNAPSHOT=1 cargo test`; committed
-  regeneration is a PR gate. The snapshot pins the exact instruction
-  sequence, operand values, BifRef indices, and label offsets so any
-  lowering regression is immediately visible. This is a regression
-  detector, not a differential oracle against C BEAM: per ADR 0008:85-89,
-  the IR's internal shape is DREAM-specific, so an oracle would compare
-  DREAM against its own model -- which is circular and therefore not
-  applicable here.
+  Regeneration is opt-in via `DREAMVM_UPDATE_SNAPSHOT=1 cargo test`; the
+  committed snapshot is a PR gate (a missing or mismatched file fails the
+  test). The snapshot pins the exact instruction sequence, operand values,
+  stable `M:F/A` BIF names, and label offsets so any lowering regression is
+  immediately visible. This is a regression detector, not a differential
+  oracle against C BEAM: per ADR 0008's golden-snapshot rationale, the IR's
+  internal shape is DREAM-specific, so an oracle comparing IR shapes would
+  compare DREAM against its own model.
+
+  The differential oracle (ADR 0008) is not skipped, only relocated: the
+  IR's *behaviour* must match C BEAM, but that match is observed by
+  executing the lowered IR, which is `dreamvm-interp`'s differential oracle
+  against C BEAM, not a property of the IR shape. A lowering bug that
+  misreads an operand surfaces there as a behavioural divergence. This
+  crate's own gate is the structural snapshot plus the real-fixture
+  lowering tests.
 
 ## Runtime stance
 
@@ -373,24 +440,25 @@ Sans-io. Pure data transformation: bytes in (via `ModuleRepr` and
 - `erly-beam-disasm` (workspace path dep). `Disassembly`, `Function`,
   `Instruction`, `Operand` -- the raw source consumed by the lowering
   pass.
+- `erly-etf` (workspace dep). ETF term decoding for the Attr/CInf chunks
+  (`convert_etf_to_term`) and the `BigInt` inline-spill source.
+- `erly-symbols` (workspace dep). The `Atom` type the `AtomLowerer` trait
+  interns into `AtomIndex`; the canonical identity home (ADR 0004).
+- `num-bigint` (workspace dep). Bignum conversion in the `bigint_to_term`
+  bridge for wide integer literals.
 - `thiserror` (workspace dep). `IrError` derive.
 
 ## Open questions
 
-- **`SelectVal` cases as `Vec<(Term, Label)>`.** The fixed-size-per-
-  instruction constraint is bent here: `SelectVal` carries a heap-
-  allocated Vec because the case count is variable. Alternatives: cap
-  the list at a compile-time constant and store inline; or treat
-  `SelectVal` as a meta-instruction referencing a separately stored case
-  table. Deferred to v0.2 when benchmarking can inform the decision.
-- **Atom interning during `lower()`.** Currently `lower()` takes
-  `AtomIndex` values directly from `ModuleRepr`'s pre-built atom table.
-  If `dreamvm-atom-table` moves to a global intern model before v0.2,
-  the lowering pass will need a `&mut AtomTable` parameter. Coordinate
-  with `dreamvm-atom-table` scope doc before the interface changes.
+The `SelectVal` case-table storage shape (heap `Vec` vs inline cap vs a
+separately stored table) is tracked under Deferred, not duplicated here.
+Atom interning is resolved: `lower()` takes an `&impl AtomLowerer` and
+interns through it (see the `AtomLowerer` entry above), so no later
+`&mut AtomTable` parameter is needed.
+
 - **`DreamModule` ownership model.** `dreamvm-interp` borrows
-  `DreamModule` for the lifetime of execution; hot reload (v0.3+) will
-  need concurrent access. The v0.1 model is simple ownership with no
+  `DreamModule` for the lifetime of execution; hot reload (v0.3+) needs
+  concurrent access. The current model is simple ownership with no
   sharing. The right sharing primitive (Arc, epoch-based reclamation,
   BEAM-style two-generation model) is a v0.3 decision; `dreamvm-ir`
   should not pre-commit to an ownership shape that blocks it.

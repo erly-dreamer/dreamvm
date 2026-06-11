@@ -134,9 +134,11 @@ pub struct ExtFunc {
 /// Rust fields. There is no secondary dispatch on an operand list; the
 /// interpreter's match arms see the final typed values directly.
 ///
-/// v0.1 covers the opcodes required for the five fixture modules (factorial,
-/// arith, compare, guards, exceptions). Unsupported opcodes surface as
-/// [`IrError::UnsupportedOpcode`] at lowering time.
+/// The handled opcode set started with the v0.1 five-fixture seed
+/// (factorial, arith, compare, guards, exceptions) and has since grown to
+/// cover the process model, exception/stacktrace, binary match/construction,
+/// and float-arithmetic surfaces. Opcodes the lowerer does not yet handle
+/// surface as [`IrError::UnsupportedOpcode`] at lowering time.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     /// `func_info {module, function, arity}` -- function header marker.
@@ -2306,7 +2308,13 @@ pub enum BsMatchCommand {
     /// `{get_tail, Live, Unit, Dst}` -- bind the remaining bits as a sub-binary
     /// into `dst`. The tail length must be a multiple of `unit` bits.
     ///
-    /// OTP source: `beam_ssa_codegen.erl:2865` (`{get_tail,Live,Unit,Dst}`).
+    /// The middle field is the bits-per-`Unit`, not a register: OTP codegen
+    /// emits it via `bs_translate_instr({bs_ensured_get_tail,Live,Ctx,Unit,
+    /// Dst}) -> {get_tail,Live,Unit,Dst}` (`beam_ssa_codegen.erl`).
+    /// `beam_disasm.erl`'s `resolve_bs_match_commands` happens to name the
+    /// same positional field `Src` in its clause head, but it is the unit
+    /// count; the emulator and JIT generators both discard it (they read
+    /// only `Ctx`/`current[0]` and `Dst`/`current[2]`).
     GetTail {
         /// Live X-register count (GC hint; unused).
         live: u32,
