@@ -1544,6 +1544,23 @@ mod tests {
         Pid::new(pid_gen.next())
     }
 
+    /// Serialises every test that touches the process-global `SPAWN_DEFAULTS`.
+    ///
+    /// `Process::new` reads the global defaults (`min_heap_size`,
+    /// `fullsweep_after`, `min_bin_vheap_size`), so a test that mutates the
+    /// global and then asserts on a freshly-spawned process races any sibling
+    /// that mutates the same global between the write and the `Process::new`
+    /// read. Save/restore alone cannot close that window. Holding this guard
+    /// for the duration of each such test makes the full `--workspace`
+    /// parallel run deterministic. A poisoned lock from a panicking sibling
+    /// test must not cascade, so recover the guard either way.
+    fn spawn_defaults_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SPAWN_DEFAULTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+        SPAWN_DEFAULTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn new_process_has_empty_mailbox() {
         let p = Process::new(make_pid(), SpawnOpts::default());
@@ -1635,6 +1652,7 @@ mod tests {
     /// `SpawnDefaults::with_mut` changes the global and `get` reads it back.
     #[test]
     fn spawn_defaults_with_mut_and_get_round_trip() {
+        let _guard = spawn_defaults_guard();
         let orig = SpawnDefaults::get();
 
         let returned = SpawnDefaults::with_mut(|d| {
@@ -1660,6 +1678,7 @@ mod tests {
     /// `SpawnOpts::min_heap_size` is `None`.
     #[test]
     fn process_new_inherits_spawn_defaults_min_heap_size() {
+        let _guard = spawn_defaults_guard();
         let orig_min = SpawnDefaults::get().min_heap_size;
 
         SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
@@ -1676,6 +1695,7 @@ mod tests {
     /// `SpawnOpts::min_heap_size` overrides the VM-wide default when `Some`.
     #[test]
     fn spawn_opts_min_heap_size_overrides_spawn_defaults() {
+        let _guard = spawn_defaults_guard();
         let orig_min = SpawnDefaults::get().min_heap_size;
         SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
 
@@ -1705,6 +1725,7 @@ mod tests {
     /// `max_minor_gcs` at the GC default (`u16::MAX`).
     #[test]
     fn process_new_default_fullsweep_leaves_heap_at_gc_default() {
+        let _guard = spawn_defaults_guard();
         // Ensure the global is at the default sentinel.
         let orig = SpawnDefaults::get().fullsweep_after;
         SpawnDefaults::with_mut(|d| d.fullsweep_after = u16::MAX as u32);
@@ -1728,6 +1749,7 @@ mod tests {
     /// so->max_gen_gcs`).
     #[test]
     fn process_new_inherits_fullsweep_after_from_spawn_defaults() {
+        let _guard = spawn_defaults_guard();
         let orig = SpawnDefaults::get().fullsweep_after;
         SpawnDefaults::with_mut(|d| d.fullsweep_after = 5);
 
