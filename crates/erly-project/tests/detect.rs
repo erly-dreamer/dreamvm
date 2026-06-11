@@ -411,11 +411,13 @@ fn rebar3_multi_fixture_extracts_root_deps() {
     );
 }
 
-/// The gleam_minimal fixture declares version-requirement, path, and git deps
-/// across `[dependencies]` and a `[dev-dependencies]` entry.
+/// The gleam_deps fixture declares version-requirement, path, and git deps
+/// across `[dependencies]` and a `[dev-dependencies]` entry. It is a
+/// detection-only fixture (ineligible for `gleam check`); gleam_minimal stays
+/// the stdlib-only, gleam-checkable fixture.
 #[test]
-fn gleam_minimal_fixture_extracts_declared_deps() {
-    let project = detect(&fixture("gleam_minimal")).unwrap().unwrap();
+fn gleam_deps_fixture_extracts_declared_deps() {
+    let project = detect(&fixture("gleam_deps")).unwrap().unwrap();
     let deps = &project.deps;
 
     assert_eq!(deps.len(), 5, "expected 5 declared deps, got {deps:?}");
