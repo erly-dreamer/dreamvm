@@ -24,17 +24,28 @@
 //!
 //! - `CallExt` -- non-tail external call.
 //! - `CallExtOnly` -- tail external call.
-//! - `Apply` -- `Mod:F(X)` via dynamic-module variable.
+//! - `Apply` -- `M:stub_fn(X)` with M a runtime argument.
 //! - `ApplyLast` -- tail variant of `Apply`.
-//! - `CallFun` external -- direct `F(X)` on `F = fun d1c_stub:stub_fn/1`,
-//!   exercising the external-fun branch of the `call_fun` opcode without a
-//!   HO BIF in between.
-//! - `apply_fun` external -- the same external fun routed through a HO BIF
-//!   (`lists:map/2`), exercising `apply_fun_inner`'s external-fun branch.
-//! - `erlang:apply/3` call -- explicit `apply(d1c_stub, stub_fn, [X])`.
+//! - `CallFun` external -- `F(X)` on `F = fun M:stub_fn/1` with M a
+//!   runtime argument (`erlang:make_fun/3` + `call_fun2`).
+//! - external fun through `lists:map/2` -- a literal external fun invoked
+//!   per element by the preloaded OTP `lists.beam` body's own `call_fun`.
+//! - `erlang:apply/3` call -- `apply(M, stub_fn, Args)`, M + Args runtime.
 //! - `erlang:apply/3` tail -- the explicit apply IS the function body.
 //!
 //! Each must return `native_wins`, NOT raise `undef`.
+//!
+//! ## Fixture shapes are erlc-verified
+//!
+//! OTP 29 erlc aggressively folds dynamic shapes back into direct calls:
+//! `M = d1c_stub, M:stub_fn(X)` and `erlang:apply(d1c_stub, stub_fn, [X])`
+//! (literal module AND literal args) constant-fold into `call_ext_only`, a
+//! known-fun call `F = fun d1c_stub:stub_fn/1, F(X)` folds the same way,
+//! and even `case d1c_stub:stub_fn(X) of V -> V end` is rewritten into a
+//! tail call. So the dynamic operands are passed as RUNTIME SPAWN ARGUMENTS
+//! and non-tail position is pinned by a subsequent `erlang:phash2/1` call.
+//! Every fixture below was checked with `erlc -S` against the mise-pinned
+//! OTP; the emitted opcode is recorded in each test's doc comment.
 //!
 //! The auto-loaded stub body must execute on a regression: the cross-module
 //! call resolves the (real) module on disk, fails to find a native BIF
@@ -53,7 +64,7 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Repr, Term};
 
-/// The mise-pinned OTP 28.3 `erlc` -- skip if absent.
+/// The mise-pinned OTP 29.0.1 `erlc` -- skip if absent.
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let erlc = Path::new(&home)
@@ -122,11 +133,23 @@ fn build_bif_table_with_stub() -> BifTable {
     table
 }
 
+/// The `d1c_stub` module atom as a spawn argument. Passing the module as a
+/// runtime value is what keeps erlc from constant-folding the dynamic
+/// dispatch shapes back into direct `call_ext` (see the module doc).
+fn stub_module_atom() -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(b"d1c_stub").expect("valid atom"))
+}
+
+/// `[N]` as a spawn argument -- the runtime args list for `erlang:apply/3`.
+fn int_list(n: i64) -> Term {
+    Term(Repr::Cons(Box::new((Term::from(n), Term(Repr::Nil)))))
+}
+
 /// Build a scheduler with the BIF stub registered, register the caller
 /// module, place `d1c_stub.beam` on the code path (NOT preloaded so the
-/// auto-load hook fires), spawn `caller:run(arg)`, return the scheduler +
-/// entry pid.
-fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::Pid) {
+/// auto-load hook fires), spawn `caller:run(Args...)`, return the
+/// scheduler + entry pid.
+fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, erly_symbols::Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -158,7 +181,7 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::P
         caller_module,
         EntryPoint {
             function: run_fn,
-            args: vec![Term::from(arg)],
+            args,
         },
         SpawnOpts::default(),
     );
@@ -211,8 +234,10 @@ fn expect_native_wins(outcome: Outcome, site: &str) {
     }
 }
 
-/// CallExt (non-tail): `run(X) -> case d1c_stub:stub_fn(X) of V -> V end.`
-/// The `case` prevents tail-call optimization and forces the non-tail form.
+/// CallExt (non-tail): the trailing `erlang:phash2/1` call pins the stub
+/// call in non-tail position (a bare `case ... of V -> V end` is folded
+/// into a tail call). Emits `{call_ext,1,{extfunc,d1c_stub,stub_fn,1}}`
+/// (erlc -S verified).
 #[test]
 fn call_ext_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -228,14 +253,18 @@ fn call_ext_prefers_native_bif_over_stub_body() {
         "d1c_callext",
         "-module(d1c_callext).\n\
          -export([run/1]).\n\
-         run(X) -> case d1c_stub:stub_fn(X) of V -> V end.\n",
+         run(X) ->\n\
+         \x20   V = d1c_stub:stub_fn(X),\n\
+         \x20   _ = erlang:phash2(V),\n\
+         \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_callext", 1);
+    let (mut sched, entry) = setup(&dir, "d1c_callext", vec![Term::from(1)]);
     expect_native_wins(drive(&mut sched, &entry), "CallExt");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// CallExtOnly (tail): the bare call is the function body.
+/// CallExtOnly (tail): the bare call is the function body. Emits
+/// `{call_ext_only,1,{extfunc,d1c_stub,stub_fn,1}}` (erlc -S verified).
 #[test]
 fn call_ext_only_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -253,13 +282,15 @@ fn call_ext_only_prefers_native_bif_over_stub_body() {
          -export([run/1]).\n\
          run(X) -> d1c_stub:stub_fn(X).\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_calltail", 1);
+    let (mut sched, entry) = setup(&dir, "d1c_calltail", vec![Term::from(1)]);
     expect_native_wins(drive(&mut sched, &entry), "CallExtOnly");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `apply` opcode (non-tail): dynamic module operand forces the `apply`
-/// opcode rather than `CallExt`.
+/// `apply` opcode (non-tail): the module atom arrives as a runtime spawn
+/// argument (a literal `M = d1c_stub` constant-folds into `call_ext_only`)
+/// and the trailing `erlang:phash2/1` pins non-tail position. Emits
+/// `{apply,1}` (erlc -S verified).
 #[test]
 fn apply_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -274,15 +305,20 @@ fn apply_prefers_native_bif_over_stub_body() {
         &dir,
         "d1c_apply",
         "-module(d1c_apply).\n\
-         -export([run/1]).\n\
-         run(X) -> M = d1c_stub, case M:stub_fn(X) of V -> V end.\n",
+         -export([run/2]).\n\
+         run(M, X) ->\n\
+         \x20   V = M:stub_fn(X),\n\
+         \x20   _ = erlang:phash2(V),\n\
+         \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_apply", 1);
+    let (mut sched, entry) = setup(&dir, "d1c_apply", vec![stub_module_atom(), Term::from(1)]);
     expect_native_wins(drive(&mut sched, &entry), "Apply");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `apply_last` (tail apply): the dynamic-module call IS the function body.
+/// `apply_last` (tail apply): runtime module atom, and the `erlang:phash2/1`
+/// call BEFORE the dynamic tail call forces a live Y-frame so the tail apply
+/// has something to deallocate. Emits `{apply_last,1,2}` (erlc -S verified).
 #[test]
 fn apply_last_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -297,18 +333,26 @@ fn apply_last_prefers_native_bif_over_stub_body() {
         &dir,
         "d1c_applylast",
         "-module(d1c_applylast).\n\
-         -export([run/1]).\n\
-         run(X) -> M = d1c_stub, M:stub_fn(X).\n",
+         -export([run/2]).\n\
+         run(M, X) ->\n\
+         \x20   _ = erlang:phash2(M),\n\
+         \x20   M:stub_fn(X).\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_applylast", 1);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_applylast",
+        vec![stub_module_atom(), Term::from(1)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "ApplyLast");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `CallFun` external fun: `fun d1c_stub:stub_fn/1` invoked directly via
-/// the `call_fun` opcode (no HO BIF in between). This exercises the
-/// external-fun branch (`closure.fun_label == u32::MAX`) of the
-/// `CallFun` opcode arm in the main dispatch loop.
+/// `CallFun` external fun: `fun M:stub_fn/1` with a runtime module atom
+/// (a literal `fun d1c_stub:stub_fn/1, F(X)` is a known-fun call and folds
+/// into `call_ext_only`). The runtime-MFA fun is built via
+/// `call_ext erlang:make_fun/3` and invoked via `{call_fun2,...}`
+/// (erlc -S verified), exercising the external-fun closure branch of the
+/// fun-call dispatch with no HO function in between.
 #[test]
 fn call_fun_external_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -323,22 +367,23 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
         &dir,
         "d1c_callfun",
         "-module(d1c_callfun).\n\
-         -export([run/1]).\n\
-         run(X) ->\n\
-         \x20   F = fun d1c_stub:stub_fn/1,\n\
+         -export([run/2]).\n\
+         run(M, X) ->\n\
+         \x20   F = fun M:stub_fn/1,\n\
          \x20   case F(X) of V -> V end.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_callfun", 1);
+    let (mut sched, entry) = setup(&dir, "d1c_callfun", vec![stub_module_atom(), Term::from(1)]);
     expect_native_wins(drive(&mut sched, &entry), "CallFun (external)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `apply_fun` external fun: `fun d1c_stub:stub_fn/1` routed through a HO
-/// BIF. `lists:map/2` is dispatched by the `lists_ho_bif_table`, which
-/// invokes `apply_fun` per element; the closure's external-fun branch
-/// (`closure.fun_label == u32::MAX`) is in `apply_fun_inner`, NOT in the
-/// `call_fun` opcode. This was a latent badfun pre-Phase-0 (no fixture
-/// reached it before).
+/// External fun through `lists:map/2`: the literal `fun d1c_stub:stub_fn/1`
+/// survives erlc as `{literal,...}` passed to a non-tail
+/// `{call_ext,2,{extfunc,lists,map,2}}` (erlc -S verified -- incidentally
+/// the only literal-extfun shape erlc does NOT fold). The preloaded OTP
+/// `lists.beam` map body then invokes the literal external-fun closure per
+/// element via its own `call_fun` -- the path real OTP HO code takes, and a
+/// latent badfun pre-Phase-0 (no fixture reached it before).
 #[test]
 fn apply_fun_external_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -359,13 +404,18 @@ fn apply_fun_external_prefers_native_bif_over_stub_body() {
          \x20   [R] = lists:map(F, [X]),\n\
          \x20   R.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_applyfun", 1);
-    expect_native_wins(drive(&mut sched, &entry), "apply_fun (external)");
+    let (mut sched, entry) = setup(&dir, "d1c_applyfun", vec![Term::from(1)]);
+    expect_native_wins(drive(&mut sched, &entry), "lists:map (external fun)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `erlang:apply/3` intercept: the explicit `apply(M, F, Args)` form goes
-/// through the dispatch-loop intercept rather than the `apply` opcode.
+/// through the dispatch-loop intercept rather than the `apply` opcode --
+/// but only when the module AND the args list are both runtime values (a
+/// literal `apply(d1c_stub, stub_fn, [X])` constant-folds into a direct
+/// call). M and Args arrive as spawn arguments and the trailing
+/// `erlang:phash2/1` pins non-tail position. Emits
+/// `{call_ext,3,{extfunc,erlang,apply,3}}` (erlc -S verified).
 #[test]
 fn erlang_apply_3_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -380,15 +430,24 @@ fn erlang_apply_3_prefers_native_bif_over_stub_body() {
         &dir,
         "d1c_erl_apply3",
         "-module(d1c_erl_apply3).\n\
-         -export([run/1]).\n\
-         run(X) -> case erlang:apply(d1c_stub, stub_fn, [X]) of V -> V end.\n",
+         -export([run/2]).\n\
+         run(M, Args) ->\n\
+         \x20   V = erlang:apply(M, stub_fn, Args),\n\
+         \x20   _ = erlang:phash2(V),\n\
+         \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_erl_apply3", 1);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_erl_apply3",
+        vec![stub_module_atom(), int_list(1)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "erlang:apply/3 (call)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:apply/3` intercept (tail form): the explicit apply IS the body.
+/// `erlang:apply/3` intercept (tail form): the explicit apply IS the body,
+/// with runtime M and Args. Emits `{call_ext_only,3,{extfunc,erlang,apply,3}}`
+/// (erlc -S verified).
 #[test]
 fn erlang_apply_3_tail_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
@@ -403,10 +462,15 @@ fn erlang_apply_3_tail_prefers_native_bif_over_stub_body() {
         &dir,
         "d1c_erl_apply3t",
         "-module(d1c_erl_apply3t).\n\
-         -export([run/1]).\n\
-         run(X) -> erlang:apply(d1c_stub, stub_fn, [X]).\n",
+         -export([run/2]).\n\
+         run(M, Args) ->\n\
+         \x20   erlang:apply(M, stub_fn, Args).\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_erl_apply3t", 1);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_erl_apply3t",
+        vec![stub_module_atom(), int_list(1)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "erlang:apply/3 (tail)");
     let _ = std::fs::remove_dir_all(&dir);
 }
