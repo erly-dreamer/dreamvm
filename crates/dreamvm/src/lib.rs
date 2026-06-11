@@ -293,6 +293,15 @@ pub enum VmError {
     /// exited abnormally or the pool drained before it returned).
     #[error("scheduler error: {0}")]
     SchedulerError(String),
+
+    /// The atom table refused to intern a module or function name -- the
+    /// table reached its `+t` cap, or the name exceeded BEAM's 255-byte
+    /// limit. Surfaced as a typed error (not a panic) because the name is
+    /// user-supplied (a loaded `.beam`'s module name, or a caller-supplied
+    /// `function` string), and `resilience.md` forbids panicking the VM on
+    /// user input. Matches OTP, which fails the operation and keeps running.
+    #[error("atom table error: {0}")]
+    AtomTableError(#[from] dreamvm_atom_table::AtomTableError),
 }
 
 // ---------------------------------------------------------------------------
@@ -392,11 +401,10 @@ impl Vm {
         let module_repr = dreamvm_loader::load_beam(path)?;
         let lowerer = TableLowerer(&self.atom_table);
         let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
-        // Intern the module name to get the AtomIndex key.
-        let name_idx = self
-            .atom_table
-            .intern(module_repr.name.as_str())
-            .expect("atom table cap exceeded loading module name");
+        // Intern the module name to get the AtomIndex key. The name comes from
+        // a loaded `.beam`; a cap/length failure here is a typed error, never
+        // a VM panic (resilience.md `unwrap` discipline).
+        let name_idx = self.atom_table.intern(module_repr.name.as_str())?;
         self.modules
             .by_name
             .insert(name_idx, (module_repr, dream_module));
@@ -419,10 +427,7 @@ impl Vm {
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
         let lowerer = TableLowerer(&self.atom_table);
         let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
-        let name_idx = self
-            .atom_table
-            .intern(module_repr.name.as_str())
-            .expect("atom table cap exceeded loading module name");
+        let name_idx = self.atom_table.intern(module_repr.name.as_str())?;
         self.modules
             .by_name
             .insert(name_idx, (module_repr, dream_module));
@@ -459,10 +464,9 @@ impl Vm {
         // for the duration of the call.
         let _guard = self.runtime.handle().enter();
 
-        let module_idx = self
-            .atom_table
-            .intern(module)
-            .expect("atom table cap exceeded interning module name");
+        // `module` and `function` are caller-supplied; a cap/length failure is
+        // a typed error, never a VM panic (resilience.md `unwrap` discipline).
+        let module_idx = self.atom_table.intern(module)?;
 
         let (_, dream_module) = self
             .modules
@@ -470,10 +474,7 @@ impl Vm {
             .get(&module_idx)
             .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
 
-        let function_idx = self
-            .atom_table
-            .intern(function)
-            .expect("atom table cap exceeded interning function name");
+        let function_idx = self.atom_table.intern(function)?;
 
         let arity = args.len() as u32;
 
@@ -522,10 +523,9 @@ impl Vm {
         // thread, so `block_on` is valid. The guard is held for the run.
         let _guard = self.runtime.handle().enter();
 
-        let module_idx = self
-            .atom_table
-            .intern(module)
-            .expect("atom table cap exceeded interning module name");
+        // `module` and `function` are caller-supplied; a cap/length failure is
+        // a typed error, never a VM panic (resilience.md `unwrap` discipline).
+        let module_idx = self.atom_table.intern(module)?;
 
         let (_, dream_module) = self
             .modules
@@ -533,10 +533,7 @@ impl Vm {
             .get(&module_idx)
             .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
 
-        let function_idx = self
-            .atom_table
-            .intern(function)
-            .expect("atom table cap exceeded interning function name");
+        let function_idx = self.atom_table.intern(function)?;
 
         let arity = args.len() as u32;
 
@@ -835,6 +832,48 @@ mod tests {
         assert!(
             matches!(err, VmError::CallError(_)),
             "raise_error/1 must return CallError, got: {err:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Atom-table failure paths: user-supplied names that the table refuses
+    // (cap exhaustion or the 255-byte BEAM limit) must surface as a typed
+    // `VmError::AtomTableError`, never panic the VM. OTP fails the operation
+    // and keeps running; resilience.md forbids `unwrap` on user input.
+    //
+    // An over-length name exercises the exact `intern` failure the cap path
+    // hits, deterministically and cheaply (no need to fill a 1M-atom table).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn call_overlong_function_name_returns_atom_table_error() {
+        let mut vm = Vm::new();
+        vm.load(dreamvm_test_fixtures::fixture_path("factorial"))
+            .unwrap();
+        // 256 chars exceeds BEAM's 255-byte atom limit; `intern` returns
+        // Err(NameTooLong). Before the fix this `.expect()`'d and panicked.
+        let overlong = "f".repeat(256);
+        let err = vm
+            .call("factorial", &overlong, &[Term::from(1i64)])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::AtomTableError(_)),
+            "overlong function name must return AtomTableError, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn run_scheduled_overlong_function_name_returns_atom_table_error() {
+        let mut vm = Vm::new();
+        vm.load(dreamvm_test_fixtures::fixture_path("ring"))
+            .unwrap();
+        let overlong = "f".repeat(256);
+        let err = vm
+            .run_scheduled("ring", &overlong, &[Term::from(1i64)])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::AtomTableError(_)),
+            "overlong function name must return AtomTableError, got: {err:?}"
         );
     }
 

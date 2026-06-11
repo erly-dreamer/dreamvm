@@ -673,6 +673,10 @@ fn cmd_run(
             eprintln!("error: scheduler fault: {msg}");
             ExitCode::from(EXIT_INTERNAL)
         }
+        Err(dreamvm::VmError::AtomTableError(e)) => {
+            eprintln!("error: {e}");
+            ExitCode::from(EXIT_INTERNAL)
+        }
     }
 }
 
