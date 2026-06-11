@@ -370,7 +370,60 @@ pub(crate) enum TableBackend {
     /// the correctness semantics are identical (both provide O(log n) lookup
     /// and sorted-key iteration). CATree (OTP's contention-adapting tree
     /// extension) is a v0.4 optimisation.
-    BTree(BTreeMap<Term, Vec<Term>>),
+    ///
+    /// The key is wrapped in [`OrderedKey`] so that key *identity* follows
+    /// ETS term comparison (`==`), not `Term`'s deterministic total order:
+    /// numerically equal keys like `1` and `1.0` must alias to the same tree
+    /// slot, matching OTP's `erl_db_tree.c::cmp_key_eq`.
+    BTree(BTreeMap<OrderedKey, Vec<Term>>),
+}
+
+/// ordered_set key wrapper.
+///
+/// OTP's `ordered_set` AVL tree compares keys with `CMP`, which is the same
+/// relation as Erlang `==`: numerically equal integers and floats compare
+/// equal (`1 == 1.0`), so they alias to one tree node. `Term`'s `Ord`, by
+/// contrast, breaks the `Int`/`Float` numeric tie deterministically
+/// (`Int < Float`) to satisfy Rust's total-order contract -- correct for
+/// general term ordering, but wrong as a `BTreeMap` key identity because it
+/// would split `1` and `1.0` into distinct keys.
+///
+/// `OrderedKey` restores the ETS relation by collapsing the numeric tie to
+/// `Equal`. For every other term pair the relation is identical to
+/// `Term`'s `Ord` (which already matches OTP `CMP` outside the lossless
+/// numeric-tie corner), so iteration order is unchanged.
+///
+/// OTP source: `erts/emulator/beam/erl_db_tree.c::cmp_key_eq` (line 758:
+/// `is_same(key, obj_key) || CMP(key, obj_key) == 0`) and `cmp_key`.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderedKey(pub(crate) Term);
+
+impl PartialEq for OrderedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OrderedKey {}
+
+impl PartialOrd for OrderedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // ETS key identity: numerically equal numbers (`1` and `1.0`) collapse
+        // to `Equal`. `cmp_equiv_eq` is OTP `==`; for numeric pairs it returns
+        // true exactly when `Term::cmp` would otherwise apply the Int<Float
+        // tie-break. Every other pair defers to the BEAM total term order.
+        if self.0.cmp_equiv_eq(&other.0) {
+            std::cmp::Ordering::Equal
+        } else {
+            self.0.cmp(&other.0)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -543,9 +596,15 @@ impl Table {
                 }
             }
             TableBackend::BTree(map) => {
-                // ordered_set semantics: unique key.
-                let existed = map.contains_key(&key);
-                map.insert(key, vec![obj]);
+                // ordered_set semantics: unique key under ETS comparison.
+                // `OrderedKey` collapses numerically equal keys (`1`/`1.0`).
+                // BTreeMap::insert keeps the OLD key on an equal-key collision,
+                // but OTP replaces the whole row -- the stored key follows the
+                // most recent insert (`{1,_}` then `{1.0,_}` stores `1.0`). So
+                // remove first to drop the stale key representation, then insert.
+                let okey = OrderedKey(key);
+                let existed = map.remove(&okey).is_some();
+                map.insert(okey, vec![obj]);
                 if existed { 0 } else { 1 }
             }
         };
@@ -570,7 +629,10 @@ impl Table {
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => map.get(key).cloned().unwrap_or_default(),
-            TableBackend::BTree(map) => map.get(key).cloned().unwrap_or_default(),
+            TableBackend::BTree(map) => map
+                .get(&OrderedKey(key.clone()))
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -586,7 +648,7 @@ impl Table {
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => map.contains_key(key),
-            TableBackend::BTree(map) => map.contains_key(key),
+            TableBackend::BTree(map) => map.contains_key(&OrderedKey(key.clone())),
         }
     }
 
@@ -605,7 +667,10 @@ impl Table {
         let mut guard = self.inner.write().unwrap();
         match &mut *guard {
             TableBackend::Hash(map) => map.remove(key).map(|v| v.len() as i64).unwrap_or(0),
-            TableBackend::BTree(map) => map.remove(key).map(|v| v.len() as i64).unwrap_or(0),
+            TableBackend::BTree(map) => map
+                .remove(&OrderedKey(key.clone()))
+                .map(|v| v.len() as i64)
+                .unwrap_or(0),
         }
     }
 
@@ -632,10 +697,11 @@ impl Table {
                 }
             }
             TableBackend::BTree(map) => {
-                if let Some(entries) = map.get_mut(&key) {
+                let okey = OrderedKey(key);
+                if let Some(entries) = map.get_mut(&okey) {
                     entries.retain(|e| e != obj);
                     if entries.is_empty() {
-                        map.remove(&key);
+                        map.remove(&okey);
                     }
                 }
             }
@@ -717,7 +783,9 @@ impl Table {
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => map.keys().next().cloned(),
-            TableBackend::BTree(map) => map.keys().next().cloned(),
+            // ordered_set: smallest key. Unwrap the OrderedKey to return the
+            // stored Term representation (the most-recently-inserted form).
+            TableBackend::BTree(map) => map.keys().next().map(|k| k.0.clone()),
         }
     }
 
@@ -732,7 +800,7 @@ impl Table {
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => map.keys().last().cloned(),
-            TableBackend::BTree(map) => map.keys().next_back().cloned(),
+            TableBackend::BTree(map) => map.keys().next_back().map(|k| k.0.clone()),
         }
     }
 
@@ -763,11 +831,12 @@ impl Table {
                 None
             }
             TableBackend::BTree(map) => {
-                // BTreeMap range: keys strictly greater than `key`.
+                // BTreeMap range: keys strictly greater than `key` under ETS
+                // comparison (so `1` and `1.0` are one slot, never adjacent).
                 use std::ops::Bound;
-                map.range((Bound::Excluded(key.clone()), Bound::Unbounded))
+                map.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
                     .next()
-                    .map(|(k, _)| k.clone())
+                    .map(|(k, _)| k.0.clone())
             }
         }
     }
@@ -793,9 +862,9 @@ impl Table {
             }
             TableBackend::BTree(map) => {
                 use std::ops::Bound;
-                map.range((Bound::Unbounded, Bound::Excluded(key.clone())))
+                map.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
                     .next_back()
-                    .map(|(k, _)| k.clone())
+                    .map(|(k, _)| k.0.clone())
             }
         }
     }
@@ -937,7 +1006,7 @@ impl Table {
         let mut guard = self.inner.write().unwrap();
         let entries = match &mut *guard {
             TableBackend::Hash(map) => map.get_mut(key),
-            TableBackend::BTree(map) => map.get_mut(key),
+            TableBackend::BTree(map) => map.get_mut(&OrderedKey(key.clone())),
         };
 
         let Some(vec) = entries else {
@@ -1016,7 +1085,7 @@ impl Table {
         let mut guard = self.inner.write().unwrap();
         let entries = match &mut *guard {
             TableBackend::Hash(map) => map.get_mut(key),
-            TableBackend::BTree(map) => map.get_mut(key),
+            TableBackend::BTree(map) => map.get_mut(&OrderedKey(key.clone())),
         };
 
         let Some(vec) = entries else {
@@ -1379,6 +1448,62 @@ mod tests {
         t.insert_one(tuple_obj(3, 0)).unwrap();
         assert_eq!(t.last().unwrap(), key(3));
         assert_eq!(t.prev(&key(3)).unwrap(), key(2));
+    }
+
+    fn float_obj(key: f64, val: i64) -> Term {
+        Term(Repr::Tuple(vec![
+            Term(Repr::Float(key)),
+            Term(Repr::Int(val)),
+        ]))
+    }
+
+    fn float_key(n: f64) -> Term {
+        Term(Repr::Float(n))
+    }
+
+    // ordered_set key identity uses ETS term comparison (`==`), so a float and
+    // an integer that are numerically equal alias to the SAME key, exactly as
+    // OTP's AVL tree does (`erl_db_tree.c::cmp_key_eq`: `CMP(key, obj_key) == 0`).
+    // Inserting `{1, _}` then `{1.0, _}` must overwrite, leaving one row whose
+    // stored key follows the most recent insert.  Live OTP 29.0.1:
+    //   ets:insert(O, {1, int}), ets:insert(O, {1.0, float}) -> [{1.0, float}].
+    #[test]
+    fn ordered_set_int_and_float_keys_alias() {
+        let t = make_table(TableType::OrderedSet);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        // Numerically equal float key: overwrites the integer-keyed row.
+        let delta = t.insert_one(float_obj(1.0, 20)).unwrap();
+        assert_eq!(delta, 0, "numerically equal key must overwrite, not add");
+        assert_eq!(t.tab2list().len(), 1, "1 and 1.0 must be the same key");
+        // Lookup with either representation finds the single (latest) row.
+        assert_eq!(t.lookup(&key(1)), vec![float_obj(1.0, 20)]);
+        assert_eq!(t.lookup(&float_key(1.0)), vec![float_obj(1.0, 20)]);
+        assert!(t.member(&key(1)));
+        // The stored key representation follows the most recent insert.
+        assert_eq!(t.first().unwrap(), float_key(1.0));
+    }
+
+    // Distinct numeric keys (int and float) must still interleave by numeric
+    // value in iteration order, not segregate by type.  Live OTP 29.0.1:
+    //   [{1,_},{2,_},{2.5,_},{3,_}] for keys 3, 1, 2, 2.5.
+    #[test]
+    fn ordered_set_mixed_numeric_keys_sort_by_value() {
+        let t = make_table(TableType::OrderedSet);
+        t.insert_one(tuple_obj(3, 0)).unwrap();
+        t.insert_one(tuple_obj(1, 0)).unwrap();
+        t.insert_one(tuple_obj(2, 0)).unwrap();
+        t.insert_one(float_obj(2.5, 0)).unwrap();
+        let mut keys = Vec::new();
+        let mut cur = t.first();
+        while let Some(k) = cur {
+            keys.push(k.clone());
+            cur = t.next(&k);
+        }
+        assert_eq!(
+            keys,
+            vec![key(1), key(2), float_key(2.5), key(3)],
+            "int and float keys must interleave by numeric value"
+        );
     }
 
     // -----------------------------------------------------------------------
