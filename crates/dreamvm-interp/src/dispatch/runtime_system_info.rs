@@ -141,16 +141,13 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
         "ets_limit" => Some(Term::from(2053_i64)),
 
-        // `port_count` -- number of open ports. DREAM's port table is not
-        // accessible from ProcessBifCtx; return 0 with a debug note.
-        // Promote to a real value when PortTable is threaded into the ctx.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_port_count`.
+        // `port_count` -- number of currently open ports, read from the live
+        // `PortTable` the runtime threads through `ProcessBifCtx`. Falls back
+        // to 0 only when no port table is wired (unit-test ctx, single-process
+        // paths). OTP source: `erl_bif_info.c::system_info_1` `am_port_count`.
         "port_count" => {
-            tracing::debug!(
-                "erlang:system_info(port_count): PortTable not in ProcessBifCtx; \
-                 returning 0. Thread port_table into ctx when needed."
-            );
-            Some(Term::from(0_i64))
+            let count = ctx.port_table.as_ref().map(|t| t.len()).unwrap_or(0) as i64;
+            Some(Term::from(count))
         }
 
         // `port_limit` -- maximum open ports. OTP default: 65536
@@ -656,6 +653,62 @@ mod tests {
 
         let res = proplist_find(&t, "resolution").expect("must have {resolution, ...}");
         assert!(matches!(res.0, Repr::Int(1_000_000_000)));
+    }
+
+    #[test]
+    fn port_count_reflects_live_port_table() {
+        // `system_info(port_count)` must read the live PortTable threaded
+        // through ProcessBifCtx, not a hardcoded 0. Open one real port and
+        // assert the count tracks it. OTP `erl_bif_info.c::system_info_1`
+        // `am_port_count` returns the number of currently open ports.
+        use dreamvm_port::{PortConfig, PortTable};
+
+        // A current-thread tokio runtime so Port::spawn has a handle.
+        let rt = tokio::runtime::Runtime::new().expect("test tokio runtime");
+        let handle = rt.handle().clone();
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut port_table = PortTable::new();
+
+        // No ports open yet -> count is 0 (read from the live table).
+        {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            ctx.port_table = Some(&mut port_table);
+            assert_eq!(
+                super::system_info_value("port_count", &ctx),
+                Some(Term::from(0_i64)),
+                "empty live port table must report 0"
+            );
+        }
+
+        // Open one real port; the count must now be 1.
+        let owner = erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom"),
+            1,
+            0,
+            0,
+        );
+        let cfg = PortConfig {
+            program: "/bin/cat".to_string(),
+            binary_mode: true,
+            ..Default::default()
+        };
+        port_table
+            .open_port(&cfg, owner, &handle)
+            .expect("open_port /bin/cat");
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.port_table = Some(&mut port_table);
+        assert_eq!(
+            super::system_info_value("port_count", &ctx),
+            Some(Term::from(1_i64)),
+            "port_count must reflect the one open port in the live table, \
+             not a hardcoded 0"
+        );
     }
 
     #[test]
