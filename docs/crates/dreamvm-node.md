@@ -391,11 +391,16 @@ said `nonode@nohost` / `0` and a real OTP peer mis-routed replies/monitors/links
 Distribution coordination has no separate xtask-generated oracle file (oracle
 count = 0 static TOML entries). The OTP distribution protocol is the oracle
 by construction: conformance is tested via actual round-trips against a pinned
-OTP node (the `live_node` integration test in `tests/`). This matches the
+OTP node and live private-EPMD peers. The `live_node` integration test covers
+the coordinator + name-resolution round-trip; the broader suite
+(`epmd_visible_node`, `multi_peer_pool`, `concurrent_drive`, `nodedown_fanout`,
+`local_pid_wire_identity`, `pg_host_wiring`, `pg_cross_node_convergence`)
+exercises EPMD-visible registration, the unified pool, concurrent drive,
+nodedown fan-out, wire-identity resolution, and pg host wiring. This matches the
 policy established in `dreamvm-distribution` and is documented in the
-crate-level `lib.rs` doc. No oracle gap: the live-node round-trip test is the
-correct and sufficient coverage instrument for a transport-level crate whose
-observable protocol consists of non-reproducible nonces and port assignments.
+crate-level `lib.rs` doc. No oracle gap: these live round-trip tests are the
+correct coverage instrument for a transport-level crate whose observable
+protocol consists of non-reproducible nonces and port assignments.
 
 ## Definition of done
 
@@ -541,12 +546,15 @@ observable protocol consists of non-reproducible nonces and port assignments.
   the `{nodedown, Node}` / `{nodedown, Node, Info}` message shapes + reason
   mapping independently of a live socket.
 - **Shared EPMD harness**: the private-`epmd` daemon harness (`EpmdGuard`,
-  `free_port`, `otp_command`, `epmd_available`, `initiator_identity`) is factored
-  into `tests/common/mod.rs`, shared by `epmd_visible_node`, `multi_peer_pool`,
-  `concurrent_drive`, and `nodedown_fanout` (the C2 review flagged the per-file
-  duplication). The distribution crate has the parallel `tests/common/mod.rs`.
-- **Differential oracle**: N/A at v0.3 (protocol conformance tested via
-  round-trip; documented in `lib.rs`).
+  `free_port`, `otp_command`, `epmd_available`, `initiator_identity`) lives in
+  the dedicated `dreamvm-test-epmd` dev-dependency, shared by `epmd_visible_node`,
+  `multi_peer_pool`, `concurrent_drive`, `nodedown_fanout`, and the pg-wiring
+  tests. This replaced the earlier per-crate `tests/common/mod.rs` duplicate (the
+  C2 review flagged the per-file duplication; the follow-up extracted the harness
+  into a shared crate so `dreamvm-node` and `dreamvm-distribution` consume one
+  copy).
+- **Differential oracle**: N/A (protocol conformance tested via live round-trips
+  against OTP peers + private EPMD; documented in `lib.rs`).
 
 ## Runtime stance
 
@@ -555,7 +563,7 @@ Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
 `dreamvm-distribution` (layer 8, downward), `dreamvm-process` (layer 6),
 `dreamvm-mailbox` (layer 5). Per ADR 0002.
 
-## Dependencies (v0.3)
+## Dependencies
 
 - `dreamvm-term` (path dep) -- `Term`, `Pid`, `AtomIndex` for routing.
 - `dreamvm-mailbox` (path dep) -- message delivery to process mailboxes.
@@ -565,6 +573,10 @@ Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
   `DistTlsConfig` the node threads in for TLS dist (v0.5 C5).
 - `dreamvm-atom-table` (path dep) -- shared atom table.
 - `dreamvm-error` (path dep) -- workspace error utilities.
+- `dreamvm-resources` (path dep) -- term/resource types used on the routing path.
+- `dreamvm-host-runtime` (path dep, downward 9 -> 8) -- the L9 -> L8 peer-lifecycle
+  wiring into the pg host (peer_connected -> discover; nodedown -> remote-view
+  removal). Optional: a node with no pg host leaves the handle `None` (v0.5 C7).
 - `erly-node-tokio` (workspace dep) -- peer-connection lifecycle types.
 - `erly-erldist-tokio` (workspace dep) -- the `DFlag` set the coordinator reads
   for `nodes/0` visibility. (The held listener moved to
@@ -573,8 +585,23 @@ Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
 - `erly-symbols` (workspace dep) -- `NodeName`, `Atom`, `Pid`, `Ref`.
 - `tokio` (workspace dep) -- async runtime.
 - `thiserror` (workspace dep) -- `NodeCoordError` derive.
+- `tracing` (workspace dep) -- routing-path diagnostics.
+- `futures-util` (workspace dep) -- `join_all` for the concurrent multi-peer
+  drive in `poll_all` (v0.5 C4).
+
+Dev-dependencies:
+
+- `dreamvm-test-epmd` (dev-dep) -- shared private-EPMD harness (`EpmdGuard` +
+  initiator helpers); replaced the per-crate `tests/common/mod.rs` duplicate.
+- `dreamvm-distribution` (dev-dep) -- `apply_events_to_table` for tests that
+  drain the dist inbox after `poll_all` (inbox-based routing).
 - `erly-epmd-tokio` (dev-dep, v0.5 C2) -- EPMD client for the visible-node
   round-trip test (`port_please` assertions).
+- `erly-etf` (dev-dep) -- the erly initiators dialing DREAM build inbound SEND
+  payloads as `erly_etf::Term`.
+- `dreamvm-bif-pg`, `dreamvm-rust-process` (dev-deps, v0.5 C7) -- the pg host
+  <-> node wiring test: host-side BIF dispatch + the supervised host process
+  driven through the scheduler's `RustProcessHost`.
 
 ## Open questions
 

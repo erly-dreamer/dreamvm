@@ -2,14 +2,15 @@
 //!
 //! # What this crate is
 //!
-//! The v0.3 in-VM coordinator that sits between the distribution transport
+//! The in-VM coordinator that sits between the distribution transport
 //! layer (`dreamvm-distribution`) and the DREAM process model
 //! (`dreamvm-process`, `dreamvm-mailbox`).
 //!
 //! `DreamNode` wraps `erly_node_tokio::Node` (peer-connection lifecycle) and
 //! owns:
 //!
-//! - A per-peer connection map (one `DistClient` entry per peer at v0.3).
+//! - A unified multi-peer connection pool (`HashMap<String, PooledPeer>`, one
+//!   entry per peer, tagged with its [`PeerDirection`]).
 //! - Incoming dist signal routing: EXIT / DOWN / LINK / MONITOR -> the target
 //!   process's typed `SignalQueue` via `Process::push_signal`.
 //! - Incoming dist message routing: SEND / REG_SEND -> the target process's
@@ -21,9 +22,10 @@
 //!   `DOP_MONITOR_P_EXIT` to remote peers that linked to or monitored the
 //!   dying process (`DreamNode::exit_local_process`).
 //!
-//! # v0.3 scope
+//! # Core routing scope
 //!
-//! - Single connection per peer (multi-peer pool is a v0.5 concern).
+//! - Unified multi-peer pool (inbound-accepted + outbound-dialed peers in one
+//!   pool keyed by node name).
 //! - REG_SEND routing enabled (resolved against `ProcessTable`'s name table).
 //!
 //! # v0.5 C2: visible-node mode (EPMD registration + inbound acceptor)
@@ -49,23 +51,31 @@
 //! (L8) stays a pure wire crate with no loop. The `poll_all` per-peer
 //! close-detection is the C4 nodedown seam.
 //!
+//! # v0.5 C4: node-down signal fan-out (peer disconnect)
+//!
+//! On peer disconnect, `poll_all` runs `nodedown_fanout` before dropping the
+//! pool entry: `Signal::Exit { reason: noconnection }` to every local process
+//! linked across the dead peer, `Signal::Down { reason: noconnection }` to every
+//! local process monitoring a remote pid on it (the `local_monitors` table), and
+//! `{nodedown, Node}` to `monitor_nodes` subscribers. The symmetric twin of the
+//! `exit_local_process` reverse-exit hook.
+//!
 //! # Deferred
 //!
-//! - **Node-down signal fan-out (C4)**: Engineering reason: when a peer
-//!   disconnects, DREAM must deliver exit/DOWN signals to local processes
-//!   linked to or monitoring remote processes on that peer. C3 structures the
-//!   pool so `poll_all`'s per-peer close detection is the hook point; the
-//!   fan-out itself is C4.
 //! - **Cross-node monitor `{alias, demonitor}` semantics**: Engineering reason:
-//!   the alias table ships with F1's deferred `monitor/3 alias` work; they
-//!   land together at v0.4.
+//!   needs the alias table from the deferred `monitor/3 alias` work. v0.6-IN.
 //!
 //! # Differential oracle (ADR 0008)
 //!
 //! Distribution coordination has no separate xtask-generated oracle file.
-//! The OTP distribution protocol is the oracle by construction: conformance
-//! is tested via actual round-trips against a pinned OTP node (the `live_node`
-//! integration test in `tests/`). This matches the policy established in
+//! The OTP distribution protocol is the oracle by construction: conformance is
+//! tested via actual round-trips against a pinned OTP node and live private-EPMD
+//! peers. Beyond the `live_node` coordinator round-trip, the suite covers
+//! EPMD-visible registration (`epmd_visible_node`), the unified multi-peer pool
+//! (`multi_peer_pool`), concurrent drive (`concurrent_drive`), nodedown fan-out
+//! (`nodedown_fanout`), wire-identity resolution (`local_pid_wire_identity`),
+//! and pg host wiring + cross-node convergence (`pg_host_wiring`,
+//! `pg_cross_node_convergence`). This matches the policy established in
 //! `dreamvm-distribution`.
 //!
 //! # OTP citations
