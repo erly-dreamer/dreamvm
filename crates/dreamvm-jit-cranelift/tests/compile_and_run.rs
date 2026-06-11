@@ -276,7 +276,9 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
     let func_atom = atom_table.intern("y_eq_test").expect("intern");
     let module_atom = atom_table.intern("test_module").expect("intern");
 
-    // Build: Label(1) FuncInfo IsEqExact{a=Y(0),b=Lit(42)} Return
+    // Build: Label(1) FuncInfo Label(2) IsEqExact{a=Y(0),b=Lit(42)} Return
+    // Per the DREAM IR contract the entry label is the one AFTER FuncInfo
+    // (Label(2)), so the function slice starts at the IsEqExact.
     // The IsEqExact has a Y-register operand -- must deopt.
     let instrs = vec![
         Instruction::Label { n: 1 },
@@ -303,7 +305,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
-            entry: Label(1),
+            entry: Label(2),
         }],
         instrs,
         label_offsets,
@@ -355,7 +357,7 @@ fn is_integer_with_y_reg_src_deopts() {
         vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
-            entry: Label(1),
+            entry: Label(2),
         }],
         instrs,
         label_offsets,
@@ -408,7 +410,7 @@ fn swap_with_y_reg_operand_deopts() {
         vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
-            entry: Label(1),
+            entry: Label(2),
         }],
         instrs,
         label_offsets,
@@ -460,7 +462,7 @@ fn is_atom_with_y_reg_src_deopts() {
         vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
-            entry: Label(1),
+            entry: Label(2),
         }],
         instrs,
         label_offsets,
@@ -513,7 +515,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             vec![FunctionIr {
                 name: func_atom.clone(),
                 arity: 1,
-                entry: Label(1),
+                entry: Label(2),
             }],
             instrs,
             label_offsets,
@@ -554,7 +556,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             vec![FunctionIr {
                 name: func_atom.clone(),
                 arity: 1,
-                entry: Label(3),
+                entry: Label(4),
             }],
             instrs,
             label_offsets,
@@ -611,7 +613,7 @@ fn y_reg_deopt_routes_to_interpreter_only() {
         vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
-            entry: Label(1),
+            entry: Label(2),
         }],
         instrs,
         label_offsets,
@@ -952,4 +954,105 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         "JIT: Int(1) must not match Float(1.0) in select_val (=:= semantics); \
          result 42 would indicate numeric coercion bug"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Function-slice boundary: a non-final function must not absorb its sibling
+//
+// `function_instruction_range` starts the slice at the function's entry label,
+// which in DREAM IR is the label immediately AFTER the function's own
+// `FuncInfo`. The first `FuncInfo` the forward scan then sees is the NEXT
+// function's prologue, so the slice must be cut there (backing up past the
+// next function's preceding info-label). If the range finder instead waits for
+// a SECOND `FuncInfo`, the slice swallows the entire next function -- and the
+// unsupported-opcode pre-scan then misclassifies a JIT-safe leaf function as
+// interpreter-only based on an opcode that belongs to a different function.
+//
+// This constructs a two-function module: `early/0` is a JIT-safe leaf (just a
+// Return), and `late/0` contains a `CallExtOnly` (unsupported at Tier 1). The
+// slice for `early/0` must stop before `late/0`, so compiling `early/0` must
+// succeed. With the boundary bug it absorbs `late/0`'s `CallExtOnly` and fails
+// with UnsupportedOpcode.
+// ---------------------------------------------------------------------------
+
+/// A JIT-safe leaf function followed by a sibling with an unsupported opcode
+/// must compile successfully: its instruction slice must not absorb the
+/// sibling. Mirrors the real BEAM layout `info-label, func_info, entry-label,
+/// body, ...` for each function.
+#[test]
+fn leaf_function_does_not_absorb_following_function() {
+    use dreamvm_ir::ExtFunc;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("boundary_test").expect("intern module");
+    let early_atom = atom_table.intern("early").expect("intern early");
+    let late_atom = atom_table.intern("late").expect("intern late");
+    let callee_atom = atom_table.intern("callee").expect("intern callee");
+
+    // Real BEAM per-function layout: info-label, FuncInfo, entry-label, body.
+    //   early/0:  Label(1) FuncInfo Label(2) Return
+    //   late/0:   Label(3) FuncInfo Label(4) CallExtOnly Return
+    // early's entry is Label(2); the forward scan from Label(2) first sees
+    // late's FuncInfo (at index 4) and must cut the slice there, backing up
+    // past late's info-label Label(3) at index 3.
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: early_atom.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: late_atom.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::CallExtOnly {
+            arity: 0,
+            dest: ExtFunc {
+                module: module_atom.clone(),
+                function: callee_atom,
+                arity: 0,
+            },
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(3), 4);
+    label_offsets.insert(Label(4), 6);
+
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![
+            FunctionIr {
+                name: early_atom.clone(),
+                arity: 0,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: late_atom,
+                arity: 0,
+                entry: Label(4),
+            },
+        ],
+        instrs,
+        label_offsets,
+    );
+
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+
+    // early/0 is a leaf (Return only). Its slice must not include late/0's
+    // CallExtOnly, so compilation must succeed.
+    let compiled = compiler.compile_function(&module, early_atom, 0).expect(
+        "early/0 is a JIT-safe leaf; its slice must not absorb late/0's unsupported CallExtOnly",
+    );
+    assert_eq!(compiled.arity, 0, "compiled arity must be 0");
 }

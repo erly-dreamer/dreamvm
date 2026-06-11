@@ -276,20 +276,25 @@ impl JitCompiler {
 fn function_instruction_range(module: &DreamModule, func_ir: &FunctionIr) -> (usize, usize) {
     let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap_or(&0);
 
+    // `func_ir.entry` is the label immediately *after* this function's own
+    // `FuncInfo` (DREAM IR contract -- see `dreamvm-ir::lower`). The scan
+    // therefore starts past the current function's prologue, so the FIRST
+    // `FuncInfo` it encounters is the NEXT function's prologue: that is where
+    // this function's slice ends. Waiting for a second `FuncInfo` would swallow
+    // the entire next function and let its opcodes leak into this function's
+    // unsupported-opcode pre-scan (misclassifying a JIT-safe leaf as
+    // interpreter-only based on a sibling's instructions).
     let end_ip = {
         let mut end = module.instructions.len();
-        let mut saw_first = false;
         for ip in entry_ip..module.instructions.len() {
             if let Instruction::FuncInfo { .. } = &module.instructions[ip] {
-                if saw_first {
-                    end = ip;
-                    // Back up past the preceding Label if any.
-                    if ip > 0 && matches!(&module.instructions[ip - 1], Instruction::Label { .. }) {
-                        end = ip - 1;
-                    }
-                    break;
+                end = ip;
+                // Back up past the next function's preceding info-label, if any,
+                // so it is not pulled into this function's slice.
+                if ip > 0 && matches!(&module.instructions[ip - 1], Instruction::Label { .. }) {
+                    end = ip - 1;
                 }
-                saw_first = true;
+                break;
             }
         }
         end
