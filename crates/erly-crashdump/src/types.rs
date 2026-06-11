@@ -126,6 +126,13 @@ pub enum WarningTag {
     LoadedModule,
     /// `=memory` -- a value column failed `u64` parsing.
     Memory,
+    /// `=scheduler:<N>` / `=dirty_cpu_run_queue` / `=dirty_io_run_queue`
+    /// -- a run-queue length value failed `u32` parsing.
+    Scheduler,
+    /// `=timer:<Pid>` -- the `Time left` value failed `u64` parsing.
+    Timer,
+    /// `=ets:<Pid>` -- an `Objects` or `Words` value failed `u64` parsing.
+    Ets,
     /// `=proc:<Pid>` -- the section id was not a valid pid string.
     Process,
     /// `=port:<Id>` -- the section id was not a valid port string.
@@ -160,6 +167,9 @@ impl WarningTag {
             WarningTag::Atoms => "atoms",
             WarningTag::LoadedModule => "mod",
             WarningTag::Memory => "memory",
+            WarningTag::Scheduler => "scheduler",
+            WarningTag::Timer => "timer",
+            WarningTag::Ets => "ets",
             WarningTag::Process => "proc",
             WarningTag::Port => "port",
             WarningTag::Node => "node",
@@ -214,9 +224,13 @@ impl<'a> CrashDump<'a> {
     /// Decode one process heap by section id, on demand.
     ///
     /// `pid_str` is the literal id of the `=proc_heap:<id>` section
-    /// (e.g. `"<0.42.0>"`). Returns `None` if no such section exists
-    /// or the body is unparsable. Unparseable individual lines are recorded
-    /// as [`ParseWarning`]s in the second element of the returned tuple.
+    /// (e.g. `"<0.42.0>"`). Returns `None` if no such section exists or
+    /// the id is not a valid pid. Unparseable individual lines are
+    /// recorded as [`ParseWarning`]s in the second element of the
+    /// returned tuple. When the section is present but its body is not
+    /// valid UTF-8, returns an empty heap plus a [`WarningTag::ProcHeap`]
+    /// warning rather than a silent `None`, so consumers can tell a
+    /// present-but-skipped section from an absent one.
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)> {
         let section = self
             .sections
@@ -225,7 +239,15 @@ impl<'a> CrashDump<'a> {
             .find(|s| s.tag == "proc_heap" && s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
-        let body_str = std::str::from_utf8(body).ok()?;
+        let Ok(body_str) = std::str::from_utf8(body) else {
+            return Some((
+                ProcessHeap {
+                    pid,
+                    entries: Vec::new(),
+                },
+                vec![invalid_utf8_warning(WarningTag::ProcHeap, pid_str)],
+            ));
+        };
         Some(decode_proc_heap(pid, body_str))
     }
 
@@ -263,7 +285,10 @@ impl<'a> CrashDump<'a> {
 
     /// Decode one process mailbox by section id, on demand.
     ///
-    /// Returns the decoded mailbox and any parse warnings for unparseable lines.
+    /// Returns the decoded mailbox and any parse warnings for unparseable
+    /// lines. When the section is present but its body is not valid UTF-8,
+    /// returns an empty mailbox plus a [`WarningTag::ProcMessages`] warning
+    /// rather than a silent `None`.
     pub fn parse_proc_messages(
         &self,
         pid_str: &str,
@@ -275,7 +300,15 @@ impl<'a> CrashDump<'a> {
             .find(|s| s.tag == "proc_messages" && s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
-        let body_str = std::str::from_utf8(body).ok()?;
+        let Ok(body_str) = std::str::from_utf8(body) else {
+            return Some((
+                ProcessMessages {
+                    pid,
+                    messages: Vec::new(),
+                },
+                vec![invalid_utf8_warning(WarningTag::ProcMessages, pid_str)],
+            ));
+        };
         Some(decode_proc_messages(pid, body_str))
     }
 
@@ -310,7 +343,10 @@ impl<'a> CrashDump<'a> {
 
     /// Decode one process dictionary by section id, on demand.
     ///
-    /// Returns the decoded dictionary and any parse warnings for unparseable lines.
+    /// Returns the decoded dictionary and any parse warnings for
+    /// unparseable lines. When the section is present but its body is not
+    /// valid UTF-8, returns an empty dictionary plus a
+    /// [`WarningTag::ProcDictionary`] warning rather than a silent `None`.
     pub fn parse_proc_dictionary(
         &self,
         pid_str: &str,
@@ -322,7 +358,15 @@ impl<'a> CrashDump<'a> {
             .find(|s| s.tag == "proc_dictionary" && s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
-        let body_str = std::str::from_utf8(body).ok()?;
+        let Ok(body_str) = std::str::from_utf8(body) else {
+            return Some((
+                ProcessDictionary {
+                    pid,
+                    entries: Vec::new(),
+                },
+                vec![invalid_utf8_warning(WarningTag::ProcDictionary, pid_str)],
+            ));
+        };
         Some(decode_proc_dictionary(pid, body_str))
     }
 
@@ -396,7 +440,16 @@ impl<'a> CrashDump<'a> {
 
     /// Decode one refc binary by section address (hex string), on
     /// demand.
-    pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData> {
+    ///
+    /// Returns `None` only when no `=binary:<addr_str>` section exists or
+    /// `addr_str` is not a hex address. When the section is present, returns
+    /// `Some((data, warnings))`: `data` is `Some` for a well-formed body and
+    /// `None` when the body could not be decoded (invalid UTF-8, malformed
+    /// size header, base64 failure). The `warnings` vec carries a
+    /// [`WarningTag::Binary`] entry whenever `data` is `None`, so a
+    /// present-but-skipped section is observable rather than collapsing into
+    /// the same `None` as an absent one.
+    pub fn parse_binary(&self, addr_str: &str) -> Option<(Option<BinaryData>, Vec<ParseWarning>)> {
         let section = self
             .sections
             .sections
@@ -404,8 +457,13 @@ impl<'a> CrashDump<'a> {
             .find(|s| s.tag == "binary" && s.id == Some(addr_str))?;
         let address = u64::from_str_radix(addr_str.trim(), 16).ok()?;
         let body = self.sections.body_at(section);
-        let body_str = std::str::from_utf8(body).ok()?;
-        crate::parse::binary::decode_binary_body(body_str, address)
+        let Ok(body_str) = std::str::from_utf8(body) else {
+            return Some((None, vec![binary_decode_warning(address)]));
+        };
+        match crate::parse::binary::decode_binary_body(body_str, address) {
+            Some(data) => Some((Some(data), Vec::new())),
+            None => Some((None, vec![binary_decode_warning(address)])),
+        }
     }
 
     /// Stream every `=binary:HexAddr` section.
@@ -434,11 +492,7 @@ impl<'a> CrashDump<'a> {
             };
             let result = crate::parse::binary::decode_binary_body(body_str, address);
             let warnings = if result.is_none() {
-                vec![ParseWarning {
-                    tag: WarningTag::Binary,
-                    line: 0,
-                    detail: format!("failed to decode binary section at address {:x}", address),
-                }]
+                vec![binary_decode_warning(address)]
             } else {
                 Vec::new()
             };
@@ -497,12 +551,15 @@ impl<'a> CrashDump<'a> {
         }
         if self.binaries.is_empty() {
             let mut bins = Vec::new();
-            self.iter_binaries(|b, _| {
+            let mut bin_warnings = Vec::new();
+            self.iter_binaries(|b, w| {
                 if let Some(data) = b {
                     bins.push(data);
                 }
+                bin_warnings.extend(w);
             });
             self.binaries = bins;
+            self.parse_warnings.extend(bin_warnings);
         }
     }
 
@@ -555,6 +612,27 @@ impl<'a> CrashDump<'a> {
                 )
             })
             .filter(move |s| hints.may_contain(s, h))
+    }
+}
+
+/// Build the warning recorded when a term section's body is present but
+/// not valid UTF-8. Reported with `line: 0` because the failure is a
+/// property of the whole section body, not a single line.
+fn invalid_utf8_warning(tag: WarningTag, id: &str) -> ParseWarning {
+    ParseWarning {
+        tag,
+        line: 0,
+        detail: format!("section {id:?} body is not valid UTF-8; section skipped"),
+    }
+}
+
+/// Build the warning recorded when a `=binary` section body cannot be
+/// decoded (invalid UTF-8, malformed size header, base64 failure).
+fn binary_decode_warning(address: u64) -> ParseWarning {
+    ParseWarning {
+        tag: WarningTag::Binary,
+        line: 0,
+        detail: format!("failed to decode binary section at address {address:x}"),
     }
 }
 

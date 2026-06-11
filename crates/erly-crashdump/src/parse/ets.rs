@@ -4,19 +4,20 @@ use std::str::FromStr;
 
 use erly_symbols::Atom;
 
+use super::parse_num_or_warn;
 use super::pid_port::parse_pid;
-use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning};
+use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning, WarningTag};
 
 /// Build an `EtsTableSummary` from the section list.
 ///
-/// Per-field malformed values inside an `=ets:Pid` body fall back to
-/// defaults. The `warnings` slot is kept on the signature so per-line
-/// degradations gain a home as the body grows.
+/// Per-field malformed values inside an `=ets:Pid` body fall back to a
+/// documented sentinel (0) and record a [`ParseWarning`] so the
+/// degradation is observable via [`crate::CrashDump::parse_warnings`].
 pub fn parse_ets_tables<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
-    _warnings: &mut Vec<ParseWarning>,
+    warnings: &mut Vec<ParseWarning>,
 ) -> EtsTableSummary<'a> {
     let mut tables: Vec<EtsTableEntry<'a>> = Vec::new();
 
@@ -26,7 +27,7 @@ pub fn parse_ets_tables<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        tables.push(parse_ets_body(owner_pid, body, local_node));
+        tables.push(parse_ets_body(owner_pid, body, local_node, warnings));
     }
 
     EtsTableSummary { tables }
@@ -36,6 +37,7 @@ fn parse_ets_body<'a>(
     owner: Option<erly_symbols::Pid>,
     body: &'a str,
     _local_node: &Atom,
+    warnings: &mut Vec<ParseWarning>,
 ) -> EtsTableEntry<'a> {
     let mut registered_name: Option<Atom> = None;
     let mut table_type: &'a str = "";
@@ -56,12 +58,15 @@ fn parse_ets_body<'a>(
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
+    let mut lineno: u32 = 0;
     while !remaining.is_empty() {
         let (line, rest) = match remaining.find('\n') {
             Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
             None => (remaining, ""),
         };
         remaining = rest;
+        let line_idx = lineno;
+        lineno += 1;
 
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') {
@@ -76,9 +81,12 @@ fn parse_ets_body<'a>(
         match key {
             "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
             "Type" => table_type = val.trim_end(),
-            "Objects" => size = val.trim_end().parse().unwrap_or(0),
+            "Objects" => {
+                size = parse_num_or_warn(val.trim_end(), WarningTag::Ets, line_idx, key, warnings);
+            }
             "Words" => {
-                let words: u64 = val.trim_end().parse().unwrap_or(0);
+                let words: u64 =
+                    parse_num_or_warn(val.trim_end(), WarningTag::Ets, line_idx, key, warnings);
                 // Multiply by the BEAM word size (8 bytes on all supported
                 // platforms). Overflow is physically impossible for any real
                 // table (u64::MAX / 8 = ~2 EB), so saturate rather than wrap

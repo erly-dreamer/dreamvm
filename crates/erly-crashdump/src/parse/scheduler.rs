@@ -4,23 +4,29 @@
 
 use erly_symbols::Atom;
 
+use super::parse_num_or_warn;
 use super::pid_port::parse_pid;
 use crate::index::SectionRef;
-use crate::types::{DirtyRunQueue, DirtySchedulerInfo, DirtySchedulerType, SchedulerInfo};
+use crate::types::{
+    DirtyRunQueue, DirtySchedulerInfo, DirtySchedulerType, ParseWarning, SchedulerInfo, WarningTag,
+};
 
 /// Parse all `=scheduler:N` sections in source order.
 ///
 /// Sections that lack a numeric id, or whose body is malformed, are
 /// skipped silently -- the typed projections degrade gracefully on
-/// individual section issues per the resilience axis.
+/// individual section issues per the resilience axis. A run-queue
+/// length value that does not parse records a [`ParseWarning`] and
+/// falls back to 0.
 pub fn parse_schedulers(
     sections: &[SectionRef<'_>],
     source: &[u8],
     local_node: &Atom,
+    warnings: &mut Vec<ParseWarning>,
 ) -> Vec<SchedulerInfo> {
     let mut result = Vec::new();
     for section in sections.iter().filter(|s| s.tag == "scheduler") {
-        if let Some(info) = parse_scheduler_section(section, source, local_node) {
+        if let Some(info) = parse_scheduler_section(section, source, local_node, warnings) {
             result.push(info);
         }
     }
@@ -31,6 +37,7 @@ fn parse_scheduler_section(
     section: &SectionRef<'_>,
     source: &[u8],
     local_node: &Atom,
+    warnings: &mut Vec<ParseWarning>,
 ) -> Option<SchedulerInfo> {
     let id_str = section.id?;
     let scheduler_id: u32 = id_str.trim().parse().ok()?;
@@ -51,7 +58,8 @@ fn parse_scheduler_section(
     let mut current_process_state: Option<String> = None;
     let mut current_process_program_counter: Option<String> = None;
 
-    for line in body.lines() {
+    for (line_idx, line) in body.lines().enumerate() {
+        let line_idx = line_idx as u32;
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') {
             break;
@@ -66,11 +74,26 @@ fn parse_scheduler_section(
             "Scheduler Sleep Info Flags" => sleep_info_flags = val.to_string(),
             "Scheduler Sleep Info Aux Work" => sleep_info_aux_work = val.to_string(),
             "Current Port" => current_port = nonempty_owned(val),
-            "Run Queue Max Length" => run_queue_max_length = val.parse().unwrap_or(0),
-            "Run Queue High Length" => run_queue_high_length = val.parse().unwrap_or(0),
-            "Run Queue Normal Length" => run_queue_normal_length = val.parse().unwrap_or(0),
-            "Run Queue Low Length" => run_queue_low_length = val.parse().unwrap_or(0),
-            "Run Queue Port Length" => run_queue_port_length = val.parse().unwrap_or(0),
+            "Run Queue Max Length" => {
+                run_queue_max_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue High Length" => {
+                run_queue_high_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Normal Length" => {
+                run_queue_normal_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Low Length" => {
+                run_queue_low_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Port Length" => {
+                run_queue_port_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
             "Run Queue Flags" => run_queue_flags = val.to_string(),
             "Current Process" => {
                 current_process = if val.is_empty() {
@@ -181,6 +204,7 @@ fn parse_dirty_scheduler_section(
 pub fn parse_dirty_run_queues(
     sections: &[SectionRef<'_>],
     source: &[u8],
+    warnings: &mut Vec<ParseWarning>,
 ) -> (Option<DirtyRunQueue>, Option<DirtyRunQueue>) {
     let mut dirty_cpu: Option<DirtyRunQueue> = None;
     let mut dirty_io: Option<DirtyRunQueue> = None;
@@ -195,7 +219,7 @@ pub fn parse_dirty_run_queues(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        let rq = parse_run_queue_body(body, queue_type);
+        let rq = parse_run_queue_body(body, queue_type, warnings);
         match queue_type {
             DirtySchedulerType::DirtyCpu => dirty_cpu = Some(rq),
             DirtySchedulerType::DirtyIo => dirty_io = Some(rq),
@@ -205,7 +229,11 @@ pub fn parse_dirty_run_queues(
     (dirty_cpu, dirty_io)
 }
 
-fn parse_run_queue_body(body: &str, queue_type: DirtySchedulerType) -> DirtyRunQueue {
+fn parse_run_queue_body(
+    body: &str,
+    queue_type: DirtySchedulerType,
+    warnings: &mut Vec<ParseWarning>,
+) -> DirtyRunQueue {
     let mut run_queue_max_length: u32 = 0;
     let mut run_queue_high_length: u32 = 0;
     let mut run_queue_normal_length: u32 = 0;
@@ -213,7 +241,8 @@ fn parse_run_queue_body(body: &str, queue_type: DirtySchedulerType) -> DirtyRunQ
     let mut run_queue_port_length: u32 = 0;
     let mut run_queue_flags = String::new();
 
-    for line in body.lines() {
+    for (line_idx, line) in body.lines().enumerate() {
+        let line_idx = line_idx as u32;
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
@@ -225,11 +254,26 @@ fn parse_run_queue_body(body: &str, queue_type: DirtySchedulerType) -> DirtyRunQ
         let val = line[colon_pos + 2..].trim_end();
 
         match key {
-            "Run Queue Max Length" => run_queue_max_length = val.parse().unwrap_or(0),
-            "Run Queue High Length" => run_queue_high_length = val.parse().unwrap_or(0),
-            "Run Queue Normal Length" => run_queue_normal_length = val.parse().unwrap_or(0),
-            "Run Queue Low Length" => run_queue_low_length = val.parse().unwrap_or(0),
-            "Run Queue Port Length" => run_queue_port_length = val.parse().unwrap_or(0),
+            "Run Queue Max Length" => {
+                run_queue_max_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue High Length" => {
+                run_queue_high_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Normal Length" => {
+                run_queue_normal_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Low Length" => {
+                run_queue_low_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
+            "Run Queue Port Length" => {
+                run_queue_port_length =
+                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+            }
             "Run Queue Flags" => run_queue_flags = val.to_string(),
             _ => {}
         }
@@ -283,7 +327,9 @@ mod tests {
             body_offset: 0,
             body_len: body.len(),
         };
-        let info = parse_scheduler_section(&section, body.as_bytes(), &local_node()).unwrap();
+        let mut warnings = Vec::new();
+        let info = parse_scheduler_section(&section, body.as_bytes(), &local_node(), &mut warnings)
+            .unwrap();
         assert_eq!(info.scheduler_id, 1);
         assert_eq!(info.run_queue_normal_length, 1);
         let pid = info.current_process.expect("current_process should parse");
@@ -300,8 +346,25 @@ mod tests {
                     Run Queue Low Length: 0\n\
                     Run Queue Port Length: 0\n\
                     Run Queue Flags: OUT_OF_WORK | HALFTIME_OUT_OF_WORK\n";
-        let rq = parse_run_queue_body(body, DirtySchedulerType::DirtyCpu);
+        let mut warnings = Vec::new();
+        let rq = parse_run_queue_body(body, DirtySchedulerType::DirtyCpu, &mut warnings);
         assert_eq!(rq.queue_type, DirtySchedulerType::DirtyCpu);
         assert_eq!(rq.run_queue_flags, "OUT_OF_WORK | HALFTIME_OUT_OF_WORK");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn corrupt_run_queue_length_records_warning() {
+        // A truncated/garbled numeric value on a run-queue length line
+        // must surface as a ParseWarning (not silently become 0).
+        let body = "Run Queue Max Length: 0\n\
+                    Run Queue Normal Length: 12x\n\
+                    Run Queue Flags: OUT_OF_WORK\n";
+        let mut warnings = Vec::new();
+        let rq = parse_run_queue_body(body, DirtySchedulerType::DirtyCpu, &mut warnings);
+        // Documented sentinel: the unparseable value falls back to 0.
+        assert_eq!(rq.run_queue_normal_length, 0);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].tag, WarningTag::Scheduler);
     }
 }

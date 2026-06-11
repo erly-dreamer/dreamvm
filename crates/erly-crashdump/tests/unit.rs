@@ -54,6 +54,25 @@ fn empty_input_returns_missing_header() {
 // ===========================================================================
 
 #[test]
+fn missing_created_returns_error() {
+    // The header body's first non-empty line is the creation timestamp.
+    // An empty first line on a complete (non-truncated) dump yields
+    // `MissingHeaderField { field: "created" }` rather than the
+    // truncation variant.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 \n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::MissingHeaderField { field: "created" }) => {}
+        other => panic!("expected MissingHeaderField{{created}}, got: {:?}", other),
+    }
+}
+
+#[test]
 fn missing_slogan_returns_error() {
     let dump = b"=erl_crash_dump:0.5\n\
                  Mon Jan  1 00:00:00 2025\n\

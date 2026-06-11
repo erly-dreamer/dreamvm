@@ -181,14 +181,28 @@ proptest! {
     /// bloom-filter design; a regression in the hash function or scan
     /// logic would surface here as a missing hit.
     ///
-    /// We construct a dump that injects a known atom name into a
-    /// `=proc_dictionary` body using the crash-dump's text format
-    /// (`A<hex_len>:<name>`), parse it, and assert the section is
-    /// returned by `sections_containing_atom`.
+    /// We construct a dump that injects a known atom name into each of the
+    /// five term section tags (`proc_heap`, `proc_messages`,
+    /// `proc_dictionary`, `persistent_terms`, `literals` per
+    /// `index::TERM_SECTION_TAGS`) using the crash-dump's text format
+    /// (`A<hex_len>:<name>`), parse it, and assert every such section is
+    /// returned by `sections_containing_atom`. Exercising all five tags
+    /// (not just `proc_dictionary`) catches a `scan_section` regression on
+    /// any one of them.
     #[test]
     fn atom_hints_no_false_negatives(
-        atom_name in "[a-zA-Z][a-zA-Z0-9_]{0,30}"
+        atom_name in "[a-zA-Z][a-zA-Z0-9_]{0,30}",
+        tag_idx in 0usize..5,
     ) {
+        // proc_heap / proc_messages / proc_dictionary carry a `<pid>` id;
+        // persistent_terms / literals are bare section headers.
+        let (tag, header) = match tag_idx {
+            0 => ("proc_heap", "=proc_heap:<0.42.0>".to_string()),
+            1 => ("proc_messages", "=proc_messages:<0.42.0>".to_string()),
+            2 => ("proc_dictionary", "=proc_dictionary:<0.42.0>".to_string()),
+            3 => ("persistent_terms", "=persistent_terms".to_string()),
+            _ => ("literals", "=literals".to_string()),
+        };
         let dump = format!(
             "=erl_crash_dump:0.5\n\
              Mon Jan  1 00:00:00 2025\n\
@@ -201,22 +215,24 @@ proptest! {
              total: 100\n\
              =atoms\n\
              nonode@nohost\n\
-             =proc_dictionary:<0.42.0>\n\
+             {header}\n\
              A{len:X}:{name}\n\
              =end\n",
+            header = header,
             len = atom_name.len(),
             name = atom_name,
         );
         let bytes = dump.as_bytes();
         let cd = from_bytes(bytes).expect("constructed dump should parse");
         let candidates: Vec<_> = cd.sections_containing_atom(&atom_name).collect();
-        // The proc_dictionary section's body contains the atom token; the
-        // bloom filter must include it.
+        // The injected section's body contains the atom token; the bloom
+        // filter must include it.
         prop_assert!(
-            candidates.iter().any(|s| s.tag == "proc_dictionary"),
-            "sections_containing_atom({:?}) missed the proc_dictionary that \
+            candidates.iter().any(|s| s.tag == tag),
+            "sections_containing_atom({:?}) missed the {} section that \
              contains it -- false negative regression",
             atom_name,
+            tag,
         );
     }
 }

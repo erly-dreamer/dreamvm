@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use erly_symbols::{Atom, MonitorTarget};
 
+use super::parse_num_or_warn;
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
 use crate::types::{ParseWarning, ProcessEntry, ProcessState, ProcessSummary, WarningTag};
 
@@ -40,7 +41,7 @@ pub fn parse_processes<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        processes.push(parse_proc_body(pid, body, local_node));
+        processes.push(parse_proc_body(pid, body, local_node, warnings));
     }
 
     ProcessSummary { processes }
@@ -50,6 +51,7 @@ fn parse_proc_body<'a>(
     pid: erly_symbols::Pid,
     body: &'a str,
     local_node: &Atom,
+    warnings: &mut Vec<ParseWarning>,
 ) -> ProcessEntry<'a> {
     let mut registered_name: Option<Atom> = None;
     let mut state = ProcessState::Other(String::new());
@@ -71,12 +73,15 @@ fn parse_proc_body<'a>(
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
+    let mut lineno: u32 = 0;
     while !remaining.is_empty() {
         let (line, rest) = match remaining.find('\n') {
             Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
             None => (remaining, ""),
         };
         remaining = rest;
+        let line_idx = lineno;
+        lineno += 1;
 
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') {
@@ -93,11 +98,33 @@ fn parse_proc_body<'a>(
             "State" => state = parse_process_state(val.trim_end()),
             "Spawned as" => spawned_as = parse_mfa(val.trim_end()),
             "Message queue length" => {
-                message_queue_length = val.trim_end().parse().unwrap_or(0);
+                message_queue_length = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Process,
+                    line_idx,
+                    "Message queue length",
+                    warnings,
+                );
             }
-            "Stack+heap" => heap_total_words = val.trim_end().parse().unwrap_or(0),
+            "Stack+heap" => {
+                heap_total_words = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Process,
+                    line_idx,
+                    "Stack+heap",
+                    warnings,
+                );
+            }
             "OldHeap" => old_heap_words = val.trim_end().parse().ok(),
-            "Reductions" => reductions = val.trim_end().parse().unwrap_or(0),
+            "Reductions" => {
+                reductions = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Process,
+                    line_idx,
+                    "Reductions",
+                    warnings,
+                );
+            }
             "Link list" => {
                 let (l, m) = parse_link_list(val.trim_end(), local_node);
                 links = l;

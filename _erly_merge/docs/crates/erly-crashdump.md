@@ -151,8 +151,8 @@ impl<'a> CrashDump<'a> {
     pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary, Vec<ParseWarning>)>(&self, f: F);
     pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry>;
     pub fn parse_literals(&self) -> Option<LiteralArea>;
-    pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData>;
-    pub fn iter_binaries<F: FnMut(BinaryData)>(&self, f: F);
+    pub fn parse_binary(&self, addr_str: &str) -> Option<(Option<BinaryData>, Vec<ParseWarning>)>;
+    pub fn iter_binaries<F: FnMut(Option<BinaryData>, Vec<ParseWarning>)>(&self, f: F);
     pub fn load_all_terms(&mut self);
 
     /// O(1) tag lookup using the secondary index built during

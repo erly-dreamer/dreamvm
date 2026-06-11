@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use erly_symbols::Atom;
 
+use super::parse_num_or_warn;
 use crate::index::SectionRef;
 use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning, WarningTag};
 
@@ -22,12 +23,18 @@ pub fn parse_loaded_modules(
     if let Some(section) = sections.iter().find(|s| s.tag == "loaded_modules") {
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
-        for line in body.lines() {
+        for (line_idx, line) in body.lines().enumerate() {
             if line.starts_with('=') || line.is_empty() {
                 break;
             }
             if let Some(val) = line.strip_prefix("Current code: ") {
-                total_bytes = val.trim_end().parse().unwrap_or(0);
+                total_bytes = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::LoadedModule,
+                    line_idx as u32,
+                    "Current code",
+                    warnings,
+                );
             }
         }
     }
@@ -56,14 +63,26 @@ pub fn parse_loaded_modules(
         let mut current_code_size: u64 = 0;
         let mut old_code_size: Option<u64> = None;
 
-        for line in body.lines() {
+        for (line_idx, line) in body.lines().enumerate() {
             if line.starts_with('=') || line.is_empty() {
                 break;
             }
             if let Some(val) = line.strip_prefix("Current size: ") {
-                current_code_size = val.trim_end().parse().unwrap_or(0);
+                current_code_size = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::LoadedModule,
+                    line_idx as u32,
+                    "Current size",
+                    warnings,
+                );
             } else if let Some(val) = line.strip_prefix("Old size: ") {
-                let v: u64 = val.trim_end().parse().unwrap_or(0);
+                let v: u64 = parse_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::LoadedModule,
+                    line_idx as u32,
+                    "Old size",
+                    warnings,
+                );
                 old_code_size = Some(v);
             }
         }

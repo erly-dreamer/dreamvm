@@ -183,14 +183,26 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         &mut parse_warnings,
     );
 
-    let schedulers =
-        parse::scheduler::parse_schedulers(&section_index.sections, bytes, &local_node_atom);
+    let schedulers = parse::scheduler::parse_schedulers(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+        &mut parse_warnings,
+    );
     let dirty_schedulers =
         parse::scheduler::parse_dirty_schedulers(&section_index.sections, bytes, &local_node_atom);
-    let (dirty_cpu_run_queue, dirty_io_run_queue) =
-        parse::scheduler::parse_dirty_run_queues(&section_index.sections, bytes);
+    let (dirty_cpu_run_queue, dirty_io_run_queue) = parse::scheduler::parse_dirty_run_queues(
+        &section_index.sections,
+        bytes,
+        &mut parse_warnings,
+    );
     let allocators = parse::allocator::parse_allocators(&section_index.sections, bytes);
-    let timers = parse::timer::parse_timers(&section_index.sections, bytes, &local_node_atom);
+    let timers = parse::timer::parse_timers(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+        &mut parse_warnings,
+    );
     let stacks =
         parse::proc_stack::parse_proc_stacks(&section_index.sections, bytes, &local_node_atom);
     let funs = parse::fun::parse_funs(&section_index.sections, bytes);
