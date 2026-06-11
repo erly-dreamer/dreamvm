@@ -308,9 +308,25 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         // Step 3: stop -- always attempted.
         let stop_result = self.0.run_rpc(encode_trace_stop_call()).await;
 
-        if let Err(e) = sleep_result {
+        let sleep_reply = match sleep_result {
+            Err(e) => {
+                let _ = stop_result;
+                return Err(e);
+            }
+            Ok(reply) => reply,
+        };
+        // A successful round-trip can still carry a `{badrpc, Reason}`
+        // envelope: rpc:call/4 wraps a remote crash (node going down
+        // mid-window, system_limit) this way. Without this check an
+        // `Ok({badrpc, _})` sleep failure would be treated as a valid
+        // measurement window. stop has already been attempted above, so
+        // tracing is cleared; surface the badrpc rather than proceeding.
+        if let Some(reason) = is_badrpc(&sleep_reply) {
             let _ = stop_result;
-            return Err(e);
+            return Err(FprofTokioClientError::BadRpc {
+                call: "timer:sleep/1",
+                reason: Box::new(reason.clone()),
+            });
         }
         match stop_result {
             Err(e) => return Err(e),

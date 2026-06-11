@@ -235,6 +235,32 @@ async fn sample_happy_flow() {
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
 }
 
+/// During `sample`, an `Ok({badrpc, nodedown})` reply to the
+/// `timer:sleep/1` leg means the remote sleep never ran -- the
+/// measurement window is invalid. It must surface as `BadRpc`,
+/// not be treated as a successful window. trace_start succeeds,
+/// the sleep reply is `{badrpc, nodedown}`.
+#[tokio::test]
+async fn sample_sleep_badrpc_surfaces_bad_rpc() {
+    let replies = vec![
+        atom_term("ok"),               // trace_start
+        badrpc(atom_term("nodedown")), // timer:sleep -> badrpc
+        atom_term("ok"),               // trace_stop (best-effort cleanup)
+    ];
+    let live = build_live(replies);
+    let err = live
+        .sample("myapp.trace", &FprofProcs::All, Duration::from_millis(10))
+        .await
+        .unwrap_err();
+    match err {
+        FprofTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "timer:sleep/1");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc from sleep leg, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn sample_zero_duration_is_invalid_window() {
     let live = build_live(vec![]);
