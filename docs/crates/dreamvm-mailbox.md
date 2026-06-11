@@ -84,6 +84,20 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
 - `Mailbox::len`, `Mailbox::is_empty`: queue size queries.
 - `Mailbox::save_ptr`: save-pointer position (diagnostics / tests).
 - `Mailbox::drain`: consume the queue on process teardown.
+- Receive-loop helpers (the interpreter drives these directly from the BEAM
+  `loop_rec` / `remove_message` / `loop_rec_end` / `timeout` opcodes; they
+  expose the same save-pointer state that `try_receive` manages internally,
+  one message at a time):
+  - `Mailbox::peek_current`: load the message at the save pointer without
+    consuming it (`loop_rec`).
+  - `Mailbox::advance_save`: step the save pointer past a non-matching message
+    (`loop_rec_end`).
+  - `Mailbox::consume_current`: remove the peeked message after a successful
+    match and reset the save pointer to the head (`remove_message`).
+  - `Mailbox::reset_save`: reset the save pointer to the head on receive
+    timeout, so skipped pre-timeout messages are reconsidered (`timeout`).
+  - `Mailbox::peek_all`: snapshot the queue in arrival order without disturbing
+    receive state (`process_info(Pid, messages)`).
 - BEAM save-pointer optimisation: shipped at v0.2 (cheap, correct, required
   for BEAM-faithful selective receive across multiple `try_receive` calls).
 
@@ -121,10 +135,6 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   policy depends on the scheduler's credit model. The untyped shape delivers
   unbounded mailboxes; the bound lands with the policy that defines what
   "overloaded" means.
-- **Differential oracle for mailbox ordering.** v0.2 C3 chunk. Engineering
-  reason: the oracle generator requires the term-notation parser extension
-  (C2 chunk) to express atom and tuple message payloads in oracle entries;
-  C2 must land before C3.
 
 ## Definition of done
 
@@ -137,6 +147,8 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   FIFO ordering, selective skip, save-pointer advance, save-pointer rescan,
   multi-receive sequences, preserve-queue-order after partial match. Done
   (15 unit tests + 2 doctests = 17 total).
+- Differential oracle: `tests/oracle.rs` replays `tests/oracles/mailbox_oracle.toml`
+  and asserts the provenance OTP pin (2 integration tests). Done.
 - [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget
@@ -150,8 +162,11 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   a cursor-based or index-tagged structure could reduce this to O(1) amortised
   at v0.3+ if profiling shows it matters (hot mailboxes under selective receive
   with many non-matching prefixes).
-- **Benchmarks**: criterion harness lands at C4; baselines for mailbox scan
-  and remove cost are part of that chunk.
+- **Benchmarks**: shipped. The criterion harness `benches/mailbox.rs` covers
+  the front-match (cheapest scan), back-match (worst-case O(n) scan + remove
+  shift, parameterised by mailbox size), and interleaved selective-receive
+  (repeated scans with a non-matching prefix) workloads that exercise the
+  save-pointer scan and remove-cost concerns above.
 
 ## Test strategy
 
@@ -159,11 +174,15 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
   selective receive skips non-matching terms; save pointer resumes correctly;
   empty-mailbox suspend; consume-all then suspend; multi-receive interleaved
   with pushes; preserve-order of non-matching tail. All in `src/lib.rs`.
-- **Real fixtures**: deferred to C3 (differential oracle). BEAM message
-  ordering and selective receive are verified via the `ring.beam` end-to-end
-  test in C1.
-- **Differential tests against C BEAM**: C3 chunk; requires C2 term-notation
-  parser.
+- **Differential oracle against C BEAM**: shipped. The committed oracle file
+  `tests/oracles/mailbox_oracle.toml` encodes save-pointer-observable
+  behaviour (FIFO order, selective skip, save-pointer reset on consume,
+  rescan-from-head on timeout, two-sender within-pair ordering, multi-guard
+  selection, signal-mailbox interleaving) curated against the `mise.toml`-pinned
+  OTP; `tests/oracle.rs` replays each entry against `Mailbox` and asserts the
+  match. See ADR 0008.
+- **End-to-end coverage**: BEAM message ordering and selective receive are
+  additionally exercised through the `ring.beam` end-to-end test in C1.
 
 ## Runtime stance
 
