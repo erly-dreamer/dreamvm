@@ -48,7 +48,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
@@ -1343,61 +1342,6 @@ fn apply_udp_active_mode_inner(
 }
 
 // ---------------------------------------------------------------------------
-// DNS resolution cache (#if-2)
-// ---------------------------------------------------------------------------
-//
-// `gethostbyname` calls through to the OS `getaddrinfo` on every invocation.
-// For OTP applications that resolve the same host repeatedly (PubSub, peer
-// discovery, health checks) that is unnecessary syscall traffic. A small
-// in-process LRU approximated by a `HashMap<String, (Vec<IpAddr>, Instant)>`
-// with a 30-second TTL avoids the noise without a dedicated dependency.
-//
-// Cache coherence: entries older than `DNS_CACHE_TTL_SECS` are re-resolved.
-// Negative results are NOT cached (transient DNS failures should not
-// permanently blackhole a host for 30s); only successful lookups with at least
-// one returned address are stored.
-//
-// Thread-safety: the table is `Mutex<HashMap>`; accesses are brief (copy
-// out the `Vec<IpAddr>` on hit, replace the entry on miss).
-
-const DNS_CACHE_TTL_SECS: u64 = 30;
-
-struct DnsCacheEntry {
-    addrs: Vec<IpAddr>,
-    inserted_at: Instant,
-}
-
-fn dns_cache() -> &'static StdMutex<HashMap<String, DnsCacheEntry>> {
-    static CACHE: OnceLock<StdMutex<HashMap<String, DnsCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// Look up a hostname in the DNS cache. Returns `Some(Vec<IpAddr>)` on a live
-/// cache hit, `None` on a miss or expired entry.
-fn dns_cache_get(name: &str) -> Option<Vec<IpAddr>> {
-    let guard = dns_cache().lock().expect("dns cache poisoned");
-    let entry = guard.get(name)?;
-    if entry.inserted_at.elapsed().as_secs() < DNS_CACHE_TTL_SECS {
-        Some(entry.addrs.clone())
-    } else {
-        None
-    }
-}
-
-/// Store a resolved address list in the DNS cache. Only called on a successful
-/// lookup with at least one address.
-fn dns_cache_put(name: &str, addrs: Vec<IpAddr>) {
-    let mut guard = dns_cache().lock().expect("dns cache poisoned");
-    guard.insert(
-        name.to_string(),
-        DnsCacheEntry {
-            addrs,
-            inserted_at: Instant::now(),
-        },
-    );
-}
-
-// ---------------------------------------------------------------------------
 // inet:gethostbyname/1,2
 // ---------------------------------------------------------------------------
 
@@ -1440,47 +1384,24 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Ex
         _ => return Err(badarg()),
     };
 
-    // If the name is already an IP literal, skip DNS (and skip the cache --
-    // literal IPs parse immediately with no network round-trip).
+    // If the name is already an IP literal, skip DNS -- literal IPs parse
+    // immediately with no network round-trip.
     if let Ok(ip) = name.parse::<IpAddr>() {
         let hostent = build_hostent(&name, ip);
         return trap_io(async move { ok_tuple(hostent) });
     }
 
-    // Check the DNS cache before issuing a lookup_host call. Cache hits are
-    // still served through trap_io so the BIF return shape is uniform.
-    // The cache key is the raw hostname string (case-sensitive, as-supplied
-    // by the caller); OTP's inet_db does the same -- no lowercasing.
-    if let Some(cached_addrs) = dns_cache_get(&name) {
-        let filtered: Vec<IpAddr> = cached_addrs
-            .into_iter()
-            .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
-            .collect();
-        if !filtered.is_empty() {
-            let hostent = build_hostent_multi(&name, &filtered, want_v6);
-            return trap_io(async move { ok_tuple(hostent) });
-        }
-        // All addresses were the wrong family: fall through to a live lookup
-        // (cache entry might have mixed v4/v6 but caller wants the other family).
-    }
-
+    // Resolve fresh on every call. OTP deliberately does not cache hostnames
+    // in this path (inet.erl:2416-2422: caching breaks plug-and-play / DHCP
+    // scenarios where a NIC is inserted/removed). A positive cache here would
+    // be a BEAM-visible divergence -- a stale answer after the resolver state
+    // changes -- so DREAM matches OTP and does not memoise.
     trap_io(async move {
         // Port 0: lookup_host needs a port but we discard it.
         match tokio::net::lookup_host((name.as_str(), 0)).await {
             Ok(it) => {
-                // Collect all addresses first so we can cache the full set.
-                let all_addrs: Vec<IpAddr> = it.map(|sa| sa.ip()).collect();
-
-                if all_addrs.is_empty() {
-                    return error_tuple(Term::atom(atom_nxdomain()));
-                }
-
-                // Store all addresses (not just the filtered set) so a
-                // subsequent call with the opposite family can also hit the cache.
-                dns_cache_put(&name, all_addrs.clone());
-
-                let addrs: Vec<IpAddr> = all_addrs
-                    .into_iter()
+                let addrs: Vec<IpAddr> = it
+                    .map(|sa| sa.ip())
                     .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
                     .collect();
 
@@ -2102,46 +2023,6 @@ mod tests {
         );
 
         let _ = bif_udp_close_1_inner(socket_term);
-    }
-
-    // -----------------------------------------------------------------------
-    // #if-2: DNS cache hit/miss semantics
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn dns_cache_hit_returns_same_addresses() {
-        // Seed the cache manually with a known address list.
-        let name = "cache-test-host.example";
-        let addrs = vec![
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        ];
-        dns_cache_put(name, addrs.clone());
-
-        let hit = dns_cache_get(name).expect("cache must return the entry we just stored");
-        assert_eq!(hit, addrs, "cache hit must return the stored addresses");
-    }
-
-    #[test]
-    fn dns_cache_miss_for_unknown_host() {
-        assert!(
-            dns_cache_get("definitely-not-in-cache-xyz").is_none(),
-            "unknown host must be a cache miss"
-        );
-    }
-
-    #[test]
-    fn dns_cache_expired_entry_returns_none() {
-        // Insert an entry with a fake `inserted_at` that is already expired.
-        // We can't directly set `inserted_at` to the past via the public API,
-        // but we CAN verify that entries inserted NOW are not expired yet (TTL
-        // is 30s; a test that runs in < 30s will always see a hit for a fresh entry).
-        let name = "cache-ttl-test-fresh.example";
-        dns_cache_put(name, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
-        assert!(
-            dns_cache_get(name).is_some(),
-            "freshly inserted entry must still be live"
-        );
     }
 
     // -----------------------------------------------------------------------
