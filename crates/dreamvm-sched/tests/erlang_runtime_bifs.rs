@@ -266,6 +266,52 @@ fn erlang_system_info_otp_release_matches_pinned_otp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `erlang:system_info(version)` returns the EMULATED ERTS version
+/// ("17.0.1" for the pinned OTP 29.0.1), not a DREAM version. Real
+/// consumers build paths and tokens from it: `peer:start/1` resolves
+/// `$ROOT/erts-VSN/bin/erlexec`, rebar3 computes NIF include dirs,
+/// `mix release` stamps `erts-VSN` into releases, mnesia keys dets
+/// transfers on it -- and DREAM's own install layout already creates
+/// `erts-17.0.1/` symlinks (`xtask/src/install.rs`). DREAM identity
+/// lives in `system_info(system_version)` and the boot banner instead
+/// (same posture as the `"machine" -> "BEAM"` arm).
+#[test]
+fn erlang_system_info_version_reports_emulated_erts_version() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erts-version");
+
+    compile(
+        &erlc,
+        &dir,
+        "sysinfo_erts_version",
+        "-module(sysinfo_erts_version).\n\
+         -export([run/0]).\n\
+         run() -> erlang:system_info(version).\n",
+    );
+
+    let value = drive_caller(&dir, "sysinfo_erts_version");
+    let mut chars = Vec::new();
+    let mut cur = &value;
+    while let Repr::Cons(pair) = &cur.0 {
+        match &pair.0.0 {
+            Repr::Int(cp) => chars.push(u8::try_from(*cp).expect("ASCII codepoint") as char),
+            other => panic!("version charlist element must be an int, got {other:?}"),
+        }
+        cur = &pair.1;
+    }
+    let version: String = chars.into_iter().collect();
+    assert_eq!(
+        version, "17.0.1",
+        "system_info(version) must report the pinned OTP's ERTS version \
+         (path construction in peer/rebar3/relx depends on it)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Runtime intercepts through the dynamic-apply dispatch sites
 // ---------------------------------------------------------------------------

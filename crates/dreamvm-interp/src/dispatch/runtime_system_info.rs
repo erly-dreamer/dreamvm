@@ -15,14 +15,32 @@ use super::runtime_memory::memory_bytes;
 // ---------------------------------------------------------------------------
 
 /// The major release of the `mise.toml`-pinned OTP. Bump together with
-/// [`PINNED_OTP_VERSION`] on every OTP bump (the backlog's OTP-bump
-/// parity checklist names `system_info(otp_release)` explicitly --
-/// the value sat at "28" for a full release cycle once).
+/// [`PINNED_OTP_VERSION`] and [`PINNED_ERTS_VERSION`] on every OTP bump
+/// (the OTP-bump parity checklist names these constants -- the
+/// otp_release value sat at "28" for a full release cycle once).
 const PINNED_OTP_MAJOR: &str = "29";
 
 /// The full `mise.toml`-pinned OTP version, for the `system_version`
 /// banner string.
 const PINNED_OTP_VERSION: &str = "29.0.1";
+
+/// The ERTS version shipped by the pinned OTP (OTP 29.0.1 -> erts-17.0.1;
+/// authority: the mise install's `releases/*/start_erl.data`, the same
+/// mapping `xtask/src/install.rs::erts_vsn_for_otp` reads when it creates
+/// the `erts-17.0.1/` install symlinks).
+///
+/// `system_info(version)` MUST report this, not a DREAM version: real
+/// programs build paths and tokens from it -- `peer:start/1` resolves
+/// `$ROOT/erts-VSN/bin/erlexec`, rebar3 exports `ERLANG_ERTS_VER` and
+/// computes NIF include dirs from `erts-VSN/include`, `mix release` /
+/// relx stamp `erts-VSN` into release boot data, mnesia keys dets
+/// bchunk transfers on the exact string, and `erl_boot_server` refuses
+/// mismatched network boots. Nothing in OTP parses it numerically
+/// (survey 2026-06-12: only ancient-version prefix matches in merl and
+/// rebar3, benign for 17.x). DREAM identity lives in `system_version`
+/// and the CLI banners instead -- the same posture as the `"machine"`
+/// arm returning `"BEAM"`.
+const PINNED_ERTS_VERSION: &str = "17.0.1";
 
 /// Build a charlist (proper list of code points) from a Rust `&str`.
 fn charlist_from_str(s: &str) -> Term {
@@ -49,7 +67,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             env!("CARGO_PKG_VERSION"),
             PINNED_OTP_VERSION,
         ))),
-        "version" => Some(charlist_from_str(env!("CARGO_PKG_VERSION"))),
+        "version" => Some(charlist_from_str(PINNED_ERTS_VERSION)),
         "wordsize" | "wordsize_external" | "wordsize_internal" => {
             Some(Term::from((usize::BITS / 8) as i64))
         }
@@ -85,7 +103,8 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `-ifdef(BEAM)` preprocessor macro) would silently break if DREAM
         // returned its own identifier. Return "BEAM" -- DREAM is a
         // BEAM-compatible VM; identity is established elsewhere
-        // (version/system_version).
+        // (system_version + the CLI banners; `version` is likewise
+        // ERTS-shaped, see PINNED_ERTS_VERSION).
         "machine" => Some(charlist_from_str("BEAM")),
         "os_type" => {
             let family = if cfg!(target_os = "linux") {

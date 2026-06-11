@@ -171,6 +171,16 @@ look against the new OTP source:
 - `erlang:statistics/1` keys, including `exact_reductions`.
 - `erlang:port_info/{1,2}` extended keys.
 - `erlang:system_info/1` newly-added keys.
+- The pinned-version constants in
+  `crates/dreamvm-interp/src/dispatch/runtime_system_info.rs`:
+  `PINNED_OTP_MAJOR` (`otp_release`), `PINNED_OTP_VERSION`
+  (`system_version` banner), and `PINNED_ERTS_VERSION`
+  (`system_info(version)` -- the ERTS version the new OTP ships;
+  read it from the mise install's `releases/*/start_erl.data`, the
+  same authority `xtask/src/install.rs::erts_vsn_for_otp` uses).
+  The otp_release constant sat a full release behind once; tests in
+  `dreamvm-sched/tests/erlang_runtime_bifs.rs` pin all three now,
+  so a missed bump fails the suite.
 
 
 ## Full procedure
