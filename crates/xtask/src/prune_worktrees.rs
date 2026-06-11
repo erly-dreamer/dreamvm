@@ -33,14 +33,17 @@
 //! - `--dry-run`              print what would be pruned without acting.
 //! - `--ttl-days N`           enable TTL strategy with N-day threshold.
 //! - `--strategy merged|ttl|both`  select strategy (default: `merged`).
-//! - `--keep-current`         never prune the worktree the caller is running in.
+//! - `--keep-current`         accepted no-op: the current worktree is ALWAYS
+//!   skipped (see safety invariants). The flag is retained so existing recipes
+//!   keep working.
 //!
 //! ## Safety invariants
 //!
 //! - The main checkout (`HEAD` or a worktree whose branch is `main`) is never
 //!   pruned.
-//! - The currently active worktree (`$GIT_WORK_TREE` or `$CARGO_MANIFEST_DIR`
-//!   derived path) is skipped.
+//! - The currently active worktree (the `$CARGO_MANIFEST_DIR`-derived path) is
+//!   ALWAYS skipped, regardless of any flag. The command must never delete the
+//!   checkout it is executing from.
 //! - Only worktrees whose directory name matches `agent-*` are considered; user-
 //!   created worktrees with custom names are untouched.
 //!
@@ -83,14 +86,12 @@ pub struct PruneOpts {
     pub dry_run: bool,
     pub strategy: Strategy,
     pub ttl_days: Option<u64>,
-    pub keep_current: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<PruneOpts, String> {
     let mut dry_run = false;
     let mut strategy = Strategy::Merged;
     let mut ttl_days: Option<u64> = None;
-    let mut keep_current = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -98,9 +99,10 @@ fn parse_args(args: &[String]) -> Result<PruneOpts, String> {
             "--dry-run" => {
                 dry_run = true;
             }
-            "--keep-current" => {
-                keep_current = true;
-            }
+            // Accepted no-op: the current worktree is ALWAYS skipped (see
+            // `is_current_worktree` / `run`). The flag is still recognised so
+            // existing `just prune-worktrees` recipes keep working unchanged.
+            "--keep-current" => {}
             "--strategy" => {
                 i += 1;
                 let val = args.get(i).ok_or("--strategy requires a value")?;
@@ -143,7 +145,6 @@ fn parse_args(args: &[String]) -> Result<PruneOpts, String> {
         dry_run,
         strategy,
         ttl_days,
-        keep_current,
     })
 }
 
@@ -190,11 +191,14 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
             continue;
         }
 
-        // Protect the caller's own worktree.
-        if opts.keep_current
-            && let Some(ref cur) = current_path
-            && wt.path == *cur
-        {
+        // Protect the caller's own worktree. This guard is UNCONDITIONAL:
+        // deleting the worktree the command is running from would yank the
+        // ground out from under the running process (and its build cache),
+        // which the safety-invariants docs promise never happens. `--keep-current`
+        // is therefore redundant for self-protection; it is retained only as an
+        // accepted no-op flag so existing `just` recipes and muscle memory keep
+        // working.
+        if is_current_worktree(&wt.path, current_path.as_deref()) {
             eprintln!("keep   {}  (current worktree)", wt.path.display());
             continue;
         }
@@ -509,6 +513,16 @@ fn du_kb(path: &Path) -> u64 {
     }
 }
 
+/// Return true if `candidate` is the worktree the command is running from.
+///
+/// `current` is the caller's own worktree path (typically from
+/// `current_worktree_path`); `None` means it could not be determined, in which
+/// case nothing is treated as the current worktree. This is the unconditional
+/// self-protection predicate -- it does not consult `--keep-current`.
+fn is_current_worktree(candidate: &Path, current: Option<&Path>) -> bool {
+    matches!(current, Some(cur) if candidate == cur)
+}
+
 /// Infer the current worktree path from the `CARGO_MANIFEST_DIR` env var set
 /// at compile time.  At runtime the worktree is the grandparent of the crate
 /// manifest (`.../worktrees/agent-X/crates/xtask/`).
@@ -643,18 +657,20 @@ detached
         assert!(!opts.dry_run);
         assert_eq!(opts.strategy, Strategy::Merged);
         assert!(opts.ttl_days.is_none());
-        assert!(!opts.keep_current);
     }
 
+    /// `--keep-current` is accepted as a recognised no-op flag (it does not
+    /// error), and can be combined with `--dry-run`. The current-worktree skip
+    /// is now unconditional, so the flag has no struct field to assert -- only
+    /// that parsing succeeds.
     #[test]
     fn parse_args_dry_run_and_keep_current() {
         let args: Vec<String> = ["--dry-run", "--keep-current"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let opts = parse_args(&args).expect("parse ok");
+        let opts = parse_args(&args).expect("--keep-current must remain accepted");
         assert!(opts.dry_run);
-        assert!(opts.keep_current);
     }
 
     #[test]
@@ -718,6 +734,42 @@ detached
             age_secs >= ttl_secs,
             "31-day old worktree should exceed 30d TTL"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // is_current_worktree -- unconditional self-protection
+    // -----------------------------------------------------------------------
+
+    /// The worktree the command runs from is protected even when
+    /// `--keep-current` is NOT passed. This is the regression guard for the
+    /// safety bug where `prune-worktrees` (without the flag) could delete its
+    /// own checkout.
+    #[test]
+    fn current_worktree_is_protected_without_keep_current_flag() {
+        // Default args do NOT pass --keep-current; protection must still apply.
+        parse_args(&[]).expect("empty args ok");
+
+        let here = PathBuf::from("/home/dev/projects/dreamvm/.claude/worktrees/agent-self");
+        let other = PathBuf::from("/home/dev/projects/dreamvm/.claude/worktrees/agent-other");
+
+        // The current worktree is skipped regardless of the (unset) flag.
+        assert!(
+            is_current_worktree(&here, Some(&here)),
+            "the running worktree must be recognised as current"
+        );
+        // A different worktree is not protected by this predicate.
+        assert!(
+            !is_current_worktree(&other, Some(&here)),
+            "a sibling worktree is not the current one"
+        );
+    }
+
+    /// When the current worktree path cannot be determined, the predicate
+    /// protects nothing (no false-positive skips).
+    #[test]
+    fn unknown_current_worktree_protects_nothing() {
+        let some = PathBuf::from("/home/dev/projects/dreamvm/.claude/worktrees/agent-x");
+        assert!(!is_current_worktree(&some, None));
     }
 
     // -----------------------------------------------------------------------
