@@ -467,11 +467,13 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-sched (7) + erly-pg-host-tokio; consumed same-layer by
         // dreamvm-bif-pg (8). Layer 9 would force bif-pg(8) to depend upward.
         ("dreamvm-host-runtime", 8),
-        // Layer 9: cross-node hot reload 2PC coordinator (v0.5 D2). Needs the
-        // gossip transport + nodedown from dreamvm-node (9, same-layer DAG edge:
-        // node never depends back) plus dreamvm-code-server (7) and
-        // dreamvm-loader (4) downward. The sans-io state machine sits with the
-        // node coordinator at the cluster-orchestration tier.
+        // Layer 9: cross-node hot reload 2PC coordinator (v0.5 D2). A pure
+        // sans-io state machine with ZERO dreamvm-node dependency -- its Cargo
+        // deps top out at dreamvm-code-server (7) + dreamvm-loader (4) downward.
+        // Pinned at L9 by PLACEMENT, not by a dependency edge: it is the
+        // protocol brain for the future G1 cluster-server driver that WILL own
+        // dreamvm-node's gossip transport + nodedown signal. No same-layer edge
+        // to dreamvm-node today.
         ("dreamvm-code-server-cluster", 9),
     ];
     entries.iter().copied().collect()

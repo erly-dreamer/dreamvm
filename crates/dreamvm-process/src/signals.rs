@@ -534,8 +534,7 @@ impl SignalDispatch {
         // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
         // Calls `ResourceRef::close()` on any `Repr::Resource` term NOT
         // reachable from resume_args (i.e. resources not needed for the
-        // resume call) during hibernate's full-sweep GC. Replaces
-        // NoopResourceDropHook (P1 post-mortem #5 / #9).
+        // resume call) during hibernate's full-sweep GC.
         let hook = ForceCloseResourceDropHook;
         process.heap.hibernate(resume_args, Some(&hook));
         process.status = ProcessStatus::Hibernated;

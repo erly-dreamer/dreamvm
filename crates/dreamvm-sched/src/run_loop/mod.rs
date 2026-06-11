@@ -702,8 +702,7 @@ impl Scheduler {
                 // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
                 // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
                 // collects, ensuring the wrapped Rust value is dropped deterministically
-                // rather than waiting for the Arc refcount to reach zero. Replaces the
-                // P1-installed NoopResourceDropHook stub (post-mortem #5 / #9).
+                // rather than waiting for the Arc refcount to reach zero.
                 //
                 // system_monitor({long_gc, N}) timing: measure wall-clock elapsed
                 // around the GC sweep.  OTP: `erl_gc.c::start_time` stamped before

@@ -13,8 +13,8 @@
 //!
 //! ## ResourceDropHook wiring (B2)
 //!
-//! B2 ships `ForceCloseResourceDropHook` in `dreamvm-gc`. That hook
-//! replaces the P1-installed `NoopResourceDropHook` stubs at:
+//! B2 ships `ForceCloseResourceDropHook` in `dreamvm-gc`. That hook is
+//! the GC resource-drop hook installed at:
 //! - `dreamvm-sched::Scheduler::run_one` (the per-slot `gc_minor` call).
 //! - `dreamvm-process::SignalDispatch::hibernate`.
 //!
