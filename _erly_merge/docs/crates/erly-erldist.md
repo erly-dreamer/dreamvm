@@ -1031,10 +1031,22 @@ bytes; no `unwrap` outside tests.
   was shorter than the framing required. The state machine
   keeps the partial bytes and waits for more rather than
   failing.
-- `BadFraming { reason: &'static str }` -- a 4-byte length
-  prefix declared a body shorter than the minimum (e.g. a
-  control tuple needs at least one byte for the
-  distribution-header tag plus the ETF version magic).
+- `BadFraming { reason: &'static str }` -- a frame violated a
+  structural framing rule. Covers a 4-byte length prefix that
+  declared a body shorter than the minimum (e.g. a control
+  tuple needs at least one byte for the distribution-header tag
+  plus the ETF version magic), a malformed fragment frame
+  (fewer than 16 bytes after the tag, missing VERSION_MAGIC +
+  DIST_HEADER prefix on the reassembled body), and fragment
+  *ordering* violations: a `DIST_FRAG_CONT` whose `frag_id`
+  does not match the descending counter the `DIST_FRAG_HEADER`
+  established, an orphan `DIST_FRAG_CONT` with no prior header,
+  or a duplicate header for an in-flight sequence. The fragment
+  cases mirror OTP's `dist.c` `data_error` path
+  (`seq->cnt != frag_id`, NULL `dist_seq_rbt_lookup`, non-NULL
+  `dist_seq_rbt_lookup_insert`) -> `erts_kill_dist_connection`:
+  fatal, never a silent drop. The `reason` string names the
+  specific violation.
 - `UnknownTag { tag: u8 }` -- the byte after the 4-byte
   length was not one of `'D'` (68, distribution header),
   `'p'` (112, legacy pass-through), or 0 (tick frame).

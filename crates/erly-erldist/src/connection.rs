@@ -5,6 +5,7 @@
 //! [`crate::Handshake::into_connection`].
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use erly_etf::{
@@ -55,10 +56,43 @@ pub const FRAGMENT_SIZE: usize = 64 * 1024;
 /// fragments. The first (FRAG_HEADER) frame contributes atom-cache header +
 /// ctrl bytes + first payload bytes; each FRAG_CONT appends continuation
 /// payload bytes.
+///
+/// `expected_frag_id` tracks the descending fragment counter OTP enforces:
+/// the FRAG_HEADER carries `frag_id == N` (the total fragment count); each
+/// subsequent FRAG_CONT must carry exactly the next value down (`N-1`, then
+/// `N-2`, ... ending at `1`). A continuation whose `frag_id` does not match
+/// the expected counter -- out of order or a duplicate -- is a fatal data
+/// error, matching OTP's `dist.c` `seq->cnt != ede.data->frag_id` check
+/// (`erts/emulator/beam/dist.c:2155-2157`, which routes to `data_error` ->
+/// `erts_kill_dist_connection`).
 #[derive(Debug)]
 struct FragmentBuffer {
     /// Accumulated distribution-header body bytes.
     body: Vec<u8>,
+    /// The `frag_id` the next FRAG_CONT for this sequence must carry.
+    ///
+    /// Set to `N - 1` when the FRAG_HEADER (`frag_id == N`) is buffered, then
+    /// decremented after each accepted continuation, mirroring OTP's
+    /// `seq->cnt`.
+    expected_frag_id: u64,
+}
+
+/// What a single inbound fragment frame resolves to once order has been
+/// checked against the per-sequence [`FragmentBuffer`].
+///
+/// Keeps the borrow-checker happy: order validation needs a mutable borrow of
+/// `fragment_bufs`, while completing a sequence needs `decode_reassembled`
+/// (another `&mut self`). Resolving the action first, then acting on it,
+/// separates the two borrows.
+enum FragOutcome {
+    /// The fragment was accepted and buffered; the sequence is not yet
+    /// complete, so no event is emitted.
+    Buffered,
+    /// This was the final fragment: decode the reassembled body.
+    Decode(Vec<u8>),
+    /// A fatal ordering violation -- surface a `BadFrame` and fail the
+    /// connection, matching OTP's `data_error` path.
+    Fatal(DistError),
 }
 
 /// Why an established distribution connection went down.
@@ -453,19 +487,88 @@ impl Connection {
                     // body[10..18] = frag_id, body[18..] = useful bytes.
                     const FRAG_ID_END: usize = 18;
 
-                    if is_header {
+                    // Resolve the action this fragment frame implies, surfacing
+                    // OTP's fatal ordering violations as `BadFraming`. OTP routes
+                    // every one of these through `data_error` ->
+                    // `erts_kill_dist_connection` (dist.c:2120-2169), so each is a
+                    // fatal connection error, never a silent drop.
+                    let outcome = if is_header {
                         let useful = if body.len() > FRAG_ID_END {
                             body[FRAG_ID_END..].to_vec()
                         } else {
                             Vec::new()
                         };
-                        // frag_id in the FRAG_HEADER = N (total fragment count).
-                        // frag_id == 1 means this is also the ONLY (last) fragment.
-                        let is_last = frag_id == 1;
-                        self.fragment_bufs
-                            .insert(seq_id, FragmentBuffer { body: useful });
-                        if is_last && let Some(buf) = self.fragment_bufs.remove(&seq_id) {
-                            match self.decode_reassembled(buf.body) {
+                        match self.fragment_bufs.entry(seq_id) {
+                            // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
+                            // for an in-flight seq_id -> data_error
+                            // (dist.c:2122). A second FRAG_HEADER while the prior
+                            // sequence is still reassembling is fatal -- checked
+                            // before the frag_id branch, matching OTP's
+                            // insert-then-inspect order.
+                            Entry::Occupied(_) => FragOutcome::Fatal(DistError::BadFraming {
+                                reason: "duplicate DIST_FRAG_HEADER for an in-flight sequence",
+                            }),
+                            Entry::Vacant(slot) => {
+                                if frag_id == 1 {
+                                    // frag_id == N == 1: the header is also the only
+                                    // (last) fragment. Decode the body directly,
+                                    // leaving the slot vacant.
+                                    FragOutcome::Decode(useful)
+                                } else {
+                                    // frag_id == N > 1: buffer and await
+                                    // N-1, N-2, ... 1.
+                                    slot.insert(FragmentBuffer {
+                                        body: useful,
+                                        expected_frag_id: frag_id - 1,
+                                    });
+                                    FragOutcome::Buffered
+                                }
+                            }
+                        }
+                    } else {
+                        // Continuation fragment.
+                        let continuation = if body.len() > FRAG_ID_END {
+                            &body[FRAG_ID_END..]
+                        } else {
+                            &[][..]
+                        };
+                        match self.fragment_bufs.get_mut(&seq_id) {
+                            // OTP: `dist_seq_rbt_lookup` returns NULL -> data_error
+                            // (dist.c:2148-2149). A FRAG_CONT with no prior
+                            // FRAG_HEADER is fatal, not a silent incomplete-message
+                            // drop.
+                            None => FragOutcome::Fatal(DistError::BadFraming {
+                                reason: "DIST_FRAG_CONT with no prior DIST_FRAG_HEADER",
+                            }),
+                            // OTP: `seq->cnt != ede.data->frag_id` -> data_error
+                            // (dist.c:2155-2157). Out-of-order or duplicate
+                            // continuation is fatal.
+                            Some(buf) if frag_id != buf.expected_frag_id => {
+                                FragOutcome::Fatal(DistError::BadFraming {
+                                    reason: "DIST_FRAG_CONT out of order \
+                                             (frag_id does not match expected next)",
+                                })
+                            }
+                            Some(buf) => {
+                                buf.body.extend_from_slice(continuation);
+                                buf.expected_frag_id -= 1;
+                                if frag_id == 1 {
+                                    // Last fragment: hand the reassembled body off
+                                    // to decode. `remove` cannot fail -- we just
+                                    // matched `Some`.
+                                    let buf = self.fragment_bufs.remove(&seq_id).unwrap();
+                                    FragOutcome::Decode(buf.body)
+                                } else {
+                                    FragOutcome::Buffered
+                                }
+                            }
+                        }
+                    };
+
+                    match outcome {
+                        FragOutcome::Buffered => {}
+                        FragOutcome::Decode(reassembled) => {
+                            match self.decode_reassembled(reassembled) {
                                 Ok(evt) => {
                                     if let Some(obs) = &self.observer {
                                         obs.on_inbound(&self.buffer[..4 + len], &evt);
@@ -484,40 +587,20 @@ impl Connection {
                                 }
                             }
                         }
-                    } else {
-                        // Continuation fragment.
-                        let continuation = if body.len() > FRAG_ID_END {
-                            &body[FRAG_ID_END..]
-                        } else {
-                            &[][..]
-                        };
-                        if let Some(buf) = self.fragment_bufs.get_mut(&seq_id) {
-                            buf.body.extend_from_slice(continuation);
-                            // frag_id == 1 means this is the last fragment.
-                            if frag_id == 1 {
-                                let buf = self.fragment_bufs.remove(&seq_id).unwrap();
-                                match self.decode_reassembled(buf.body) {
-                                    Ok(evt) => {
-                                        if let Some(obs) = &self.observer {
-                                            obs.on_inbound(&self.buffer[..4 + len], &evt);
-                                        }
-                                        events.push(evt);
-                                    }
-                                    Err(e) => {
-                                        let bad = DistEvent::BadFrame { source: e };
-                                        if let Some(obs) = &self.observer {
-                                            obs.on_inbound(&self.buffer[..4 + len], &bad);
-                                        }
-                                        events.push(bad);
-                                        self.failed = true;
-                                        self.buffer.drain(..4 + len);
-                                        return events;
-                                    }
-                                }
+                        FragOutcome::Fatal(e) => {
+                            // A fatal ordering violation also abandons any
+                            // in-flight buffer for this sequence: OTP tears the
+                            // whole connection down, so no partial state survives.
+                            self.fragment_bufs.remove(&seq_id);
+                            let bad = DistEvent::BadFrame { source: e };
+                            if let Some(obs) = &self.observer {
+                                obs.on_inbound(&self.buffer[..4 + len], &bad);
                             }
+                            events.push(bad);
+                            self.failed = true;
+                            self.buffer.drain(..4 + len);
+                            return events;
                         }
-                        // No buffer for this seq_id: FRAG_HEADER was never received
-                        // or was dropped. Silently ignore -- message is incomplete.
                     }
                 }
                 Ok(evt) => {

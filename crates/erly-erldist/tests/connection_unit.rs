@@ -4817,6 +4817,247 @@ fn fragment_reassembly_with_interleaved_small_message() {
 }
 
 // ---------------------------------------------------------------------------
+// Fragment ordering enforcement (DFLAG_FRAGMENTS)
+//
+// OTP delivers fragments in strict descending `frag_id` order: the
+// DIST_FRAG_HEADER carries `frag_id == N` (total fragment count) and each
+// DIST_FRAG_CONT must carry exactly the next value down (N-1, N-2, ... 1).
+// `erts/emulator/beam/dist.c:2118` sets `seq->cnt = frag_id`; line 2156's
+// `seq->cnt != ede.data->frag_id` check routes any mismatch to `data_error`
+// -> `erts_kill_dist_connection` (dist.c:3160-3162). An orphan continuation
+// (no prior header, dist.c:2148) and a duplicate header for an in-flight
+// sequence (`dist_seq_rbt_lookup_insert` non-NULL, dist.c:2122) are fatal the
+// same way. erly mirrors this: each violation is a fatal `BadFraming` event
+// plus a failed connection.
+// ---------------------------------------------------------------------------
+
+/// Build a raw fragment frame body for the negotiated reassembly path.
+///
+/// Layout (after the 4-byte length prefix the caller adds via `dist_frame`):
+///   VERSION_MAGIC(131) + tag('E'|'F') + seq_id(8 BE) + frag_id(8 BE) + payload
+fn frag_frame(tag: u8, seq_id: u64, frag_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(131u8); // VERSION_MAGIC
+    body.push(tag);
+    body.extend_from_slice(&seq_id.to_be_bytes());
+    body.extend_from_slice(&frag_id.to_be_bytes());
+    body.extend_from_slice(payload);
+    dist_frame(&body)
+}
+
+/// Split a `send()`-produced fragmented byte stream into its individual
+/// length-prefixed frames, so a test can feed them out of order.
+fn split_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos + 4 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        frames.push(bytes[pos..pos + 4 + len].to_vec());
+        pos += 4 + len;
+    }
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "frames must exactly consume the byte stream"
+    );
+    frames
+}
+
+#[test]
+fn fragment_out_of_order_continuation_is_fatal() {
+    use erly_erldist::DistError;
+
+    // FRAG_HEADER announces N == 3 (so the next expected frag_id is 2), then a
+    // FRAG_CONT arrives with frag_id == 1, skipping fragment 2. OTP's
+    // `seq->cnt != frag_id` check (dist.c:2156) fails -> fatal data error.
+    let header = frag_frame(b'E', 7, 3, &[0u8; 4]);
+    let out_of_order_cont = frag_frame(b'F', 7, 1, &[0u8; 4]);
+
+    let mut conn = make_connection_via_handshake();
+    let events_h = conn.feed_bytes(&header);
+    assert!(
+        events_h.is_empty(),
+        "FRAG_HEADER(N=3) alone buffers silently, got: {events_h:?}"
+    );
+
+    let events_c = conn.feed_bytes(&out_of_order_cont);
+    assert_eq!(
+        events_c.len(),
+        1,
+        "expected one BadFrame, got: {events_c:?}"
+    );
+    match &events_c[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => {
+            assert!(
+                reason.contains("out of order"),
+                "reason should name the ordering violation, got: {reason:?}"
+            );
+        }
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "out-of-order fragment must fail the connection"
+    );
+}
+
+#[test]
+fn fragment_duplicate_continuation_is_fatal() {
+    use erly_erldist::DistError;
+
+    // FRAG_HEADER N == 3 (expect 2 next), FRAG_CONT 2 accepted (expect 1 next),
+    // then FRAG_CONT 2 again. The duplicate's frag_id (2) no longer matches the
+    // expected counter (1) -> fatal, same `seq->cnt != frag_id` path.
+    let header = frag_frame(b'E', 9, 3, &[0u8; 4]);
+    let cont_2 = frag_frame(b'F', 9, 2, &[0u8; 4]);
+    let dup_cont_2 = frag_frame(b'F', 9, 2, &[0u8; 4]);
+
+    let mut conn = make_connection_via_handshake();
+    assert!(conn.feed_bytes(&header).is_empty(), "header buffers");
+    assert!(
+        conn.feed_bytes(&cont_2).is_empty(),
+        "first cont(2) buffers, sequence still incomplete"
+    );
+
+    let events = conn.feed_bytes(&dup_cont_2);
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => assert!(
+            reason.contains("out of order"),
+            "a duplicate is just a mismatched counter, got: {reason:?}"
+        ),
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "duplicate fragment must fail the connection"
+    );
+}
+
+#[test]
+fn orphan_fragment_continuation_is_fatal() {
+    use erly_erldist::DistError;
+
+    // A FRAG_CONT arrives with no prior FRAG_HEADER for its seq_id. OTP's
+    // `dist_seq_rbt_lookup` returns NULL -> data_error (dist.c:2148-2149).
+    // erly must not silently drop it as "incomplete message"; it is fatal.
+    let orphan = frag_frame(b'F', 1234, 2, &[0u8; 4]);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&orphan);
+
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => assert!(
+            reason.contains("no prior DIST_FRAG_HEADER"),
+            "reason should name the orphan continuation, got: {reason:?}"
+        ),
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "orphan continuation must fail the connection"
+    );
+}
+
+#[test]
+fn duplicate_fragment_header_for_inflight_sequence_is_fatal() {
+    use erly_erldist::DistError;
+
+    // FRAG_HEADER N == 3 starts a sequence; a second FRAG_HEADER for the same
+    // seq_id arrives while the first is still reassembling. OTP's
+    // `dist_seq_rbt_lookup_insert` returns the existing node (non-NULL) ->
+    // data_error (dist.c:2122). erly surfaces a fatal BadFraming.
+    let header_1 = frag_frame(b'E', 55, 3, &[0u8; 4]);
+    let header_2 = frag_frame(b'E', 55, 3, &[0u8; 4]);
+
+    let mut conn = make_connection_via_handshake();
+    assert!(
+        conn.feed_bytes(&header_1).is_empty(),
+        "first header buffers"
+    );
+
+    let events = conn.feed_bytes(&header_2);
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => assert!(
+            reason.contains("duplicate DIST_FRAG_HEADER"),
+            "reason should name the duplicate header, got: {reason:?}"
+        ),
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "duplicate in-flight header must fail the connection"
+    );
+}
+
+#[test]
+fn fragments_in_correct_descending_order_reassemble() {
+    // Positive control for the ordering enforcement: a real multi-fragment
+    // message split into its individual frames and fed strictly in the wire's
+    // descending `frag_id` order (header N, then CONT N-1, ... CONT 1) must
+    // reassemble cleanly with no failure.
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let payload = Term::Binary(vec![0x5Au8; 2 * FRAGMENT_SIZE + 100]);
+    let msg = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: payload.clone(),
+        trace_token: None,
+    };
+
+    let mut send_conn = make_connection_via_handshake();
+    let bytes = send_conn.send(msg).expect("send large message");
+    let frames = split_frames(&bytes);
+    assert!(
+        frames.len() >= 3,
+        "2*FRAGMENT_SIZE+ payload must produce >= 3 fragments, got {}",
+        frames.len()
+    );
+
+    let mut recv_conn = make_connection_via_handshake();
+    // Feed every fragment but the last: each is buffered, no event, no failure.
+    for frame in &frames[..frames.len() - 1] {
+        let evts = recv_conn.feed_bytes(frame);
+        assert!(
+            evts.is_empty(),
+            "non-final fragment must buffer silently, got: {evts:?}"
+        );
+        assert!(!recv_conn.is_failed(), "no failure mid-sequence");
+    }
+    // The final fragment (frag_id == 1) completes the message.
+    let final_events = recv_conn.feed_bytes(&frames[frames.len() - 1]);
+    assert_eq!(
+        final_events.len(),
+        1,
+        "final fragment must deliver the message, got: {final_events:?}"
+    );
+    match &final_events[0] {
+        DistEvent::Message(m) => match m.as_ref() {
+            DistMessage::SendSender { message, .. } => {
+                assert_eq!(message, &payload, "reassembled payload must match");
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        },
+        other => panic!("expected Message, got {other:?}"),
+    }
+    assert!(!recv_conn.is_failed(), "in-order reassembly must not fail");
+}
+
+// ---------------------------------------------------------------------------
 // Tests: under-tested DistError variants
 //
 // These exercise the connection-level error variants that the rest of the
