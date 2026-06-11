@@ -95,9 +95,16 @@ from the type):
   cookie body validates per OTP rules but `Atom::from_utf8`
   rejects (atom-name length cap from `erly-symbols`).
 - `NoHomeAndNoXdg` -- neither `$HOME` nor `$XDG_CONFIG_HOME` is
-  set, so no cookie path can be derived. Mirrors OTP's
-  `"No home for cookie file"` string at `auth.erl:475`. Distinct
-  from `NotFound` (which means the file is absent at a known path).
+  set, so no cookie path can be derived. This is a resilience
+  choice, not an OTP mirror: OTP's `auth:read_cookie/0` computes
+  the XDG path *first* via `filename:basedir(user_config,
+  "erlang")`, and with both env vars unset that call exits in
+  `filename:basedir_join_home/1` (a failing
+  `{ok,[[Home]]} = init:get_argument(home)` match at
+  `filename.erl:1475`) before `auth.erl` reaches its later
+  `"No home for cookie file"` branch (`auth.erl:475`). We surface
+  a typed error rather than crashing. Distinct from `NotFound`
+  (which means the file is absent at a known path).
 
 The `FileKind` type is a small enum with variants `Directory`,
 `Fifo`, `Other(String)` -- enough for the error message without

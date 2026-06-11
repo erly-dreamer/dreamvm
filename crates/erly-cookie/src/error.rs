@@ -50,10 +50,18 @@ pub enum CookieError {
         source: erly_symbols::AtomError,
     },
     /// Neither `$HOME` nor `$XDG_CONFIG_HOME` is set, so no cookie
-    /// path can be derived. Mirrors OTP's `"No home for cookie file"`
-    /// at `auth.erl:475` for the case where path resolution itself
-    /// fails (distinct from `NotFound`, which means the file is
-    /// absent at a known path).
+    /// path can be derived.
+    ///
+    /// This is `erly-cookie`'s resilience choice for an input OTP
+    /// does not survive: OTP's `auth:read_cookie/0` computes the
+    /// XDG path *first* via `filename:basedir(user_config,
+    /// "erlang")`, and with both env vars unset that call exits in
+    /// `filename:basedir_join_home/1` (a failing
+    /// `{ok,[[Home]]} = init:get_argument(home)` match at
+    /// `filename.erl:1475`) before `auth.erl` ever reaches its
+    /// later `"No home for cookie file"` branch (`auth.erl:475`).
+    /// We surface a typed error instead of crashing. Distinct from
+    /// `NotFound`, which means the file is absent at a known path.
     NoHomeAndNoXdg,
 }
 
