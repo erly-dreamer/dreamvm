@@ -50,13 +50,17 @@ the kinds below.
 
 - **Atoms:** literal atoms (`erly_symbols::Atom`) and `atom()`; distinct
   literals are disjoint.
-- **Integers:** ranges, including unbounded ends; intersection via the
-  gcd-bitstring algorithm.
+- **Integers:** ranges, including unbounded ends; intersection by
+  straightforward range overlap (`max(low) .. min(high)`).
 - **Floats.**
 - **Bitstrings:** unit + base, gcd intersection.
 - **Tuples:** fixed-arity component products (distinct arities disjoint)
   and the `tuple()` supremum.
-- **Lists:** the empty list, `cons(head, tail)`, and proper lists.
+- **Lists:** the empty list, `cons(head, tail)`, proper lists, and
+  improper lists (`improper_list(head, tail)` and the `maybe_*` /
+  `nonempty_maybe_*` families). The improper-list spine terminator can
+  be any kind, so its emptiness is decided by unfolding and delegating
+  to the list machinery rather than via the cross-kind partition.
 - **Maps:** required and optional entries plus a rest pattern.
 - **Functions:** domain -> codomain arrows; emptiness via Frisch's tally
   rule (contravariant domains).
@@ -348,17 +352,25 @@ ADR 0002 / 0003). Single-ctx, single-thread-friendly (interior
 mutability is not `Sync`; a `Send + Sync` ctx is a future concern only if
 a parallel solver demands it, and is the solver's design problem).
 
-## Open questions
+## Resolved decisions
 
-- **`TypeCtx` interior-mutability cell choice.** `RefCell` (single
-  thread) vs a sharded/locked table (parallel solver). v0.1 ships
-  single-threaded (`RefCell`); the parallel-fanout solver, if it
-  materialises, decides whether the ctx needs a `Sync` variant. Settle
-  when the inference crate's parallelism story is real.
-- **Ctx-id safety on `Type`.** Whether to tag `Type` with a ctx id for
-  debug-time misuse detection, or document the invariant and skip the
-  cost. Leaning debug-assert only. Decide during implementation.
-- **`WideningParams` ownership split.** Exactly which knobs are
-  ctx-construction params (lattice-level expand limits) vs inference-crate
-  config (convergence). The split is named above; finalize when the
-  inference crate is built.
+These were open during design and are settled as shipped in v0.1.
+
+- **`TypeCtx` interior-mutability cell choice.** Resolved to `RefCell`
+  / `Cell` (single-thread, `!Sync`); the recursive algebra threads
+  `&TypeCtx` through. A `Sync` variant remains a future concern only if
+  a parallel-fanout solver materialises, and is that solver's design
+  problem (see Runtime stance).
+- **Ctx-id safety on `Type`.** Resolved to document the invariant and
+  skip the tagging cost: a `Type` index is only meaningful against the
+  `TypeCtx` that minted it; mixing indices across contexts is a
+  construction bug, and neither release nor debug builds assert against
+  it (out-of-bounds access panics on the arena lookup). A future
+  revision may add ctx-id tagging if a consumer surfaces the misuse
+  class (`lib.rs` crate docs).
+- **`WideningParams` ownership split.** Resolved: the five knobs
+  (`set_size_limit`, `tuple_arity_widen`, `expand_depth`,
+  `expand_limit`, `solver_iteration_limit`) live in one
+  `WideningParams` struct in `widening.rs`, applied at ctx
+  construction; consumer-level convergence config layers on top in the
+  eventual inference crate.
