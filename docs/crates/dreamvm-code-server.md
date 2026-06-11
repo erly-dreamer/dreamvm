@@ -174,7 +174,10 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 ## Definition of done
 
 - [x] Module registry with two-version model functional.
-- [x] Soft purge (process-stack scan + conservative proxy) implemented.
+- [x] Soft purge implemented (registry-level swap). NOTE: the process-stack
+  scan it relies on is a known-incorrect `spawn_intent` proxy (false negatives;
+  see the Process-stack scanning Open Question) pending a cross-crate
+  live-frame-tracking fix.
 - [x] Hard purge (exit signal to old-code processes) implemented.
 - [x] `on_load` hook detection and on_load failure/rollback semantics documented.
 - [x] Boot-script interpreter: parse + interpret all instruction types.
@@ -370,14 +373,21 @@ applies to foundation layers 4-6, not layer 7).
   swap. Prerequisites all landed at v0.5: `DreamNode::broadcast` / `send_reg`
   (C3), nodedown abort (C4).
 
-- **Process-stack scanning precision** (improved v0.3, full precision at v0.4):
-  v0.3 uses `spawn_intent.module` as a conservative proxy: processes whose
-  `spawn_intent` targets module M are treated as potentially running M's code.
-  Comparison is by atom string (`AtomIndex::atom().as_str()`) so no AtomTable
-  threading is required. The conservative gap: a process may have already
-  returned from its spawn frame but still has `spawn_intent` set; soft_purge
-  may over-block in that case. Full frame-level precision requires the
-  interpreter to expose a "has frame in module X?" query (v0.4 concern).
+- **Process-stack scanning precision** (KNOWN-INCORRECT proxy -- cross-crate
+  fix needed): purge uses `spawn_intent.module` as a stand-in for "is this
+  process running M's code?". This is NOT conservative -- it produces FALSE
+  NEGATIVES. The scheduler `take()`s `spawn_intent` once it materializes the
+  task (`dreamvm-sched::drain_spawn_intents`), so a process that has actually
+  started running has `spawn_intent == None` and is invisible to the scan. A
+  long-running process executing old code is missed: `code:soft_purge/1` can
+  return `true` and drop the old generation while live old-code frames remain,
+  and `code:purge/1` can miss the kills it owes. OTP's contract (verified on
+  OTP 29.0.1) is `soft_purge -> false` while any process still refers to old
+  code (`erts_code_purger.erl::check_proc_code/4`, `:186-245`). The fix is
+  cross-crate: `dreamvm-process` / `dreamvm-interp` must expose per-process
+  live-frame module tracking (the `check_process_code` machinery -- DREAM's
+  `erlang:check_process_code/2,3` is itself a hard-coded `false` today for the
+  same reason), which this scan then queries. Out of this crate's scope.
 
 - **Core BIF surface** (resolved -- D1b + v0.6 extension):
   The full core BIF set is now wired in `dispatch_code_bif`:
@@ -402,9 +412,11 @@ applies to foundation layers 4-6, not layer 7).
     `on_load_not_allowed` (OTP raises this when a module in the batch has an
     `on_load` function, since atomic_load cannot satisfy the on_load protocol
     atomically). The on_load dispatch path is deferred to Phase G1.
-  - `code:purge/1` / `code:soft_purge/1` use the conservative `spawn_intent`
-    proxy for process-stack scanning (v0.3 precision; see Process-stack scanning
-    precision note above). Full frame-level scanning is a v0.6+ concern.
+  - `code:purge/1` / `code:soft_purge/1` use a known-incorrect `spawn_intent`
+    proxy for process-stack scanning that produces FALSE NEGATIVES (see the
+    Process-stack scanning precision note above). The frame-level fix is
+    cross-crate (`dreamvm-process` / `dreamvm-interp`), not a v0.6 deferral by
+    choice -- it is a real BEAM-compat gap surfaced for the loader/interp track.
 
 - **Boot-script format confirmation** (resolved):
   `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`

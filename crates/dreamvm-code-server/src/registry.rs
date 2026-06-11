@@ -16,20 +16,29 @@
 //! `prepare_old/2`. The "not_purged" failure is returned by `code:load_file/1`
 //! when the old generation is still occupied.
 //!
-//! # Process-stack scanning
+//! # Process-stack scanning (KNOWN-INCORRECT proxy -- cross-crate fix needed)
 //!
-//! v0.3 simplified scanning: the `CodeServer` inspects `ProcessTable` to
-//! determine which processes have frames in old code. The process table
-//! currently does not expose a per-frame "which module am I in" query; instead
-//! we use the `spawn_intent` module atom on each process as a proxy for
-//! "is this process running code from module M?". This is a conservative
-//! approximation: it may produce false positives (reporting a process as
-//! running old code when it has finished the relevant frame). The purger
-//! errs on the side of safety per the OTP soft-purge contract.
+//! The `CodeServer` inspects `ProcessTable` to decide which processes have
+//! frames in old code. The process table does not expose a per-frame "which
+//! module am I in" query, so this uses the `spawn_intent` module atom on each
+//! process as a stand-in for "is this process running code from module M?".
 //!
-//! Full frame-level scanning requires the interpreter to expose a "has frame
-//! pointing into module M?" query (see scope doc Open Questions). That lands
-//! alongside the scheduler refactor at v0.4.
+//! This proxy is **not conservative** -- it produces FALSE NEGATIVES, the
+//! dangerous direction. The scheduler `take()`s `spawn_intent` the moment it
+//! materializes the spawned task (`dreamvm-sched::drain::drain_spawn_intents`
+//! -> `spawn_intent.take()`), so any process that has actually *started*
+//! running has `spawn_intent == None`. A long-running process executing old
+//! code is therefore invisible to the scan: `soft_purge` returns `true` and
+//! drops the old generation while live old-code frames still exist, and
+//! `purge` can miss the kills it owes. OTP's contract (verified on OTP 29.0.1)
+//! is `soft_purge -> false` while any process still refers to old code.
+//!
+//! The real fix is cross-crate and out of this crate's scope: `dreamvm-process`
+//! / `dreamvm-interp` must track which modules each process holds live frames
+//! in (the `check_proc_code` / `erlang:check_process_code/2,3` machinery), and
+//! this scan must query that. OTP source: `erts_code_purger.erl::check_proc_code/4`
+//! (`:186-245`). Until that lands, soft/hard purge are unsafe for processes
+//! that outlive their spawn frame.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -750,24 +759,24 @@ impl Default for CodeServer {
 // ---------------------------------------------------------------------------
 
 /// Returns `true` if any process in the table has its `spawn_intent` pointing
-/// at module `name` (conservative proxy for "has a frame in this module").
+/// at module `name`.
 ///
-/// v0.3 approximation: full call-stack frame scanning requires interpreter
-/// cooperation (see scope doc Open Question). We use `spawn_intent.module`
-/// as a proxy. This is conservative: it may report processes that have
-/// already returned from the relevant frame. The only consequence is that
-/// soft_purge returns `false` more often than strictly necessary, which is
-/// safe (the process is still alive and may yet call old code).
+/// KNOWN-INCORRECT proxy (see the module-level "Process-stack scanning" note):
+/// `spawn_intent` is cleared by the scheduler once a process starts running,
+/// so a process executing old code past its spawn frame is invisible here.
+/// This yields FALSE NEGATIVES -- the dangerous direction for soft_purge -- not
+/// the false positives a conservative proxy would. The correct fix is real
+/// frame-level tracking in `dreamvm-process` / `dreamvm-interp`; this scan is a
+/// placeholder until that cross-crate work lands.
 ///
 /// The comparison uses `AtomIndex::atom().as_str()` against `module_name.as_str()`.
 /// `AtomIndex` identity delegates to its wrapped `erly_symbols::Atom`, so
 /// this comparison is equivalent to an atom equality check without threading
 /// an `AtomTable` reference (ADR 0004).
 ///
-/// OTP source: `erts_code_purger.erl:186` -- `check_proc_code/4` iterates
-/// all processes and sends `{check_process_code, Mod, Hard, Ref}` to each,
-/// awaiting replies. The v0.3 proxy avoids inter-process messaging but
-/// preserves the safety invariant.
+/// OTP source: `erts_code_purger.erl:186-245` -- `check_proc_code/4` iterates
+/// all processes asking each whether it directly refers to `Mod`, returning
+/// `abort` (soft) when any still does.
 fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
     let target = module_name.as_str();
     for pid in processes.iter_pids() {
@@ -1137,7 +1146,12 @@ mod tests {
         }
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(at);
-        // Spawn a process with a spawn_intent -- triggers the conservative proxy.
+        // Manually set spawn_intent to exercise the proxy's positive branch.
+        // NOTE: this asserts the proxy logic, NOT real runtime correctness --
+        // at runtime the scheduler clears spawn_intent once the process starts,
+        // so this branch does not fire for a process running old code. The real
+        // false-negative bug needs the cross-crate live-frame fix (see the
+        // module-level Process-stack scanning note).
         let pid = pt.spawn(SpawnOpts::default());
         let at2 = AtomTable::default();
         let idx = at2.intern("m").expect("intern");
