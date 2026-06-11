@@ -223,6 +223,16 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## BIF surface gap-fill (erlang module)
 
+- **pdict BIF inventory warnings on every boot.** Under
+  `DREAM_LOG=info`, `dreamvm_bif_erlang::dispatch` warns "pdict BIF
+  erlang:get/0 | erase/0,1 | get_keys/0,1 is not registered in the
+  inventory" -- either inventory noise (the pdict BIFs dispatch via
+  the interp intercept, not the registry, so the warning is a false
+  positive to silence) or a real `#[bif]` registration gap. Surfaced
+  by the 2026-06-12 banner-hygiene chunk; became visible at all only
+  after the default-filter fix (the broken "notice" directive used to
+  swallow it).
+
 - **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
   `erts_internal`, anything implemented from a C NIF reading).** Two
   shipped `prim_tty` BIFs had invented contracts that their own unit

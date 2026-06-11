@@ -30,12 +30,12 @@ command surface as of v0.5:
 - `erl` (v0.6) -- discoverable alias for `daemon --shell` that targets the
   interactive Erlang shell. Forces `--shell` on and routes to the daemon
   path; suppresses the default `-user dreamvm_user_io` injection so OTP's
-  `user_sup` boots the real `user_drv` / `prim_tty` stack. **Known gap:** the
-  REPL does not yet evaluate input end-to-end -- `user_drv` boot reaches
-  `prim_tty_sighandler:init/1`, which calls `os:set_signal/2`, a BIF DREAM
-  does not yet provide (cross-crate: `dreamvm-interp` / signal-substrate). The
-  `dream_erl_smoke` test is `#[ignore]`d with this reason; the CLI-side wiring
-  (flag -> shell boot path) is correct, the blocker is below the CLI layer.
+  `user_sup` boots the real `user_drv` / `prim_tty` stack. The REPL is
+  fully working (zero-config OTP discovery, pty raw mode, tab completion,
+  history incl. `shell_history` persistence, OTP-faithful `q().` ordering,
+  banner-clean boot); the six `dream_erl_smoke` tests run un-ignored and
+  pin the contract end-to-end. The argv[0]=erl shim defaults to
+  shell-unless-suppressed per `user_sup:check_flags/3`.
 
 In addition, when the binary is invoked under an OTP-shim name
 (`erl`/`iex`/`elixir`/`mix`, e.g. via a `bin/erl` symlink), `argv[0]`-aware

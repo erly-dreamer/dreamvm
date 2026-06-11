@@ -121,9 +121,32 @@ fn build_filter(default_directive: &str) -> EnvFilter {
     {
         return f;
     }
+    let directive = otp_level_directive(default_directive).unwrap_or(default_directive);
     EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(default_directive))
+        .or_else(|_| EnvFilter::try_new(directive))
         .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// Map an OTP logger level name to the tracing level directive it means.
+///
+/// The default directive comes from `VmConfig::logging.level`, which speaks
+/// OTP level names (`"notice"` by default). `EnvFilter` parses a bare
+/// unknown word as a TARGET directive -- `"notice"` became "events under a
+/// target literally named `notice`, at TRACE", which matches nothing real,
+/// so the default boot dropped every tracing event including `warn!` /
+/// `error!`. The mapping mirrors the OTP-logger bridge in `backend.rs`
+/// (emergency/alert/critical -> error, notice -> info). `None` passes a
+/// genuine tracing directive (e.g. `"dreamvm_interp=trace"`, `"warn"`)
+/// through untouched.
+fn otp_level_directive(level: &str) -> Option<&'static str> {
+    Some(match level.to_ascii_lowercase().as_str() {
+        "emergency" | "alert" | "critical" => "error",
+        "warning" => "warn",
+        "notice" => "info",
+        "all" => "trace",
+        "none" => "off",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -167,6 +190,45 @@ mod tests {
         // only assert it constructs without panicking; EnvFilter has no public
         // accessor for the parsed directives.
         let _ = build_filter("warn");
+    }
+
+    /// The config default level is the OTP name "notice". EnvFilter parses a
+    /// bare "notice" as a TARGET directive (events under a target literally
+    /// named `notice`, at TRACE) -- which matches nothing real, so the
+    /// default boot dropped EVERY tracing event including warn!/error!.
+    /// OTP level names must map to tracing level directives first
+    /// (notice -> info, the same mapping the OTP-logger bridge uses).
+    #[test]
+    fn build_filter_maps_otp_level_names_to_tracing_levels() {
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::filter::LevelFilter;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // max_level_hint exposes the parsed shape: a target-directive parse
+        // of "notice" hints TRACE; the correct level mapping hints INFO.
+        let registry = tracing_subscriber::registry();
+        let filter = build_filter("notice");
+        let layered = tracing_subscriber::fmt::layer().with_filter(filter);
+        let _ = registry.with(layered); // type-check only
+        assert_eq!(
+            build_filter("notice").max_level_hint(),
+            Some(LevelFilter::INFO),
+            "OTP 'notice' must become a tracing level directive (info), \
+             not a target filter"
+        );
+        assert_eq!(
+            build_filter("warning").max_level_hint(),
+            Some(LevelFilter::WARN)
+        );
+        assert_eq!(
+            build_filter("critical").max_level_hint(),
+            Some(LevelFilter::ERROR)
+        );
+        // Real tracing directives pass through untouched.
+        assert_eq!(
+            build_filter("dreamvm_interp=trace").max_level_hint(),
+            Some(LevelFilter::TRACE)
+        );
     }
 
     // `open_log_file` is tested directly with explicit paths (the crate's
