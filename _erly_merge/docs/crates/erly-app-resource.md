@@ -135,10 +135,13 @@ pub struct App {
 
     /// Maximum number of processes the application is allowed
     /// to have. OTP spec: `pos_integer | infinity`.
+    /// Note: OTP documents `maxP` as "Deprecated - is ignored".
     pub max_p: Option<MaxLimit>,
 
-    /// Maximum restart intensity time window in seconds.
-    /// OTP spec: `pos_integer | infinity`.
+    /// Maximum time, in milliseconds, that the application is
+    /// allowed to run. After the specified time the application
+    /// terminates automatically. (Not a restart-intensity window;
+    /// distinct from `maxR`.) OTP spec: `pos_integer | infinity`.
     pub max_t: Option<MaxLimit>,
 
     /// OTP-26+ `runtime_dependencies` property: a list of
