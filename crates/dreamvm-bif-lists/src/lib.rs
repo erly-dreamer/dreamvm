@@ -6,25 +6,31 @@
 //! `#[bif]` macro (ADR 0003). Covers the load-bearing subset for OTP
 //! behaviours + Phoenix-readiness survey.
 //!
-//! v0.3: 38 pure, non-higher-order BIFs.
-//! v0.4 A4: 11 higher-order BIFs (`map/2`, `filter/2`, `foldl/3`,
-//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
-//! `dropwhile/2`, `partition/2`, `flatmap/2`) that call user-supplied
-//! `Fun` terms via `BifProcess::apply_fun`.
+//! 38 pure, non-higher-order BIFs in `BIF_REGISTRY` plus 7 higher-order
+//! BIFs in `HO_BIF_REGISTRY` (see below).
 //!
-//! ## Higher-order functions -- all dropped at v0.5
+//! ## Higher-order surface
 //!
-//! The 11 lists:* HO intercepts (`map/2`, `filter/2`, `foldl/3`,
-//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
-//! `dropwhile/2`, `partition/2`, `flatmap/2`) were apply_fun-bound and
-//! have been removed in favour of `lists.beam`'s user-module body for
-//! each. The body of each is the obvious cons-cell recursion
-//! (`fn(F, [H|T]) -> F(H), fn(F, T)`) that invokes `F(H[, Acc])` via
-//! the regular CallFun dispatch path -- not BIF-internal `apply_fun` --
-//! so funs that park on a receive inside the iteration unwind cleanly.
-//! `HO_BIF_REGISTRY` and `HoBifTable` are still present in `dispatch`
-//! as empty seams (a future HO BIF that genuinely needs the
-//! apply_fun-from-BIF path can register there).
+//! Two disjoint sets of `lists:*` higher-order functions exist:
+//!
+//! 1. **List-iteration HO functions** (`map/2`, `filter/2`, `foldl/3`,
+//!    `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
+//!    `dropwhile/2`, `partition/2`, `flatmap/2`) run via `lists.beam`'s
+//!    user-module body -- the obvious cons-cell recursion
+//!    (`fn(F, [H|T]) -> F(H), fn(F, T)`) that invokes `F(H[, Acc])` via
+//!    the regular `CallFun` dispatch path. They are NOT implemented in
+//!    this crate; the loaded `lists.beam` bytecode carries them, so funs
+//!    that park on a receive inside the iteration unwind cleanly.
+//!
+//! 2. **Native HO BIFs** (`sort/2`, `usort/2`, `merge/3`, `umerge/3`,
+//!    `filtermap/2`, `zipwith/3`, `zipwith3/4`) ARE implemented here in
+//!    [`higher_order`] and registered in `HO_BIF_REGISTRY` /
+//!    `HoBifTable`. They invoke the user-supplied `Fun` via
+//!    `BifProcess::apply_fun`. These have no pure-Erlang fallback path
+//!    that DREAM can defer to, so the crate owns them. The sync
+//!    `apply_fun` path is a known limitation (a callback that parks on a
+//!    receive trips the `apply_fun` fault); the trap-resume conversion
+//!    is tracked as deferred substrate work.
 //!
 //! ## Layer
 //!

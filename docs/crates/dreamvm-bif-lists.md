@@ -1,8 +1,9 @@
 # dreamvm-bif-lists
 
 Status: ready
-Milestone: v0.4 (A4); post-v0.4 audit (HO BIF front-guards, reverse/1
-  function_clause, sum/1 badarith, == vs =:= oracle pinning)
+Milestone: v0.6 (native HO BIFs + OTP error-class / representative-order
+  fidelity); post-v0.4 audit (reverse/1 function_clause, sum/1 badarith,
+  == vs =:= oracle pinning)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -19,16 +20,21 @@ v0.3 ships 38 pure BIFs covering construction (`reverse`, `append`, `concat`,
 `unzip3`). Each BIF is `#[bif]`-annotated; the macro generates the dispatch
 table entries.
 
-v0.4 A4 adds 11 higher-order BIFs (`map/2`, `filter/2`, `foldl/3`, `foldr/3`,
-`foreach/2`, `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`, `partition/2`,
-`flatmap/2`) via `HO_BIF_REGISTRY` and `HoBifTable`. These use
-`HoBifFn = fn(&mut dyn BifProcess, &[Term]) -> Result<Term, Exception>` so
-the BIF body can call `process.apply_fun()` to invoke the user-supplied fun.
+The crate ships seven native higher-order BIFs in `HO_BIF_REGISTRY` /
+`HoBifTable`: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
+`zipwith/3`, `zipwith3/4`. These have no pure-Erlang fallback path, so the
+crate owns them; each invokes the user-supplied `Fun` via
+`process.apply_fun()`. The list-iteration HO functions (`map/2`, `filter/2`,
+`foldl/3`, `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
+`dropwhile/2`, `partition/2`, `flatmap/2`) are NOT implemented here -- they
+run via `lists.beam`'s user-module body through the regular `CallFun`
+dispatch path.
 
-v0.4 A4 also completes the `==` vs `=:=` cleanup (post-mortem #3): all key/
-search BIFs now use `Term::cmp_equiv_eq` (BEAM `==` with numeric coercion)
-instead of Rust `==` (which was `=:=`). The change is latent until `Repr::Float`
-appears in practice but is correct by construction.
+The `==` vs `=:=` cleanup (post-mortem #3) is complete: all key/search BIFs
+use `Term::cmp_equiv_eq` (BEAM `==` with numeric coercion) instead of Rust
+`==` (which is `=:=`). Sort/merge BIFs (`sort/1`, `usort/1`, `merge/2`,
+`umerge/2`, `keysort/2`) stable-sort under the BEAM `==` ordering so
+numerically-equal `Int`/`Float` keep OTP's input-order representative.
 
 ## Scope
 
@@ -51,12 +57,19 @@ appears in practice but is correct by construction.
 - **Full `lists` module surface beyond the OTP-behaviour requirement.** v0.3
   ships the load-bearing subset; remaining `lists` BIFs land when they are
   exercised.
-- **Higher-order oracle entries** -- `sort/2`, `usort/2`, `merge/3`, `umerge/3`,
-  `filtermap/2`, `zipwith/3`, `zipwith3/4` plus the 11 existing HO BIFs all
-  ship with unit tests using a `StubProcess`; differential oracle entries
-  (`lists_oracle.toml`) for HO BIFs require `.beam` fixtures with real funs.
-  v0.6-IN (BEAM parity; the oracle test driver needs HoBifTable dispatch
-  support to route HO BIF entries).
+- **DREAM-executed higher-order oracle entries** -- the seven native HO BIFs
+  (`sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`, `zipwith/3`,
+  `zipwith3/4`) ship with `StubProcess` unit tests in `higher_order.rs`
+  (happy paths plus the OTP error classes: `case_clause` on bad ordering /
+  filtermap returns, `function_clause` on non-list args). The committed
+  `lists_oracle.toml` carries `ho_only = true` rows documenting OTP-verified
+  expected values, but the in-crate oracle driver dispatches only through
+  `BifTable` and skips them, because driving an HO BIF end-to-end needs a
+  real `P: BifProcess` whose `apply_fun` runs loaded `.beam` bytecode -- a
+  layer-7 (`dreamvm-interp`) capability that a layer-6 dev-dep cannot pull in
+  without a cycle. A lists-owned differential oracle that drives each HO BIF
+  through a real closure is the residual v0.6-IN item; the `gen-lists-oracle`
+  xtask spot-checks the HO expected values against pinned OTP in the interim.
 
 ## Definition of done
 
@@ -66,52 +79,68 @@ appears in practice but is correct by construction.
 - [x] BEAM-faithful error semantics on type errors: `badarg` for the BIF-class
       functions, `function_clause` for the single-head-clause pure-Erlang
       accessors (`last/1`, `nth/2`, `droplast/1`, `min/1`, `max/1`).
-- [x] Per-BIF oracle entries committed (94 entries in
-      `tests/oracles/lists_oracle.toml`; verified against OTP 28.3, including
-      exception class+reason and cross-type numeric coverage).
+- [x] Per-BIF oracle entries committed (`tests/oracles/lists_oracle.toml`;
+      verified against OTP 29.0.1, including exception class+reason and
+      cross-type numeric coverage). HO entries are `ho_only` placeholders
+      (see Test strategy).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
 - [x] Release-readiness walk at Z3 confirms the 7-item ADR 0005 checklist (clean).
-- [x] v0.4 A4: 11 higher-order BIFs implemented in `HO_BIF_REGISTRY` /
-      `HoBifTable`; all 18 unit tests pass.
 - [x] `==` vs `=:=` per OTP: key/search BIFs (`keyfind`, `keysearch`,
       `keymember`) use `cmp_equiv_eq` (BEAM `==`, `CMP_EQ`); `member/2` uses
       `=:=` (OTP `eq()` -- no int/float coercion); `usort`/`umerge` dedup under
-      `==`; `subtract/2` matches under `=:=`.
-- [x] v0.4 A4: interpreter dispatch wired (interp checks HO BIF tables as
-      third fallback in `CallExt` / `CallExtOnly`).
-- [x] v0.6: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
-      `zipwith/3`, `zipwith3/4` implemented in `HO_BIF_REGISTRY` /
-      `HoBifTable`; all 20 unit tests pass.
-- [ ] HO BIF oracle entries for all HO BIFs (v0.6-IN; requires HoBifTable
-      dispatch support in the oracle test driver + .beam fixture with real funs).
+      `==`; `subtract/2` matches under `=:=`. Sort/merge keep OTP's stable
+      input-order representative for `==`-equal `Int`/`Float`.
+- [x] Interpreter dispatch wired: interp checks HO BIF tables as a third
+      fallback in `CallExt` / `CallExtOnly`.
+- [x] Native HO BIFs `sort/2`, `usort/2`, `merge/3`, `umerge/3`,
+      `filtermap/2`, `zipwith/3`, `zipwith3/4` implemented in
+      `HO_BIF_REGISTRY` / `HoBifTable` with OTP-faithful error classes
+      (`case_clause` on bad fun returns, `function_clause` on non-list args);
+      `StubProcess` unit tests in `higher_order.rs` cover them.
+- [ ] DREAM-executed HO BIF oracle entries (v0.6-IN; requires `HoBifTable`
+      dispatch through a real closure in the oracle test driver -- a layer-7
+      capability, see Test strategy).
 
 ## Performance budget
 
 - **Per-BIF call overhead**: O(1) dispatch via `#[bif]` table; matches
   `dreamvm-bif-erlang` baseline.
-- **Sorting (`lists:sort/1-2`)**: O(n log n) via Rust's `sort_unstable`; measure
-  at criterion harness against C BEAM on a 10k-element list.
+- **Sorting (`lists:sort/1-2`)**: O(n log n) via Rust's stable `sort_by` (OTP
+  sort is stable); measure at criterion harness against C BEAM on a
+  10k-element list.
 - **Benchmarks**: criterion harness; baselines established as part of the B-chunk
   implementation.
 
 ## Test strategy
 
-- **Differential oracle**: 94 entries in `tests/oracles/lists_oracle.toml`
-  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle`, which
-  spot-checks representative values, the `function_clause` error class+reason
-  (`last([])`, `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`,
-  `member`) against live `erl`. Coverage: 38 BIFs shipped; every BIF has at
-  least one happy-path entry and error-path entries (with class+reason) for the
-  common cases. Cross-type numeric `==`/`=:=` is additionally pinned by the
-  `cross_type_numeric` integration test, since the oracle TOML parser does not
-  yet accept float literals.
-- **Oracle gap (HO BIFs)**: all higher-order BIFs (`foldl/3`, `foldr/3`,
-  `map/2`, `filter/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
-  `flatmap/2`, `filtermap/2`, `sort/2`, `usort/2`, `merge/3`, `umerge/3`,
-  `zipwith/3`, `zipwith3/4`) have no oracle entries; they ship with unit
-  tests via `StubProcess` but `.beam`-fixture-backed oracle entries require
-  HoBifTable dispatch support in the oracle test driver. v0.6-IN (BEAM parity).
+- **Differential oracle**: `tests/oracles/lists_oracle.toml` is a
+  maintainer-curated set verified against OTP 29.0.1. The committed file is
+  the spine of `tests/oracle.rs`, which dispatches each non-HO entry through
+  `BifTable` and asserts DREAM matches the OTP-verified value (including
+  exception class + reason). `cargo xtask gen-lists-oracle` spot-checks
+  representative values, the `function_clause` error class (`last([])`,
+  `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`, `member`)
+  against live `erl`; it does not rewrite the TOML (see Oracle curation below).
+  Coverage: 38 non-HO BIFs, each with at least one happy-path entry plus
+  error-path entries for the common cases. Cross-type numeric `==`/`=:=` --
+  including the int/float representative-order behaviour of sort/merge -- is
+  additionally pinned by the `cross_type_numeric` integration test.
+- **HO oracle rows (`ho_only`)**: the higher-order rows in the oracle document
+  OTP-verified expected values but are skipped by `tests/oracle.rs` (it
+  dispatches only through `BifTable`). Driving an HO BIF end-to-end needs a
+  real `P: BifProcess` whose `apply_fun` runs loaded bytecode -- a layer-7
+  capability a layer-6 dev-dep cannot pull in without a cycle. The seven
+  native HO BIFs are covered by `StubProcess` unit tests in `higher_order.rs`
+  (happy paths + OTP error classes); a DREAM-executed HO oracle is the v0.6-IN
+  residual. In the interim `gen-lists-oracle` spot-checks the HO expected
+  values against pinned OTP.
+- **Oracle curation**: the oracle file is maintainer-curated and verified
+  against OTP, NOT auto-generated. `gen-lists-oracle` spot-checks live `erl`
+  rather than rewriting the TOML (the posture every oracle generator in
+  `crates/xtask/src/oracle/` takes). After an OTP bump, update the TOML and
+  its provenance block by hand, re-running the spot-checks to confirm the new
+  OTP still produces the committed values. See ADR 0008.
 - **Constructed-input tests**: type-error paths (`badarg`) for each BIF.
 - **Real fixtures**: integration via `ring.beam` and OTP-behaviour `.beam` files
   (these exercise `lists` indirectly).
@@ -129,26 +158,34 @@ Layer-6 crate per ADR 0002.
   imported directly in `src/` but must remain in Cargo.toml.
 - `dreamvm-bif-macro` (proc-macro, compile-time only) -- `#[bif]` attribute.
 
-## Post-v0.4 audit additions
+## Error-semantics fidelity notes
 
-### Higher-order BIF front-guards
+### Native HO BIF error classes
 
-`map/2`, `filter/2`, `foldl/3`, `foldr/3`, `foreach/2`, `any/2`, `all/2`,
-`takewhile/2`, `dropwhile/2`, `partition/2`, `flatmap/2` now check
-`is_function(Fun, Arity)` at the entry guard and raise `error:function_clause`
-when the argument is not a fun of the right arity. Previously these BIFs would
-raise a less precise error (often `badarg`) or crash. OTP's list BIF stubs have
-explicit is_function guards in their Erlang wrappers.
+The seven native HO BIFs guard the fun argument with `is_function(Fun, Arity)`
+and raise `error:function_clause` when it is not a fun of the right arity (or
+when the list argument is not a proper list -- the OTP wrappers pattern-match
+the list spine). `sort/2`, `usort/2`, `merge/3`, `umerge/3` raise
+`error:{case_clause, V}` when the ordering fun returns a non-boolean, and
+`filtermap/2` raises `error:{case_clause, V}` when the callback returns
+anything other than `false`, `true`, or `{true, Val}` -- matching OTP's
+`case Fun(...) of ... end` scrutiny. Verified against live OTP 29.0.1.
 
 ### `lists:reverse/1` error class
 
 `reverse/1` on a non-list argument raises `error:function_clause` (was
-`error:badarg`). Verified against live OTP 28.3.
+`error:badarg`). Verified against live OTP 29.0.1.
 
 ### `lists:sum/1` element error
 
 `sum/1` with a non-number element raises `error:badarith` (was `error:badarg`).
-Verified against live OTP 28.3.
+Verified against live OTP 29.0.1.
+
+### `lists:concat/1` float element
+
+`concat/1` stringifies float elements via `float_to_list/1`
+(`[{scientific, 20}]`, C `%.20e`), matching OTP's `thing_to_list/1`
+(`lib/stdlib/src/lists.erl:1285`). Verified against live OTP 29.0.1.
 
 ## Open questions
 
