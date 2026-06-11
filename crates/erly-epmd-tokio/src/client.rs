@@ -43,7 +43,10 @@ const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Write all bytes in `buf` to `stream`.
 async fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<(), EpmdTokioError> {
-    stream.write_all(buf).await.map_err(EpmdTokioError::Write)
+    stream
+        .write_all(buf)
+        .await
+        .map_err(|source| EpmdTokioError::Write { source })
 }
 
 /// Read exactly `n` bytes from `stream` into a new `Vec`.
@@ -91,7 +94,7 @@ async fn read_exact_n_inner(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>,
                     },
                 });
             }
-            Err(source) => return Err(EpmdTokioError::Read(source)),
+            Err(source) => return Err(EpmdTokioError::Read { source }),
         }
     }
     Ok(buf)
@@ -139,7 +142,7 @@ async fn read_to_eof_inner(stream: &mut TcpStream) -> Result<Vec<u8>, EpmdTokioE
                 }
                 return Ok(buf);
             }
-            Err(source) => return Err(EpmdTokioError::Read(source)),
+            Err(source) => return Err(EpmdTokioError::Read { source }),
         }
     }
 }
@@ -246,7 +249,6 @@ impl Eq for EpmdRegistration {}
 #[derive(Debug, Clone)]
 pub struct EpmdClient {
     addr: SocketAddr,
-    port: u16,
     reply_timeout: Duration,
 }
 
@@ -257,10 +259,8 @@ impl EpmdClient {
     /// for subsequent method calls. The per-reply deadline defaults to 10
     /// seconds, matching OTP's `after 10000` guards.
     pub fn new(addr: SocketAddr) -> Self {
-        let port = addr.port();
         Self {
             addr,
-            port,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
     }
@@ -273,10 +273,8 @@ impl EpmdClient {
     /// OTP's `after 10000` guards in `erl_epmd.erl`.
     #[doc(hidden)]
     pub fn with_reply_timeout(addr: SocketAddr, reply_timeout: Duration) -> Self {
-        let port = addr.port();
         Self {
             addr,
-            port,
             reply_timeout,
         }
     }
@@ -341,12 +339,12 @@ impl EpmdClient {
         // potentially large body from a wrong-instance reply.
         let header = read_exact_n(&mut stream, 4, self.reply_timeout).await?;
         let epmd_port = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        if epmd_port != u32::from(self.port) {
+        if epmd_port != u32::from(self.addr.port()) {
             // Drop the stream: closes the socket without reading the body.
             drop(stream);
             return Err(EpmdTokioError::EpmdPortMismatch {
                 got: epmd_port,
-                expected: self.port,
+                expected: self.addr.port(),
             });
         }
 

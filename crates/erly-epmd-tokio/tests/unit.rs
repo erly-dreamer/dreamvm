@@ -238,7 +238,10 @@ async fn port_please_closed_before_reply() {
             EpmdTokioError::Closed {
                 stage: CloseStage::BeforeReply
             }
-        ) | matches!(err, EpmdTokioError::Write(_) | EpmdTokioError::Read(_)),
+        ) | matches!(
+            err,
+            EpmdTokioError::Write { .. } | EpmdTokioError::Read { .. }
+        ),
         "expected Closed(BeforeReply) or I/O error, got: {err}"
     );
 }
@@ -336,7 +339,10 @@ async fn names_connection_closed_before_reply() {
             EpmdTokioError::Closed {
                 stage: CloseStage::BeforeReply
             }
-        ) | matches!(err, EpmdTokioError::Write(_) | EpmdTokioError::Read(_)),
+        ) | matches!(
+            err,
+            EpmdTokioError::Write { .. } | EpmdTokioError::Read { .. }
+        ),
         "expected Closed(BeforeReply) or I/O error, got: {err}"
     );
 }

@@ -52,12 +52,20 @@ pub enum EpmdTokioError {
     },
 
     /// Writing to the socket failed.
-    #[error("epmd socket write failed: {0}")]
-    Write(#[source] std::io::Error),
+    #[error("epmd socket write failed: {source}")]
+    Write {
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// Reading from the socket failed.
-    #[error("epmd socket read failed: {0}")]
-    Read(#[source] std::io::Error),
+    #[error("epmd socket read failed: {source}")]
+    Read {
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// The connection was closed unexpectedly.
     #[error("epmd connection closed {stage}")]

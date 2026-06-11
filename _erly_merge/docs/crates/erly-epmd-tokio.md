@@ -36,8 +36,8 @@ pub enum TimeoutStage { Connect, Read }
 
 pub enum EpmdTokioError {
     Connect { addr: SocketAddr, source: io::Error },
-    Write(io::Error),
-    Read(io::Error),
+    Write { source: io::Error },
+    Read { source: io::Error },
     Closed { stage: CloseStage },
     Timeout { stage: TimeoutStage },
     Encode(erly_epmd::EpmdError),
