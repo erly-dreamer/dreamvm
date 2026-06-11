@@ -162,18 +162,79 @@ branch in `erl_sys_common_misc.c`.
 - `application:load/1` reads a real on-disk `.app` end to end against the
   mise-pinned OTP install (a real on-disk `.app`, not a committed fixture --
   the ADR 0010 discipline).
-- Differential oracle entries for the reply-shape envelopes (`{ok, Bin}` /
-  `{error, enoent}` etc.) per ADR 0008.
+- Reply-shape envelopes (`{ok, Bin}` / `{error, Posix}` / `{error, badarg}` /
+  closed-handle `{error, einval}` etc.) are pinned by real on-disk
+  round-trip tests asserting the OTP-verified shape, each citing the OTP
+  source (`prim_file.erl` / `prim_file_nif.c`) it matches. A *generated*
+  ADR 0008 differential oracle (committed artifact + `gen-file-oracle`
+  xtask) is not yet wired -- see `Test strategy` below.
 - All workspace gates green (fmt, clippy, build, test, check-layers).
 
 ## Definition of done (v0.6 Chain F) -- shipped
 
-- All prim_file write-side BIFs registered, dispatched, tested with real
-  on-disk round-trips (43 tests total across read + write).
+- All prim_file write-side and streaming BIFs registered, dispatched, and
+  tested with real on-disk round-trips (integration suites in `tests/` plus
+  per-module unit tests under `src/`).
 - `file:*` module-level intercept in dreamvm-interp routes common ops to
   `prim_file:*` BIFs without requiring `file_server_2` to be running.
 - `file:native_name_encoding/0` reads OS locale (not hardcoded).
 - Workspace gate green.
+
+## Performance budget
+
+This crate is a thin marshalling layer; it adds no algorithmic work of its
+own. The cost model:
+
+- Whole-file and stat operations (`read_file/1`, `read_file_info/*`,
+  `list_dir/1`, `write_file/*`, the metadata ops) are O(bytes) /
+  O(dirents) in the underlying `std::fs` syscall plus the Term marshalling
+  of the result. They run synchronously on the calling slot; the boot-path
+  reads they serve are small, so blocking the slot for the syscall duration
+  is acceptable (a sub-millisecond `.app` / `sys.config` read).
+- The potentially long-running positioned / streaming operations (`pread`,
+  `pwrite`, `sync`, `datasync`, `copy/3`, `sendfile/8`) MUST NOT block the
+  scheduler thread. They offload the blocking I/O to the tokio blocking
+  pool and `BifReturn::Trap` so other BEAM processes keep running while a
+  large copy / sendfile is in flight.
+
+No dedicated criterion suite yet: the operations bottom out in single
+syscalls, so the meaningful budget is "do not wedge the scheduler", which
+the trap design enforces structurally rather than by a measured bound. A
+criterion harness is warranted only if a profile shows marshalling
+overhead dominating a realistic boot or static-file-serving workload.
+
+## Test strategy
+
+- **Real fixtures.** Every BIF is exercised against real on-disk state
+  under a `tempfile::TempDir` (no mocks): integration suites in `tests/`
+  (`prim_file_bifs.rs`, `prim_file_copy.rs`, `prim_file_sendfile.rs`) plus
+  per-module unit tests under `src/` for the streaming ops. The reply
+  shapes asserted are the OTP-verified envelopes, and each non-obvious case
+  cites the OTP source (`prim_file.erl` / `prim_file_nif.c` /
+  `prim_inet.erl`) it matches -- the test bodies are the documentation of
+  the BEAM contract.
+- **Behaviour-must-match focus.** The error discipline is the spine:
+  non-path args -> `{error, badarg}`, closed descriptors -> `{error,
+  einval}` (and `pwrite/2` -> `{error, {0, einval}}`), malformed `Opts` ->
+  `function_clause`, `exclusive` open of an existing file -> `{error,
+  eexist}`, non-integer `sendfile/8` `Bytes` -> `{error, badarg}`. Each is
+  pinned by a failing-test-before-fix case.
+- **Generated differential oracle (ADR 0008): not yet wired.** There is no
+  committed `dreamvm-bif-file` oracle artifact and no `gen-file-oracle`
+  xtask subcommand; the real-fixture OTP-shape tests above stand in for it.
+  Wiring a generated file-oracle is xtask-layer work (a new oracle module +
+  generator + committed artifacts) tracked outside this crate.
+
+## Runtime stance
+
+Async-permitted, slot-aware. Synchronous `std::fs` for whole-file / stat
+ops on the calling slot (per `docs/stewardship/resilience.md`: sync
+syscalls wrapped in tokio types must use `std::fs` directly, never
+`Handle::block_on`). Genuinely long-running positioned / streaming I/O
+returns `BifReturn::Trap(future)` and runs on the tokio blocking pool so
+the scheduler thread is not frozen, with an off-slot synchronous fallback
+for unit tests. Inherits the BIF trap/resume convention from ADR 0011's
+amendment in ADR 0012.
 
 ## Out of scope
 
@@ -207,16 +268,12 @@ branch in `erl_sys_common_misc.c`.
 - **`FileHost` + `NodeSubstrate` consumption.** The eventual model for
   `file_server_2`'s gen-call routing once DREAM impls `NodeSubstrate` on
   its scheduler/process table (ADR 0034). v0.6 architectural item.
-- **Async file I/O off the scheduler thread.** Blocking `std::fs` on the
-  calling slot is acceptable at current scale; the boot-path reads are
-  small. The K1 BIF trap/resume convention can later move large writes off
-  the scheduler the same way socket I/O traps. Engineering reason: no
-  large-file path surfaces a scheduler-blocking issue yet. v0.6-IN (trigger:
-  performance profile shows scheduler blocking on file I/O).
-- **`prim_file:sendfile/5`, `advise/5`, `allocate/4`, `datasync/1`,
-  `sync/1`, `position/2`, `truncate/1`, `pread/{2,3}`, `pwrite/{2,3}`.**
-  Niche operations not on any current boot or acceptance path. Register on
-  demand when a real consumer surfaces.
+- **`prim_file:advise/5`, `allocate/4`.** Niche `posix_fadvise(2)` /
+  `posix_fallocate(2)` hints not on any current boot or acceptance path.
+  Register on demand when a real consumer surfaces. (`sendfile/8`,
+  `datasync/1`, `sync/1`, `position/2`, `truncate/1`, `pread/{2,3}`,
+  `pwrite/{2,3}`, `read/2`, `copy/3`, `ipread_s32bu_p32bu/3` are NO LONGER
+  deferred -- they ship in Chain F; see `BIF_REGISTRY` in `dispatch.rs`.)
 - **`prim_file:write_file_info/{2,3}`.** Write stat metadata (mtime, mode,
   etc.). Not on any current boot path; deferred until a consumer surfaces.
 

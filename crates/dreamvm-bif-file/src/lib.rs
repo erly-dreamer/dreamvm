@@ -8,10 +8,10 @@
 //! erly owns the semantics; DREAM owns only the registration / Term marshalling
 //! layer between the interpreter and erly's handlers.
 //!
-//! ## v0.5 Phase 1 scope
+//! ## Surface
 //!
-//! Phase 1's DoD is `application:load/1` reading a real `.app` off disk
-//! without `undef`. The OTP boot path for `application:load/1` is:
+//! The crate began as a v0.5 boot-path read subset (whose DoD was
+//! `application:load/1` reading a real `.app` off disk without `undef`):
 //!
 //! ```text
 //! application:load/1
@@ -22,27 +22,38 @@
 //!   -> prim_file:read_file/1     (whole-file read, no file_server_2)
 //! ```
 //!
-//! Plus `erl_scan` + `erl_parse` (interpreted Erlang) on the resulting binary
-//! to produce the `{application, Name, Keys}` term. **`file:consult/1` is
-//! explicitly NOT on this path** -- `application_controller.erl` even has the
-//! comment "We can't use file:consult/1 here. Too bad." (line 2008).
+//! (`file:consult/1` is explicitly NOT on this path --
+//! `application_controller.erl` even notes "We can't use file:consult/1 here.
+//! Too bad.")
 //!
-//! So the v0.5 Phase 1 surface registered here is:
+//! v0.6 Chain F broadened it to the full prim_file write + streaming surface.
+//! The registered surface today (see [`BIF_REGISTRY`] for the canonical list):
 //!
-//! - `prim_file:read_file/1` -- `{ok, Binary} | {error, Posix}`.
-//! - `prim_file:read_file_info/1` -- `{ok, #file_info{}} | {error, Posix}`,
-//!   posix-integer times (the NIF boundary shape, `prim_file_nif.c`).
-//! - `prim_file:list_dir/1` -- `{ok, [Charlist]} | {error, Posix}`, UTF-8
-//!   decoded names with a latin-1 byte-per-char fallback.
-//! - `prim_file:get_cwd/0` -- `{ok, Charlist} | {error, Posix}`.
-//! - `prim_file:set_cwd/1` -- `ok | {error, Posix}`.
-//! - `erl_prim_loader:read_file/1` -- `{ok, Bin} | error`. The gen_server's
-//!   external API: any `{error, _}` from `prim_file` downgrades to bare
-//!   `error`, matching `erl_prim_loader.erl`'s contract.
+//! - Read side: `prim_file:read_file/1`, `read_file_info/{1,2}`,
+//!   `read_link_info/{1,2}`, `read_link/1`, `read_link_all/1`, `list_dir/1`,
+//!   `get_cwd/0`, `set_cwd/1`, `erl_prim_loader:read_file/1`,
+//!   `file:native_name_encoding/0`.
+//! - Write side: `write_file/{2,3}`, `open/2`, `write/2`, `close/1`,
+//!   `delete/1`, `rename/2`, `make_dir/1`, `del_dir/1`, `make_link/2`,
+//!   `make_symlink/2`.
+//! - Positioned / streaming I/O: `read/2`, `position/2`, `truncate/1`,
+//!   `pread/{2,3}`, `pwrite/{2,3}`, `ipread_s32bu_p32bu/3`, `sync/1`,
+//!   `datasync/1`, `copy/3`, `sendfile/8`.
 //!
-//! Everything else in the prim_file / file / file_server_2 surface is deferred
-//! to the empirical Phase 3-5 boot loop -- see `docs/crates/dreamvm-bif-file.md`
-//! for the full deferral list and engineering reasons.
+//! The `file_server_2` registered process and the Pid-based `file_io_server`
+//! streaming device remain deferred -- see `docs/crates/dreamvm-bif-file.md`
+//! for the deferral list and engineering reasons.
+//!
+//! ## Runtime stance
+//!
+//! Whole-file and stat operations run synchronously on the calling slot using
+//! `std::fs` directly (per `docs/stewardship/resilience.md`: sync syscalls
+//! wrapped in tokio types must not `block_on` the scheduler thread). The
+//! potentially long-running positioned / streaming operations (`pread`,
+//! `pwrite`, `sync`, `datasync`, `copy`, `sendfile`) offload their blocking
+//! I/O to the tokio blocking pool and return `BifReturn::Trap` so the
+//! scheduler thread is not wedged; an off-slot fallback drives the future
+//! synchronously for unit tests.
 //!
 //! ## Why intercept at this level (not load `prim_file.beam`)
 //!
@@ -61,10 +72,12 @@
 //! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Depends on
 //! `dreamvm-term` (4), `dreamvm-error` (5), `dreamvm-bif-traits` (5),
 //! `dreamvm-bif-macro` (build-time proc-macro), `dreamvm-atom-table` (5),
-//! `erly-file-host-core` (erly host tier, external), `erly-file` (erly
-//! foundation, external), `erly-symbols` (erly identity, external). No async,
-//! no scheduler dependency, no process-table dependency -- the file_server_2
-//! registered process is Phase 3-5 work.
+//! `dreamvm-resources` (the async-BIF trap substrate), `dreamvm-bif-inet`
+//! (same-layer, for `sendfile/8`'s socket-fd extraction), plus
+//! `erly-file-host-core` / `erly-file` / `erly-symbols` (external erly tiers).
+//! The streaming operations are tokio-backed and trap off the scheduler slot;
+//! the `file_server_2` registered process remains deferred (no process-table
+//! dependency here yet).
 
 #![forbid(unsafe_code)]
 
