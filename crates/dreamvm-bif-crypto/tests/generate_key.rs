@@ -587,20 +587,246 @@ fn generate_key_unknown_curve_returns_notsup() {
         .lookup("crypto", "generate_key", 2)
         .expect("generate_key/2 registered");
 
+    // x448 remains deferred (no Rust X448 backend); it raises notsup like OTP
+    // does on an OpenSSL build without the curve. (x25519 IS backed -- see the
+    // X25519 KAT tests below.)
     let result =
-        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x25519")]));
+        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x448")]));
 
-    let err = result.expect_err("x25519 must raise notsup");
+    let err = result.expect_err("x448 must raise notsup");
     let reason = match err.value.into_repr() {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(
         reason, "notsup",
-        "x25519 must raise error:notsup (deferred curve)"
+        "x448 must raise error:notsup (deferred curve)"
     );
 
     eprintln!("generate_key_unknown_curve_returns_notsup: error:notsup as expected");
+}
+
+// ---------------------------------------------------------------------------
+// ECDH X25519 (RFC 7748 known-answer vectors, cross-checked live against
+// OTP 29.0.1: byte order matches OTP's raw 32-byte little-endian encoding).
+// ---------------------------------------------------------------------------
+
+/// Decode a lowercase-hex string into bytes (test-local; the crate proper does
+/// not need a hex decoder).
+fn unhex(s: &str) -> Vec<u8> {
+    assert!(
+        s.len().is_multiple_of(2),
+        "hex string must have even length"
+    );
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+#[test]
+fn generate_key_x25519_derives_rfc7748_public_key() {
+    // RFC 7748 6.1: Alice's private scalar -> her public key. OTP 29.0.1 returns
+    // exactly this public key for generate_key(ecdh, x25519, AlicePriv).
+    let alice_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let alice_pub_expected =
+        unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+
+    let tbl = BifTable::new();
+    let gen3 = tbl
+        .lookup("crypto", "generate_key", 3)
+        .expect("generate_key/3 registered");
+    let res = unwrap_or_panic(
+        tbl.dispatch(
+            gen3,
+            &[
+                atom_term("ecdh"),
+                atom_term("x25519"),
+                bin_term(alice_priv.clone()),
+            ],
+        ),
+        "generate_key(ecdh, x25519, AlicePriv)",
+    );
+    let (pub_t, priv_t) = unpack_tuple2(res, "x25519 keypair");
+    let pub_bytes = binary_bytes(pub_t, "x25519 public");
+    let priv_bytes = binary_bytes(priv_t, "x25519 private");
+
+    assert_eq!(pub_bytes.len(), 32, "x25519 public key is 32 bytes");
+    assert_eq!(priv_bytes.len(), 32, "x25519 private key is 32 bytes");
+    assert_eq!(
+        pub_bytes, alice_pub_expected,
+        "x25519 public key must match RFC 7748 6.1 (and OTP byte order)"
+    );
+    assert_eq!(
+        priv_bytes, alice_priv,
+        "3-arity form round-trips the supplied private scalar (OTP: priv_roundtrip)"
+    );
+}
+
+#[test]
+fn generate_key_x25519_random_shapes() {
+    let tbl = BifTable::new();
+    let gen2 = tbl
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+    let res = unwrap_or_panic(
+        tbl.dispatch(gen2, &[atom_term("ecdh"), atom_term("x25519")]),
+        "generate_key(ecdh, x25519)",
+    );
+    let (pub_t, priv_t) = unpack_tuple2(res, "x25519 keypair");
+    assert_eq!(binary_bytes(pub_t, "pub").len(), 32);
+    assert_eq!(binary_bytes(priv_t, "priv").len(), 32);
+}
+
+#[test]
+fn compute_key_x25519_rfc7748_shared_secret() {
+    // RFC 7748 6.1 full vector.
+    let alice_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let alice_pub = unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    let bob_priv = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let bob_pub = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let shared_expected = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+    let tbl = BifTable::new();
+    let compute = tbl
+        .lookup("crypto", "compute_key", 4)
+        .expect("compute_key/4 registered");
+
+    // Alice computes with Bob's public + her private.
+    let s_alice = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[
+                    atom_term("ecdh"),
+                    bin_term(bob_pub),
+                    bin_term(alice_priv),
+                    atom_term("x25519"),
+                ],
+            ),
+            "compute_key alice",
+        ),
+        "alice shared",
+    );
+    // Bob computes with Alice's public + his private.
+    let s_bob = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[
+                    atom_term("ecdh"),
+                    bin_term(alice_pub),
+                    bin_term(bob_priv),
+                    atom_term("x25519"),
+                ],
+            ),
+            "compute_key bob",
+        ),
+        "bob shared",
+    );
+
+    assert_eq!(
+        s_alice, shared_expected,
+        "X25519 shared secret must match RFC 7748 6.1 (and OTP byte order)"
+    );
+    assert_eq!(s_alice, s_bob, "both sides derive the same shared secret");
+}
+
+#[test]
+fn compute_key_x25519_round_trip_random() {
+    let tbl = BifTable::new();
+    let gen2 = tbl.lookup("crypto", "generate_key", 2).unwrap();
+    let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
+
+    let (pub_a, priv_a) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(gen2, &[atom_term("ecdh"), atom_term("x25519")]),
+            "gen a",
+        ),
+        "a",
+    );
+    let (pub_b, priv_b) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(gen2, &[atom_term("ecdh"), atom_term("x25519")]),
+            "gen b",
+        ),
+        "b",
+    );
+
+    let s1 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("ecdh"), pub_b, priv_a, atom_term("x25519")],
+            ),
+            "compute a",
+        ),
+        "s1",
+    );
+    let s2 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("ecdh"), pub_a, priv_b, atom_term("x25519")],
+            ),
+            "compute b",
+        ),
+        "s2",
+    );
+    assert_eq!(s1, s2, "ECDH shared secrets agree");
+    assert_eq!(s1.len(), 32);
+}
+
+#[test]
+fn compute_key_ecdh_secp256r1_round_trip() {
+    // P-256 ECDH: generate two keypairs, both sides derive the same 32-byte
+    // X-coordinate shared secret. (OTP compute_key(ecdh, Pub, Priv, secp256r1)
+    // returns the 32-byte X-coordinate, verified live against OTP 29.0.1.)
+    let tbl = BifTable::new();
+    let gen2 = tbl.lookup("crypto", "generate_key", 2).unwrap();
+    let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
+
+    let (pub_a, priv_a) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(gen2, &[atom_term("ecdh"), atom_term("secp256r1")]),
+            "gen a",
+        ),
+        "a",
+    );
+    let (pub_b, priv_b) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(gen2, &[atom_term("ecdh"), atom_term("secp256r1")]),
+            "gen b",
+        ),
+        "b",
+    );
+
+    let s1 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("ecdh"), pub_b, priv_a, atom_term("secp256r1")],
+            ),
+            "compute a",
+        ),
+        "s1",
+    );
+    let s2 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("ecdh"), pub_a, priv_b, atom_term("secp256r1")],
+            ),
+            "compute b",
+        ),
+        "s2",
+    );
+    assert_eq!(s1, s2, "P-256 ECDH shared secrets agree");
+    assert_eq!(
+        s1.len(),
+        32,
+        "P-256 shared secret is the 32-byte X-coordinate"
+    );
 }
 
 #[test]

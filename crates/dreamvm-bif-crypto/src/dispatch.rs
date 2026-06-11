@@ -19,7 +19,9 @@ use crate::cipher::{
     bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
 use crate::exor::bif_exor_2_shim;
-use crate::generate_key::{bif_generate_key_2_shim, bif_generate_key_3_shim};
+use crate::generate_key::{
+    bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
+};
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
@@ -29,7 +31,7 @@ use crate::pki::{
 };
 use crate::pubkey::{
     bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim,
-    bif_verify_5_shim,
+    bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
 };
 use crate::rand::bif_strong_rand_bytes_1_shim;
 use crate::streaming::{
@@ -343,6 +345,22 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: CRYPTO_VERIFY_COST,
         func: bif_verify_5_shim,
     },
+    // crypto:sign/5 + verify/6 -- RSA padding options (PKCS#1 v1.5 + PSS).
+    // OTP source: lib/crypto/src/crypto.erl:sign/5, verify/6.
+    BifEntry {
+        module: "crypto",
+        function: "sign",
+        arity: 5,
+        cost: CRYPTO_SIGN_COST,
+        func: bif_sign_5_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "verify",
+        arity: 6,
+        cost: CRYPTO_VERIFY_COST,
+        func: bif_verify_6_shim,
+    },
     // ---------------------------------------------------------------------------
     // v0.6 key generation: crypto:generate_key/{2,3}
     // OTP source: lib/crypto/src/crypto.erl:generate_key/{2,3}
@@ -361,6 +379,15 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CRYPTO_GENERATE_KEY_COST,
         func: bif_generate_key_3_shim,
+    },
+    // crypto:compute_key/4 -- ECDH shared-secret derivation (x25519 + NIST curves).
+    // OTP source: lib/crypto/src/crypto.erl:compute_key/4.
+    BifEntry {
+        module: "crypto",
+        function: "compute_key",
+        arity: 4,
+        cost: CRYPTO_GENERATE_KEY_COST,
+        func: bif_compute_key_4_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-1: public_key:pem_decode/1

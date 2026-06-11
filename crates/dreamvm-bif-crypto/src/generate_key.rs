@@ -76,11 +76,19 @@
 //!             `lib/crypto/src/crypto.erl:generate_key/2,3` (eddsa arm).
 //! Backend: `ring::signature::Ed25519KeyPair` + `ring::rand::SystemRandom`.
 //!
+//! ## ECDH (X25519)
+//!
+//! `crypto:generate_key(ecdh, x25519)` -> `{PubBin, PrivBin}` where both are
+//! raw 32-byte little-endian encodings (RFC 7748). `crypto:compute_key(ecdh,
+//! OthersPub, MyPriv, x25519)` -> the raw 32-byte shared secret.
+//! Backend: `x25519-dalek` (its raw byte encoding matches OTP byte-for-byte).
+//! OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path).
+//!
 //! ## Deferred types
 //!
-//! `x25519` / `x448` / `srp` -- deferred. Raises `error:notsup` rather than
-//! `badarg`, matching OTP behaviour when the NIF is present but the curve is
-//! unsupported by the OpenSSL build in use.
+//! `x448` / `srp` -- deferred. Raises `error:notsup` rather than `badarg`,
+//! matching OTP behaviour when the NIF is present but the curve is unsupported
+//! by the OpenSSL build in use.
 
 use std::sync::OnceLock;
 
@@ -224,6 +232,146 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_term = biguint_to_fixed_term(&priv_scalar, 48);
 
     Ok(make_tuple2(Term(Repr::Binary(pub_bytes)), priv_term))
+}
+
+// ---------------------------------------------------------------------------
+// ECDH: X25519 (Curve25519)
+// ---------------------------------------------------------------------------
+
+/// Generate or re-derive an X25519 key pair.
+///
+/// OTP `crypto:generate_key(ecdh, x25519)` returns `{PubBin, PrivBin}` where
+/// both are raw 32-byte little-endian encodings (RFC 7748). The 3-arity form
+/// accepts an existing 32-byte private key and re-derives the public key.
+///
+/// x25519-dalek's `StaticSecret::to_bytes()` and `PublicKey::to_bytes()` emit
+/// exactly that raw 32-byte encoding, matching OTP byte-for-byte. Verified live
+/// against OTP 29.0.1 with the RFC 7748 6.1 test vector (Alice's private key
+/// `77076d0a...` -> public `8520f009...`).
+///
+/// OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path),
+///             `lib/crypto/src/crypto.erl:generate_key/2,3` (ecdh arm).
+fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let secret: StaticSecret = if is_undefined(priv_term) {
+        StaticSecret::random_from_rng(rand::rngs::OsRng)
+    } else {
+        let bytes = match &priv_term.0 {
+            Repr::Binary(b) => b.clone(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+        };
+        let arr: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+        StaticSecret::from(arr)
+    };
+
+    // OTP returns the private key as the caller supplied / as generated. The
+    // dalek `StaticSecret` does not clamp on storage, so to_bytes() round-trips
+    // the supplied seed exactly (matching OTP's priv_roundtrip == true).
+    let pub_key = PublicKey::from(&secret);
+    let pub_bytes = pub_key.to_bytes().to_vec();
+    let priv_bytes = secret.to_bytes().to_vec();
+
+    Ok(make_tuple2(
+        Term(Repr::Binary(pub_bytes)),
+        Term(Repr::Binary(priv_bytes)),
+    ))
+}
+
+/// Compute the X25519 ECDH shared secret: `compute_key(ecdh, OthersPub, MyPriv,
+/// x25519)`. Returns the raw 32-byte shared secret (RFC 7748). Verified against
+/// OTP 29.0.1 with the RFC 7748 6.1 vector (shared secret `4a5d9d5b...`).
+///
+/// OTP source: `lib/crypto/c_src/ec.c` (X25519 ECDH path).
+fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let pub_bytes = match &others_pub.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
+    };
+    let priv_bytes = match &my_priv.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+
+    let pub_arr: [u8; 32] = pub_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let priv_arr: [u8; 32] = priv_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    let secret = StaticSecret::from(priv_arr);
+    let their_pub = PublicKey::from(pub_arr);
+    let shared = secret.diffie_hellman(&their_pub);
+
+    Ok(Term(Repr::Binary(shared.as_bytes().to_vec())))
+}
+
+/// Compute the P-256 / P-384 ECDH shared secret: the raw X-coordinate of the
+/// shared point, big-endian, field-width bytes (32 for P-256, 48 for P-384).
+/// Matches OTP `crypto:compute_key(ecdh, OthersPub, MyPriv, secp256r1|secp384r1)`
+/// which returns the 32/48-byte X-coordinate.
+///
+/// OTP source: `lib/crypto/c_src/ec.c` (`ECDH_compute_key` -> X-coordinate).
+fn ecdh_p256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    use p256::ecdh::diffie_hellman;
+    use p256::{PublicKey, SecretKey};
+
+    let priv_bytes = match &my_priv.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+    let pub_bytes = match &others_pub.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 32)?)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+    Ok(Term(Repr::Binary(shared.raw_secret_bytes().to_vec())))
+}
+
+fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    use p384::ecdh::diffie_hellman;
+    use p384::{PublicKey, SecretKey};
+
+    let priv_bytes = match &my_priv.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+    let pub_bytes = match &others_pub.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 48)?)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+    Ok(Term(Repr::Binary(shared.raw_secret_bytes().to_vec())))
+}
+
+/// Left-pad a big-endian scalar to `width` bytes (OTP accepts key_integer()
+/// scalars of any width and left-pads to the field order). Over-width is a bad
+/// key: `SecretKey::from_slice` would reject it anyway.
+fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
+    if scalar.len() > width {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let mut padded = vec![0u8; width - scalar.len()];
+    padded.extend_from_slice(scalar);
+    Ok(padded)
 }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +569,8 @@ fn dispatch_generate_key(
             match curve.as_str() {
                 "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
                 "secp384r1" => ecdh_p384_generate(priv_in),
-                // x25519 / x448 deferred: no x25519-dalek dep yet.
+                "x25519" => x25519_generate(priv_in),
+                // x448 deferred: no Rust X448 backend is a workspace dependency.
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
             }
         }
@@ -481,4 +630,38 @@ pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<Term, Excepti
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
 pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Result<Term, Exception> {
     dispatch_generate_key(&type_term, &params, &priv_in)
+}
+
+/// `crypto:compute_key(Type, OthersPublicKey, MyPrivateKey, Params) -> SharedSecret`
+///
+/// ECDH shared-secret derivation. Supported `Type = ecdh` with `Params` =
+/// `x25519` (raw 32-byte secret), `secp256r1`/`prime256v1` (32-byte X-coord),
+/// or `secp384r1` (48-byte X-coord). Other types/curves raise `error:notsup`.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
+///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`).
+#[dreamvm_bif_macro::bif(module = "crypto", name = "compute_key", arity = 4, cost = 200)]
+pub fn bif_compute_key_4(
+    type_term: Term,
+    others_pub: Term,
+    my_priv: Term,
+    params: Term,
+) -> Result<Term, Exception> {
+    let type_atom = match &type_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    if type_atom != "ecdh" {
+        return Err(Exception::error(Term::atom(atom_notsup().clone())));
+    }
+    let curve = match &params.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    match curve.as_str() {
+        "x25519" => x25519_compute(&others_pub, &my_priv),
+        "secp256r1" | "prime256v1" => ecdh_p256_compute(&others_pub, &my_priv),
+        "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
 }

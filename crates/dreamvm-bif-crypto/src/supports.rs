@@ -28,10 +28,12 @@
 //! refuses to bind HTTPS.
 //!
 //! The advertisement here is the TLS-1.3 minimum plus the algorithms
-//! DREAM's own `crypto:hash/2` / `crypto:mac/4` paths actually implement.
-//! It is NOT a fabrication of unimplemented surface: every atom advertised
-//! either has a backing BIF in this crate (the hash / mac families) or is
-//! satisfied by the rustls TLS path that runs inside `dreamvm-bif-ssl`.
+//! DREAM's own `crypto:*` paths actually implement. It is NOT a fabrication of
+//! unimplemented surface: every atom advertised has a backing BIF in this crate.
+//! `ecdh` / `x25519` are backed by `crypto:generate_key`/`compute_key`, and
+//! `rsa_pkcs1_pss_padding` by `crypto:sign/5`/`verify/6` (the TLS-discovery gate
+//! also reads these, but the operations are genuinely crate-backed, not
+//! rustls-only stubs).
 //!
 //! Categories advertised:
 //!
@@ -188,13 +190,15 @@ fn mac_atoms() -> Vec<Term> {
 }
 
 fn public_key_atoms() -> Vec<Term> {
-    // `ecdsa` and `rsa`: backed directly by `crypto:sign/4` + `crypto:verify/5`
-    // and `crypto:public_encrypt/4` + `crypto:private_decrypt/4` in pubkey.rs.
+    // `ecdsa` and `rsa`: backed directly by `crypto:sign/{4,5}` +
+    // `crypto:verify/{5,6}` and `crypto:public_encrypt/4` +
+    // `crypto:private_decrypt/4` in pubkey.rs.
     //
-    // `ecdh`: required by `tls_record:sufficient_crypto_support('tlsv1.3')` at
-    // `lib/ssl/src/tls_record.erl:419`. DREAM's TLS uses rustls (not OTP's
-    // handshake code), so the actual ECDH key exchange happens in rustls.
-    // Advertising `ecdh` here makes `ssl:versions/0` report TLS 1.3 available.
+    // `ecdh`: genuinely backed by `crypto:generate_key(ecdh, ...)` +
+    // `crypto:compute_key(ecdh, ...)` in generate_key.rs (x25519 via x25519-dalek,
+    // secp256r1/secp384r1 via p256/p384). Also satisfies the TLS-1.3 discovery
+    // gate `tls_record:sufficient_crypto_support('tlsv1.3')` at
+    // `lib/ssl/src/tls_record.erl:419` so `ssl:versions/0` reports TLS 1.3.
     //
     // `dh` is intentionally NOT advertised: it is only checked by the TLS 1.2
     // gate (`sufficient_crypto_support('tlsv1.2')` at tls_record.erl:406,
@@ -213,8 +217,9 @@ fn public_key_atoms() -> Vec<Term> {
 }
 
 fn curve_atoms() -> Vec<Term> {
-    // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name);
-    // P-384 + X25519 round out the rustls-supported curves.
+    // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name).
+    // All three are crate-backed by `crypto:generate_key`/`compute_key`:
+    // secp256r1 + secp384r1 (p256/p384 ECDH), x25519 (x25519-dalek).
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();

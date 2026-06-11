@@ -386,15 +386,102 @@ pub fn bif_verify_5(
         "ecdsa" => ecdsa_verify(&digest_type, &data, &signature, &key)?,
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
+    Ok(bool_atom(verified))
+}
 
+// ---------------------------------------------------------------------------
+// BIF: sign/5  (RSA padding options: PKCS#1 v1.5 + PSS)
+// ---------------------------------------------------------------------------
+
+/// `crypto:sign(Algorithm, DigestType, Data, Key, Options) -> Signature`
+///
+/// Adds the `Options` proplist over `sign/4`. For `rsa`, `Options` may select
+/// PSS padding (`{rsa_padding, rsa_pkcs1_pss_padding}`) with an optional
+/// `{rsa_pss_saltlen, N}`. For `ecdsa`/`eddsa`, OTP rejects a non-empty option
+/// list (`get_pkey_sign_options`: "Only RSA supports Options"); an empty list
+/// behaves exactly like `sign/4`.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:sign/5`,
+///             `lib/crypto/c_src/pkey.c:get_pkey_sign_options`.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "sign", arity = 5, cost = 100)]
+pub fn bif_sign_5(
+    algorithm: Term,
+    digest_type: Term,
+    data: Term,
+    key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    let algo = match &algorithm.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    match algo.as_str() {
+        "rsa" => rsa_sign_with_options(&digest_type, &data, &key, &options),
+        "ecdsa" | "eddsa" => {
+            require_empty_options(&options)?;
+            match algo.as_str() {
+                "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
+                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            }
+        }
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BIF: verify/6  (RSA padding options: PKCS#1 v1.5 + PSS)
+// ---------------------------------------------------------------------------
+
+/// `crypto:verify(Algorithm, DigestType, Data, Signature, Key, Options) -> boolean()`
+///
+/// The options counterpart of `verify/5`, mirroring `sign/5`.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:verify/6`.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "verify", arity = 6, cost = 80)]
+pub fn bif_verify_6(
+    algorithm: Term,
+    digest_type: Term,
+    data: Term,
+    signature: Term,
+    key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    let algo = match &algorithm.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    let verified = match algo.as_str() {
+        "rsa" => rsa_verify_with_options(&digest_type, &data, &signature, &key, &options)?,
+        "ecdsa" => {
+            require_empty_options(&options)?;
+            ecdsa_verify(&digest_type, &data, &signature, &key)?
+        }
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+    Ok(bool_atom(verified))
+}
+
+/// OTP rejects a non-empty `Options` list for any non-RSA algorithm
+/// (`get_pkey_sign_options`: "Only RSA supports Options"). An empty list is the
+/// no-op case that makes `sign/5`/`verify/6` behave like `sign/4`/`verify/5`.
+fn require_empty_options(options: &Term) -> Result<(), Exception> {
+    match &options.0 {
+        Repr::Nil => Ok(()),
+        Repr::Cons(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+}
+
+/// Intern the `true`/`false` result atom.
+fn bool_atom(b: bool) -> Term {
     static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let atom = if verified {
+    let atom = if b {
         TRUE_ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("ascii"))
     } else {
         FALSE_ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("ascii"))
     };
-    Ok(Term::atom(atom.clone()))
+    Term::atom(atom.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +538,127 @@ fn check_prehash_len(digest_type: &str, prehash: &[u8]) -> Result<(), Exception>
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RSA signature padding (sign/5 + verify/6 Options)
+// ---------------------------------------------------------------------------
+
+/// The RSA signature padding selected by the `sign/5` / `verify/6` `Options`
+/// proplist. Defaults to PKCS#1 v1.5 (matching OTP's default for `rsa`).
+#[derive(Clone, Copy)]
+enum RsaSigPadding {
+    Pkcs1,
+    /// PSS with a resolved salt length in bytes. MGF1 uses the signing digest
+    /// (OTP's default: `opt->rsa_mgf1_md = md` when none is given).
+    Pss {
+        /// `None` = use the digest length (OTP default / `{rsa_pss_saltlen, -1}`);
+        /// `Some(n)` = an explicit non-negative salt length.
+        salt_len: Option<usize>,
+    },
+}
+
+/// Parse the `sign/5` / `verify/6` `Options` proplist for RSA.
+///
+/// Supported (KAT-verified against OTP 29.0.1):
+/// - `{rsa_padding, rsa_pkcs1_padding}` (default) -> PKCS#1 v1.5.
+/// - `{rsa_padding, rsa_pkcs1_pss_padding}` -> PSS, MGF1 = signing digest,
+///   salt length = digest length by default.
+/// - `{rsa_pss_saltlen, N}` with `N >= 0` -> explicit salt length.
+/// - `{rsa_pss_saltlen, -1}` -> digest length (OpenSSL `RSA_PSS_SALTLEN_DIGEST`).
+/// - `{rsa_pss_saltlen, -2}` -> mapped to digest length: in the pinned OTP-29
+///   OpenSSL build, signing with `-2` (MAX) resolves to the digest length
+///   (verified live: a `-2`-signed PSS signature strict-verifies only under
+///   salt length 32 for sha256, not under 222). The `rsa` crate has no MAX
+///   constant; this mapping is faithful to the pinned reference.
+///
+/// Not supported (documented divergence -- returns `notsup`):
+/// - `{rsa_mgf1_md, X}` where X differs from the signing digest: the `rsa`
+///   crate ties the MGF1 hash to the signing digest and cannot vary it.
+/// - `{rsa_pss_saltlen, N}` with `N < -2`: `badarg` (matches OTP's range check
+///   in `lib/crypto/c_src/pkey.c:462`).
+///
+/// OTP source: `lib/crypto/c_src/pkey.c:402-468` (`get_pkey_sign_options`).
+fn parse_rsa_sig_options(options: &Term, digest_type: &str) -> Result<RsaSigPadding, Exception> {
+    let digest_bytes = digest_len(digest_type);
+    let mut is_pss = false;
+    let mut explicit_saltlen: Option<i64> = None;
+
+    let mut cursor = options;
+    loop {
+        match &cursor.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                let Repr::Tuple(pair) = &head.0 else {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                if pair.len() != 2 {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                }
+                let Repr::Atom(k) = &pair[0].0 else {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                match k.atom().as_str() {
+                    "rsa_padding" | "rsa_pad" => match &pair[1].0 {
+                        Repr::Atom(v) => match v.atom().as_str() {
+                            "rsa_pkcs1_padding" => is_pss = false,
+                            "rsa_pkcs1_pss_padding" => is_pss = true,
+                            // x931 / no_padding etc. are not wired for signing.
+                            _ => {
+                                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                            }
+                        },
+                        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+                    },
+                    "rsa_pss_saltlen" => match &pair[1].0 {
+                        Repr::Int(n) => {
+                            if *n < -2 {
+                                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                            }
+                            explicit_saltlen = Some(*n);
+                        }
+                        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+                    },
+                    "rsa_mgf1_md" => {
+                        // The `rsa` crate ties MGF1 to the signing digest; only a
+                        // matching md is supported. A distinct md is a documented
+                        // divergence (notsup), not a silent wrong answer.
+                        match &pair[1].0 {
+                            Repr::Atom(v) if v.atom().as_str() == digest_type => {}
+                            Repr::Atom(_) => {
+                                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                            }
+                            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+                        }
+                    }
+                    _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+                }
+                cursor = tail;
+            }
+            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
+    }
+
+    if !is_pss {
+        // A salt length option is only meaningful for PSS; OTP ignores it for
+        // PKCS#1 v1.5, so we do too.
+        return Ok(RsaSigPadding::Pkcs1);
+    }
+
+    // Resolve the PSS salt length. digest_len is required for PSS (the signing
+    // digest must be a known size).
+    let digest_bytes = digest_bytes.ok_or_else(|| {
+        // An unknown digest for PSS cannot resolve a default salt length.
+        Exception::error(Term::atom(atom_notsup().clone()))
+    })?;
+    let salt_len = match explicit_saltlen {
+        None => Some(digest_bytes),     // OTP default for PSS: digest length.
+        Some(-1) => Some(digest_bytes), // RSA_PSS_SALTLEN_DIGEST.
+        Some(-2) => Some(digest_bytes), // MAX -> digest length in pinned OTP-29 build.
+        Some(n) => Some(n as usize),    // n >= 0: explicit.
+    };
+    Ok(RsaSigPadding::Pss { salt_len })
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +751,132 @@ fn rsa_verify(
     };
 
     Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// RSA-PSS sign / verify (sign/5 + verify/6)
+// ---------------------------------------------------------------------------
+
+fn rsa_pss_sign(
+    digest_type: &str,
+    salt_len: usize,
+    input: &SignInput,
+    priv_key: rsa::RsaPrivateKey,
+) -> Result<Vec<u8>, Exception> {
+    use rand::rngs::OsRng;
+    use rsa::pss::SigningKey;
+    use rsa::signature::hazmat::RandomizedPrehashSigner;
+    use rsa::signature::{RandomizedSigner, SignatureEncoding};
+
+    macro_rules! do_sign {
+        ($D:ty) => {{
+            let sk = SigningKey::<$D>::new_with_salt_len(priv_key, salt_len);
+            match input {
+                SignInput::Plaintext(msg) => sk.sign_with_rng(&mut OsRng, msg).to_bytes().to_vec(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(digest_type, prehash)?;
+                    sk.sign_prehash_with_rng(&mut OsRng, prehash)
+                        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+                        .to_bytes()
+                        .to_vec()
+                }
+            }
+        }};
+    }
+
+    let sig = match digest_type {
+        "sha" | "sha1" => do_sign!(sha1::Sha1),
+        "sha256" => do_sign!(sha2::Sha256),
+        "sha384" => do_sign!(sha2::Sha384),
+        "sha512" => do_sign!(sha2::Sha512),
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+    Ok(sig)
+}
+
+fn rsa_pss_verify(
+    digest_type: &str,
+    salt_len: usize,
+    input: &SignInput,
+    sig_bytes: &[u8],
+    pub_key: rsa::RsaPublicKey,
+) -> Result<bool, Exception> {
+    use rsa::pss::{Signature, VerifyingKey};
+    use rsa::signature::Verifier;
+    use rsa::signature::hazmat::PrehashVerifier;
+
+    let sig = Signature::try_from(sig_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    macro_rules! do_verify {
+        ($D:ty) => {{
+            let vk = VerifyingKey::<$D>::new_with_salt_len(pub_key, salt_len);
+            match input {
+                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
+                SignInput::Prehashed(prehash) => {
+                    check_prehash_len(digest_type, prehash)?;
+                    vk.verify_prehash(prehash, &sig).is_ok()
+                }
+            }
+        }};
+    }
+
+    let ok = match digest_type {
+        "sha" | "sha1" => do_verify!(sha1::Sha1),
+        "sha256" => do_verify!(sha2::Sha256),
+        "sha384" => do_verify!(sha2::Sha384),
+        "sha512" => do_verify!(sha2::Sha512),
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+    Ok(ok)
+}
+
+/// `crypto:sign(Algorithm, DigestType, Data, Key, Options)` -- RSA with an
+/// explicit padding option (PKCS#1 v1.5 or PSS). ECDSA/EdDSA accept no options
+/// (OTP: `get_pkey_sign_options` rejects a non-empty list for non-RSA).
+fn rsa_sign_with_options(
+    digest_type: &Term,
+    data: &Term,
+    key: &Term,
+    options: &Term,
+) -> Result<Term, Exception> {
+    let dt = match &digest_type.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    match parse_rsa_sig_options(options, &dt)? {
+        RsaSigPadding::Pkcs1 => rsa_sign(digest_type, data, key),
+        RsaSigPadding::Pss { salt_len } => {
+            let input = get_sign_input(data)?;
+            let priv_key = parse_rsa_private_key(key)?;
+            let salt = salt_len.expect("PSS salt length resolved in parse");
+            let sig = rsa_pss_sign(&dt, salt, &input, priv_key)?;
+            Ok(Term(Repr::Binary(sig)))
+        }
+    }
+}
+
+fn rsa_verify_with_options(
+    digest_type: &Term,
+    data: &Term,
+    signature: &Term,
+    key: &Term,
+    options: &Term,
+) -> Result<bool, Exception> {
+    let dt = match &digest_type.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    match parse_rsa_sig_options(options, &dt)? {
+        RsaSigPadding::Pkcs1 => rsa_verify(digest_type, data, signature, key),
+        RsaSigPadding::Pss { salt_len } => {
+            let input = get_sign_input(data)?;
+            let sig_bytes = flatten_iodata(signature)?;
+            let pub_key = parse_rsa_public_key(key)?;
+            let salt = salt_len.expect("PSS salt length resolved in parse");
+            rsa_pss_verify(&dt, salt, &input, &sig_bytes, pub_key)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

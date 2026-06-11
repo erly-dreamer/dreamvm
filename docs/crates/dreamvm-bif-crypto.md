@@ -135,6 +135,13 @@ implements an algorithm.
 - **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are
   `key_integer()` (integer or big-endian binary). Returns `error` atom for zero
   modulus. Backend: `num-bigint::BigUint::modpow`.
+- **`crypto:compute_key/4`** -- ECDH shared-secret derivation:
+  `compute_key(ecdh, OthersPublicKey, MyPrivateKey, Params)`. `Params` =
+  `x25519` (raw 32-byte secret, RFC 7748), `secp256r1`/`prime256v1` (32-byte
+  X-coordinate), or `secp384r1` (48-byte X-coordinate). Other types/curves raise
+  `notsup`. Backends: `x25519-dalek`, `p256`/`p384` ECDH. Byte order verified
+  byte-for-byte against OTP 29.0.1 (RFC 7748 6.1 vector for x25519).
+  OTP source: `lib/crypto/src/crypto.erl:compute_key/4`.
 - **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP encryption.
   Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9. The OAEP
   digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` -> OpenSSL
@@ -150,11 +157,25 @@ implements an algorithm.
   `Data` is `iodata()` (hashed with the named digest before signing) or
   `{digest, Binary}` (already-hashed: signed directly via the prehash API, with
   the digest length validated against the digest type, matching OTP's
-  `get_pkey_sign_digest` / `EVP_MD_size` check).
+  `get_pkey_sign_digest` / `EVP_MD_size` check). ECDSA private scalars shorter
+  than the curve field width are left-padded (OTP accepts any-width
+  `key_integer()` scalars), not rejected.
+- **`crypto:sign/5`** -- `sign/4` plus an RSA `Options` proplist. Selects PKCS#1
+  v1.5 (default) or PSS via `{rsa_padding, rsa_pkcs1_pss_padding}`. PSS MGF1 is
+  the signing digest (OTP's default); salt length defaults to the digest length
+  and is overridable via `{rsa_pss_saltlen, N}` (`N >= 0` explicit; `-1` and `-2`
+  map to the digest length in the pinned OTP-29 OpenSSL build). For `ecdsa`,
+  a non-empty option list raises `badarg` (OTP: "Only RSA supports Options").
+  Backend: `rsa::pss` 0.9. OTP source: `lib/crypto/src/crypto.erl:sign/5`.
 - **`crypto:verify/5`** -- RSA PKCS1v1.5 and ECDSA verify. Returns `true`/`false`.
   ECDSA public keys: `[Point, Curve]`. `Data` accepts the same `iodata()` /
   `{digest, Binary}` forms as `sign/4`; a `{digest, H}` signature verifies
   against the plaintext message and vice versa (OTP invariant).
+- **`crypto:verify/6`** -- `verify/5` with the RSA `Options` proplist (the
+  counterpart of `sign/5`). PSS verification is strict on salt length (it honours
+  the `{rsa_pss_saltlen, N}` option rather than auto-detecting). OTP-produced PSS
+  signatures verify under the matching options (cross-verified KAT against OTP
+  29.0.1). OTP source: `lib/crypto/src/crypto.erl:verify/6`.
 
 ### Supports audit
 
@@ -164,30 +185,37 @@ implements an algorithm.
 - `macs`: hmac, cmac, poly1305. All backed.
 - `ciphers`: full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305). All backed.
 - `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) + ecdh
-  (TLS-discovery atom satisfied by rustls; `tls_record:sufficient_crypto_support/1`
-  requires it to report TLS 1.3 available). `dh` removed: not backed as a DREAM
-  BIF, not required by the TLS 1.3 gate, and DREAM has no TLS 1.2 path.
-- `curves`: secp256r1, secp384r1 (backed by ECDSA BIFs) + x25519 (rustls-backed;
-  TLS 1.3 key exchange runs in rustls, not OTP crypto).
-- `rsa_opts`: rsa_pkcs1_padding (backed) + rsa_pkcs1_pss_padding (TLS-discovery;
-  `tls_record:sufficient_crypto_support('tlsv1.3')` requires it; PSS signing
-  runs in rustls, not DREAM's `sign/4`).
+  (backed by `crypto:generate_key(ecdh, ...)` + `crypto:compute_key(ecdh, ...)`;
+  also satisfies the TLS 1.3 gate `tls_record:sufficient_crypto_support/1`).
+  `dh` removed: not backed as a DREAM BIF, not required by the TLS 1.3 gate,
+  and DREAM has no TLS 1.2 path.
+- `curves`: secp256r1, secp384r1, x25519 -- all backed by
+  `crypto:generate_key`/`compute_key` (p256/p384 ECDH; x25519 via `x25519-dalek`).
+- `rsa_opts`: rsa_pkcs1_padding + rsa_pkcs1_pss_padding -- both backed by
+  `crypto:sign/5` + `crypto:verify/6` (PSS with the digest-length default salt
+  and explicit `{rsa_pss_saltlen, N}`; cross-verified against OTP 29.0.1).
 - `kems`: empty list (OTP 27+ KEM types; no consumer; rustls handles key encapsulation).
 
-**Known divergence -- `supports` advertises capabilities the `crypto:*` API does
-not back.** OTP advertises `ecdh` (public_keys), `x25519` (curves), and
-`rsa_pkcs1_pss_padding` (rsa_opts) because its NIF actually backs the
-corresponding `crypto:generate_key/2` and `sign/5,6` operations. DREAM
-advertises the same atoms to satisfy the OTP TLS-1.3 discovery gate
-(`tls_record:sufficient_crypto_support('tlsv1.3')`), but the actual key exchange
-and PSS run in rustls, and `crypto:generate_key(ecdh, x25519, ...)` returns
-`notsup` (no `x25519-dalek` backend wired). BEAM code that uses `supports/1` as a
-capability gate and then calls `crypto:generate_key(ecdh, x25519)` therefore sees
-DREAM advertise then reject. Closing this requires either (a) wiring an x25519 /
-PSS backend so the advertised atoms are crate-backed, or (b) a deliberate
-decision that the TLS-discovery advertisement is the right shape and the
-`generate_key` gap is the documented residual. This is an open
-direction question (the rustls-vs-OTP-crypto split spans `dreamvm-bif-ssl`).
+**`supports` advertisements are crate-backed.** Every atom `supports/*`
+advertises has a backing `crypto:*` BIF in this crate: `ecdh`/`x25519` by
+`generate_key`/`compute_key`, `rsa_pkcs1_pss_padding` by `sign/5`/`verify/6`.
+A BEAM caller that uses `supports/1` as a capability gate and then calls
+`crypto:generate_key(ecdh, x25519)` or PSS `sign/5` gets a real result, not a
+`notsup`. The advertised set also satisfies the OTP TLS-1.3 discovery gate
+(`tls_record:sufficient_crypto_support('tlsv1.3')`) used by `ssl:versions/0`.
+
+**Bounded PSS residual (documented divergence, not a silent wrong answer).**
+The PSS subset is the common, deterministic case: MGF1 = signing digest, salt
+length = digest length by default (overridable to any explicit `N >= 0`). Two
+OTP option surfaces are NOT wired and fail loud rather than diverging silently:
+a distinct `{rsa_mgf1_md, X}` (where X != signing digest) raises `notsup`
+because the `rsa` crate ties MGF1 to the signing digest; and `{rsa_pss_saltlen,
+-2}` (OpenSSL `RSA_PSS_SALTLEN_MAX`) is mapped to the digest length, which is
+what the pinned OTP-29 OpenSSL build resolves `-2` to for signing (verified
+live: a `-2`-signed sha256 PSS signature strict-verifies only under salt length
+32, not 222). A genuinely MAX-salt verifier and a varying-MGF1 surface are the
+remaining gap; promote them if a consumer (e.g. a strict RFC 8017 MAX-salt
+verifier) appears.
 
 ## Out of scope
 
@@ -215,11 +243,11 @@ direction question (the rustls-vs-OTP-crypto split spans `dreamvm-bif-ssl`).
   workspace dependency; adding them is the forcing function. `generate_key/{2,3}`
   and `sign/4` accept only the wired curves and return `notsup` otherwise,
   matching OTP's `notsup` for an unbuilt curve.
-- **X25519 / X448 / Ed448 key exchange** -- `crypto:generate_key(ecdh, x25519,
-  ...)` and friends. Engineering reason: no `x25519-dalek` / Ed448 backend is a
-  workspace dependency yet; the wired `generate_key` curves are
-  secp256r1/secp384r1 (ecdh), ed25519 (eddsa), RSA, and DH. See the
-  `crypto:supports/*` note below for the discovery-surface implication.
+- **X448 / Ed448 key exchange** -- `crypto:generate_key(ecdh, x448, ...)` and
+  friends. Engineering reason: no Rust X448/Ed448 backend is a workspace
+  dependency yet (`x25519-dalek` covers X25519 only). Raises `notsup`, matching
+  OTP on an OpenSSL build without the curve. (X25519 is now backed -- see the
+  `compute_key/4` / `generate_key` BIF entries above.)
 - **DSS (DSA) signing/verification.** Engineering reason: deprecated in OTP 27+;
   no v0.6 acceptance path exercises it.
 - **`crypto:hash_init/update/final` for XOF -- copy-on-update semantics.** The
@@ -254,6 +282,9 @@ direction question (the rustls-vs-OTP-crypto split spans `dreamvm-bif-ssl`).
 - [x] `crypto:public_encrypt/4`, `crypto:private_decrypt/4` (RSA PKCS1v1.5 + OAEP).
 - [x] `crypto:sign/4` (RSA + ECDSA secp256r1/secp384r1).
 - [x] `crypto:verify/5` (RSA + ECDSA).
+- [x] `crypto:sign/5` + `crypto:verify/6` (RSA PKCS#1 v1.5 + bounded PSS subset).
+- [x] `crypto:generate_key(ecdh, x25519)` + `crypto:compute_key(ecdh, ...)`
+      (x25519 via `x25519-dalek`, secp256r1/secp384r1 ECDH; RFC 7748 KAT).
 - [x] `supports/*` audited; advertises only wired algorithms.
 - [x] Oracle entries for blake2b/blake2s added; old "deferred-notsup" entries replaced.
 - [x] All tests green (39 oracle test entries + constructed-input tests).

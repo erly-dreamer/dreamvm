@@ -49,6 +49,13 @@ cmac = { workspace = true }
 rsa = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
+# X25519 ECDH (crypto:generate_key(ecdh, x25519) + crypto:compute_key(ecdh, ...)).
+# x25519-dalek 2.x is the well-maintained dalek X25519 implementation; its raw
+# 32-byte little-endian key/secret encoding matches OTP's wire format byte-for-byte
+# (RFC 7748). `static_secrets` exposes StaticSecret for re-derivable private keys;
+# `getrandom` seeds fresh secret generation.
+# OTP source: lib/crypto/c_src/ec.c (X25519 EVP_PKEY_X25519 path).
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 # rand is needed for RSA encrypt/decrypt randomized operations.
