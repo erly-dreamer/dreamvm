@@ -3257,7 +3257,23 @@ async fn drive_scheduler_until_signal(
         })
         .expect("spawn scheduler drive thread");
 
-    wait_for_shutdown().await;
+    // Wake on either a shutdown signal OR the drive thread finishing on
+    // its own. The second arm covers `RunResult::HaltRequested` (the
+    // shell's `q().` -> `init:stop/0` path) and `NodeTerminated`: without
+    // it, a halt left the process alive until an external SIGTERM arrived
+    // -- the REPL printed "halt requested" and hung. OTP correspondence:
+    // `init:stop/0` terminates the emulator without any external signal.
+    tokio::select! {
+        _ = wait_for_shutdown() => {}
+        _ = async {
+            loop {
+                if drive_done.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
 
     // Drain pre-step: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records the
     // pre-stop state before the -shutdown_time grace period begins.  No-op when

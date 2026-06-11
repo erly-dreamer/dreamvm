@@ -326,6 +326,83 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
     );
 }
 
+/// `q().` exits the process. The shell's quit goes `c:q/0` ->
+/// `init:stop/0` -> `RunResult::HaltRequested` on the scheduler drive
+/// thread. The non-distributed daemon path used to wait on
+/// SIGTERM/SIGINT only, so a halt left the process alive until an
+/// external signal arrived -- the REPL printed "halt requested" and
+/// hung. This test pins the contract: after `q().`, the process exits
+/// 0 on its own.
+#[test]
+fn dream_erl_exits_zero_on_q() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_erl_exits_zero_on_q requires mise-pinned OTP 29.0.1 \
+             (run `mise install` to provision it)"
+        );
+        return;
+    };
+    let ebins = collect_otp_ebin_dirs(&otp_root);
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "daemon".into(),
+        "--shell".into(),
+        "--start".into(),
+        "kernel".into(),
+        "--vm-args".into(),
+        "/dev/null".into(),
+        "--".into(),
+    ];
+    for ebin in &ebins {
+        args.push("-pa".into());
+        args.push(ebin.as_os_str().to_owned());
+    }
+
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
+
+    // Same boot margin as the eval smoke.
+    std::thread::sleep(Duration::from_secs(5));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q().\n");
+        let _ = stdin.flush();
+        // Keep stdin open: a closed pipe is not what ends the process,
+        // the halt is. Dropping it here would mask the bug.
+        std::mem::forget(stdin);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        for h in drain_handles {
+            let _ = h.join();
+        }
+        let dump = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+        panic!("`q().` did not exit the process within 15s of the halt; output:\n{dump}");
+    };
+
+    for h in drain_handles {
+        let _ = h.join();
+    }
+    let dump = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+    assert!(
+        status.success(),
+        "`q().` must exit 0, got {status:?}; output:\n{dump}"
+    );
+}
+
 /// Shim smoke: a bare `erl` symlink invocation (argv[0] = "erl", no flags)
 /// defaults to the interactive shell, exactly like OTP's `erl`. This is
 /// the shell-unless-suppressed default in `run_as_erl` taken end-to-end:
