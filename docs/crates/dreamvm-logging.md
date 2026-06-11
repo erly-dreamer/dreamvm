@@ -24,9 +24,14 @@ OTP's `logger.beam` / `error_logger.beam` drive the handler chain. DREAM
 installs itself as a handler (`dream_ring_buffer`, module `dream_log_handler`)
 at startup so the ring buffer + tracing bridge still receive every event.
 
-The only BIF remaining in this crate is `dream_internal:emit_log_event/1`,
-called by `dream_log_handler:log/2` (the OTP logger callback) to bridge events
-into `backend::emit`.
+The only *chain-side* BIF remaining in this crate is
+`dream_internal:emit_log_event/1`, called by `dream_log_handler:log/2` (the OTP
+logger callback) to bridge events into `backend::emit`. Two pure
+`error_logger` accessors also ship -- `error_logger:get_format_depth/0` and
+`error_logger:limit_term/1` -- because `proc_lib:crash_report` calls them in
+contexts where `error_logger.beam` may not be loaded. They do not bypass the
+handler chain; they only depth-limit reported terms before formatting (see
+`src/bifs.rs`).
 
 Handler registration: the boot script inserts `logger:add_handler(dream_ring_buffer,
 dream_log_handler, #{})` AFTER `logger_server` starts and BEFORE
@@ -34,6 +39,16 @@ dream_log_handler, #{})` AFTER `logger_server` starts and BEFORE
 via `application:set_env(kernel, logger, [{handler, default, undefined}])` to
 avoid starting `logger_olp`/`logger_sup` processes that DREAM's substrate
 doesn't fully support.
+
+**Known BEAM-observable divergence (not silent):** because the `default`
+handler is suppressed, `logger:get_handler_ids/0` reports `[dream_ring_buffer]`
+where OTP 29 reports `[default]` on a fresh boot, and
+`logger:get_handler_config(default)` / `update_handler_config(default, ...)`
+operate on a handler DREAM did not install. Option (a) restores the handler
+*chain* (user-installed handlers fire), but does not yet restore OTP's `default`
+`logger_std_h` handler itself. Fully restoring it needs the `logger_olp` /
+`logger_sup` overload-protection supervision wired into the scheduler / boot
+substrate -- a cross-crate v0.6 ops-hardening item outside this crate's scope.
 
 OTP's `:logger` / `error_logger` is the modern/legacy logging API; it dispatches
 log events through a set of handlers. OTP's eight levels are `emergency`,
@@ -66,7 +81,10 @@ The original OTP severity is preserved as a `tracing` field
 - SASL report handling: crash reports, supervisor reports, and progress
   reports (the `{report, ...}` shapes OTP behaviours emit) formatted and
   emitted; report shape audited against OTP (H1 folds a SASL report-shape audit
-  vs OTP `error.h`).
+  vs OTP `lib/kernel/src/error_logger.erl` and
+  `lib/stdlib/src/error_logger_tty_h.erl` -- the legacy report level mapping and
+  the `=ERROR REPORT=` / `=INFO REPORT=` / `=WARNING REPORT=` titles, as cited in
+  `src/report.rs`).
 - `tracing` bridge: OTP-event -> `tracing` event with the 8->5 level map and the
   preserved `otp.level` field.
 - `tracing-subscriber` initialization: install a default subscriber (env-filter
@@ -168,9 +186,10 @@ registry entries) are removed.
 The scope sources capacity from `dreamvm-config`'s `VmConfig`. The backend
 initialises with `ring::DEFAULT_CAPACITY` (1024) and exposes
 `backend::configure(capacity, primary)` as the seam the daemon calls at VM
-start when `VmConfig` is available. The capacity knob is not yet wired through
-`VmConfig` at runtime -- it remains configurable via `backend::configure` but
-is not parsed from `dream.toml`. v0.6-IN.
+start. The knob is wired end-to-end: `dreamvm-config` resolves
+`logging.ring_capacity` into `VmConfig`, and both `dreamvm-cli` entry points
+(`main.rs`, `daemon_cmd.rs`) apply it via
+`dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)` at VM start.
 
 ### CBOR crashdump (Z2): schema, captured-vs-deferred, CLI seam
 
@@ -235,7 +254,9 @@ move. See `docs/crates/dreamvm-cli.md`.
       intercepts dropped. OTP's `logger.beam` / `error_logger.beam` drive the
       handler chain. DREAM installs `dream_log_handler` as a handler at startup
       so the ring buffer + tracing bridge still receive every event. The only
-      remaining BIF is `dream_internal:emit_log_event/1`. Boot scripts include
+      remaining chain-side BIF is `dream_internal:emit_log_event/1`; the two
+      `error_logger` pure accessors (`get_format_depth/0`, `limit_term/1`) also
+      ship for `proc_lib:crash_report` (see "What this crate is"). Boot scripts include
       `{handler, default, undefined}` in kernel's logger env to suppress
       `logger_std_h` (which needs `logger_olp` substrate that is not yet wired).
 - [x] `dream_log_handler.beam` fixture: Erlang source at
@@ -252,8 +273,9 @@ move. See `docs/crates/dreamvm-cli.md`.
 - [x] `tracing-subscriber` init (`subscriber::init`): text/JSON, idempotent
       (no-op if a global subscriber is set), `DREAM_LOG` > `RUST_LOG` >
       default env filter.
-- [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024
-      with `backend::configure` as the `VmConfig` seam for B2 (see above).
+- [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024,
+      with `backend::configure` wired to the resolved `VmConfig` by both
+      `dreamvm-cli` entry points (see above).
 - [x] `gen_event` / additional-handler path exercised: `handler.rs`
       `LogHandler` registry (`add_handler`/`remove_handler`/fan-out), unit
       tested end-to-end. (Implemented as an inline Rust trait registry, not a
@@ -261,11 +283,16 @@ move. See `docs/crates/dreamvm-cli.md`.
 - [x] **(v0.5 Z3)** Differential oracle for the level dispatch:
       `tests/oracles/logger_oracle.toml` + `tests/logger_oracle.rs` pin the
       severity ordering against OTP's canonical `logger:compare_levels/2` and
-      the derived allow-gate set at the notice + warning thresholds; the real
-      `.beam` `logger_calls` fixture (info dropped / error emitted /
-      error_report framed) covers the end-to-end emit path. The OTP comparison
+      the derived allow-gate set at the notice + warning thresholds, covering all
+      eight syslog levels. The OTP comparison
       is the canonical reference, so a comparison-direction or severity-map
-      regression is caught directly. Spot-checked by
+      regression is caught directly. Two real-`.beam` tests cover the emit path
+      at different altitudes: `tests/logger_dispatch.rs` drives the
+      `logger_calls` fixture through `dream_internal:emit_log_event/1` directly
+      (the chain-side bridge BIF -> ring buffer), and
+      `dreamvm::tests::phase4_user_handler_fires` boots `:logger`, installs
+      `dream_log_handler`, and calls `logger:log/2` so the full OTP handler
+      chain runs end-to-end into the ring buffer. Spot-checked by
       `cargo xtask gen-logger-oracle`. (Report-formatting *byte* shapes stay on
       the fixture; the level ordering is the load-bearing, drift-prone surface.)
 - [x] **(Z2) CBOR crashdump writer + reader (`crashdump` module).** A
@@ -294,6 +321,59 @@ move. See `docs/crates/dreamvm-cli.md`.
       pattern `handler.rs` uses for the registry race. Verified green over 30
       repeats.
 - [x] Scope doc flipped to `Status: ready`.
+
+## Performance budget
+
+- **Workload:** the steady-state emit path -- `dream_internal:emit_log_event/1`
+  -> `backend::emit` (level gate + render + ring-buffer push + `tracing`
+  bridge), run inline on the emitting thread for every allowed log event. The
+  `allow/2` severity gate is the hottest sub-step: it runs before any
+  formatting and decides whether an event renders at all.
+- **Budget:** logging is additive instrumentation and must not perturb
+  observed behaviour, so the emit path stays O(1) per event aside from message
+  rendering, which is O(size of the rendered term). The ring buffer is a
+  bounded `VecDeque` (default 1024) with O(1) push/evict; no unbounded growth.
+  The `allow/2` gate is a single `i8` comparison (`severity_int =< threshold`).
+  There is no per-event allocation beyond the rendered string and the ring
+  entry. No dedicated latency target is set: the headline acceptance run uses
+  synchronous logging, and `logger_olp`-style async/overload-protection is a
+  v0.6 concern (the `LogHandler` trait is the seam).
+- **Benchmarks:** none committed. The emit path has no realistic-N hot loop
+  that a criterion benchmark would meaningfully bound at this milestone; the
+  load-bearing, drift-prone surface is the level *ordering* (pinned by the
+  differential oracle), not throughput. A microbenchmark is deferred until an
+  async/overload-protected handler path (v0.6) makes emit-path latency a
+  tunable knob worth measuring.
+
+## Test strategy
+
+- **Real fixtures:** the `.beam` spine. `tests/logger_dispatch.rs` drives the
+  `logger_calls` fixture through `dream_internal:emit_log_event/1` (the
+  chain-side bridge BIF) into the ring buffer; `dreamvm::tests::phase4_user_handler_fires`
+  boots `:logger`, installs `dream_log_handler`, and calls `logger:log/2` so
+  the full OTP handler chain runs end-to-end. The CBOR/text crashdump path is
+  exercised by round-trip tests (`emit_text` -> `erly_crashdump::from_bytes`)
+  so DREAM's dump parses with standard OTP-shaped tooling.
+- **Property tests:** none; the level/threshold surface is a small finite
+  enumeration fully covered by the differential oracle (all eight syslog
+  levels at the notice + warning thresholds), so a property generator would add
+  no coverage over the exhaustive oracle entries.
+- **Differential tests against C BEAM:** `tests/oracles/logger_oracle.toml` +
+  `tests/logger_oracle.rs` pin the severity ordering against OTP's canonical
+  `logger:compare_levels/2` and the derived `allow/2` allow-gate set, captured
+  against the `mise.toml`-pinned OTP (29.0.1) per ADR 0008. The OTP comparison
+  is the reference; if DREAM diverges, DREAM is fixed.
+
+## Runtime stance
+
+Sync-only. The emit path runs inline on the caller's thread (`backend::emit`):
+filter + render + ring-push + `tracing` bridge, no `tokio`, no spawned DREAM
+process. The crate sits at layer 7 and deliberately takes no dependency on the
+scheduler / process-table tier (see Dependencies -- the additional-handler
+fan-out is an inline Rust trait registry, not a `gen_event` process). The
+`LogHandler` trait is the seam for backing a handler with a real async /
+overload-protected process later if a consumer needs process isolation on the
+log path.
 
 ## Resolved questions (B3 + option-a)
 

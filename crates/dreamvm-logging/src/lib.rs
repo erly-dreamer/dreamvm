@@ -58,12 +58,12 @@
 //!
 //! ## Ring-buffer capacity / `VmConfig`
 //!
-//! The scope doc sources ring-buffer capacity from `dreamvm-config`'s
-//! `VmConfig`. That crate is still a W0 stub at B3 (B2 has not landed), so the
+//! Ring-buffer capacity is sourced from `dreamvm-config`'s `VmConfig`. The
 //! backend initialises with [`ring::DEFAULT_CAPACITY`] and exposes
-//! [`backend::configure`] as the seam B2 calls at VM start once `VmConfig`
-//! exists. This avoids a build-order coupling to an unbuilt crate; documented
-//! here and in the scope doc.
+//! [`backend::configure`] as the seam the CLI/daemon call at VM start: both
+//! `dreamvm-cli` entry points apply the resolved config via
+//! `dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)`. See the
+//! scope doc for the resolved wiring.
 
 pub mod backend;
 pub mod bifs;
