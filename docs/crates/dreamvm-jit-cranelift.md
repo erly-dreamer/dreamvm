@@ -23,9 +23,13 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
 ### What shipped
 
 - Cranelift IR lowering for the `DreamModule` IR subset covering leaf
-  functions (no inter-function calls): `Move`, `Allocate`,
-  `Deallocate`, `GcBif2`, `GcBif1`, `Bif2`, `Bif1`, `IsEqExact`,
-  `IsGe`, `IsLt`, `IsInteger`, `IsAtom`, `SelectVal`, `Swap`.
+  functions (no inter-function calls). The substantive operations are
+  `Move`, `Allocate`, `Deallocate`, `GcBif2`, `GcBif1`, `Bif2`, `Bif1`,
+  `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`, `SelectVal`,
+  `Swap`. The structural opcodes `Label`, `Line`, `TestHeap`, `Trim`,
+  `FuncInfo`, `Return`, and `InitYregs` are also handled (as block
+  terminators, no-ops, or Y-register init) so a leaf function compiles
+  end to end.
 - Shim-based dispatch: JIT emits direct calls to thin `extern "C"` Rust
   functions rather than inlining Term operations (Term is a fat
   heap-allocated enum and cannot be passed through Cranelift registers).
@@ -36,8 +40,12 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
   routes to native or interpreter thereafter.
 - `unsafe-jit` Cargo feature gate (default off) per ADR 0009; compilation
   is always safe, only execution requires the gate.
-- Integration tests: 5 tests covering compilation, fallback, cache
-  invariants, `FunctionNotFound` error path.
+- Integration tests: 22 tests -- 15 in `tests/compile_and_run.rs`
+  (compilation, fallback, cache invariants, `FunctionNotFound`, the
+  Y-register deopt pre-scan, function-slice boundary, scratch-slot
+  isolation, `select_val` exact-equality) and 7 interpreter-vs-JIT
+  equivalence tests in `tests/equivalence.rs`. Plus 2 cache-key unit
+  tests in `src/compiler.rs`.
 - Criterion benchmark: `arith_jit` bench measuring JIT vs interpreter for
   `arith:add/2` (a genuine Tier 1 leaf function).
 
@@ -219,7 +227,6 @@ any `unsafe` code into CI.
 - `cranelift-frontend` (workspace dep, v0.131).
 - `cranelift-module` (workspace dep, v0.131).
 - `cranelift-jit` (workspace dep, v0.131).
-- `cranelift-native` (workspace dep, v0.131).
 - `thiserror` (workspace dep). Error type.
 
 ## Public surface
@@ -233,7 +240,10 @@ pub use compiler::{CompiledFunction, JitCache, JitCompiler, JitError, run_or_int
   creates a Cranelift `JITModule` and registers all shim symbols.
 - `JitCompiler::compile_function(module, name, arity) -> Result<CompiledFunction, JitError>` --
   JIT-compiles one function. Returns `UnsupportedOpcode` if any instruction
-  is outside the Tier 1 support set.
+  is outside the Tier 1 support set, *or* if a supported opcode carries a
+  Y-register operand in a position Tier 1 codegen cannot handle (comparison
+  source, BIF argument, or `Swap` operand) -- the pre-scan deopts the whole
+  function in that case (see "Y-register deopt" in `src/compiler.rs`).
 - `JitCache` -- two-bucket cache (`compiled` / `interpreter_only`).
 - `run_or_interpret(cache, compiler, module, name, arity, args, bif_table) -> Result<Term, InterpError>` --
   compiles on first call; routes to native (with `unsafe-jit`) or
