@@ -640,10 +640,14 @@ impl SupervisorHost {
     async fn drain_pending_starts(&mut self, node: &Node) -> Result<(), SupervisorHostError> {
         while let Some(idx) = self.core.next_pending_start() {
             let id = self.core.spec_at(idx).id.clone();
-            let starter = self
-                .lookup_starter(&id)
-                .unwrap_or_else(|| panic!("no starter for restart of child '{id}'"));
-            let outcome = invoke_starter(&starter, node, &id).await;
+            // A missing starter is a bridge invariant violation, not a panic:
+            // surface the typed MissingStarter error, matching the blocking
+            // sibling (erly-supervisor-host-blocking::drain_pending_starts) and
+            // the contract documented on the variant itself.
+            let outcome = match self.lookup_starter(&id) {
+                Some(starter) => invoke_starter(&starter, node, &id).await,
+                None => return Err(SupervisorHostError::MissingStarter { child_id: id }),
+            };
             let mut sub = node.substrate().await;
             self.core.apply_start_outcome(&mut sub, idx, outcome)?;
         }

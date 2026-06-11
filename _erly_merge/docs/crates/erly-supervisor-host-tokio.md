@@ -100,13 +100,15 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
   `has_pending_termination()`, `pending_await()`, `has_pending_retries()`.
 - `set_auto_shutdown(AutoShutdown) -> Result<(), _>` -- OTP 24+
   `auto_shutdown` flag.
-- `start_child(&Node, ChildSpec) -> impl Future<Output = Result<Pid, _>>`
+- `start_child(&Node, ChildSpec) -> impl Future<Output = Result<Option<Pid>, _>>`
   -- validates, awaits the start closure, registers the pid with the core,
-  drains pending starts.
-- `start_dynamic_child(&Node) -> impl Future<Output = Result<Pid, _>>`
+  drains pending starts. `Ok(Some(pid))` on success; `Ok(None)` when the
+  start closure returned `StartOutcome::Ignored`.
+- `start_dynamic_child(&Node) -> impl Future<Output = Result<Option<Pid>, _>>`
   -- spawns a fresh dynamic child instance under a `SimpleOneForOne`
   supervisor using the shared spec stashed at `with_node_dynamic` time.
-  Takes NO spec arg.
+  Takes NO spec arg. Same `Option<Pid>` shape: `Ok(None)` models an ignored
+  start.
 - `request_terminate_child(&Node, &Atom) -> impl Future<Output = Result<(), _>>`
   -- sends the exit signal and records the `PendingTermination`, then returns.
   Not blocking; use `terminate_child` for the await-to-dead variant.
