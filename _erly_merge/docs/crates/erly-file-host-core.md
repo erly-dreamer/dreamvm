@@ -9,11 +9,13 @@ the shared typed shapes. **Never bound to a concrete `erly-node`.**
 **Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
 is generic over the substrate, never bound to concrete `erly-node`; ADR 0034),
 `erly-file` (the codec sibling: `FileInfo` / `PosixError` / `FileType` /
-`Access` typed shapes, reused on the serving side), `erly-symbols`
-(`Atom` / `Pid`), `erly-etf` (`Term`). `std::fs` for the actual local file
-access (this host *is* the file-system side; unlike the codec it performs real
-OS I/O, permitted at the host tier per ADR 0028, like `erly-pg-host`'s network
-I/O).
+`Access` / `FileTimeFormat` / `FileTime` typed shapes, reused on the serving
+side), `erly-symbols` (`Atom` / `Pid`), `erly-etf` (`Term`). `std::fs` for the
+actual local file access (this host *is* the file-system side; unlike the codec
+it performs real OS I/O, permitted at the host tier per ADR 0028, like
+`erly-pg-host`'s network I/O). `libc` (Unix FFI: `gmtime_r` / `localtime_r` for
+the `{time, local | universal}` calendar-tuple conversion -- the crate's single
+audited `unsafe` block; see *OTP behaviour* below).
 
 **Peer-OTP:** 26.0+. The `file_server_2` / `prim_file` request shapes covered
 are stable across the supported range; opcodes are pinned against
@@ -87,18 +89,40 @@ The host sits at the **`prim_file` / `file_server_2`** boundary, not the
 `file.erl` boundary. This is the key fidelity decision and it simplifies the
 host:
 
-- `file_server_2`'s `handle_call({read_file_info, Name}, ...)` delegates
-  *directly* to `prim_file:read_file_info(Name)` with **no conversion**
-  (`kernel/src/file_server.erl`). `prim_file` returns `#file_info{}` with
-  **POSIX-integer** `atime` / `mtime` / `ctime` (the NIF uses
-  `enif_make_int64`; `prim_file_nif.c`). The calendar-tuple conversion
-  (`{{Y,M,D},{H,Mi,S}}`, local/universal) is `file.erl`'s *client-side* job,
-  driven by the `{time, _}` option.
-- Therefore the host returns posix-integer times and performs **no timezone
-  math** -- `std::fs` `SystemTime` -> seconds-since-`UNIX_EPOCH` is direct.
-  The `erly-file` codec's `parse_read_file_info_reply` already accepts the
-  posix-integer shape (`decode_file_time` tries `term_to_i64` first), so the
-  encode-then-decode round-trip closes cleanly.
+- `file_server_2`'s `handle_call({read_file_info, Name}, ...)` delegates to
+  `prim_file:read_file_info(Name)` (`kernel/src/file_server.erl`), and
+  `handle_call({read_file_info, Name, Opts}, ...)` to
+  `prim_file:read_file_info(Name, Opts)`. The calendar-tuple / posix-integer
+  choice happens **inside `prim_file`**, not on the client: `read_file_info/1`
+  -> `read_info_1(Name, 1, local)` and `read_file_info/2` ->
+  `read_info_1(Name, 1, proplist_get_value(time, Opts, local))`. `read_info_1`
+  stats first, then `adjust_times(FileInfo, TimeType)`
+  (`erts/preloaded/src/prim_file.erl`). So the **default** (and `{time, local}`)
+  yields a local `{{Y,M,D},{H,Mi,S}}` calendar tuple; `{time, universal}`
+  yields a UTC calendar tuple; `{time, posix}` yields the raw integer seconds.
+- The host therefore honours the `{time, T}` option and **defaults to
+  `local`** (matching OTP). It renders calendar tuples with the same mechanism
+  OTP uses (`from_posix_seconds` ultimately calls the OS
+  `universaltime_to_localtime`): the libc `gmtime_r` (universal) /
+  `localtime_r` (local) broken-down-time functions, which are DST-correct and
+  timezone-aware. This is the crate's single audited `unsafe` FFI
+  (`fs_ops::broken_down_time`), scoped behind a `#[allow(unsafe_code)]` under a
+  crate-level `#![deny(unsafe_code)]`. **Unix-only** -- the crate is already
+  Unix-specific (`MetadataExt`). **Soundness invariant:** `localtime_r` is
+  sound provided the process does not concurrently mutate `TZ`; under edition
+  2024 `std::env::set_var` is itself `unsafe`, so that obligation sits with any
+  would-be `setenv("TZ")` caller -- erly / DREAM do not mutate `TZ` at runtime.
+- An unrecognised `{time, Atom}` (e.g. `{time, bogus}`) is **not** coerced to
+  `local`: OTP's `adjust_times` clause-errors on an unknown atom, which
+  `read_info_1`'s `catch error:_ -> {error, badarg}` turns into
+  `{error, badarg}` -- but only after a successful stat. The host mirrors this:
+  it stats first (so a missing path still surfaces `{error, enoent}`), and only
+  on a successful stat replies `{error, badarg}`. The bad atom is carried
+  through decode as `TimeOption::Badarg` rather than being silently fabricated
+  into `local` (the coerce-on-malformed antipattern).
+- The `erly-file` codec's `parse_read_file_info_reply` accepts both shapes
+  (`decode_file_time` tries the posix integer first, then the calendar tuple),
+  so the encode-then-decode round-trip closes for every `{time, T}` value.
 
 `read_file_info` follows symlinks (`std::fs::metadata`, stat);
 `read_link_info` does not (`std::fs::symlink_metadata`, lstat).
@@ -116,8 +140,12 @@ re-encoded to the OTP wire reply, and answered via
 
 - `{read_file, Name}` -> `{ok, Binary} | {error, Posix}`
 - `{read_file_info, Name}` / `{read_file_info, Name, Opts}` ->
-  `{ok, #file_info{}} | {error, Posix}` (posix-integer times, see above)
+  `{ok, #file_info{}} | {error, Posix}`. Honours the `{time, posix | universal
+  | local}` option, defaulting to `local` (calendar-tuple times) -- see *OTP
+  behaviour* above. An unknown `{time, _}` atom replies `{error, badarg}` after
+  a successful stat.
 - `{read_link_info, Name}` / `{read_link_info, Name, Opts}` -> lstat variant
+  (same `{time, T}` handling as `read_file_info`)
 - `{read_link, Name}` -> `{ok, Charlist} | {error, Posix}`. Decodable UTF-8
   target: `{ok, Charlist}`; undecodable target: `{error, einval}`. Reference:
   `erts/preloaded/src/prim_file.erl` `translate_raw_name/1`
@@ -302,7 +330,13 @@ v0.1 ships:
 - **Codec round-trip tests**: for `read_file`, `list_dir`, and
   `read_file_info` -- encode on the host side, decode with
   `erly_file::parse_*_reply`, assert value round-trips; this pins the wire
-  shape against the codec as interim differential.
+  shape against the codec as interim differential. The `read_file_info`
+  `{time, T}` coverage asserts the default/`universal` slots are
+  `{{Y,M,D},{H,Mi,S}}` calendar tuples and `posix` slots are integers, and
+  pins a known POSIX instant against its exact UTC tuple (timezone-independent,
+  proving the conversion rather than just the shape). An unknown `{time, _}`
+  atom round-trips to `FileError::BadArg`, and the stat-first ordering is
+  pinned (missing path -> `enoent`, not `badarg`).
 - **Posix mapping coverage**: `std::io::Error` kinds -> `PosixError` ->
   atom round-trip (`PosixError::from_atom_str(to_atom_str(p)) == p`);
   asserted against the documented OTP posix set.

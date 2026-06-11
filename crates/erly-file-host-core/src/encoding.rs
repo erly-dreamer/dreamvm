@@ -227,6 +227,19 @@ pub fn encode_posix_error(reason: &PosixError) -> Term {
     Term::Tuple(vec![error_atom(), Term::Atom(reason_atom)])
 }
 
+/// Encode the `{error, badarg}` reply.
+///
+/// `badarg` is not a POSIX errno, so it cannot route through
+/// [`encode_posix_error`]. It is the reply OTP's `prim_file:read_info_1/3`
+/// produces when `adjust_times` clause-errors on an unrecognised `{time, T}`
+/// atom (the `catch error:_ -> {error, badarg}` arm), after a successful stat.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `read_info_1/3`
+/// (lines 657-668).
+pub fn encode_badarg() -> Term {
+    Term::Tuple(vec![error_atom(), Term::Atom(atom(b"badarg"))])
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -269,8 +282,9 @@ fn encode_access(a: &Access) -> Term {
 /// `FileTime::Posix { seconds }` is encoded as a signed integer (see module
 /// doc for the i32 / BigInt variant choice).
 /// `FileTime::Calendar { ... }` is encoded as the `{{Y,M,D},{H,Mi,S}}` tuple
-/// (only arises when the codec received a calendar-format info; the host
-/// always produces Posix).
+/// (produced for `{time, local}` -- the default -- and `{time, universal}`;
+/// see `fs_ops::posix_to_file_time`). `{time, posix}` yields `FileTime::Posix`
+/// (the integer form).
 pub fn encode_file_time(t: &FileTime) -> Term {
     match t {
         FileTime::Posix { seconds } => encode_i64(*seconds),

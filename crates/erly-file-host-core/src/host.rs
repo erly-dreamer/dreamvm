@@ -11,21 +11,23 @@
 //! `erly-node-blocking` or `erly-node-tokio`.
 //!
 //! Reference: `kernel/src/file_server.erl` (request set),
-//! `prim_file_nif.c` (POSIX integer times).
+//! `prim_file_nif.c` (the underlying stat) and `prim_file:read_info_1/3`
+//! (the `{time, T}` calendar/posix rendering).
 
 use erly_etf::Term;
-use erly_file::PosixError;
+use erly_file::{FileInfo, FileTimeFormat, PosixError};
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_symbols::{Atom, Pid};
 
 use crate::config::{FileHostConfig, FileRoot};
 use crate::encoding::{
-    encode_file_info_ok, encode_list_dir_all_ok, encode_list_dir_ok, encode_ok, encode_posix_error,
-    encode_read_file_ok, encode_read_link_all_reply, encode_read_link_reply, path_to_charlist,
+    encode_badarg, encode_file_info_ok, encode_list_dir_all_ok, encode_list_dir_ok, encode_ok,
+    encode_posix_error, encode_read_file_ok, encode_read_link_all_reply, encode_read_link_reply,
+    path_to_charlist,
 };
 use crate::error::FileHostError;
 use crate::fs_ops;
-use crate::request::{FileRequest, decode_request};
+use crate::request::{FileRequest, TimeOption, decode_request};
 
 // ---------------------------------------------------------------------------
 // FileHost
@@ -172,19 +174,13 @@ impl<M> FileHost<M> {
                     Err(e) => encode_posix_error(&e),
                 },
             },
-            FileRequest::ReadFileInfo(path) => match self.root.resolve(&path) {
+            FileRequest::ReadFileInfo { path, time } => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::read_file_info(&abs) {
-                    Ok(info) => encode_file_info_ok(&info),
-                    Err(e) => encode_posix_error(&e),
-                },
+                Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_file_info(&abs, fmt)),
             },
-            FileRequest::ReadLinkInfo(path) => match self.root.resolve(&path) {
+            FileRequest::ReadLinkInfo { path, time } => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::read_link_info(&abs) {
-                    Ok(info) => encode_file_info_ok(&info),
-                    Err(e) => encode_posix_error(&e),
-                },
+                Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_link_info(&abs, fmt)),
             },
             FileRequest::ReadLink(path) => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
@@ -333,5 +329,48 @@ impl<M> FileHost<M> {
                 Err(e) => encode_posix_error(&e),
             },
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// read_file_info / read_link_info reply
+// ---------------------------------------------------------------------------
+
+/// Build the reply for a `read_file_info` / `read_link_info` request, honouring
+/// the decoded `{time, T}` option.
+///
+/// `stat` performs the underlying stat / lstat (already path-resolved) for a
+/// given [`FileTimeFormat`]. This mirrors OTP `prim_file:read_info_1/3`'s
+/// ordering: the stat runs FIRST, and `adjust_times` -- which is where an
+/// unknown time atom raises `{error, badarg}` -- runs only on a successful
+/// stat. So:
+///
+/// - [`TimeOption::Format`] -> stat with that format; on success encode the
+///   `#file_info{}` tuple (calendar or posix times), on failure encode the
+///   `{error, Posix}` filesystem error.
+/// - [`TimeOption::Badarg`] -> stat (using `Posix`, the cheapest format, since
+///   the result is discarded) to reproduce OTP's stat-first ordering; if the
+///   stat FAILS, reply with that filesystem error (e.g. `{error, enoent}` on a
+///   missing path -- OTP never reaches `adjust_times`); if the stat SUCCEEDS,
+///   reply `{error, badarg}` (OTP's `adjust_times` clause error).
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `read_info_1/3`
+/// (lines 657-668), `adjust_times/2` (lines 684-692).
+fn read_info_reply(
+    time: TimeOption,
+    stat: impl Fn(FileTimeFormat) -> Result<FileInfo, PosixError>,
+) -> Term {
+    match time {
+        TimeOption::Format(fmt) => match stat(fmt) {
+            Ok(info) => encode_file_info_ok(&info),
+            Err(e) => encode_posix_error(&e),
+        },
+        TimeOption::Badarg => match stat(FileTimeFormat::Posix) {
+            // Stat succeeded: the failure is the unknown time atom -> badarg.
+            Ok(_) => encode_badarg(),
+            // Stat failed: the filesystem error wins (OTP never reaches
+            // adjust_times), e.g. {error, enoent} on a missing path.
+            Err(e) => encode_posix_error(&e),
+        },
     }
 }

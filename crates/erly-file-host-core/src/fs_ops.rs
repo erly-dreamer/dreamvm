@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
+use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::posix::io_error_to_posix;
 
@@ -33,22 +33,28 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, PosixError> {
     std::fs::read(path).map_err(|e| io_error_to_posix(&e))
 }
 
-/// Stat `path` (follows symlinks).
+/// Stat `path` (follows symlinks), rendering times per `time_format`.
+///
+/// `time_format` controls the `atime` / `mtime` / `ctime` representation,
+/// matching the `{time, T}` option of `prim_file:read_file_info/2`
+/// (`Posix` -> integer seconds; `Local` / `Universal` -> calendar tuple).
 ///
 /// Reference: `prim_file:read_file_info/1` -> `prim_file_nif.c:efile_fileinfo`
 /// using `efile_getpathinfo` (stat, not lstat).
-pub fn read_file_info(path: &Path) -> Result<FileInfo, PosixError> {
+pub fn read_file_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, path)
+    metadata_to_file_info(&meta, path, time_format)
 }
 
-/// Lstat `path` (does not follow symlinks).
+/// Lstat `path` (does not follow symlinks), rendering times per `time_format`.
+///
+/// See [`read_file_info`] for the `time_format` semantics.
 ///
 /// Reference: `prim_file:read_link_info/1` -> `prim_file_nif.c:efile_fileinfo`
 /// using `efile_getpathinfo` with lstat flag.
-pub fn read_link_info(path: &Path) -> Result<FileInfo, PosixError> {
+pub fn read_link_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, path)
+    metadata_to_file_info(&meta, path, time_format)
 }
 
 /// Read the raw bytes of the target path of a symbolic link at `path`.
@@ -200,11 +206,22 @@ pub fn make_link(existing: &Path, new: &Path) -> Result<(), PosixError> {
 // Metadata -> FileInfo
 // ---------------------------------------------------------------------------
 
-/// Convert `std::fs::Metadata` to a `FileInfo`.
+/// Convert `std::fs::Metadata` to a `FileInfo`, rendering times per
+/// `time_format`.
 ///
-/// Times are POSIX integer seconds (`prim_file_nif.c` uses
-/// `enif_make_int64`). The calendar conversion is `file.erl`'s client-side
-/// job and is not performed here.
+/// Times follow the `{time, T}` option of `prim_file:read_file_info/2`:
+/// - [`FileTimeFormat::Posix`] -> [`FileTime::Posix`] (integer seconds, as
+///   `prim_file_nif.c`'s `enif_make_int64` emits before `adjust_times`).
+/// - [`FileTimeFormat::Universal`] / [`FileTimeFormat::Local`] ->
+///   [`FileTime::Calendar`] -- the `{{Y,M,D},{H,Mi,S}}` broken-down time
+///   `adjust_times` / `from_posix_seconds` produce on the client side.
+///
+/// OTP performs the calendar conversion in `prim_file:adjust_times/2` (the
+/// `from_posix_seconds` helpers call `erlang:posixtime_to_universaltime` and
+/// `universaltime_to_localtime`). Because erly impersonates the whole
+/// `file_server` round-trip (the calendar conversion never reaches a real OTP
+/// client), the conversion happens here, mirroring OTP's mechanism via the OS
+/// `gmtime_r` / `localtime_r` -- DST-correct and timezone-aware.
 ///
 /// Access is approximated from `permissions().readonly()` as a v0.1
 /// simplification of OTP's mode-based access derivation (`prim_file_nif.c`
@@ -212,7 +229,11 @@ pub fn make_link(existing: &Path, new: &Path) -> Result<(), PosixError> {
 /// otherwise `Access::ReadWrite`. The write-only case (`Access::Write`) and
 /// `Access::None` are not observable via `permissions().readonly()` on Rust's
 /// stable API.
-fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileInfo, PosixError> {
+fn metadata_to_file_info(
+    meta: &std::fs::Metadata,
+    _path: &Path,
+    time_format: FileTimeFormat,
+) -> Result<FileInfo, PosixError> {
     let size = meta.len();
     let file_type = classify_file_type(meta);
     let access = if meta.permissions().readonly() {
@@ -221,14 +242,10 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileI
         Access::ReadWrite
     };
     let mtime = system_time_to_posix(meta.modified().ok())
-        .map(|s| FileTime::Posix {
-            seconds: clamp_to_otp_filetime(s),
-        })
+        .map(|s| posix_to_file_time(clamp_to_otp_filetime(s), time_format))
         .unwrap_or(FileTime::Posix { seconds: 0 });
     let atime = system_time_to_posix(meta.accessed().ok())
-        .map(|s| FileTime::Posix {
-            seconds: clamp_to_otp_filetime(s),
-        })
+        .map(|s| posix_to_file_time(clamp_to_otp_filetime(s), time_format))
         .unwrap_or(FileTime::Posix { seconds: 0 });
 
     // ctime (last status-change): Unix-specific via MetadataExt::ctime().
@@ -236,9 +253,7 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileI
     #[cfg(unix)]
     let ctime = {
         use std::os::unix::fs::MetadataExt;
-        FileTime::Posix {
-            seconds: clamp_to_otp_filetime(meta.ctime()),
-        }
+        posix_to_file_time(clamp_to_otp_filetime(meta.ctime()), time_format)
     };
     #[cfg(not(unix))]
     let ctime = FileTime::Posix { seconds: 0 };
@@ -361,6 +376,91 @@ fn clamp_to_otp_filetime(seconds: i64) -> i64 {
     seconds.clamp(EFILE_MIN_FILETIME, EFILE_MAX_FILETIME)
 }
 
+/// Render a clamped POSIX-second value as a [`FileTime`] in the requested
+/// format, mirroring OTP `prim_file:adjust_times/2`.
+///
+/// - [`FileTimeFormat::Posix`] -> [`FileTime::Posix`] (raw seconds; OTP's
+///   `adjust_times(FileInfo, posix)` returns the integer unchanged).
+/// - [`FileTimeFormat::Universal`] -> [`FileTime::Calendar`] in UTC, via
+///   `gmtime_r` (mirrors `erlang:posixtime_to_universaltime/1`).
+/// - [`FileTimeFormat::Local`] -> [`FileTime::Calendar`] in the process's
+///   local timezone, via `localtime_r` (mirrors
+///   `universaltime_to_localtime(posixtime_to_universaltime(_))`; DST-correct
+///   because the OS owns the zoneinfo lookup).
+///
+/// If the OS conversion fails (returns NULL -- only possible for an
+/// out-of-range value, which the prior [`clamp_to_otp_filetime`] makes
+/// unreachable in practice), this degrades to [`FileTime::Posix`] rather than
+/// panicking. The clamp keeps every input within the year range `gmtime_r` /
+/// `localtime_r` accept, so the fallback is a belt-and-suspenders guard, not a
+/// load-bearing path.
+fn posix_to_file_time(seconds: i64, fmt: FileTimeFormat) -> FileTime {
+    match fmt {
+        FileTimeFormat::Posix => FileTime::Posix { seconds },
+        FileTimeFormat::Universal => {
+            broken_down_time(seconds, TimeZone::Utc).unwrap_or(FileTime::Posix { seconds })
+        }
+        FileTimeFormat::Local => {
+            broken_down_time(seconds, TimeZone::Local).unwrap_or(FileTime::Posix { seconds })
+        }
+    }
+}
+
+/// Which OS broken-down-time function to call.
+enum TimeZone {
+    /// `gmtime_r` -- UTC.
+    Utc,
+    /// `localtime_r` -- process local timezone (DST-correct).
+    Local,
+}
+
+/// Convert POSIX seconds to a [`FileTime::Calendar`] via the OS's `gmtime_r`
+/// (UTC) or `localtime_r` (local zone).
+///
+/// Returns `None` if the libc call returns NULL (out-of-range input; the
+/// caller's clamp makes this unreachable in practice).
+///
+/// # Safety
+///
+/// This is the crate's only `unsafe` FFI. The contract:
+/// - `gmtime_r` / `localtime_r` take a `*const time_t` (read) and a
+///   `*mut tm` (written), both of which point at stack locals that outlive
+///   the call; no aliasing.
+/// - The reentrant `_r` variants write into the caller-supplied `tm` and do
+///   not touch shared static state (unlike `gmtime` / `localtime`), so they
+///   are thread-safe.
+/// - `localtime_r` reads the `TZ` environment / zoneinfo. It is sound provided
+///   the process does not concurrently mutate `TZ`; under edition 2024
+///   `std::env::set_var` is itself `unsafe`, so that obligation sits with any
+///   would-be `setenv("TZ")` caller. erly / DREAM do not mutate `TZ` at
+///   runtime.
+#[allow(unsafe_code)] // single audited libc FFI; see crate-root lint note.
+fn broken_down_time(seconds: i64, zone: TimeZone) -> Option<FileTime> {
+    // SAFETY: see the function-level # Safety note. `t` and `tm` are stack
+    // locals; the `_r` variants are reentrant and write only into `tm`.
+    let tm = unsafe {
+        let t: libc::time_t = seconds as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        let ret = match zone {
+            TimeZone::Utc => libc::gmtime_r(&t, &mut tm),
+            TimeZone::Local => libc::localtime_r(&t, &mut tm),
+        };
+        if ret.is_null() {
+            return None;
+        }
+        tm
+    };
+    Some(FileTime::Calendar {
+        // struct tm year is years since 1900; month is 0-11.
+        year: u16::try_from(tm.tm_year + 1900).ok()?,
+        month: u8::try_from(tm.tm_mon + 1).ok()?,
+        day: u8::try_from(tm.tm_mday).ok()?,
+        hour: u8::try_from(tm.tm_hour).ok()?,
+        minute: u8::try_from(tm.tm_min).ok()?,
+        second: u8::try_from(tm.tm_sec).ok()?,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -385,6 +485,62 @@ mod tests {
             clamp_to_otp_filetime(EFILE_MIN_FILETIME - 1),
             EFILE_MIN_FILETIME
         );
+    }
+
+    #[test]
+    fn posix_to_file_time_posix_is_raw_seconds() {
+        assert_eq!(
+            posix_to_file_time(1_700_000_000, FileTimeFormat::Posix),
+            FileTime::Posix {
+                seconds: 1_700_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn posix_to_file_time_universal_pins_known_utc_tuple() {
+        // 1_700_000_000 == 2023-11-14T22:13:20Z (verified independently;
+        // `date -u -d @1700000000` -> Tue Nov 14 22:13:20 UTC 2023).
+        // Universal conversion is timezone-independent, so this assertion is
+        // deterministic regardless of the test host's TZ.
+        assert_eq!(
+            posix_to_file_time(1_700_000_000, FileTimeFormat::Universal),
+            FileTime::Calendar {
+                year: 2023,
+                month: 11,
+                day: 14,
+                hour: 22,
+                minute: 13,
+                second: 20,
+            }
+        );
+    }
+
+    #[test]
+    fn posix_to_file_time_universal_pins_epoch() {
+        // The POSIX epoch in UTC -> {{1970,1,1},{0,0,0}}.
+        assert_eq!(
+            posix_to_file_time(0, FileTimeFormat::Universal),
+            FileTime::Calendar {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn posix_to_file_time_local_yields_calendar_tuple() {
+        // The exact local tuple depends on the host TZ, so we assert the
+        // SHAPE (a calendar tuple, not a posix integer) rather than a fixed
+        // value. The universal test above pins the conversion correctness.
+        assert!(matches!(
+            posix_to_file_time(1_700_000_000, FileTimeFormat::Local),
+            FileTime::Calendar { .. }
+        ));
     }
 
     #[test]

@@ -11,6 +11,43 @@
 use std::path::PathBuf;
 
 use erly_etf::{Term, term_to_u64};
+use erly_file::FileTimeFormat;
+
+// ---------------------------------------------------------------------------
+// TimeOption
+// ---------------------------------------------------------------------------
+
+/// The resolved `{time, T}` option for a `read_file_info` / `read_link_info`
+/// request, as decoded from the request's `Opts` proplist.
+///
+/// OTP's `prim_file:read_info_1/3` runs the stat (`read_info_nif`) FIRST and
+/// only then calls `adjust_times(FileInfo, TimeType)`. An unrecognised time
+/// atom makes `adjust_times` raise a function-clause error, which
+/// `read_info_1`'s `catch error:_ -> {error, badarg}` converts into a
+/// `{error, badarg}` reply -- but only if the stat itself succeeded. So a
+/// bad time atom on a nonexistent path still surfaces `{error, enoent}`,
+/// not `{error, badarg}`.
+///
+/// We therefore decode the bad-atom case to [`TimeOption::Badarg`] rather
+/// than rejecting the whole request: the request is well-formed at the
+/// `file_server` layer (it matches `{read_file_info, Name, Opts}`), and the
+/// host must still stat the path before deciding between the filesystem
+/// error and `badarg`. Coercing an unknown atom to `Local` would be the
+/// coerce-on-malformed antipattern (silent fabrication); `Badarg` preserves
+/// the failure faithfully.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `read_info_1/3`
+/// (lines 657-668) and `adjust_times/2` (lines 684-692).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeOption {
+    /// A recognised `{time, posix | universal | local}` (or the default
+    /// `local` when no `{time, _}` entry is present).
+    Format(FileTimeFormat),
+    /// An unrecognised `{time, Atom}` (e.g. `{time, bogus}`). The host stats
+    /// the path, then -- if the stat succeeded -- replies `{error, badarg}`,
+    /// matching OTP's `adjust_times` clause-error path.
+    Badarg,
+}
 
 // ---------------------------------------------------------------------------
 // FileRequest
@@ -27,10 +64,26 @@ pub enum FileRequest {
     ReadFile(PathBuf),
     /// `{read_file_info, Name}` / `{read_file_info, Name, Opts}` -- stat
     /// (follows symlinks).
-    ReadFileInfo(PathBuf),
+    ///
+    /// The [`TimeOption`] is decoded from the `Opts` proplist's `{time, T}`
+    /// entry; the 2-arg form and a missing `{time, _}` both default to
+    /// `Local` (matching OTP's `proplist_get_value(time, Opts, local)`).
+    ReadFileInfo {
+        /// The path to stat.
+        path: PathBuf,
+        /// The resolved `{time, T}` option (or `Badarg` for an unknown atom).
+        time: TimeOption,
+    },
     /// `{read_link_info, Name}` / `{read_link_info, Name, Opts}` -- lstat
     /// (does not follow symlinks).
-    ReadLinkInfo(PathBuf),
+    ///
+    /// The [`TimeOption`] is decoded as for [`FileRequest::ReadFileInfo`].
+    ReadLinkInfo {
+        /// The path to lstat.
+        path: PathBuf,
+        /// The resolved `{time, T}` option (or `Badarg` for an unknown atom).
+        time: TimeOption,
+    },
     /// `{read_link, Name}` -- read symlink target; undecodable target -> `{error, einval}`.
     ///
     /// Reference: `erts/preloaded/src/prim_file.erl` `read_link_1/2`
@@ -133,11 +186,13 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
                 }
                 "read_file_info" if fields.len() == 2 || fields.len() == 3 => {
                     let path = decode_path(&fields[1])?;
-                    return Some(FileRequest::ReadFileInfo(path));
+                    let time = decode_time_option(fields.get(2));
+                    return Some(FileRequest::ReadFileInfo { path, time });
                 }
                 "read_link_info" if fields.len() == 2 || fields.len() == 3 => {
                     let path = decode_path(&fields[1])?;
-                    return Some(FileRequest::ReadLinkInfo(path));
+                    let time = decode_time_option(fields.get(2));
+                    return Some(FileRequest::ReadLinkInfo { path, time });
                 }
                 "read_link" if fields.len() == 2 => {
                     let path = decode_path(&fields[1])?;
@@ -225,6 +280,60 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
     None
 }
 
+/// Resolve the `{time, T}` option from a `read_file_info` / `read_link_info`
+/// request's optional `Opts` argument.
+///
+/// Mirrors OTP `prim_file:read_file_info/1,2`:
+/// `read_file_info(Name)` -> `local`;
+/// `read_file_info(Name, Opts)` -> `proplist_get_value(time, Opts, local)`.
+/// So a missing `Opts` (2-arg form), an `Opts` with no `{time, _}` entry, and
+/// `{time, local}` all resolve to [`FileTimeFormat::Local`].
+///
+/// `{time, posix}` and `{time, universal}` map to the respective formats. An
+/// unrecognised `{time, Atom}` resolves to [`TimeOption::Badarg`] (faithful to
+/// `adjust_times`'s clause error -> `{error, badarg}`), NOT silently to local.
+/// Other (non-`time`) proplist entries are ignored, matching
+/// `proplist_get_value`.
+///
+/// `proplist_get_value` returns the FIRST matching key's value; we mirror that
+/// by scanning front-to-back and taking the first `{time, _}` tuple.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `read_file_info/1,2`
+/// (lines 647-650) and `proplists:get_value/3` semantics.
+fn decode_time_option(opts: Option<&Term>) -> TimeOption {
+    let Some(opts) = opts else {
+        // 2-arg form: no Opts -> default local.
+        return TimeOption::Format(FileTimeFormat::Local);
+    };
+    // Walk the proplist for the first `{time, Atom}` entry. The Opts term is
+    // a (possibly improper, possibly non-list) value; only proper-list
+    // `{time, _}` tuples count. Anything else falls through to the default.
+    if let Term::List { elements, .. } = opts {
+        for entry in elements {
+            if let Term::Tuple(pair) = entry
+                && pair.len() == 2
+                && let Term::Atom(key) = &pair[0]
+                && key.as_str() == "time"
+            {
+                return match &pair[1] {
+                    Term::Atom(v) => match v.as_str() {
+                        "local" => TimeOption::Format(FileTimeFormat::Local),
+                        "universal" => TimeOption::Format(FileTimeFormat::Universal),
+                        "posix" => TimeOption::Format(FileTimeFormat::Posix),
+                        // Unknown time atom: faithful badarg, not coerced.
+                        _ => TimeOption::Badarg,
+                    },
+                    // `{time, NonAtom}` (e.g. an integer): adjust_times would
+                    // also clause-error on a non-atom TimeType -> badarg.
+                    _ => TimeOption::Badarg,
+                };
+            }
+        }
+    }
+    // No `{time, _}` entry (or Opts not a list): default local.
+    TimeOption::Format(FileTimeFormat::Local)
+}
+
 /// Decode a path argument from either a `Term::Binary` (UTF-8) or a charlist
 /// (proper list of non-negative codepoint integers).
 ///
@@ -305,21 +414,179 @@ mod tests {
         assert!(matches!(decoded, FileRequest::ReadFile(p) if p == std::path::Path::new("/a/b")));
     }
 
+    /// Build a `[{time, Atom}]` proplist option term.
+    fn time_opts(atom_str: &'static [u8]) -> Term {
+        Term::List {
+            elements: vec![Term::Tuple(vec![atom(b"time"), atom(atom_str)])],
+            tail: Box::new(Term::Nil),
+        }
+    }
+
     #[test]
-    fn decode_read_file_info_two_arg() {
+    fn decode_read_file_info_two_arg_defaults_local() {
+        // {read_file_info, Name} -- no Opts -> default Local (OTP
+        // read_file_info/1 -> read_info_1(Name, 1, local)).
         let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("foo")]);
         assert!(matches!(
             decode_request(&req).unwrap(),
-            FileRequest::ReadFileInfo(_)
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Local),
+                ..
+            }
         ));
     }
 
     #[test]
-    fn decode_read_file_info_three_arg() {
+    fn decode_read_file_info_empty_opts_defaults_local() {
+        // {read_file_info, Name, []} -- empty Opts, no {time,_} -> default
+        // Local (proplist_get_value(time, [], local)).
         let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("foo"), Term::Nil]);
         assert!(matches!(
             decode_request(&req).unwrap(),
-            FileRequest::ReadFileInfo(_)
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Local),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_time_posix() {
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            time_opts(b"posix"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Posix),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_time_universal() {
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            time_opts(b"universal"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Universal),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_time_local() {
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            time_opts(b"local"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Local),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_unknown_time_atom_is_badarg() {
+        // {read_file_info, Name, [{time, bogus}]} -- OTP's adjust_times
+        // clause-errors on an unknown atom -> {error, badarg}. We decode it
+        // as TimeOption::Badarg rather than coercing to local (the
+        // coerce-on-malformed antipattern).
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            time_opts(b"bogus"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Badarg,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_link_info_time_universal() {
+        let req = Term::Tuple(vec![
+            atom(b"read_link_info"),
+            path_binary("foo"),
+            time_opts(b"universal"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadLinkInfo {
+                time: TimeOption::Format(FileTimeFormat::Universal),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_link_info_two_arg_defaults_local() {
+        let req = Term::Tuple(vec![atom(b"read_link_info"), path_binary("foo")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadLinkInfo {
+                time: TimeOption::Format(FileTimeFormat::Local),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_non_time_opts_ignored() {
+        // A non-{time,_} proplist entry is ignored; default stays Local.
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            Term::List {
+                elements: vec![Term::Tuple(vec![atom(b"raw"), atom(b"true")])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Local),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_first_time_entry_wins() {
+        // proplist_get_value returns the FIRST matching key; a later
+        // {time, posix} after {time, universal} does not override.
+        let req = Term::Tuple(vec![
+            atom(b"read_file_info"),
+            path_binary("foo"),
+            Term::List {
+                elements: vec![
+                    Term::Tuple(vec![atom(b"time"), atom(b"universal")]),
+                    Term::Tuple(vec![atom(b"time"), atom(b"posix")]),
+                ],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo {
+                time: TimeOption::Format(FileTimeFormat::Universal),
+                ..
+            }
         ));
     }
 

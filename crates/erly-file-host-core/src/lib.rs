@@ -30,7 +30,11 @@
 //! Node. Shared by `erly-file-host-blocking` / `erly-file-host-tokio` and
 //! consumed directly by BYO-substrate runtimes (DREAM).
 
-#![forbid(unsafe_code)]
+// `deny` (not `forbid`) so the single audited libc FFI in `fs_ops`
+// (`broken_down_time`, the `gmtime_r` / `localtime_r` call that renders
+// `{time, local | universal}` calendar tuples) can carry a precisely-scoped
+// `#[allow(unsafe_code)]`. Every other module stays unsafe-free.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod config;

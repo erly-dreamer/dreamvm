@@ -204,6 +204,231 @@ fn read_file_info_three_arg_accepted() {
 }
 
 // ---------------------------------------------------------------------------
+// read_file_info {time, T} option
+// ---------------------------------------------------------------------------
+
+/// Build a `[{time, Atom}]` option proplist term.
+fn time_opts(atom_str: &'static [u8]) -> Term {
+    Term::List {
+        elements: vec![Term::Tuple(vec![atom(b"time"), atom(atom_str)])],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Assert a `#file_info{}` time slot is a `{{Y,M,D},{H,Mi,S}}` calendar tuple
+/// (a 2-tuple whose elements are themselves 3-tuples), not an integer.
+fn assert_is_calendar_tuple(t: &Term, slot: &str) {
+    match t {
+        Term::Tuple(pair) if pair.len() == 2 => {
+            assert!(
+                matches!(&pair[0], Term::Tuple(d) if d.len() == 3),
+                "{slot}: expected {{Y,M,D}} 3-tuple, got {:?}",
+                pair[0]
+            );
+            assert!(
+                matches!(&pair[1], Term::Tuple(tm) if tm.len() == 3),
+                "{slot}: expected {{H,Mi,S}} 3-tuple, got {:?}",
+                pair[1]
+            );
+        }
+        other => panic!("{slot}: expected a 2-tuple calendar time, got {other:?}"),
+    }
+}
+
+/// Extract the raw `{file_info, ...}` tuple fields from a `{ok, FileInfo}`
+/// reply, so a test can inspect the time slots before erly-file decodes them.
+fn file_info_fields(reply: &Term) -> Vec<Term> {
+    let Term::Tuple(ok_pair) = reply else {
+        panic!("expected {{ok, FileInfo}}, got {reply:?}");
+    };
+    assert_eq!(ok_pair.len(), 2, "expected {{ok, _}}, got {ok_pair:?}");
+    let Term::Tuple(fields) = &ok_pair[1] else {
+        panic!("expected file_info tuple, got {:?}", ok_pair[1]);
+    };
+    fields.clone()
+}
+
+#[test]
+fn read_file_info_default_yields_calendar_tuple_times() {
+    // The 2-arg form defaults to {time, local}, so the atime/mtime/ctime
+    // slots are {{Y,M,D},{H,Mi,S}} calendar tuples, matching OTP's
+    // read_file_info/1 (-> read_info_1(Name, 1, local)).
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("f.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let fields = file_info_fields(&reply);
+    // {file_info, Size, Type, Access, Atime, Mtime, Ctime, ...} -- slots 4/5/6.
+    assert_is_calendar_tuple(&fields[4], "atime");
+    assert_is_calendar_tuple(&fields[5], "mtime");
+    assert_is_calendar_tuple(&fields[6], "ctime");
+    // And it still round-trips through the erly-file codec.
+    parse_read_file_info_reply(reply).expect("parse failed");
+}
+
+#[test]
+fn read_file_info_universal_yields_calendar_tuple_times() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("f.txt"),
+        time_opts(b"universal"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let fields = file_info_fields(&reply);
+    assert_is_calendar_tuple(&fields[4], "atime");
+    assert_is_calendar_tuple(&fields[5], "mtime");
+    assert_is_calendar_tuple(&fields[6], "ctime");
+}
+
+#[test]
+fn read_file_info_posix_yields_integer_times() {
+    // {time, posix} -> raw integer seconds in every time slot.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("f.txt"),
+        time_opts(b"posix"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let fields = file_info_fields(&reply);
+    for (i, slot) in [(4, "atime"), (5, "mtime"), (6, "ctime")] {
+        assert!(
+            matches!(
+                &fields[i],
+                Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+            ),
+            "{slot}: expected an integer for {{time, posix}}, got {:?}",
+            fields[i]
+        );
+    }
+}
+
+#[test]
+fn read_file_info_universal_pins_known_mtime_tuple() {
+    // Set a known mtime and assert the universal-format calendar tuple is
+    // exactly the UTC decomposition of that POSIX instant. Deterministic
+    // regardless of the test host's timezone (universal == UTC).
+    //
+    // 1_700_000_000 == 2023-11-14T22:13:20Z.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pinned.bin");
+    std::fs::write(&path, b"x").unwrap();
+    // Set both atime and mtime to the pinned instant via libc utimensat
+    // semantics exposed by filetime-free std? std has no set-mtime, so use
+    // the `utimensat`-equivalent through a small SystemTime round-trip is not
+    // available either. Use `std::fs::FileTimes` (stable since 1.75).
+    let pinned = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(pinned)
+            .set_modified(pinned),
+    )
+    .unwrap();
+    drop(f);
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("pinned.bin"),
+        time_opts(b"universal"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(
+        info.mtime,
+        erly_file::FileTime::Calendar {
+            year: 2023,
+            month: 11,
+            day: 14,
+            hour: 22,
+            minute: 13,
+            second: 20,
+        },
+        "universal mtime tuple mismatch"
+    );
+}
+
+#[test]
+fn read_file_info_unknown_time_atom_yields_badarg() {
+    // {read_file_info, Name, [{time, bogus}]} on an existing file: OTP stats
+    // OK then adjust_times clause-errors -> {error, badarg}.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("f.txt"),
+        time_opts(b"bogus"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::BadArg { .. }),
+        "expected BadArg, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_info_unknown_time_atom_on_missing_path_yields_enoent() {
+    // The stat runs FIRST: a missing path surfaces {error, enoent} before
+    // adjust_times is ever reached, so the filesystem error wins over badarg.
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("noexist.txt"),
+        time_opts(b"bogus"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::Posix {
+                reason: PosixError::Enoent,
+                ..
+            }
+        ),
+        "expected Enoent, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // read_link_info (lstat)
 // ---------------------------------------------------------------------------
 

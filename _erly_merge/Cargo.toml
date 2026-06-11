@@ -253,3 +253,11 @@ nix = { version = "0.31", default-features = false, features = ["poll", "socket"
 # crossbeam-channel is the workspace mpsc/bounded-channel policy for the
 # blocking pool's cmd/event/reply channels (ADR 0030 thread-per-peer).
 crossbeam-channel = "0.5"
+# libc provides the Unix FFI for broken-down-time conversion
+# (gmtime_r / localtime_r). Used by erly-file-host-core to render
+# {time, local | universal} file_info timestamps as OTP-faithful
+# {{Y,M,D},{H,Mi,S}} calendar tuples (prim_file:read_file_info/2),
+# DST-correct and timezone-aware via the OS, matching OTP's own
+# universaltime_to_localtime mechanism. Unix-only; the crate is
+# already Unix-specific (MetadataExt).
+libc = "0.2"
