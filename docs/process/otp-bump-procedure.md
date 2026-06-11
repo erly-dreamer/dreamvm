@@ -159,6 +159,19 @@ Run `cargo test -p dreamvm-distribution --test live_node` (requires
 `TEST_ERL_SNAME` set to a running OTP node name) to validate the
 handshake after any dist-flag changes.
 
+### 7. Per-surface key parity re-checks (any bump)
+
+Some BIF surfaces are verified key-by-key against the pinned OTP,
+and their key sets move between releases. `bif-gap-sweep` catches
+new MFAs, not new *keys* on existing BIFs; these need a per-surface
+look against the new OTP source:
+
+- `erlang:process_info/2` key coverage (~41 keys at OTP 29; a
+  missing key surfaces as a silent badarg).
+- `erlang:statistics/1` keys, including `exact_reductions`.
+- `erlang:port_info/{1,2}` extended keys.
+- `erlang:system_info/1` newly-added keys.
+
 
 ## Full procedure
 
@@ -403,6 +416,7 @@ cargo xtask bif-gap-sweep
 cargo xtask check-compat-matrix
 
 # 6. Opcode table (major bumps only; in erly, not DREAM)
+#    + per-surface key parity re-checks (see "What changes" section 7)
 
 # 7. Full gate
 just preflight

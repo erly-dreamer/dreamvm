@@ -91,33 +91,14 @@ history) finishes the path.
 
 ## Last completed
 
-**Phase 15 -- interactive shell layer-peel + production surfaces.** Building
-on Phase 14's substrate + sched decomp foundation, this phase advanced
-the dream-erl smoke test through six substrate layers, closed multiple
-big production gaps, and pushed fresh-eyes through v7/v8/v9/v10 with
-nearly all important findings resolved inline. **Phase 3 smoke layers
-cleared:** proc_lib:init_fail/3 undef (root: missing intra-module BIF
-intercept for `-nifs([..])`-declared functions → new `NifStartBifIntercept`
-IR variant + post-lower pass; biggest architectural change); re:compile
-ANSI_REGEXP (PCRE class-quirk translator); prim_tty:init_term/1 enotsup
-(real terminfo NIF surface via `terminfo` crate + tty_init cooked-mode
-fix); prim_tty_sighandler crash (os:set_signal/2 with new
-`dreamvm-resources::os_signal_inbox` + tokio signal watchers + scheduler
-drain to `erl_signal_server`); init:get_status/0 (registered-init shim);
-plus the auxiliary `dream erl` CLI subcommand and interactive-shell
-boot flag. **Other big landings:** **inets step 4 GREEN** (root cause:
-prim_file:open didn't reject Linux directories → S_ISDIR check); **dets
-4→15 ops** (added prim_file:ipread_s32bu_p32bu + binary_to_term trailing-
-bytes fix); **rebar3 cliff #4** (compile:file/2-and-beyond all green
-without new BIFs); **erts_debug surface 2→20** (10 real, 10 honest
-undef); **erl_crash.dump erly-crashdump round-trip** closed; **net_kernel
-abort_pending_connection** returns boolean (was returning `ok` → case_clause
-under real boot); **GC tracer ordering** fix (`gc_minor_start` before
-sweep, with full predicate covering young-gen content from prior slots);
-**HO BIF F1 pdict drain** wired at all 7 dispatch sites; **F4 long_schedule
-out_mfa** (was duplicating in_mfa); **rand** + **fullsweep_after** wiring.
-Fresh eyes: v4-v10 all closed (v10 was 0 critical, 0 important);
-accumulated nits swept.
+**Phase 15 -- interactive shell layer-peel + production surfaces.**
+Advanced the `dream erl` Phase 3 smoke through six substrate layers
+(headline: intra-module BIF intercept for `-nifs([..])`-declared
+functions via a new `NifStartBifIntercept` IR variant), closed
+several production gaps (inets step 4 green, dets ops, rebar3 cliff
+#4, erts_debug surface, crashdump round-trip, GC tracer ordering,
+HO BIF pdict drain), and closed fresh-eyes rounds v4-v10. Detail in
+the git log.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -127,11 +108,6 @@ accumulated nits swept.
 - **File I/O + io_lib are erly-first**
   (`docs/stewardship/erly-boundary.md`): consume `erly-file-host`
   + `erly-io-lib`.
-- **OTP bumping to 29.0.1** (user-directed early in v0.6 -- top
-  priority sequencing per `v0.6-sequencing.md`). Closes the
-  "OTP 28.3 -> 29 coordination with erly" open question; coordinates
-  with erly's `mise.toml` bump. Slotted before any other v0.6 chunk
-  begins so the rest of v0.6 targets the right oracle reference.
 - **Acceptance harness extends to v0.6**: from "Phoenix boots"
   to "Phoenix runs production-grade under load" -- concurrent
   sessions, cross-node Presence churn, rolling reload mid-traffic,
@@ -140,24 +116,7 @@ accumulated nits swept.
 ## Known landmines
 
 Surface when a chunk reaches them. Detail in `backlog.md`.
-
-### Active regressions from the v0.6 sweep
-
-- **Fresh-eyes v4-v10 all closed.** v10 was the clean batch (0
-  critical, 0 important, 7 nits — all 7 swept inline). v9 F1+F2
-  (PCRE \Q\E + POSIX depth) landed; v8 F1 (will_gc young_nonempty)
-  landed; v7 F1+F4+F5+F10 all closed; v6 critical + important closed.
-  Accumulated nit batches addressed cross-version.
-
-- **Agent worktree pool.** The ephemeral-worktree-per-dispatch
-  pattern triggered full from-scratch workspace compiles and hit
-  /tmp pressure twice. Replaced with a 4-slot persistent pool at
-  `.claude/agent-pool/slot-{1..4}` (dreamvm + erly). See
-  `scripts/agent-pool-init.sh`
-  and `scripts/agent-pool-reset.sh`. Cargo target dirs persist
-  between dispatches; reset to main HEAD before each new agent.
-
-### Standing landmines (pre-session)
+(Dispatch/worktree landmines live in `orchestration.md`.)
 
 - **Bit-level binary repr** is a substrate prerequisite for
   `bs_get_integer2` unaligned + several `bs_*` opcode arms +
@@ -202,8 +161,6 @@ Genuinely-undecided items only. Decided-but-not-done is
 `backlog.md`; per-crate questions live in each crate's scope-doc
 *Open questions* section.
 
-- **Oracle generators as true regenerators vs spot-checkers** --
-  ADR 0008 deferred decision; no forcing function this milestone.
 - **`erly-file-host` host-loop shape** (driver-supplied waiting)
   vs DREAM's trap/resume convention -- confirm seam matches the
   K1 async-BIF trap model when a v0.6 chunk drives `file_server_2`.
