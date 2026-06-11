@@ -30,7 +30,7 @@ shapes below), matching the inner reason terms jiffy's wrapper raises -- never a
 
 | Erlang term                     | JSON                              |
 |---------------------------------|-----------------------------------|
-| `integer` (Int or BigInt)       | number (integer); BigInt -> badarg on encode |
+| `integer` (Int or BigInt)       | number (integer); BigInt -> `{invalid_ejson, BigInt}` on encode |
 | `float`                         | number (float, via serde_json)    |
 | `atom 'true'`                   | `true`                            |
 | `atom 'false'`                  | `false`                           |
@@ -44,8 +44,12 @@ shapes below), matching the inner reason terms jiffy's wrapper raises -- never a
 Note on atom -> JSON string asymmetry: `decode/1` of a JSON string always
 returns `Binary`, never `Atom`. Round-trips that include atoms will get Binary
 back for the key. For example, `#{foo => 1}` encodes to `{"foo":1}` and
-decodes to `#{<<"foo">> => 1}`. This matches jiffy's default behaviour (without
-the `atom_keys` option, which is deferred with the option matrix).
+decodes to `#{<<"foo">> => 1}`. The *key type* (`Binary`, not `Atom`) matches
+jiffy's default (no `atom_keys` option). The *container type* does not: real
+jiffy decodes a JSON object to the EJSON tuple `{[{K,V}]}` by default, while
+DREAM decodes to an Erlang map. That container divergence is documented in the
+known-divergences list below and is deferred with the option matrix (jiffy's
+`return_maps` option produces a map; DREAM's map default anticipates it).
 
 ### Deferred from v0.3 scope
 
@@ -67,8 +71,9 @@ the `atom_keys` option, which is deferred with the option matrix).
   `serde_json`'s `arbitrary_precision` feature to preserve the exact decimal
   representation before parsing with `num_bigint::BigInt::from_str`. Fractional
   numbers (containing `.` or `e`/`E`) still decode to Float. Encoding a BigInt
-  back to JSON raises `badarg` (safe default; string-encoding option deferred with
-  the jiffy option matrix).
+  back to JSON raises `error:{invalid_ejson, BigInt}` (safe default; real jiffy
+  emits the decimal as iodata -- a documented divergence below, deferred with the
+  jiffy option matrix).
 
 ### Error reasons (v0.4)
 
@@ -129,17 +134,54 @@ on; the position value is best-effort and the oracle pins only the shape.
 - **Oracle spot-check**: `gen-jiffy-oracle` xtask in `crates/xtask/src/oracle/jiffy.rs`
   builds jiffy from source (git clone + cc, depth-1 from davisp/jiffy) and spot-checks
   the encode/decode entries that DREAM implements correctly. The xtask also cross-checks
-  6 documented divergences (see below) to confirm they remain stable. Skips gracefully
-  when git or cc is unavailable.
-- **Known divergences from real jiffy** (tracked in backlog for the jiffy option-matrix
-  sub-chunk):
-  1. JSON object decode: real jiffy -> `{[{K,V}]}` (EJSON); DREAM -> Erlang map.
-  2. Non-binary decode arg: real jiffy -> `error:function_clause`; DREAM -> `error:invalid_argument`.
-  3. Invalid JSON error atom: real jiffy -> `{Pos, invalid_literal}`; DREAM -> `{Pos, invalid_json}`.
-  4. Integer map key encode: real jiffy stringifies; DREAM raises an error.
-  5. Improper list encode: real jiffy truncates; DREAM raises an error.
-  6. BigInt encode: real jiffy -> `[<<"N">>]`; DREAM raises an error.
+  four of the documented divergences against live jiffy (object-decode shape incl.
+  the empty-object case, non-binary-arg class, integer-key stringify, improper-list
+  truncate) to confirm jiffy still behaves as documented. The remaining divergences
+  (encode EJSON tuple, iolist input, parse-error atoms, BigInt iodata, `{json, _}`
+  splice) are documented but not yet spot-checked. Skips gracefully when git or cc
+  is unavailable.
+- **Known divergences from real jiffy.** This list is the durable record for the
+  jiffy option-matrix / EJSON-surface sub-chunk (which is `grow`-scoped for v0.6,
+  per the roadmap). Every divergence below is *loud* -- DREAM raises a structured
+  error or returns an additive shape; none is a silent wrong answer. They are
+  deferred together because piecemeal option/EJSON handling ahead of the full
+  matrix invites a rewrite (see the Deferred-from-scope note above):
+  1. JSON object decode: real jiffy -> `{[{K,V}]}` (EJSON); DREAM -> Erlang map
+     (DREAM's map default anticipates jiffy's `return_maps` option).
+  2. JSON object / proplist encode: real jiffy accepts the EJSON tuple
+     `{[{K,V}]}`; DREAM accepts only maps and raises `{invalid_ejson, _}` for the
+     tuple form (the symmetric counterpart of #1; proplist-encode is deferred).
+  3. Non-binary decode arg: real jiffy -> `error:function_clause`; DREAM ->
+     `error:invalid_argument`.
+  4. Decode input type: real jiffy accepts `iolist() | binary()` (normalised via
+     `iolist_to_binary/1`); DREAM accepts only `Binary`.
+  5. Parse-error atoms: real jiffy distinguishes `invalid_literal`,
+     `invalid_string`, and `{range, Value}` (huge exponents); DREAM collapses all
+     malformed-JSON faults to `{Pos, invalid_json}`.
+  6. Integer/float map key encode: real jiffy stringifies the key; DREAM raises
+     `{invalid_object_member_key, Key}`.
+  7. Improper list encode: real jiffy truncates at the improper tail; DREAM raises
+     `{invalid_ejson, Tail}`.
+  8. BigInt encode: real jiffy -> `[<<"N">>]` (decimal iodata); DREAM raises
+     `{invalid_ejson, BigInt}`.
+  9. Pre-encoded `{json, IoData}` splice: real jiffy splices the bytes through;
+     DREAM raises `{invalid_ejson, _}` (no option surface yet).
 - All oracle entries are verified in `tests/oracle.rs`.
+
+## Performance budget
+
+- **Workload**: encode/decode of typical JSON payloads (config blobs, API
+  request/response bodies) flowing through `jiffy:encode/1` and `jiffy:decode/1`.
+- **Budget**: the parse/serialise work delegates to `serde_json`, which carries
+  its own optimised implementation; DREAM adds only term marshalling
+  (`serde_json::Value` <-> `Term`) around it. Reduction cost is a fixed flat
+  baseline (`ENCODE_COST` / `DECODE_COST` = 10), not proportional to input size.
+  A `len(arg0)`-proportional cost DSL expression for large inputs is deferred to
+  a perf-bar measurement, since flat costs under-charge large payloads relative
+  to C jiffy's per-byte work; this matters only once a realistic-N benchmark
+  shows the under-charge perturbs scheduling fairness.
+- **Benchmarks**: no jiffy-specific criterion harness yet; the residual is a
+  perf-bar item shared with the rest of the BIF surface.
 
 ## Runtime stance
 

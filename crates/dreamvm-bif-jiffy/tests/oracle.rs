@@ -13,10 +13,11 @@
 //!
 //! # Oracle provenance
 //!
-//! jiffy is not OTP-bundled. The xtask gen-oracle pattern for jiffy is deferred
-//! to a follow-up sub-chunk (see the scope doc and oracle TOML header). This
-//! file tests the hand-curated entries whose correctness can be verified by
-//! inspection against serde_json behaviour.
+//! jiffy is not OTP-bundled, so the oracle TOML is hand-curated (correctness
+//! verified by inspection against serde_json behaviour). The hand-curated
+//! entries are cross-checked against a real jiffy NIF by the
+//! `cargo xtask gen-jiffy-oracle` spot-check (see the scope doc and oracle TOML
+//! header). This file asserts DREAM's BIF output matches every committed entry.
 //!
 //! # Arg encoding
 //!

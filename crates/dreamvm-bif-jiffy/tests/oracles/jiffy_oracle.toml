@@ -1,15 +1,16 @@
 # Differential oracle for dreamvm-bif-jiffy.
 #
-# jiffy is not OTP-bundled. Generating this oracle against a live jiffy install
-# would require building jiffy as part of the OTP toolchain (via rebar3 or mix),
-# which is out of scope for v0.3. The xtask gen-oracle pattern for jiffy is
-# therefore deferred to a follow-up sub-chunk.
+# jiffy is not OTP-bundled. This oracle is hand-curated: encode values are
+# verified by inspection against serde_json's output (which matches canonical
+# JSON), and decode values against serde_json's parser. Simple cases (integers,
+# booleans, strings, arrays) are unambiguous; the mapping rules are documented in
+# the crate scope doc.
 #
-# This oracle is hand-curated. All encode values are verified by inspection
-# against serde_json's output (which matches canonical JSON), and all decode
-# values are verified against serde_json's parser. Simple cases (integers,
-# booleans, strings, arrays) are unambiguous; the mapping rules are documented
-# in the crate scope doc.
+# The hand-curated entries are cross-checked against a real jiffy NIF by the
+# `cargo xtask gen-jiffy-oracle` spot-check (builds jiffy from source via git +
+# cc; see crates/xtask/src/oracle/jiffy.rs). The spot-check covers the entries
+# DREAM implements faithfully plus the documented divergences; it skips
+# gracefully when git/cc/erl are unavailable.
 #
 # Each entry uses the shared OracleEntry schema plus a `function` extension field
 # that identifies the BIF under test.
@@ -17,7 +18,7 @@
 [provenance]
 otp_version = "N/A -- jiffy is a community NIF, not OTP-bundled"
 generated_at = "2026-05-26T00:00:00Z"
-xtask_command = "N/A -- hand-curated; xtask gen-jiffy-oracle is deferred to v0.4"
+xtask_command = "hand-curated; spot-checked against live jiffy by `cargo xtask gen-jiffy-oracle`"
 
 # ---------------------------------------------------------------------------
 # jiffy:encode/1 -- Erlang term to JSON binary
