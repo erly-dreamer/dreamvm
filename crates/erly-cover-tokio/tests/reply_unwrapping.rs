@@ -205,19 +205,58 @@ async fn begin_native_success_function_mode() {
 }
 
 #[tokio::test]
-async fn begin_coverage_support_badrpc_surfaces_as_unexpected_reply() {
+async fn begin_loaded_badrpc_lifts_to_bad_rpc() {
+    // begin sequence with ModuleFilter::All queries erlang:loaded/0 after
+    // coverage_support + set_coverage_mode. A badrpc on loaded/0 (e.g. the
+    // node going down mid-call) must surface as the top-level BadRpc variant
+    // with the reason term preserved, not flattened into UnexpectedReply.
+    let replies = vec![
+        atom_term("true"),             // coverage_support
+        atom_term("function"),         // set_coverage_mode
+        badrpc(atom_term("nodedown")), // erlang:loaded/0
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        module_filter: erly_cover_tokio::ModuleFilter::All,
+        ..Default::default()
+    };
+    let err = client.begin(config).await.unwrap_err();
+    match err {
+        CoverTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erlang:loaded/0");
+            assert!(
+                matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "nodedown"),
+                "reason term not preserved: {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn begin_coverage_support_badrpc_lifts_to_bad_rpc() {
     let mut client = build_client(vec![badrpc(atom_term("nodedown"))]);
     let config = CoverConfig {
         path: CoverPath::Auto,
         mode: CoverageMode::Function,
         ..Default::default()
     };
-    // non-undef badrpc from coverage_support is unexpected
+    // A non-undef badrpc from coverage_support (remote crash / nodedown) is
+    // not a capability signal: it surfaces as the top-level BadRpc variant
+    // with the reason term preserved, not flattened into UnexpectedReply.
     let err = client.begin(config).await.unwrap_err();
-    assert!(
-        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply for non-undef badrpc, got {err:?}"
-    );
+    match err {
+        CoverTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "code:coverage_support/0");
+            assert!(
+                matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "nodedown"),
+                "reason term not preserved: {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

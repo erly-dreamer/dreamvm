@@ -8,6 +8,7 @@
 
 use std::error::Error as StdError;
 
+use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 use erly_symbols::Atom;
@@ -65,6 +66,22 @@ pub enum CoverTokioClientError {
     /// require it.
     #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope
+    /// that does not map to a special cover outcome.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3`). The full reason term is preserved so
+    /// consumers can write cross-capability retry logic against the uniform
+    /// top-level `BadRpc` convention. Mirrors
+    /// `erly_cover_blocking::CoverClientError::BadRpc`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
 
     /// Reply term did not match any expected shape for the driven BIF.
     #[error("unexpected reply in {context}: {term:?}")]

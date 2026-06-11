@@ -350,9 +350,9 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         };
         let reply = self.inner.run_rpc(env).await?;
         if let Some(reason) = is_badrpc(&reply) {
-            return Err(CoverTokioClientError::UnexpectedReply {
-                context: "erlang:loaded/0",
-                term: erly_etf::describe_term(reason),
+            return Err(CoverTokioClientError::BadRpc {
+                call: "erlang:loaded/0",
+                reason: Box::new(reason.clone()),
             });
         }
         blocking_parse_loaded_modules(reply).map_err(blocking_to_tokio_err)
@@ -424,6 +424,7 @@ fn blocking_to_tokio_err(e: erly_cover_blocking::CoverClientError) -> CoverTokio
         BE::CoverModeUnsupported { mode, path } => {
             CoverTokioClientError::CoverModeUnsupported { mode, path }
         }
+        BE::BadRpc { call, reason } => CoverTokioClientError::BadRpc { call, reason },
         BE::UnexpectedReply { context, term } => {
             CoverTokioClientError::UnexpectedReply { context, term }
         }

@@ -163,6 +163,7 @@ pub enum CoverTokioClientError {
     CoverModeUnsupported { mode: CoverageMode, path: CoverPath },
     FormPatchDeferred { reason: &'static str },
     SpawnNotNegotiated(SpawnNotNegotiated),
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { context: &'static str, term: TermDescription },
     NotCovered { module: Atom },
     SessionNotBegun { call: &'static str },
