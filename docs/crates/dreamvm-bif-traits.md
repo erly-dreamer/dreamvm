@@ -13,9 +13,13 @@ BIFs decorated with `#[bif]` without depending on `dreamvm-interp`
 (layer 7) -- which would be a layer violation and a cycle, since
 `dreamvm-interp` already depends on `dreamvm-bif-erlang`.
 
-Tiny crate by design: two traits, no implementations. Concrete impls
-live in the runtime crates that consume them (`dreamvm-interp`
-implements both for `ProcessImpl<P>`).
+Tiny crate by design: three traits, no concrete runtime
+implementations (the only executable code is `BifProcess`'s
+`setup_closure_entry` default body -- an `Ok(None)` stub fallback).
+Concrete impls live in the runtime crates that consume them
+(`dreamvm-interp` implements `BifProcess` and `SchedulingPolicy` for
+`ProcessImpl<P>`; `dreamvm-bif-erlang::ExportRegistry` implements
+`ExportLookup`).
 
 ## Design background
 
@@ -45,6 +49,11 @@ concrete types.
 ### Public API
 
 ```rust
+pub trait ExportLookup: Send + Sync {
+    fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
+    fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
+}
+
 pub trait BifProcess {
     /// The per-call process context an implementor threads into apply_fun.
     /// The interpreter sets this to `ProcessBifCtx<'a>` (a layer-7 type).
@@ -57,6 +66,14 @@ pub trait BifProcess {
         args: &[Term],
         ctx: Option<&mut Self::Ctx<'_>>,
     ) -> Result<Term, Exception>;
+    /// Async trap+resume closure entry. Default `Ok(None)` -- stub
+    /// impls fall back to the synchronous `apply_fun` path.
+    fn setup_closure_entry(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Option<()>, Exception> { Ok(None) }
 }
 
 pub trait SchedulingPolicy: Send + Sync + 'static {
@@ -65,11 +82,21 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 }
 ```
 
-`BifProcess` is the per-call hook surface the macro-generated
-wrapper calls after the user body returns. `SchedulingPolicy`
-mirrors the same-named trait in `dreamvm-interp` (which provides a
-blanket impl); the duplication exists so the macro doesn't need to
-reach into `dreamvm-interp`.
+`ExportLookup` is the per-Scheduler view of the loaded-module export
+table that `erlang:function_exported/3` queries. It lives here (layer
+5) so `dreamvm-process` (layer 6) can hold an `Arc<dyn ExportLookup>`
+without depending on `dreamvm-bif-erlang` (a same-layer dep that the
+layer rule forbids); `dreamvm-bif-erlang::ExportRegistry` is the
+concrete impl.
+
+`BifProcess` is the per-call hook surface the macro-generated wrapper
+invokes around the user body: `charge_reductions` runs *before* the
+body (after argument extraction), `set_exception` runs *after* the
+body on the error path, and `apply_fun` / `setup_closure_entry` are
+called by higher-order BIF bodies during their own execution.
+`SchedulingPolicy` mirrors the same-named trait in `dreamvm-interp`
+(which provides a blanket impl); the duplication exists so the macro
+doesn't need to reach into `dreamvm-interp`.
 
 `apply_fun` (added at v0.4 P3) is the trait indirection that lets
 layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
@@ -109,9 +136,11 @@ at its single call site where the concrete `P` is known.
 
 - **Concrete implementations.** `dreamvm-interp::ProcessImpl<P>`
   impls `BifProcess`; `dreamvm-interp::LatencyPolicy` impls
-  `SchedulingPolicy` (via blanket on the interp trait). The traits
-  crate stays free of runtime dependencies beyond `dreamvm-error`
-  (for the `Exception` type) and `dreamvm-term` (transitively).
+  `SchedulingPolicy` (via blanket on the interp trait);
+  `dreamvm-bif-erlang::ExportRegistry` impls `ExportLookup`. The
+  traits crate stays free of runtime dependencies beyond
+  `dreamvm-error` (for `Exception`), `dreamvm-term` (for `Term`), and
+  `erly-symbols` (for the canonical `Atom` identity).
 - **BIF dispatch table.** `dreamvm-bif-erlang::BifTable` is the
   registry; this crate doesn't enumerate BIFs.
 
@@ -207,8 +236,11 @@ at its single call site where the concrete `P` is known.
 
 - `dreamvm-term` -- for the `Term` type referenced in macro output.
 - `dreamvm-error` -- for `Exception` referenced in `BifProcess::set_exception`.
+- `erly-symbols` -- for the canonical `Atom` identity the
+  `ExportLookup` trait keys on (interned, pointer-hashed per ADR 0004;
+  DREAM wraps but never forks this type).
 
-No erly deps; no other dreamvm-* deps; no external deps.
+No other dreamvm-* deps; no external deps.
 
 ## Performance budget
 
@@ -221,8 +253,11 @@ crates (`dreamvm-interp` for `BifProcess`; monomorphized away for
 
 Trait crates with no implementations have minimal test surface. The
 real coverage is via consumers (`dreamvm-interp` impl + `dreamvm-bif-erlang`
-applications) and the macro's compile-pass tests in
-`dreamvm-bif-erlang/tests/compile_pass/`.
+applications) and the macro's compile-pass test in
+`dreamvm-bif-macro/tests/compile_pass/wants_process.rs` (run by
+`dreamvm-bif-macro/tests/macro_tests.rs`), which exercises the
+generated wrappers against stub `BifProcess` / `SchedulingPolicy`
+impls.
 
 ## Runtime stance
 
@@ -242,7 +277,8 @@ hooks; the impls are runtime crates that have their own I/O posture.
 ADR 0005's 7-item checklist: Z3 walk clean.
 v0.2 ship criteria:
 
-- Two traits defined with the shape above.
+- Traits defined with the shape above (`ExportLookup`, `BifProcess`,
+  `SchedulingPolicy`).
 - `dreamvm-interp::ProcessImpl<P>` impls `BifProcess` (lands with B3a).
 - `dreamvm-bif-erlang` BIFs wear real `#[bif]` and produce wrappers
   that compile against the trait bounds (lands with B3b).
