@@ -8,8 +8,10 @@
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy,
-#                     test, check-layers. Run before push or when in
-#                     doubt. Delegates to `cargo xtask preflight`.
+#                     test, and the full `just gate` integrity set
+#                     (check-layers, check-bif-duplicates, check-shim-callers,
+#                     check-compat-matrix, check-fixture-provenance). Run before
+#                     push or when in doubt. Delegates to `cargo xtask preflight`.
 # `just check-layers` -- layer rule only.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
@@ -37,7 +39,9 @@ gate:
 check: gate
     cargo test --workspace --lib --tests --quiet
 
-# Full local CI sweep: fmt-check, build, clippy, test, check-layers.
+# Full local CI sweep: fmt-check, build, clippy, test, and the full `just gate`
+# integrity set (check-layers + check-bif-duplicates + check-shim-callers +
+# check-compat-matrix + check-fixture-provenance).
 preflight:
     cargo xtask preflight
 

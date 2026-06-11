@@ -1,7 +1,10 @@
 //! DREAM workspace maintenance commands.
 //!
 //! Subcommands:
-//! - `preflight`          -- run the full local CI sweep.
+//! - `preflight`          -- run the full local CI sweep: fmt, build, clippy,
+//!   test, the JIT `unsafe-jit` stages, and the full `just gate` integrity set
+//!   (check-layers, check-bif-duplicates, check-shim-callers,
+//!   check-compat-matrix, check-fixture-provenance).
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -315,7 +318,26 @@ fn cmd_preflight() -> Result<(), String> {
                 "unsafe-jit",
             ],
         ),
+        // The full integrity-gate set that `just gate` runs (justfile gate
+        // recipe). preflight is documented as the full local CI sweep and
+        // prints "all required gates green", so it must run every gate `just
+        // gate` treats as mandatory -- not just check-layers. Otherwise a
+        // green preflight could mask a failing BIF-duplicate, shim-caller,
+        // compat-matrix, or fixture-provenance check.
         ("xtask check-layers", &["xtask", "check-layers"]),
+        (
+            "xtask check-bif-duplicates",
+            &["xtask", "check-bif-duplicates"],
+        ),
+        ("xtask check-shim-callers", &["xtask", "check-shim-callers"]),
+        (
+            "xtask check-compat-matrix",
+            &["xtask", "check-compat-matrix"],
+        ),
+        (
+            "xtask check-fixture-provenance",
+            &["xtask", "check-fixture-provenance"],
+        ),
     ];
 
     let total_start = Instant::now();
