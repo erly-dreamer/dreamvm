@@ -64,16 +64,14 @@ pub struct PoolConfig {
     /// Reconnect behaviour when a peer drops.
     pub reconnect: ReconnectPolicy,
 
-    /// Maximum time given to any single adapter's `poll` call within one
-    /// tick invocation.
+    /// Upper bound a tick-based pump would give to any single adapter's
+    /// `poll` call within one tick. Typical cluster-scale value: 100 ms.
     ///
-    /// Shorter values keep per-peer fairness tight at the cost of more
-    /// syscall overhead. Typical cluster-scale default: 100 ms.
-    ///
-    /// Used only by `erly-dist-pool-blocking`'s tick-based event-pump.
-    /// `erly-dist-pool-tokio` ignores this field: the async pool drives
-    /// each peer in its own task (or via a multiplexed coordinator) and
-    /// does not tick-poll adapters.
+    /// Not read by either shipped pool. `erly-dist-pool-blocking` drives
+    /// one OS thread per peer (ADR 0030), so there is no tick to bound;
+    /// `erly-dist-pool-tokio` drives each peer in its own task. The field
+    /// is retained in `PoolConfig` for API compatibility and parity across
+    /// the sibling pools.
     pub tick_interval: Duration,
 
     /// Maximum number of events buffered in the pool's internal queue.
@@ -83,9 +81,14 @@ pub struct PoolConfig {
     /// (tokio) or `tick` (blocking).
     pub max_pending_events: usize,
 
-    /// When `true`, `Pool::fan_out` blocks (up to the per-call adapter
-    /// timeout) waiting for `Connecting` peers to reach `Up` before invoking
-    /// the closure on them. Default: `false`.
+    /// When `true`, `fan_out` waits (up to the per-call adapter timeout)
+    /// for `Connecting` peers to reach `Up` before invoking the closure on
+    /// them. Default: `false`.
+    ///
+    /// Honoured only by `erly-dist-pool-tokio`'s `fan_out`. The blocking
+    /// pool's thread-per-peer `fan_out` does not read this field and never
+    /// waits on `Connecting` peers; the field is retained in `PoolConfig`
+    /// for API compatibility and parity across the sibling pools.
     pub fan_out_wait_connecting: bool,
 
     /// Seed for deterministic jitter in `ExponentialBackoff` tests.
