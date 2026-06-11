@@ -53,6 +53,41 @@ pub enum SeedError {
     TermConversion(#[from] dreamvm_etf::EtfError),
 }
 
+/// A `kernel` `sync_nodes_*` option held an invalid value.
+///
+/// OTP's `kernel_config` validates these three options when the kernel
+/// application starts and `throw`s `{error, {badopt, {Key, Else}}}` on a
+/// bad value (a running-VM error during boot, not a config-parse error):
+///
+/// - `sync_nodes_timeout` must be a positive integer or the atom `infinity`;
+///   anything else (including `0` and negative integers) is a `badopt`.
+/// - `sync_nodes_mandatory` / `sync_nodes_optional` must each be a list;
+///   a non-list value is a `badopt`. OTP checks only `is_list/1` -- it does
+///   *not* validate that the elements are node-name atoms.
+///
+/// This error mirrors that `badopt` throw so the daemon boot path can fail
+/// loud the way C BEAM does instead of silently coercing a bad value
+/// (timeout -> infinity, non-list -> empty list).
+///
+/// ## OTP reference
+///
+/// `lib/kernel/src/kernel_config.erl::get_sync_timeout/0`,
+/// `get_sync_mandatory_nodes/0`, `get_sync_optional_nodes/0` (the three
+/// `throw({error, {badopt, ...}})` clauses).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "badopt: kernel {key} has an invalid value ({value}); \
+         {key} must be {expectation}"
+)]
+pub struct BadSyncOpt {
+    /// The offending option key, e.g. `sync_nodes_timeout`.
+    pub key: &'static str,
+    /// A short rendering of the offending value, for the diagnostic.
+    pub value: String,
+    /// What a valid value looks like, for the diagnostic.
+    pub expectation: &'static str,
+}
+
 /// Error parsing a `.app` resource off disk.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadAppError {
@@ -164,16 +199,21 @@ pub fn seed_app_env(
 /// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
 /// so the boot path can implement the wait loop without parsing the raw ETS table.
 ///
-/// Keys with unrecognised shapes are silently ignored (defensive: a mis-typed
-/// node list in a production `sys.config` must not crash VM startup).
+/// A malformed value fails loud with a [`BadSyncOpt`] error, mirroring OTP's
+/// `kernel_config` `badopt` throw: a non-list mandatory/optional value, or a
+/// `sync_nodes_timeout` that is neither a positive integer nor the atom
+/// `infinity` (so `0` and negatives are rejected, matching `T > 0`). OTP
+/// surfaces this when the kernel application starts; DREAM surfaces it at the
+/// daemon's boot-time consumption point (see `dreamvm-cli::daemon_cmd`). The
+/// VM must fail the way C BEAM does, not silently coerce a bad value to
+/// infinity / an empty node list.
 ///
 /// ## OTP reference
 ///
-/// `lib/kernel/src/kernel.erl::sync_nodes_optional/0` -- the kernel startup
-/// reads `application:get_env(kernel, sync_nodes_optional)` and
-/// `application:get_env(kernel, sync_nodes_mandatory)`, then starts the
-/// `dist_ac` process which waits on them.
-pub fn extract_kernel_sync_nodes(config: &SysConfig) -> crate::SyncNodesConfig {
+/// `lib/kernel/src/kernel_config.erl::get_sync_timeout/0`,
+/// `get_sync_mandatory_nodes/0`, `get_sync_optional_nodes/0` (the validating
+/// clauses + their `throw({error, {badopt, ...}})` else-branches).
+pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesConfig, BadSyncOpt> {
     use crate::SyncNodesConfig;
 
     let mut optional: Vec<String> = Vec::new();
@@ -189,35 +229,38 @@ pub fn extract_kernel_sync_nodes(config: &SysConfig) -> crate::SyncNodesConfig {
         for (key, val) in kernel_env {
             match key.as_str() {
                 "sync_nodes_optional" => {
-                    optional = extract_atom_list(val);
+                    optional = extract_node_list(val, "sync_nodes_optional")?;
                 }
                 "sync_nodes_mandatory" => {
-                    mandatory = extract_atom_list(val);
+                    mandatory = extract_node_list(val, "sync_nodes_mandatory")?;
                 }
                 "sync_nodes_timeout" => {
-                    timeout_ms = extract_timeout(val);
+                    timeout_ms = extract_timeout(val)?;
                 }
                 _ => {}
             }
         }
     }
 
-    SyncNodesConfig {
+    Ok(SyncNodesConfig {
         optional,
         mandatory,
         timeout_ms,
-    }
+    })
 }
 
-/// Extract a list of atom names from an ETF term.
+/// Extract a list of node names from a `sync_nodes_*` ETF term.
 ///
 /// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
-/// node-name atoms: `['n1@host', 'n2@host']`. Returns only the atoms; any
-/// non-atom list element is silently skipped (defensive).
-fn extract_atom_list(term: &erly_etf::Term) -> Vec<String> {
+/// node-name atoms: `['n1@host', 'n2@host']`. OTP validates only `is_list/1`
+/// (`get_sync_mandatory_nodes/0`); a non-list value is a `badopt`. It does
+/// *not* validate element atom-ness, so neither do we -- non-atom elements are
+/// skipped (an improper list or stray non-atom would be a user error C BEAM
+/// tolerates here, since the list is only consumed later by `net_adm:ping`).
+fn extract_node_list(term: &erly_etf::Term, key: &'static str) -> Result<Vec<String>, BadSyncOpt> {
     use erly_etf::Term as T;
     match term {
-        T::List { elements, .. } => elements
+        T::List { elements, .. } => Ok(elements
             .iter()
             .filter_map(|elem| {
                 if let T::Atom(a) = elem {
@@ -226,38 +269,70 @@ fn extract_atom_list(term: &erly_etf::Term) -> Vec<String> {
                     None
                 }
             })
-            .collect(),
-        T::Nil => Vec::new(),
-        _ => Vec::new(),
+            .collect()),
+        T::Nil => Ok(Vec::new()),
+        other => Err(BadSyncOpt {
+            key,
+            value: render_value(other),
+            expectation: "a list of node-name atoms",
+        }),
     }
 }
 
-/// Extract a timeout value from an ETF term.
+/// Extract a timeout value from a `sync_nodes_timeout` ETF term.
 ///
-/// `sync_nodes_timeout` is either an integer (milliseconds) or the atom
-/// `infinity`. Returns `None` for `infinity` or unrecognised shapes.
-fn extract_timeout(term: &erly_etf::Term) -> Option<u64> {
+/// OTP (`get_sync_timeout/0`) accepts a positive integer (`is_integer(T),
+/// T > 0`) or the atom `infinity`; anything else -- including `0`, negatives,
+/// and non-integers -- is a `badopt`. A positive integer maps to
+/// `Some(milliseconds)`; `infinity` maps to `None`.
+fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
     use erly_etf::Term as T;
+    let badopt = || BadSyncOpt {
+        key: "sync_nodes_timeout",
+        value: render_value(term),
+        expectation: "a positive integer (milliseconds) or the atom 'infinity'",
+    };
     match term {
-        T::SmallInteger(n) => Some(u64::from(*n)),
-        T::Integer(n) => u64::try_from(*n).ok(),
+        // OTP requires T > 0: zero is a badopt, not a no-wait timeout.
+        T::SmallInteger(0) => Err(badopt()),
+        T::SmallInteger(n) => Ok(Some(u64::from(*n))),
+        T::Integer(n) if *n > 0 => Ok(Some(u64::from(u32::try_from(*n).expect("n > 0 fits u32")))),
         T::BigInt(bi) => {
-            // Treat any positive BigInt as a large timeout; OTP allows it.
-            // We cap at u64::MAX (a timeout > ~5e11 years is effectively infinity).
+            // A positive BigInt is a very large but valid timeout; OTP allows
+            // arbitrary-precision integers. Cap at u64::MAX (a timeout beyond
+            // ~5e11 years is effectively infinity). A non-positive BigInt is a
+            // badopt (OTP requires T > 0).
             use erly_etf::Sign;
-            if bi.sign == Sign::Negative {
-                None
+            if bi.sign == Sign::Negative || bi.digits.iter().all(|&b| b == 0) {
+                Err(badopt())
             } else {
-                // Compute the u64 value from the little-endian base-256 digits.
                 let mut val: u128 = 0;
                 for (i, &byte) in bi.digits.iter().enumerate().take(16) {
-                    val |= (byte as u128) << (i * 8);
+                    val |= u128::from(byte) << (i * 8);
                 }
-                Some(val.min(u64::MAX as u128) as u64)
+                Ok(Some(val.min(u128::from(u64::MAX)) as u64))
             }
         }
-        T::Atom(a) if a.as_str() == "infinity" => None,
-        _ => None,
+        T::Atom(a) if a.as_str() == "infinity" => Ok(None),
+        _ => Err(badopt()),
+    }
+}
+
+/// Render an ETF term as a short, human-readable string for a [`BadSyncOpt`]
+/// diagnostic. Common scalar shapes get a clean rendering (`0`, `'foo'`,
+/// `{...}`); anything else falls back to a coarse type label so the message
+/// stays readable.
+fn render_value(term: &erly_etf::Term) -> String {
+    use erly_etf::Term as T;
+    match term {
+        T::SmallInteger(n) => n.to_string(),
+        T::Integer(n) => n.to_string(),
+        T::BigInt(_) => "<big integer>".to_owned(),
+        T::Atom(a) => format!("'{}'", a.as_str()),
+        T::Tuple(_) => "<tuple>".to_owned(),
+        T::Binary(_) => "<binary>".to_owned(),
+        T::Float(_) => "<float>".to_owned(),
+        _ => "<non-list, non-integer value>".to_owned(),
     }
 }
 
@@ -389,7 +464,7 @@ mod tests {
     fn extract_sync_nodes_optional_from_kernel_section() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_optional, ['n1@host', 'n2@host']}]}].")
             .unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.optional, vec!["n1@host", "n2@host"]);
         assert!(sync.mandatory.is_empty());
         assert_eq!(sync.timeout_ms, None);
@@ -398,7 +473,7 @@ mod tests {
     #[test]
     fn extract_sync_nodes_mandatory_from_kernel_section() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, ['n1@host']}]}].").unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.mandatory, vec!["n1@host"]);
         assert!(sync.optional.is_empty());
     }
@@ -406,15 +481,84 @@ mod tests {
     #[test]
     fn extract_sync_nodes_timeout_integer() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 30000}]}].").unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.timeout_ms, Some(30_000));
     }
 
     #[test]
     fn extract_sync_nodes_timeout_infinity_atom() {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, infinity}]}].").unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.timeout_ms, None);
+    }
+
+    // -- badopt validation (OTP kernel_config:get_sync_*/0) -------------------
+    //
+    // OTP `kernel_config` throws `{error, {badopt, {Key, Else}}}` for an
+    // invalid value when the kernel application starts. DREAM mirrors that as a
+    // `BadSyncOpt`; the daemon surfaces it loud at boot rather than silently
+    // coercing the bad value. OTP ref: `lib/kernel/src/kernel_config.erl`
+    // `get_sync_timeout/0` (`is_integer(T), T > 0`) and
+    // `get_sync_mandatory_nodes/0` / `get_sync_optional_nodes/0` (`is_list/1`).
+
+    #[test]
+    fn timeout_zero_is_badopt() {
+        // OTP requires `T > 0`; 0 throws badopt, it is not "no wait".
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 0}]}].").unwrap();
+        let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
+        assert_eq!(err.key, "sync_nodes_timeout");
+        assert_eq!(err.value, "0");
+    }
+
+    #[test]
+    fn timeout_negative_is_badopt() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, -5}]}].").unwrap();
+        let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
+        assert_eq!(err.key, "sync_nodes_timeout");
+    }
+
+    #[test]
+    fn timeout_non_integer_atom_is_badopt() {
+        // A non-`infinity` atom is not a valid timeout.
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, soon}]}].").unwrap();
+        let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
+        assert_eq!(err.key, "sync_nodes_timeout");
+        assert_eq!(err.value, "'soon'");
+    }
+
+    #[test]
+    fn mandatory_non_list_is_badopt() {
+        // OTP checks `is_list/1`; a bare atom is a badopt.
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, 'n1@host'}]}].").unwrap();
+        let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
+        assert_eq!(err.key, "sync_nodes_mandatory");
+        assert_eq!(err.value, "'n1@host'");
+    }
+
+    #[test]
+    fn optional_non_list_is_badopt() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_optional, 42}]}].").unwrap();
+        let err = extract_kernel_sync_nodes(&cfg).unwrap_err();
+        assert_eq!(err.key, "sync_nodes_optional");
+        assert_eq!(err.value, "42");
+    }
+
+    #[test]
+    fn empty_node_list_is_valid_not_badopt() {
+        // `[]` is a list -> valid, distinct from a non-list value.
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, []}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
+        assert!(sync.mandatory.is_empty());
+    }
+
+    #[test]
+    fn non_atom_list_elements_are_tolerated() {
+        // OTP validates only `is_list/1`, not element atom-ness; a mixed list
+        // is accepted and the non-atom element is skipped.
+        let cfg =
+            parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, ['n1@host', 7]}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
+        assert_eq!(sync.mandatory, vec!["n1@host"]);
     }
 
     #[test]
@@ -422,7 +566,7 @@ mod tests {
         let cfg = parse_sys_config(
             b"[{kernel, [{sync_nodes_optional, ['n1@h']}, {sync_nodes_mandatory, ['n2@h']}, {sync_nodes_timeout, 5000}]}]."
         ).unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.optional, vec!["n1@h"]);
         assert_eq!(sync.mandatory, vec!["n2@h"]);
         assert_eq!(sync.timeout_ms, Some(5_000));
@@ -431,7 +575,7 @@ mod tests {
     #[test]
     fn extract_sync_nodes_empty_when_no_kernel_section() {
         let cfg = parse_sys_config(b"[{myapp, [{port, 8080}]}].").unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert!(sync.optional.is_empty());
         assert!(sync.mandatory.is_empty());
         assert_eq!(sync.timeout_ms, None);
@@ -443,7 +587,7 @@ mod tests {
             b"[{kernel, [{sync_nodes_optional, []}, {sync_nodes_mandatory, []}]}].",
         )
         .unwrap();
-        let sync = extract_kernel_sync_nodes(&cfg);
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert!(sync.optional.is_empty());
         assert!(sync.mandatory.is_empty());
     }
