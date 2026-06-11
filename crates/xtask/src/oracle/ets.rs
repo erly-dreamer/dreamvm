@@ -4,7 +4,7 @@
 //! # Oracle curation policy
 //!
 //! The oracle file (`crates/dreamvm-ets/tests/oracles/ets_oracle.toml`) is
-//! curated by the maintainer and verified manually against OTP 28.3. This
+//! curated by the maintainer and verified manually against OTP 29.0.1. This
 //! command does NOT regenerate the file from scratch; per ADR 0008, the oracle
 //! is the committed proof and should only be updated via a deliberate
 //! regeneration when the OTP version is bumped.
@@ -149,7 +149,7 @@ pub fn gen_ets_oracle() -> Result<(), String> {
 
     // Spot-check 13: is_integer/is_number guards match a stored bignum. DREAM's
     // eager-demote invariant stores `1 bsl 65` as Repr::BigInt; the guards must
-    // accept BigInt or the row is silently dropped. OTP 28.3: is_integer(1 bsl
+    // accept BigInt or the row is silently dropped. OTP 29.0.1: is_integer(1 bsl
     // 65) and is_number(1 bsl 65) are both true. OTP: erl_db_util.c
     // matchIsInteger / matchIsNumber -> is_integer / is_number.
     let spot13 = "T = ets:new(t,[set,public]), \

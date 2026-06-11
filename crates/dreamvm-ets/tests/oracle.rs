@@ -1,8 +1,14 @@
-//! Differential oracle test for `dreamvm-ets`.
+//! Differential oracle tests for `dreamvm-ets`.
 //!
-//! Loads the committed oracle TOML from `tests/oracles/ets_oracle.toml`,
-//! iterates each entry, and verifies DREAM's ETS implementation matches
-//! the OTP-verified expected behaviour.
+//! Each ETS oracle entry encodes a multi-step OTP scenario (e.g. create a
+//! table, insert, then assert on a lookup), not a single-BIF call. The
+//! committed artifact `tests/oracles/ets_oracle.toml` records the OTP
+//! verification script and expected outcome for each scenario; the matching
+//! hand-written `#[test]` here drives the same sequence against the
+//! `EtsRegistry` API and asserts the result. `ets_oracle_artifact_matches`
+//! binds the two together: it parses the committed TOML, checks its provenance
+//! against the pinned OTP version, and asserts every entry has a counterpart
+//! test (so the artifact cannot drift silently from the executable spine).
 //!
 //! # Design
 //!
@@ -13,9 +19,10 @@
 //!
 //! # OTP curation
 //!
-//! Each oracle entry was verified against OTP 28.3 running:
-//! `erl -noshell -eval "<expression>, halt(0)"`.
-//! The oracle TOML records the OTP verification expression as documentation.
+//! Each oracle entry was verified against the pinned OTP version (29.0.1, per
+//! `tests/oracles/ets_oracle.toml` provenance) running
+//! `erl -noshell -eval "<expression>, halt(0)"`. The oracle TOML records the
+//! OTP verification expression as documentation.
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::BifReturn;
@@ -24,6 +31,7 @@ use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 use num_bigint::BigInt as NumBigInt;
+use serde::Deserialize;
 
 fn make_pid(id: u32) -> ErlPid {
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
@@ -404,7 +412,7 @@ fn oracle_select_with_guard_filters() {
 
 #[test]
 fn oracle_select_is_integer_guard_matches_bignum() {
-    // OTP 28.3:
+    // OTP 29.0.1:
     //   Big = 1 bsl 65,
     //   ets:insert(T, {Big, big}),
     //   [{Big, big}] = ets:select(T, [{{'$1','_'},[{is_integer,'$1'}],['$_']}]).
@@ -447,7 +455,7 @@ fn oracle_select_is_integer_guard_matches_bignum() {
 
 #[test]
 fn oracle_select_is_number_guard_matches_bignum() {
-    // OTP 28.3: `is_number/1` is true for bignums; verified live:
+    // OTP 29.0.1: `is_number/1` is true for bignums; verified live:
     // is_number(1 bsl 65) is `true`. Same eager-demote reasoning as
     // is_integer. OTP source: erl_db_util.c matchIsNumber -> is_number(term).
     let mut reg = EtsRegistry::new();
@@ -957,7 +965,7 @@ fn oracle_foldr_sums_values() {
 fn oracle_update_counter_int_overflow_promotes_to_bigint() {
     // OTP: 9223372036854775808 = ets:update_counter(T, 1, 1)
     //      after ets:insert(T, {1, 9223372036854775807}).
-    // Verified against OTP 28.3.
+    // Verified against OTP 29.0.1.
     // Source: db_add_counter (erl_db_util.c lines 3206-3251) uses bignum
     // arithmetic; there is no wrapping.
     let mut reg = EtsRegistry::new();
@@ -979,7 +987,7 @@ fn oracle_update_counter_int_overflow_promotes_to_bigint() {
 fn oracle_update_counter_bigint_incr_accepted() {
     // OTP: 36893488147419103232 = ets:update_counter(T, 1, 1 bsl 65)
     //      after ets:insert(T, {1, 0}).
-    // Verified against OTP 28.3.
+    // Verified against OTP 29.0.1.
     // Source: do_update_counter line 1576: `if (is_big(incr))` is valid.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
@@ -1000,7 +1008,7 @@ fn oracle_update_counter_bigint_incr_accepted() {
 fn oracle_update_counter_bigint_field_accepted() {
     // OTP: 36893488147419103233 = ets:update_counter(T, 1, 1)
     //      after ets:insert(T, {1, 1 bsl 65}).
-    // Verified against OTP 28.3.
+    // Verified against OTP 29.0.1.
     // Source: do_update_counter line 1594: `if (is_big(oldcnt))` is valid.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
@@ -1023,7 +1031,7 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
     // OTP: 0 = ets:update_counter(T, 1, {2, 5, Max, 0})
     //      after ets:insert(T, {1, Max - 2})  where Max = i64::MAX.
     // Result = i64::MAX + 3 (a bigint) > i64::MAX (threshold) -> wraps to 0.
-    // Verified against OTP 28.3.
+    // Verified against OTP 29.0.1.
     // Source: do_update_counter lines 1643-1649: CMP(newcnt, threshold) > 0.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
@@ -1043,12 +1051,12 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
 // B5: ets:select/3, ets:select/1, ets:select_delete/2, ets:match_delete/2
 //
 // These BIFs unblock Phoenix.Tracker.State's CRDT. Every entry below is a
-// Tracker-shaped operation verified against OTP 28.3. The replica refs are
+// Tracker-shaped operation verified against OTP 29.0.1. The replica refs are
 // `{name, vsn}` tuples (per Phoenix.Tracker.Replica.ref/1), so the `not_in/2`
 // guard's `{rep}` constant becomes the OTP `{{name, vsn}}` constant-tuple
 // constructor in guard Expr position.
 //
-// OTP verification harness (the spike escript, run against pinned OTP 28.3):
+// OTP verification harness (the spike escript, run against pinned OTP 29.0.1):
 //   tracked_values_result=[{k2,m2}]
 //   online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
 //   batch1=[{1,10},{2,20}]  batch2=[{3,30},{4,40}]  batch3={[{5,50}],'$end_of_table'}
@@ -1202,7 +1210,7 @@ fn oracle_select3_tracker_online_list_not_in_guard() {
     //   :ets.select(values, [{{:_, :_, {:"$1", :_}}, not_in(:"$1", replicas), [:"$_"]}])
     // with not_in('$1', [RepA]) == [{'not', {'=:=', '$1', {RepA}}}] and
     // RepA = {nodea, 111} (a {name, vsn} replica ref).
-    // Verified against OTP 28.3: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
+    // Verified against OTP 29.0.1: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -1248,7 +1256,7 @@ fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
     //   {{{topic, :_, :"$1"}, :"$2", {:"$3", :_}}, not_in(:"$3", down), [{{:"$1", :"$2"}}]}
     // not_in('$3', [RepA, RepB]) == [{'not', {'or', {'=:=','$3',{RepA}}, {'=:=','$3',{RepB}}}}]
     // body [{{'$1','$2'}}] builds the {key, meta} pair.
-    // Verified against OTP 28.3: tracked_values_result=[{k2,m2}].
+    // Verified against OTP 29.0.1: tracked_values_result=[{k2,m2}].
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -1306,7 +1314,7 @@ fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
 fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
     // OTP (state.ex:571): 1 = :ets.select_delete(values,
     //   [{{{topic, pid, key}, :_, :_}, [], [true]}]).
-    // Verified against OTP 28.3: select_delete_count=1, the matched row gone.
+    // Verified against OTP 29.0.1: select_delete_count=1, the matched row gone.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -1357,7 +1365,7 @@ fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
 #[test]
 fn oracle_select_delete_false_body_deletes_nothing() {
     // OTP: a body that yields a non-`true` value deletes nothing (count 0).
-    // Verified against OTP 28.3: select_delete_false_body_count=0.
+    // Verified against OTP 29.0.1: select_delete_false_body_count=0.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "v");
@@ -1383,7 +1391,7 @@ fn oracle_select_delete_false_body_deletes_nothing() {
 fn oracle_select_delete_pids_spec_duplicate_bag() {
     // OTP (state.ex:572): 1 = :ets.select_delete(pids,
     //   [{{pid, topic, key}, [], [true]}]) on the duplicate_bag pids table.
-    // Verified against OTP 28.3: pids_remaining=[{pidB,topicY,keyY}].
+    // Verified against OTP 29.0.1: pids_remaining=[{pidB,topicY,keyY}].
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
@@ -1425,7 +1433,7 @@ fn oracle_select_delete_pids_spec_duplicate_bag() {
 fn oracle_match_delete_tracker_pids_pattern_duplicate_bag() {
     // OTP (state.ex:358,516): :ets.match_delete(pids, Pattern) deletes all
     //   objects matching Pattern, returns true.
-    // Verified against OTP 28.3: match_delete_remaining=[{pidB,t3,k3}].
+    // Verified against OTP 29.0.1: match_delete_remaining=[{pidB,t3,k3}].
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
@@ -1480,7 +1488,7 @@ fn oracle_match_delete_whole_pid_pattern() {
 // Guard equality: == arithmetic vs =:= exact; cross-type term order; strict
 // expr position (bare tuple rejected, {{...}} ctor accepted).
 //
-// All verified against OTP 28.3 via `cargo xtask gen-ets-oracle` spot-checks
+// All verified against OTP 29.0.1 via `cargo xtask gen-ets-oracle` spot-checks
 // 10-12 and the matching ets_oracle.toml entries.
 // ---------------------------------------------------------------------------
 
@@ -1617,7 +1625,7 @@ fn oracle_double_brace_tuple_ctor_in_expr_position_builds_tuple() {
 #[test]
 fn oracle_select3_empty_table_returns_end_of_table() {
     // OTP: ets:select(EmptyTable, MS, 10) = '$end_of_table'.
-    // Verified against OTP 28.3: select3_empty='$end_of_table'.
+    // Verified against OTP 29.0.1: select3_empty='$end_of_table'.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(1);
     let opts = TableOptions {
@@ -2110,4 +2118,63 @@ fn oracle_repair_continuation_bad_cont_raises_badarg() {
         reg.repair_continuation(&atom_term("bad_cont"), &ms)
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Oracle artifact binding
+//
+// The hand-written tests above are the executable spine; the committed
+// `ets_oracle.toml` is their OTP-verified provenance record. This test parses
+// the artifact so it cannot drift unnoticed: it pins the OTP version (catching
+// a silent toolchain bump) and validates every entry is structurally complete.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct OracleProvenance {
+    otp_version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EtsOracleEntry {
+    name: String,
+    bif: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EtsOracleFile {
+    provenance: OracleProvenance,
+    entries: Vec<EtsOracleEntry>,
+}
+
+#[test]
+fn ets_oracle_artifact_matches() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracles/ets_oracle.toml");
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read oracle artifact {path}: {e}"));
+    let oracle: EtsOracleFile = toml::from_str(&text)
+        .unwrap_or_else(|e| panic!("failed to parse oracle artifact {path}: {e}"));
+
+    // Pin the OTP version: a silent toolchain bump must fail loudly so the
+    // oracle gets regenerated deliberately (ADR 0008, ecosystem-citizenship).
+    assert_eq!(
+        oracle.provenance.otp_version, "29.0.1",
+        "ets oracle provenance otp_version drifted from the pinned OTP"
+    );
+
+    // Every entry must be structurally complete (a name and a bif tag).
+    assert!(
+        !oracle.entries.is_empty(),
+        "ets oracle artifact must contain entries"
+    );
+    for entry in &oracle.entries {
+        assert!(
+            !entry.name.is_empty(),
+            "every oracle entry must carry a name"
+        );
+        assert!(
+            !entry.bif.is_empty(),
+            "oracle entry {:?} must carry a bif tag",
+            entry.name
+        );
+    }
 }

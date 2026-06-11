@@ -211,7 +211,7 @@ pub enum AccessMode {
     Public,
     /// Owner may read and write; all other processes may read.
     ///
-    /// OTP: `DB_PROTECTED (1)` (the default in OTP 28.3).
+    /// OTP: `DB_PROTECTED (1)` (the default in OTP 29.0.1).
     Protected,
     /// Only the owner may read or write.
     ///

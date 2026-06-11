@@ -285,7 +285,7 @@ impl EtsRegistry {
     /// Per OTP semantics: `ets:delete/1` (table-destroy) is restricted to
     /// the owner process regardless of the table's `protection` setting.
     /// A non-owner attempting to destroy even a `public` table receives
-    /// `error:badarg` (OTP 28.3).
+    /// `error:badarg` (OTP 29.0.1).
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1` --
     /// `erts_db_process2tab` enforces owner check before `erts_db_table_free`.

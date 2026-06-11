@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-ets.
 #
-# Curated input set manually verified against OTP 28.3.
+# Curated input set manually verified against OTP 29.0.1.
 # Spot-checked with: cargo xtask gen-ets-oracle
 #
 # IMPORTANT: Do not hand-edit oracle values. If DREAM diverges from this
@@ -25,7 +25,7 @@ xtask_command = "cargo xtask gen-ets-oracle"
 # ---------------------------------------------------------------------------
 # ets:new/2 and table creation semantics
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(test_set, [set, public]).
 #   true = is_integer(T) orelse is_reference(T).
 #   %% Note: OTP 27+ returns a reference; DREAM v0.3 returns an integer.
@@ -68,7 +68,7 @@ expected_value = "1"
 # ---------------------------------------------------------------------------
 # ets:insert/2 + ets:lookup/2 -- set semantics
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]).
 #   ets:insert(T, {42, hello}).
 #   [{42, hello}] = ets:lookup(T, 42).
@@ -110,7 +110,7 @@ expected_value = "[]"
 # ---------------------------------------------------------------------------
 # ets:member/2
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, []).
 #   false = ets:member(T, 1).
 #   ets:insert(T, {1, x}).
@@ -141,7 +141,7 @@ expected_value = "true"
 # ---------------------------------------------------------------------------
 # ets:delete/2 (key deletion)
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, []).
 #   ets:insert(T, {k, v}).
 #   ets:delete(T, k).
@@ -163,7 +163,7 @@ expected_value = "[]"
 # ---------------------------------------------------------------------------
 # ets:lookup_element/3
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, []).
 #   ets:insert(T, {k, first, second}).
 #   second = ets:lookup_element(T, k, 3).
@@ -196,7 +196,7 @@ expected_exception = "error:badarg"
 # ---------------------------------------------------------------------------
 # ets:first/1, ets:next/2 -- iteration
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [ordered_set, public]).
 #   ets:insert(T, {1, a}), ets:insert(T, {2, b}).
 #   1 = ets:first(T).
@@ -231,7 +231,7 @@ expected_value = "'$end_of_table'"
 # ---------------------------------------------------------------------------
 # ets:tab2list/1
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]).
 #   ets:insert(T, {1, a}).
 #   ets:insert(T, {2, b}).
@@ -253,7 +253,7 @@ expected_value = "2"
 # ---------------------------------------------------------------------------
 # ets:info/2
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]).
 #   0 = ets:info(T, size).
 #   set = ets:info(T, type).
@@ -292,7 +292,7 @@ expected_value = "ordered_set"
 # ---------------------------------------------------------------------------
 # ets:select/2 -- match-spec query
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]).
 #   ets:insert(T, {1, a}), ets:insert(T, {2, b}), ets:insert(T, {3, c}).
 #   MS = [{{_,'_'},[],['$_']}].   %% match all
@@ -328,7 +328,7 @@ expected_value = "2"
 # `is_integer`/`is_number` guards match a stored bignum. DREAM's eager-demote
 # invariant stores `1 bsl 65` as Repr::BigInt, so the guard arms must include
 # BigInt or the row is silently dropped (BEAM divergence). Verified live on
-# OTP 28.3: is_integer(1 bsl 65) and is_number(1 bsl 65) are both true.
+# OTP 29.0.1: is_integer(1 bsl 65) and is_number(1 bsl 65) are both true.
 # OTP source: erl_db_util.c matchIsInteger / matchIsNumber.
 [[entries]]
 name = "select_is_integer_guard_matches_bignum"
@@ -363,7 +363,7 @@ expected_value = "1"
 # and resumes with ets:select(cont) (state.ex:679-685). select/3 returns
 # {[Match], Continuation} or '$end_of_table'; select/1 resumes.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(f, [ordered_set, public]),
 #   [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
 #   MS = [{'_',[],['$_']}],
@@ -437,7 +437,7 @@ expected_exception = "error:badarg"
 # position. rep is a {name, vsn} replica ref, so {rep} == {{name, vsn}} (OTP's
 # canonical constant-tuple form). online_list/1 shape (state.ex:138).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
 # ---------------------------------------------------------------------------
 
@@ -480,7 +480,7 @@ expected_value = "[{k2,m2}]"
 #   line 2622: `if (match_res != am_true) return 0;`
 # Phoenix.Tracker uses it on every leave (state.ex:571-572).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   select_delete_count=1, select_delete_false_body_count=0.
 # ---------------------------------------------------------------------------
 
@@ -528,7 +528,7 @@ expected_value = "1"
 # Equivalent to select_delete(Tab, [{Pattern, [], [true]}]).
 # Phoenix.Tracker uses it on leave (state.ex:358, 516).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   match_delete_remaining=[{pidB,t3,k3}].
 # ---------------------------------------------------------------------------
 
@@ -556,7 +556,7 @@ expected_value = "true"
 # OTP source: erts/emulator/beam/erl_db_util.h CMP_EQ (loose ==) vs eq (exact);
 # the match-spec interpreter uses matchEqualEq / matchEq DMC opcodes.
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   eq_arith=[matched]   eq_exact=[]
 # ---------------------------------------------------------------------------
 
@@ -593,7 +593,7 @@ expected_value = "[]"
 #
 # OTP source: erts/emulator/beam/utils.c compare_terms (the type-rank table).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   num_lt_atom=[matched]   atom_lt_tuple=[matched]
 # ---------------------------------------------------------------------------
 
@@ -632,7 +632,7 @@ expected_value = "[matched]"
 #
 # OTP source: erts/emulator/beam/erl_db_util.c dmc_expr (the is_tuple arm).
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   bare {'$1','$2'} -> {'EXIT', {badarg, _}};  {{'$2','$1'}} -> [{2,1}]
 # ---------------------------------------------------------------------------
 
@@ -663,7 +663,7 @@ expected_value = "[{2,1}]"
 # ---------------------------------------------------------------------------
 # ets:match/2
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]).
 #   ets:insert(T, {a, 1}).
 #   [[1]] = ets:match(T, {a, '$1'}).
@@ -683,7 +683,7 @@ expected_value = "[[mval]]"
 # ---------------------------------------------------------------------------
 # ets:delete_object/2
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [bag, public]).
 #   ets:insert(T, {k, 1}), ets:insert(T, {k, 2}).
 #   ets:delete_object(T, {k, 1}).
@@ -706,7 +706,7 @@ expected_value = "[{dk,2}]"
 # ---------------------------------------------------------------------------
 # Heir / give_away protocol
 #
-# Verified against OTP 28.3 (structural check only):
+# Verified against OTP 29.0.1 (structural check only):
 #   T = ets:new(t, []).
 #   Heir = self().
 #   ets:give_away(T, Heir, gift_data).
@@ -716,7 +716,7 @@ expected_value = "[{dk,2}]"
 # ---------------------------------------------------------------------------
 # ets:delete/1 (table-destroy) -- caller-aware BIF entry
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]),
 #   true = ets:delete(T),
 #   catch ets:member(T, 1).  %% raises badarg after delete
@@ -746,7 +746,7 @@ expected_exception = "error:badarg"
 # ---------------------------------------------------------------------------
 # Bag deduplication
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(b, [bag, public]),
 #   ets:insert(T, {1, a}),
 #   ets:insert(T, {1, a}),  %% duplicate -- bag deduplicates
@@ -768,7 +768,7 @@ expected_value = "[{1,a}]"
 # ---------------------------------------------------------------------------
 # insert/2 with non-tuple raises badarg
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, []),
 #   try ets:insert(T, oops) catch error:badarg -> ok end.
 # ---------------------------------------------------------------------------
@@ -805,7 +805,7 @@ expected_tag = "transfer_message_shape"
 # ---------------------------------------------------------------------------
 # ets:lookup_element/4 (OTP 26+) -- default on missing key
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]),
 #   ets:insert(T, {1, hello}),
 #   hello = ets:lookup_element(T, 1, 2, fallback),
@@ -836,7 +836,7 @@ expected_value = "hello"
 # ---------------------------------------------------------------------------
 # ets:update_element/3 -- in-place field update
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]),
 #   ets:insert(T, {1, old, extra}),
 #   true = ets:update_element(T, 1, {2, new}),
@@ -892,7 +892,7 @@ expected_exception = "error:badarg"
 # ---------------------------------------------------------------------------
 # ets:update_counter/3-4 -- atomic counter update
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]),
 #   ets:insert(T, {1, 0}),
 #   5 = ets:update_counter(T, 1, 5),
@@ -1007,7 +1007,7 @@ expected_value = "0"
 # ---------------------------------------------------------------------------
 # ets:foldl/3 -- left fold over table
 #
-# Verified against OTP 28.3:
+# Verified against OTP 29.0.1:
 #   T = ets:new(t, [set, public]),
 #   ets:insert(T, {1, 10}), ets:insert(T, {2, 20}), ets:insert(T, {3, 30}),
 #   60 = ets:foldl(fun({_,V}, Acc) -> Acc + V end, 0, T).

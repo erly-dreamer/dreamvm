@@ -5,11 +5,11 @@
 //! OTP's ETS raises `error:badarg` for most bad-argument conditions.
 //! `ets:lookup_element/3` raises `error:badarg` when the element index is
 //! out of bounds. Access violations raise `error:badarg` as well per OTP
-//! 28.3 behaviour.
+//! 29.0.1 behaviour.
 //!
 //! OTP source: `erts/emulator/beam/erl_db.c` -- each BIF entry function
 //! returns `DB_ERROR_*` codes that the top-level dispatcher maps to BEAM
-//! exceptions (lines 3000-3050 in OTP 28.3). See `db_lock_take` and
+//! exceptions (lines 3000-3050 in OTP 29.0.1). See `db_lock_take` and
 //! `erts_db_process2tab`.
 
 use dreamvm_error::Exception;

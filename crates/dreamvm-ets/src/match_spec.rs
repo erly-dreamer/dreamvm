@@ -1233,7 +1233,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         // of truth for type predicates, shared with the erlang:is_*/1 BIFs.
         // is_integer/is_number include Repr::BigInt (regression guard for #57):
         // OTP match-spec is_integer/is_number are true for bignums; verified
-        // live on OTP 28.3 (`is_integer(1 bsl 65)` is `true`).
+        // live on OTP 29.0.1 (`is_integer(1 bsl 65)` is `true`).
         // A future Repr variant only needs handling in Term::is_*, not here
         // AND in type_tests.rs.
         Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings)?.is_integer()),
@@ -2482,7 +2482,7 @@ mod tests {
     // `[{'not', {'=:=', '$3', {rep}}}]` where `rep` is a `{name, vsn}` tuple,
     // so `{rep}` compiles to `{{name, vsn}}` -- the OTP constant-tuple form.
     // The compiler must unwrap the outer arity-1 tuple and compare against the
-    // inner `{name, vsn}` value. Verified against OTP 28.3 (see oracle).
+    // inner `{name, vsn}` value. Verified against OTP 29.0.1 (see oracle).
     // -----------------------------------------------------------------------
 
     #[test]
