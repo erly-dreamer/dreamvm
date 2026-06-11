@@ -233,3 +233,142 @@ fn is_atom_never_raises() {
 fn is_atom_cost_is_1() {
     assert_eq!(find_bif("is_atom", 1).cost, 1);
 }
+
+// ---------------------------------------------------------------------------
+// erlang:is_record/2 and erlang:is_record/3
+//
+// The weak tuple-record tests. OTP 29's erl_eval calls these in guard
+// position, which is what makes the registrations load-bearing for the
+// interactive shell (the dream erl restart-loop root cause). The
+// native-record arm is always false: DREAM has no native records.
+//
+// OTP source: erts/emulator/beam/erl_bif_op.c is_record_2 / is_record_3.
+// ---------------------------------------------------------------------------
+
+fn tuple(elems: &[Term]) -> Term {
+    Term(Repr::Tuple(elems.to_vec()))
+}
+
+fn call_n(function: &str, arity: u32, args: &[Term]) -> Term {
+    match (find_bif(function, arity).func)(args).unwrap() {
+        dreamvm_error::BifReturn::Term(t) => t,
+        other => unreachable!("non-Term BifReturn from {function}/{arity}: {other:?}"),
+    }
+}
+
+fn call_n_err(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::Exception {
+    (find_bif(function, arity).func)(args).unwrap_err()
+}
+
+#[test]
+fn is_record_2_true_when_first_element_matches_tag() {
+    let rec = tuple(&[atom_term("foo"), int(1), int(2)]);
+    assert_eq!(
+        call_n("is_record", 2, &[rec, atom_term("foo")]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_record_2_true_for_bare_tag_tuple() {
+    let rec = tuple(&[atom_term("foo")]);
+    assert_eq!(
+        call_n("is_record", 2, &[rec, atom_term("foo")]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_record_2_false_on_tag_mismatch() {
+    let rec = tuple(&[atom_term("bar"), int(1)]);
+    assert_eq!(
+        call_n("is_record", 2, &[rec, atom_term("foo")]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_2_false_on_empty_tuple() {
+    assert_eq!(
+        call_n("is_record", 2, &[tuple(&[]), atom_term("foo")]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_2_false_on_non_tuple() {
+    assert_eq!(
+        call_n("is_record", 2, &[atom_term("foo"), atom_term("foo")]),
+        false_term()
+    );
+    assert_eq!(
+        call_n("is_record", 2, &[int(42), atom_term("foo")]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_2_non_atom_tag_raises_badarg() {
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    let _exc = call_n_err("is_record", 2, &[rec, int(42)]);
+}
+
+#[test]
+fn is_record_3_true_when_tag_and_size_match() {
+    let rec = tuple(&[atom_term("foo"), int(1), int(2)]);
+    assert_eq!(
+        call_n("is_record", 3, &[rec, atom_term("foo"), int(3)]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_record_3_false_on_size_mismatch() {
+    let rec = tuple(&[atom_term("foo"), int(1), int(2)]);
+    assert_eq!(
+        call_n("is_record", 3, &[rec, atom_term("foo"), int(2)]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_3_atom_third_arg_is_native_arm_and_false() {
+    // OTP: an atom third argument selects the (Module, Name) native-record
+    // test, which never raises even though the term is a plain tuple.
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    assert_eq!(
+        call_n("is_record", 3, &[rec, atom_term("foo"), atom_term("mod")]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_3_negative_size_is_false_not_badarg() {
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    assert_eq!(
+        call_n("is_record", 3, &[rec, atom_term("foo"), int(-1)]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_record_3_float_third_arg_raises_badarg() {
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    let _exc = call_n_err("is_record", 3, &[rec, atom_term("foo"), float(1.0)]);
+}
+
+#[test]
+fn is_record_3_bignum_third_arg_raises_badarg() {
+    use num_bigint::BigInt as NumBigInt;
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    let big = Term(Repr::BigInt(
+        "99999999999999999999999999".parse::<NumBigInt>().unwrap(),
+    ));
+    let _exc = call_n_err("is_record", 3, &[rec, atom_term("foo"), big]);
+}
+
+#[test]
+fn is_record_3_non_atom_tag_raises_badarg_before_size_check() {
+    let rec = tuple(&[atom_term("foo"), int(1)]);
+    let _exc = call_n_err("is_record", 3, &[rec, int(42), int(2)]);
+}

@@ -817,6 +817,86 @@ args = ["9223372036854775808"]
 expected_value = "39852678"
 
 # ---------------------------------------------------------------------------
+# erlang:is_record/2, erlang:is_record/3 -- the weak tuple-record tests.
+# OTP 29's erl_eval calls these in guard position (native-records support),
+# which makes them load-bearing for the interactive shell. The native-record
+# arm (atom third argument) is always false in DREAM: no native records.
+#
+# Verified against OTP 29.0.1 (apply/3 form; erl_eval rejects literal
+# is_record calls with undefined_record):
+#   apply(erlang, is_record, [{foo,1,2}, foo])       -> true
+#   apply(erlang, is_record, [{bar,1}, foo])         -> false
+#   apply(erlang, is_record, [{}, foo])              -> false
+#   apply(erlang, is_record, [foo, foo])             -> false
+#   apply(erlang, is_record, [{foo,1}, 42])          -> badarg
+#   apply(erlang, is_record, [{foo,1,2}, foo, 3])    -> true
+#   apply(erlang, is_record, [{foo,1,2}, foo, 2])    -> false
+#   apply(erlang, is_record, [{foo,1}, foo, mod])    -> false (native arm)
+#   apply(erlang, is_record, [{foo,1}, foo, -1])     -> false
+#   apply(erlang, is_record, [{foo,1}, 42, 2])       -> badarg
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "is_record_2_matching_tag"
+function = "is_record"
+args = ["{foo, 1, 2}", "foo"]
+expected_value = "true"
+
+[[entries]]
+name = "is_record_2_wrong_tag"
+function = "is_record"
+args = ["{bar, 1}", "foo"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_2_empty_tuple"
+function = "is_record"
+args = ["{}", "foo"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_2_non_tuple"
+function = "is_record"
+args = ["foo", "foo"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_2_non_atom_tag_raises"
+function = "is_record"
+args = ["{foo, 1}", "42"]
+expected_exception = "error"
+
+[[entries]]
+name = "is_record_3_matching_size"
+function = "is_record"
+args = ["{foo, 1, 2}", "foo", "3"]
+expected_value = "true"
+
+[[entries]]
+name = "is_record_3_wrong_size"
+function = "is_record"
+args = ["{foo, 1, 2}", "foo", "2"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_3_atom_third_arg_native_arm"
+function = "is_record"
+args = ["{foo, 1}", "foo", "mod"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_3_negative_size"
+function = "is_record"
+args = ["{foo, 1}", "foo", "-1"]
+expected_value = "false"
+
+[[entries]]
+name = "is_record_3_non_atom_tag_raises"
+function = "is_record"
+args = ["{foo, 1}", "42", "2"]
+expected_exception = "error"
+
+# ---------------------------------------------------------------------------
 # Note: erlang:++/2 and erlang:--/2 are implemented in dreamvm-bif-lists as
 # lists:append/2 and lists:subtract/2. Their oracle entries live in
 # crates/dreamvm-bif-lists/tests/oracles/lists_oracle.toml.

@@ -315,3 +315,84 @@ pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
     // only observable by OTP-29 native-record user code.
     Ok(bool_term(false))
 }
+
+// ---------------------------------------------------------------------------
+// erlang:is_record/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_record(Term, Tag) -> boolean()`
+///
+/// Raises `error:badarg` if `Tag` is not an atom. Returns `true` when `Term`
+/// is a tuple of arity >= 1 whose first element is exactly `Tag` (the "weak"
+/// tuple-record test: the record size cannot be verified); `false` otherwise.
+/// OTP's native-record arm (definition-name match) is omitted because DREAM
+/// has no native records -- see [`bif_is_record_1`].
+///
+/// The compiler usually expands `is_record/2` in guards to primitive tuple
+/// tests; the BIF form survives where that is impossible (dynamic record
+/// names). OTP 29's `erl_eval` calls it in guard position, which is what
+/// makes this registration load-bearing for the interactive shell.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_2` (line 293).
+/// Verified against OTP 29.0.1 via `apply(erlang, is_record, [...])`:
+///   {foo,1,2}/foo -> true; {foo}/foo -> true; {bar,1}/foo -> false;
+///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
+pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
+    use dreamvm_term::Repr;
+    if !tag.is_atom() {
+        return Err(Exception::badarg_no_interner());
+    }
+    let matches = match &term.0 {
+        Repr::Tuple(elems) => elems.first().is_some_and(|first| *first == tag),
+        _ => false,
+    };
+    Ok(bool_term(matches))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:is_record/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_record(Term, Tag, SizeOrModule) -> boolean()`
+///
+/// Raises `error:badarg` if `Tag` is not an atom. The third argument selects
+/// the test:
+///
+/// - small integer `Size`: tuple-record test -- `true` iff `Term` is a tuple
+///   of exactly `Size` elements whose first element is `Tag`. A negative
+///   `Size` returns `false` (no tuple has negative arity), not `badarg`.
+/// - atom `Module`: native-record test (OTP 29) -- always `false` in DREAM
+///   (no native records; see [`bif_is_record_1`]).
+/// - anything else (float, bignum, ...): `badarg`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_3` (line 325).
+/// Verified against OTP 29.0.1 via `apply(erlang, is_record, [...])`:
+///   {foo,1,2}/foo/3 -> true; {foo,1,2}/foo/2 -> false; {foo}/foo/1 -> true;
+///   {foo,1}/foo/some_atom -> false; {foo,1}/foo/-1 -> false;
+///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
+///   Tag=42 (with valid size) -> badarg.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
+pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Term, Exception> {
+    use dreamvm_term::Repr;
+    if !tag.is_atom() {
+        return Err(Exception::badarg_no_interner());
+    }
+    match &size_or_module.0 {
+        // Native-record arm: DREAM has no native records, so no term ever
+        // matches a (Module, Name) native-record definition.
+        Repr::Atom(_) => Ok(bool_term(false)),
+        Repr::Int(size) => {
+            let matches = match &term.0 {
+                Repr::Tuple(elems) => {
+                    i64::try_from(elems.len()).is_ok_and(|len| len == *size)
+                        && elems.first().is_some_and(|first| *first == tag)
+                }
+                _ => false,
+            };
+            Ok(bool_term(matches))
+        }
+        // OTP's `is_small` rejects bignums (and everything else) with badarg.
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
