@@ -161,10 +161,15 @@ fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
         }
     };
 
-    if elements.len() < 2 {
+    // OTP writes the trailer as the exact two-element list
+    // `['$end_of_table', List]` (ets.erl write path); every read path
+    // pattern-matches that exact shape. Anything else -- a one-element
+    // list, or extra elements past the info list -- is malformed; fail
+    // loud rather than silently discarding the tail.
+    if elements.len() != 2 {
         return Err(EtsSnapshotError::InvalidTrailer {
             detail: format!(
-                "trailer list has {} element(s); expected at least 2",
+                "trailer list has {} element(s); expected exactly 2",
                 elements.len()
             ),
         });
@@ -172,7 +177,7 @@ fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
 
     // elements[0] is '$end_of_table' (already validated by is_end_of_table).
     // elements[1] is the info proplist.
-    let info_term = elements.into_iter().nth(1).expect("len >= 2");
+    let info_term = elements.into_iter().nth(1).expect("len == 2");
     let info_pairs = proplist_terms(info_term)?;
 
     let mut object_count: Option<u64> = None;

@@ -274,6 +274,47 @@ fn missing_trailer_when_extended_info_set() {
     );
 }
 
+#[test]
+fn trailer_with_extra_elements_is_invalid() {
+    // OTP writes the trailer as the exact two-element list
+    // `['$end_of_table', List]` and every read path matches that exact
+    // shape (ets.erl write + md5_and_convert + scan_for_endinfo). A
+    // three-element list `['$end_of_table', InfoList, bogus]` is
+    // malformed -- the parser must fail loud rather than silently
+    // discarding the trailing element.
+    let header = Term::Tuple(vec![
+        kv("name", atom("test_table")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("object_count")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let info_list = Term::List {
+        elements: vec![Term::Tuple(vec![atom("count"), Term::SmallInteger(1)])],
+        tail: Box::new(Term::Nil),
+    };
+    let bad_trailer = Term::List {
+        elements: vec![atom("$end_of_table"), info_list, atom("bogus")],
+        tail: Box::new(Term::Nil),
+    };
+    let bytes = multi_item_file(&header, &[bad_trailer]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer for a three-element trailer, got: {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Happy path tests: each table kind
 // ---------------------------------------------------------------------------
