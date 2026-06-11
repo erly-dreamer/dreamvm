@@ -46,8 +46,72 @@ struct RoundtripCase {
     input: &'static str,
 }
 
-/// Run the gen-asn1-oracle generator.
+/// The committed asn1 oracle path, relative to the workspace root.
+const ASN1_ORACLE_REL: &str = "crates/dreamvm-bif-asn1/tests/oracles/asn1_ber_oracle.toml";
+
+/// The rendered oracle plus metadata: `(toml, otp_version, (per, decode,
+/// roundtrip) entry counts)`.
+type Asn1OracleBuild = (String, String, (usize, usize, usize));
+
+/// Run the gen-asn1-oracle generator: regenerate the oracle TOML from the
+/// pinned OTP NIF and write it to disk.
 pub fn gen_asn1_oracle() -> Result<(), String> {
+    let (toml, otp_version, counts) = build_asn1_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ASN1_ORACLE_REL);
+    std::fs::write(&oracle_path, toml)
+        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
+
+    let (per, dec, rt) = counts;
+    eprintln!(
+        "gen-asn1-oracle: regenerated {} from OTP {otp_version} \
+         ({per} PER + {dec} decode + {rt} roundtrip entries)",
+        oracle_path.display(),
+    );
+    Ok(())
+}
+
+/// Verify the committed asn1 oracle WITHOUT mutating it.
+///
+/// Regenerates the oracle TOML in memory from the pinned OTP NIF and compares
+/// it byte-for-byte against the committed file. Returns an error (describing
+/// the drift) if they differ, but never writes. This is the mode
+/// `gen-all-oracles` uses so the aggregate "verification sweep" leaves the
+/// worktree clean -- the same read-only contract every other oracle in that
+/// sweep already honours (ADR 0008).
+pub fn verify_asn1_oracle() -> Result<(), String> {
+    let (regenerated, otp_version, _counts) = build_asn1_oracle_toml()?;
+
+    let workspace_root = workspace_root()?;
+    let oracle_path = workspace_root.join(ASN1_ORACLE_REL);
+    let committed = std::fs::read_to_string(&oracle_path)
+        .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
+
+    if committed == regenerated {
+        eprintln!(
+            "gen-asn1-oracle (verify): {} matches OTP {otp_version} -- ok",
+            oracle_path.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "asn1 oracle drift: regenerating from OTP {otp_version} produces a \
+             file that differs from the committed {}. Run `cargo xtask \
+             gen-asn1-oracle` to refresh it, then review the diff (ADR 0008).",
+            oracle_path.display()
+        ))
+    }
+}
+
+/// Drive the pinned OTP `asn1rt_nif` NIF over the fixture table and render the
+/// oracle TOML in memory.
+///
+/// Returns the rendered TOML, the pinned OTP version, and the
+/// `(per, decode, roundtrip)` entry counts. Pure with respect to the
+/// filesystem: it spawns `erl` but writes nothing. Both `gen_asn1_oracle`
+/// (which writes) and `verify_asn1_oracle` (which compares) build on this.
+fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
@@ -290,20 +354,11 @@ pub fn gen_asn1_oracle() -> Result<(), String> {
         &stdout,
     )?;
 
-    let oracle_path =
-        workspace_root.join("crates/dreamvm-bif-asn1/tests/oracles/asn1_ber_oracle.toml");
-    std::fs::write(&oracle_path, toml)
-        .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
-
-    eprintln!(
-        "gen-asn1-oracle: regenerated {} from OTP {otp_version} \
-         ({} PER + {} decode + {} roundtrip entries)",
-        oracle_path.display(),
-        per_cases.len(),
-        decode_cases.len(),
-        roundtrip_cases.len(),
-    );
-    Ok(())
+    Ok((
+        toml,
+        otp_version,
+        (per_cases.len(), decode_cases.len(), roundtrip_cases.len()),
+    ))
 }
 
 /// Render the oracle TOML from the OTP transcript lines.

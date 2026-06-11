@@ -30,6 +30,7 @@ mod zlib;
 pub use all::gen_all_oracles;
 pub use application::gen_application_oracle;
 pub use asn1::gen_asn1_oracle;
+pub(crate) use asn1::verify_asn1_oracle;
 pub use bif::gen_bif_oracle;
 pub use code_server::gen_code_server_oracle;
 pub use counters::gen_counters_oracle;

@@ -34,7 +34,10 @@
 //!   dreamvm-ets            -- gen-ets-oracle      (ets_oracle.toml)
 //!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml)
 //!   dreamvm-bif-asn1       -- gen-asn1-oracle     (asn1_ber_oracle.toml;
-//!                             full regeneration, not a spot-check)
+//!                             `gen-asn1-oracle` fully regenerates, but the
+//!                             aggregate sweep here runs it in verify-only mode
+//!                             -- regenerate-in-memory + compare, no write --
+//!                             so it never dirties the worktree)
 //!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
 //!   dreamvm-application    -- gen-application-oracle (application_env_oracle.toml)
 //!                             ADR 0012: crate removed from main; oracle preserved for
@@ -60,11 +63,11 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use super::{
-    gen_application_oracle, gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle,
-    gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle,
-    gen_interp_oracle, gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle,
-    gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle,
-    gen_zlib_oracle,
+    gen_application_oracle, gen_bif_oracle, gen_code_server_oracle, gen_counters_oracle,
+    gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle, gen_interp_oracle,
+    gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
+    verify_asn1_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -114,7 +117,11 @@ pub fn gen_all_oracles() -> Result<(), String> {
         ),
         ("gen-ets-oracle", "dreamvm-ets", gen_ets_oracle),
         ("gen-crypto-oracle", "dreamvm-bif-crypto", gen_crypto_oracle),
-        ("gen-asn1-oracle", "dreamvm-bif-asn1", gen_asn1_oracle),
+        // verify-only: regenerates in memory and compares, never writes, so
+        // the aggregate sweep does not dirty the worktree (the other
+        // generators are already read-only spot-checks). `gen-asn1-oracle`
+        // remains the real regenerator.
+        ("gen-asn1-oracle", "dreamvm-bif-asn1", verify_asn1_oracle),
         ("gen-pg-oracle", "dreamvm-bif-pg", gen_pg_oracle),
         (
             "gen-application-oracle",
