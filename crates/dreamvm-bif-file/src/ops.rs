@@ -119,7 +119,9 @@ fn detect_utf8_filename_encoding() -> bool {
 /// `prim_file:read_file(Filename) -> {ok, Binary} | {error, Posix}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
-    let path = extract_path(&filename)?;
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::read_file(&path) {
         Ok(bytes) => Ok(ok_binary(bytes)),
         Err(p) => Ok(error_posix(p)),
@@ -220,7 +222,9 @@ fn time_format_from_opts(opts: &Term) -> TimeFormat {
 /// default `+fnuw` behaviour.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
-    let path = extract_path(&dirname)?;
+    let Ok(path) = extract_path(&dirname) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::list_dir(&path) {
         Ok(names) => Ok(ok_charlist_list(names)),
         Err(p) => Ok(error_posix(p)),
@@ -251,7 +255,9 @@ pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
 /// `prim_file:set_cwd(Dirname) -> ok | {error, Posix}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "set_cwd", arity = 1, cost = 1)]
 pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
-    let path = extract_path(&dirname)?;
+    let Ok(path) = extract_path(&dirname) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match env::set_current_dir(&path) {
         Ok(()) => Ok(ok_atom()),
         Err(e) => Ok(error_posix(io_error_to_posix(&e))),
@@ -291,7 +297,9 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception
 /// write + close triple is equivalent; no intermediate fd is exposed).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 2, cost = 10)]
 pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
-    let path = extract_path(&filename)?;
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
     let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
     match fs_ops::write_file(&path, &data) {
         Ok(()) => Ok(ok_atom()),
@@ -317,7 +325,9 @@ pub fn bif_prim_file_write_file_3(
     bytes: Term,
     modes: Term,
 ) -> Result<Term, Exception> {
-    let path = extract_path(&filename)?;
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
     let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
 
     // Inspect mode list for `append` or `exclusive`. All other atoms are
@@ -392,7 +402,9 @@ fn parse_write_modes(modes: &Term) -> Result<(bool, bool), Exception> {
 /// OTP reference: `prim_file.erl:delete/1` -> `del_file_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "delete", arity = 1, cost = 5)]
 pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
-    let p = extract_path(&path)?;
+    let Ok(p) = extract_path(&path) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::delete(&p) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -408,8 +420,9 @@ pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
 /// OTP reference: `prim_file.erl:rename/2` -> `rename_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "rename", arity = 2, cost = 5)]
 pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
-    let from = extract_path(&src)?;
-    let to = extract_path(&dst)?;
+    let (Ok(from), Ok(to)) = (extract_path(&src), extract_path(&dst)) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::rename(&from, &to) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -426,7 +439,9 @@ pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
 /// -> `make_dir_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
-    let p = extract_path(&path)?;
+    let Ok(p) = extract_path(&path) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::make_dir(&p) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -443,7 +458,9 @@ pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
 /// -> `del_dir_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "del_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
-    let p = extract_path(&path)?;
+    let Ok(p) = extract_path(&path) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::del_dir(&p) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -460,8 +477,9 @@ pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
 /// -> `make_hard_link_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_link", arity = 2, cost = 5)]
 pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exception> {
-    let e_path = extract_path(&existing)?;
-    let n_path = extract_path(&new)?;
+    let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::make_link(&e_path, &n_path) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -478,8 +496,9 @@ pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exce
 /// OTP reference: `prim_file.erl:make_symlink/2` -> `make_soft_link_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_symlink", arity = 2, cost = 5)]
 pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, Exception> {
-    let e_path = extract_path(&existing)?;
-    let n_path = extract_path(&new)?;
+    let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::make_symlink(&e_path, &n_path) {
         Ok(()) => Ok(ok_atom()),
         Err(posix) => Ok(error_posix(posix)),
@@ -500,7 +519,9 @@ pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, E
 /// -> `read_link_nif`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
-    let p = extract_path(&path)?;
+    let Ok(p) = extract_path(&path) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::read_link(&p) {
         Ok(bytes) => Ok(ok_charlist(&bytes)),
         Err(posix) => Ok(error_posix(posix)),
@@ -518,7 +539,9 @@ pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
 /// `read_link_1(Name, true)`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_all", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
-    let p = extract_path(&path)?;
+    let Ok(p) = extract_path(&path) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::read_link(&p) {
         Ok(bytes) => {
             // AcceptRawNames=true: if bytes are valid UTF-8 return charlist,
@@ -561,7 +584,12 @@ pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term
 }
 
 fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
-    let path = extract_path(filename)?;
+    // Like `read_file_info`, OTP's `read_link_info/1,2` route through
+    // `read_info_1`, which catches `error:_ -> {error, badarg}` for a non-path
+    // argument (`erts/preloaded/src/prim_file.erl:652-664`); it never throws.
+    let Ok(path) = extract_path(filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
     match fs_ops::read_link_info(&path) {
         Ok(info) => Ok(ok_file_info(info, time)),
         Err(p) => Ok(error_posix(p)),
@@ -582,7 +610,9 @@ fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, E
 /// OTP reference: `prim_file.erl:open/2` -> `open_nif/2` + `make_fd/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2, cost = 10)]
 pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> {
-    let path = extract_path(&name)?;
+    let Ok(path) = extract_path(&name) else {
+        return Ok(error_named_reason("badarg"));
+    };
     handles::open(&path, &modes)
 }
 

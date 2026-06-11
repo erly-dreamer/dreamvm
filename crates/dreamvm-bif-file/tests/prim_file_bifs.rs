@@ -152,11 +152,14 @@ fn prim_file_read_file_missing_is_enoent_tuple() {
 }
 
 #[test]
-fn prim_file_read_file_bad_arg_shape_is_badarg() {
-    // An integer arg cannot be encoded as a path.
+fn prim_file_read_file_bad_arg_shape_is_badarg_tuple() {
+    // An integer arg cannot be encoded as a path. OTP `prim_file:read_file/1`
+    // wraps `encode_path/1` in `try ... catch error:badarg -> {error, badarg}`
+    // (`erts/preloaded/src/prim_file.erl:564-570`), so a non-path argument
+    // returns the tuple `{error, badarg}` -- it does NOT raise.
     let bif = lookup("prim_file", "read_file", 1);
-    let result = (bif.func)(&[Term::from(42i64)]);
-    assert!(result.is_err(), "expected badarg, got {result:?}");
+    let reply = expect_term((bif.func)(&[Term::from(42i64)]).expect("must not raise"));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
 // ---------------------------------------------------------------------------
@@ -487,14 +490,62 @@ fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
 }
 
 #[test]
-fn prim_file_set_cwd_returns_badarg_for_non_path_input() {
-    // A tuple is not a valid path shape per `extract_path` /
-    // OTP `prim_file:encode_path/1` -- raises badarg before any
-    // syscall. Covers the body-frame guard.
+fn prim_file_set_cwd_returns_badarg_tuple_for_non_path_input() {
+    // A tuple is not a valid path shape. OTP `prim_file:set_cwd/1` wraps
+    // `encode_path/1` in `try ... catch error:badarg -> {error, badarg}`
+    // (`erts/preloaded/src/prim_file.erl:794-802`), returning the tuple
+    // `{error, badarg}` -- it does NOT raise.
     let bif = lookup("prim_file", "set_cwd", 1);
     let arg = tuple([atom_term("not"), atom_term("a"), atom_term("path")]);
-    let result = (bif.func)(&[arg]);
-    assert!(result.is_err(), "expected badarg, got {result:?}");
+    let reply = expect_term((bif.func)(&[arg]).expect("must not raise"));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+#[test]
+fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
+    // Every `prim_file:*` path entry point wraps `encode_path/1` in
+    // `try ... catch error:badarg -> {error, badarg}`, so a non-path argument
+    // (here an integer) is observed as the tuple `{error, badarg}`, never a
+    // raised exception (`erts/preloaded/src/prim_file.erl:564-846`). This pins
+    // the contract for the write-side and link-side BIFs in one place.
+    let bad = || Term::from(42i64);
+    let want = tuple([atom_term("error"), atom_term("badarg")]);
+
+    for (module, function, arity, args) in [
+        ("prim_file", "list_dir", 1u32, vec![bad()]),
+        ("prim_file", "delete", 1, vec![bad()]),
+        ("prim_file", "make_dir", 1, vec![bad()]),
+        ("prim_file", "del_dir", 1, vec![bad()]),
+        ("prim_file", "read_link", 1, vec![bad()]),
+        ("prim_file", "read_link_all", 1, vec![bad()]),
+        ("prim_file", "read_link_info", 1, vec![bad()]),
+        ("prim_file", "rename", 2, vec![bad(), bad()]),
+        ("prim_file", "make_link", 2, vec![bad(), bad()]),
+        ("prim_file", "make_symlink", 2, vec![bad(), bad()]),
+        (
+            "prim_file",
+            "open",
+            2,
+            vec![bad(), list([atom_term("read")])],
+        ),
+        ("prim_file", "write_file", 2, vec![bad(), binary_term(b"x")]),
+        (
+            "prim_file",
+            "write_file",
+            3,
+            vec![bad(), binary_term(b"x"), list([])],
+        ),
+    ] {
+        let bif = lookup(module, function, arity);
+        let reply = expect_term(
+            (bif.func)(&args)
+                .unwrap_or_else(|e| panic!("{module}:{function}/{arity} raised: {e:?}")),
+        );
+        assert_eq!(
+            reply, want,
+            "{module}:{function}/{arity} on a non-path arg must yield {{error, badarg}}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

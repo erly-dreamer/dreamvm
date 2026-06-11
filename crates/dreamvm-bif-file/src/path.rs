@@ -8,14 +8,19 @@
 //! - An atom (rare in modern code but historically valid -- OTP's
 //!   `prim_file:encode_path/1` accepts it).
 //!
-//! Anything else raises `badarg` at the BIF boundary. The standard error for
-//! "not a string" inside `prim_file` is `{error, badarg}`; raising the
-//! exception is the equivalent shape at the BIF boundary (the calling
-//! Erlang code catches it the same way).
+//! For anything else, [`extract_path`] returns `Err(badarg)`. The caller (the
+//! `prim_file:*` BIF body) must translate that into the OTP-visible
+//! `{error, badarg}` return value -- it must NOT propagate the exception. Every
+//! OTP `prim_file:*` entry point wraps its `encode_path/1` call in
+//! `try ... catch error:badarg -> {error, badarg}`, so a non-path argument is
+//! observed as a `{error, badarg}` tuple, never a raised exception
+//! (`erts/preloaded/src/prim_file.erl:564-570,608-618,794-846`,
+//! `read_info_1/3:656-664`). A BIF body that propagates the exception diverges
+//! from C BEAM and crashes callers that only pattern-match the `{error, _}`
+//! shape (e.g. `filelib:do_is_file/2`).
 //!
-//! Reference: `erts/preloaded/src/prim_file.erl` `encode_path/1` and
-//! `read_file/1` (which converts the filename via `encode_path` before the
-//! NIF call).
+//! Reference: `erts/preloaded/src/prim_file.erl` `encode_path/1` and the
+//! per-operation `try`/`catch` wrappers around it.
 
 use std::path::PathBuf;
 
