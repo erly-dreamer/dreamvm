@@ -70,13 +70,24 @@ test_b3_code_objfile_extension() ->
     ok.
 
 %% B4: io:format/3 with prim_file fd
+%%
+%% Opens via prim_file:open/2 directly so the Fd is a
+%% {file_descriptor, prim_file, _} tuple that io:format/3's
+%% device-classifier recognises and routes to prim_file:write/2.
+%%
+%% file:open/2 used to be intercepted to return the same prim_file fd,
+%% but that intercept was retired (commit "interp: fix io:get_line
+%% setopts dispatch -- retire file:open intercept") because file:open
+%% now correctly routes through file_server_2 + file_io_server in OTP
+%% style. file_server_2 is not booted in this minimal boot-script
+%% context, so this probe drives prim_file directly.
 test_b4_io_format_prim_file_fd() ->
     TmpFile = "/tmp/dream_ct_b4_probe.txt",
-    _ = file:delete(TmpFile),
-    {ok, Fd} = file:open(TmpFile, [write]),
+    _ = prim_file:delete(TmpFile),
+    {ok, Fd} = prim_file:open(TmpFile, [write]),
     ok = io:format(Fd, "hello ~s~n", ["world"]),
-    ok = file:close(Fd),
-    {ok, <<"hello world\n">>} = file:read_file(TmpFile),
-    _ = file:delete(TmpFile),
+    ok = prim_file:close(Fd),
+    {ok, <<"hello world\n">>} = prim_file:read_file(TmpFile),
+    _ = prim_file:delete(TmpFile),
     ok.
 
