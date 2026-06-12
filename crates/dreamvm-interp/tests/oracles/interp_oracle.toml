@@ -1789,3 +1789,57 @@ fixture = "bs_skip_utf_test"
 function = "skip_utf32_little"
 args = ["<<65,0,0,0,13,14>>"]
 expected_value = "<<13,14>>"
+
+# ---------------------------------------------------------------------------
+# maps_iterator_fun fixture: maps:iterator/2 with a *fun* comparator Order.
+#
+# Exercises the higher-order form of maps:iterator/2 routed through CallExt to
+# the maps HO BIF table (the atom-Order forms ordered/reversed/undefined stay
+# on the regular maps:iterator/2 BIF). Each function builds the map
+# #{1 => 10, 2 => 20, 3 => 30}, creates a fun-ordered iterator, and walks it
+# with maps:next/1, returning the key list in visit order -- so the
+# comparator's ordering is observable from the returned term.
+#
+# Verified against OTP 29.0.1:
+#   M = #{1 => 10, 2 => 20, 3 => 30},
+#   Desc = fun(A,B) -> A >= B end,  Asc = fun(A,B) -> A =< B end,
+#   Walk = fun W(It,Acc) -> case maps:next(It) of
+#              none -> lists:reverse(Acc); {K,_,N} -> W(N,[K|Acc]) end end.
+#   1> Walk(maps:iterator(M, Desc), []).  -> [3,2,1]
+#   2> Walk(maps:iterator(M, Asc), []).   -> [1,2,3]
+#   3> maps:iterator(M, 42).              -> ** exception error: bad argument
+#
+# OTP source: lib/stdlib/src/maps.erl
+#   iterator(M, CmpFun) when is_map(M), is_function(CmpFun, 2) ->
+#       Keys = lists:sort(CmpFun, maps:keys(M)), [Keys | M];
+#   iterator(M, Order) -> badarg_with_info([M, Order]).
+# ---------------------------------------------------------------------------
+
+# `scheduled = true`: the maps HO BIF table is wired into the process context
+# only on the scheduler path (dreamvm-sched), so the fun-Order routing needs the
+# multi-process driver. A plain call_function has no HO tables in scope.
+
+[[entries]]
+name = "maps_iterator_fun_descending_walk"
+fixture = "maps_iterator_fun"
+function = "descending"
+args = ["0"]
+expected_value = "[3, 2, 1]"
+scheduled = true
+
+[[entries]]
+name = "maps_iterator_fun_ascending_walk"
+fixture = "maps_iterator_fun"
+function = "ascending"
+args = ["0"]
+expected_value = "[1, 2, 3]"
+scheduled = true
+
+[[entries]]
+name = "maps_iterator_fun_bad_order_raises_badarg"
+fixture = "maps_iterator_fun"
+function = "bad_order"
+args = ["0"]
+expected_exception = "error"
+expected_reason = "badarg"
+scheduled = true

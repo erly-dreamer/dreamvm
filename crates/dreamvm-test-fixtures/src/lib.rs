@@ -327,6 +327,14 @@ static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.bea
 static BS_SKIP_UTF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/bs_skip_utf_test.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 maps:iterator/2 with a *fun* comparator Order. Exercises the CallExt
+// routing that sends the fun-Order form to the maps HO BIF table (the
+// atom-Order forms stay on the regular maps:iterator/2 BIF). Each function
+// builds a map, makes a fun-ordered iterator, and walks it with maps:next/1.
+// ---------------------------------------------------------------------------
+static MAPS_ITERATOR_FUN_BEAM: &[u8] = include_bytes!("../fixtures/maps_iterator_fun.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode-coverage: put_record (opcode 189) -- OTP-29 native-record
 // construction and update.
 //
@@ -789,6 +797,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_construct" => BIN_CONSTRUCT_BEAM,
         // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
         "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
+        // v0.6 maps:iterator/2 fun-comparator Order (HO routing).
+        "maps_iterator_fun" => MAPS_ITERATOR_FUN_BEAM,
         // v0.6 opcode 189: put_record -- OTP-29 native-record construction/update stub.
         "put_record_test" => PUT_RECORD_TEST_BEAM,
         // bs_init_writable + private_append fast path.
@@ -1011,6 +1021,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_large_iteration",
         "map_ops_test",
         "maps_fold_throw_probe",
+        "maps_iterator_fun",
         "max_heap_size_flag",
         "max_heap_size_monitor_down",
         "nested_ho_bif_test",

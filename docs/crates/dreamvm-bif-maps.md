@@ -115,6 +115,16 @@ alongside the `maps:*` entries.
 head guards) before any map work, so an invalid callback is rejected even in
 empty/disjoint/missing-key cases.
 
+`iterator/2` is dual-registered: the atom-Order forms
+(`undefined`/`ordered`/`reversed`) are a pure BIF in `BIF_REGISTRY`, and the
+fun-comparator form lives here in `HO_BIF_REGISTRY` (`maps_iterator_2_fun_ho`,
+which sorts the keys by calling the comparator). The regular `BIF_REGISTRY`
+lookup wins by position in interp's `CallExt`, so the interpreter must inspect
+the second argument and route a `Repr::Fun` Order here -- otherwise the
+fun-Order call hits the non-HO BIF (which has no process context to evaluate
+the comparator) and wrongly raises `badarg`. See `is_maps_iterator_fun_order`
+in `dreamvm-interp`.
+
 ### Dispatcher
 
 The registry entry point:

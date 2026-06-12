@@ -613,6 +613,21 @@ check the `ProcessBifTable` (and the ETS / port / HO / code intercepts) as
 fallbacks when the main `BifTable` has no match for an MFA. Callers that do not
 need process BIFs (unit tests, single-process paths) pass `None`.
 
+**`maps:iterator/2` dual-table exception.** `maps:iterator/2` is registered in
+both the main `BifTable` (atom-Order forms) and the maps HO table
+(fun-comparator Order). The main `BifTable` wins by position, so the
+`Some(bif_ref)` arm at each `CallExt`/`CallExtOnly` site carries a guard --
+`is_maps_iterator_fun_order(module, func, arity)` -- that yields to the
+fallback chain (reaching the maps HO table, Fallback 2b) when the second
+argument is a `Repr::Fun`. Without it, a `maps:iterator(Map, Fun)` call would
+hit the non-HO BIF, which has no process context to evaluate the comparator and
+wrongly raises `badarg`. The atom-Order and non-fun-non-atom (badarg) cases stay
+on the regular BIF fast path. This is the only such dual-table BIF; mirror the
+guard if another fun-vs-atom-overloaded BIF is added. The fun-Order routing is
+covered end-to-end by the `maps_iterator_fun` oracle fixture (descending /
+ascending walk + badarg), which runs `scheduled = true` because the maps HO
+table is only wired on the scheduler path.
+
 The `Scheduler` in `dreamvm-sched` wires the ctx on each slot using its
 `self.table` (mutable borrow, scoped to the dispatcher call),
 `self.process_bif_table` (immutable borrow), and `self.atom_table`

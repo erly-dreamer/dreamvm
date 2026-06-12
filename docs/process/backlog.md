@@ -1338,15 +1338,21 @@ direction already settled.
   output and `list_to_ref/1`/`list_to_port/1` parsing diverge. FIX: a dense
   monotonic global counter in the atom-table index layout + `dreamvm-term::AtomIndex`
   pack/decode + the `bif-erlang/process.rs::ref_node_slot` plumbing.
-- **interp HO-BIF trap-resume + `maps:iterator/2` fun Order.** A `.beam` fun
-  passed to a native HO BIF (lists:sort/2, filtermap/2) parking on `receive`
-  trips the `apply_fun` fault instead of trap-resuming; and `maps:iterator/2`
-  with a fun Order is unreachable because CallExt resolves `BifTable` before
-  `HoBifTable`. DECISION: the iterator/2-fun-Order dispatch fix is bounded
-  (route a `Fun` Order arg to the HO table) -- do it; the receive-in-HO-callback
-  trap-resume is substrate (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs
-  ~4604-4660), defer. (Related: the `apply_fun` substrate smell already noted
-  in cross-cutting observations.)
+- **interp HO-BIF trap-resume** (was bundled with `maps:iterator/2` fun Order,
+  now landed -- see below). A `.beam` fun passed to a native HO BIF
+  (lists:sort/2, filtermap/2) parking on `receive` trips the `apply_fun` fault
+  instead of trap-resuming. This is the substrate half
+  (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs ~4604-4660) -- still
+  deferred. (Related: the `apply_fun` substrate smell already noted in
+  cross-cutting observations.)
+  DONE: `maps:iterator/2` with a fun Order was unreachable because CallExt
+  resolved `BifTable` before `HoBifTable`. Fixed by guarding the regular
+  `Some(bif_ref)` arm with `is_maps_iterator_fun_order` so a `Repr::Fun` Order
+  falls through to the maps HO fallback (Fallback 2b). Atom-Order forms keep the
+  fast path; a non-fun-non-atom Order still raises OTP-correct `badarg`. Covered
+  by the `maps_iterator_fun` oracle fixture (descending/ascending walk + badarg,
+  `scheduled = true`). Iterator construction uses sync `apply_fun`, so it does
+  NOT need the trap-resume substrate above.
 - **`controlling_process/2` mailbox flush + non-erlang `PROCESS_BIF_REGISTRY`
   wiring.** Owner-gate done in inet+ssl; the FLUSH (re-deliver queued
   `{tcp,..}`/`{ssl,..}` from old owner to new) needs cross-process mailbox

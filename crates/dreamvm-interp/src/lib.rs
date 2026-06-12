@@ -6145,6 +6145,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// `true` when a CallExt targets `maps:iterator/2` with a *fun* `Order`
+    /// argument -- the higher-order form that must run on the maps HO table.
+    ///
+    /// `maps:iterator/2` is registered in two places: the regular `bif_table`
+    /// (the atom-Order forms `undefined`/`ordered`/`reversed`, which need no
+    /// process context) and the maps HO table (the fun-comparator form, which
+    /// sorts the keys by calling the comparator via `apply_fun`). The regular
+    /// `bif_table` lookup wins by position, so without this guard a fun-Order
+    /// call would hit the non-HO BIF (which has no process context to evaluate
+    /// the comparator and raises `badarg`). This predicate lets the CallExt /
+    /// CallExtOnly `Some(bif_ref)` arms fall through to the maps HO fallback
+    /// (Fallback 2b) when the second argument is a fun -- mirroring OTP's
+    /// `iterator(M, CmpFun) when is_map(M), is_function(CmpFun, 2)` clause
+    /// (`lib/stdlib/src/maps.erl`).
+    ///
+    /// The arity-2 / non-fun cases (atom Order, or a non-fun non-atom that must
+    /// raise `badarg`) stay on the regular BIF fast path; only a `Repr::Fun`
+    /// second argument is routed away.
+    fn is_maps_iterator_fun_order(&self, module: &str, func: &str, arity: u32) -> bool {
+        module == "maps"
+            && func == "iterator"
+            && arity == 2
+            && matches!(self.process.x_regs[1].0, Repr::Fun(_))
+    }
+
     /// Signal the D1b auto-load hook for a cross-module miss.
     fn signal_autoload(
         &mut self,
@@ -8996,7 +9021,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
-                Some(bif_ref) => {
+                // maps:iterator/2 with a fun Order is the higher-order form:
+                // skip the regular BIF (which only handles atom Order) and let
+                // the chain fall through to the maps HO fallback (Fallback 2b).
+                Some(bif_ref)
+                    if !self.is_maps_iterator_fun_order(module_name, func_name, dest.arity) =>
+                {
                     trace_dispatch(
                         "CallExt",
                         module_name,
@@ -9095,7 +9125,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                 }
-                None => {
+                // `None` (not a static BIF) OR the guarded-out
+                // maps:iterator/2-with-fun-Order case from the arm above, which
+                // is routed here to reach the maps HO fallback (Fallback 2b).
+                _ => {
                     // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
                     if let Some(ctx) = self.proc_ctx.as_mut() {
                         if let Some(idx) =
@@ -9811,7 +9844,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
-                Some(bif_ref) => {
+                // maps:iterator/2 with a fun Order is the higher-order form:
+                // skip the regular BIF (which only handles atom Order) and let
+                // the chain fall through to the maps HO fallback (Fallback 2b).
+                Some(bif_ref)
+                    if !self.is_maps_iterator_fun_order(module_name, func_name, dest.arity) =>
+                {
                     trace_dispatch(
                         "CallExtOnly",
                         module_name,
@@ -9951,7 +9989,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                 }
-                None => {
+                // `None` (not a static BIF) OR the guarded-out
+                // maps:iterator/2-with-fun-Order case from the arm above, which
+                // is routed here to reach the maps HO fallback (Fallback 2b).
+                _ => {
                     // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
                     if let Some(ctx) = self.proc_ctx.as_mut() {
                         if let Some(idx) =
