@@ -870,6 +870,349 @@ fn oracle_select_body_value_bifs_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
+// Remaining guard_tab[] BIFs (the v0.6 guard-set completion chunk):
+// is_integer/3 (range), is_bitstring/1, map_get/2, node/0, node/1, min/2,
+// max/2, binary_part/2,3, and the self/0 special form.
+//
+// OTP sources: guard_tab[] (erl_db_util.c lines 572-757); is_integer_3
+// (erl_bif_guard.c:337); min_2/max_2 (erl_bif_guard.c:475/481, CMP_GT/CMP_LT
+// = arithmetic erts_cmp); node_0/node_1 (dist.c:6229/6218); map_get_2
+// (erl_map.c:266); binary_part_2/3 (erl_bif_guard.c:455/460, erts_binary_part
+// at erl_bif_binary.c:1954); self/0 dmc_self special form (matchSelf pushes
+// self->common.id, erl_db_util.c:2747 -- the calling process in ets:select).
+// Every expected value below was probed live on OTP 29.0.1 via
+// ets:match_spec_run; the select path threads the caller pid as the match
+// env, so self/0 and node/0 resolve to the owner here.
+// ---------------------------------------------------------------------------
+
+fn binary_term(bytes: &[u8]) -> Term {
+    Term(Repr::Binary(bytes.to_vec()))
+}
+
+#[test]
+fn oracle_select_is_integer3_range_form() {
+    // OTP 29.0.1:
+    //   ets:select(T, [{{'$1'},[{is_integer,'$1',1,10}],['$1']}]) keeps 5,
+    //   drops 0, 11, 5.0 (float X -> false), and a non-integer bound
+    //   (is_integer,'$1',a,10) drops every row (badarg -> guard-fail).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    for v in [int(0), int(5), int(11), Term(Repr::Float(5.0))] {
+        reg.insert(&tid, &owner, tuple(vec![v])).unwrap();
+    }
+
+    let select_range = |lo: Term, hi: Term| {
+        let guard = tuple(vec![atom_term("is_integer"), atom_term("$1"), lo, hi]);
+        let clause = tuple(vec![
+            tuple(vec![atom_term("$1")]),
+            list(vec![guard]),
+            list(vec![atom_term("$1")]),
+        ]);
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap())
+    };
+
+    // 1..10 keeps only the integer 5.
+    assert_eq!(select_range(int(1), int(10)), vec![int(5)]);
+    // Inclusive bounds.
+    assert_eq!(select_range(int(5), int(5)), vec![int(5)]);
+    // Non-integer bound -> badarg -> every row guard-fails.
+    assert!(select_range(atom_term("a"), int(10)).is_empty());
+}
+
+#[test]
+fn oracle_select_is_bitstring_guard() {
+    // OTP 29.0.1 (ordered_set, so the kept rows come out in BEAM term order):
+    //   ets:select(T, [{{'$1'},[{is_bitstring,'$1'}],['$1']}]) = [<<>>, <<1,2>>]
+    // -- keeps both binaries (incl <<>>), drops the atom and the list. An
+    // ordered_set is used (not a set) so the multi-row result order is
+    // deterministic; under term order <<>> sorts before <<1,2>>. (DREAM's
+    // byte-granular Repr::Binary agrees with is_binary on every term DREAM can
+    // build; the sub-byte-bitstring split is deferred.)
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    for v in [
+        binary_term(&[1, 2]),
+        binary_term(&[]),
+        atom_term("a"),
+        list(vec![int(1)]),
+    ] {
+        reg.insert(&tid, &owner, tuple(vec![v])).unwrap();
+    }
+    let guard = tuple(vec![atom_term("is_bitstring"), atom_term("$1")]);
+    let clause = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![guard]),
+        list(vec![atom_term("$1")]),
+    ]);
+    let kept = term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap());
+    assert_eq!(kept, vec![binary_term(&[]), binary_term(&[1, 2])]);
+}
+
+#[test]
+fn oracle_select_map_get_present_and_guard_fail() {
+    // OTP 29.0.1:
+    //   body [{map_get,k,'$1'}] over {#{k=>42}} -> [42];
+    //   guard [{'==',{map_get,nope,'$1'},42}] over the same row -> [] (badkey
+    //     -> guard-fail);
+    //   guard [{'==',{map_get,k,'$1'},42}] -> [ok] (present).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let m = Term::map_from_pairs(vec![(atom_term("k"), int(42))]);
+    reg.insert(&tid, &owner, tuple(vec![m])).unwrap();
+
+    // body map_get present -> [42].
+    let body = tuple(vec![atom_term("map_get"), atom_term("k"), atom_term("$1")]);
+    let body_clause = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![]),
+        list(vec![body]),
+    ]);
+    assert_eq!(
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![body_clause])).unwrap()),
+        vec![int(42)]
+    );
+
+    // guard with present key -> [ok]; missing key -> [].
+    let guarded = |key: &str| {
+        let guard = tuple(vec![
+            atom_term("=="),
+            tuple(vec![atom_term("map_get"), atom_term(key), atom_term("$1")]),
+            int(42),
+        ]);
+        let clause = tuple(vec![
+            tuple(vec![atom_term("$1")]),
+            list(vec![guard]),
+            list(vec![atom_term("ok")]),
+        ]);
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap())
+    };
+    assert_eq!(guarded("k"), vec![atom_term("ok")]);
+    assert!(guarded("nope").is_empty());
+}
+
+#[test]
+fn oracle_select_node_self_and_node_of_pid() {
+    // OTP 29.0.1: body [{node}] returns the local node; [{node,'$1'}] over a
+    // pid returns that pid's node; in DREAM the select caller is the owner, so
+    // node/0 resolves to nonode@nohost (the owner pid's node).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    // Store a pid so node/1 has a node container to read.
+    let stored_pid = Term(Repr::Pid(dreamvm_term::Pid::new(make_pid(7))));
+    reg.insert(&tid, &owner, tuple(vec![stored_pid.clone()]))
+        .unwrap();
+
+    // node/0 -> the local node (owner's node = nonode@nohost).
+    let node0 = tuple(vec![atom_term("node")]);
+    let clause0 = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![]),
+        list(vec![node0]),
+    ]);
+    assert_eq!(
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause0])).unwrap()),
+        vec![atom_term("nonode@nohost")]
+    );
+
+    // node/1 -> the stored pid's node.
+    let node1 = tuple(vec![atom_term("node"), atom_term("$1")]);
+    let clause1 = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![]),
+        list(vec![node1]),
+    ]);
+    assert_eq!(
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause1])).unwrap()),
+        vec![atom_term("nonode@nohost")]
+    );
+}
+
+#[test]
+fn oracle_select_self_returns_caller_pid() {
+    // OTP 29.0.1: body [{self}] returns the calling process's pid; a guard
+    // [{'==','$1',{self}}] filters to the row equal to the caller. In DREAM's
+    // select the caller is the owner, so {self} == owner's pid term.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(3);
+    let owner_pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(owner.clone())));
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    // Two rows: one holding the owner's pid, one holding a different pid.
+    reg.insert(&tid, &owner, tuple(vec![owner_pid_term.clone()]))
+        .unwrap();
+    let other_pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(make_pid(99))));
+    reg.insert(&tid, &owner, tuple(vec![other_pid_term]))
+        .unwrap();
+
+    // body {self} -> the owner pid, once per row.
+    let body = tuple(vec![atom_term("self")]);
+    let body_clause = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![]),
+        list(vec![body]),
+    ]);
+    let selves = term_to_list_vec(&reg.select(&tid, &owner, &list(vec![body_clause])).unwrap());
+    assert_eq!(selves, vec![owner_pid_term.clone(), owner_pid_term.clone()]);
+
+    // guard {'==', '$1', {self}} -> only the row holding the owner's pid.
+    let guard = tuple(vec![
+        atom_term("=="),
+        atom_term("$1"),
+        tuple(vec![atom_term("self")]),
+    ]);
+    let guard_clause = tuple(vec![
+        tuple(vec![atom_term("$1")]),
+        list(vec![guard]),
+        list(vec![atom_term("$1")]),
+    ]);
+    assert_eq!(
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![guard_clause])).unwrap()),
+        vec![owner_pid_term]
+    );
+}
+
+#[test]
+fn oracle_select_min_max_arithmetic_order() {
+    // OTP 29.0.1: min/max use CMP_GT/CMP_LT (arithmetic erts_cmp), so on a
+    // mixed int/float TIE the FIRST argument wins:
+    //   min(3,5)=3, max(3,5)=5, min(a,1)=1, max(a,1)=a,
+    //   min(1,1.0)=1, min(1.0,1)=1.0, max(1,1.0)=1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    // single ordered_set-free set row; we vary the spec, not the data.
+    reg.insert(&tid, &owner, tuple(vec![atom_term("x")]))
+        .unwrap();
+
+    let apply2 = |op: &str, a: Term, b: Term| {
+        // Operands are runtime values wrapped in `{const, V}` so an atom like
+        // `a` is treated as a literal, not a call/variable.
+        let body = tuple(vec![atom_term(op), lit(a), lit(b)]);
+        let clause = tuple(vec![
+            tuple(vec![atom_term("$1")]),
+            list(vec![]),
+            list(vec![body]),
+        ]);
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap())
+    };
+
+    assert_eq!(apply2("min", int(3), int(5)), vec![int(3)]);
+    assert_eq!(apply2("max", int(3), int(5)), vec![int(5)]);
+    assert_eq!(apply2("min", atom_term("a"), int(1)), vec![int(1)]);
+    assert_eq!(apply2("max", atom_term("a"), int(1)), vec![atom_term("a")]);
+    // Tie: first arg wins.
+    assert_eq!(apply2("min", int(1), Term(Repr::Float(1.0))), vec![int(1)]);
+    assert_eq!(
+        apply2("min", Term(Repr::Float(1.0)), int(1)),
+        vec![Term(Repr::Float(1.0))]
+    );
+    assert_eq!(apply2("max", int(1), Term(Repr::Float(1.0))), vec![int(1)]);
+}
+
+/// Wrap a runtime value as a `{const, V}` so it is treated as a literal in
+/// expression position (an atom/tuple would otherwise be a call/constructor).
+fn lit(v: Term) -> Term {
+    tuple(vec![atom_term("const"), v])
+}
+
+#[test]
+fn oracle_select_binary_part_2_and_3() {
+    // OTP 29.0.1:
+    //   binary_part(<<1,2,3,4>>,1,2)=<<2,3>>;
+    //   binary_part(<<1,2,3,4>>,3,-2)=<<2,3>> (negative len counts backward);
+    //   binary_part(<<1,2,3,4>>,{1,2})=<<2,3>> (the /2 PosLen-tuple form);
+    //   an out-of-bounds range raises badarg -> guard-fail (empty result).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![binary_term(&[1, 2, 3, 4])]))
+        .unwrap();
+
+    let run_body = |body: Term| {
+        let clause = tuple(vec![
+            tuple(vec![atom_term("$1")]),
+            list(vec![]),
+            list(vec![body]),
+        ]);
+        term_to_list_vec(&reg.select(&tid, &owner, &list(vec![clause])).unwrap())
+    };
+
+    // /3 forward.
+    let bp3 = tuple(vec![
+        atom_term("binary_part"),
+        atom_term("$1"),
+        int(1),
+        int(2),
+    ]);
+    assert_eq!(run_body(bp3), vec![binary_term(&[2, 3])]);
+
+    // /3 backward (negative len).
+    let bp3_back = tuple(vec![
+        atom_term("binary_part"),
+        atom_term("$1"),
+        int(3),
+        int(-2),
+    ]);
+    assert_eq!(run_body(bp3_back), vec![binary_term(&[2, 3])]);
+
+    // /2 with the {{1,2}} PosLen constructor tuple.
+    let bp2 = tuple(vec![
+        atom_term("binary_part"),
+        atom_term("$1"),
+        tuple(vec![tuple(vec![int(1), int(2)])]),
+    ]);
+    assert_eq!(run_body(bp2), vec![binary_term(&[2, 3])]);
+
+    // OOB -> guard-fail (row excluded).
+    let bp3_oob = tuple(vec![
+        atom_term("binary_part"),
+        atom_term("$1"),
+        int(1),
+        int(99),
+    ]);
+    assert!(run_body(bp3_oob).is_empty());
+}
+
+// ---------------------------------------------------------------------------
 // Match-spec truth semantics: matchTrue exactness, strict and/or, expression
 // operands, andalso/orelse short-circuit + last-operand passthrough.
 //

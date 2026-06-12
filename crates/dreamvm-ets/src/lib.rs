@@ -56,7 +56,9 @@ pub use ets_bif_table::{
     ETS_BIF_REGISTRY, ETS_HO_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable, EtsHoBifEntry,
     EtsHoBifTable, FoldKind,
 };
-pub use match_spec::{MatchSpec, MatchSpecClause, compile_match_spec, term_to_list, vec_to_list};
+pub use match_spec::{
+    MatchEnv, MatchSpec, MatchSpecClause, compile_match_spec, term_to_list, vec_to_list,
+};
 pub use owner_exit::EtsOwnerExitHook;
 pub use registry::{EtsRegistry, EtsTableSnapshot, TableId, parse_table_options, resume_ets_fold};
 pub use table::{AccessMode, Table, TableOptions, TableType};

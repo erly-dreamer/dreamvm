@@ -44,8 +44,12 @@
 //!   -- BEAM total term order via `Term`'s `Ord` (number < atom < reference
 //!   < fun < port < pid < tuple < map < nil < list < binary; arithmetic order
 //!   within numbers). OTP: `erts/emulator/beam/utils.c` `compare_terms`.
-//! - `{'is_integer', Expr}`, `{'is_atom', Expr}`, `{'is_float', Expr}`,
-//!   `{'is_list', Expr}`, `{'is_tuple', Expr}`, `{'is_binary', Expr}`,
+//! - `{'is_integer', Expr}`, `{'is_integer', Expr, Lo, Hi}` (the RANGE form,
+//!   `is_integer_3`: a non-integer `Lo`/`Hi` is guard-fail, a non-integer
+//!   `Expr` is `false`, else inclusive `Lo =< Expr =< Hi`), `{'is_atom',
+//!   Expr}`, `{'is_float', Expr}`, `{'is_list', Expr}`, `{'is_tuple', Expr}`,
+//!   `{'is_binary', Expr}`, `{'is_bitstring', Expr}` (binary superset; agrees
+//!   with `is_binary` while `Repr::Binary` is byte-granular),
 //!   `{'is_pid', Expr}`, `{'is_number', Expr}`, `{'is_reference', Expr}`,
 //!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_function', Expr, N}`,
 //!   `{'is_map', Expr}`, `{'is_map_key', Key, MapExpr}`,
@@ -130,6 +134,23 @@
 //! - `{'element', N, Expr}` -- 1-based tuple element; `badarg` on
 //!   out-of-bounds or non-tuple. N must be a positive integer literal.
 //!   OTP: `element_2` / `dmc_fun` in `erl_db_util.c`.
+//! - `{'map_get', Key, MapExpr}` -- value under `Key`; guard-fail on non-map
+//!   (`badmap`) or absent key (`badkey`). OTP: `map_get_2`.
+//! - `{'node'}` -- the local node's sysname; derived from the running
+//!   process via the match env, so guard-fail under a detached run. OTP:
+//!   `node_0`.
+//! - `{'node', Expr}` -- the node atom of the pid/port/ref produced by `Expr`;
+//!   guard-fail on a non-node-container (`badarg`). OTP: `node_1`.
+//! - `{'self'}` -- the pid of the process running the match (the caller of
+//!   `ets:select`); guard-fail under a detached run. OTP: `dmc_self` special
+//!   form / `matchSelf`.
+//! - `{'min', A, B}` / `{'max', A, B}` -- arithmetic-`CMP` min/max: on a mixed
+//!   int/float numeric tie the FIRST argument wins (OTP `min_2`/`max_2` use
+//!   `CMP_GT`/`CMP_LT` = arithmetic `erts_cmp`). OTP: `min_2` / `max_2`.
+//! - `{'binary_part', Bin, {Pos, Len}}` / `{'binary_part', Bin, Pos, Len}` --
+//!   sub-binary at `[Pos, Pos+Len)`; a negative `Len` counts backward;
+//!   guard-fail on non-binary, bad `Pos`/`Len`, or out-of-bounds. OTP:
+//!   `binary_part_2` / `binary_part_3` (`erts_binary_part`).
 //!
 //! ## Result/guard expressions
 //! - `'$_'` -- the entire matched object.
@@ -204,8 +225,32 @@ pub enum Guard {
     Ge(Expr, Expr),
     /// `{'is_integer', E}`.
     IsInteger(Expr),
+    /// `{'is_integer', E, Lo, Hi}` -- the RANGE form (`is_integer_3`).
+    ///
+    /// `guard_tab[]` carries a separate arity-3 entry pointing at
+    /// `is_integer_3` (`erl_db_util.c:592`). Semantics
+    /// (`erl_bif_guard.c:337`): if `Lo` or `Hi` is not an integer the BIF
+    /// raises `badarg` (guard-fail); if `E` is not an integer the result is
+    /// `false` (NOT guard-fail); otherwise the result is
+    /// `Lo =< E =< Hi` under BEAM term order via `CMP_LE`. Probed on OTP
+    /// 29.0.1: `{is_integer,'$1',1,10}` selects `5`, excludes `0`/`11`, and a
+    /// float `5.0` yields `false`; `{is_integer,'$1',a,10}` selects nothing
+    /// (badarg bound -> guard-fail). Bounds are inclusive; bignum bounds work.
+    IsIntegerRange(Expr, Expr, Expr),
     /// `{'is_atom', E}`.
     IsAtom(Expr),
+    /// `{'is_bitstring', E}` -- true for any bitstring (binary superset).
+    ///
+    /// OTP: `guard_tab[]` `am_is_bitstring` / `is_bitstring_1`
+    /// (`erl_db_util.c:649`). `is_bitstring/1` is true for non-byte-aligned
+    /// bitstrings as well as byte-aligned binaries; `is_binary/1` is the
+    /// byte-aligned subset. DREAM's `Repr::Binary` is byte-granular only, so
+    /// `is_bitstring` and `is_binary` agree on every term DREAM can build
+    /// today. When sub-byte bitstrings land, this arm must widen to include
+    /// them while `is_binary` stays byte-aligned (see dreamvm-ets.md deferred
+    /// note). Probed on OTP 29.0.1: `{is_bitstring,'$1'}` selects `<<1,2>>`
+    /// and `<<>>`, excludes atoms and lists.
+    IsBitstring(Expr),
     /// `{'is_float', E}`.
     IsFloat(Expr),
     /// `{'is_list', E}`.
@@ -438,6 +483,68 @@ pub enum Expr {
     /// `{'map_size', E}` -- key count of map. `None` on non-map.
     /// OTP: `erl_map.c::map_size_1`.
     MapSize(Box<Expr>),
+    /// `{'map_get', Key, MapExpr}` -- the value stored under `Key` in the map
+    /// produced by `MapExpr`. `None` (guard-fail) when `MapExpr` is not a map
+    /// (OTP `badmap`) or the key is absent (OTP `badkey`). Probed on OTP
+    /// 29.0.1: in a guard, a missing key or non-map excludes the row; in a
+    /// body OTP substitutes `'EXIT'` (the body do_catch model, a separate
+    /// chunk -- DREAM excludes the row in both positions for now, consistent
+    /// with the existing body-failure divergence).
+    /// OTP: `guard_tab[]` `am_map_get` / `map_get_2` (`erl_map.c::maps_get_2`).
+    MapGet(Box<Expr>, Box<Expr>),
+    /// `{'node'}` -- the local node's sysname (`node/0`).
+    ///
+    /// Derived from the running process's pid via [`MatchEnv`]: the caller is
+    /// a local process, so its pid's node atom IS the local node. `None`
+    /// (guard-fail) under a detached env (no process context). OTP:
+    /// `guard_tab[]` `am_node` / `node_0` (`dist.c:6229`,
+    /// `erts_this_dist_entry->sysname`).
+    NodeSelf,
+    /// `{'node', E}` -- the node atom of the pid/port/ref produced by `E`
+    /// (`node/1`). `None` (guard-fail) when `E` is not a node container
+    /// (OTP `badarg`). The node lives inside the term itself, so no env is
+    /// needed. OTP: `guard_tab[]` `am_node` / `node_1` (`dist.c:6218`,
+    /// `is_node_container` else badarg).
+    Node(Box<Expr>),
+    /// `{'self'}` -- the pid of the process running the match (`self/0`).
+    ///
+    /// A `dmc_self` special form, not a `guard_tab[]` BIF: `matchSelf` pushes
+    /// `self->common.id` (`erl_db_util.c:2747`). In an `ets:select` the
+    /// running process is the caller, threaded via [`MatchEnv`]. `None`
+    /// (guard-fail) under a detached env. Probed on OTP 29.0.1: body
+    /// `[{self}]` returns the calling pid; guard `[{'==','$1',{self}}]`
+    /// selects the row equal to the caller's pid.
+    SelfPid,
+    /// `{'min', A, B}` -- the lesser of `A` and `B` under BEAM term order.
+    ///
+    /// `min(A, B) = CMP_GT(A, B) ? B : A` (`erl_bif_guard.c:475`): returns `A`
+    /// on a tie (and when `A < B`). Total-order comparison spans all term
+    /// types. Probed on OTP 29.0.1: `min(3,5)=3`, `min(5,3)=3`, `min(a,1)=1`
+    /// (numbers sort before atoms), `min(1,1.0)=1` (first arg wins the tie).
+    /// OTP: `guard_tab[]` `am_min` / `min_2`.
+    Min(Box<Expr>, Box<Expr>),
+    /// `{'max', A, B}` -- the greater of `A` and `B` under BEAM term order.
+    ///
+    /// `max(A, B) = CMP_LT(A, B) ? B : A` (`erl_bif_guard.c:481`): returns `A`
+    /// on a tie, `B` when `A < B`. Probed on OTP 29.0.1: `max(3,5)=5`,
+    /// `max(a,1)=a`, `max(1,1.0)=1` (first arg wins the tie).
+    /// OTP: `guard_tab[]` `am_max` / `max_2`.
+    Max(Box<Expr>, Box<Expr>),
+    /// `{'binary_part', Bin, PosLen}` -- the sub-binary `{Pos, Len}` of `Bin`
+    /// (`binary_part/2`). `PosLen` must evaluate to a 2-tuple `{Pos, Len}`.
+    /// `None` (guard-fail) when `Bin` is not a binary, `PosLen` is not a
+    /// 2-tuple, or the range is out of bounds. OTP: `guard_tab[]`
+    /// `am_binary_part` / `binary_part_2` (`erl_bif_guard.c:460`).
+    BinaryPart2(Box<Expr>, Box<Expr>),
+    /// `{'binary_part', Bin, Pos, Len}` -- the sub-binary at byte offset `Pos`
+    /// of length `Len` (`binary_part/3`). A negative `Len` counts backward
+    /// from `Pos`. `None` (guard-fail) on non-binary `Bin`, non-integer
+    /// `Pos`/`Len`, or an out-of-bounds range. Probed on OTP 29.0.1:
+    /// `binary_part(<<1,2,3,4>>,1,2)=<<2,3>>`,
+    /// `binary_part(<<1,2,3,4>>,3,-2)=<<2,3>>`, OOB -> badarg (guard-fail).
+    /// OTP: `guard_tab[]` `am_binary_part` / `binary_part_3`
+    /// (`erl_bif_guard.c:455`, `erts_binary_part`).
+    BinaryPart3(Box<Expr>, Box<Expr>, Box<Expr>),
 
     /// A boolean guard form used in expression (body or operand) position,
     /// e.g. `[{is_record, '$1', foo, 3}]` as a select body returning
@@ -511,16 +618,88 @@ pub struct MatchSpec {
     pub clauses: Vec<MatchSpecClause>,
 }
 
-impl MatchSpec {
-    /// Run this match spec against a candidate object.
+/// Process context for evaluating a match spec.
+///
+/// A few `guard_tab[]` BIFs depend on *who* is running the match rather than
+/// the matched object alone:
+///
+/// - `self/0` (a `dmc_self` special form, not a `guard_tab[]` BIF) pushes the
+///   running process's pid: `matchSelf` emits `self->common.id`
+///   (`erl_db_util.c:2747`). In an `ets:select` the running process is the
+///   caller, so DREAM threads the caller's pid here.
+/// - `node/0` returns the local node's sysname (`node_0`, `dist.c:6229`). The
+///   caller is a local process, so its pid's node atom IS the local node
+///   (`nonode@nohost` when not distributed). We derive `node/0` from the same
+///   caller pid -- no separate node-table read, and correct under distribution.
+///
+/// `node/1` extracts the node atom from its OWN argument (a pid/port/ref term),
+/// so it needs no env. When the match runs with no process context
+/// ([`MatchEnv::detached`]), `self/0` and `node/0` guard-fail (an honest gap
+/// rather than a fabricated pid): probed paths that need them are select-family
+/// only, which always have a caller.
+#[derive(Debug, Clone, Default)]
+pub struct MatchEnv {
+    /// The pid of the process running the match, as a `Term`. `None` when the
+    /// match runs detached from any process (internal `match_delete` callers).
+    caller_pid: Option<Term>,
+}
+
+impl MatchEnv {
+    /// Context for a match run driven by a specific calling process.
     ///
-    /// Returns `Some(result_term)` if any clause matches; `None` if no clause
-    /// matches (the object is excluded from the `select` result).
+    /// `caller_pid` is the running process's pid term, used by `self/0` and as
+    /// the source of the local node atom for `node/0`.
+    pub fn for_caller(caller_pid: Term) -> Self {
+        Self {
+            caller_pid: Some(caller_pid),
+        }
+    }
+
+    /// Context for a match run with no associated process.
+    ///
+    /// `self/0` and `node/0` guard-fail under a detached env. Used by internal
+    /// callers (e.g. `match_delete`) that have no caller pid to attribute the
+    /// match to.
+    pub fn detached() -> Self {
+        Self::default()
+    }
+
+    /// The running process's pid term, if any (`self/0`).
+    fn self_pid(&self) -> Option<Term> {
+        self.caller_pid.clone()
+    }
+
+    /// The local node atom term, derived from the caller pid (`node/0`).
+    fn local_node(&self) -> Option<Term> {
+        match &self.caller_pid {
+            Some(Term(Repr::Pid(p))) => Some(Term::atom(p.inner().node().clone())),
+            _ => None,
+        }
+    }
+}
+
+impl MatchSpec {
+    /// Run this match spec against a candidate object with no process context.
+    ///
+    /// Equivalent to [`MatchSpec::run_with_env`] under [`MatchEnv::detached`]:
+    /// `self/0` and `node/0` guards fail. Used by the many call sites (and
+    /// tests) that do not need process-context guards.
     ///
     /// OTP source: `erl_db_util.c::db_prog_match` (line 1300+). The DREAM
-    /// interpreter mirrors the BEAM DMC opcode semantics for the v0.3 guard
-    /// subset.
+    /// interpreter mirrors the BEAM DMC opcode semantics for the supported
+    /// guard subset.
     pub fn run(&self, obj: &Term) -> Option<Term> {
+        self.run_with_env(obj, &MatchEnv::detached())
+    }
+
+    /// Run this match spec against a candidate object in a given process
+    /// context.
+    ///
+    /// The `env` supplies the running process's identity for the `self/0` and
+    /// `node/0` guards (see [`MatchEnv`]). Returns `Some(result_term)` if any
+    /// clause matches; `None` if no clause matches (the object is excluded
+    /// from the `select` result).
+    pub fn run_with_env(&self, obj: &Term, env: &MatchEnv) -> Option<Term> {
         for clause in &self.clauses {
             // Try to bind variables from the match head.
             let max_var = max_var_in_pattern(&clause.head);
@@ -539,14 +718,14 @@ impl MatchSpec {
                 // so `[{'+',1,1}]` (evaluating to 2) fails the clause, as
                 // does any guard-fail (None). Probed live on OTP 29.0.1.
                 let all_guards_pass = clause.guards.iter().all(|g| {
-                    matches!(eval_expr(g, obj, &bindings),
+                    matches!(eval_expr(g, obj, &bindings, env),
                              Some(v) if term_as_bool(&v) == Some(true))
                 });
                 if all_guards_pass {
                     // eval_expr returns Option<Term>; a None result body is
                     // treated as a guard-fail (the row is excluded). This
                     // mirrors OTP's matchCatch semantics for body expressions.
-                    if let Some(result) = eval_expr(&clause.result, obj, &bindings) {
+                    if let Some(result) = eval_expr(&clause.result, obj, &bindings, env) {
                         return Some(result);
                     }
                 }
@@ -710,13 +889,26 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 compile_expr(&elems[2])?,
             ))
         }
-        "is_integer" => {
-            check_arity(elems, 2, &op)?;
-            Ok(Guard::IsInteger(compile_expr(&elems[1])?))
-        }
+        // `is_integer` has TWO guard_tab[] entries: arity-1 (the type test)
+        // and arity-3 (the range form `is_integer_3`, erl_db_util.c:592).
+        "is_integer" => match elems.len() {
+            2 => Ok(Guard::IsInteger(compile_expr(&elems[1])?)),
+            4 => Ok(Guard::IsIntegerRange(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+                compile_expr(&elems[3])?,
+            )),
+            other => Err(format!(
+                "'is_integer' requires 2 or 4 elements but got {other}"
+            )),
+        },
         "is_atom" => {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsAtom(compile_expr(&elems[1])?))
+        }
+        "is_bitstring" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsBitstring(compile_expr(&elems[1])?))
         }
         "is_float" => {
             check_arity(elems, 2, &op)?;
@@ -863,10 +1055,10 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         other => Err(format!(
             "unsupported boolean guard form '{other}'; OTP erl_db_util.c \
              guard_tab[] lists the full legal set. Supported here: ==, /=, \
-             =:=, =/=, <, >, =<, >=, is_integer, is_atom, is_float, is_list, \
-             is_tuple, is_binary, is_pid, is_number, is_reference, is_port, \
-             is_function, is_record, is_map, is_map_key, is_boolean, \
-             not, and, or, xor."
+             =:=, =/=, <, >, =<, >=, is_integer, is_integer/3, is_atom, \
+             is_float, is_list, is_tuple, is_binary, is_bitstring, is_pid, \
+             is_number, is_reference, is_port, is_function, is_record, \
+             is_map, is_map_key, is_boolean, not, and, or, xor."
         )),
     }
 }
@@ -1059,6 +1251,39 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             let n = *n as usize;
             Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
         }
+        // --- value-producing guard_tab[] BIFs (this chunk) ---
+        // `{map_get, Key, Map}` -- erl_map.c::map_get_2. Key + Map are runtime
+        // expressions; eval guard-fails on non-map (badmap) or missing key
+        // (badkey).
+        ("map_get", 2) => Ok(Expr::MapGet(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        // `{node}` -- node/0 (local node sysname, from the running process).
+        ("node", 0) => Ok(Expr::NodeSelf),
+        // `{node, E}` -- node/1 (the node atom inside a pid/port/ref).
+        ("node", 1) => Ok(Expr::Node(Box::new(compile_expr(&args[0])?))),
+        // `{self}` -- the running process's pid (dmc_self special form).
+        ("self", 0) => Ok(Expr::SelfPid),
+        // `{min, A, B}` / `{max, A, B}` -- term-order min/max (erl_bif_guard.c).
+        ("min", 2) => Ok(Expr::Min(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("max", 2) => Ok(Expr::Max(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        // `{binary_part, Bin, PosLen}` / `{binary_part, Bin, Pos, Len}`.
+        ("binary_part", 2) => Ok(Expr::BinaryPart2(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("binary_part", 3) => Ok(Expr::BinaryPart3(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+            Box::new(compile_expr(&args[2])?),
+        )),
         // --- short-circuit special forms: andalso / orelse ---
         //
         // Expr variants (not BoolGuard) because the LAST operand's value
@@ -1094,9 +1319,9 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // single authority on per-op arity errors.
         (
             "==" | "/=" | "=:=" | "=/=" | "<" | ">" | "=<" | ">=" | "is_integer" | "is_atom"
-            | "is_float" | "is_list" | "is_tuple" | "is_binary" | "is_pid" | "is_number"
-            | "is_reference" | "is_port" | "is_function" | "is_record" | "is_map" | "is_map_key"
-            | "is_boolean" | "not" | "and" | "or" | "xor",
+            | "is_bitstring" | "is_float" | "is_list" | "is_tuple" | "is_binary" | "is_pid"
+            | "is_number" | "is_reference" | "is_port" | "is_function" | "is_record" | "is_map"
+            | "is_map_key" | "is_boolean" | "not" | "and" | "or" | "xor",
             _,
         ) => Ok(Expr::BoolGuard(Box::new(compile_guard(full_term)?))),
         _ => Err(format!(
@@ -1265,10 +1490,22 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         | Expr::BOr(a, b)
         | Expr::BXor(a, b)
         | Expr::BSl(a, b)
-        | Expr::BSr(a, b) => {
+        | Expr::BSr(a, b)
+        | Expr::MapGet(a, b)
+        | Expr::Min(a, b)
+        | Expr::Max(a, b)
+        | Expr::BinaryPart2(a, b) => {
             check_expr_vars(a, bound)?;
             check_expr_vars(b, bound)
         }
+        Expr::BinaryPart3(a, b, c) => {
+            check_expr_vars(a, bound)?;
+            check_expr_vars(b, bound)?;
+            check_expr_vars(c, bound)
+        }
+        // node/0 and self/0 take no operand; node/1 takes one.
+        Expr::NodeSelf | Expr::SelfPid => Ok(()),
+        Expr::Node(a) => check_expr_vars(a, bound),
         Expr::UnaryPlus(a)
         | Expr::UnaryMinus(a)
         | Expr::BNot(a)
@@ -1316,8 +1553,14 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
             check_expr_vars(tag, bound)?;
             check_expr_vars(size, bound)
         }
+        Guard::IsIntegerRange(e, lo, hi) => {
+            check_expr_vars(e, bound)?;
+            check_expr_vars(lo, bound)?;
+            check_expr_vars(hi, bound)
+        }
         Guard::IsInteger(e)
         | Guard::IsAtom(e)
+        | Guard::IsBitstring(e)
         | Guard::IsFloat(e)
         | Guard::IsList(e)
         | Guard::IsTuple(e)
@@ -1348,7 +1591,7 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
 // Guard evaluation
 // ---------------------------------------------------------------------------
 
-fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> {
+fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) -> Option<bool> {
     match g {
         // `==` / `/=` are ARITHMETIC (number-coercing): `1 == 1.0` is true.
         // Reuse `Term::cmp_equiv_eq`, the canonical OTP `==` helper in
@@ -1363,32 +1606,40 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         // fails the guard, it does not raise -- matchTrue after an expression
         // that errored becomes false (erl_db_util.c::db_prog_match error path).
         Guard::Eq(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             Some(av.cmp_equiv_eq(&bv))
         }
         Guard::Ne(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             Some(!av.cmp_equiv_eq(&bv))
         }
         // `=:=` / `=/=` are EXACT (no coercion): `1 =:= 1.0` is false. These
         // delegate to `Term`'s `PartialEq`, which implements `=:=` semantics.
         // OTP: match-spec `matchEqual` uses `eq` (exact), `utils.c`.
         Guard::ExactEq(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             Some(av == bv)
         }
         Guard::ExactNe(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             Some(av != bv)
         }
-        Guard::Lt(a, b) => Some(eval_expr(a, obj, bindings)? < eval_expr(b, obj, bindings)?),
-        Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings)? > eval_expr(b, obj, bindings)?),
-        Guard::Le(a, b) => Some(eval_expr(a, obj, bindings)? <= eval_expr(b, obj, bindings)?),
-        Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings)? >= eval_expr(b, obj, bindings)?),
+        Guard::Lt(a, b) => {
+            Some(eval_expr(a, obj, bindings, env)? < eval_expr(b, obj, bindings, env)?)
+        }
+        Guard::Gt(a, b) => {
+            Some(eval_expr(a, obj, bindings, env)? > eval_expr(b, obj, bindings, env)?)
+        }
+        Guard::Le(a, b) => {
+            Some(eval_expr(a, obj, bindings, env)? <= eval_expr(b, obj, bindings, env)?)
+        }
+        Guard::Ge(a, b) => {
+            Some(eval_expr(a, obj, bindings, env)? >= eval_expr(b, obj, bindings, env)?)
+        }
         // Type-test guards delegate to Term::is_* helpers -- the single source
         // of truth for type predicates, shared with the erlang:is_*/1 BIFs.
         // is_integer/is_number include Repr::BigInt (regression guard for #57):
@@ -1396,24 +1647,46 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         // live on OTP 29.0.1 (`is_integer(1 bsl 65)` is `true`).
         // A future Repr variant only needs handling in Term::is_*, not here
         // AND in type_tests.rs.
-        Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings)?.is_integer()),
-        Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings)?.is_atom()),
-        Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings)?.is_float()),
-        Guard::IsList(e) => Some(eval_expr(e, obj, bindings)?.is_list()),
-        Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings)?.is_tuple()),
-        Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings)?.is_binary()),
-        Guard::IsPid(e) => Some(eval_expr(e, obj, bindings)?.is_pid()),
-        Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings)?.is_number()),
+        Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings, env)?.is_integer()),
+        // `is_integer/3` RANGE form (is_integer_3, erl_bif_guard.c:337):
+        //   - Lo or Hi not an integer -> badarg (guard-fail / None)
+        //   - E not an integer -> false (NOT guard-fail)
+        //   - else Lo =< E =< Hi under BEAM term order (CMP_LE, inclusive)
+        // Bounds compare via Term's Ord (the same total order matchTrue uses).
+        Guard::IsIntegerRange(e, lo, hi) => {
+            let ev = eval_expr(e, obj, bindings, env)?;
+            let lov = eval_expr(lo, obj, bindings, env)?;
+            let hiv = eval_expr(hi, obj, bindings, env)?;
+            if !lov.is_integer() || !hiv.is_integer() {
+                return None; // badarg bound -> guard-fail
+            }
+            if !ev.is_integer() {
+                return Some(false); // non-integer X -> false (row kept evaluating)
+            }
+            Some(lov <= ev && ev <= hiv)
+        }
+        Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings, env)?.is_atom()),
+        // `is_bitstring/1`: superset of is_binary. DREAM's Repr::Binary is
+        // byte-granular only, so this agrees with is_binary on every term
+        // DREAM can build today (see the IsBitstring IR doc + dreamvm-ets.md
+        // deferred note for the sub-byte-bitstring widening point).
+        Guard::IsBitstring(e) => Some(eval_expr(e, obj, bindings, env)?.is_binary()),
+        Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings, env)?.is_float()),
+        Guard::IsList(e) => Some(eval_expr(e, obj, bindings, env)?.is_list()),
+        Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings, env)?.is_tuple()),
+        Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings, env)?.is_binary()),
+        Guard::IsPid(e) => Some(eval_expr(e, obj, bindings, env)?.is_pid()),
+        Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings, env)?.is_number()),
         // New type-test guards. OTP: guard_tab[] entries (erl_db_util.c:572).
-        Guard::IsReference(e) => Some(eval_expr(e, obj, bindings)?.is_reference()),
-        Guard::IsPort(e) => Some(eval_expr(e, obj, bindings)?.is_port()),
-        Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings)?.is_function()),
+        Guard::IsReference(e) => Some(eval_expr(e, obj, bindings, env)?.is_reference()),
+        Guard::IsPort(e) => Some(eval_expr(e, obj, bindings, env)?.is_port()),
+        Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings, env)?.is_function()),
         Guard::IsFunctionArity(e, expected_arity) => {
             // `{is_function, E, N}` -- true iff E is a fun with arity N.
             // OTP: `erl_bif_op.c::erl_is_function` (line 238).
             // A non-fun E returns `false` (not guard-fail): type mismatch is a
             // valid `false` answer here, not an exception.
-            let v = eval_expr(e, obj, bindings)?;
+            let v = eval_expr(e, obj, bindings, env)?;
             Some(match &v.0 {
                 Repr::Fun(closure) => closure.arity == *expected_arity,
                 _ => false,
@@ -1428,22 +1701,22 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
             // guard-fail per matchCatch semantics, not an error from select.
             // Verified live against OTP 29.0.1:
             //   {is_record,'$1',42,3} -> [] ; {is_record,'$1',foo,3.0} -> [].
-            let term = eval_expr(e, obj, bindings)?;
-            let tag = eval_expr(tag_expr, obj, bindings)?;
-            let size = eval_expr(size_expr, obj, bindings)?;
+            let term = eval_expr(e, obj, bindings, env)?;
+            let tag = eval_expr(tag_expr, obj, bindings, env)?;
+            let size = eval_expr(size_expr, obj, bindings, env)?;
             match dreamvm_bif_erlang::bif_is_record_3(term, tag, size) {
                 Ok(v) => Some(matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "true")),
                 Err(_) => None, // badarg -> guard-fail
             }
         }
-        Guard::IsMap(e) => Some(eval_expr(e, obj, bindings)?.is_map()),
+        Guard::IsMap(e) => Some(eval_expr(e, obj, bindings, env)?.is_map()),
         Guard::IsMapKey(key_expr, map_expr) => {
             // `{is_map_key, Key, MapExpr}` -- true iff MapExpr is a map
             // containing Key. Guard-fails if MapExpr is not a map (OTP raises
             // badmap; match-spec semantics treat it as guard-fail).
             // OTP: `erl_map.c::maps_is_key_2`.
-            let key = eval_expr(key_expr, obj, bindings)?;
-            let map = eval_expr(map_expr, obj, bindings)?;
+            let key = eval_expr(key_expr, obj, bindings, env)?;
+            let map = eval_expr(map_expr, obj, bindings, env)?;
             match &map.0 {
                 Repr::Map(sm) => Some(sm.iter().any(|(k, _)| k == &key)),
                 Repr::HamtMap(hamt) => Some(hamt.contains_key(&key)),
@@ -1453,13 +1726,13 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::IsBoolean(e) => {
             // is_boolean: true iff the term is atom 'true' or atom 'false'.
             // OTP: guard_tab[] am_is_boolean / is_boolean_1.
-            let v = eval_expr(e, obj, bindings)?;
+            let v = eval_expr(e, obj, bindings, env)?;
             Some(is_boolean_term(&v))
         }
         // `not`: the strict-boolean BIF not_1 (guard_tab[], erl_db_util.c
         // line 946) -- a non-boolean operand is badarg -> guard-fail.
         Guard::Not(e) => {
-            let v = eval_expr(e, obj, bindings)?;
+            let v = eval_expr(e, obj, bindings, env)?;
             term_as_bool(&v).map(|b| !b)
         }
         // `and`/`or`: NO short-circuit. OTP evaluates every operand's code
@@ -1475,7 +1748,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::And(operands) => {
             let mut acc = true;
             for e in operands {
-                let v = eval_expr(e, obj, bindings)?;
+                let v = eval_expr(e, obj, bindings, env)?;
                 acc &= term_as_bool(&v)?;
             }
             Some(acc)
@@ -1483,7 +1756,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::Or(operands) => {
             let mut acc = false;
             for e in operands {
-                let v = eval_expr(e, obj, bindings)?;
+                let v = eval_expr(e, obj, bindings, env)?;
                 acc |= term_as_bool(&v)?;
             }
             Some(acc)
@@ -1491,8 +1764,8 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         // xor: OTP guard_tab[] am_xor / xor_2. Both operands evaluated;
         // non-boolean is badarg -> guard-fail.
         Guard::Xor(a, b) => {
-            let av = term_as_bool(&eval_expr(a, obj, bindings)?)?;
-            let bv = term_as_bool(&eval_expr(b, obj, bindings)?)?;
+            let av = term_as_bool(&eval_expr(a, obj, bindings, env)?)?;
+            let bv = term_as_bool(&eval_expr(b, obj, bindings, env)?)?;
             Some(av ^ bv)
         }
     }
@@ -1515,7 +1788,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
 /// runs inside a `matchCatch`/matchRaise frame; any exception raised by a guard
 /// BIF causes the guard to fail (not the whole select call). DREAM mirrors
 /// this by returning `None` instead of panicking.
-fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
+fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) -> Option<Term> {
     match e {
         Expr::MatchedObject => Some(obj.clone()),
         Expr::AllVars => {
@@ -1542,7 +1815,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         Expr::Tuple(exprs) => {
             let elems: Vec<Term> = exprs
                 .iter()
-                .map(|ex| eval_expr(ex, obj, bindings))
+                .map(|ex| eval_expr(ex, obj, bindings, env))
                 .collect::<Option<Vec<_>>>()?;
             Some(Term(Repr::Tuple(elems)))
         }
@@ -1552,15 +1825,15 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         // side propagates. Improper tails fall out naturally: the tail
         // expression evaluates to whatever non-list value it produces.
         Expr::List(head, tail) => {
-            let h = eval_expr(head, obj, bindings)?;
-            let t = eval_expr(tail, obj, bindings)?;
+            let h = eval_expr(head, obj, bindings, env)?;
+            let t = eval_expr(tail, obj, bindings, env)?;
             Some(Term(Repr::Cons(Box::new((h, t)))))
         }
         // `{element, N, E}` -- 1-based tuple element.
         // `None` when E is not a tuple or N is out of range.
         // OTP: `element_2` raises badarg; match-spec guard catches it.
         Expr::Element(n, inner) => {
-            let v = eval_expr(inner, obj, bindings)?;
+            let v = eval_expr(inner, obj, bindings, env)?;
             if let Repr::Tuple(elems) = &v.0 {
                 elems.get(n.wrapping_sub(1)).cloned()
             } else {
@@ -1570,119 +1843,119 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
 
         // --- Arithmetic ---
         Expr::Add(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_add(av, bv)
         }
         Expr::Sub(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_sub(av, bv)
         }
         Expr::Mul(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_mul(av, bv)
         }
         Expr::FDiv(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_fdiv(av, bv)
         }
         Expr::IDiv(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_idiv(av, bv)
         }
         Expr::Rem(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             arith_rem(av, bv)
         }
         Expr::UnaryPlus(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => Some(av),
                 _ => None,
             }
         }
         Expr::UnaryMinus(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             arith_neg(av)
         }
 
         // --- Bitwise ---
         Expr::BAnd(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             bitwise_band(av, bv)
         }
         Expr::BOr(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             bitwise_bor(av, bv)
         }
         Expr::BXor(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             bitwise_bxor(av, bv)
         }
         Expr::BNot(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bitwise_bnot(av)
         }
         Expr::BSl(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             bitwise_shift(av, bv, false)
         }
         Expr::BSr(a, b) => {
-            let av = eval_expr(a, obj, bindings)?;
-            let bv = eval_expr(b, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
             bitwise_shift(av, bv, true)
         }
 
         // --- BIF guard calls ---
         Expr::Abs(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_abs(av)
         }
         Expr::Float(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_float(av)
         }
         Expr::Round(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_round(av)
         }
         Expr::Trunc(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_trunc(av)
         }
         Expr::Ceil(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_ceil(av)
         }
         Expr::Floor(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             bif_floor(av)
         }
         Expr::Hd(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Cons(cell) => Some(cell.0.clone()),
                 _ => None,
             }
         }
         Expr::Tl(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Cons(cell) => Some(cell.1.clone()),
                 _ => None,
             }
         }
         Expr::Length(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             let mut count: i64 = 0;
             let mut cur = av;
             loop {
@@ -1699,7 +1972,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         Expr::Size(a) => {
             // Legacy `size/1`: tuple_size for tuples, byte_size for binaries.
             // OTP: erl_bif_guard.c::size_1.
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
                 Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
@@ -1707,33 +1980,121 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
             }
         }
         Expr::TupleSize(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
                 _ => None,
             }
         }
         Expr::ByteSize(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
                 _ => None,
             }
         }
         Expr::BitSize(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64 * 8))),
                 _ => None,
             }
         }
         Expr::MapSize(a) => {
-            let av = eval_expr(a, obj, bindings)?;
+            let av = eval_expr(a, obj, bindings, env)?;
             match &av.0 {
                 Repr::Map(m) => Some(Term(Repr::Int(m.len() as i64))),
                 Repr::HamtMap(h) => Some(Term(Repr::Int(h.len() as i64))),
                 _ => None,
             }
+        }
+
+        // `{map_get, Key, Map}` -- the value under Key. None (guard-fail) on
+        // non-map (badmap) or absent key (badkey). Mirrors the IsMapKey arm's
+        // SortedMap-iter / HamtMap-probe split. OTP: erl_map.c::maps_get_2.
+        Expr::MapGet(key, map) => {
+            let key = eval_expr(key, obj, bindings, env)?;
+            let map = eval_expr(map, obj, bindings, env)?;
+            match &map.0 {
+                Repr::Map(sm) => sm.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()),
+                Repr::HamtMap(hamt) => hamt.get(&key).cloned(),
+                _ => None, // not a map -> guard-fail (badmap in OTP)
+            }
+        }
+        // `{node}` -- node/0: the local node atom, derived from the running
+        // process via the env. None (guard-fail) when detached (no process
+        // context). OTP: node_0 (dist.c:6229).
+        Expr::NodeSelf => env.local_node(),
+        // `{node, E}` -- node/1: the node atom inside a pid/port/ref. None
+        // (guard-fail) when E is not a node container. The node lives in the
+        // term, so no env is needed. OTP: node_1 (dist.c:6218).
+        Expr::Node(e) => {
+            let v = eval_expr(e, obj, bindings, env)?;
+            match &v.0 {
+                Repr::Pid(p) => Some(Term::atom(p.inner().node().clone())),
+                Repr::Port(p) => Some(Term::atom(p.inner().node().clone())),
+                Repr::Ref(r) => Some(Term::atom(r.inner().node().clone())),
+                _ => None, // not a node container -> guard-fail (badarg in OTP)
+            }
+        }
+        // `{self}` -- self/0: the running process's pid. None (guard-fail)
+        // when detached. OTP: dmc_self / matchSelf (erl_db_util.c:2747).
+        Expr::SelfPid => env.self_pid(),
+        // `{min, A, B}` -- `CMP_GT(A,B) ? B : A` (returns A on tie / A < B).
+        // `{max, A, B}` -- `CMP_LT(A,B) ? B : A` (returns A on tie, B on A < B).
+        //
+        // OTP: min_2/max_2 (erl_bif_guard.c:475/481) use `CMP_GT`/`CMP_LT`
+        // (erl_utils.h:125-130), which wrap `erts_cmp(A,B,0,0)` -- the
+        // ARITHMETIC comparison where `1` and `1.0` are EQUAL (probed: OTP
+        // `min(1,1.0)` is `1`, the first arg). DREAM's `Term: Ord` is the BEAM
+        // total order, which differs from the arithmetic order ONLY on a
+        // mixed int/float numeric tie (it breaks `1` < `1.0`). So: when the
+        // two are arithmetically equal (`cmp_equiv_eq`), `CMP_GT`/`CMP_LT` are
+        // false and the FIRST arg wins; otherwise the total order agrees with
+        // the arithmetic order and `Ord` is exact.
+        //
+        // (The plain `<`/`>`/`=<`/`>=` match-spec guards have the same
+        // arithmetic-vs-total-order divergence on mixed numbers -- a separate
+        // pre-existing bug, recorded in plan.md / dreamvm-ets.md, not fixed
+        // here.)
+        Expr::Min(a, b) => {
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(if !av.cmp_equiv_eq(&bv) && av > bv {
+                bv
+            } else {
+                av
+            })
+        }
+        Expr::Max(a, b) => {
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(if !av.cmp_equiv_eq(&bv) && av < bv {
+                bv
+            } else {
+                av
+            })
+        }
+        // `{binary_part, Bin, {Pos, Len}}` -- binary_part/2. PosLen must be a
+        // 2-tuple. OTP: binary_part_2 (erl_bif_guard.c:460).
+        Expr::BinaryPart2(bin, poslen) => {
+            let binv = eval_expr(bin, obj, bindings, env)?;
+            let plv = eval_expr(poslen, obj, bindings, env)?;
+            let Repr::Tuple(elems) = &plv.0 else {
+                return None; // not a tuple -> badarg
+            };
+            if elems.len() != 2 {
+                return None; // wrong arity -> badarg
+            }
+            binary_part(&binv, &elems[0], &elems[1])
+        }
+        // `{binary_part, Bin, Pos, Len}` -- binary_part/3. OTP: binary_part_3
+        // (erl_bif_guard.c:455, erts_binary_part); negative Len counts back.
+        Expr::BinaryPart3(bin, pos, len) => {
+            let binv = eval_expr(bin, obj, bindings, env)?;
+            let posv = eval_expr(pos, obj, bindings, env)?;
+            let lenv = eval_expr(len, obj, bindings, env)?;
+            binary_part(&binv, &posv, &lenv)
         }
 
         // Boolean guard form in expression position: reuse the guard
@@ -1742,7 +2103,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         // legality, erl_db_util.c guard_tab[] (line 572) + dmc_fun context
         // check (lines 5544-5552).
         Expr::BoolGuard(g) => {
-            let b = eval_guard(g, obj, bindings)?;
+            let b = eval_guard(g, obj, bindings, env)?;
             Some(crate::table::atom_term(if b { "true" } else { "false" }))
         }
 
@@ -1762,22 +2123,22 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
         Expr::AndAlso(operands) => {
             let (last, init) = operands.split_last()?;
             for e in init {
-                let v = eval_expr(e, obj, bindings)?;
+                let v = eval_expr(e, obj, bindings, env)?;
                 if !term_as_bool(&v)? {
                     return Some(crate::table::atom_term("false"));
                 }
             }
-            eval_expr(last, obj, bindings)
+            eval_expr(last, obj, bindings, env)
         }
         Expr::OrElse(operands) => {
             let (last, init) = operands.split_last()?;
             for e in init {
-                let v = eval_expr(e, obj, bindings)?;
+                let v = eval_expr(e, obj, bindings, env)?;
                 if term_as_bool(&v)? {
                     return Some(crate::table::atom_term("true"));
                 }
             }
-            eval_expr(last, obj, bindings)
+            eval_expr(last, obj, bindings, env)
         }
     }
 }
@@ -2116,6 +2477,66 @@ fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
 // ---------------------------------------------------------------------------
 
 /// `abs/1` -- OTP `erl_bif_misc.c::abs_1`.
+/// `binary_part/2,3` -- OTP `erl_bif_binary.c::erts_binary_part` (line 1954).
+///
+/// `bin` must be a binary; `pos` a non-negative integer (`term_to_Uint`);
+/// `len` a signed integer (`term_to_Sint`). A negative `len` counts backward:
+/// `len = -len`, badarg if `len > pos`, else `pos -= len`. The window
+/// `[pos, pos+len)` must fit within the binary. Any violation is `badarg`,
+/// which in match-spec context is guard-fail (`None`).
+///
+/// DREAM binaries are `Vec<u8>` (byte-granular), so the bit arithmetic in OTP
+/// collapses to byte indexing. A `pos`/`len` that exceeds `usize` (only via a
+/// bignum) cannot index a real binary -> out of bounds -> `None`.
+fn binary_part(bin: &Term, pos: &Term, len: &Term) -> Option<Term> {
+    let Repr::Binary(bytes) = &bin.0 else {
+        return None; // not a binary -> badarg
+    };
+    // pos: term_to_Uint -- non-negative integer only (negative -> badarg).
+    let pos = term_to_usize_nonneg(pos)?;
+    // len: term_to_Sint -- any signed integer.
+    let len = term_to_isize(len)?;
+
+    let (start, length) = if len < 0 {
+        let mag = len.unsigned_abs();
+        // badarg if the backward window underflows the start.
+        if mag > pos {
+            return None;
+        }
+        (pos - mag, mag)
+    } else {
+        (pos, len as usize)
+    };
+
+    // Window must fit: start + length <= byte_size. `checked_add` guards the
+    // (start + length) overflow OTP checks explicitly.
+    let end = start.checked_add(length)?;
+    if end > bytes.len() {
+        return None; // out of bounds -> badarg
+    }
+    Some(Term(Repr::Binary(bytes[start..end].to_vec())))
+}
+
+/// Extract a non-negative `usize` from an integer term (OTP `term_to_Uint`):
+/// `None` for non-integers, negatives, or values exceeding `usize`.
+fn term_to_usize_nonneg(t: &Term) -> Option<usize> {
+    match &t.0 {
+        Repr::Int(n) if *n >= 0 => usize::try_from(*n).ok(),
+        Repr::BigInt(n) if !n.is_negative() => n.to_usize(),
+        _ => None,
+    }
+}
+
+/// Extract a signed `isize` from an integer term (OTP `term_to_Sint`):
+/// `None` for non-integers or values exceeding `isize`.
+fn term_to_isize(t: &Term) -> Option<isize> {
+    match &t.0 {
+        Repr::Int(n) => isize::try_from(*n).ok(),
+        Repr::BigInt(n) => n.to_isize(),
+        _ => None,
+    }
+}
+
 fn bif_abs(a: Term) -> Option<Term> {
     match &a.0 {
         Repr::Int(n) => {
@@ -4709,5 +5130,323 @@ mod tests {
         // false per row.
         let and_ok = tuple(vec![atom("and"), atom("true"), atom("false")]);
         assert_eq!(run_kv_body(and_ok, int(0)), Some(atom("false")));
+    }
+
+    // =======================================================================
+    // Remaining guard_tab[] entries (this chunk). Every expected value below
+    // was probed live against OTP 29.0.1 via ets:match_spec_run.
+    // =======================================================================
+
+    fn binary(bytes: &[u8]) -> Term {
+        Term(Repr::Binary(bytes.to_vec()))
+    }
+
+    /// A pid Term on the given node atom with the given id.
+    fn pid_on(node: &str, id: u32) -> Term {
+        let node_atom = node.parse::<erly_symbols::Atom>().unwrap();
+        Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            node_atom, id, 0, 0,
+        ))))
+    }
+
+    /// Run a single-var spec `[{{'$1'}, Guards, [Body]}]` against `{V}` under a
+    /// caller-context env (so self/0 and node/0 resolve).
+    fn run_v_env(guards: Vec<Term>, body: Term, value: Term, caller: &Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, guards, list(vec![body]));
+        let spec = compile_match_spec(&spec_term).expect("spec must compile");
+        spec.run_with_env(&tuple(vec![value]), &MatchEnv::for_caller(caller.clone()))
+    }
+
+    // --- is_integer/3 (RANGE form) -----------------------------------------
+
+    #[test]
+    fn guard_is_integer3_range_inclusive_and_excludes_out_of_range() {
+        // OTP: {is_integer,'$1',1,10} selects 5, excludes 0 and 11; bounds are
+        // inclusive (5 in [1,10], [5,10], [1,5] all pass).
+        let g = |lo, hi| {
+            vec![tuple(vec![
+                atom("is_integer"),
+                atom("$1"),
+                int(lo),
+                int(hi),
+            ])]
+        };
+        assert!(run_kv_present(g(1, 10), int(5)).is_some());
+        assert!(run_kv_present(g(1, 10), int(0)).is_none());
+        assert!(run_kv_present(g(1, 10), int(11)).is_none());
+        assert!(run_kv_present(g(5, 10), int(5)).is_some()); // lo bound inclusive
+        assert!(run_kv_present(g(1, 5), int(5)).is_some()); // hi bound inclusive
+    }
+
+    #[test]
+    fn guard_is_integer3_non_integer_x_is_false_not_guardfail() {
+        // OTP: a float X yields `false` (NOT badarg) -> row excluded, but the
+        // result is a real `false`, observable in body position.
+        let g = vec![tuple(vec![atom("is_integer"), atom("$1"), int(1), int(10)])];
+        assert!(run_kv_present(g, Term(Repr::Float(5.0))).is_none());
+        // In body position {is_integer,'$1',1,10} over 5.0 returns the atom
+        // false (not guard-fail).
+        let body = tuple(vec![atom("is_integer"), atom("$1"), int(1), int(10)]);
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(
+            spec.run(&tuple(vec![Term(Repr::Float(5.0))])),
+            Some(atom("false"))
+        );
+    }
+
+    #[test]
+    fn guard_is_integer3_badarg_bound_is_guardfail() {
+        // OTP: {is_integer,'$1',a,10} -- non-integer bound raises badarg ->
+        // guard-fail (row excluded), even for an in-range integer X.
+        let g = vec![tuple(vec![
+            atom("is_integer"),
+            atom("$1"),
+            atom("a"),
+            int(10),
+        ])];
+        assert!(run_kv_present(g, int(5)).is_none());
+    }
+
+    #[test]
+    fn guard_is_integer3_bignum_bound_works() {
+        // OTP: a bignum upper bound is a valid integer bound; 5 is in range.
+        let big = bigint(num_bigint::BigInt::from(10u8).pow(20));
+        let g = vec![tuple(vec![atom("is_integer"), atom("$1"), int(1), big])];
+        assert!(run_kv_present(g, int(5)).is_some());
+    }
+
+    // --- is_bitstring/1 -----------------------------------------------------
+
+    #[test]
+    fn guard_is_bitstring_matches_binaries_including_empty() {
+        // OTP: {is_bitstring,'$1'} selects <<1,2>> and <<>>, excludes atoms
+        // and lists. (DREAM has no sub-byte bitstrings, so it agrees with
+        // is_binary on every term DREAM can build.)
+        let g = vec![tuple(vec![atom("is_bitstring"), atom("$1")])];
+        assert!(run_kv_present(g.clone(), binary(&[1, 2])).is_some());
+        assert!(run_kv_present(g.clone(), binary(&[])).is_some());
+        assert!(run_kv_present(g.clone(), atom("a")).is_none());
+        assert!(run_kv_present(g, list(vec![int(1)])).is_none());
+    }
+
+    // --- map_get/2 ----------------------------------------------------------
+
+    #[test]
+    fn body_map_get_returns_value_for_present_key() {
+        // OTP: body [{map_get, k, '$1'}] over {#{k=>42}} -> [42].
+        let m = Term::map_from_pairs(vec![(atom("k"), int(42))]);
+        let body = tuple(vec![atom("map_get"), atom("k"), atom("$1")]);
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&tuple(vec![m])), Some(int(42)));
+    }
+
+    #[test]
+    fn guard_map_get_missing_key_or_non_map_is_guardfail() {
+        // OTP: in a guard, map_get on a missing key (badkey) or non-map
+        // (badmap) excludes the row.
+        // {'==', {map_get, k, '$1'}, 42}
+        let guard = |key: &str| {
+            vec![tuple(vec![
+                atom("=="),
+                tuple(vec![atom("map_get"), atom(key), atom("$1")]),
+                int(42),
+            ])]
+        };
+        let m = Term::map_from_pairs(vec![(atom("k"), int(42))]);
+        assert!(run_kv_present(guard("k"), m.clone()).is_some());
+        assert!(run_kv_present(guard("nope"), m).is_none()); // missing key
+        assert!(run_kv_present(guard("k"), atom("notamap")).is_none()); // non-map
+    }
+
+    /// Run `[{{'$1'}, Guards, [ok]}]` against `{V}`.
+    fn run_kv_present(guards: Vec<Term>, value: Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, guards, list(vec![atom("ok")]));
+        let spec = compile_match_spec(&spec_term).expect("guard must compile");
+        spec.run(&tuple(vec![value]))
+    }
+
+    // --- node/0, node/1 -----------------------------------------------------
+
+    #[test]
+    fn body_node0_returns_caller_node_under_env() {
+        // OTP: body [{node}] returns the local node (the caller's node).
+        let caller = pid_on("nonode@nohost", 7);
+        let body = tuple(vec![atom("node")]);
+        assert_eq!(
+            run_v_env(vec![], body, int(1), &caller),
+            Some(atom("nonode@nohost"))
+        );
+    }
+
+    #[test]
+    fn body_node0_guardfails_when_detached() {
+        // No process context -> node/0 guard-fails (honest gap, not a fake).
+        let body = tuple(vec![atom("node")]);
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&tuple(vec![int(1)])), None);
+    }
+
+    #[test]
+    fn body_node1_returns_node_of_pid() {
+        // OTP: body [{node, '$1'}] over a pid returns the pid's node atom.
+        let p = pid_on("a@host", 3);
+        let body = tuple(vec![atom("node"), atom("$1")]);
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&tuple(vec![p])), Some(atom("a@host")));
+    }
+
+    #[test]
+    fn guard_node1_on_non_pid_is_guardfail() {
+        // OTP: node/1 on a non-node-container raises badarg -> guard-fail.
+        let guard = vec![tuple(vec![
+            atom("=="),
+            tuple(vec![atom("node"), atom("$1")]),
+            atom("nonode@nohost"),
+        ])];
+        assert!(run_kv_present(guard, int(42)).is_none());
+    }
+
+    // --- self/0 -------------------------------------------------------------
+
+    #[test]
+    fn body_self_returns_caller_pid_under_env() {
+        // OTP: body [{self}] returns the calling pid.
+        let caller = pid_on("nonode@nohost", 11);
+        let body = tuple(vec![atom("self")]);
+        assert_eq!(
+            run_v_env(vec![], body, int(1), &caller),
+            Some(caller.clone())
+        );
+    }
+
+    #[test]
+    fn guard_self_equality_filters_to_caller_pid() {
+        // OTP: guard [{'==','$1',{self}}] selects only the row equal to the
+        // caller's pid.
+        let caller = pid_on("nonode@nohost", 5);
+        let guard = vec![tuple(vec![
+            atom("=="),
+            atom("$1"),
+            tuple(vec![atom("self")]),
+        ])];
+        // $1 == caller -> match
+        assert_eq!(
+            run_v_env(guard.clone(), atom("ok"), caller.clone(), &caller),
+            Some(atom("ok"))
+        );
+        // $1 == other pid -> no match
+        let other = pid_on("nonode@nohost", 99);
+        assert!(run_v_env(guard, atom("ok"), other, &caller).is_none());
+    }
+
+    #[test]
+    fn body_self_guardfails_when_detached() {
+        let body = tuple(vec![atom("self")]);
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&tuple(vec![int(1)])), None);
+    }
+
+    // --- min/2, max/2 -------------------------------------------------------
+
+    #[test]
+    fn body_min_max_term_order_and_tie_returns_first_arg() {
+        // OTP: min(3,5)=3, min(5,3)=3, min(a,1)=1 (numbers < atoms);
+        //      max(3,5)=5, max(5,3)=5, max(a,1)=a.
+        let run2 = |op: &str, a: Term, b: Term| {
+            let head = tuple(vec![atom("$1"), atom("$2")]);
+            let body = tuple(vec![atom(op), atom("$1"), atom("$2")]);
+            let spec_term = build_spec(head, vec![], list(vec![body]));
+            let spec = compile_match_spec(&spec_term).unwrap();
+            spec.run(&tuple(vec![a, b]))
+        };
+        assert_eq!(run2("min", int(3), int(5)), Some(int(3)));
+        assert_eq!(run2("min", int(5), int(3)), Some(int(3)));
+        assert_eq!(run2("min", atom("a"), int(1)), Some(int(1)));
+        assert_eq!(run2("max", int(3), int(5)), Some(int(5)));
+        assert_eq!(run2("max", int(5), int(3)), Some(int(5)));
+        assert_eq!(run2("max", atom("a"), int(1)), Some(atom("a")));
+        // Tie under == (1 vs 1.0): min/max return the FIRST argument.
+        assert_eq!(run2("min", int(1), Term(Repr::Float(1.0))), Some(int(1)));
+        assert_eq!(
+            run2("min", Term(Repr::Float(1.0)), int(1)),
+            Some(Term(Repr::Float(1.0)))
+        );
+        assert_eq!(run2("max", int(1), Term(Repr::Float(1.0))), Some(int(1)));
+    }
+
+    // --- binary_part/2,3 ----------------------------------------------------
+
+    #[test]
+    fn body_binary_part3_slices_forward_and_backward() {
+        // OTP: binary_part(<<1,2,3,4>>,1,2)=<<2,3>>;
+        //      binary_part(<<1,2,3,4>>,3,-2)=<<2,3>> (negative len counts back);
+        //      binary_part(<<1,2,3,4>>,0,4)=<<1,2,3,4>>.
+        let bp3 = |pos: i64, len: i64| {
+            let head = tuple(vec![atom("$1")]);
+            let body = tuple(vec![atom("binary_part"), atom("$1"), int(pos), int(len)]);
+            let spec_term = build_spec(head, vec![], list(vec![body]));
+            let spec = compile_match_spec(&spec_term).unwrap();
+            spec.run(&tuple(vec![binary(&[1, 2, 3, 4])]))
+        };
+        assert_eq!(bp3(1, 2), Some(binary(&[2, 3])));
+        assert_eq!(bp3(3, -2), Some(binary(&[2, 3])));
+        assert_eq!(bp3(0, 4), Some(binary(&[1, 2, 3, 4])));
+        // len=0 at pos=size is valid (empty slice).
+        assert_eq!(bp3(4, 0), Some(binary(&[])));
+    }
+
+    #[test]
+    fn body_binary_part3_out_of_bounds_is_guardfail() {
+        // OTP: OOB / negative-pos / over-long backward window raise badarg ->
+        // guard-fail (None in body position too, under DREAM's model).
+        let bp3 = |pos: i64, len: i64| {
+            let head = tuple(vec![atom("$1")]);
+            let body = tuple(vec![atom("binary_part"), atom("$1"), int(pos), int(len)]);
+            let spec_term = build_spec(head, vec![], list(vec![body]));
+            let spec = compile_match_spec(&spec_term).unwrap();
+            spec.run(&tuple(vec![binary(&[1, 2, 3, 4])]))
+        };
+        assert_eq!(bp3(1, 99), None); // len too long
+        assert_eq!(bp3(5, 0), None); // pos > size
+        assert_eq!(bp3(-1, 2), None); // negative pos
+        assert_eq!(bp3(1, -2), None); // backward window underflows start
+    }
+
+    #[test]
+    fn body_binary_part2_takes_poslen_tuple() {
+        // OTP: binary_part(<<1,2,3,4>>, {1,2}) = <<2,3>>. The PosLen is a
+        // constant 2-tuple, written {{1,2}} in match-spec expr position.
+        let head = tuple(vec![atom("$1")]);
+        let poslen = tuple(vec![tuple(vec![int(1), int(2)])]); // {{1,2}} constructor
+        let body = tuple(vec![atom("binary_part"), atom("$1"), poslen]);
+        let spec_term = build_spec(head, vec![], list(vec![body]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(
+            spec.run(&tuple(vec![binary(&[1, 2, 3, 4])])),
+            Some(binary(&[2, 3]))
+        );
+    }
+
+    #[test]
+    fn guard_binary_part_on_non_binary_is_guardfail() {
+        // OTP: binary_part on a non-binary raises badarg -> guard-fail.
+        let guard = vec![tuple(vec![
+            atom("=="),
+            tuple(vec![atom("binary_part"), atom("$1"), int(0), int(1)]),
+            binary(&[1]),
+        ])];
+        assert!(run_kv_present(guard, atom("notbin")).is_none());
     }
 }

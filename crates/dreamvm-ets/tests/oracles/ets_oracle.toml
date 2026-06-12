@@ -1603,3 +1603,114 @@ Cont2 = ets:repair_continuation(Cont, MS),
 true.
 """
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# Remaining guard_tab[] BIFs (the v0.6 guard-set completion chunk):
+# is_integer/3 (range), is_bitstring/1, map_get/2, node/0, node/1, min/2,
+# max/2, binary_part/2,3, and the self/0 special form.
+#
+# OTP sources: guard_tab[] (erl_db_util.c lines 572-757); is_integer_3
+# (erl_bif_guard.c:337); min_2/max_2 (erl_bif_guard.c:475/481, CMP_GT/CMP_LT
+# wrap the ARITHMETIC erts_cmp); node_0/node_1 (dist.c:6229/6218); map_get_2
+# (erl_map.c:266); binary_part_2/3 (erl_bif_guard.c:455/460 -> erts_binary_part
+# at erl_bif_binary.c:1954); the self/0 dmc_self special form (matchSelf pushes
+# self->common.id, erl_db_util.c:2747 -- the calling process in ets:select).
+# All values probed live on OTP 29.0.1 via ets:match_spec_run.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_is_integer3_range_form"
+bif = "select_guard_is_integer3"
+description = "is_integer/3 range guard: inclusive bounds; float X -> false; non-integer bound -> guard-fail"
+otp_verification = """
+S = fun(Lo,Hi) -> ets:match_spec_run([{5},{0},{11},{5.0}],
+       ets:match_spec_compile([{{'$1'},[{is_integer,'$1',Lo,Hi}],['$1']}])) end,
+[5] = S(1,10),
+[5] = S(5,5),
+[] = ets:match_spec_run([{5}],
+       ets:match_spec_compile([{{'$1'},[{is_integer,'$1',a,10}],['$1']}])).
+"""
+expected_value = "[5]"
+
+[[entries]]
+name = "select_is_bitstring_guard"
+bif = "select_guard_is_bitstring"
+description = "is_bitstring/1 guard keeps binaries (incl <<>>), drops atoms and lists"
+otp_verification = """
+%% match_spec_run preserves input order; the unit test uses an ordered_set
+%% table so the kept rows come out in BEAM term order ([<<>>, <<1,2>>]).
+[<<1,2>>,<<>>] = ets:match_spec_run([{<<1,2>>},{<<>>},{a},{[1]}],
+  ets:match_spec_compile([{{'$1'},[{is_bitstring,'$1'}],['$1']}])),
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, [{<<1,2>>},{<<>>},{a},{[1]}]),
+[<<>>,<<1,2>>] = ets:select(T, [{{'$1'},[{is_bitstring,'$1'}],['$1']}]).
+"""
+expected_value = "[<<>>, <<1,2>>]"
+
+[[entries]]
+name = "select_map_get_present_and_guard_fail"
+bif = "select_guard_map_get"
+description = "map_get/2: present key returns the value; missing key/non-map guard-fails"
+otp_verification = """
+[42] = ets:match_spec_run([{#{k=>42}}],
+  ets:match_spec_compile([{{'$1'},[],[{map_get,k,'$1'}]}])),
+[ok] = ets:match_spec_run([{#{k=>42}}],
+  ets:match_spec_compile([{{'$1'},[{'==',{map_get,k,'$1'},42}],[ok]}])),
+[] = ets:match_spec_run([{#{k=>42}}],
+  ets:match_spec_compile([{{'$1'},[{'==',{map_get,nope,'$1'},42}],[ok]}])).
+"""
+expected_value = "[42]"
+
+[[entries]]
+name = "select_node_self_and_node_of_pid"
+bif = "select_guard_node"
+description = "node/0 returns the local node; node/1 returns the node of a pid"
+otp_verification = """
+[nonode@nohost] = ets:match_spec_run([{x}],
+  ets:match_spec_compile([{{'$1'},[],[{node}]}])),
+[nonode@nohost] = ets:match_spec_run([{self()}],
+  ets:match_spec_compile([{{'$1'},[],[{node,'$1'}]}])).
+"""
+expected_value = "[nonode@nohost]"
+
+[[entries]]
+name = "select_self_returns_caller_pid"
+bif = "select_guard_self"
+description = "self/0 returns the calling process pid; guard ==self filters to the caller"
+otp_verification = """
+[P,P] = ets:match_spec_run([{a},{b}],
+  ets:match_spec_compile([{{'$1'},[],[{self}]}])),
+P = self(),
+[P] = ets:match_spec_run([{P},{other}],
+  ets:match_spec_compile([{{'$1'},[{'==','$1',{self}}],['$1']}])).
+"""
+expected_value = "[<calling pid>, <calling pid>]"
+
+[[entries]]
+name = "select_min_max_arithmetic_order"
+bif = "select_guard_min_max"
+description = "min/2,max/2 use arithmetic CMP: on a mixed int/float tie the first arg wins"
+otp_verification = """
+M = fun(Op,A,B) -> ets:match_spec_run([{x}],
+  ets:match_spec_compile([{{'$1'},[],[{Op,{const,A},{const,B}}]}])) end,
+[3] = M(min,3,5), [5] = M(max,3,5),
+[1] = M(min,a,1), [a] = M(max,a,1),
+[1] = M(min,1,1.0), [1.0] = M(min,1.0,1), [1] = M(max,1,1.0).
+"""
+expected_value = "[3]"
+
+[[entries]]
+name = "select_binary_part_2_and_3"
+bif = "select_guard_binary_part"
+description = "binary_part/2,3: forward + backward slices; /2 PosLen tuple; OOB guard-fails"
+otp_verification = """
+[<<2,3>>] = ets:match_spec_run([{<<1,2,3,4>>}],
+  ets:match_spec_compile([{{'$1'},[],[{binary_part,'$1',1,2}]}])),
+[<<2,3>>] = ets:match_spec_run([{<<1,2,3,4>>}],
+  ets:match_spec_compile([{{'$1'},[],[{binary_part,'$1',3,-2}]}])),
+[<<2,3>>] = ets:match_spec_run([{<<1,2,3,4>>}],
+  ets:match_spec_compile([{{'$1'},[],[{binary_part,'$1',{{1,2}}}]}])),
+['EXIT'] = ets:match_spec_run([{<<1,2,3,4>>}],
+  ets:match_spec_compile([{{'$1'},[],[{binary_part,'$1',1,99}]}])).
+"""
+expected_value = "[<<2,3>>]"

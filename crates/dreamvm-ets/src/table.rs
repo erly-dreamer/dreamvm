@@ -904,12 +904,16 @@ impl Table {
     /// (line 2622): `if (match_res != am_true) return 0;` -- the object is
     /// erased and counted only when the body result is exactly `am_true`.
     /// The tree backend (`erl_db_tree.c`) applies the identical rule.
-    pub(crate) fn select_delete(&self, ms: &crate::match_spec::MatchSpec) -> i64 {
+    pub(crate) fn select_delete(
+        &self,
+        ms: &crate::match_spec::MatchSpec,
+        env: &crate::match_spec::MatchEnv,
+    ) -> i64 {
         let mut guard = self.inner.write().unwrap();
         let mut deleted: i64 = 0;
         let drain = |entries: &mut Vec<Term>, deleted: &mut i64| {
             entries.retain(|obj| {
-                if ms.run(obj).is_some_and(|r| is_true_atom(&r)) {
+                if ms.run_with_env(obj, env).is_some_and(|r| is_true_atom(&r)) {
                     *deleted += 1;
                     false
                 } else {
@@ -949,8 +953,12 @@ impl Table {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_delete/2` (delegates to
     /// `ets:select_delete/2` with a `[{Pattern,[],[true]}]` match spec).
-    pub(crate) fn match_delete(&self, ms: &crate::match_spec::MatchSpec) -> i64 {
-        self.select_delete(ms)
+    pub(crate) fn match_delete(
+        &self,
+        ms: &crate::match_spec::MatchSpec,
+        env: &crate::match_spec::MatchEnv,
+    ) -> i64 {
+        self.select_delete(ms, env)
     }
 
     // -----------------------------------------------------------------------

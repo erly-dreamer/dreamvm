@@ -27,7 +27,7 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind};
 
 use crate::error::EtsError;
-use crate::match_spec::{compile_match_spec, term_to_list, vec_to_list};
+use crate::match_spec::{MatchEnv, compile_match_spec, term_to_list, vec_to_list};
 use crate::owner_exit::EtsOwnerExitHook;
 use crate::table::{
     AccessMode, CounterOp, HeirConfig, Table, TableOptions, TableType, atom_term, pid_term,
@@ -743,8 +743,12 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let all = t.tab2list();
-        let results: Vec<Term> = all.iter().filter_map(|obj| ms.run(obj)).collect();
+        let results: Vec<Term> = all
+            .iter()
+            .filter_map(|obj| ms.run_with_env(obj, &env))
+            .collect();
         Ok(vec_to_list(results))
     }
 
@@ -790,7 +794,12 @@ impl EtsRegistry {
         if limit < 1 {
             return Err(EtsError::BadArg);
         }
-        let all: Vec<Term> = t.tab2list().iter().filter_map(|obj| ms.run(obj)).collect();
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let all: Vec<Term> = t
+            .tab2list()
+            .iter()
+            .filter_map(|obj| ms.run_with_env(obj, &env))
+            .collect();
         drop(t);
         // `limit >= 1` is guaranteed above; `try_from` is infallible on 64-bit.
         // Cap (rather than truncate via `as usize`) on the theoretical 32-bit
@@ -831,7 +840,8 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_write(caller)?;
-        let deleted = t.select_delete(&ms);
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let deleted = t.select_delete(&ms, &env);
         Ok(Term(Repr::Int(deleted)))
     }
 
@@ -856,7 +866,8 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_write(caller)?;
-        let _ = t.match_delete(&ms);
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let _ = t.match_delete(&ms, &env);
         Ok(atom_term("true"))
     }
 
@@ -1159,11 +1170,12 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let all = t.tab2list();
         let count = all
             .iter()
             .filter(|obj| {
-                ms.run(obj)
+                ms.run_with_env(obj, &env)
                     .map(|r| atom_name_str(&r).as_deref() == Some("true"))
                     .unwrap_or(false)
             })

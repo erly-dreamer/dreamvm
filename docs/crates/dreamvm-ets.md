@@ -231,36 +231,54 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
-- **Match-spec guard language: the common `guard_tab[]` set is
-  implemented** (NOT the full set -- see the gap list): arithmetic
+- **Match-spec guard language: the full `guard_tab[]` set is
+  implemented.** Arithmetic
   (`+/-/*/div/rem/band/bor/bxor/bnot/bsl/bsr`), BIF calls (`abs`, `float`,
   `round`, `trunc`, `ceil`, `floor`, `hd`, `tl`, `length`, `size`,
-  `tuple_size`, `byte_size`, `bit_size`, `map_size`, `element/2`), type tests
-  (`is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
-  `is_pid`, `is_number`, `is_reference`, `is_port`, `is_function/1`,
-  `is_function/2`, `is_record/3`, `is_map`, `is_map_key`, `is_boolean`),
-  logical operators
+  `tuple_size`, `byte_size`, `bit_size`, `map_size`, `element/2`, `map_get/2`,
+  `node/0`, `node/1`, `self/0`, `min/2`, `max/2`, `binary_part/2,3`), type
+  tests (`is_integer/1`, `is_integer/3` range form, `is_atom`, `is_float`,
+  `is_list`, `is_tuple`, `is_binary`, `is_bitstring`, `is_pid`, `is_number`,
+  `is_reference`, `is_port`, `is_function/1`, `is_function/2`, `is_record/3`,
+  `is_map`, `is_map_key`, `is_boolean`), logical operators
   (`not`, `and`, `or`, `andalso`, `andthen`, `orelse`, `xor`), and
   comparison operators -- all of these in both guard AND body position
-  (OTP's `DBIF_ALL`; the body lift landed 2026-06-12).
+  (OTP's `DBIF_ALL`; the body lift landed 2026-06-12; the remaining-BIFs
+  completion landed 2026-06-12).
   `eval_expr`/`eval_guard` use the `Option<Term>` / `Option<bool>`
   guard-fail propagation model. `is_record`'s arity-3 entry is in
   `guard_tab[]` at `erl_db_util.c` line 671; there is no arity-2 entry, so
   the 3-element guard form stays badarg.
-  **Remaining `guard_tab[]` gaps** (unsupported in both positions):
-  `is_integer/3` (range form), `is_bitstring/1`, `map_get/2`,
-  `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`, and the
-  `self/0` special form (needs process context).
+  **Process context.** `self/0` and `node/0` need the running process. A
+  `MatchEnv` carries the caller pid through the select family
+  (`select/2,3`, `select_count`, `select_replace`, `select_delete`,
+  `match_delete`); `self/0` returns it and `node/0` returns its node atom.
+  `node/1` reads the node from its own pid/port/ref argument (no env). Under
+  a detached run (the `ets:match_spec_run/2` registry path, which has no
+  caller pid) `self/0`/`node/0` guard-fail honestly rather than fabricate a
+  pid -- queued as a follow-up if a real consumer needs them there.
+  `is_bitstring/1` agrees with `is_binary/1` while `Repr::Binary` is
+  byte-granular (see the bitstring note below).
   **Known semantic divergences** (probed on OTP 29.0.1, queued in
   `backlog.md`): OTP body evaluation runs under `do_catch` and
   substitutes `'EXIT'` per failing instruction while keeping the row
-  (DREAM excludes the row). The `matchTrue` truthiness divergence and
-  the `and`/`or` short-circuit + guard-compiled-operand divergences
-  are RESOLVED (truth-semantics chunk, probed live on 29.0.1).
-- **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
+  (DREAM excludes the row). Separately, the ordering comparators
+  (`<`/`>`/`=<`/`>=`) compare via `Term: Ord` (the BEAM total order, which
+  breaks a mixed int/float tie `1 < 1.0`), whereas OTP's match-spec
+  comparators use the ARITHMETIC `erts_cmp` where `1` and `1.0` are equal
+  (probed: OTP `[{'<','$1',1.0}]` over `{1}` selects nothing). `min/2`/`max/2`
+  side-step this by using `cmp_equiv_eq` for the tie and `Ord` otherwise, so
+  they match OTP exactly; the comparator divergence itself is a separate
+  pre-existing bug (recorded in `backlog.md`). The `matchTrue` truthiness
+  divergence and the `and`/`or` short-circuit + guard-compiled-operand
+  divergences are RESOLVED (truth-semantics chunk).
+- **`Guard::IsBinary`/`IsBitstring` vs OTP bitstring semantics.** Both test
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
-  for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
-  (BEAM parity; trigger: sub-byte bitstring repr landing in GC binary rework).
+  for non-byte-aligned bitstrings while `is_bitstring/1` is the superset; the
+  two agree on every term DREAM can build today. When sub-byte bitstrings land
+  (GC binary rework), `is_bitstring` must widen to include them while
+  `is_binary` stays byte-aligned. v0.6-IN (BEAM parity; trigger: sub-byte
+  bitstring repr).
 - **`eval_expr` error model: Var defaults to Nil on miss.**
   `eval_expr` defaults `Expr::Var(n)` to `Nil` when `n` is out of bounds
   (unbound `$N`). OTP fails the guard clause at this site
@@ -380,6 +398,16 @@ is deferred.
       `element/2`); `andalso`/`orelse` short-circuit; `xor`. All type-test
       guards complete. `eval_expr`/`eval_guard` use correct `Option<T>`
       error model (guard-fail propagation, matching OTP matchCatch).
+- [x] Remaining `guard_tab[]` entries (guard-set completion chunk):
+      `is_integer/3` (range form), `is_bitstring/1`, `map_get/2`, `node/0`,
+      `node/1`, `min/2`, `max/2`, `binary_part/2,3`, and the `self/0`
+      `dmc_self` special form. `self/0`/`node/0` thread the caller pid via a
+      `MatchEnv` through the select family; `node/1` reads the node from its
+      argument term; detached runs guard-fail `self/0`/`node/0`. `min/2`/`max/2`
+      use the arithmetic `CMP` tie-break (`cmp_equiv_eq` + `Ord`) to match
+      OTP's `min_2`/`max_2`. All values probed live against OTP 29.0.1 via
+      `ets:match_spec_run`; 7 oracle entries + 19 unit tests; red-before-green
+      confirmed per BIF.
 - [x] `{is_record, E, Tag, Size}` match-spec guard -- delegates to the
       call-form BIF `dreamvm_bif_erlang::bif_is_record_3` (one home for the
       tuple-record predicate, mirroring OTP guard_tab[] pointing at

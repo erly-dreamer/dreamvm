@@ -1064,9 +1064,29 @@ direction already settled.
   today, predates the DBIF_ALL lift); fix = thread a do_catch
   equivalent through `eval_expr`/`eval_guard`. Documented loudly
   in-test; deserves its own chunk.
-- **Match-spec remaining `guard_tab[]` entries**: `is_integer/3`
-  (range form), `is_bitstring/1`, `map_get/2`, `node/0`, `node/1`,
-  `min/2`, `max/2`, `binary_part/2,3`, `self/0` (process context).
+- **Match-spec remaining `guard_tab[]` entries**: DONE (guard-set
+  completion chunk, 2026-06-12). `is_integer/3`, `is_bitstring/1`,
+  `map_get/2`, `node/0`, `node/1`, `min/2`, `max/2`, `binary_part/2,3`,
+  and the `self/0` `dmc_self` special form all land; `self/0`/`node/0`
+  thread the caller pid via a `MatchEnv` through the select family.
+  Residual gap: `ets:match_spec_run/2` (the registry path with no caller
+  pid) guard-fails `self/0`/`node/0` -- thread a caller pid into
+  `EtsRegistry::match_spec_run` if a real consumer needs them there
+  (OTP runs `match_spec_run` in the calling process). See below for the
+  comparator divergence this chunk surfaced.
+- **Match-spec ordering comparators use total-order, OTP uses
+  arithmetic `erts_cmp`.** `<`/`>`/`=<`/`>=` in match-spec guards/bodies
+  compare via DREAM's `Term: Ord` (the BEAM total order, which breaks a
+  mixed int/float numeric tie so `1 < 1.0`). OTP's match-spec comparators
+  (`sgt_2`/`slt_2`/...) wrap the ARITHMETIC `erts_cmp(A,B,0,0)` where `1`
+  and `1.0` are EQUAL: probed on 29.0.1, `[{'<','$1',1.0}]` over `{1}`
+  selects nothing and `[{'=<','$1',1.0}]` selects `1`. Pre-existing
+  (predates this chunk; surfaced while wiring `min/2`/`max/2`, which DO
+  match OTP by using `cmp_equiv_eq` for the tie). Fix = give the
+  comparator arms an arithmetic-order helper (the same tie-break
+  `min/max` use). Probe-first chunk; low blast radius (mixed int/float
+  match-spec comparisons are rare). Cite `erl_utils.h:125-130`
+  (`CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE`) + `erl_bif_guard.c` `sgt_2` etc.
 - **`xtask gen-ets-oracle` spot-checks are hardcoded 1-13.** An
   is_record spot-check (entry 14) would extend coverage; xtask was
   outside the is_record chunk's crate constraint.
