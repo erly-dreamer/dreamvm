@@ -53,6 +53,10 @@ dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+# ADR 0014 R3: Chase-Lev work-stealing deque backing for the run queue. Each
+# priority level is a `Worker<ErlPid>` (owner push/pop) whose `Stealer` is held
+# for steal-on-idle at R6 (dormant at N=1). Leaf external crate -- no layer edge.
+crossbeam-deque = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }

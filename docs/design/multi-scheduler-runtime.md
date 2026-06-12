@@ -621,7 +621,7 @@ B drains + applies the `Send` the message lands in B's mailbox with a
 queued wakeup. Loom harness #1 (the R1 `Channel<CrossSchedSignal>` FIFO +
 no-loss model) is unchanged and stays green (R2 added no transport code).
 
-### R3: work-stealing run-queue backing
+### R3: work-stealing run-queue backing -- LANDED
 
 Swap `PriorityQueue`'s per-level backing from `VecDeque` to
 `crossbeam_deque::Worker`, expose per-scheduler `Stealer` handles. Add a
@@ -632,6 +632,46 @@ priority preserved (the existing `enqueue`/`enqueue_front`/`dequeue`
 semantics, verified by the existing `pool.rs` tests); suite green; loom
 harness #2 (steal vs pop) lands.
 Commit: `feat(sched): Chase-Lev work-stealing run queue (multi-sched R3)`.
+
+**Landed shape (R3).** Each of the three lanes of `PriorityQueue` (`max`,
+`high`, and the merged `normal`/`low`) is a `crossbeam_deque::Worker`
+constructed `new_fifo`. The `new_fifo` flavor is the load-bearing choice: it
+gives the **owner** `Worker::push` = `VecDeque::push_back` (append to the back)
+and owner `Worker::pop` = `VecDeque::pop_front` (take from the front), so every
+owner-side path is byte-identical to the prior `VecDeque`. `enqueue` -> `push`;
+`max`/`high` `dequeue` -> `pop`; the Normal/Low fairness rotation -> `pop` the
+front, decrement its `schedule_count`, and either `push` it back (rotate, when
+`schedule_count > 0` and another entry remains) or return it -- the exact
+`pop_front` + optional `push_back` rotation the `VecDeque` did, with the
+`more_behind` test read *after* the pop (`!is_empty()`) instead of *before*
+(`len > 1`), an equivalent predicate. The 16 existing `queue` unit tests pass
+unchanged; a new `fifo_backing_preserves_rotation_order_low_behind_normal`
+pins the `new_fifo`-vs-`new_lifo` decision (a LIFO backing would invert
+dequeue order and fail it). The two operations a Chase-Lev `Worker` cannot
+express -- `enqueue_front` (`push_front`, spawn-intent drain) and
+`remove_by_pid` (`retain`, process exit) -- are owner-side `drain_to_vec` +
+rewrite + re-`push` helpers: O(n), off the hot path, order-preserving, run
+entirely under the owner's `&mut self` so the steal end never sees a partial
+rebuild. Per-level `Stealer` handles live in `StealHandles { max, high, normal
+}` (each `Send + Sync + Clone`), held by the `PriorityQueue` and cloned out via
+`PriorityQueue::stealers()` (and `Pool::stealers()` for the R6 seam). They are
+**dormant at N=1** -- created and held, never consulted. No `steal_batch_from`
+helper landed: the R6 steal-on-idle policy (probe siblings, prefer the victim's
+lower-priority lane) is the natural home for the batch logic, and adding a
+single-caller method now with no consumer would be the premature abstraction
+the simplicity doctrine warns against; the per-lane `Stealer`s are the seam R6
+builds on. `crossbeam-deque` becomes a direct dep of `dreamvm-sched` (promoted
+from transitive); it is a leaf external crate, so `cargo xtask check-layers`
+stays green, and the `unsafe` + concurrency-test evidence live in the audited
+upstream (ADR 0009 satisfied). The `Worker`/`Stealer` integration (no-loss /
+no-duplication across concurrent owner-`pop` vs sibling-`steal`) is exercised
+by a real-thread test (`worker_steal_vs_pop_loses_nothing_and_duplicates_nothing`,
+16 runs x 2000 pids) rather than the planned loom harness #2:
+`dreamvm-sched` transitively depends on `tokio::net` (`#![cfg(not(loom))]`) and
+so cannot build under `--cfg loom` (the same constraint that put the R1/R2
+cross-scheduler transport + its loom harness in `dreamvm-resources`).
+crossbeam-deque ships its own loom suite for the deque internals, so the
+DREAM-side test asserts the *integration* invariant directly with real threads.
 
 ### R4: `fcalls` carry-forward (parallel track, N-independent)
 

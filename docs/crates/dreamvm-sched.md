@@ -1,7 +1,11 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed); ADR 0014 R3 (work-stealing
+deque backing: `PriorityQueue`'s per-level store swapped from `VecDeque` to
+`crossbeam_deque::Worker` (`new_fifo`, owner-byte-identical), per-level
+`Stealer` handles exposed via `PriorityQueue::stealers` / `Pool::stealers`,
+dormant until R6)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -104,9 +108,43 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   does not also deliver locally). At N=1 the VM installs no outbox, so the
   inbox is always empty and `drain_scheduler_inbox` is a no-op --
   byte-identical. The non-self routing arm is exercised by a constructed
-  two-table unit test (`dreamvm-process`). R3 swaps the run-queue backing to
-  a Chase-Lev deque; R6 installs the outbox across N threads + wires
-  stealing. See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R2).
+  two-table unit test (`dreamvm-process`). R6 installs the outbox across N
+  threads + wires stealing. See ADR 0014 /
+  `docs/design/multi-scheduler-runtime.md` (R2).
+- Work-stealing run-queue backing (multi-scheduler R3): `PriorityQueue`'s
+  per-priority-level backing swaps from `VecDeque` to
+  `crossbeam_deque::Worker` (a Chase-Lev work-stealing deque). Each lane is a
+  `Worker::new_fifo`, which gives the **owner** exactly the prior `VecDeque`
+  semantics: `Worker::push` appends to the back (= `push_back`) and the owner's
+  `Worker::pop` takes from the front (= `pop_front`); the Normal/Low fairness
+  rotation is `pop` + `push` (front entry to the back), identical to the prior
+  `pop_front` + `push_back`. So owner-side dequeue order is byte-identical at
+  N=1 -- the 16 existing `queue` unit tests pass unchanged, plus an explicit
+  FIFO-rotation order-equivalence test pins the `new_fifo` (not `new_lifo`)
+  choice. The two owner-side operations a Chase-Lev `Worker` cannot express
+  natively -- front-insertion (`enqueue_front`, used by the spawn-intent drain)
+  and predicate-removal (`remove_by_pid`, used at process exit) -- drain the
+  lane into a scratch `Vec` on the owner's end, rewrite it, and re-push in
+  order (both are off the hot scheduling path; the rebuild preserves exact
+  order and runs entirely under the owner's `&mut self`, so the steal end never
+  sees a partial state). Per-level `Stealer` handles (`StealHandles { max, high,
+  normal }`, each `Send + Sync + Clone`) are held by the `PriorityQueue` and
+  cloned out via `PriorityQueue::stealers()` / `Pool::stealers()`. **They are
+  dormant at N=1** -- created and held but never consulted; R6 hands them to
+  sibling schedulers for steal-on-idle (the R6 policy prefers stealing the
+  victim's lower-priority work first, expressible because the lanes are
+  per-priority `Stealer`s). `crossbeam-deque` is a new direct dependency of
+  this crate, promoted from a transitive one; it is a leaf external crate (no
+  layer edge -- `cargo xtask check-layers` green) and the audited upstream owns
+  the `unsafe` + its concurrency-test evidence, satisfying ADR 0009 (no
+  `unsafe` lands in DREAM). The `Worker`/`Stealer` integration (no-loss /
+  no-duplication across concurrent owner-pop vs sibling-steal) is exercised by
+  a real-thread test in the `queue` module -- not a loom harness, because
+  `dreamvm-sched` transitively depends on `tokio::net` (`#![cfg(not(loom))]`)
+  and so cannot build under `--cfg loom`; crossbeam-deque ships its own loom
+  suite for the deque internals. R6 installs the cross-scheduler outbox across
+  N threads + wires the steal-on-idle probe. See ADR 0014 /
+  `docs/design/multi-scheduler-runtime.md` (R3).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from

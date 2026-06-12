@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use dreamvm_interp::SchedulingPolicy;
 use erly_symbols::Pid as ErlPid;
 
-use crate::queue::{Priority, PriorityQueue};
+use crate::queue::{Priority, PriorityQueue, StealHandles};
 use crate::task::Task;
 
 /// A run queue and task storage for processes on policy `P`.
@@ -189,6 +189,15 @@ impl<P: SchedulingPolicy> Pool<P> {
                 self.run_queue.enqueue(pid, prio);
             }
         }
+    }
+
+    /// Clone the run queue's per-level steal handles (multi-scheduler R3).
+    ///
+    /// At N=1 nothing steals; this is the seam R6 uses to hand a sibling
+    /// scheduler the `Stealer` ends of this pool's run queue for
+    /// steal-on-idle. Dormant in production today.
+    pub fn stealers(&self) -> StealHandles {
+        self.run_queue.stealers()
     }
 
     /// Number of tasks in this pool (runnable + waiting).

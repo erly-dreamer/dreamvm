@@ -187,6 +187,13 @@ tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "ma
 # requirement), so a quiet peer's tick-interval read does not stall an active
 # peer. Already vendored transitively; this only promotes it to a direct dep.
 futures-util = "0.3"
+# ADR 0014 R3: Chase-Lev work-stealing deque. Backs each priority level of the
+# run queue (`Worker` for the owner's push/pop, `Stealer` cloned to siblings for
+# steal-on-idle at R6). The audited upstream owns the `unsafe` + its
+# concurrency-test evidence (ADR 0009 satisfied: no `unsafe` in DREAM). Already
+# vendored transitively (crossbeam-epoch / -utils); this promotes it to a direct
+# dep of dreamvm-sched.
+crossbeam-deque = "0.8"
 # Lifted from per-crate pins at v0.4 W0 (#14).
 tiny-keccak = { version = "2.0", features = ["sha3"] }
 md-5 = "0.10"

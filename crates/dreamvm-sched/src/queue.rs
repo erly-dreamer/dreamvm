@@ -30,7 +30,7 @@
 //! `erl_process.c:3953-3971` (`enqueue_process`),
 //! `erl_process.c:4039-4054` (`check_requeue_process`).
 
-use std::collections::VecDeque;
+use crossbeam_deque::{Stealer, Worker};
 
 use erly_symbols::Pid as ErlPid;
 
@@ -80,6 +80,34 @@ impl Priority {
 }
 
 // ---------------------------------------------------------------------------
+// Steal handles (multi-scheduler R3, dormant until R6)
+// ---------------------------------------------------------------------------
+
+/// The steal-end handles for one scheduler's run queue, one `Stealer` per
+/// priority level.
+///
+/// A `Stealer` is `Send + Sync + Clone` (the steal end of a Chase-Lev deque).
+/// At N=1 nothing steals -- the handles are created and held by the owning
+/// `PriorityQueue` and cloned out via [`PriorityQueue::stealers`], but never
+/// consulted. At R6 sibling schedulers clone these to pull work from an idle
+/// scheduler's queue (steal-on-idle).
+///
+/// **Priority-aware stealing (R6 policy, not yet wired).** A thief should
+/// prefer the victim's lower-priority work: steal `normal` before `high`
+/// before `max`, so the victim keeps its urgent processes. The per-level
+/// `Stealer`s here make that policy expressible; the policy itself lands at R6.
+#[derive(Clone)]
+pub struct StealHandles {
+    /// Steal end of the `Max` lane.
+    pub max: Stealer<ErlPid>,
+    /// Steal end of the `High` lane.
+    pub high: Stealer<ErlPid>,
+    /// Steal end of the merged `Normal`/`Low` lane. The stolen item carries
+    /// its `schedule_count`; a thief enqueues it on its own `normal` lane.
+    pub normal: Stealer<(ErlPid, u8)>,
+}
+
+// ---------------------------------------------------------------------------
 // PriorityQueue
 // ---------------------------------------------------------------------------
 
@@ -89,22 +117,67 @@ impl Priority {
 /// lower. `normal` is a single FIFO carrying both normal- and
 /// low-priority PIDs together with their `schedule_count`, implementing
 /// C BEAM's 1:8 fairness ratio (see the module doc).
+///
+/// ## Backing store (multi-scheduler R3)
+///
+/// Each level is backed by a `crossbeam_deque::Worker` (a Chase-Lev
+/// work-stealing deque) rather than a `VecDeque`. Each `Worker` is created
+/// `new_fifo`, which gives the **owner** exactly the `VecDeque` semantics this
+/// queue relied on: `Worker::push` appends to the back (= `push_back`) and the
+/// owner's `Worker::pop` takes from the front (= `pop_front`). The fairness
+/// rotation is `pop` followed by `push` (the front entry moves to the back),
+/// identical to the prior `pop_front` + `push_back`. So owner-side dequeue
+/// order is byte-identical to the `VecDeque` implementation at N=1.
+///
+/// Two owner-side operations a Chase-Lev `Worker` cannot express natively --
+/// front-insertion (`enqueue_front`) and mid-queue removal (`remove_by_pid`)
+/// -- are implemented by draining the lane into a scratch `Vec` on the owner's
+/// end, rewriting it, and re-pushing in order. Both are off the hot scheduling
+/// path (spawn-intent drain and process exit respectively), so the O(n)
+/// rebuild is acceptable, and it preserves exact ordering. The steal end never
+/// observes a partial rebuild because all of it runs under the owning
+/// scheduler's `&mut self`.
+///
+/// The per-level `Stealer` handles are held alongside the `Worker`s and
+/// exposed via [`stealers`](PriorityQueue::stealers) for R6's steal-on-idle.
+/// They are dormant at N=1 (created, held, never consulted).
 pub struct PriorityQueue {
-    max: VecDeque<ErlPid>,
-    high: VecDeque<ErlPid>,
+    max: Worker<ErlPid>,
+    high: Worker<ErlPid>,
     /// Merged normal/low queue: `(pid, schedule_count)`. Normal processes
     /// enter with count 1, low processes with `RESCHEDULE_LOW`.
-    normal: VecDeque<(ErlPid, u8)>,
+    normal: Worker<(ErlPid, u8)>,
+    /// The steal ends of the three lanes, cloned out at R6 for sibling
+    /// schedulers. Dormant at N=1.
+    stealers: StealHandles,
 }
 
 impl PriorityQueue {
     /// Create an empty priority queue.
     pub fn new() -> Self {
+        let max = Worker::new_fifo();
+        let high = Worker::new_fifo();
+        let normal = Worker::new_fifo();
+        let stealers = StealHandles {
+            max: max.stealer(),
+            high: high.stealer(),
+            normal: normal.stealer(),
+        };
         Self {
-            max: VecDeque::new(),
-            high: VecDeque::new(),
-            normal: VecDeque::new(),
+            max,
+            high,
+            normal,
+            stealers,
         }
+    }
+
+    /// Clone the per-level steal handles for this scheduler's run queue.
+    ///
+    /// Multi-scheduler R3: at N=1 nothing steals, so this is unused in
+    /// production; R6 hands a sibling these handles for steal-on-idle. Each
+    /// returned `Stealer` is `Send + Sync + Clone`.
+    pub fn stealers(&self) -> StealHandles {
+        self.stealers.clone()
     }
 
     /// Enqueue `pid` at the given priority.
@@ -114,10 +187,10 @@ impl PriorityQueue {
     /// fairness rotation in `dequeue` runs it roughly every 8th turn.
     pub fn enqueue(&mut self, pid: ErlPid, priority: Priority) {
         match priority {
-            Priority::Max => self.max.push_back(pid),
-            Priority::High => self.high.push_back(pid),
-            Priority::Normal => self.normal.push_back((pid, 1)),
-            Priority::Low => self.normal.push_back((pid, RESCHEDULE_LOW)),
+            Priority::Max => self.max.push(pid),
+            Priority::High => self.high.push(pid),
+            Priority::Normal => self.normal.push((pid, 1)),
+            Priority::Low => self.normal.push((pid, RESCHEDULE_LOW)),
         }
     }
 
@@ -144,10 +217,12 @@ impl PriorityQueue {
     /// runs on its next turn at the front of the queue.
     pub fn enqueue_front(&mut self, pid: ErlPid, priority: Priority) {
         match priority {
-            Priority::Max => self.max.push_front(pid),
-            Priority::High => self.high.push_front(pid),
-            Priority::Normal => self.normal.push_front((pid, 1)),
-            Priority::Low => self.normal.push_front((pid, 1)),
+            Priority::Max => push_front(&self.max, pid),
+            Priority::High => push_front(&self.high, pid),
+            // Both Normal and Low front-enqueue with schedule_count 1 (see the
+            // doc-comment): a freshly spawned process runs on its next turn at
+            // the front rather than being rotated away.
+            Priority::Normal | Priority::Low => push_front(&self.normal, (pid, 1)),
         }
     }
 
@@ -165,29 +240,36 @@ impl PriorityQueue {
     ///
     /// Returns `None` if all queues are empty.
     pub fn dequeue(&mut self) -> Option<ErlPid> {
-        if let Some(pid) = self.max.pop_front() {
+        if let Some(pid) = self.max.pop() {
             return Some(pid);
         }
-        if let Some(pid) = self.high.pop_front() {
+        if let Some(pid) = self.high.pop() {
             return Some(pid);
         }
         // Normal/Low fairness rotation. At most `normal.len()` rotations
         // happen before a process runs: a lone process runs immediately,
         // and any process whose count reaches 0 runs. The loop therefore
         // always terminates.
+        //
+        // A `Worker` has no peek; we `pop` the front to inspect it, then
+        // either return it or `push` it back (rotate). For the owner this is
+        // exactly the prior `pop_front` + (decrement) + optional `push_back`:
+        // the only change is that the count check happens on the owned value
+        // rather than via `front_mut`, and `more_behind` is read *after* the
+        // pop (remaining `len > 0`) instead of *before* (`len > 1`) -- an
+        // equivalent test.
         loop {
-            let (_, count) = self.normal.front_mut()?;
-            *count = count.saturating_sub(1);
-            let still_scheduled = *count > 0;
-            // `p != rpq->last`: another process waits behind the front.
-            let more_behind = self.normal.len() > 1;
+            let (pid, count) = self.normal.pop()?;
+            let count = count.saturating_sub(1);
+            let still_scheduled = count > 0;
+            // `p != rpq->last`: another process waits behind the one we popped.
+            let more_behind = !self.normal.is_empty();
             if still_scheduled && more_behind {
-                // Rotate the front to the back and retry.
-                let entry = self.normal.pop_front().expect("front exists");
-                self.normal.push_back(entry);
+                // Rotate the decremented entry to the back and retry.
+                self.normal.push((pid, count));
                 continue;
             }
-            return self.normal.pop_front().map(|(pid, _)| pid);
+            return Some(pid);
         }
     }
 
@@ -209,9 +291,9 @@ impl PriorityQueue {
     /// multi-signal races at the boundary of concurrent exit + wakeup).
     pub fn remove_by_pid(&mut self, pid: &ErlPid) -> bool {
         let before = self.max.len() + self.high.len() + self.normal.len();
-        self.max.retain(|p| p != pid);
-        self.high.retain(|p| p != pid);
-        self.normal.retain(|(p, _)| p != pid);
+        retain(&self.max, |p| p != pid);
+        retain(&self.high, |p| p != pid);
+        retain(&self.normal, |(p, _)| p != pid);
         let after = self.max.len() + self.high.len() + self.normal.len();
         before != after
     }
@@ -226,6 +308,51 @@ impl PriorityQueue {
     #[allow(dead_code)] // used in unit tests
     pub fn is_empty(&self) -> bool {
         self.max.is_empty() && self.high.is_empty() && self.normal.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner-side Worker helpers
+// ---------------------------------------------------------------------------
+//
+// `crossbeam_deque::Worker` (Chase-Lev) only exposes owner `push` (to the
+// back) and `pop` (from the front, in `new_fifo` flavor). Two operations the
+// run queue needs -- front-insertion and predicate-removal -- are not
+// expressible directly, so they are implemented by draining the lane into a
+// scratch `Vec` (owner end, front-to-back order), rewriting it, and re-pushing
+// in the same order. Both callers (`enqueue_front` for spawn-intent drain,
+// `retain` for process-exit scrub) are off the hot scheduling path, so the
+// O(n) rebuild is acceptable, and the order is preserved exactly. All of this
+// runs under the owning scheduler's `&mut self`, so the steal end never sees a
+// partial rebuild.
+
+/// Drain a `Worker` into a `Vec` in owner-dequeue order (front first).
+fn drain_to_vec<T>(w: &Worker<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(w.len());
+    while let Some(item) = w.pop() {
+        out.push(item);
+    }
+    out
+}
+
+/// Insert `item` at the front of `w` (ahead of every entry already present),
+/// preserving the relative order of the existing entries.
+fn push_front<T>(w: &Worker<T>, item: T) {
+    let existing = drain_to_vec(w);
+    w.push(item);
+    for e in existing {
+        w.push(e);
+    }
+}
+
+/// Retain only the entries of `w` for which `keep` returns `true`, preserving
+/// the relative order of the survivors.
+fn retain<T, F: Fn(&T) -> bool>(w: &Worker<T>, keep: F) {
+    let all = drain_to_vec(w);
+    for e in all {
+        if keep(&e) {
+            w.push(e);
+        }
     }
 }
 
@@ -544,5 +671,136 @@ mod tests {
 
         assert_eq!(q.dequeue(), Some(child_high));
         assert_eq!(q.dequeue(), Some(existing_high));
+    }
+
+    // -----------------------------------------------------------------------
+    // Backing-store swap (multi-scheduler R3): owner-side order equivalence
+    // and the Worker/Stealer integration (steal end dormant at N=1).
+    // -----------------------------------------------------------------------
+
+    /// The `Worker::new_fifo` backing must reproduce the exact owner-dequeue
+    /// order the prior `VecDeque` (push_back / pop_front) produced after a
+    /// fairness rotation: a low process (count 8) sitting in front of a normal
+    /// process (count 1) is rotated to the back so the normal runs first, then
+    /// the low process runs on a later visit. This pins the FIFO choice -- a
+    /// `new_lifo` backing would invert it and fail here.
+    #[test]
+    fn fifo_backing_preserves_rotation_order_low_behind_normal() {
+        let mut q = PriorityQueue::new();
+        let low = make_pid(1);
+        let normal = make_pid(2);
+        // Low enqueued first (front of the merged lane); normal behind it.
+        q.enqueue(low.clone(), Priority::Low);
+        q.enqueue(normal.clone(), Priority::Normal);
+
+        // The low entry (count 8) rotates to the back; normal (count 1) runs.
+        assert_eq!(q.dequeue(), Some(normal), "normal runs before rotated low");
+        // Now low is alone; the `p == rpq->last` short-circuit runs it.
+        assert_eq!(q.dequeue(), Some(low), "lone low runs next");
+        assert!(q.dequeue().is_none());
+    }
+
+    /// `remove_by_pid` (a `retain` over a `Worker` via owner drain/rebuild)
+    /// preserves the relative order of the survivors -- the same guarantee the
+    /// prior `VecDeque::retain` gave. Three normal pids, remove the first and
+    /// last, the middle survivor stays put.
+    #[test]
+    fn remove_by_pid_preserves_survivor_order_on_worker_backing() {
+        let mut q = PriorityQueue::new();
+        let p1 = make_pid(1);
+        let p2 = make_pid(2);
+        let p3 = make_pid(3);
+        let p4 = make_pid(4);
+        q.enqueue(p1.clone(), Priority::Normal);
+        q.enqueue(p2.clone(), Priority::Normal);
+        q.enqueue(p3.clone(), Priority::Normal);
+        q.enqueue(p4.clone(), Priority::Normal);
+
+        assert!(q.remove_by_pid(&p1));
+        assert!(q.remove_by_pid(&p4));
+
+        assert_eq!(q.dequeue(), Some(p2), "p2 keeps its place after rebuild");
+        assert_eq!(q.dequeue(), Some(p3), "p3 keeps its place after rebuild");
+        assert!(q.dequeue().is_none());
+    }
+
+    /// The per-level `Stealer` handles are clonable and `Send`/`Sync` (so R6
+    /// can hand them to sibling threads), and -- being dormant at N=1 -- their
+    /// presence does not perturb the owner's dequeue order. This asserts the
+    /// handles exist and that holding them changes nothing for the owner.
+    #[test]
+    fn stealers_are_dormant_and_do_not_disturb_owner_order() {
+        let mut q = PriorityQueue::new();
+        let handles = q.stealers();
+        // The handles are Send + Sync (compile-time witness for R6 threads).
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+        assert_send_sync(&handles);
+        let _cloned = handles.clone();
+
+        let p1 = make_pid(1);
+        let p2 = make_pid(2);
+        q.enqueue(p1.clone(), Priority::Normal);
+        q.enqueue(p2.clone(), Priority::Normal);
+        // Owner order is FIFO, unchanged by the live (but unconsulted) handles.
+        assert_eq!(q.dequeue(), Some(p1));
+        assert_eq!(q.dequeue(), Some(p2));
+    }
+
+    /// Work-stealing deque integration (the R6 seam, exercised here with real
+    /// threads since `dreamvm-sched` cannot build under `--cfg loom` -- it
+    /// transitively depends on `tokio::net`, which is `#![cfg(not(loom))]`;
+    /// crossbeam-deque ships its own loom suite for the deque internals). The
+    /// owner pops from one end while a thief steals from the other; assert
+    /// every pushed pid is observed exactly once across both, with no loss and
+    /// no duplication, over many runs to shake out interleavings.
+    #[test]
+    fn worker_steal_vs_pop_loses_nothing_and_duplicates_nothing() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const N: u32 = 2000;
+        for _ in 0..16 {
+            let mut q = PriorityQueue::new();
+            for id in 0..N {
+                q.enqueue(make_pid(id), Priority::Normal);
+            }
+            // The thief uses the cloned steal end of the normal lane.
+            let thief_stealer = q.stealers().normal;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = Arc::clone(&stop);
+
+            let thief = std::thread::spawn(move || {
+                let mut stolen: Vec<u32> = Vec::new();
+                while !stop_t.load(Ordering::Relaxed) {
+                    if let crossbeam_deque::Steal::Success((pid, _count)) = thief_stealer.steal() {
+                        stolen.push(pid.id());
+                    }
+                }
+                // Final drain after the owner signals done.
+                while let crossbeam_deque::Steal::Success((pid, _count)) = thief_stealer.steal() {
+                    stolen.push(pid.id());
+                }
+                stolen
+            });
+
+            // Owner drains via the fairness dequeue path.
+            let mut popped: Vec<u32> = Vec::new();
+            while let Some(pid) = q.dequeue() {
+                popped.push(pid.id());
+            }
+            stop.store(true, Ordering::Relaxed);
+            let stolen = thief.join().expect("thief thread panics");
+
+            let mut seen: HashSet<u32> = HashSet::new();
+            for id in popped.iter().chain(stolen.iter()) {
+                assert!(seen.insert(*id), "pid {id} observed twice (duplication)");
+            }
+            assert_eq!(
+                seen.len(),
+                N as usize,
+                "every pushed pid must be observed exactly once (no loss)"
+            );
+        }
     }
 }

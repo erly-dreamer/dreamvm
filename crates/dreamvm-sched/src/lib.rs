@@ -63,7 +63,7 @@ pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
-pub use queue::{Priority, PriorityQueue};
+pub use queue::{Priority, PriorityQueue, StealHandles};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, home_scheduler};
 pub use task::Task;
 
