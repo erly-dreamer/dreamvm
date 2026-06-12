@@ -51,7 +51,7 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, ReprViewMut, Term};
 use erly_symbols::Atom;
 use num_bigint::BigUint;
 use pkcs8::der::{Decode, Encode};
@@ -96,7 +96,7 @@ pub(crate) fn t_list(items: Vec<Term>) -> Term {
     items
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |acc, head| Term::cons(head, acc))
+        .fold(Term::nil(), |acc, head| Term::cons(head, acc))
 }
 
 /// BigUint -> Term: `Int` for values <= i64::MAX, `BigInt` otherwise.
@@ -105,10 +105,10 @@ fn biguint_to_int(n: &BigUint) -> Term {
         let v: u64 = n.iter_u64_digits().next().unwrap_or(0);
         Term::int(v as i64)
     } else {
-        Term(Repr::BigInt(Box::new(num_bigint::BigInt::from_biguint(
+        Term::bigint(num_bigint::BigInt::from_biguint(
             num_bigint::Sign::Plus,
             n.clone(),
-        ))))
+        ))
     }
 }
 
@@ -143,8 +143,8 @@ fn record(tag: &'static str, fields: Vec<Term>) -> Term {
 ///                `decode_encrypted_private_keyinfo/1`.
 #[bif(module = "public_key", name = "pem_decode", arity = 1, cost = 20)]
 pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
-    let pem_bytes = match &pem_bin.0 {
-        Repr::Binary(b) => b.clone(),
+    let pem_bytes = match pem_bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -935,7 +935,7 @@ fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
                 // Patch field index 3 (parameters) in the ECPrivateKey tuple.
                 // Shape: {'ECPrivateKey', version, privkey, parameters, pubkey}
                 //         [0]            [1]       [2]      [3]          [4]
-                if let Repr::Tuple(ref mut fields) = ec_key.0
+                if let ReprViewMut::Tuple(fields) = ec_key.view_mut()
                     && fields.len() >= 4
                 {
                     fields[3] = curve_term;
@@ -1218,12 +1218,12 @@ fn der_bit_str(buf: &[u8]) -> Result<(&[u8], usize), DerErr> {
 /// OTP source: `lib/public_key/src/public_key.erl:der_decode/2`.
 #[bif(module = "public_key", name = "der_decode", arity = 2, cost = 50)]
 pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exception> {
-    let type_str = match &asn1_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let type_str = match asn1_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let der = match &der_bin.0 {
-        Repr::Binary(b) => b.clone(),
+    let der = match der_bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -1253,7 +1253,7 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
 /// OTP source: `lib/public_key/src/public_key.erl:pem_entry_decode/1`.
 #[bif(module = "public_key", name = "pem_entry_decode", arity = 1, cost = 50)]
 pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
-    bif_pem_entry_decode_2_inner(pem_entry, Term(Repr::Nil))
+    bif_pem_entry_decode_2_inner(pem_entry, Term::nil())
 }
 
 /// `public_key:pem_entry_decode({Tag, DerBin, not_encrypted | CipherInfo}, Password) -> term()`
@@ -1277,28 +1277,29 @@ pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
     cost = 200
 )]
 pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, Exception> {
-    let fields = match &pem_entry.0 {
-        Repr::Tuple(f) if f.len() == 3 => f.clone(),
+    let fields = match pem_entry.view() {
+        ReprView::Tuple(f) if f.len() == 3 => f.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    let tag_str = match &fields[0].0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let tag_str = match fields[0].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    let der = match &fields[1].0 {
-        Repr::Binary(b) => b.clone(),
+    let der = match fields[1].view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
     // Check third field: not_encrypted vs {CipherStr, EncPKIDer} (PBES2 encrypted).
-    let is_not_enc = matches!(&fields[2].0, Repr::Atom(a) if a.atom().as_str() == "not_encrypted");
+    let is_not_enc =
+        matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted");
     let cipher_info = if !is_not_enc {
         // Try to extract {<<CipherStr>>, <<EncPKIDer>>} tuple.
-        match &fields[2].0 {
-            Repr::Tuple(ci) if ci.len() == 2 => match (&ci[0].0, &ci[1].0) {
-                (Repr::Binary(_), Repr::Binary(full_der)) => Some(full_der.clone()),
+        match fields[2].view() {
+            ReprView::Tuple(ci) if ci.len() == 2 => match (ci[0].view(), ci[1].view()) {
+                (ReprView::Binary(_), ReprView::Binary(full_der)) => Some(full_der.to_vec()),
                 _ => None,
             },
             _ => None,
@@ -1338,21 +1339,21 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
 /// password argument to `pem_entry_decode/2`.  We flatten both to byte slices.
 fn flatten_password(pw: &Term) -> Result<Vec<u8>, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    match &pw.0 {
-        Repr::Binary(b) => Ok((**b).clone()),
-        Repr::Nil => Ok(vec![]),
-        Repr::Cons(_) => {
+    match pw.view() {
+        ReprView::Binary(b) => Ok(b.to_vec()),
+        ReprView::Nil => Ok(vec![]),
+        ReprView::Cons(_, _) => {
             // Charlist: each element must be an integer in 0..=255.
             let mut bytes = Vec::new();
             let mut cursor = pw;
             loop {
-                match &cursor.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = cell.as_ref();
-                        match &head.0 {
-                            Repr::Int(n) if *n >= 0 && *n <= 255 => {
-                                bytes.push(*n as u8);
+                match cursor.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        match head.view() {
+                            ReprView::Int(n) if (0..=255).contains(&n) => {
+                                bytes.push(n as u8);
                             }
                             _ => return Err(bad()),
                         }
@@ -1396,13 +1397,13 @@ pub fn bif_pk_verify_4(
 ///
 /// OTP source: `public_key:format_verify_key/1`.
 fn format_verify_key(key: &Term) -> Result<(String, Term), Exception> {
-    let fields = match &key.0 {
-        Repr::Tuple(f) if !f.is_empty() => f.clone(),
+    let fields = match key.view() {
+        ReprView::Tuple(f) if !f.is_empty() => f.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    match &fields[0].0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match fields[0].view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "RSAPublicKey" if fields.len() >= 3 => {
                 // {'RSAPublicKey', N, E} -> "rsa", [E, N]
                 Ok((
@@ -1422,9 +1423,9 @@ fn format_verify_key(key: &Term) -> Result<(String, Term), Exception> {
                 try_ecdsa_key(key)
             }
         },
-        Repr::Tuple(inner) if inner.len() >= 2 => {
+        ReprView::Tuple(inner) if inner.len() >= 2 => {
             // Outer is a tuple-of-tuples: {#'ECPoint'{}, Curve}
-            if matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPoint") {
+            if matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPoint") {
                 let point = inner[1].clone();
                 let curve_term = fields
                     .get(1)
@@ -1441,14 +1442,14 @@ fn format_verify_key(key: &Term) -> Result<(String, Term), Exception> {
 }
 
 fn try_ecdsa_key(key: &Term) -> Result<(String, Term), Exception> {
-    let fields = match &key.0 {
-        Repr::Tuple(f) if f.len() >= 2 => f,
+    let fields = match key.view() {
+        ReprView::Tuple(f) if f.len() >= 2 => f,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     // {{'ECPoint', Point}, Curve}
-    if let Repr::Tuple(inner) = &fields[0].0
+    if let ReprView::Tuple(inner) = fields[0].view()
         && inner.len() >= 2
-        && let Repr::Atom(a) = &inner[0].0
+        && let ReprView::Atom(a) = inner[0].view()
         && a.atom().as_str() == "ECPoint"
     {
         let point = inner[1].clone();
@@ -1460,14 +1461,14 @@ fn try_ecdsa_key(key: &Term) -> Result<(String, Term), Exception> {
 
 /// Extract curve atom from `{'namedCurve', OidTuple}` or a direct atom.
 fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
-    match &curve_param.0 {
-        Repr::Tuple(fields) if fields.len() == 2 => {
+    match curve_param.view() {
+        ReprView::Tuple(fields) if fields.len() == 2 => {
             // {'namedCurve', OidTuple}
-            let arcs: Vec<i64> = match &fields[1].0 {
-                Repr::Tuple(elems) => elems
+            let arcs: Vec<i64> = match fields[1].view() {
+                ReprView::Tuple(elems) => elems
                     .iter()
-                    .map(|e| match &e.0 {
-                        Repr::Int(n) => *n,
+                    .map(|e| match e.view() {
+                        ReprView::Int(n) => n,
                         _ => -1,
                     })
                     .collect(),
@@ -1482,7 +1483,7 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
             };
             Ok(Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii")))
         }
-        Repr::Atom(a) => match a.atom().as_str() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "secp256r1" | "prime256v1" | "secp384r1" => Ok(curve_param.clone()),
             _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
         },
@@ -1501,7 +1502,7 @@ mod tests {
     #[test]
     fn pem_decode_empty_returns_nil() {
         let result = bif_pem_decode_1_inner(Term::binary(Vec::new())).unwrap();
-        assert_eq!(result, Term(Repr::Nil));
+        assert_eq!(result, Term::nil());
     }
 
     #[test]
@@ -1514,18 +1515,17 @@ mod tests {
     fn pem_decode_cert_produces_certificate_entry() {
         let pem = test_cert_pem();
         let result = bif_pem_decode_1_inner(Term::binary(pem.into_bytes())).unwrap();
-        let Repr::Cons(ref cell) = result.0 else {
+        let ReprView::Cons(entry, tail) = result.view() else {
             panic!("expected list")
         };
-        let (ref entry, ref tail) = **cell;
-        assert_eq!(*tail, Term(Repr::Nil));
-        let Repr::Tuple(ref f) = entry.0 else {
+        assert_eq!(*tail, Term::nil());
+        let ReprView::Tuple(f) = entry.view() else {
             panic!("expected tuple")
         };
         assert_eq!(f.len(), 3);
-        assert!(matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "Certificate"));
-        assert!(matches!(&f[1].0, Repr::Binary(_)));
-        assert!(matches!(&f[2].0, Repr::Atom(a) if a.atom().as_str() == "not_encrypted"));
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Certificate"));
+        assert!(matches!(f[1].view(), ReprView::Binary(_)));
+        assert!(matches!(f[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted"));
     }
 
     #[test]
@@ -1536,13 +1536,19 @@ mod tests {
             Term::binary(pub_der),
         )
         .unwrap();
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple")
         };
         assert_eq!(f.len(), 3);
-        assert!(matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPublicKey"));
-        assert!(matches!(&f[1].0, Repr::Int(_) | Repr::BigInt(_)));
-        assert!(matches!(&f[2].0, Repr::Int(_) | Repr::BigInt(_)));
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey"));
+        assert!(matches!(
+            f[1].view(),
+            ReprView::Int(_) | ReprView::BigInt(_)
+        ));
+        assert!(matches!(
+            f[2].view(),
+            ReprView::Int(_) | ReprView::BigInt(_)
+        ));
     }
 
     #[test]
@@ -1558,15 +1564,15 @@ mod tests {
             Term::binary(priv_der),
         )
         .unwrap();
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple")
         };
         // tag + 10 fields = 11
         assert_eq!(f.len(), 11);
-        assert!(matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"));
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"));
         // version: OTP probe shows 'two-prime' atom (PKCS1-Version named integer 0).
         assert!(
-            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "two-prime"),
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "two-prime"),
             "version must be atom 'two-prime' (OTP PKCS1-Version named integer), got {:?}",
             f[1]
         );
@@ -1581,11 +1587,11 @@ mod tests {
             Term::binary(der),
         )
         .unwrap();
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple")
         };
         assert_eq!(f.len(), 4);
-        assert!(matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "OTPCertificate"));
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "OTPCertificate"));
     }
 
     #[test]
@@ -1626,7 +1632,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "valid RSA signature must verify as true"
         );
     }
@@ -1660,25 +1666,25 @@ mod tests {
         // Must decode to the inner RSAPrivateKey:
         // {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
         // OTP probe (OTP 29.0.1): version field is atom 'two-prime' (PKCS1-Version named integer 0).
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple, got {:?}", result)
         };
         assert_eq!(f.len(), 11, "RSAPrivateKey has tag + 10 fields");
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
             "tag must be RSAPrivateKey"
         );
         assert!(
-            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "two-prime"),
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "two-prime"),
             "version must be atom 'two-prime', got {:?}",
             f[1]
         );
         assert!(
-            matches!(&f[2].0, Repr::Int(_) | Repr::BigInt(_)),
+            matches!(f[2].view(), ReprView::Int(_) | ReprView::BigInt(_)),
             "N must be integer"
         );
         assert!(
-            matches!(&f[3].0, Repr::Int(_) | Repr::BigInt(_)),
+            matches!(f[3].view(), ReprView::Int(_) | ReprView::BigInt(_)),
             "E must be integer"
         );
     }
@@ -1699,7 +1705,7 @@ mod tests {
         )
         .unwrap();
         // {'ECPrivateKey', ecPrivkeyVer1, PrivKey, {namedCurve, OidTuple}, PubKey, asn1_NOVALUE}
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple, got {:?}", result)
         };
         assert_eq!(
@@ -1708,36 +1714,36 @@ mod tests {
             "ECPrivateKey 6-tuple: tag + version + privkey + params + pubkey + attributes"
         );
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
             "tag must be ECPrivateKey"
         );
         // version: ecPrivkeyVer1 atom (OTP ASN.1: INTEGER { ecPrivkeyVer1(1) })
         assert!(
-            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
             "version must be atom ecPrivkeyVer1, got {:?}",
             f[1]
         );
         assert!(
-            matches!(&f[2].0, Repr::Binary(_)),
+            matches!(f[2].view(), ReprView::Binary(_)),
             "private key must be binary"
         );
         // parameters must be {'namedCurve', {1,2,840,10045,3,1,7}} for P-256
-        let Repr::Tuple(ref params) = f[3].0 else {
+        let ReprView::Tuple(params) = f[3].view() else {
             panic!("parameters must be a tuple, got {:?}", f[3])
         };
         assert_eq!(params.len(), 2, "namedCurve tuple has 2 elements");
         assert!(
-            matches!(&params[0].0, Repr::Atom(a) if a.atom().as_str() == "namedCurve"),
+            matches!(params[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve"),
             "parameters tag must be namedCurve"
         );
         // P-256 OID: 1.2.840.10045.3.1.7
-        let Repr::Tuple(ref arcs) = params[1].0 else {
+        let ReprView::Tuple(arcs) = params[1].view() else {
             panic!("OID must be a tuple")
         };
         let arc_vals: Vec<i64> = arcs
             .iter()
-            .map(|t| match &t.0 {
-                Repr::Int(n) => *n,
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
                 _ => -1,
             })
             .collect();
@@ -1748,13 +1754,13 @@ mod tests {
         );
         // publicKey may be present as binary or asn1_NOVALUE
         assert!(
-            matches!(&f[4].0, Repr::Binary(_) | Repr::Atom(_)),
+            matches!(f[4].view(), ReprView::Binary(_) | ReprView::Atom(_)),
             "publicKey must be binary or asn1_NOVALUE, got {:?}",
             f[4]
         );
         // attributes = asn1_NOVALUE
         assert!(
-            matches!(&f[5].0, Repr::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            matches!(f[5].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
             "attributes must be asn1_NOVALUE, got {:?}",
             f[5]
         );
@@ -1780,21 +1786,21 @@ mod tests {
             Term::binary(sec1_der),
         )
         .unwrap();
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple, got {:?}", result)
         };
         assert_eq!(f.len(), 6, "ECPrivateKey 6-tuple: tag + 5 fields");
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
             "tag must be ECPrivateKey"
         );
         assert!(
-            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
             "version must be atom ecPrivkeyVer1 (not integer 1), got {:?}",
             f[1]
         );
         assert!(
-            matches!(&f[5].0, Repr::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            matches!(f[5].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
             "attributes (field 5) must be asn1_NOVALUE, got {:?}",
             f[5]
         );
@@ -1809,11 +1815,11 @@ mod tests {
             Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
         ]);
         let result = bif_pem_entry_decode_1_inner(entry).unwrap();
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple")
         };
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
             "pem_entry_decode of PrivateKeyInfo RSA must yield RSAPrivateKey record"
         );
     }
@@ -1923,33 +1929,33 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
         let pem = encrypted_rsa_aes256_pem();
         let result = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
         // Must be a non-empty list.
-        let Repr::Cons(ref cell) = result.0 else {
+        let ReprView::Cons(cell_h, cell_t) = result.view() else {
             panic!(
                 "expected non-empty list for encrypted PKCS#8 PEM, got {:?}",
                 result
             )
         };
-        let (ref entry, ref tail) = **cell;
-        assert_eq!(*tail, Term(Repr::Nil), "expected exactly one entry");
-        let Repr::Tuple(ref f) = entry.0 else {
+        let (entry, tail) = (cell_h, cell_t);
+        assert_eq!(*tail, Term::nil(), "expected exactly one entry");
+        let ReprView::Tuple(f) = entry.view() else {
             panic!("expected tuple entry")
         };
         assert_eq!(f.len(), 3, "PEM entry must be a 3-tuple");
         // Tag must be 'PrivateKeyInfo' (OTP probe confirmed).
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "PrivateKeyInfo"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "PrivateKeyInfo"),
             "tag must be 'PrivateKeyInfo', got {:?}",
             f[0]
         );
         // Der field must be a non-empty binary (the encryptedData bytes).
         assert!(
-            matches!(&f[1].0, Repr::Binary(b) if !b.is_empty()),
+            matches!(f[1].view(), ReprView::Binary(b) if !b.is_empty()),
             "encrypted data must be a non-empty binary, got {:?}",
             f[1]
         );
         // Third field must NOT be 'not_encrypted'.
         assert!(
-            !matches!(&f[2].0, Repr::Atom(a) if a.atom().as_str() == "not_encrypted"),
+            !matches!(f[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted"),
             "encrypted entry must not have 'not_encrypted' as third field"
         );
     }
@@ -1965,14 +1971,14 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     fn pem_entry_decode_encrypted_rsa_aes256_yields_rsa_private_key() {
         let pem = encrypted_rsa_aes256_pem();
         let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
-        let Repr::Cons(ref cell) = entries.0 else {
+        let ReprView::Cons(cell_h, cell_t) = entries.view() else {
             panic!("pem_decode returned empty list -- pem_decode test should catch this first")
         };
-        let (entry, _) = cell.as_ref();
+        let (entry, _) = (cell_h, cell_t);
         let password = Term::binary(b"secretpassword".to_vec());
         let result = bif_pem_entry_decode_2_inner(entry.clone(), password).unwrap();
         // OTP probe: result is RSAPrivateKey 11-tuple, field[1] = 'two-prime'.
-        let Repr::Tuple(ref f) = result.0 else {
+        let ReprView::Tuple(f) = result.view() else {
             panic!("expected RSAPrivateKey tuple, got {:?}", result)
         };
         assert_eq!(
@@ -1981,17 +1987,17 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
             "RSAPrivateKey must be an 11-tuple (tag + 10 fields)"
         );
         assert!(
-            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
             "tag must be 'RSAPrivateKey', got {:?}",
             f[0]
         );
         assert!(
-            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "two-prime"),
+            matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "two-prime"),
             "version must be atom 'two-prime', got {:?}",
             f[1]
         );
         assert!(
-            matches!(&f[2].0, Repr::Int(_) | Repr::BigInt(_)),
+            matches!(f[2].view(), ReprView::Int(_) | ReprView::BigInt(_)),
             "N must be integer, got {:?}",
             f[2]
         );
@@ -2003,10 +2009,10 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     fn pem_entry_decode_encrypted_wrong_password_errors() {
         let pem = encrypted_rsa_aes256_pem();
         let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
-        let Repr::Cons(ref cell) = entries.0 else {
+        let ReprView::Cons(cell_h, cell_t) = entries.view() else {
             return; // pem_decode test catches this case
         };
-        let (entry, _) = cell.as_ref();
+        let (entry, _) = (cell_h, cell_t);
         let bad_pw = Term::binary(b"wrongpassword".to_vec());
         let result = bif_pem_entry_decode_2_inner(entry.clone(), bad_pw);
         assert!(result.is_err(), "wrong password must return an error");
@@ -2018,10 +2024,10 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     fn pem_entry_decode_1_on_encrypted_entry_errors() {
         let pem = encrypted_rsa_aes256_pem();
         let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).unwrap();
-        let Repr::Cons(ref cell) = entries.0 else {
+        let ReprView::Cons(cell_h, cell_t) = entries.view() else {
             return; // pem_decode test catches this case
         };
-        let (entry, _) = cell.as_ref();
+        let (entry, _) = (cell_h, cell_t);
         let result = bif_pem_entry_decode_1_inner(entry.clone());
         assert!(
             result.is_err(),

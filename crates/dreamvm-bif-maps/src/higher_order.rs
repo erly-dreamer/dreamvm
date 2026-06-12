@@ -37,7 +37,7 @@ use crate::helpers::{
     as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put, map_repr,
     map_repr_get,
 };
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
 #[inline]
@@ -520,7 +520,7 @@ fn merge_slices_maps<P: BifProcess + ?Sized>(
     while ai < a.len() && bi < b.len() {
         process.charge_reductions(1);
         let r = process.apply_fun(fun, &[a[ai].clone(), b[bi].clone()], reborrow_ctx(ctx))?;
-        let take_a = !matches!(&r.0, Repr::Atom(at) if at.atom().as_str() == "false");
+        let take_a = !matches!(r.view(), ReprView::Atom(at) if at.atom().as_str() == "false");
         if take_a {
             dst[di] = a[ai].clone();
             ai += 1;
@@ -550,7 +550,7 @@ fn merge_slices_maps<P: BifProcess + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     // -----------------------------------------------------------------------
     // Stub BifProcess for unit testing (no interpreter needed).
@@ -580,29 +580,29 @@ mod tests {
             // The HO BIFs now guard on `is_function(Fun, N)`, so the real
             // dispatch path only ever calls `apply_fun` with a `Repr::Fun`.
             // The stub encodes the "which fun" code in `FunClosure::index`.
-            let code = match &fun_term.0 {
-                Repr::Fun(f) => f.index,
+            let code = match fun_term.view() {
+                ReprView::Fun(f) => f.index,
                 _ => return Err(Exception::badarg_no_interner()),
             };
             match code {
                 // arity-1 fun: (V) -> V + 100 (used by update_with tests)
-                6 => match &args[0].0 {
-                    Repr::Int(v) => Ok(Term(Repr::Int(v + 100))),
+                6 => match args[0].view() {
+                    ReprView::Int(v) => Ok(Term::int(v + 100)),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 3-arity combiner: (K, V1, V2) -> V1 + V2 (sum values)
-                7 => match (&args[1].0, &args[2].0) {
-                    (Repr::Int(v1), Repr::Int(v2)) => Ok(Term(Repr::Int(v1 + v2))),
+                7 => match (args[1].view(), args[2].view()) {
+                    (ReprView::Int(v1), ReprView::Int(v2)) => Ok(Term::int(v1 + v2)),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 3-arity combiner: (K, V1, V2) -> V1 * V2 (product values)
-                8 => match (&args[1].0, &args[2].0) {
-                    (Repr::Int(v1), Repr::Int(v2)) => Ok(Term(Repr::Int(v1 * v2))),
+                8 => match (args[1].view(), args[2].view()) {
+                    (ReprView::Int(v1), ReprView::Int(v2)) => Ok(Term::int(v1 * v2)),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 // 2-arity ordering fun: (A, B) -> A =< B
-                9 => match (&args[0].0, &args[1].0) {
-                    (Repr::Int(a), Repr::Int(b)) => Ok(bool_atom(*a <= *b)),
+                9 => match (args[0].view(), args[1].view()) {
+                    (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_atom(a <= b)),
                     _ => Err(Exception::badarg_no_interner()),
                 },
                 _ => Err(Exception::badarg_no_interner()),
@@ -642,7 +642,7 @@ mod tests {
     }
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     /// A 3-arity combiner fun (for merge_with / intersect_with tests).
@@ -939,12 +939,12 @@ mod tests {
         let m = int_map(vec![(2, 20), (1, 10), (3, 30)]);
         // fun(9): (A, B) -> A =< B -- ascending order.
         let r = maps_iterator_2_fun_ho(&mut proc, None, &[m.clone(), fun_of_arity(9, 2)]).unwrap();
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected [Keys | Map] Cons");
         };
-        let keys = crate::helpers::list_to_vec(&cell.0).expect("path is a proper key list");
+        let keys = crate::helpers::list_to_vec(cell_h).expect("path is a proper key list");
         assert_eq!(keys, vec![int(1), int(2), int(3)]);
-        assert_eq!(cell.1, m, "tail must be the map");
+        assert_eq!(*cell_t, m, "tail must be the map");
     }
 
     /// Fun-order iterator on a non-map raises badarg (NOT badmap): iterator/2

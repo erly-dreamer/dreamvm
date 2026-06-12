@@ -24,7 +24,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -166,8 +166,8 @@ fn code_loading_pipeline_end_to_end() {
     compile(&erlc, &dir, "code_pipeline_caller", &caller_src);
 
     let value = drive_caller(&dir, "code_pipeline_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "module_loaded must return true after finish_loading"
@@ -201,8 +201,8 @@ fn finish_after_on_load_stub_returns_ok() {
     );
 
     let value = drive_caller(&dir, "finish_after_stub_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "stub_ok",
             "finish_after_on_load stub must return ok"
@@ -238,8 +238,8 @@ fn finish_loading_badarg_on_non_handle_list() {
     );
 
     let value = drive_caller(&dir, "finish_loading_badarg_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "caught_badarg",
             "finish_loading with invalid handle must raise badarg"
@@ -281,8 +281,8 @@ fn code_root_dir_and_lib_dir_return_strings() {
     );
 
     let value = drive_caller(&dir, "root_dir_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "ok",
             "code:root_dir/0 and code:lib_dir/0 must return non-empty charlists"
@@ -340,8 +340,8 @@ fn code_load_binary_loads_module_from_bytes() {
     compile(&erlc, &dir, "lb_caller", &caller_src);
 
     let value = drive_caller(&dir, "lb_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "loaded_ok",
             "code:load_binary/3 must load the module and make is_loaded return {{file,_}}"
@@ -435,8 +435,8 @@ fn code_soft_purge_and_check_old_code_lifecycle() {
     compile(&erlc, &dir, "purge_lifecycle_caller", &caller_src);
 
     let value = drive_caller(&dir, "purge_lifecycle_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "lifecycle_ok",
             "two-version lifecycle (load -> upgrade -> check_old -> soft_purge) must work"
@@ -519,8 +519,8 @@ fn code_atomic_load_commits_batch() {
     compile(&erlc, &dir, "al_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "atomic_ok",
             "code:atomic_load/1 must commit all modules and make them is_loaded"
@@ -569,8 +569,8 @@ fn code_atomic_load_partial_failure_commits_nothing() {
     );
 
     let value = drive_caller(&dir, "al_pf_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "partial_ok",
             "a failing entry must poison the batch; nothing committed"
@@ -614,8 +614,8 @@ fn code_atomic_load_rejects_duplicated_module() {
     );
 
     let value = drive_caller(&dir, "al_dup_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "dup_ok",
             "a duplicated module must reject the batch with reason `duplicated`"
@@ -698,8 +698,8 @@ fn code_atomic_load_rejects_not_purged_and_commits_nothing() {
     compile(&erlc, &dir, "al_np_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_np_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "np_ok",
             "old code must reject the batch with `not_purged`, committing nothing"
@@ -744,8 +744,8 @@ fn code_atomic_load_rejects_on_load_module() {
     );
 
     let value = drive_caller(&dir, "al_onload_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "onload_ok",
             "an -on_load module must reject the batch with `on_load_not_allowed`"
@@ -793,8 +793,8 @@ fn code_atomic_load_duplicated_wins_over_badfile() {
     );
 
     let value = drive_caller(&dir, "al_dvb_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "dvb_ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "dvb_ok"),
         _ => panic!("expected dvb_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -825,8 +825,8 @@ fn code_atomic_load_duplicated_wins_over_nofile() {
     );
 
     let value = drive_caller(&dir, "al_dm_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "dm_ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "dm_ok"),
         _ => panic!("expected dm_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -855,8 +855,8 @@ fn code_atomic_load_triple_duplicate_yields_two_entries() {
     );
 
     let value = drive_caller(&dir, "al_td_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "td_ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "td_ok"),
         _ => panic!("expected td_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -898,8 +898,8 @@ fn code_atomic_load_badfile_wins_over_on_load() {
     );
 
     let value = drive_caller(&dir, "al_bvo_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "bvo_ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "bvo_ok"),
         _ => panic!("expected bvo_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -932,8 +932,8 @@ fn code_atomic_load_binary_form_errors_precede_atom_form() {
     );
 
     let value = drive_caller(&dir, "al_eo_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "eo_ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "eo_ok"),
         _ => panic!("expected eo_ok, got {value:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -971,9 +971,9 @@ fn code_atomic_load_malformed_element_raises_function_clause() {
     );
 
     let value = drive_caller(&dir, "al_be_caller");
-    match &value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-            (Repr::Atom(a), Repr::Atom(b)) => {
+    match value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(a), ReprView::Atom(b)) => {
                 assert_eq!(a.atom().as_str(), "fc1", "non-atom module must raise");
                 assert_eq!(b.atom().as_str(), "fc2", "binary filename must raise");
             }
@@ -1010,8 +1010,8 @@ fn code_atomic_load_non_list_raises_function_clause() {
     );
 
     let value = drive_caller(&dir, "al_nonlist_caller");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "fc_ok",
             "a non-list argument must raise function_clause, not return a tuple"

@@ -49,7 +49,7 @@
 //! generated ASN.1 modules when encoding DER structures.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::iolist::flatten_iolist;
 
@@ -104,7 +104,7 @@ pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
             // OTP lines 1220-1222: {error, '1'} = {error, 49} for ASN1_ERROR,
             // returned as a normal value.
             let error_atom = Term::atom("error".parse().expect("static atom"));
-            let tuple = Term::tuple(vec![error_atom, Term(Repr::Int(PER_ASN1_ERROR_CODE))]);
+            let tuple = Term::tuple(vec![error_atom, Term::int(PER_ASN1_ERROR_CODE)]);
             Ok(tuple)
         }
     }
@@ -545,14 +545,15 @@ fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprOwned;
 
     /// Helper: run `encode_per_complete` over raw instruction bytes and return
     /// the output bytes, asserting success.
     fn complete(bytes: &[u8]) -> Vec<u8> {
         let result = encode_per_complete_inner(Term::binary(bytes.to_vec()))
             .expect("encode_per_complete must succeed");
-        match result.into_repr() {
-            Repr::Binary(b) => *b,
+        match result.into_repr_owned() {
+            ReprOwned::Binary(b) => b,
             other => panic!("expected Binary, got {other:?}"),
         }
     }
@@ -584,6 +585,6 @@ mod tests {
     /// Non-iolist input returns badarg.
     #[test]
     fn non_iolist_input_errors() {
-        assert!(encode_per_complete_inner(Term(Repr::Int(5))).is_err());
+        assert!(encode_per_complete_inner(Term::int(5)).is_err());
     }
 }

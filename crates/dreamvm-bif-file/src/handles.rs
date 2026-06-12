@@ -51,7 +51,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_file::PosixError;
 use erly_file_host_core::posix::io_error_to_posix;
 use erly_symbols::Atom;
@@ -241,26 +241,26 @@ pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
 ///
 /// Returns `Err(badarg)` for any other shape.
 pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> {
-    let Repr::Tuple(elems) = &term.0 else {
+    let ReprView::Tuple(elems) = term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if elems.len() != 3 {
         return Err(Exception::badarg_no_interner());
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if tag.atom().as_str() != "file_descriptor" {
         return Err(Exception::badarg_no_interner());
     }
     // element 2 must be `prim_file` (DREAM's module name in the fd).
-    let Repr::Atom(module) = &elems[1].0 else {
+    let ReprView::Atom(module) = elems[1].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if module.atom().as_str() != "prim_file" {
         return Err(Exception::badarg_no_interner());
     }
-    let Repr::Resource(ref res_ref) = elems[2].0 else {
+    let ReprView::Resource(res_ref) = elems[2].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if res_ref.type_name() != std::any::type_name::<PrimFileHandle>() {
@@ -296,11 +296,11 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
     };
     let mut cur = modes;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "write" => m.write = true,
                         "append" => m.append = true,
                         "read" => m.read = true,
@@ -310,11 +310,11 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
                         _ => {}
                     },
                     // {read_ahead, N}, {delayed_write, ...} -- inert.
-                    Repr::Tuple(_) => {}
+                    ReprView::Tuple(_) => {}
                     // Anything else in the mode list is a badarg.
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             // Improper list -- badarg.
             _ => return Err(Exception::badarg_no_interner()),

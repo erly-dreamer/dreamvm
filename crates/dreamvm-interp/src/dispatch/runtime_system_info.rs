@@ -4,7 +4,7 @@
 //! `dispatch::runtime_memory`. Note: `system_info(memory)` is NOT a valid OTP key;
 //! use `erlang:memory/0` instead.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::ProcessBifCtx;
 
@@ -233,7 +233,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // documented to return `not_supported` on some builds, and OTP code
         // that calls it typically guards or ignores an empty list).
         // OTP source: `erl_bif_info.c::system_info_1` `am_allocated_areas`.
-        "allocated_areas" => Some(Term(Repr::Nil)),
+        "allocated_areas" => Some(Term::nil()),
 
         // `lock_counting` -- whether lock-counting profiling is active.
         // OTP source: `erl_bif_info.c::system_info_1` `ERTS_IS_ATOM_STR("lock_counting", ...)`;
@@ -641,7 +641,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 mod tests {
     use dreamvm_bif_erlang::ProcessBifTable;
     use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
     use std::sync::Arc;
 
     use crate::ProcessBifCtx;
@@ -666,11 +666,11 @@ mod tests {
         // erl_time.h ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units:
         //   (MIN_SMALL / 1e9) * 1e9 with C truncating division.
         let t = si("start_time").expect("start_time must be Some");
-        match &t.0 {
-            Repr::Int(n) => {
-                assert!(*n < 0, "start_time must be negative integer, got {n}");
+        match t.view() {
+            ReprView::Int(n) => {
+                assert!(n < 0, "start_time must be negative integer, got {n}");
                 assert_eq!(
-                    *n, -576_460_752_000_000_000_i64,
+                    n, -576_460_752_000_000_000_i64,
                     "start_time must match OTP 29 constant"
                 );
             }
@@ -682,11 +682,11 @@ mod tests {
     fn end_time_is_positive_integer() {
         // OTP 29.0.1 verified: erlang:system_info(end_time) = 8646911283000000000.
         let t = si("end_time").expect("end_time must be Some");
-        match &t.0 {
-            Repr::Int(n) => {
-                assert!(*n > 0, "end_time must be positive integer, got {n}");
+        match t.view() {
+            ReprView::Int(n) => {
+                assert!(n > 0, "end_time must be positive integer, got {n}");
                 assert_eq!(
-                    *n, 8_646_911_283_000_000_000_i64,
+                    n, 8_646_911_283_000_000_000_i64,
                     "end_time must match OTP 29 constant"
                 );
             }
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn time_warp_mode_is_no_time_warp_atom() {
         let t = si("time_warp_mode").expect("time_warp_mode must be Some");
-        let Repr::Atom(ref a) = t.0 else {
+        let ReprView::Atom(a) = t.view() else {
             panic!("time_warp_mode must be Atom");
         };
         assert_eq!(a.atom().as_str(), "no_time_warp");
@@ -708,7 +708,7 @@ mod tests {
         // DREAM runs no_time_warp: time offset is in state FINAL.
         // OTP erl_bif_info.c line 2838: returns am_final for ERTS_TIME_OFFSET_FINAL.
         let t = si("time_offset").expect("time_offset must be Some");
-        let Repr::Atom(ref a) = t.0 else {
+        let ReprView::Atom(a) = t.view() else {
             panic!("time_offset must be Atom, not integer (was broken before this fix)");
         };
         assert_eq!(
@@ -722,19 +722,19 @@ mod tests {
     fn os_monotonic_time_source_has_correct_shape() {
         let t = si("os_monotonic_time_source").expect("must be Some");
         let func = proplist_find(&t, "function").expect("must have {function, ...}");
-        let Repr::Atom(ref a) = func.0 else {
+        let ReprView::Atom(a) = func.view() else {
             panic!("function value must be atom");
         };
         assert_eq!(a.atom().as_str(), "clock_gettime");
 
         let clock_id = proplist_find(&t, "clock_id").expect("must have {clock_id, ...}");
-        let Repr::Atom(ref b) = clock_id.0 else {
+        let ReprView::Atom(b) = clock_id.view() else {
             panic!("clock_id value must be atom");
         };
         assert_eq!(b.atom().as_str(), "CLOCK_MONOTONIC");
 
         let res = proplist_find(&t, "resolution").expect("must have {resolution, ...}");
-        assert!(matches!(res.0, Repr::Int(1_000_000_000)));
+        assert!(matches!(res.view(), ReprView::Int(1_000_000_000)));
     }
 
     #[test]
@@ -797,13 +797,13 @@ mod tests {
     fn os_system_time_source_has_correct_shape() {
         let t = si("os_system_time_source").expect("must be Some");
         let func = proplist_find(&t, "function").expect("must have {function, ...}");
-        let Repr::Atom(ref a) = func.0 else {
+        let ReprView::Atom(a) = func.view() else {
             panic!("function value must be atom");
         };
         assert_eq!(a.atom().as_str(), "clock_gettime");
 
         let clock_id = proplist_find(&t, "clock_id").expect("must have {clock_id, ...}");
-        let Repr::Atom(ref b) = clock_id.0 else {
+        let ReprView::Atom(b) = clock_id.view() else {
             panic!("clock_id value must be atom");
         };
         assert_eq!(b.atom().as_str(), "CLOCK_REALTIME");
@@ -830,13 +830,13 @@ mod tests {
         );
 
         // The map must contain `include_shared_binaries` (OTP 4-key shape).
-        let has_isb = match &t.0 {
-            Repr::Map(sm) => sm
+        let has_isb = match t.view() {
+            ReprView::Map(sm) => sm
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
-            Repr::HamtMap(hamt) => hamt
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            ReprView::HamtMap(hamt) => hamt
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
             _ => false,
         };
         assert!(
@@ -847,9 +847,9 @@ mod tests {
         );
 
         // `size` key must be 0 (default: no limit).
-        let size_val = match &t.0 {
-            Repr::Map(sm) => sm.iter().find_map(|(k, v)| {
-                if matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "size") {
+        let size_val = match t.view() {
+            ReprView::Map(sm) => sm.iter().find_map(|(k, v)| {
+                if matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "size") {
                     Some(v.clone())
                 } else {
                     None
@@ -889,9 +889,9 @@ mod tests {
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         let t =
             super::system_info_value("process_limit", &ctx).expect("process_limit must be Some");
-        match &t.0 {
-            Repr::Int(n) => assert_eq!(
-                *n, 1_048_576_i64,
+        match t.view() {
+            ReprView::Int(n) => assert_eq!(
+                n, 1_048_576_i64,
                 "process_limit must be 1048576 (OTP ERTS_DEFAULT_MAX_PROCESSES); \
                  was hardcoded 262144 before the fix"
             ),
@@ -911,9 +911,9 @@ mod tests {
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         let t =
             super::system_info_value("process_limit", &ctx).expect("process_limit must be Some");
-        match &t.0 {
-            Repr::Int(n) => assert_eq!(
-                *n, 131_072_i64,
+        match t.view() {
+            ReprView::Int(n) => assert_eq!(
+                n, 131_072_i64,
                 "process_limit must reflect custom set_max_processes(131072)"
             ),
             other => panic!("process_limit must be Repr::Int, got {other:?}"),
@@ -945,9 +945,9 @@ mod tests {
         // With no port table wired into ctx, system_info(port_limit) falls back
         // to PortTable::DEFAULT_MAX_PORTS.
         let t = si("port_limit").expect("port_limit must be Some");
-        match &t.0 {
-            Repr::Int(n) => assert_eq!(
-                *n,
+        match t.view() {
+            ReprView::Int(n) => assert_eq!(
+                n,
                 dreamvm_port::PortTable::DEFAULT_MAX_PORTS as i64,
                 "port_limit fallback must be PortTable::DEFAULT_MAX_PORTS = {}",
                 dreamvm_port::PortTable::DEFAULT_MAX_PORTS,
@@ -972,9 +972,9 @@ mod tests {
         ctx.port_table = Some(&mut port_table);
 
         let t = super::system_info_value("port_limit", &ctx).expect("port_limit must be Some");
-        match &t.0 {
-            Repr::Int(n) => assert_eq!(
-                *n, 32_768_i64,
+        match t.view() {
+            ReprView::Int(n) => assert_eq!(
+                n, 32_768_i64,
                 "port_limit must reflect custom set_max_ports(32768)"
             ),
             other => panic!("port_limit must be Repr::Int, got {other:?}"),
@@ -995,7 +995,7 @@ mod tests {
         let val = proplist_find(&t, "max_heap_size")
             .expect("garbage_collection must contain {max_heap_size, _}");
         assert!(
-            matches!(val.0, Repr::Int(0)),
+            matches!(val.view(), ReprView::Int(0)),
             "garbage_collection max_heap_size must be integer 0 (OTP erl_bif_info.c:2905), \
              not a map; got {:?}",
             val.0
@@ -1010,8 +1010,8 @@ mod tests {
     #[test]
     fn multi_scheduling_returns_enabled() {
         let t = si("multi_scheduling").expect("multi_scheduling must be Some");
-        match &t.0 {
-            Repr::Atom(a) => assert_eq!(
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "enabled",
                 "multi_scheduling must be 'enabled' (OTP erl_bif_info.c:2790); got '{}'",
@@ -1048,19 +1048,19 @@ mod tests {
         let mut names: Vec<String> = Vec::new();
         let mut cur = t.clone();
         loop {
-            match &cur.0 {
-                Repr::Cons(pair) => {
-                    let head = &pair.0;
-                    let tail = pair.1.clone();
-                    match &head.0 {
-                        Repr::Atom(a) => names.push(a.atom().as_str().to_owned()),
+            match cur.view() {
+                ReprView::Cons(pair_h, pair_t) => {
+                    let head = &pair_h;
+                    let tail = pair_t.clone();
+                    match head.view() {
+                        ReprView::Atom(a) => names.push(a.atom().as_str().to_owned()),
                         other => {
                             panic!("alloc_util_allocators element must be atom, got {other:?}")
                         }
                     }
                     cur = tail;
                 }
-                Repr::Nil => break,
+                ReprView::Nil => break,
                 other => panic!("alloc_util_allocators must be a proper list, got {other:?}"),
             }
         }
@@ -1135,8 +1135,8 @@ mod tests {
     #[test]
     fn cpu_topology_returns_undefined_atom() {
         let t = si("cpu_topology").expect("cpu_topology must return Some (the atom `undefined`)");
-        match &t.0 {
-            Repr::Atom(a) => assert_eq!(
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "undefined",
                 "system_info(cpu_topology) must be the atom `undefined` -- \
@@ -1155,17 +1155,17 @@ mod tests {
     fn proplist_find(list: &Term, key: &str) -> Option<Term> {
         let mut cur = list.clone();
         loop {
-            match &cur.0 {
-                Repr::Cons(pair) => {
-                    let head = &pair.0;
-                    if let Repr::Tuple(elems) = &head.0
+            match cur.view() {
+                ReprView::Cons(pair_h, pair_t) => {
+                    let head = &pair_h;
+                    if let ReprView::Tuple(elems) = head.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == key
                     {
                         return Some(elems[1].clone());
                     }
-                    let next = pair.1.clone();
+                    let next = pair_t.clone();
                     cur = next;
                 }
                 _ => return None,

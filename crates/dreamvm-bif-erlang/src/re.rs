@@ -53,7 +53,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
 use regex::bytes::Regex;
 
 /// Compiled-regex resource backing `Repr::Resource` for `re:compile/2` output.
@@ -98,7 +98,7 @@ fn with_regex<F, R>(term: &Term, f: F) -> Option<R>
 where
     F: FnOnce(&Regex) -> R,
 {
-    let Repr::Resource(res) = &term.0 else {
+    let ReprView::Resource(res) = term.view() else {
         return None;
     };
     if res.type_name() != std::any::type_name::<CompiledRegex>() {
@@ -111,20 +111,20 @@ where
 
 /// Extract a UTF-8 string from a Term that is either a binary or a charlist.
 fn term_to_string(term: &Term) -> Option<String> {
-    match &term.0 {
-        Repr::Binary(bytes) => std::str::from_utf8(bytes).ok().map(|s| s.to_owned()),
-        Repr::Nil => Some(String::new()),
-        Repr::Cons(_) => {
+    match term.view() {
+        ReprView::Binary(bytes) => std::str::from_utf8(bytes).ok().map(|s| s.to_owned()),
+        ReprView::Nil => Some(String::new()),
+        ReprView::Cons(_, _) => {
             let mut s = String::new();
             let mut cur = term.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        let cp = match &head.0 {
-                            Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                                char::from_u32(*n as u32)?
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        let cp = match head.view() {
+                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                char::from_u32(n as u32)?
                             }
                             _ => return None,
                         };
@@ -141,10 +141,10 @@ fn term_to_string(term: &Term) -> Option<String> {
 }
 
 fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
-    match &term.0 {
-        Repr::Binary(bytes) => Some((**bytes).clone()),
-        Repr::Nil => Some(Vec::new()),
-        Repr::Cons(_) => term_to_string(term).map(String::into_bytes),
+    match term.view() {
+        ReprView::Binary(bytes) => Some(bytes.to_vec()),
+        ReprView::Nil => Some(Vec::new()),
+        ReprView::Cons(_, _) => term_to_string(term).map(String::into_bytes),
         _ => None,
     }
 }
@@ -231,12 +231,12 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
     let mut f = CompileFlags::default();
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(f),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(f),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "caseless" => f.case_insensitive = true,
                         "multiline" => f.multi_line = true,
                         "dotall" => f.dot_matches_new_line = true,
@@ -282,8 +282,8 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                         "newline" => {}
                         _ => return None,
                     },
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        if let Repr::Atom(a) = &elems[0].0 {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        if let ReprView::Atom(a) = elems[0].view() {
                             match a.atom().as_str() {
                                 "newline" | "return" | "capture" => {}
                                 _ => return None,
@@ -575,13 +575,13 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
 /// atom or the unwrapped pattern/options fail to compile.
 #[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10)]
 pub fn bif_re_import_1(exported: Term) -> Result<Term, Exception> {
-    let Repr::Tuple(elems) = &exported.0 else {
+    let ReprView::Tuple(elems) = exported.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if elems.len() != 5 {
         return Err(Exception::badarg_no_interner());
     }
-    let Repr::Atom(head) = &elems[0].0 else {
+    let ReprView::Atom(head) = elems[0].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if head.atom().as_str() != "re_exported_pattern" {
@@ -600,10 +600,10 @@ pub fn bif_re_import_1(exported: Term) -> Result<Term, Exception> {
     let pattern = &elems[2];
     let options = strip_export_option(&elems[3]);
     let compiled = compile_inner(pattern, &options)?;
-    match &compiled.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => match &parts[0].0 {
+    match compiled.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => match parts[0].view() {
             // {ok, MP} -> MP
-            Repr::Atom(a) if a.atom().as_str() == "ok" => Ok(parts[1].clone()),
+            ReprView::Atom(a) if a.atom().as_str() == "ok" => Ok(parts[1].clone()),
             // {error, _} -> badarg (OTP's re_import_1 likewise raises
             // badarg on decode failure; same external shape).
             _ => Err(Exception::badarg_no_interner()),
@@ -620,17 +620,18 @@ fn strip_export_option(options: &Term) -> Term {
     let mut kept: Vec<Term> = Vec::new();
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let drop = matches!(&head.0, Repr::Atom(a) if a.atom().as_str() == "export");
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let drop =
+                    matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "export");
                 if !drop {
                     kept.push(head);
                 }
                 cur = tail;
             }
-            other => return Term(other),
+            other => return Term::from_repr_owned(other),
         }
     }
     kept.into_iter()
@@ -754,26 +755,26 @@ fn parse_run_options(options: &Term) -> RunOptions {
     let mut out = RunOptions::default();
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return out,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return out,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => {
                         if a.atom().as_str() == "global" {
                             out.global = true;
                         }
                     }
-                    Repr::Tuple(elems) => match elems.as_slice() {
+                    ReprView::Tuple(elems) => match elems {
                         [k, v] => {
-                            if let Repr::Atom(a) = &k.0
+                            if let ReprView::Atom(a) = k.view()
                                 && a.atom().as_str() == "capture"
                             {
                                 out.capture_spec = parse_capture_spec(v);
                             }
                         }
                         [k, v, t] => {
-                            if let Repr::Atom(a) = &k.0
+                            if let ReprView::Atom(a) = k.view()
                                 && a.atom().as_str() == "capture"
                             {
                                 out.capture_spec = parse_capture_spec(v);
@@ -792,8 +793,8 @@ fn parse_run_options(options: &Term) -> RunOptions {
 }
 
 fn parse_capture_spec(term: &Term) -> CaptureSpec {
-    match &term.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match term.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "all" => CaptureSpec::All,
             "first" => CaptureSpec::First,
             "none" => CaptureSpec::None,
@@ -801,15 +802,15 @@ fn parse_capture_spec(term: &Term) -> CaptureSpec {
             "all_names" => CaptureSpec::All,
             _ => CaptureSpec::All,
         },
-        Repr::Nil | Repr::Cons(_) => {
+        ReprView::Nil | ReprView::Cons(_, _) => {
             let mut keys = Vec::new();
             let mut cur = term.clone();
-            while let Repr::Cons(cell) = cur.into_repr() {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => keys.push(CaptureKey::Name(a.atom().as_str().to_owned())),
-                    Repr::Int(n) if *n >= 0 => keys.push(CaptureKey::Index(*n as usize)),
-                    Repr::Binary(b) => {
+            while let ReprOwned::Cons(cell_h, cell_t) = cur.into_repr_owned() {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => keys.push(CaptureKey::Name(a.atom().as_str().to_owned())),
+                    ReprView::Int(n) if n >= 0 => keys.push(CaptureKey::Index(n as usize)),
+                    ReprView::Binary(b) => {
                         if let Ok(s) = std::str::from_utf8(b) {
                             keys.push(CaptureKey::Name(s.to_owned()));
                         }
@@ -825,7 +826,7 @@ fn parse_capture_spec(term: &Term) -> CaptureSpec {
 }
 
 fn parse_capture_type(term: &Term) -> CaptureType {
-    if let Repr::Atom(a) = &term.0 {
+    if let ReprView::Atom(a) = term.view() {
         match a.atom().as_str() {
             "binary" => CaptureType::Binary,
             "list" => CaptureType::List,
@@ -953,12 +954,12 @@ fn parse_replace_options(options: &Term) -> Option<ReplaceOptions> {
     let mut out = ReplaceOptions::default();
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => out.global = true,
                         // compile-time options forwarded to on-the-fly compile; ignore here.
                         "unicode" | "caseless" | "multiline" | "dotall" | "extended"
@@ -967,11 +968,11 @@ fn parse_replace_options(options: &Term) -> Option<ReplaceOptions> {
                         }
                         _ => return None,
                     },
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        if let Repr::Atom(a) = &elems[0].0 {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        if let ReprView::Atom(a) = elems[0].view() {
                             match a.atom().as_str() {
-                                "return" => match &elems[1].0 {
-                                    Repr::Atom(ra) => match ra.atom().as_str() {
+                                "return" => match elems[1].view() {
+                                    ReprView::Atom(ra) => match ra.atom().as_str() {
                                         "binary" => out.return_type = ReturnType::Binary,
                                         "list" => out.return_type = ReturnType::List,
                                         "iodata" => out.return_type = ReturnType::IoData,
@@ -1237,12 +1238,12 @@ fn parse_split_options(options: &Term) -> Option<SplitOptions> {
     let mut out = SplitOptions::default();
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "trim" => out.trim = true,
                         // Compile-time options are forwarded to on-the-fly compile; skip.
                         "unicode" | "caseless" | "multiline" | "dotall" | "extended"
@@ -1251,11 +1252,11 @@ fn parse_split_options(options: &Term) -> Option<SplitOptions> {
                         }
                         _ => return None,
                     },
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        if let Repr::Atom(a) = &elems[0].0 {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        if let ReprView::Atom(a) = elems[0].view() {
                             match a.atom().as_str() {
-                                "return" => match &elems[1].0 {
-                                    Repr::Atom(ra) => match ra.atom().as_str() {
+                                "return" => match elems[1].view() {
+                                    ReprView::Atom(ra) => match ra.atom().as_str() {
                                         "binary" => out.return_type = ReturnType::Binary,
                                         "list" => out.return_type = ReturnType::List,
                                         "iodata" => out.return_type = ReturnType::IoData,
@@ -1263,17 +1264,17 @@ fn parse_split_options(options: &Term) -> Option<SplitOptions> {
                                     },
                                     _ => return None,
                                 },
-                                "parts" => match &elems[1].0 {
-                                    Repr::Atom(pa) if pa.atom().as_str() == "infinity" => {
+                                "parts" => match elems[1].view() {
+                                    ReprView::Atom(pa) if pa.atom().as_str() == "infinity" => {
                                         out.parts = PartsLimit::Unlimited;
                                     }
-                                    Repr::Int(0) => {
+                                    ReprView::Int(0) => {
                                         // {parts, 0} is equivalent to `trim`.
                                         out.trim = true;
                                         out.parts = PartsLimit::Unlimited;
                                     }
-                                    Repr::Int(n) if *n >= 1 => {
-                                        out.parts = PartsLimit::Max(*n as usize);
+                                    ReprView::Int(n) if n >= 1 => {
+                                        out.parts = PartsLimit::Max(n as usize);
                                     }
                                     _ => return None,
                                 },
@@ -1455,8 +1456,8 @@ pub fn bif_re_version_0() -> Result<Term, Exception> {
 /// `re:inspect(MP, namelist) -> {namelist, [Names]}`.
 #[dreamvm_bif_macro::bif(module = "re", name = "inspect", arity = 2, cost = 1)]
 pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
-    let key_str = match &key.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let key_str = match key.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let result = with_regex(&mp, |rgx| {
@@ -1504,10 +1505,12 @@ mod tests {
     #[test]
     fn compile_simple_pattern_returns_ok_mp() {
         let r = bif_re_compile_1_inner(bin(r"^hello$")).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == ok_tag()));
-                assert!(matches!(&elems[1].0, Repr::Resource(_)));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == ok_tag())
+                );
+                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
             }
             _ => panic!("expected {{ok, MP}}, got {:?}", r),
         }
@@ -1516,9 +1519,11 @@ mod tests {
     #[test]
     fn compile_invalid_pattern_returns_error() {
         let r = bif_re_compile_1_inner(bin(r"[unclosed")).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                );
             }
             _ => panic!("expected {{error, _}}, got {:?}", r),
         }
@@ -1528,14 +1533,16 @@ mod tests {
     fn compile_with_caseless_option_matches_case_insensitive() {
         let opts = list(vec![atom("caseless")]);
         let r = bif_re_compile_2_inner(bin("hello"), opts).unwrap();
-        let mp = match &r.0 {
-            Repr::Tuple(elems) => elems[1].clone(),
+        let mp = match r.view() {
+            ReprView::Tuple(elems) => elems[1].clone(),
             _ => panic!(),
         };
         let run = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
-        match &run.0 {
-            Repr::Tuple(elems) => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match run.view() {
+            ReprView::Tuple(elems) => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected match, got {:?}", run),
         }
@@ -1544,7 +1551,7 @@ mod tests {
     #[test]
     fn run_returns_nomatch_when_pattern_absent() {
         let r = bif_re_run_2_inner(bin("abc"), bin("xyz")).unwrap();
-        assert!(matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "nomatch"));
+        assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"));
     }
 
     #[test]
@@ -1555,15 +1562,17 @@ mod tests {
             list(vec![atom("global")]),
         )
         .unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
                 // Three matches expected.
                 let mut count = 0;
                 let mut cur = elems[1].clone();
-                while let Repr::Cons(cell) = cur.into_repr() {
+                while let ReprOwned::Cons(_cell_h, cell_t) = cur.into_repr_owned() {
                     count += 1;
-                    cur = cell.1;
+                    cur = cell_t;
                 }
                 assert_eq!(count, 3);
             }
@@ -1584,9 +1593,11 @@ mod tests {
         let pattern = bin(r"(?<head>)\$[a-z]+(?<tail>)");
         let subject = bin("\n$time $msg\n");
         let r = bif_re_run_3_inner(subject, pattern, opts).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -1606,12 +1617,14 @@ mod tests {
             bin("placeholder-encoded-blob"),
         ]);
         let mp = bif_re_import_1_inner(exported).unwrap();
-        assert!(matches!(&mp.0, Repr::Resource(_)));
+        assert!(matches!(mp.view(), ReprView::Resource(_)));
         // Confirm the resource is a usable, real (matching) regex.
         let r = bif_re_run_2_inner(bin("say hello world"), mp).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -1630,9 +1643,11 @@ mod tests {
         ]);
         let mp = bif_re_import_1_inner(exported).unwrap();
         let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -1655,9 +1670,11 @@ mod tests {
         let mp = bif_re_import_1_inner(exported).expect("import must succeed despite :export");
         // The caseless option must still flow through.
         let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -1687,9 +1704,9 @@ mod tests {
 
     fn compile_with_opts(pat: &str, opts: Vec<Term>) -> Term {
         let mp_result = bif_re_compile_2_inner(bin(pat), list(opts)).unwrap();
-        match &mp_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
-                Repr::Atom(a) if a.atom().as_str() == "ok" => elems[1].clone(),
+        match mp_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "ok" => elems[1].clone(),
                 _ => panic!("compile returned non-ok: {:?}", mp_result),
             },
             _ => panic!("unexpected compile result shape: {:?}", mp_result),
@@ -1698,9 +1715,9 @@ mod tests {
 
     fn matches(mp: Term, subject: &str) -> bool {
         let r = bif_re_run_2_inner(bin(subject), mp).unwrap();
-        match &r.0 {
-            Repr::Atom(a) if a.atom().as_str() == "nomatch" => false,
-            Repr::Tuple(_) => true,
+        match r.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "nomatch" => false,
+            ReprView::Tuple(_) => true,
             _ => panic!("unexpected run result: {:?}", r),
         }
     }
@@ -1737,14 +1754,16 @@ mod tests {
         )
         .unwrap();
         // Should be {match, [FullMatch]} -- exactly one entry (no sub-captures).
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
                 let mut count = 0usize;
                 let mut cur = elems[1].clone();
-                while let Repr::Cons(cell) = cur.into_repr() {
+                while let ReprOwned::Cons(_cell_h, cell_t) = cur.into_repr_owned() {
                     count += 1;
-                    cur = cell.1;
+                    cur = cell_t;
                 }
                 assert_eq!(count, 1, "expected exactly 1 capture (full match only)");
             }
@@ -1765,9 +1784,11 @@ mod tests {
             ])]),
         )
         .unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -1840,10 +1861,10 @@ mod tests {
         // inspect the result shape.
         let result =
             bif_re_compile_2_inner(bin(r"\Q(foo)\E"), list(vec![atom("no_auto_capture")])).unwrap();
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "expected ok tuple, got {:?}",
                     result
                 );
@@ -1911,11 +1932,11 @@ mod tests {
                 ])]),
             )
             .unwrap();
-            match &r.0 {
-                Repr::Tuple(elems) if elems.len() == 2 => {
+            match r.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => {
                     let cur = elems[1].clone();
-                    if let Repr::Cons(cell) = cur.into_repr()
-                        && let Repr::Binary(b) = &cell.0.0
+                    if let ReprOwned::Cons(cell_h, _cell_t) = cur.into_repr_owned()
+                        && let ReprView::Binary(b) = cell_h.view()
                     {
                         return b.len();
                     }
@@ -1982,10 +2003,10 @@ mod tests {
         // names), but the option must not cause `{error, badopt}`.
         let r = bif_re_compile_2_inner(bin("hello"), list(vec![atom("dupnames")])).unwrap();
         // Result is {ok, _} (not {error, badopt}).
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "expected ok, got {:?}",
                     r
                 );
@@ -2000,8 +2021,8 @@ mod tests {
 
     /// Helper: extract the binary content from a binary Term.
     fn bin_content(t: &Term) -> Vec<u8> {
-        match &t.0 {
-            Repr::Binary(b) => (**b).clone(),
+        match t.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary, got {:?}", t),
         }
     }
@@ -2074,17 +2095,17 @@ mod tests {
         let mut out = Vec::new();
         let mut cur = list_term.clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    match &head.0 {
-                        Repr::Binary(b) => out.push((**b).clone()),
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    match head.view() {
+                        ReprView::Binary(b) => out.push(b.to_vec()),
                         _ => panic!("expected binary element, got {:?}", head),
                     }
                     cur = tail;
                 }
-                other => panic!("expected list, got {:?}", Term(other)),
+                other => panic!("expected list, got {:?}", Term::from_repr_owned(other)),
             }
         }
         out
@@ -2201,14 +2222,14 @@ mod tests {
         );
         let opts = list(vec![atom("unicode")]);
         let r = bif_re_compile_2_inner(Term::binary(pat), opts).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "expected {{ok, MP}}, got {:?}",
                     r
                 );
-                assert!(matches!(&elems[1].0, Repr::Resource(_)));
+                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
             }
             _ => panic!("expected {{ok, MP}}, got {:?}", r),
         }
@@ -2222,14 +2243,14 @@ mod tests {
         // is the PCRE-quirk piece we must translate.
         let pat = bin("^\x1b\\[[[\\]()#;?]*\\d{1,4}m");
         let mp_result = bif_re_compile_1_inner(pat).unwrap();
-        let mp = match &mp_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        let mp = match mp_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("expected {{ok, MP}}, got {:?}", mp_result),
         };
         let r = bif_re_run_2_inner(bin("\x1b[31mhello"), mp).unwrap();
         // {match, [...]} or `match` on success; assert it's not `nomatch`.
-        let is_match = matches!(&r.0, Repr::Tuple(es) if matches!(&es[0].0, Repr::Atom(a) if a.atom().as_str() == "match"))
-            || matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "match");
+        let is_match = matches!(r.view(), ReprView::Tuple(es) if matches!(es[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"))
+            || matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "match");
         assert!(is_match, "expected match, got {:?}", r);
     }
 
@@ -2239,8 +2260,8 @@ mod tests {
     fn run_raw_pattern_pcre_class_quirks_match() {
         // Subject contains `[` literal; pattern is the PCRE shape `[[\]]`.
         let r = bif_re_run_2_inner(bin("a[b"), bin("[[\\]]")).unwrap();
-        let is_match = matches!(&r.0, Repr::Tuple(es) if matches!(&es[0].0, Repr::Atom(a) if a.atom().as_str() == "match"))
-            || matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "match");
+        let is_match = matches!(r.view(), ReprView::Tuple(es) if matches!(es[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"))
+            || matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "match");
         assert!(is_match, "expected match, got {:?}", r);
     }
 
@@ -2257,7 +2278,7 @@ mod tests {
     fn re_version_returns_binary() {
         let r = bif_re_version_0_inner().unwrap();
         assert!(
-            matches!(&r.0, Repr::Binary(_)),
+            matches!(r.view(), ReprView::Binary(_)),
             "expected binary from re:version/0, got {:?}",
             r
         );
@@ -2267,8 +2288,8 @@ mod tests {
     #[test]
     fn re_version_binary_is_non_empty() {
         let r = bif_re_version_0_inner().unwrap();
-        match &r.0 {
-            Repr::Binary(b) => assert!(!b.is_empty(), "re:version/0 returned empty binary"),
+        match r.view() {
+            ReprView::Binary(b) => assert!(!b.is_empty(), "re:version/0 returned empty binary"),
             _ => panic!("expected binary"),
         }
     }
@@ -2277,8 +2298,8 @@ mod tests {
     #[test]
     fn re_version_binary_is_valid_utf8() {
         let r = bif_re_version_0_inner().unwrap();
-        match &r.0 {
-            Repr::Binary(b) => {
+        match r.view() {
+            ReprView::Binary(b) => {
                 assert!(
                     std::str::from_utf8(b).is_ok(),
                     "re:version/0 returned non-UTF-8 binary"
@@ -2308,14 +2329,16 @@ mod tests {
     fn internal_run_4_basic_match_first_call_true() {
         // OTP probe: re:internal_run("aaab", MP, [], true) equivalent to re:run("aaab", MP)
         let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
-        let mp = match &compile_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        let mp = match compile_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("compile failed"),
         };
         let r = bif_re_internal_run_4_inner(bin("aaab"), mp, Term::nil(), atom("true")).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
@@ -2324,13 +2347,13 @@ mod tests {
     #[test]
     fn internal_run_4_nomatch_first_call_false() {
         let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
-        let mp = match &compile_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        let mp = match compile_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("compile failed"),
         };
         let r = bif_re_internal_run_4_inner(bin("xyz"), mp, Term::nil(), atom("false")).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "nomatch"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"),
             "expected nomatch, got {:?}",
             r
         );
@@ -2340,21 +2363,23 @@ mod tests {
     fn internal_run_4_with_global_option_returns_all_matches() {
         // OTP probe: re:run("aaabaaab", "(a+)b", [global]) -> {match,[[{0,4},{0,3}],[{4,4},{4,3}]]}
         let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
-        let mp = match &compile_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        let mp = match compile_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("compile failed"),
         };
         let opts = list(vec![atom("global")]);
         let r = bif_re_internal_run_4_inner(bin("aaabaaab"), mp, opts, atom("true")).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match")
+                );
                 // Two matches.
                 let mut count = 0;
                 let mut cur = elems[1].clone();
-                while let Repr::Cons(cell) = cur.into_repr() {
+                while let ReprOwned::Cons(_cell_h, cell_t) = cur.into_repr_owned() {
                     count += 1;
-                    cur = cell.1;
+                    cur = cell_t;
                 }
                 assert_eq!(count, 2, "expected 2 global matches");
             }

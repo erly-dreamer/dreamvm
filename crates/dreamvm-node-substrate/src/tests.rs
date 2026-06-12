@@ -15,7 +15,7 @@ use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{Repr, Term as DreamTerm};
+use dreamvm_term::{ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
@@ -80,17 +80,17 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
 
     // {Mref, pong} -- match by reference; `Term` is `Drop`, so its `Repr`
     // cannot be moved out of (the canonical `match &term.0` destructure).
-    let elems = match &msg.0 {
-        Repr::Tuple(e) => e,
+    let elems = match msg.view() {
+        ReprView::Tuple(e) => e,
         other => panic!("expected a 2-tuple reply, got {other:?}"),
     };
     assert_eq!(elems.len(), 2, "reply is a 2-tuple");
-    match &elems[0].0 {
-        Repr::Ref(r) => assert_eq!(r.inner(), &mref, "first element is the bare Mref"),
+    match elems[0].view() {
+        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "first element is the bare Mref"),
         other => panic!("expected a bare Ref tag, got {other:?}"),
     }
     assert!(
-        matches!(&elems[1].0, Repr::Atom(_)),
+        matches!(elems[1].view(), ReprView::Atom(_)),
         "second element is the converted reply"
     );
 }
@@ -117,30 +117,31 @@ fn reply_gen_call_alias_builds_improper_list_tag() {
         other => panic!("expected HostOp::Reply, got {other:?}"),
     };
 
-    let elems = match &msg.0 {
-        Repr::Tuple(e) => e,
+    let elems = match msg.view() {
+        ReprView::Tuple(e) => e,
         other => panic!("expected a 2-tuple reply, got {other:?}"),
     };
     assert_eq!(elems.len(), 2);
 
     // First element: [alias | Mref] -- an improper Cons(alias_atom, Mref).
-    let cell = match &elems[0].0 {
-        Repr::Cons(cell) => cell,
+    let (head, tail) = match elems[0].view() {
+        ReprView::Cons(cell_h, cell_t) => (cell_h, cell_t),
         other => panic!("expected an improper-list (Cons) tag, got {other:?}"),
     };
-    let (head, tail) = cell.as_ref();
-    match &head.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "alias", "cons head is the 'alias' atom"),
+    match head.view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "alias", "cons head is the 'alias' atom")
+        }
         other => panic!("expected the 'alias' atom as cons head, got {other:?}"),
     }
-    match &tail.0 {
-        Repr::Ref(r) => assert_eq!(r.inner(), &mref, "cons tail is the Mref"),
+    match tail.view() {
+        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "cons tail is the Mref"),
         other => panic!("expected the Mref as cons tail, got {other:?}"),
     }
 
     // Second element: the converted reply (the integer 5).
     assert!(
-        matches!(&elems[1].0, Repr::Int(5)),
+        matches!(elems[1].view(), ReprView::Int(5)),
         "second element is the converted reply"
     );
 }
@@ -321,7 +322,7 @@ fn host_op_variants_are_clone_and_eq() {
     // value type (Clone + PartialEq) so C2 can pattern-match + test against it.
     let reply = HostOp::Reply {
         to: test_pid(1),
-        msg: DreamTerm(Repr::Atom(dreamvm_term::AtomIndex::pack(atom("ok"), 0, 0))),
+        msg: DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(atom("ok"), 0, 0)),
     };
     assert_eq!(reply.clone(), reply);
 
@@ -330,7 +331,7 @@ fn host_op_variants_are_clone_and_eq() {
             node: atom("n@h"),
             name: atom("svc"),
         },
-        msg: DreamTerm(Repr::Nil),
+        msg: DreamTerm::nil(),
     };
     assert_eq!(send.clone(), send);
     assert_ne!(reply, send);

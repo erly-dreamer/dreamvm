@@ -35,7 +35,7 @@
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::construction::{term_to_vec, vec_to_list};
 
@@ -82,9 +82,9 @@ fn call_ord_fun<P: BifProcess + ?Sized>(
 ) -> Result<bool, Exception> {
     process.charge_reductions(1);
     let result = process.apply_fun(fun, &[a.clone(), b.clone()], reborrow_ctx(ctx))?;
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "true" => Ok(true),
-        Repr::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
+        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
         // Any other value falls through the case in OTP's ordering clauses.
         _ => Err(Exception::case_clause_no_interner(result)),
     }
@@ -339,12 +339,12 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
         // OTP source: `lib/stdlib/src/lists.erl:2604-2613`. Verified against
         // live OTP 29.0.1: `lists:filtermap(fun(_) -> ok end, [1]) ->
         // error:{case_clause, ok}`; `{ok,1}` -> `error:{case_clause,{ok,1}}`.
-        let keep = match &result.0 {
-            Repr::Atom(a) if a.atom().as_str() == "false" => None,
-            Repr::Atom(a) if a.atom().as_str() == "true" => Some(elem),
-            Repr::Tuple(parts)
+        let keep = match result.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "false" => None,
+            ReprView::Atom(a) if a.atom().as_str() == "true" => Some(elem),
+            ReprView::Tuple(parts)
                 if parts.len() == 2
-                    && matches!(&parts[0].0, Repr::Atom(a) if a.atom().as_str() == "true") =>
+                    && matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "true") =>
             {
                 Some(parts[1].clone())
             }
@@ -609,8 +609,8 @@ fn merge_sorted_vecs_by_fun<P: BifProcess + ?Sized>(
 /// OTP raises `error:function_clause` from the `is_function(Fun, Arity)`
 /// head-guard when this check fails.
 fn is_fun_arity(term: &Term, expected_arity: u32) -> bool {
-    match &term.0 {
-        Repr::Fun(c) => c.arity == expected_arity,
+    match term.view() {
+        ReprView::Fun(c) => c.arity == expected_arity,
         _ => false,
     }
 }
@@ -622,7 +622,6 @@ fn is_fun_arity(term: &Term, expected_arity: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     // Stub process: Fun dispatch via Int codes.
     //   Int(0) -- (A, B) -> A =< B using natural i64 order (ordering fun for sort/2)
@@ -649,48 +648,48 @@ mod tests {
             args: &[Term],
             _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
-            match &fun_term.0 {
-                Repr::Int(0) | Repr::Int(7) => {
+            match fun_term.view() {
+                ReprView::Int(0) | ReprView::Int(7) => {
                     // Ordering: A =< B -> true
-                    match (&args[0].0, &args[1].0) {
-                        (Repr::Int(a), Repr::Int(b)) => Ok(bool_term(*a <= *b)),
+                    match (args[0].view(), args[1].view()) {
+                        (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a <= b)),
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
-                Repr::Int(1) => {
+                ReprView::Int(1) => {
                     // Reversed ordering: A >= B -> true
-                    match (&args[0].0, &args[1].0) {
-                        (Repr::Int(a), Repr::Int(b)) => Ok(bool_term(*a >= *b)),
+                    match (args[0].view(), args[1].view()) {
+                        (ReprView::Int(a), ReprView::Int(b)) => Ok(bool_term(a >= b)),
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
-                Repr::Int(2) => Ok(false_term()), // always drop
-                Repr::Int(3) => Ok(true_term()),  // always keep
-                Repr::Int(4) => {
+                ReprView::Int(2) => Ok(false_term()), // always drop
+                ReprView::Int(3) => Ok(true_term()),  // always keep
+                ReprView::Int(4) => {
                     // filtermap: {true, X*2}
-                    match &args[0].0 {
-                        Repr::Int(v) => Ok(Term::tuple(vec![true_term(), Term(Repr::Int(v * 2))])),
+                    match args[0].view() {
+                        ReprView::Int(v) => Ok(Term::tuple(vec![true_term(), Term::int(v * 2)])),
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
-                Repr::Int(5) => {
+                ReprView::Int(5) => {
                     // zipwith: X + Y
-                    match (&args[0].0, &args[1].0) {
-                        (Repr::Int(a), Repr::Int(b)) => Ok(Term(Repr::Int(a + b))),
+                    match (args[0].view(), args[1].view()) {
+                        (ReprView::Int(a), ReprView::Int(b)) => Ok(Term::int(a + b)),
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
-                Repr::Int(6) => {
+                ReprView::Int(6) => {
                     // zipwith3: X + Y + Z
-                    match (&args[0].0, &args[1].0, &args[2].0) {
-                        (Repr::Int(a), Repr::Int(b), Repr::Int(c)) => {
-                            Ok(Term(Repr::Int(a + b + c)))
+                    match (args[0].view(), args[1].view(), args[2].view()) {
+                        (ReprView::Int(a), ReprView::Int(b), ReprView::Int(c)) => {
+                            Ok(Term::int(a + b + c))
                         }
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
-                Repr::Int(8) => Ok(atom_term("ok")), // non-boolean return
-                Repr::Int(9) => {
+                ReprView::Int(8) => Ok(atom_term("ok")), // non-boolean return
+                ReprView::Int(9) => {
                     // bad filtermap two-tuple: {ok, X}
                     Ok(Term::tuple(vec![atom_term("ok"), args[0].clone()]))
                 }
@@ -704,7 +703,7 @@ mod tests {
     }
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn list(v: Vec<i64>) -> Term {
@@ -715,7 +714,7 @@ mod tests {
         // Stub fun: use Int as a tag for the StubProcess dispatcher.
         // is_fun_arity checks Repr::Fun | Repr::ExportFun, but for unit tests
         // we bypass the check by calling the inner functions directly.
-        Term(Repr::Int(code))
+        Term::int(code)
     }
 
     fn true_term() -> Term {

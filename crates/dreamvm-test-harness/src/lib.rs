@@ -769,7 +769,7 @@ impl<'a> Parser<'a> {
             let s = &self.input[start..self.pos];
             return s
                 .parse::<f64>()
-                .map(|f| Term(dreamvm_term::Repr::Float(f)))
+                .map(Term::float)
                 .map_err(|_| ParseError(format!("malformed float literal {s:?}")));
         }
 
@@ -916,7 +916,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Term(dreamvm_term::Repr::Nil));
+            return Ok(Term::nil());
         }
         // Parse a comma-separated sequence of terms, then build a proper
         // list from back to front.
@@ -942,9 +942,9 @@ impl<'a> Parser<'a> {
             }
         }
         // Build from the tail forward.
-        let mut list = Term(dreamvm_term::Repr::Nil);
+        let mut list = Term::nil();
         for elem in elems.into_iter().rev() {
-            list = Term(dreamvm_term::Repr::Cons(Box::new((elem, list))));
+            list = Term::cons(elem, list);
         }
         Ok(list)
     }
@@ -958,7 +958,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Term(dreamvm_term::Repr::Tuple(Box::default())));
+            return Ok(Term::tuple(Vec::new()));
         }
         let mut elems: Vec<Term> = Vec::new();
         loop {
@@ -981,7 +981,7 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError("unterminated tuple: expected '}'".to_string())),
             }
         }
-        Ok(Term(dreamvm_term::Repr::Tuple(Box::new(elems))))
+        Ok(Term::tuple(elems))
     }
 
     // -----------------------------------------------------------------------
@@ -1571,18 +1571,9 @@ expected_exception = "error"
 
     #[test]
     fn parse_term_notation_parses_float() {
-        assert_eq!(
-            parse_term_notation("1.0"),
-            Ok(Term(dreamvm_term::Repr::Float(1.0)))
-        );
-        assert_eq!(
-            parse_term_notation("-2.5"),
-            Ok(Term(dreamvm_term::Repr::Float(-2.5)))
-        );
-        assert_eq!(
-            parse_term_notation("1.5e3"),
-            Ok(Term(dreamvm_term::Repr::Float(1500.0)))
-        );
+        assert_eq!(parse_term_notation("1.0"), Ok(Term::float(1.0)));
+        assert_eq!(parse_term_notation("-2.5"), Ok(Term::float(-2.5)));
+        assert_eq!(parse_term_notation("1.5e3"), Ok(Term::float(1500.0)));
     }
 
     #[test]
@@ -1723,16 +1714,13 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_parses_empty_list() {
         let result = parse_term_notation("[]").unwrap();
-        assert_eq!(result, Term(dreamvm_term::Repr::Nil));
+        assert_eq!(result, Term::nil());
     }
 
     #[test]
     fn parse_term_notation_parses_single_element_list() {
         let result = parse_term_notation("[1]").unwrap();
-        let expected = Term(dreamvm_term::Repr::Cons(Box::new((
-            Term::from(1i64),
-            Term(dreamvm_term::Repr::Nil),
-        ))));
+        let expected = Term::cons(Term::from(1i64), Term::nil());
         assert_eq!(result, expected);
     }
 
@@ -1740,10 +1728,10 @@ expected_exception = "error"
     fn parse_term_notation_parses_multi_element_list() {
         let result = parse_term_notation("[1, 2, 3]").unwrap();
         // Build expected: [1, 2, 3] = Cons(1, Cons(2, Cons(3, Nil)))
-        let nil = Term(dreamvm_term::Repr::Nil);
-        let c3 = Term(dreamvm_term::Repr::Cons(Box::new((Term::from(3i64), nil))));
-        let c2 = Term(dreamvm_term::Repr::Cons(Box::new((Term::from(2i64), c3))));
-        let c1 = Term(dreamvm_term::Repr::Cons(Box::new((Term::from(1i64), c2))));
+        let nil = Term::nil();
+        let c3 = Term::cons(Term::from(3i64), nil);
+        let c2 = Term::cons(Term::from(2i64), c3);
+        let c1 = Term::cons(Term::from(1i64), c2);
         assert_eq!(result, c1);
     }
 
@@ -1751,21 +1739,12 @@ expected_exception = "error"
     fn parse_term_notation_parses_nested_list() {
         // [[1, 2], [3]]
         let result = parse_term_notation("[[1, 2], [3]]").unwrap();
-        let nil = Term(dreamvm_term::Repr::Nil);
-        let inner1 = Term(dreamvm_term::Repr::Cons(Box::new((
-            Term::from(2i64),
-            nil.clone(),
-        ))));
-        let inner1 = Term(dreamvm_term::Repr::Cons(Box::new((
-            Term::from(1i64),
-            inner1,
-        ))));
-        let inner2 = Term(dreamvm_term::Repr::Cons(Box::new((
-            Term::from(3i64),
-            nil.clone(),
-        ))));
-        let outer2 = Term(dreamvm_term::Repr::Cons(Box::new((inner2, nil))));
-        let outer1 = Term(dreamvm_term::Repr::Cons(Box::new((inner1, outer2))));
+        let nil = Term::nil();
+        let inner1 = Term::cons(Term::from(2i64), nil.clone());
+        let inner1 = Term::cons(Term::from(1i64), inner1);
+        let inner2 = Term::cons(Term::from(3i64), nil.clone());
+        let outer2 = Term::cons(inner2, nil);
+        let outer1 = Term::cons(inner1, outer2);
         assert_eq!(result, outer1);
     }
 
@@ -1793,16 +1772,13 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_parses_empty_tuple() {
         let result = parse_term_notation("{}").unwrap();
-        assert_eq!(result, Term(dreamvm_term::Repr::Tuple(Box::default())));
+        assert_eq!(result, Term::tuple(Vec::new()));
     }
 
     #[test]
     fn parse_term_notation_parses_single_element_tuple() {
         let result = parse_term_notation("{42}").unwrap();
-        assert_eq!(
-            result,
-            Term(dreamvm_term::Repr::Tuple(Box::new(vec![Term::from(42i64)])))
-        );
+        assert_eq!(result, Term::tuple(vec![Term::from(42i64)]));
     }
 
     #[test]
@@ -1810,24 +1786,15 @@ expected_exception = "error"
         let result = parse_term_notation("{ok, 42}").unwrap();
         assert_eq!(
             result,
-            Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-                make_atom_term("ok").unwrap(),
-                Term::from(42i64),
-            ])))
+            Term::tuple(vec![make_atom_term("ok").unwrap(), Term::from(42i64),])
         );
     }
 
     #[test]
     fn parse_term_notation_parses_nested_tuple() {
         let result = parse_term_notation("{ok, {error, 1}}").unwrap();
-        let inner = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-            make_atom_term("error").unwrap(),
-            Term::from(1i64),
-        ])));
-        let expected = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-            make_atom_term("ok").unwrap(),
-            inner,
-        ])));
+        let inner = Term::tuple(vec![make_atom_term("error").unwrap(), Term::from(1i64)]);
+        let expected = Term::tuple(vec![make_atom_term("ok").unwrap(), inner]);
         assert_eq!(result, expected);
     }
 
@@ -2011,17 +1978,14 @@ expected_exception = "error"
 
         let result = parse_term_with_bindings("{ok, [Pid(0), Pid(1)], 42}", &bindings).unwrap();
 
-        let nil = Term(dreamvm_term::Repr::Nil);
-        let cons_pid1 = Term(dreamvm_term::Repr::Cons(Box::new((Term::from(pid1), nil))));
-        let cons_pid0 = Term(dreamvm_term::Repr::Cons(Box::new((
-            Term::from(pid0),
-            cons_pid1,
-        ))));
-        let expected = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
+        let nil = Term::nil();
+        let cons_pid1 = Term::cons(Term::from(pid1), nil);
+        let cons_pid0 = Term::cons(Term::from(pid0), cons_pid1);
+        let expected = Term::tuple(vec![
             make_atom_term("ok").unwrap(),
             cons_pid0,
             Term::from(42i64),
-        ])));
+        ]);
         assert_eq!(result, expected);
     }
 

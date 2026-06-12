@@ -26,7 +26,7 @@ use dreamvm_error::BifReturn;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 
 /// Extract a `Term` from `BifReturn::Term`, panicking on `Trap`.
 ///
@@ -143,14 +143,14 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
     let listen_ref = bif_table
         .lookup("gen_tcp", "listen", 2)
         .expect("gen_tcp:listen/2 registered");
-    let listen_args = vec![Term::from(0i64), Term(Repr::Nil)];
+    let listen_args = vec![Term::from(0i64), Term::nil()];
     let listen_res = expect_term(
         bif_table
             .dispatch(listen_ref, &listen_args)
             .expect("listen dispatch"),
     );
-    let listener = match &listen_res.0 {
-        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+    let listener = match listen_res.view() {
+        ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("listen returned non-ok tuple: {other:?}"),
     };
 
@@ -162,9 +162,9 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
             .dispatch(port_ref, std::slice::from_ref(&listener))
             .expect("port dispatch"),
     );
-    let port = match &port_res.0 {
-        Repr::Tuple(t) if t.len() == 2 => match &t[1].0 {
-            Repr::Int(n) => *n as u16,
+    let port = match port_res.view() {
+        ReprView::Tuple(t) if t.len() == 2 => match t[1].view() {
+            ReprView::Int(n) => n as u16,
             other => panic!("port not an int: {other:?}"),
         },
         other => panic!("inet:port returned non-ok tuple: {other:?}"),
@@ -188,14 +188,14 @@ fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize
 
 /// Assert a term is `{ok, <<bytes>>}`.
 fn assert_ok_bytes(result: &Term, expect: &[u8]) {
-    match &result.0 {
-        Repr::Tuple(t) if t.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
-                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "expected {{ok, _}}, got {result:?}"
             );
             assert!(
-                matches!(&t[1].0, Repr::Binary(b) if b.as_slice() == expect),
+                matches!(t[1].view(), ReprView::Binary(b) if b == expect),
                 "expected ok payload {expect:?}, got {result:?}"
             );
         }
@@ -217,9 +217,9 @@ fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
             .dispatch(accept_ref, std::slice::from_ref(&listener))
             .expect("accept dispatch"),
     )
-    .0
+    .view()
     {
-        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
     };
 
@@ -436,9 +436,9 @@ fn blocking_send_traps_and_resumes_ok() {
             .dispatch(accept_ref, std::slice::from_ref(&listener))
             .expect("accept dispatch"),
     )
-    .0
+    .view()
     {
-        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
     };
 
@@ -457,7 +457,7 @@ fn blocking_send_traps_and_resumes_ok() {
 
     let result = drive_until_exit(&mut sched, &sender, 200).expect("send must resume + exit");
     assert!(
-        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
         "gen_tcp:send resumes with `ok`, got {result:?}"
     );
 }
@@ -501,21 +501,21 @@ fn blocking_connect_traps_and_resumes_ok() {
             args: vec![
                 Term::binary(b"127.0.0.1".to_vec()),
                 Term::from(port as i64),
-                Term(Repr::Nil),
+                Term::nil(),
             ],
         },
         SpawnOpts::default(),
     );
 
     let result = drive_until_exit(&mut sched, &connector, 200).expect("connect must resume + exit");
-    match &result.0 {
-        Repr::Tuple(t) if t.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
-                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "connect resumes with {{ok, Socket}}, got {result:?}"
             );
             assert!(
-                matches!(&t[1].0, Repr::Resource(_)),
+                matches!(t[1].view(), ReprView::Resource(_)),
                 "connect's ok payload is the socket resource"
             );
         }
@@ -542,10 +542,10 @@ fn recv_error_resumes_through_scheduler() {
 
     let result = drive_until_exit(&mut sched, &receiver, 200)
         .expect("receiver must resume with an error after the peer closes");
-    match &result.0 {
-        Repr::Tuple(t) if t.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
-                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                 "a peer-close recv resumes with {{error, _}}, got {result:?}"
             );
         }
@@ -715,14 +715,14 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
     }
 
     let result = acceptor_result.expect("acceptor must resume + exit after a client connects");
-    match &result.0 {
-        Repr::Tuple(t) if t.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
-                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "accept must resume with {{ok, Socket}}, got {result:?}"
             );
             assert!(
-                matches!(&t[1].0, Repr::Resource(_)),
+                matches!(t[1].view(), ReprView::Resource(_)),
                 "the resumed accept result's second element is the socket resource"
             );
         }
@@ -756,8 +756,8 @@ fn blocking_recv_parks_until_data_arrives() {
                 .dispatch(accept_ref, std::slice::from_ref(&listener))
                 .expect("accept dispatch"),
         );
-        match &res.0 {
-            Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        match res.view() {
+            ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
             other => panic!("accept returned non-ok: {other:?}"),
         }
     };
@@ -828,14 +828,14 @@ fn blocking_recv_parks_until_data_arrives() {
     }
 
     let result = recv_result.expect("receiver must resume after data arrives");
-    match &result.0 {
-        Repr::Tuple(t) if t.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
-                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "recv resumes with {{ok, Data}}, got {result:?}"
             );
             assert!(
-                matches!(&t[1].0, Repr::Binary(b) if b.as_slice() == b"payload"),
+                matches!(t[1].view(), ReprView::Binary(b) if b == b"payload"),
                 "recv must deliver the bytes the client sent"
             );
         }

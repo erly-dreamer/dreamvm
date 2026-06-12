@@ -56,7 +56,7 @@ use std::sync::OnceLock;
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use md4::Md4;
 use md5::Md5;
@@ -109,12 +109,12 @@ pub(crate) fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
 /// Append the bytes of an iodata term to `out`. Top-level entry accepts a
 /// bare `binary()` or an `iolist()`.
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Binary(v) => {
+    match term.view() {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
         _ => Err(badarg()),
     }
 }
@@ -125,15 +125,15 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 append_iolist_elem(head, out)?;
                 cursor = tail;
             }
             // Improper tail: a binary or nested iolist is allowed.
-            Repr::Binary(v) => {
+            ReprView::Binary(v) => {
                 out.extend_from_slice(v);
                 return Ok(());
             }
@@ -145,16 +145,16 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
 /// `iolist()`.
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &elem.0 {
-        Repr::Int(n) if (0..=255).contains(n) => {
-            out.push(*n as u8);
+    match elem.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => {
+            out.push(n as u8);
             Ok(())
         }
-        Repr::Binary(v) => {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
         _ => Err(badarg()),
     }
 }
@@ -182,8 +182,8 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
     let bytes = bytes.as_slice();
 
-    let digest_bytes: Vec<u8> = match &algo.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let digest_bytes: Vec<u8> = match algo.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             // ring-backed SHA-1 (canonical OTP atom: `sha`).
             // OTP: lib/crypto/c_src/hash.c, EVP_sha1 path.
             // `-type sha1() :: sha.` -- crypto.erl:704.
@@ -293,14 +293,14 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
     // fewer bytes than requested, matching OTP's behaviour for non-multiples-of-8).
     // OTP source: lib/crypto/c_src/hash.c, hash_xof_nif -- the C NIF calls
     // EVP_DigestFinalXOF with length in bytes = Length >> 3.
-    let out_len_bits = match output_length.0 {
-        Repr::Int(n) if n >= 0 => n as usize,
+    let out_len_bits = match output_length.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let out_len = out_len_bits / 8;
 
-    let digest_bytes: Vec<u8> = match &algo.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let digest_bytes: Vec<u8> = match algo.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             // SHAKE128: security 128 bits; arbitrary output length.
             // OTP: lib/crypto/c_src/hash.c, EVP_shake128 path. OTP 26+.
             "shake128" => {
@@ -352,8 +352,8 @@ mod tests {
 
     fn result_bytes(result: Result<Term, Exception>) -> Vec<u8> {
         let t = result.expect("hash must succeed");
-        match &t.0 {
-            Repr::Binary(v) => (**v).clone(),
+        match t.view() {
+            ReprView::Binary(v) => v.to_vec(),
             other => panic!("expected Binary, got {other:?}"),
         }
     }

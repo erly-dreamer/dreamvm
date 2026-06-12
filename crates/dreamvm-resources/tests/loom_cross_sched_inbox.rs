@@ -48,7 +48,7 @@
 #![cfg(loom)]
 
 use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 /// Construct a minimal `Pid` for test use. Loom executes no BEAM bytecode, so
 /// any syntactically-valid pid is fine.
@@ -70,8 +70,8 @@ fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
 /// marker), for FIFO assertions.
 fn send_payload(sig: &CrossSchedSignal) -> i64 {
     match sig {
-        CrossSchedSignal::Send { msg, .. } => match &msg.0 {
-            Repr::Int(i) => *i,
+        CrossSchedSignal::Send { msg, .. } => match msg.view() {
+            ReprView::Int(i) => *i,
             other => panic!("expected Int payload, got {other:?}"),
         },
         other => panic!("expected Send signal, got {other:?}"),

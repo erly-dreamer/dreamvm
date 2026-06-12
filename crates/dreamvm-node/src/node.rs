@@ -2638,7 +2638,7 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts, signal_queue::Signal};
-    use dreamvm_term::{Pid as DreamPid, Repr};
+    use dreamvm_term::{Pid as DreamPid, ReprView};
     use erly_symbols::{Atom, Pid as ErlPid};
 
     use dreamvm_distribution::NodeDownCause;
@@ -2783,7 +2783,7 @@ mod tests {
             Signal::Down {
                 ref_id: ref_id.clone(),
                 pid: monitored,
-                reason: dreamvm_term::Term(Repr::Nil),
+                reason: dreamvm_term::Term::nil(),
             },
             &mut pt,
         );
@@ -2831,7 +2831,7 @@ mod tests {
 
         node.exit_local_process(
             &dying,
-            ExitReason::Abnormal(dreamvm_term::Term(Repr::Nil)),
+            ExitReason::Abnormal(dreamvm_term::Term::nil()),
             &mut pt,
         )
         .await
@@ -2874,7 +2874,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let to = remote_pid("ghost@elsewhere", 7);
-        let msg = dreamvm_term::Term(Repr::Int(1));
+        let msg = dreamvm_term::Term::int(1);
 
         let err = node.send(&to, &msg, None, None).await;
         match err {
@@ -3000,7 +3000,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let from = spawn_dream_pid();
-        let msg = dreamvm_term::Term(Repr::Int(1));
+        let msg = dreamvm_term::Term::int(1);
         let sent = node
             .broadcast("some_name", &msg, &from)
             .await
@@ -3015,7 +3015,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let from = spawn_dream_pid();
-        let msg = dreamvm_term::Term(Repr::Int(1));
+        let msg = dreamvm_term::Term::int(1);
         let err = node
             .send_reg("absent@host", "some_name", &msg, &from)
             .await
@@ -3183,8 +3183,8 @@ mod tests {
 
         let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
         assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
-        match &msgs[0].0 {
-            Repr::Tuple(elems) => {
+        match msgs[0].view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2, "plain monitor_nodes(true) -> 2-tuple");
                 assert_atom(&elems[0], &at, "nodedown");
                 assert_atom(&elems[1], &at, "peer@elsewhere");
@@ -3214,15 +3214,15 @@ mod tests {
 
         let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
         assert_eq!(msgs.len(), 1);
-        match &msgs[0].0 {
-            Repr::Tuple(elems) => {
+        match msgs[0].view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 3, "option-based sub -> 3-tuple");
                 assert_atom(&elems[0], &at, "nodedown");
                 assert_atom(&elems[1], &at, "peer@elsewhere");
                 // Info = [{nodedown_reason, net_tick_timeout}].
-                match &elems[2].0 {
-                    Repr::Cons(cell) => match &cell.0.0 {
-                        Repr::Tuple(kv) => {
+                match elems[2].view() {
+                    ReprView::Cons(cell_h, _cell_t) => match cell_h.view() {
+                        ReprView::Tuple(kv) => {
                             assert_atom(&kv[0], &at, "nodedown_reason");
                             assert_atom(&kv[1], &at, "net_tick_timeout");
                         }
@@ -3260,8 +3260,8 @@ mod tests {
     }
 
     fn assert_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) {
-        match &term.0 {
-            Repr::Atom(idx) => {
+        match term.view() {
+            ReprView::Atom(idx) => {
                 let name = at.by_index(idx.clone()).expect("live atom");
                 assert_eq!(&*name, expected, "atom name mismatch");
             }
@@ -3392,7 +3392,7 @@ mod tests {
             Signal::Down {
                 ref_id: ref_id.clone(),
                 pid: remote_target.clone(),
-                reason: dreamvm_term::Term(Repr::Nil),
+                reason: dreamvm_term::Term::nil(),
             },
             &mut pt,
         );
@@ -3467,7 +3467,7 @@ mod tests {
             Signal::Down {
                 ref_id: ref_id.clone(),
                 pid: dream_pid(remote_target.node().as_str(), remote_target.id()),
-                reason: dreamvm_term::Term(Repr::Atom(noconnection_idx)),
+                reason: dreamvm_term::Term::atom_indexed(noconnection_idx),
             },
             &mut pt,
         );
@@ -3508,8 +3508,8 @@ mod tests {
         // Subscriber receives {nodedown, peer@elsewhere}.
         let msgs = pt.get(&sub).unwrap().mailbox.peek_all();
         assert_eq!(msgs.len(), 1);
-        match &msgs[0].0 {
-            Repr::Tuple(elems) => {
+        match msgs[0].view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
                 assert_atom(&elems[0], &at, "nodedown");
                 assert_atom(&elems[1], &at, "peer@elsewhere");

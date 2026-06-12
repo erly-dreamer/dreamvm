@@ -15,7 +15,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // Serialise tests that mutate `SpawnDefaults` so concurrent test threads
 // do not observe each other's interim state.
@@ -111,7 +111,7 @@ fn erlang_atom() -> Term {
 /// `[process_count]` as a spawn argument.
 fn process_count_list() -> Term {
     let key = Term::atom(erly_symbols::Atom::from_utf8(b"process_count").expect("atom"));
-    Term::cons(key, Term(Repr::Nil))
+    Term::cons(key, Term::nil())
 }
 
 /// `erlang:module_loaded/1` returns `true` for a registered module and
@@ -138,9 +138,9 @@ fn erlang_module_loaded_resolves_through_call_ext() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_mod_loaded");
-    match &value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-            (Repr::Atom(a), Repr::Atom(b)) => {
+    match value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(a), ReprView::Atom(b)) => {
                 assert_eq!(a.atom().as_str(), "true", "loaded module must yield true");
                 assert_eq!(
                     b.atom().as_str(),
@@ -183,41 +183,41 @@ fn erlang_system_info_covers_boot_critical_keys() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_sysinfo");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 5-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 5);
 
     // otp_release: charlist (value checked in
     // erlang_system_info_otp_release_matches_pinned_otp below)
-    match &elems[0].0 {
-        Repr::Cons(_) => {} // charlist
-        Repr::Nil => panic!("otp_release must be a non-empty charlist"),
+    match elems[0].view() {
+        ReprView::Cons(_, _) => {} // charlist
+        ReprView::Nil => panic!("otp_release must be a non-empty charlist"),
         other => panic!("otp_release must be a charlist, got {other:?}"),
     }
 
     // wordsize: positive small int (4 or 8)
-    match &elems[1].0 {
-        Repr::Int(n) => assert!(*n == 4 || *n == 8, "wordsize must be 4 or 8, got {n}"),
+    match elems[1].view() {
+        ReprView::Int(n) => assert!(n == 4 || n == 8, "wordsize must be 4 or 8, got {n}"),
         other => panic!("wordsize must be int, got {other:?}"),
     }
 
     // schedulers: 1 (DREAM is single-scheduler at v0.5)
-    match &elems[2].0 {
-        Repr::Int(n) => assert_eq!(*n, 1, "schedulers must be 1, got {n}"),
+    match elems[2].view() {
+        ReprView::Int(n) => assert_eq!(n, 1, "schedulers must be 1, got {n}"),
         other => panic!("schedulers must be int, got {other:?}"),
     }
 
     // scheduler_id: 1
-    match &elems[3].0 {
-        Repr::Int(n) => assert_eq!(*n, 1, "scheduler_id must be 1, got {n}"),
+    match elems[3].view() {
+        ReprView::Int(n) => assert_eq!(n, 1, "scheduler_id must be 1, got {n}"),
         other => panic!("scheduler_id must be int, got {other:?}"),
     }
 
     // os_type: {unix|nt|..., family}
-    match &elems[4].0 {
-        Repr::Tuple(t) if t.len() == 2 => match (&t[0].0, &t[1].0) {
-            (Repr::Atom(_), Repr::Atom(_)) => {}
+    match elems[4].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match (t[0].view(), t[1].view()) {
+            (ReprView::Atom(_), ReprView::Atom(_)) => {}
             _ => panic!("os_type must be {{atom, atom}}, got {value:?}"),
         },
         _ => panic!("os_type must be 2-tuple"),
@@ -250,12 +250,12 @@ fn erlang_system_info_otp_release_matches_pinned_otp() {
     let value = drive_caller(&dir, "sysinfo_otp_release");
     let mut chars = Vec::new();
     let mut cur = &value;
-    while let Repr::Cons(pair) = &cur.0 {
-        match &pair.0.0 {
-            Repr::Int(cp) => chars.push(u8::try_from(*cp).expect("ASCII codepoint") as char),
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        match pair_h.view() {
+            ReprView::Int(cp) => chars.push(u8::try_from(cp).expect("ASCII codepoint") as char),
             other => panic!("otp_release charlist element must be an int, got {other:?}"),
         }
-        cur = &pair.1;
+        cur = pair_t;
     }
     let release: String = chars.into_iter().collect();
     assert_eq!(
@@ -295,12 +295,12 @@ fn erlang_system_info_version_reports_emulated_erts_version() {
     let value = drive_caller(&dir, "sysinfo_erts_version");
     let mut chars = Vec::new();
     let mut cur = &value;
-    while let Repr::Cons(pair) = &cur.0 {
-        match &pair.0.0 {
-            Repr::Int(cp) => chars.push(u8::try_from(*cp).expect("ASCII codepoint") as char),
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        match pair_h.view() {
+            ReprView::Int(cp) => chars.push(u8::try_from(cp).expect("ASCII codepoint") as char),
             other => panic!("version charlist element must be an int, got {other:?}"),
         }
-        cur = &pair.1;
+        cur = pair_t;
     }
     let version: String = chars.into_iter().collect();
     assert_eq!(
@@ -415,8 +415,8 @@ fn system_info_via_external_fun_call() {
 
 /// Assert the exit value is a positive integer (the live process count).
 fn expect_positive_int(value: Term, site: &str) {
-    match &value.0 {
-        Repr::Int(n) if *n >= 1 => {}
+    match value.view() {
+        ReprView::Int(n) if n >= 1 => {}
         other => panic!(
             "{site}: expected positive integer from system_info(process_count), got {other:?}"
         ),
@@ -519,8 +519,8 @@ fn apply2_missing_module_external_fun_raises_undef_not_badfun() {
         "apply2_undef",
         vec![erlang_atom(), process_count_list()],
     );
-    match &value.0 {
-        Repr::Atom(a) if a.atom().as_str() == "undef_caught" => {}
+    match value.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "undef_caught" => {}
         other => panic!(
             "apply/2 on a missing-module external fun must raise undef \
              (OTP semantics), got {other:?}"
@@ -554,8 +554,8 @@ fn erlang_system_info_unknown_key_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_sysinfo_unknown");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "caught_badarg",
             "unknown system_info key must raise badarg, got {value:?}"
@@ -600,57 +600,57 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_sysinfo_v06");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 11-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 11, "expected 11-tuple, got {value:?}");
 
     // atom_count: non-negative integer
-    match &elems[0].0 {
-        Repr::Int(n) => assert!(*n >= 0, "atom_count must be >= 0, got {n}"),
+    match elems[0].view() {
+        ReprView::Int(n) => assert!(n >= 0, "atom_count must be >= 0, got {n}"),
         other => panic!("atom_count must be int, got {other:?}"),
     }
     // atom_limit: positive integer (>= atom_count)
-    match (&elems[0].0, &elems[1].0) {
-        (Repr::Int(count), Repr::Int(limit)) => {
-            assert!(*limit > 0, "atom_limit must be > 0");
-            assert!(*limit >= *count, "atom_limit must be >= atom_count");
+    match (elems[0].view(), elems[1].view()) {
+        (ReprView::Int(count), ReprView::Int(limit)) => {
+            assert!(limit > 0, "atom_limit must be > 0");
+            assert!(limit >= count, "atom_limit must be >= atom_count");
         }
         _ => panic!("atom_count/atom_limit must be integers"),
     }
     // ets_count: non-negative integer
-    match &elems[2].0 {
-        Repr::Int(n) => assert!(*n >= 0, "ets_count must be >= 0, got {n}"),
+    match elems[2].view() {
+        ReprView::Int(n) => assert!(n >= 0, "ets_count must be >= 0, got {n}"),
         other => panic!("ets_count must be int, got {other:?}"),
     }
     // ets_limit: positive integer
-    match &elems[3].0 {
-        Repr::Int(n) => assert!(*n > 0, "ets_limit must be > 0, got {n}"),
+    match elems[3].view() {
+        ReprView::Int(n) => assert!(n > 0, "ets_limit must be > 0, got {n}"),
         other => panic!("ets_limit must be int, got {other:?}"),
     }
     // port_count: non-negative integer
-    match &elems[4].0 {
-        Repr::Int(n) => assert!(*n >= 0, "port_count must be >= 0, got {n}"),
+    match elems[4].view() {
+        ReprView::Int(n) => assert!(n >= 0, "port_count must be >= 0, got {n}"),
         other => panic!("port_count must be int, got {other:?}"),
     }
     // port_limit: positive integer
-    match &elems[5].0 {
-        Repr::Int(n) => assert!(*n > 0, "port_limit must be > 0, got {n}"),
+    match elems[5].view() {
+        ReprView::Int(n) => assert!(n > 0, "port_limit must be > 0, got {n}"),
         other => panic!("port_limit must be int, got {other:?}"),
     }
     // run_queues: >= 1
-    match &elems[6].0 {
-        Repr::Int(n) => assert!(*n >= 1, "run_queues must be >= 1, got {n}"),
+    match elems[6].view() {
+        ReprView::Int(n) => assert!(n >= 1, "run_queues must be >= 1, got {n}"),
         other => panic!("run_queues must be int, got {other:?}"),
     }
     // min_heap_size: {min_heap_size, 233} (BEAM default H_DEFAULT_SIZE).
     // OTP source: `erl_bif_info.c::system_info_1` `am_min_heap_size` returns
     // `TUPLE2(hp, am_min_heap_size, make_small(H_MIN_SIZE))`.
-    match &elems[7].0 {
-        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-            (Repr::Atom(k), Repr::Int(n)) => {
+    match elems[7].view() {
+        ReprView::Tuple(pair) if pair.len() == 2 => match (pair[0].view(), pair[1].view()) {
+            (ReprView::Atom(k), ReprView::Int(n)) => {
                 assert_eq!(k.atom().as_str(), "min_heap_size", "min_heap_size key atom");
-                assert_eq!(*n, 233, "min_heap_size must be 233 (BEAM default), got {n}");
+                assert_eq!(n, 233, "min_heap_size must be 233 (BEAM default), got {n}");
             }
             _ => panic!("min_heap_size must be {{atom, int}}, got {:?}", elems[7]),
         },
@@ -659,23 +659,23 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     // fullsweep_after: {fullsweep_after, N} with N > 0.
     // OTP source: `erl_bif_info.c::system_info_1` `am_fullsweep_after` returns
     // `TUPLE2(hp, am_fullsweep_after, make_small(val))`.
-    match &elems[8].0 {
-        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-            (Repr::Atom(k), Repr::Int(n)) => {
+    match elems[8].view() {
+        ReprView::Tuple(pair) if pair.len() == 2 => match (pair[0].view(), pair[1].view()) {
+            (ReprView::Atom(k), ReprView::Int(n)) => {
                 assert_eq!(
                     k.atom().as_str(),
                     "fullsweep_after",
                     "fullsweep_after key atom"
                 );
-                assert!(*n > 0, "fullsweep_after must be > 0, got {n}");
+                assert!(n > 0, "fullsweep_after must be > 0, got {n}");
             }
             _ => panic!("fullsweep_after must be {{atom, int}}, got {:?}", elems[8]),
         },
         other => panic!("fullsweep_after must be a 2-tuple, got {other:?}"),
     }
     // time_warp_mode: no_time_warp
-    match &elems[9].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[9].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "no_time_warp",
             "time_warp_mode must be no_time_warp"
@@ -687,8 +687,8 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     // OTP default (erl_init.c::set_default_time_adj): 1 (true) on platforms
     // where erts_check_time_adj_support(1,...) passes; Linux CLOCK_MONOTONIC
     // qualifies. OTP 29.0.1 confirmed: erlang:system_info(time_correction) = true.
-    match &elems[10].0 {
-        Repr::Atom(a) => {
+    match elems[10].view() {
+        ReprView::Atom(a) => {
             let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
                 "true"
             } else {
@@ -750,7 +750,7 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_sysinfo_ext");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 8-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 8, "expected 8-tuple, got {value:?}");
@@ -758,11 +758,11 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     // min_bin_vheap_size: {min_bin_vheap_size, N} with N > 0.
     // OTP: `TUPLE2(hp, am_min_bin_vheap_size, make_small(BIN_VH_MIN_SIZE))`
     // where `BIN_VH_MIN_SIZE = H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
-    match &elems[0].0 {
-        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-            (Repr::Atom(k), Repr::Int(n)) => {
+    match elems[0].view() {
+        ReprView::Tuple(pair) if pair.len() == 2 => match (pair[0].view(), pair[1].view()) {
+            (ReprView::Atom(k), ReprView::Int(n)) => {
                 assert_eq!(k.atom().as_str(), "min_bin_vheap_size");
-                assert!(*n > 0, "min_bin_vheap_size value must be > 0, got {n}");
+                assert!(n > 0, "min_bin_vheap_size value must be > 0, got {n}");
             }
             _ => panic!(
                 "min_bin_vheap_size must be {{atom, int}}, got {:?}",
@@ -773,16 +773,16 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     }
 
     // allocated_areas: [] (empty list -- stub; feature not tracked at v0.6)
-    match &elems[1].0 {
-        Repr::Nil => {}
+    match elems[1].view() {
+        ReprView::Nil => {}
         other => panic!("allocated_areas must be [], got {other:?}"),
     }
 
     // lock_counting: false (not compiled in -- same as a release build of OTP
     // without --enable-lock-count).
     // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("lock_counting", ...)` -> `am_false`.
-    match &elems[2].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[2].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "false",
             "lock_counting must be false, got {}",
@@ -794,8 +794,8 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     // microstate_accounting: undefined (disabled by default).
     // OTP: `erl_bif_info.c` `am_microstate_accounting` -> `am_undefined` when
     // msacc is not enabled.
-    match &elems[3].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[3].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "undefined",
             "microstate_accounting must be undefined"
@@ -806,20 +806,20 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     // dirty_cpu_schedulers: 0 (DREAM has no dirty schedulers).
     // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("dirty_cpu_schedulers", ...)` ->
     // `make_small(dirty_cpu)`.
-    match &elems[4].0 {
-        Repr::Int(n) => assert_eq!(*n, 0, "dirty_cpu_schedulers must be 0, got {n}"),
+    match elems[4].view() {
+        ReprView::Int(n) => assert_eq!(n, 0, "dirty_cpu_schedulers must be 0, got {n}"),
         other => panic!("dirty_cpu_schedulers must be int, got {other:?}"),
     }
 
     // dirty_cpu_schedulers_online: 0.
-    match &elems[5].0 {
-        Repr::Int(n) => assert_eq!(*n, 0, "dirty_cpu_schedulers_online must be 0, got {n}"),
+    match elems[5].view() {
+        ReprView::Int(n) => assert_eq!(n, 0, "dirty_cpu_schedulers_online must be 0, got {n}"),
         other => panic!("dirty_cpu_schedulers_online must be int, got {other:?}"),
     }
 
     // dirty_io_schedulers: 0.
-    match &elems[6].0 {
-        Repr::Int(n) => assert_eq!(*n, 0, "dirty_io_schedulers must be 0, got {n}"),
+    match elems[6].view() {
+        ReprView::Int(n) => assert_eq!(n, 0, "dirty_io_schedulers must be 0, got {n}"),
         other => panic!("dirty_io_schedulers must be int, got {other:?}"),
     }
 
@@ -829,18 +829,22 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     let mut cur = gc_list.clone();
     let mut gc_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-                        (Repr::Atom(k), Repr::Int(v)) => {
-                            assert!(*v >= 0, "gc({}) must be >= 0", k.atom());
-                            gc_keys.insert(k.atom().as_str().to_string());
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Tuple(pair) if pair.len() == 2 => {
+                        match (pair[0].view(), pair[1].view()) {
+                            (ReprView::Atom(k), ReprView::Int(v)) => {
+                                assert!(v >= 0, "gc({}) must be >= 0", k.atom());
+                                gc_keys.insert(k.atom().as_str().to_string());
+                            }
+                            _ => panic!(
+                                "garbage_collection entry must be {{atom, int}}, got {head:?}"
+                            ),
                         }
-                        _ => panic!("garbage_collection entry must be {{atom, int}}, got {head:?}"),
-                    },
+                    }
                     _ => panic!("garbage_collection entry must be 2-tuple, got {head:?}"),
                 }
                 cur = tail;
@@ -887,14 +891,14 @@ fn erlang_memory_0_returns_proplist_with_finite_values() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_memory0");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected {{Mem, Len}}");
 
     // length: 9 entries
-    match &elems[1].0 {
-        Repr::Int(n) => assert_eq!(*n, 9, "memory/0 must return 9-entry proplist, got {n}"),
+    match elems[1].view() {
+        ReprView::Int(n) => assert_eq!(n, 9, "memory/0 must return 9-entry proplist, got {n}"),
         other => panic!("length must be int, got {other:?}"),
     }
 
@@ -904,18 +908,20 @@ fn erlang_memory_0_returns_proplist_with_finite_values() {
     let mut cur = elems[0].clone();
     let mut mem_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-                        (Repr::Atom(k), Repr::Int(v)) => {
-                            assert!(*v >= 0, "memory({}) must be >= 0, got {v}", k.atom());
-                            mem_map.insert(k.atom().as_str().to_string(), *v);
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Tuple(pair) if pair.len() == 2 => {
+                        match (pair[0].view(), pair[1].view()) {
+                            (ReprView::Atom(k), ReprView::Int(v)) => {
+                                assert!(v >= 0, "memory({}) must be >= 0, got {v}", k.atom());
+                                mem_map.insert(k.atom().as_str().to_string(), v);
+                            }
+                            _ => panic!("memory/0 proplist entry must be {{atom, int}}"),
                         }
-                        _ => panic!("memory/0 proplist entry must be {{atom, int}}"),
-                    },
+                    }
                     _ => panic!("memory/0 proplist entry must be a 2-tuple"),
                 }
                 cur = tail;
@@ -977,26 +983,26 @@ fn erlang_memory_1_single_and_list_forms() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_memory1");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 3-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 3);
 
     // Total: non-negative integer
-    match &elems[0].0 {
-        Repr::Int(n) => assert!(*n >= 0, "memory(total) must be >= 0, got {n}"),
+    match elems[0].view() {
+        ReprView::Int(n) => assert!(n >= 0, "memory(total) must be >= 0, got {n}"),
         other => panic!("memory(total) must be int, got {other:?}"),
     }
     // Pairs: list of 2 elements for [atom, code]
-    match &elems[1].0 {
-        Repr::Int(n) => assert_eq!(*n, 2, "memory([atom,code]) must have 2 pairs"),
+    match elems[1].view() {
+        ReprView::Int(n) => assert_eq!(n, 2, "memory([atom,code]) must have 2 pairs"),
         other => panic!("pairs length must be int, got {other:?}"),
     }
     // BadKey: {'EXIT', {badarg, _}} -- catch of badarg raises {error,badarg}
     // which catch wraps as {'EXIT',{badarg,[...]}}
-    match &elems[2].0 {
-        Repr::Tuple(t) if t.len() == 2 => match &t[0].0 {
-            Repr::Atom(a) => assert_eq!(
+    match elems[2].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match t[0].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "EXIT",
                 "invalid key must raise badarg (wrapped as EXIT)"
@@ -1035,17 +1041,17 @@ fn erlang_statistics_wall_clock_runtime_reductions_shapes() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_stats");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 4-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 4, "expected {{WC, RT, Red, ExRed}}");
 
     // Helper: assert each is a {non_neg, non_neg} tuple.
-    let assert_stats_tuple = |label: &str, t: &Term| match &t.0 {
-        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-            (Repr::Int(total), Repr::Int(delta)) => {
-                assert!(*total >= 0, "{label} total must be >= 0, got {total}");
-                assert!(*delta >= 0, "{label} delta must be >= 0, got {delta}");
+    let assert_stats_tuple = |label: &str, t: &Term| match t.view() {
+        ReprView::Tuple(pair) if pair.len() == 2 => match (pair[0].view(), pair[1].view()) {
+            (ReprView::Int(total), ReprView::Int(delta)) => {
+                assert!(total >= 0, "{label} total must be >= 0, got {total}");
+                assert!(delta >= 0, "{label} delta must be >= 0, got {delta}");
             }
             _ => panic!("{label} must be {{int, int}}, got {t:?}"),
         },
@@ -1090,50 +1096,50 @@ fn erlang_statistics_other_keys_return_without_raising() {
     );
 
     let value = drive_caller(&dir, "erlang_runtime_stats_other");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 8-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 8, "expected 8-tuple");
 
     // context_switches: {N, 0}
-    match &elems[0].0 {
-        Repr::Tuple(t) if t.len() == 2 => match (&t[0].0, &t[1].0) {
-            (Repr::Int(n), Repr::Int(zero)) => {
-                assert!(*n >= 0, "context_switches N must be >= 0");
-                assert_eq!(*zero, 0, "context_switches trailing must be 0");
+    match elems[0].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match (t[0].view(), t[1].view()) {
+            (ReprView::Int(n), ReprView::Int(zero)) => {
+                assert!(n >= 0, "context_switches N must be >= 0");
+                assert_eq!(zero, 0, "context_switches trailing must be 0");
             }
             _ => panic!("context_switches must be {{int, 0}}"),
         },
         _ => panic!("context_switches must be 2-tuple, got {:?}", elems[0]),
     }
     // garbage_collection: {N, W, 0}
-    match &elems[1].0 {
-        Repr::Tuple(t) if t.len() == 3 => match (&t[0].0, &t[1].0, &t[2].0) {
-            (Repr::Int(_), Repr::Int(_), Repr::Int(zero)) => {
-                assert_eq!(*zero, 0, "garbage_collection trailing must be 0");
+    match elems[1].view() {
+        ReprView::Tuple(t) if t.len() == 3 => match (t[0].view(), t[1].view(), t[2].view()) {
+            (ReprView::Int(_), ReprView::Int(_), ReprView::Int(zero)) => {
+                assert_eq!(zero, 0, "garbage_collection trailing must be 0");
             }
             _ => panic!("garbage_collection must be {{int, int, 0}}"),
         },
         _ => panic!("garbage_collection must be 3-tuple, got {:?}", elems[1]),
     }
     // io: {{input, N}, {output, N}}
-    match &elems[2].0 {
-        Repr::Tuple(t) if t.len() == 2 => {}
+    match elems[2].view() {
+        ReprView::Tuple(t) if t.len() == 2 => {}
         _ => panic!("io must be 2-tuple, got {:?}", elems[2]),
     }
     // run_queue: non-negative integer
-    match &elems[3].0 {
-        Repr::Int(n) => assert!(*n >= 0, "run_queue must be >= 0"),
+    match elems[3].view() {
+        ReprView::Int(n) => assert!(n >= 0, "run_queue must be >= 0"),
         other => panic!("run_queue must be int, got {other:?}"),
     }
     // total_run_queue_lengths: non-negative integer
-    match &elems[4].0 {
-        Repr::Int(n) => assert!(*n >= 0, "total_run_queue_lengths must be >= 0"),
+    match elems[4].view() {
+        ReprView::Int(n) => assert!(n >= 0, "total_run_queue_lengths must be >= 0"),
         other => panic!("total_run_queue_lengths must be int, got {other:?}"),
     }
     // scheduler_wall_time: undefined (disabled by default)
-    match &elems[5].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[5].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "undefined",
             "scheduler_wall_time must be undefined when not enabled"
@@ -1141,8 +1147,8 @@ fn erlang_statistics_other_keys_return_without_raising() {
         other => panic!("scheduler_wall_time must be undefined atom, got {other:?}"),
     }
     // microstate_accounting: undefined (not implemented)
-    match &elems[6].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[6].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "undefined",
             "microstate_accounting must be undefined"
@@ -1150,9 +1156,9 @@ fn erlang_statistics_other_keys_return_without_raising() {
         other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
     }
     // BadKey: EXIT tuple (badarg)
-    match &elems[7].0 {
-        Repr::Tuple(t) if t.len() == 2 => match &t[0].0 {
-            Repr::Atom(a) => assert_eq!(
+    match elems[7].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match t[0].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "EXIT",
                 "unknown statistics key must raise badarg"
@@ -1199,7 +1205,7 @@ fn erlang_statistics_active_tasks_returns_list() {
     );
 
     let value = drive_caller(&dir, "erlang_stats_active_tasks");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
@@ -1210,15 +1216,15 @@ fn erlang_statistics_active_tasks_returns_list() {
         let mut cur = term;
         let mut count = 0;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    match &pair.0.0 {
-                        Repr::Int(n) => assert!(*n >= 0, "{label}[{count}] must be >= 0"),
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    match pair_h.view() {
+                        ReprView::Int(n) => assert!(n >= 0, "{label}[{count}] must be >= 0"),
                         other => panic!("{label}[{count}] must be int, got {other:?}"),
                     }
                     count += 1;
-                    cur = &pair.1;
+                    cur = pair_t;
                 }
                 other => panic!("{label} must be a proper list, got {other:?}"),
             }
@@ -1256,7 +1262,7 @@ fn erlang_statistics_total_active_tasks_returns_integer() {
     );
 
     let value = drive_caller(&dir, "erlang_stats_total_active");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
@@ -1265,8 +1271,8 @@ fn erlang_statistics_total_active_tasks_returns_integer() {
         ("total_active_tasks", &elems[0]),
         ("total_active_tasks_all", &elems[1]),
     ] {
-        match &term.0 {
-            Repr::Int(n) => assert!(*n >= 0, "{label} must be >= 0, got {n}"),
+        match term.view() {
+            ReprView::Int(n) => assert!(n >= 0, "{label} must be >= 0, got {n}"),
             other => panic!("{label} must be a scalar int, got {other:?}"),
         }
     }
@@ -1300,7 +1306,7 @@ fn erlang_statistics_run_queue_lengths_returns_list() {
     );
 
     let value = drive_caller(&dir, "erlang_stats_rql");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
@@ -1312,15 +1318,15 @@ fn erlang_statistics_run_queue_lengths_returns_list() {
         let mut cur = term;
         let mut count = 0;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    match &pair.0.0 {
-                        Repr::Int(n) => assert!(*n >= 0, "{label}[{count}] must be >= 0"),
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    match pair_h.view() {
+                        ReprView::Int(n) => assert!(n >= 0, "{label}[{count}] must be >= 0"),
                         other => panic!("{label}[{count}] must be int, got {other:?}"),
                     }
                     count += 1;
-                    cur = &pair.1;
+                    cur = pair_t;
                 }
                 other => panic!("{label} must be a proper list, got {other:?}"),
             }
@@ -1358,7 +1364,7 @@ fn erlang_statistics_total_run_queue_lengths_all_returns_integer() {
     );
 
     let value = drive_caller(&dir, "erlang_stats_trql_all");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
@@ -1367,8 +1373,8 @@ fn erlang_statistics_total_run_queue_lengths_all_returns_integer() {
         ("total_run_queue_lengths", &elems[0]),
         ("total_run_queue_lengths_all", &elems[1]),
     ] {
-        match &term.0 {
-            Repr::Int(n) => assert!(*n >= 0, "{label} must be >= 0, got {n}"),
+        match term.view() {
+            ReprView::Int(n) => assert!(n >= 0, "{label} must be >= 0, got {n}"),
             other => panic!("{label} must be a scalar int, got {other:?}"),
         }
     }
@@ -1404,15 +1410,15 @@ fn erlang_statistics_runtime_is_monotonic() {
     );
 
     let value = drive_caller(&dir, "erlang_stats_runtime_mono");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
 
     let extract_pair = |label: &str, t: &Term| -> (i64, i64) {
-        match &t.0 {
-            Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
-                (Repr::Int(total), Repr::Int(delta)) => (*total, *delta),
+        match t.view() {
+            ReprView::Tuple(pair) if pair.len() == 2 => match (pair[0].view(), pair[1].view()) {
+                (ReprView::Int(total), ReprView::Int(delta)) => (total, delta),
                 _ => panic!("{label} must be {{int, int}}"),
             },
             _ => panic!("{label} must be a 2-tuple"),
@@ -1462,10 +1468,10 @@ fn system_info_dist_buf_busy_limit_returns_integer() {
     );
 
     let value = drive_caller(&dir, "erlang_dbbl");
-    match &value.0 {
+    match value.view() {
         // Must be a positive integer (bytes). OTP default: 1 048 576.
-        Repr::Int(n) => assert!(
-            *n > 0,
+        ReprView::Int(n) => assert!(
+            n > 0,
             "dist_buf_busy_limit must be a positive integer, got {n}"
         ),
         other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
@@ -1495,10 +1501,10 @@ fn system_info_dist_buf_busy_limit_default_is_otp_default() {
     );
 
     let value = drive_caller(&dir, "erlang_dbbl_default");
-    match &value.0 {
+    match value.view() {
         // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 = 1 048 576 bytes.
-        Repr::Int(n) => assert_eq!(
-            *n, 1_048_576,
+        ReprView::Int(n) => assert_eq!(
+            n, 1_048_576,
             "dist_buf_busy_limit default must be 1 048 576 (OTP ERTS_DE_BUSY_LIMIT)"
         ),
         other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
@@ -1545,19 +1551,19 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
     );
 
     let value = drive_caller(&dir, "sys_flag_fullsweep");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
-    let Repr::Int(old_fsa) = &elems[0].0 else {
+    let ReprView::Int(old_fsa) = elems[0].view() else {
         panic!("old fullsweep_after must be int, got {:?}", elems[0]);
     };
-    assert!(*old_fsa >= 0, "old fullsweep_after must be non-negative");
-    let Repr::Int(new_fsa) = &elems[1].0 else {
+    assert!(old_fsa >= 0, "old fullsweep_after must be non-negative");
+    let ReprView::Int(new_fsa) = elems[1].view() else {
         panic!("new fullsweep_after must be int, got {:?}", elems[1]);
     };
     assert_eq!(
-        *new_fsa, 99,
+        new_fsa, 99,
         "system_info(fullsweep_after) must reflect 99, got {new_fsa}"
     );
 
@@ -1595,19 +1601,19 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
     );
 
     let value = drive_caller(&dir, "sys_flag_min_heap");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
-    let Repr::Int(old_mhs) = &elems[0].0 else {
+    let ReprView::Int(old_mhs) = elems[0].view() else {
         panic!("old min_heap_size must be int, got {:?}", elems[0]);
     };
-    assert!(*old_mhs >= 0, "old min_heap_size must be non-negative");
-    let Repr::Int(new_mhs) = &elems[1].0 else {
+    assert!(old_mhs >= 0, "old min_heap_size must be non-negative");
+    let ReprView::Int(new_mhs) = elems[1].view() else {
         panic!("new min_heap_size must be int, got {:?}", elems[1]);
     };
     assert_eq!(
-        *new_mhs, 512,
+        new_mhs, 512,
         "system_info(min_heap_size) must reflect 512, got {new_mhs}"
     );
 
@@ -1649,19 +1655,19 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     );
 
     let value = drive_caller(&dir, "sys_flag_backtrace");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
-    let Repr::Int(old_btd) = &elems[0].0 else {
+    let ReprView::Int(old_btd) = elems[0].view() else {
         panic!("old backtrace_depth must be int, got {:?}", elems[0]);
     };
-    assert!(*old_btd >= 0, "old backtrace_depth must be non-negative");
-    let Repr::Int(read_back) = &elems[1].0 else {
+    assert!(old_btd >= 0, "old backtrace_depth must be non-negative");
+    let ReprView::Int(read_back) = elems[1].view() else {
         panic!("read-back backtrace_depth must be int, got {:?}", elems[1]);
     };
     assert_eq!(
-        *read_back, 16,
+        read_back, 16,
         "system_flag(backtrace_depth) round-trip must read back 16, got {read_back}"
     );
 
@@ -1695,12 +1701,12 @@ fn system_flag_multi_scheduling_stub_returns_correct_atoms() {
     );
 
     let value = drive_caller(&dir, "sys_flag_multi_sched");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 4-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 4);
-    let atom_str = |t: &Term| match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let atom_str = |t: &Term| match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         other => panic!("expected atom, got {other:?}"),
     };
     assert_eq!(atom_str(&elems[0]), "blocked");
@@ -1734,10 +1740,10 @@ fn system_flag_dirty_cpu_schedulers_online_stub_returns_zero() {
     );
 
     let value = drive_caller(&dir, "sys_flag_dirty_cpu");
-    let Repr::Int(n) = &value.0 else {
+    let ReprView::Int(n) = value.view() else {
         panic!("expected integer, got {value:?}");
     };
-    assert_eq!(*n, 0, "dirty_cpu_schedulers_online must return 0, got {n}");
+    assert_eq!(n, 0, "dirty_cpu_schedulers_online must return 0, got {n}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1768,11 +1774,11 @@ fn system_flag_error_logger_round_trips() {
     );
 
     let value = drive_caller(&dir, "sys_flag_error_logger");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
-    let Repr::Atom(old_a) = &elems[0].0 else {
+    let ReprView::Atom(old_a) = elems[0].view() else {
         panic!("old error_logger must be atom, got {:?}", elems[0]);
     };
     assert_eq!(
@@ -1780,7 +1786,7 @@ fn system_flag_error_logger_round_trips() {
         "false",
         "initial error_logger must be 'false'"
     );
-    let Repr::Atom(new_a) = &elems[1].0 else {
+    let ReprView::Atom(new_a) = elems[1].view() else {
         panic!("new error_logger must be atom, got {:?}", elems[1]);
     };
     assert_eq!(
@@ -1823,9 +1829,9 @@ fn system_info_creation_non_distributed_is_zero() {
     );
 
     let value = drive_caller(&dir, "si_creation_zero");
-    match &value.0 {
-        Repr::Int(n) => assert_eq!(
-            *n, 0,
+    match value.view() {
+        ReprView::Int(n) => assert_eq!(
+            n, 0,
             "system_info(creation) on a non-distributed node must be 0"
         ),
         other => panic!("system_info(creation) must return an integer, got {other:?}"),
@@ -1902,9 +1908,9 @@ fn system_info_creation_distributed_returns_seeded_value() {
         result.expect("entry did not reach a terminal state in 2000 slots")
     };
 
-    match &value.0 {
-        Repr::Int(n) => assert_eq!(
-            *n, 42,
+    match value.view() {
+        ReprView::Int(n) => assert_eq!(
+            n, 42,
             "system_info(creation) after seed_node_creation(42) must return 42"
         ),
         other => panic!("system_info(creation) must return an integer, got {other:?}"),
@@ -1942,7 +1948,7 @@ fn system_flag_negative_value_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "sys_flag_badarg");
-    let Repr::Atom(a) = &value.0 else {
+    let ReprView::Atom(a) = value.view() else {
         panic!("expected atom ok, got {value:?}");
     };
     assert_eq!(
@@ -1990,14 +1996,14 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
     );
 
     let value = drive_caller(&dir, "swt_enable");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected {{Prev, SWT}} 2-tuple");
 
     // Prev must be `false` (measurement was disabled before this call).
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "false",
             "prev state before enable must be false"
@@ -2009,22 +2015,22 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
     let mut cur = &elems[1];
     let mut count = 0usize;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (head, tail) = pair.as_ref();
-                match &head.0 {
-                    Repr::Tuple(t) if t.len() == 3 => {
-                        let id = match &t[0].0 {
-                            Repr::Int(n) => *n,
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let (head, tail) = (pair_h, pair_t);
+                match head.view() {
+                    ReprView::Tuple(t) if t.len() == 3 => {
+                        let id = match t[0].view() {
+                            ReprView::Int(n) => n,
                             other => panic!("SchedId must be int, got {other:?}"),
                         };
-                        let active = match &t[1].0 {
-                            Repr::Int(n) => *n,
+                        let active = match t[1].view() {
+                            ReprView::Int(n) => n,
                             other => panic!("ActiveUs must be int, got {other:?}"),
                         };
-                        let total = match &t[2].0 {
-                            Repr::Int(n) => *n,
+                        let total = match t[2].view() {
+                            ReprView::Int(n) => n,
                             other => panic!("TotalUs must be int, got {other:?}"),
                         };
                         assert_eq!(id, 1, "single scheduler must have id 1");
@@ -2078,14 +2084,14 @@ fn scheduler_wall_time_disable_returns_undefined_from_statistics() {
     );
 
     let value = drive_caller(&dir, "swt_disable");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
 
     // Prev must be `true` (was enabled before the disable call).
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "prev state before disable must be true"
@@ -2094,8 +2100,8 @@ fn scheduler_wall_time_disable_returns_undefined_from_statistics() {
     }
 
     // SWT must be the atom `undefined`.
-    match &elems[1].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "undefined",
             "statistics(scheduler_wall_time) must be undefined when disabled"
@@ -2138,26 +2144,26 @@ fn scheduler_wall_time_re_enable_resets_accumulators() {
     let value = drive_caller(&dir, "swt_reset");
 
     // Must be a list with one entry.
-    match &value.0 {
-        Repr::Cons(pair) => {
-            let (head, tail) = pair.as_ref();
+    match value.view() {
+        ReprView::Cons(pair_h, pair_t) => {
+            let (head, tail) = (pair_h, pair_t);
             // Tail must be nil (single-element list).
             assert!(
-                matches!(tail.0, Repr::Nil),
+                matches!(tail.view(), ReprView::Nil),
                 "single-scheduler list must have one element"
             );
-            match &head.0 {
-                Repr::Tuple(t) if t.len() == 3 => {
+            match head.view() {
+                ReprView::Tuple(t) if t.len() == 3 => {
                     // After reset, both counters start from 0.  We cannot
                     // assert total == 0 (slots may fire between enable and
                     // the statistics call), but we can assert both are >= 0
                     // and that the entry is well-formed.
-                    let active = match &t[1].0 {
-                        Repr::Int(n) => *n,
+                    let active = match t[1].view() {
+                        ReprView::Int(n) => n,
                         other => panic!("ActiveUs must be int, got {other:?}"),
                     };
-                    let total = match &t[2].0 {
-                        Repr::Int(n) => *n,
+                    let total = match t[2].view() {
+                        ReprView::Int(n) => n,
                         other => panic!("TotalUs must be int, got {other:?}"),
                     };
                     assert!(active >= 0, "active_us after reset must be >= 0");
@@ -2203,7 +2209,7 @@ fn erlang_system_info_wordsize_tuple_form_returns_integer() {
     );
 
     let value = drive_caller(&dir, "erlang_sysinfo_wordsize");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected {{WI, WE}}");
@@ -2213,9 +2219,9 @@ fn erlang_system_info_wordsize_tuple_form_returns_integer() {
         ("wordsize_internal", &elems[0]),
         ("wordsize_external", &elems[1]),
     ] {
-        match &elem.0 {
-            Repr::Int(n) => {
-                assert!(*n == 4 || *n == 8, "{label} must be 4 or 8, got {n}");
+        match elem.view() {
+            ReprView::Int(n) => {
+                assert!(n == 4 || n == 8, "{label} must be 4 or 8, got {n}");
             }
             other => panic!("{label} must be an integer, got {other:?}"),
         }
@@ -2257,22 +2263,24 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
     );
 
     let value = drive_caller(&dir, "erlang_sysinfo_observer_cli");
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 6-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 6, "expected 6-tuple, got {value:?}");
 
     // port_parallelism: `false` atom.
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "port_parallelism must be false"),
+    match elems[0].view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "false", "port_parallelism must be false")
+        }
         other => panic!("port_parallelism must be atom, got {other:?}"),
     }
 
     // multi_scheduling: `enabled` atom -- OTP returns `enabled` whenever
     // there are no active blockers (always, on a normal boot), regardless
     // of scheduler count. (Was wrongly `disabled`; fixed to match OTP 29.)
-    match &elems[1].0 {
-        Repr::Atom(a) => {
+    match elems[1].view() {
+        ReprView::Atom(a) => {
             assert_eq!(
                 a.atom().as_str(),
                 "enabled",
@@ -2283,21 +2291,21 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
     }
 
     // kernel_poll: `false` atom (DREAM uses tokio, not ERTS poll).
-    match &elems[2].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "kernel_poll must be false"),
+    match elems[2].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false", "kernel_poll must be false"),
         other => panic!("kernel_poll must be atom, got {other:?}"),
     }
 
     // threads: `true` atom (cargo always compiles with Rust std threading).
-    match &elems[3].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true", "threads must be true"),
+    match elems[3].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true", "threads must be true"),
         other => panic!("threads must be atom, got {other:?}"),
     }
 
     // system_architecture: a non-empty charlist.
-    match &elems[4].0 {
-        Repr::Cons(_) => {}
-        Repr::Nil => panic!("system_architecture must be a non-empty charlist"),
+    match elems[4].view() {
+        ReprView::Cons(_, _) => {}
+        ReprView::Nil => panic!("system_architecture must be a non-empty charlist"),
         other => panic!("system_architecture must be a charlist, got {other:?}"),
     }
 
@@ -2305,8 +2313,8 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
     // DREAM has no ERTS alloc_util allocators but reports the OTP-shaped
     // name list (10 atoms) for tool compatibility (observer_cli reads it),
     // the same "emulated" pattern as system_info(version). (Was wrongly [].)
-    match &elems[5].0 {
-        Repr::Cons(_) => {}
+    match elems[5].view() {
+        ReprView::Cons(_, _) => {}
         other => panic!("alloc_util_allocators must be a non-empty list, got {other:?}"),
     }
 
@@ -2348,7 +2356,7 @@ fn atom(name: &str) -> Term {
 
 /// A single-element list `[T]`.
 fn list1(t: Term) -> Term {
-    Term::cons(t, Term(Repr::Nil))
+    Term::cons(t, Term::nil())
 }
 
 /// `Apply` opcode (non-tail): `M:put(...)` and `M:get(...)` both emit
@@ -2373,8 +2381,8 @@ fn pdict_round_trip_via_apply_opcode() {
              V + 1.\n",
     );
     let value = drive_caller_with_args(&dir, "pd_apply_op", vec![erlang_atom()]);
-    match &value.0 {
-        Repr::Int(n) => assert_eq!(*n, 42, "Apply opcode: get(counter) + 1 must be 42"),
+    match value.view() {
+        ReprView::Int(n) => assert_eq!(n, 42, "Apply opcode: get(counter) + 1 must be 42"),
         other => panic!("Apply opcode: expected 42, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -2401,8 +2409,8 @@ fn pdict_round_trip_via_apply_last_opcode() {
              M:get(slot).\n",
     );
     let value = drive_caller_with_args(&dir, "pd_applylast", vec![erlang_atom()]);
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "ready",
             "ApplyLast opcode: get(slot) must return 'ready'"
@@ -2435,8 +2443,8 @@ fn pdict_round_trip_via_external_fun_call() {
              case Fget(key1) of V -> V end.\n",
     );
     let value = drive_caller_with_args(&dir, "pd_extfun", vec![erlang_atom()]);
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "hello",
             "call_fun (external): get(key1) must return 'hello'"
@@ -2470,11 +2478,11 @@ fn pdict_round_trip_via_apply2_intercept() {
              {ok, V}.\n",
     );
     let value = drive_caller_with_args(&dir, "pd_apply2", vec![erlang_atom(), list1(atom("box"))]);
-    match &value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-            (Repr::Atom(k), Repr::Int(n)) => {
+    match value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(k), ReprView::Int(n)) => {
                 assert_eq!(k.atom().as_str(), "ok");
-                assert_eq!(*n, 7, "apply/2: get(box) must return 7");
+                assert_eq!(n, 7, "apply/2: get(box) must return 7");
             }
             _ => panic!("apply/2: expected {{ok, 7}}, got {value:?}"),
         },
@@ -2506,11 +2514,11 @@ fn pdict_round_trip_via_apply3_intercept() {
              {got, V}.\n",
     );
     // PutArgs = [pin, done] -- runtime so apply/3 does not fold.
-    let put_args = Term::cons(atom("pin"), Term::cons(atom("done"), Term(Repr::Nil)));
+    let put_args = Term::cons(atom("pin"), Term::cons(atom("done"), Term::nil()));
     let value = drive_caller_with_args(&dir, "pd_apply3", vec![erlang_atom(), put_args]);
-    match &value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-            (Repr::Atom(k), Repr::Atom(v)) => {
+    match value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(k), ReprView::Atom(v)) => {
                 assert_eq!(k.atom().as_str(), "got");
                 assert_eq!(
                     v.atom().as_str(),
@@ -2550,28 +2558,30 @@ fn pdict_return_shapes_match_otp_via_apply() {
              {P0, P1, E1, Emiss}.\n",
     );
     let value = drive_caller_with_args(&dir, "pd_shapes", vec![erlang_atom()]);
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 4-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 4);
     // P0: put of a new key returns 'undefined'.
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undefined", "put(new) must be undefined"),
+    match elems[0].view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "undefined", "put(new) must be undefined")
+        }
         other => panic!("put(new) must be undefined, got {other:?}"),
     }
     // P1: put of an existing key returns the prior value 'v1'.
-    match &elems[1].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "v1", "put(existing) must return prior"),
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "v1", "put(existing) must return prior"),
         other => panic!("put(existing) must return 'v1', got {other:?}"),
     }
     // E1: erase of a present key returns its value 'v2'.
-    match &elems[2].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "v2", "erase(hit) must return value"),
+    match elems[2].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "v2", "erase(hit) must return value"),
         other => panic!("erase(hit) must return 'v2', got {other:?}"),
     }
     // Emiss: erase of an absent key returns 'undefined'.
-    match &elems[3].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[3].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "undefined",
             "erase(miss) must be undefined"
@@ -2624,16 +2634,16 @@ fn pdict_via_higher_order_bif_apply_fun() {
     let mut got: Vec<i64> = Vec::new();
     let mut undefined_seen = false;
     let mut cur = &value;
-    while let Repr::Cons(pair) = &cur.0 {
-        match &pair.0.0 {
-            Repr::Int(n) => got.push(*n),
-            Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        match pair_h.view() {
+            ReprView::Int(n) => got.push(n),
+            ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
                 got.push(-1);
                 undefined_seen = true;
             }
             other => panic!("list element must be int or 'undefined', got {other:?}"),
         }
-        cur = &pair.1;
+        cur = pair_t;
     }
     assert_eq!(
         got,

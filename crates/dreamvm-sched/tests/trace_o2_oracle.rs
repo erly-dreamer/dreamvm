@@ -50,7 +50,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{SpawnOpts, trace_flags};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -134,7 +134,7 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     let other_pid = spawn_parked(&mut sched);
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
-    let other_term = Term(Repr::Pid(Box::new(DreamPid::new(other_pid.clone()))));
+    let other_term = Term::pid(DreamPid::new(other_pid.clone()));
     let tracee_pid = sched.spawn(
         module,
         EntryPoint {
@@ -190,12 +190,15 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
 // ---------------------------------------------------------------------------
 
 fn assert_is_pid(t: &Term) {
-    assert!(matches!(&t.0, Repr::Pid(_)), "expected a pid, got {t:?}");
+    assert!(
+        matches!(t.view(), ReprView::Pid(_)),
+        "expected a pid, got {t:?}"
+    );
 }
 
 fn assert_atom(t: &Term, expected: &str) {
-    match &t.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match t.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
@@ -207,7 +210,7 @@ fn assert_atom(t: &Term, expected: &str) {
 fn procs_events(msgs: &[Term]) -> Vec<Term> {
     msgs.iter()
         .filter(|t| {
-            let Repr::Tuple(elems) = &t.0 else {
+            let ReprView::Tuple(elems) = t.view() else {
                 return false;
             };
             // Tag is at index 2 for both `trace` (4-tuple) and `trace_ts`
@@ -216,8 +219,8 @@ fn procs_events(msgs: &[Term]) -> Vec<Term> {
                 return false;
             };
             matches!(
-                &tag.0,
-                Repr::Atom(a) if matches!(
+                tag.view(),
+                ReprView::Atom(a) if matches!(
                     a.atom().as_str(),
                     "register" | "unregister" | "link" | "unlink" | "exit"
                 )
@@ -232,7 +235,7 @@ fn procs_events(msgs: &[Term]) -> Vec<Term> {
 /// otherwise the 4-tuple `trace` form. Returns the timestamp element (5th) when
 /// present so the caller can check monotonic ordering.
 fn assert_proc_event<'a>(t: &'a Term, expected_tag: &str, with_ts: bool) -> Option<&'a Term> {
-    let Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         panic!("expected trace tuple, got {t:?}");
     };
     let want_len = if with_ts { 5 } else { 4 };
@@ -260,31 +263,31 @@ fn procs_subevents_match_otp() {
 
     // register: Data = the name atom `o2_worker`.
     assert_proc_event(&events[0], "register", false);
-    if let Repr::Tuple(e) = &events[0].0 {
+    if let ReprView::Tuple(e) = events[0].view() {
         assert_atom(&e[3], "o2_worker");
     }
 
     // link: Data = the Other pid.
     assert_proc_event(&events[1], "link", false);
-    if let Repr::Tuple(e) = &events[1].0 {
+    if let ReprView::Tuple(e) = events[1].view() {
         assert_is_pid(&e[3]);
     }
 
     // unlink: Data = the Other pid.
     assert_proc_event(&events[2], "unlink", false);
-    if let Repr::Tuple(e) = &events[2].0 {
+    if let ReprView::Tuple(e) = events[2].view() {
         assert_is_pid(&e[3]);
     }
 
     // unregister: Data = the name atom `o2_worker`.
     assert_proc_event(&events[3], "unregister", false);
-    if let Repr::Tuple(e) = &events[3].0 {
+    if let ReprView::Tuple(e) = events[3].view() {
         assert_atom(&e[3], "o2_worker");
     }
 
     // exit: Data = the reason atom `normal`.
     assert_proc_event(&events[4], "exit", false);
-    if let Repr::Tuple(e) = &events[4].0 {
+    if let ReprView::Tuple(e) = events[4].view() {
         assert_atom(&e[3], "normal");
     }
 }
@@ -296,12 +299,12 @@ fn procs_subevents_match_otp() {
 /// Read a `{MS, S, US}` now-timestamp 3-tuple as a total microsecond count for
 /// monotonic-ordering comparison (the oracle asserts ordering, not values).
 fn now_ts_micros(t: &Term) -> i128 {
-    let Repr::Tuple(e) = &t.0 else {
+    let ReprView::Tuple(e) = t.view() else {
         panic!("expected timestamp 3-tuple, got {t:?}");
     };
     assert_eq!(e.len(), 3, "now-timestamp must be a 3-tuple: {t:?}");
-    let g = |x: &Term| match &x.0 {
-        Repr::Int(n) => *n as i128,
+    let g = |x: &Term| match x.view() {
+        ReprView::Int(n) => n as i128,
         other => panic!("timestamp component not an int: {other:?}"),
     };
     g(&e[0]) * 1_000_000_000_000 + g(&e[1]) * 1_000_000 + g(&e[2])
@@ -342,7 +345,7 @@ fn monotonic_timestamp_is_bare_integer() {
     // monotonic_timestamp: the 5th element is a BARE integer (not a tuple).
     let mut last: Option<i64> = None;
     for event in &events {
-        let Repr::Tuple(e) = &event.0 else {
+        let ReprView::Tuple(e) = event.view() else {
             panic!("expected trace_ts tuple");
         };
         assert_eq!(
@@ -351,16 +354,16 @@ fn monotonic_timestamp_is_bare_integer() {
             "monotonic ts must be the 5-tuple form: {event:?}"
         );
         assert_atom(&e[0], "trace_ts");
-        let Repr::Int(n) = &e[4].0 else {
+        let ReprView::Int(n) = e[4].view() else {
             panic!("monotonic_timestamp must be a bare integer, got {:?}", e[4]);
         };
         if let Some(prev) = last {
             assert!(
-                *n >= prev,
+                n >= prev,
                 "monotonic ts must be non-decreasing: {prev} then {n}"
             );
         }
-        last = Some(*n);
+        last = Some(n);
     }
 }
 
@@ -374,7 +377,7 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
     // 2-tuple. The unique component is strictly increasing across events.
     let mut last_unique: Option<i64> = None;
     for event in &events {
-        let Repr::Tuple(e) = &event.0 else {
+        let ReprView::Tuple(e) = event.view() else {
             panic!("expected trace_ts tuple");
         };
         assert_eq!(
@@ -382,7 +385,7 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
             5,
             "strict-mono ts must be the 5-tuple form: {event:?}"
         );
-        let Repr::Tuple(pair) = &e[4].0 else {
+        let ReprView::Tuple(pair) = e[4].view() else {
             panic!(
                 "strict_monotonic_timestamp must be a 2-tuple, got {:?}",
                 e[4]
@@ -394,19 +397,19 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
             "strict-mono ts pair must be {{Time, Unique}}"
         );
         assert!(
-            matches!(&pair[0].0, Repr::Int(_)),
+            matches!(pair[0].view(), ReprView::Int(_)),
             "time must be an integer"
         );
-        let Repr::Int(unique) = &pair[1].0 else {
+        let ReprView::Int(unique) = pair[1].view() else {
             panic!("unique must be an integer");
         };
         if let Some(prev) = last_unique {
             assert!(
-                *unique > prev,
+                unique > prev,
                 "strict-mono unique must be STRICTLY increasing: {prev} then {unique}"
             );
         }
-        last_unique = Some(*unique);
+        last_unique = Some(unique);
     }
 }
 
@@ -422,12 +425,12 @@ fn running_emits_in_out_scheduler_events() {
     let sched_events: Vec<&Term> = msgs
         .iter()
         .filter(|t| {
-            let Repr::Tuple(elems) = &t.0 else {
+            let ReprView::Tuple(elems) = t.view() else {
                 return false;
             };
             matches!(
-                elems.get(2).map(|x| &x.0),
-                Some(Repr::Atom(a)) if matches!(a.atom().as_str(), "in" | "out")
+                elems.get(2).map(|x| x.view()),
+                Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "in" | "out")
             )
         })
         .collect();
@@ -443,12 +446,12 @@ fn running_emits_in_out_scheduler_events() {
     let mut saw_in = false;
     let mut saw_out = false;
     for ev in &sched_events {
-        let Repr::Tuple(elems) = &ev.0 else {
+        let ReprView::Tuple(elems) = ev.view() else {
             unreachable!()
         };
         assert_atom(&elems[0], "trace");
         assert_is_pid(&elems[1]);
-        let Repr::Atom(tag) = &elems[2].0 else {
+        let ReprView::Atom(tag) = elems[2].view() else {
             unreachable!()
         };
         match tag.atom().as_str() {
@@ -458,23 +461,23 @@ fn running_emits_in_out_scheduler_events() {
         }
         // MFA is either {M, F, Arity} or the bare integer 0 (OTP's
         // `make_small(0)` fallback when the current function is unknown).
-        match &elems[3].0 {
-            Repr::Tuple(mfa) => {
+        match elems[3].view() {
+            ReprView::Tuple(mfa) => {
                 assert_eq!(mfa.len(), 3, "MFA must be a 3-tuple: {ev:?}");
                 assert!(
-                    matches!(&mfa[0].0, Repr::Atom(_)),
+                    matches!(mfa[0].view(), ReprView::Atom(_)),
                     "MFA module must be an atom"
                 );
                 assert!(
-                    matches!(&mfa[1].0, Repr::Atom(_)),
+                    matches!(mfa[1].view(), ReprView::Atom(_)),
                     "MFA function must be an atom"
                 );
                 assert!(
-                    matches!(&mfa[2].0, Repr::Int(_)),
+                    matches!(mfa[2].view(), ReprView::Int(_)),
                     "MFA arity must be an int"
                 );
             }
-            Repr::Int(0) => {}
+            ReprView::Int(0) => {}
             other => panic!("scheduler MFA must be {{M,F,A}} or 0, got {other:?}"),
         }
     }

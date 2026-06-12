@@ -41,7 +41,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::DistInbox;
-use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use dreamvm_term::{Pid as DreamPid, Term};
 use erly_erldist_tokio::{
     AcceptOptions, ConnectOptions, DFlags, DistEvent, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
@@ -68,7 +68,7 @@ fn pid_term(pid: &DreamPid) -> Term {
 /// An interned atom `Term` (interning so the index resolves; `dream_to_etf`
 /// reads the name from the index directly per ADR 0004).
 fn atom_term(atom_table: &AtomTable, name: &str) -> Term {
-    Term(Repr::Atom(atom_table.intern(name).expect("intern atom")))
+    Term::atom_indexed(atom_table.intern(name).expect("intern atom"))
 }
 
 /// Poll an erly `DistConnection` until a REG_SEND arrives, returning its `From`
@@ -285,7 +285,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let payload = Term::tuple(vec![
         presence,
         Term::map_from_pairs(vec![(key, pid_term(&map_pid))]),
-        Term::cons(pid_term(&list_pid), Term(Repr::Nil)),
+        Term::cons(pid_term(&list_pid), Term::nil()),
         Term::tuple(vec![tag, pid_term(&tuple_pid)]),
     ]);
 

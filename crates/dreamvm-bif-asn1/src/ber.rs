@@ -50,7 +50,7 @@
 //! as a normal value, NOT an exception.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::iolist::flatten_iolist;
 
@@ -370,7 +370,7 @@ pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
 /// where `encode_err == ASN1_ERROR == -1`).
 fn encode_error_tuple() -> Term {
     let error_atom = Term::atom("error".parse().expect("static atom literal"));
-    Term::tuple(vec![error_atom, Term(Repr::Int(-1))])
+    Term::tuple(vec![error_atom, Term::int(-1)])
 }
 
 /// Encode one `{TagUint, Value}` TLV recursively into `out`. Returns `Err(())`
@@ -378,31 +378,31 @@ fn encode_error_tuple() -> Term {
 ///
 /// OTP source: `ber_encode`, lines 1027-1099.
 fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
-    let (tag_term, value_term) = match &tlv.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
+    let (tag_term, value_term) = match tlv.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
         _ => return Err(()),
     };
     // OTP's `ber_encode_tag` reads the tag with `enif_get_uint`, which
     // rejects any term that does not fit an `unsigned int` (0..=u32::MAX).
     // A negative tag, or one above u32::MAX, returns ASN1_ERROR -> {error,-1}.
     // OTP source: `ber_encode_tag`, lines 1102-1106.
-    let tag_uint = match &tag_term.0 {
-        Repr::Int(n) if (0..=u32::MAX as i64).contains(n) => *n as u32,
+    let tag_uint = match tag_term.view() {
+        ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
         _ => return Err(()),
     };
 
     // Encode value to a scratch buffer so we know the content length.
     let mut content: Vec<u8> = Vec::new();
-    let form: u8 = match &value_term.0 {
-        Repr::Binary(bytes) => {
+    let form: u8 = match value_term.view() {
+        ReprView::Binary(bytes) => {
             content.extend_from_slice(bytes);
             0 // ASN1_PRIMITIVE = 0
         }
-        Repr::Nil => {
+        ReprView::Nil => {
             // Constructed, empty list. OTP lines 1063-1067.
             0x20 // ASN1_CONSTRUCTED = 0x20
         }
-        Repr::Cons(_) => {
+        ReprView::Cons(_, _) => {
             // Constructed: encode children. OTP lines 1055-1088.
             for child in iter_list(value_term)? {
                 encode_tlv_into(&child, &mut content)?;
@@ -473,11 +473,11 @@ fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut node = list;
     loop {
-        match &node.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                result.push(cell.0.clone());
-                node = &cell.1;
+        match node.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                result.push(cell_h.clone());
+                node = cell_t;
             }
             _ => return Err(()),
         }
@@ -501,6 +501,7 @@ fn vec_to_list(items: Vec<Term>) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprOwned;
 
     // -----------------------------------------------------------------------
     // DER test vectors
@@ -512,13 +513,13 @@ mod tests {
 
     /// Helper: extract `{Tag, Value, Rest}` from a `{TLV, Rest}` decode result.
     fn unwrap_decode(result: Term) -> (Term, Term, Term) {
-        let outer = match result.into_repr() {
-            Repr::Tuple(e) => e,
+        let outer = match result.into_repr_owned() {
+            ReprOwned::Tuple(e) => e,
             _ => panic!("expected outer {{TLV, Rest}} tuple"),
         };
         assert_eq!(outer.len(), 2);
-        let tlv_elems = match outer[0].0 {
-            Repr::Tuple(ref e) => e.clone(),
+        let tlv_elems = match outer[0].view() {
+            ReprView::Tuple(e) => e.to_vec(),
             _ => panic!("expected {{Tag, Value}} TLV"),
         };
         assert_eq!(tlv_elems.len(), 2);
@@ -532,9 +533,9 @@ mod tests {
         let input = Term::binary(vec![0x02, 0x01, 0x00]);
         let result = decode_ber_tlv_inner(input).expect("decode INTEGER zero");
         let (tag, value, rest) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(2)), "UNIVERSAL INTEGER tag = 2");
-        assert!(matches!(value.0, Repr::Binary(ref b) if b.as_slice() == [0x00u8]));
-        assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
+        assert_eq!(tag, Term::int(2), "UNIVERSAL INTEGER tag = 2");
+        assert!(matches!(value.view(), ReprView::Binary(b) if b == [0x00u8]));
+        assert!(matches!(rest.view(), ReprView::Binary(b) if b.is_empty()));
     }
 
     /// UNIVERSAL CONSTRUCTED SEQUENCE containing two INTEGERs.
@@ -544,8 +545,8 @@ mod tests {
         let input = Term::binary(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
         let result = decode_ber_tlv_inner(input).expect("decode SEQUENCE");
         let (tag, value, rest) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(16)), "SEQUENCE tag = 16");
-        assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
+        assert_eq!(tag, Term::int(16), "SEQUENCE tag = 16");
+        assert!(matches!(rest.view(), ReprView::Binary(b) if b.is_empty()));
         let children = iter_list(&value).expect("value must be a list");
         assert_eq!(children.len(), 2);
     }
@@ -555,15 +556,12 @@ mod tests {
     #[test]
     fn decode_accepts_iolist() {
         // Build [2, 1, [0]] -- a nested iolist equivalent to <<2,1,0>>.
-        let inner = cons(Term(Repr::Int(0)), Term(Repr::Nil)); // [0]
-        let list = cons(
-            Term(Repr::Int(2)),
-            cons(Term(Repr::Int(1)), cons(inner, Term(Repr::Nil))),
-        );
+        let inner = cons(Term::int(0), Term::nil()); // [0]
+        let list = cons(Term::int(2), cons(Term::int(1), cons(inner, Term::nil())));
         let result = decode_ber_tlv_inner(list).expect("decode iolist");
         let (tag, value, _) = unwrap_decode(result);
-        assert_eq!(tag, Term(Repr::Int(2)));
-        assert!(matches!(value.0, Repr::Binary(ref b) if b.as_slice() == [0x00u8]));
+        assert_eq!(tag, Term::int(2));
+        assert!(matches!(value.view(), ReprView::Binary(b) if b == [0x00u8]));
     }
 
     fn cons(head: Term, tail: Term) -> Term {
@@ -576,12 +574,12 @@ mod tests {
         let original: Vec<u8> = vec![0x30, 0x05, 0x02, 0x03, 0x00, 0xFF, 0xE1];
         let decoded =
             decode_ber_tlv_inner(Term::binary(original.clone())).expect("decode for roundtrip");
-        let tlv = match decoded.0 {
-            Repr::Tuple(ref e) => e[0].clone(),
+        let tlv = match decoded.view() {
+            ReprView::Tuple(e) => e[0].clone(),
             _ => panic!("expected {{TLV, Rest}}"),
         };
         let re_encoded = encode_ber_tlv_inner(tlv).expect("encode for roundtrip");
-        assert!(matches!(re_encoded.0, Repr::Binary(ref b) if b.as_slice() == original.as_slice()));
+        assert!(matches!(re_encoded.view(), ReprView::Binary(b) if b == original.as_slice()));
     }
 
     /// Trailing bytes are returned as the rest binary.
@@ -590,7 +588,7 @@ mod tests {
         let input = Term::binary(vec![0x02, 0x01, 0x07, 0xDE, 0xAD]);
         let result = decode_ber_tlv_inner(input).expect("decode with trailing");
         let (_, _, rest) = unwrap_decode(result);
-        assert!(matches!(rest.0, Repr::Binary(ref b) if b.as_slice() == [0xDEu8, 0xAD]));
+        assert!(matches!(rest.view(), ReprView::Binary(b) if b == [0xDEu8, 0xAD]));
     }
 
     /// Truncated input returns the OTP exit shape with position (F-0005).
@@ -667,18 +665,18 @@ mod tests {
         let err = decode_ber_tlv_inner(Term::binary(bytes)).expect_err("deep nesting must error");
         let reason = exit_reason(&err);
         // {error, {asn1, {unknown, Pos}}}
-        let outer = match &reason.0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let outer = match reason.view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{error, _}}, got {other:?}"),
         };
         assert_eq!(outer[0], Term::atom("error".parse().unwrap()));
-        let asn1_tuple = match &outer[1].0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let asn1_tuple = match outer[1].view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{asn1, _}}, got {other:?}"),
         };
         assert_eq!(asn1_tuple[0], Term::atom("asn1".parse().unwrap()));
-        let reason_pos = match &asn1_tuple[1].0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let reason_pos = match asn1_tuple[1].view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{Reason, Pos}}, got {other:?}"),
         };
         assert_eq!(
@@ -696,15 +694,12 @@ mod tests {
     #[test]
     fn encode_oversized_tag_returns_error_tuple() {
         // 2^32 is one past u32::MAX -> OTP rejects.
-        let tlv = Term::tuple(vec![
-            Term(Repr::Int(4_294_967_296)),
-            Term::binary(Vec::new()),
-        ]);
+        let tlv = Term::tuple(vec![Term::int(4_294_967_296), Term::binary(Vec::new())]);
         let result = encode_ber_tlv_inner(tlv).expect("encode must return a value");
-        match result.into_repr() {
-            Repr::Tuple(ref e) if e.len() == 2 => {
+        match result.into_repr_owned() {
+            ReprOwned::Tuple(ref e) if e.len() == 2 => {
                 assert_eq!(e[0], Term::atom("error".parse().unwrap()));
-                assert_eq!(e[1], Term(Repr::Int(-1)));
+                assert_eq!(e[1], Term::int(-1));
             }
             other => panic!("expected {{error, -1}} for oversized tag, got {other:?}"),
         }
@@ -715,13 +710,10 @@ mod tests {
     /// `<<223,131,255,127,0>>`.
     #[test]
     fn encode_max_u32_tag_succeeds() {
-        let tlv = Term::tuple(vec![
-            Term(Repr::Int(4_294_967_295)),
-            Term::binary(Vec::new()),
-        ]);
+        let tlv = Term::tuple(vec![Term::int(4_294_967_295), Term::binary(Vec::new())]);
         let result = encode_ber_tlv_inner(tlv).expect("encode must succeed at u32::MAX tag");
-        match &result.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), [223, 131, 255, 127, 0]),
+        match result.view() {
+            ReprView::Binary(b) => assert_eq!(b, [223, 131, 255, 127, 0]),
             other => panic!("expected binary, got {other:?}"),
         }
     }
@@ -733,10 +725,10 @@ mod tests {
     fn encode_invalid_returns_error_tuple() {
         let result = encode_ber_tlv_inner(Term::atom("foo".parse().expect("static atom")))
             .expect("encode must return a value, not raise");
-        match result.into_repr() {
-            Repr::Tuple(ref e) if e.len() == 2 => {
+        match result.into_repr_owned() {
+            ReprOwned::Tuple(ref e) if e.len() == 2 => {
                 assert_eq!(e[0], Term::atom("error".parse().unwrap()));
-                assert_eq!(e[1], Term(Repr::Int(-1)));
+                assert_eq!(e[1], Term::int(-1));
             }
             other => panic!("expected {{error, -1}}, got {other:?}"),
         }
@@ -747,11 +739,11 @@ mod tests {
     /// OTP: `encode_ber_tlv_inner({2,1})` -> `{error,-1}`.
     #[test]
     fn encode_bad_value_returns_error_tuple() {
-        let tlv = Term::tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(1))]);
+        let tlv = Term::tuple(vec![Term::int(2), Term::int(1)]);
         let result = encode_ber_tlv_inner(tlv).expect("encode must return a value");
-        match result.into_repr() {
-            Repr::Tuple(ref e) if e.len() == 2 => {
-                assert_eq!(e[1], Term(Repr::Int(-1)));
+        match result.into_repr_owned() {
+            ReprOwned::Tuple(ref e) if e.len() == 2 => {
+                assert_eq!(e[1], Term::int(-1));
             }
             other => panic!("expected {{error, -1}}, got {other:?}"),
         }
@@ -766,18 +758,18 @@ mod tests {
 
     /// Assert the reason is `{error, {asn1, {ReasonAtom, Pos}}}`.
     fn assert_error_asn1_reason_pos(reason: &Term, expected_reason: &str, expected_pos: i64) {
-        let outer = match &reason.0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let outer = match reason.view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{error, _}}, got {other:?}"),
         };
         assert_eq!(outer[0], Term::atom("error".parse().unwrap()));
-        let asn1_tuple = match &outer[1].0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let asn1_tuple = match outer[1].view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{asn1, _}}, got {other:?}"),
         };
         assert_eq!(asn1_tuple[0], Term::atom("asn1".parse().unwrap()));
-        let reason_pos = match &asn1_tuple[1].0 {
-            Repr::Tuple(e) if e.len() == 2 => e,
+        let reason_pos = match asn1_tuple[1].view() {
+            ReprView::Tuple(e) if e.len() == 2 => e,
             other => panic!("expected {{Reason, Pos}}, got {other:?}"),
         };
         assert_eq!(
@@ -787,7 +779,7 @@ mod tests {
         );
         assert_eq!(
             reason_pos[1],
-            Term(Repr::Int(expected_pos)),
+            Term::int(expected_pos),
             "error position mismatch"
         );
     }

@@ -24,14 +24,14 @@
 //! dedup cardinality.
 
 use dreamvm_bif_lists::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn float(f: f64) -> Term {
-    Term(Repr::Float(f))
+    Term::float(f)
 }
 
 fn list(elems: Vec<Term>) -> Term {
@@ -71,9 +71,9 @@ fn call(function: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception>
 /// Count elements in a proper list `Term`.
 fn list_len(mut t: &Term) -> usize {
     let mut n = 0;
-    while let Repr::Cons(cell) = &t.0 {
+    while let ReprView::Cons(_cell_h, cell_t) = t.view() {
         n += 1;
-        t = &cell.1;
+        t = cell_t;
     }
     n
 }

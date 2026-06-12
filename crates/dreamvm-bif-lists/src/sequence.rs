@@ -1,7 +1,7 @@
 //! Sequence BIFs: `seq/2`, `seq/3`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::construction::vec_to_list;
 
@@ -21,12 +21,12 @@ use crate::construction::vec_to_list;
 /// seq/2 is equivalent to seq/3 with Inc = 1.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 2, cost = 3)]
 pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
-    let f = match first.0 {
-        Repr::Int(v) => v,
+    let f = match first.view() {
+        ReprView::Int(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let l = match last.0 {
-        Repr::Int(v) => v,
+    let l = match last.view() {
+        ReprView::Int(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // OTP: First - 1 =< Last must hold.
@@ -36,7 +36,7 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
     }
     if f > l {
         // e.g. seq(1, 0) -> []
-        return Ok(Term(Repr::Nil));
+        return Ok(Term::nil());
     }
     // OTP computes the count with bignums, so it never overflows; an i64
     // overflow here means the sequence is larger than DREAM can represent.
@@ -73,22 +73,22 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
 /// OTP line 532-552.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 3, cost = 3)]
 pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> {
-    let f = match first.0 {
-        Repr::Int(v) => v,
+    let f = match first.view() {
+        ReprView::Int(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let l = match last.0 {
-        Repr::Int(v) => v,
+    let l = match last.view() {
+        ReprView::Int(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let i = match inc.0 {
-        Repr::Int(v) => v,
+    let i = match inc.view() {
+        ReprView::Int(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // OTP: seq(Same, Same, 0) -> [Same].
     if i == 0 {
         if f == l {
-            return Ok(Term::cons(Term::from(f), Term(Repr::Nil)));
+            return Ok(Term::cons(Term::from(f), Term::nil()));
         } else {
             return Err(Exception::badarg_no_interner());
         }

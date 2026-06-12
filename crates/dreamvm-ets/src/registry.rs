@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use dreamvm_bif_traits::BifProcess;
@@ -80,17 +80,17 @@ impl TableId {
     /// v0.3 encodes it as a plain integer for implementation simplicity; this
     /// is an internal representation and does not affect ETS correctness.
     pub fn to_term(self) -> Term {
-        Term(Repr::Int(self.0 as i64))
+        Term::int(self.0 as i64)
     }
 
     /// Parse a `TableId` from a `Term`.
     ///
     /// Returns `None` if the term is not a non-negative integer.
     pub fn from_term(t: &Term) -> Option<Self> {
-        if let Repr::Int(n) = &t.0
-            && *n >= 0
+        if let ReprView::Int(n) = t.view()
+            && n >= 0
         {
-            return Some(Self(*n as u64));
+            return Some(Self(n as u64));
         }
         None
     }
@@ -491,7 +491,7 @@ impl EtsRegistry {
         t.check_write(caller)?;
         drop(t);
 
-        let objs = if matches!(objects.0, Repr::Tuple(_)) {
+        let objs = if matches!(objects.view(), ReprView::Tuple(_)) {
             vec![objects]
         } else {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
@@ -522,7 +522,7 @@ impl EtsRegistry {
         t.check_write(caller)?;
         drop(t);
 
-        let objs = if matches!(objects.0, Repr::Tuple(_)) {
+        let objs = if matches!(objects.view(), ReprView::Tuple(_)) {
             vec![objects]
         } else {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
@@ -1056,8 +1056,8 @@ impl EtsRegistry {
     /// OTP doc: `lib/stdlib/src/ets.erl:2027-2054`.
     pub fn slot(&self, tid: &Term, caller: &ErlPid, slot_term: &Term) -> Result<Term, EtsError> {
         // OTP: non-integer or negative slot raises badarg immediately.
-        let slot_idx = match &slot_term.0 {
-            Repr::Int(n) if *n >= 0 => *n as u64,
+        let slot_idx = match slot_term.view() {
+            ReprView::Int(n) if n >= 0 => n as u64,
             _ => return Err(EtsError::BadArg),
         };
         let arc = self.resolve(tid)?;
@@ -1091,7 +1091,7 @@ impl EtsRegistry {
         t.check_write(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let deleted = t.select_delete(&ms, &env);
-        Ok(Term(Repr::Int(deleted)))
+        Ok(Term::int(deleted))
     }
 
     // -----------------------------------------------------------------------
@@ -1505,7 +1505,7 @@ impl EtsRegistry {
                     .unwrap_or(false)
             })
             .count();
-        Ok(Term(Repr::Int(count as i64)))
+        Ok(Term::int(count as i64))
     }
 
     // -----------------------------------------------------------------------
@@ -1559,7 +1559,7 @@ impl EtsRegistry {
         let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let replaced = t.select_replace(&ms, &env, keypos)?;
-        Ok(Term(Repr::Int(replaced)))
+        Ok(Term::int(replaced))
     }
 
     // -----------------------------------------------------------------------
@@ -1753,7 +1753,7 @@ impl EtsRegistry {
         }
 
         // Normalise: single tuple -> one-element list.
-        let opts_list = if matches!(opts_term.0, Repr::Tuple(_)) {
+        let opts_list = if matches!(opts_term.view(), ReprView::Tuple(_)) {
             vec![opts_term.clone()]
         } else {
             term_to_list(opts_term).ok_or(EtsError::BadArg)?
@@ -1777,22 +1777,22 @@ impl EtsRegistry {
 
         let mut changes: Vec<SetOpt> = Vec::with_capacity(opts_list.len());
         for opt in &opts_list {
-            match &opt.0 {
-                Repr::Tuple(elems) if elems.len() == 2 => {
+            match opt.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => {
                     let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
                     match key.as_str() {
                         "heir" => {
                             // {heir, none} or {heir, Pid}
-                            match &elems[1].0 {
-                                Repr::Atom(a) if a.atom().as_str() == "none" => {
+                            match elems[1].view() {
+                                ReprView::Atom(a) if a.atom().as_str() == "none" => {
                                     changes.push(SetOpt::HeirNone);
                                 }
-                                Repr::Pid(_) => {
+                                ReprView::Pid(_) => {
                                     // {heir, Pid} form: heir_data defaults to
                                     // `undefined` per OTP (erl_db.c line 3178:
                                     // `heir_data = THE_NON_VALUE` => set_heir uses
                                     // undefined when heir_data is THE_NON_VALUE).
-                                    if let Repr::Pid(p) = &elems[1].0 {
+                                    if let ReprView::Pid(p) = elems[1].view() {
                                         changes.push(SetOpt::HeirPid {
                                             pid: p.inner().clone(),
                                             data: atom_term("undefined"),
@@ -1814,10 +1814,10 @@ impl EtsRegistry {
                         _ => return Err(EtsError::BadArg),
                     }
                 }
-                Repr::Tuple(elems) if elems.len() == 3 => {
+                ReprView::Tuple(elems) if elems.len() == 3 => {
                     let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
                     if key == "heir" {
-                        if let Repr::Pid(p) = &elems[1].0 {
+                        if let ReprView::Pid(p) = elems[1].view() {
                             changes.push(SetOpt::HeirPid {
                                 pid: p.inner().clone(),
                                 data: elems[2].clone(),
@@ -2116,7 +2116,7 @@ fn bool_term(s: &'static str) -> Term {
 }
 
 fn atom_name_str(t: &Term) -> Option<String> {
-    if let Repr::Atom(a) = &t.0 {
+    if let ReprView::Atom(a) = t.view() {
         Some(a.atom().as_str().to_owned())
     } else {
         None
@@ -2146,7 +2146,7 @@ const COMPILED_MS_TAG: &str = "$dream_ms";
 /// Returns a reference to the embedded source-spec term, or `None` if `t` is
 /// not a well-formed DREAM compiled-MS term.
 fn decode_compiled_ms(t: &Term) -> Option<&Term> {
-    let Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         return None;
     };
     if elems.len() != 2 {
@@ -2209,7 +2209,7 @@ fn batch_results(results: Vec<Term>, limit: usize) -> Term {
         Term::tuple(vec![
             atom_term(SELECT_CONT_TAG),
             vec_to_list(remaining),
-            Term(Repr::Int(limit as i64)),
+            Term::int(limit as i64),
         ])
     };
     Term::tuple(vec![vec_to_list(batch), cont])
@@ -2220,20 +2220,20 @@ fn batch_results(results: Vec<Term>, limit: usize) -> Term {
 /// Returns `(remaining_results, limit)` or `None` if the term is not a
 /// well-formed DREAM ETS continuation.
 fn decode_continuation(cont: &Term) -> Option<(Vec<Term>, usize)> {
-    let Repr::Tuple(elems) = &cont.0 else {
+    let ReprView::Tuple(elems) = cont.view() else {
         return None;
     };
     if elems.len() != 3 || atom_name_str(&elems[0])?.as_str() != SELECT_CONT_TAG {
         return None;
     }
     let remaining = term_to_list(&elems[1])?;
-    let Repr::Int(limit) = &elems[2].0 else {
+    let ReprView::Int(limit) = elems[2].view() else {
         return None;
     };
-    if *limit < 1 {
+    if limit < 1 {
         return None;
     }
-    Some((remaining, *limit as usize))
+    Some((remaining, limit as usize))
 }
 
 /// Static `select_replace/2` key-preservation check over a whole match spec.
@@ -2256,7 +2256,7 @@ fn spec_keeps_key(spec_term: &Term, keypos: usize) -> bool {
         return false;
     }
     clauses.iter().all(|clause| {
-        let Repr::Tuple(parts) = &clause.0 else {
+        let ReprView::Tuple(parts) = clause.view() else {
             return false;
         };
         if parts.len() != 3 {
@@ -2285,7 +2285,7 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
     // Otherwise the single body term must be a tuple construction:
     //   `{{ ... }}`        (arity-1 tuple wrapping the tuple)        -> const_mode false
     //   `{const, { ... }}` (arity-2, leading `const` atom)          -> const_mode true
-    let Repr::Tuple(tpl) = &single.0 else {
+    let ReprView::Tuple(tpl) = single.view() else {
         return false;
     };
     let (body_subterm, const_mode) =
@@ -2314,10 +2314,10 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
 
     // Special form: `{element, KeyPos, '$_'}` at the key position extracts the
     // original object's key, so the key is preserved.
-    if let Repr::Tuple(bt) = &body_key.0
+    if let ReprView::Tuple(bt) = body_key.view()
         && bt.len() == 3
         && atom_name_str(&bt[0]).as_deref() == Some("element")
-        && matches!(&bt[1].0, Repr::Int(n) if *n == keypos as i64)
+        && matches!(bt[1].view(), ReprView::Int(n) if n == keypos as i64)
         && atom_name_str(&bt[2]).as_deref() == Some("$_")
     {
         return true;
@@ -2328,7 +2328,7 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
 /// The 1-based `keypos` element of a tuple term, or `None` if `obj` is not a
 /// tuple or is too short. Mirrors OTP `db_getkey`.
 fn tuple_key_at(obj: &Term, keypos: usize) -> Option<&Term> {
-    let Repr::Tuple(elems) = &obj.0 else {
+    let ReprView::Tuple(elems) = obj.view() else {
         return None;
     };
     elems.get(keypos.checked_sub(1)?)
@@ -2344,12 +2344,12 @@ fn tuple_key_at(obj: &Term, keypos: usize) -> Option<&Term> {
 /// compare equal -- they are not literal data, so a body that re-emits them
 /// is not a key-preserving constant.
 fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
-    match &b.0 {
-        Repr::Tuple(bp) => {
+    match b.view() {
+        ReprView::Tuple(bp) => {
             // Resolve tuple-construction syntax in non-const mode.
             let (target, const_mode) = if !const_mode {
                 if bp.len() == 1 {
-                    if let Repr::Tuple(_) = &bp[0].0 {
+                    if let ReprView::Tuple(_) = bp[0].view() {
                         (&bp[0], false) // double-tuple `{{...}}`
                     } else {
                         return false;
@@ -2362,10 +2362,10 @@ fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
             } else {
                 (b, true)
             };
-            let Repr::Tuple(bt) = &target.0 else {
+            let ReprView::Tuple(bt) = target.view() else {
                 return false;
             };
-            let Repr::Tuple(at) = &a.0 else {
+            let ReprView::Tuple(at) = a.view() else {
                 return false;
             };
             if at.len() != bt.len() {
@@ -2375,7 +2375,7 @@ fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
                 .zip(bt.iter())
                 .all(|(ae, be)| match_eq_body(ae, be, const_mode))
         }
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             // Lists compare element-wise (always structural; no syntax to unwrap).
             let (Some(al), Some(bl)) = (term_to_list(a), term_to_list(b)) else {
                 return false;
@@ -2386,7 +2386,7 @@ fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
                     .zip(bl.iter())
                     .all(|(ae, be)| match_eq_body(ae, be, const_mode))
         }
-        Repr::Map(_) | Repr::HamtMap(_) => false, // a matched map may carry unknown extra pairs
+        ReprView::Map(_) | ReprView::HamtMap(_) => false, // a matched map may carry unknown extra pairs
         _ => {
             // Immediates / other boxed: must be exactly equal, and must not be
             // a special match atom (or a `$N` variable while in const mode).
@@ -2413,7 +2413,7 @@ fn is_dollar_var(name: &str) -> bool {
 /// `[{Pattern, [], [true]}]`.
 fn build_match_delete_spec(pattern: &Term) -> Term {
     let body = vec_to_list(vec![atom_term("true")]);
-    let clause = Term::tuple(vec![pattern.clone(), Term(Repr::Nil), body]);
+    let clause = Term::tuple(vec![pattern.clone(), Term::nil(), body]);
     vec_to_list(vec![clause])
 }
 
@@ -2421,7 +2421,7 @@ fn build_match_delete_spec(pattern: &Term) -> Term {
 fn build_dollar_dollar_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
     let body = atom_term("$$");
-    let clause = Term::tuple(vec![pattern.clone(), Term(Repr::Nil), body]);
+    let clause = Term::tuple(vec![pattern.clone(), Term::nil(), body]);
     vec_to_list(vec![clause])
 }
 
@@ -2429,7 +2429,7 @@ fn build_dollar_dollar_spec(pattern: &Term) -> Term {
 fn build_dollar_underscore_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
     let body = atom_term("$_");
-    let clause = Term::tuple(vec![pattern.clone(), Term(Repr::Nil), body]);
+    let clause = Term::tuple(vec![pattern.clone(), Term::nil(), body]);
     vec_to_list(vec![clause])
 }
 
@@ -2442,21 +2442,21 @@ fn build_dollar_underscore_spec(pattern: &Term) -> Term {
 /// OTP source: `erl_db.c::do_update_element` -- the input normalisation that
 /// wraps a single tuple in a cons-list before iteration (line ~1390).
 fn parse_pos_val_list(pos_val: &Term) -> Result<Vec<(usize, Term)>, EtsError> {
-    let list = if matches!(pos_val.0, Repr::Tuple(_)) {
+    let list = if matches!(pos_val.view(), ReprView::Tuple(_)) {
         vec![pos_val.clone()]
     } else {
         term_to_list(pos_val).ok_or(EtsError::BadArg)?
     };
     let mut result = Vec::with_capacity(list.len());
     for item in list {
-        let Repr::Tuple(elems) = &item.0 else {
+        let ReprView::Tuple(elems) = item.view() else {
             return Err(EtsError::BadArg);
         };
         if elems.len() != 2 {
             return Err(EtsError::BadArg);
         }
-        let pos = match &elems[0].0 {
-            Repr::Int(n) if *n >= 1 => *n as usize,
+        let pos = match elems[0].view() {
+            ReprView::Int(n) if n >= 1 => n as usize,
             _ => return Err(EtsError::BadArg),
         };
         result.push((pos, elems[1].clone()));
@@ -2480,8 +2480,8 @@ fn parse_pos_val_list(pos_val: &Term) -> Result<Vec<(usize, Term)>, EtsError> {
 ///
 /// OTP source: `erl_db.c::do_update_counter` normalisation (lines ~1526-1540).
 fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool), EtsError> {
-    match &upop.0 {
-        Repr::Int(_) | Repr::BigInt(_) => {
+    match upop.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => {
             // Plain integer (small or big): OTP creates {keypos+1, Incr} as the
             // single op.  OTP: `if (is_integer(arg3))` -- `is_integer` covers both
             // smalls and bignums (erl_db.c line ~1526).
@@ -2494,7 +2494,7 @@ fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool
                 false,
             ))
         }
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             let op = parse_single_counter_op(elems)?;
             Ok((vec![op], false))
         }
@@ -2506,7 +2506,7 @@ fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool
             }
             let mut ops = Vec::with_capacity(list.len());
             for item in list {
-                let Repr::Tuple(elems) = &item.0 else {
+                let ReprView::Tuple(elems) = item.view() else {
                     return Err(EtsError::BadArg);
                 };
                 ops.push(parse_single_counter_op(elems)?);
@@ -2528,7 +2528,7 @@ fn parse_counter_ops(upop: &Term, keypos: usize) -> Result<(Vec<CounterOp>, bool
 /// bignums; see `erl_db.c::do_update_counter` lines 1560-1580.
 #[inline]
 fn is_integer_term(t: &Term) -> bool {
-    matches!(t.0, Repr::Int(_) | Repr::BigInt(_))
+    matches!(t.view(), ReprView::Int(_) | ReprView::BigInt(_))
 }
 
 fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
@@ -2536,8 +2536,8 @@ fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
         2 => {
             // Position must be a small positive integer; OTP uses `is_small(tpl[1])`
             // (erl_db.c line 1572).
-            let pos = match &elems[0].0 {
-                Repr::Int(n) if *n >= 1 => *n as usize,
+            let pos = match elems[0].view() {
+                ReprView::Int(n) if n >= 1 => n as usize,
                 _ => return Err(EtsError::BadArg),
             };
             // Incr may be small or big: OTP checks `is_big(incr)` as valid
@@ -2552,8 +2552,8 @@ fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
             })
         }
         4 => {
-            let pos = match &elems[0].0 {
-                Repr::Int(n) if *n >= 1 => *n as usize,
+            let pos = match elems[0].view() {
+                ReprView::Int(n) if n >= 1 => n as usize,
                 _ => return Err(EtsError::BadArg),
             };
             if !is_integer_term(&elems[1]) {
@@ -2586,8 +2586,8 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
     let mut opts = TableOptions::default();
 
     for opt in opts_list {
-        match &opt.0 {
-            Repr::Atom(a) => {
+        match opt.view() {
+            ReprView::Atom(a) => {
                 let name = a.atom().as_str().to_owned();
                 match name.as_str() {
                     "set" => opts.table_type = TableType::Set,
@@ -2602,19 +2602,19 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                     _ => return Err(EtsError::BadArg),
                 }
             }
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                let key_name = if let Repr::Atom(a) = &elems[0].0 {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                let key_name = if let ReprView::Atom(a) = elems[0].view() {
                     a.atom().as_str().to_owned()
                 } else {
                     return Err(EtsError::BadArg);
                 };
                 match key_name.as_str() {
                     "keypos" => {
-                        if let Repr::Int(n) = &elems[1].0 {
-                            if *n < 1 {
+                        if let ReprView::Int(n) = elems[1].view() {
+                            if n < 1 {
                                 return Err(EtsError::BadKeyPos);
                             }
-                            opts.keypos = *n as usize;
+                            opts.keypos = n as usize;
                         } else {
                             return Err(EtsError::BadArg);
                         }
@@ -2640,7 +2640,7 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                     "heir" => {
                         // {heir, none} handled when elems.len() == 2.
                         // {heir, Pid, Data} is len==3 tuple, handled below.
-                        if let Repr::Atom(a) = &elems[1].0 {
+                        if let ReprView::Atom(a) = elems[1].view() {
                             if a.atom().as_str() == "none" {
                                 opts.heir = HeirConfig::None;
                             } else {
@@ -2653,14 +2653,14 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                     _ => return Err(EtsError::BadArg),
                 }
             }
-            Repr::Tuple(elems) if elems.len() == 3 => {
-                let key_name = if let Repr::Atom(a) = &elems[0].0 {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                let key_name = if let ReprView::Atom(a) = elems[0].view() {
                     a.atom().as_str().to_owned()
                 } else {
                     return Err(EtsError::BadArg);
                 };
                 if key_name == "heir" {
-                    if let Repr::Pid(p) = &elems[1].0 {
+                    if let ReprView::Pid(p) = elems[1].view() {
                         opts.heir = HeirConfig::Pid {
                             pid: p.inner().clone(),
                             data: elems[2].clone(),
@@ -2687,8 +2687,8 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
 /// coerced non-boolean values (`1`, `foo`, ...) to `false` -- a silent BEAM
 /// divergence.
 fn parse_bool_opt(t: &Term) -> Result<bool, EtsError> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(EtsError::BadArg),
@@ -2706,17 +2706,17 @@ fn parse_bool_opt(t: &Term) -> Result<bool, EtsError> {
 /// locking; DREAM stores a single boolean (no sharding at v0.6), so all three
 /// enabling forms collapse to `true`.
 fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" | "auto" => Ok(true),
             "false" => Ok(false),
             _ => Err(EtsError::BadArg),
         },
         // `{debug_hash_fixed_number_of_locks, N}` enables fine-grained locking
         // in OTP. DREAM has no sharding, so it maps to `true` for read-back.
-        Repr::Tuple(stp)
+        ReprView::Tuple(stp)
             if stp.len() == 2
-                && matches!(&stp[0].0, Repr::Atom(a)
+                && matches!(stp[0].view(), ReprView::Atom(a)
                     if a.atom().as_str() == "debug_hash_fixed_number_of_locks")
                 && is_integer_term(&stp[1]) =>
         {
@@ -2733,7 +2733,7 @@ fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     fn make_pid(id: u32) -> ErlPid {
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
@@ -2746,7 +2746,7 @@ mod tests {
     }
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
@@ -2950,7 +2950,7 @@ mod tests {
             .unwrap();
         reg.delete_key(&tid, &owner, int(5)).unwrap();
         let result = reg.lookup(&tid, &owner, int(5)).unwrap();
-        assert_eq!(result, Term(Repr::Nil));
+        assert_eq!(result, Term::nil());
     }
 
     #[test]
@@ -3258,7 +3258,7 @@ mod tests {
             .unwrap();
         // Match spec: [{{'_','_'}, [], '$_'}] -- match all 2-tuples, return object.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let clause = tuple(vec![head, Term(Repr::Nil), atom("$_")]);
+        let clause = tuple(vec![head, Term::nil(), atom("$_")]);
         let spec = list_term(vec![clause]);
         let result = reg.select(&tid, &owner, &spec).unwrap();
         let list = term_to_list(&result).unwrap();
@@ -3304,7 +3304,7 @@ mod tests {
             .give_away(&tid, &owner, new_owner.clone(), atom("gift"))
             .unwrap();
         // Message should be {'ETS-TRANSFER', Tid, FromPid, gift}.
-        let Repr::Tuple(elems) = &msg.0 else {
+        let ReprView::Tuple(elems) = msg.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 4);
@@ -3363,7 +3363,7 @@ mod tests {
         let (new_owner, msg) = &transfers[0];
         assert_eq!(*new_owner, heir_pid);
         // Message: {'ETS-TRANSFER', Tid, FromPid, 'my_data'}
-        let Repr::Tuple(elems) = &msg.0 else {
+        let ReprView::Tuple(elems) = msg.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 4);
@@ -3708,21 +3708,21 @@ mod tests {
         ) -> Result<Term, dreamvm_error::Exception> {
             self.calls.push((fun_term.clone(), args.to_vec()));
             // Accumulator is args[1]; object is args[0].  Sum integers.
-            let val = match &args[0].0 {
-                Repr::Tuple(elems) => match &elems.get(1) {
-                    Some(t) => match &t.0 {
-                        Repr::Int(n) => *n,
+            let val = match args[0].view() {
+                ReprView::Tuple(elems) => match &elems.get(1) {
+                    Some(t) => match t.view() {
+                        ReprView::Int(n) => n,
                         _ => 0,
                     },
                     None => 0,
                 },
                 _ => 0,
             };
-            let acc = match &args[1].0 {
-                Repr::Int(n) => *n,
+            let acc = match args[1].view() {
+                ReprView::Int(n) => n,
                 _ => 0,
             };
-            Ok(Term(Repr::Int(acc + val)))
+            Ok(Term::int(acc + val))
         }
     }
 
@@ -3881,10 +3881,10 @@ mod tests {
                 args: &[Term],
                 _ctx: Option<&mut ()>,
             ) -> Result<Term, dreamvm_error::Exception> {
-                if let Repr::Tuple(elems) = &args[0].0
-                    && let Repr::Int(k) = &elems[0].0
+                if let ReprView::Tuple(elems) = args[0].view()
+                    && let ReprView::Int(k) = elems[0].view()
                 {
-                    self.visited_keys.push(*k);
+                    self.visited_keys.push(k);
                 }
                 Ok(args[1].clone()) // pass acc through
             }
@@ -3966,8 +3966,8 @@ mod tests {
             "system_limit must be an error-class exception"
         );
         // Reason must be the atom `system_limit`.
-        use dreamvm_term::Repr;
-        if let Repr::Atom(idx) = &exc.value.0 {
+        use dreamvm_term::ReprView;
+        if let ReprView::Atom(idx) = exc.value.view() {
             assert_eq!(idx.atom().as_str(), "system_limit");
         } else {
             panic!("system_limit exception reason must be an atom");
@@ -4010,7 +4010,7 @@ mod tests {
         let tid = id.to_term();
         let info_val = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
         assert!(
-            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(info_val.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "ets:info(T, read_concurrency) must return true, got {info_val:?}"
         );
     }
@@ -4030,7 +4030,7 @@ mod tests {
         let tid = id.to_term();
         let info_val = reg.info_item(&tid, &owner, "write_concurrency").unwrap();
         assert!(
-            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(info_val.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "ets:info(T, write_concurrency) must return true, got {info_val:?}"
         );
     }
@@ -4067,7 +4067,7 @@ mod tests {
     fn new_rejects_non_bool_concurrency_options() {
         let bad_read = list_term(vec![
             atom("set"),
-            tuple(vec![atom("read_concurrency"), Term(Repr::Int(1))]),
+            tuple(vec![atom("read_concurrency"), Term::int(1)]),
         ]);
         assert_eq!(parse_table_options(&bad_read), Err(EtsError::BadArg));
 
@@ -4079,7 +4079,7 @@ mod tests {
 
         let bad_dec = list_term(vec![
             atom("set"),
-            tuple(vec![atom("decentralized_counters"), Term(Repr::Int(0))]),
+            tuple(vec![atom("decentralized_counters"), Term::int(0)]),
         ]);
         assert_eq!(parse_table_options(&bad_dec), Err(EtsError::BadArg));
     }
@@ -4150,7 +4150,7 @@ mod tests {
             .info_item(&tid, &owner, "decentralized_counters")
             .unwrap();
         assert!(
-            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(info_val.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "ets:info(T, decentralized_counters) must return true, got {info_val:?}"
         );
     }
@@ -4168,7 +4168,7 @@ mod tests {
             .info_item(&tid, &owner, "decentralized_counters")
             .unwrap();
         assert!(
-            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(info_val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "default decentralized_counters must be false"
         );
     }
@@ -4208,10 +4208,10 @@ mod tests {
         let tid = id.to_term();
         // Match-all spec with body `true`.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let result = reg.select_count(&tid, &owner, &spec).unwrap();
         assert!(
-            matches!(&result.0, Repr::Int(0)),
+            matches!(result.view(), ReprView::Int(0)),
             "empty table must return 0, got {result:?}"
         );
     }
@@ -4230,10 +4230,10 @@ mod tests {
                 .unwrap();
         }
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let result = reg.select_count(&tid, &owner, &spec).unwrap();
         assert!(
-            matches!(&result.0, Repr::Int(4)),
+            matches!(result.view(), ReprView::Int(4)),
             "must count all 4 objects, got {result:?}"
         );
     }
@@ -4258,7 +4258,7 @@ mod tests {
         let spec = list_term(vec![tuple(vec![head, list_term(vec![guard]), body])]);
         let result = reg.select_count(&tid, &owner, &spec).unwrap();
         assert!(
-            matches!(&result.0, Repr::Int(3)),
+            matches!(result.view(), ReprView::Int(3)),
             "keys 4,5,6 must be counted (3 total), got {result:?}"
         );
     }
@@ -4285,7 +4285,7 @@ mod tests {
         let result = reg.rename(&tid, &owner, atom("new_name")).unwrap();
         // Return value must be the new name atom.
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "new_name"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "new_name"),
             "rename must return new name atom, got {result:?}"
         );
         // Old name must no longer resolve.
@@ -4328,7 +4328,7 @@ mod tests {
         );
         assert!(
             !all.iter()
-                .any(|t| matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "newname")),
+                .any(|t| matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "newname")),
             "ets:all/0 must NOT surface the renamed atom for an unnamed table"
         );
         // The new name must not be resolvable by name (not registered).
@@ -4339,7 +4339,7 @@ mod tests {
         // ets:info(T, name) reflects the new name metadata.
         let name_info = reg.info_item(&tid, &owner, "name").unwrap();
         assert!(
-            matches!(&name_info.0, Repr::Atom(a) if a.atom().as_str() == "newname"),
+            matches!(name_info.view(), ReprView::Atom(a) if a.atom().as_str() == "newname"),
             "ets:info(T, name) must reflect the renamed metadata, got {name_info:?}"
         );
     }
@@ -4416,7 +4416,7 @@ mod tests {
         // Subsequent lookup must be empty.
         let after = reg.lookup(&tid, &owner, int(1)).unwrap();
         assert!(
-            matches!(&after.0, Repr::Nil),
+            matches!(after.view(), ReprView::Nil),
             "key must be gone after take, got {after:?}"
         );
     }
@@ -4432,7 +4432,7 @@ mod tests {
         let tid = id.to_term();
         let result = reg.take(&tid, &owner, int(99)).unwrap();
         assert!(
-            matches!(&result.0, Repr::Nil),
+            matches!(result.view(), ReprView::Nil),
             "take on missing key must return [], got {result:?}"
         );
     }
@@ -4456,7 +4456,7 @@ mod tests {
         let tid = id.to_term();
         let result = reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "safe_fixtable(true) must return true, got {result:?}"
         );
     }
@@ -4472,7 +4472,7 @@ mod tests {
         let tid = id.to_term();
         let result = reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "safe_fixtable(false) must return true, got {result:?}"
         );
     }
@@ -4512,7 +4512,7 @@ mod tests {
         reg.setopts(&tid, &owner, &opt).unwrap();
         let info = reg.info_item(&tid, &owner, "protection").unwrap();
         assert!(
-            matches!(&info.0, Repr::Atom(a) if a.atom().as_str() == "private"),
+            matches!(info.view(), ReprView::Atom(a) if a.atom().as_str() == "private"),
             "protection must be private after setopts, got {info:?}"
         );
     }
@@ -4551,15 +4551,15 @@ mod tests {
     fn match_spec_compile_valid_spec_returns_opaque_term() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("$1"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$1")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("$1")])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
         // Must be a 2-tuple {'$dream_ms', _}.
-        let Repr::Tuple(elems) = &compiled.0 else {
+        let ReprView::Tuple(elems) = compiled.view() else {
             panic!("compiled ms must be a tuple, got {compiled:?}");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "$dream_ms"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$dream_ms"),
             "first element must be '$dream_ms', got {:?}",
             elems[0]
         );
@@ -4584,7 +4584,7 @@ mod tests {
         // Spec: [{{'$1', _}, [], ['$1']}] -- extract first element of 2-tuples.
         let head = tuple(vec![atom("$1"), atom("_")]);
         let body = list_term(vec![atom("$1")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), body])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), body])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
 
         // List: [{1, a}, {2, b}, not_a_tuple].
@@ -4598,12 +4598,12 @@ mod tests {
         // Only the 2-tuples match; we get [1, 2].
         assert_eq!(list.len(), 2, "must return 2 results, got {result:?}");
         assert!(
-            matches!(&list[0].0, Repr::Int(1)),
+            matches!(list[0].view(), ReprView::Int(1)),
             "first result must be 1, got {:?}",
             list[0]
         );
         assert!(
-            matches!(&list[1].0, Repr::Int(2)),
+            matches!(list[1].view(), ReprView::Int(2)),
             "second result must be 2, got {:?}",
             list[1]
         );
@@ -4614,11 +4614,11 @@ mod tests {
     fn match_spec_run_empty_list_returns_empty() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
         let result = reg.match_spec_run(&Term::nil(), &compiled).unwrap();
         assert!(
-            matches!(&result.0, Repr::Nil),
+            matches!(result.view(), ReprView::Nil),
             "empty list input must return [], got {result:?}"
         );
     }
@@ -4656,10 +4656,10 @@ mod tests {
         }
         // Build a continuation via select/3 with limit 2.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$_")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("$_")])]);
         let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
         // select/3 returns {[...], Continuation}.
-        let Repr::Tuple(pair) = &select_result.0 else {
+        let ReprView::Tuple(pair) = select_result.view() else {
             panic!("select3 must return a tuple, got {select_result:?}");
         };
         let cont = pair[1].clone();
@@ -4678,11 +4678,11 @@ mod tests {
     fn repair_continuation_end_of_table_passthrough() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let eot = atom("$end_of_table");
         let result = reg.repair_continuation(&eot, &spec).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "end_of_table must pass through, got {result:?}"
         );
     }
@@ -4692,7 +4692,7 @@ mod tests {
     fn repair_continuation_malformed_cont_raises_badarg() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
         let bad_cont = atom("not_a_continuation");
         let result = reg.repair_continuation(&bad_cont, &spec);
         assert_eq!(result, Err(EtsError::BadArg));
@@ -4704,7 +4704,7 @@ mod tests {
         let reg = EtsRegistry::new();
         // A well-formed DREAM continuation is a 3-tuple
         // {'$dream_ets_cont', RemainingList, Limit}.
-        let cont = tuple(vec![atom("$dream_ets_cont"), Term(Repr::Nil), int(2)]);
+        let cont = tuple(vec![atom("$dream_ets_cont"), Term::nil(), int(2)]);
         // A bare atom is not a valid match-spec list; must raise badarg.
         let result = reg.repair_continuation(&cont, &atom("not_a_spec"));
         assert_eq!(result, Err(EtsError::BadArg));
@@ -4733,7 +4733,7 @@ mod tests {
     /// Build a `'$_'` match-all spec for 2-tuple objects.
     fn match_all_spec_2() -> Term {
         let head = tuple(vec![atom("$1"), atom("$2")]);
-        list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$_")])])
+        list_term(vec![tuple(vec![head, Term::nil(), atom("$_")])])
     }
 
     /// `select_reverse/2` on `ordered_set` returns objects in descending key
@@ -4756,11 +4756,11 @@ mod tests {
         assert_eq!(list.len(), 5, "must return all 5 objects");
         // Keys must be in descending order: 5,4,3,2,1.
         for (idx, expected_key) in [5i64, 4, 3, 2, 1].iter().enumerate() {
-            let Repr::Tuple(elems) = &list[idx].0 else {
+            let ReprView::Tuple(elems) = list[idx].view() else {
                 panic!("expected tuple at index {idx}");
             };
             assert!(
-                matches!(&elems[0].0, Repr::Int(k) if k == expected_key),
+                matches!(elems[0].view(), ReprView::Int(k) if k == *expected_key),
                 "expected key {expected_key} at position {idx}, got {:?}",
                 elems[0]
             );
@@ -4810,7 +4810,7 @@ mod tests {
         let spec = match_all_spec_2();
         let result = reg.select_reverse(&tid, &owner, &spec).unwrap();
         assert!(
-            matches!(&result.0, Repr::Nil),
+            matches!(result.view(), ReprView::Nil),
             "empty table must return [], got {result:?}"
         );
     }
@@ -4833,19 +4833,19 @@ mod tests {
 
         // Page 1: limit 2 -> [{5,50},{4,40}] + Cont1.
         let page1 = reg.select_reverse3(&tid, &owner, &spec, 2).unwrap();
-        let Repr::Tuple(p1_elems) = &page1.0 else {
+        let ReprView::Tuple(p1_elems) = page1.view() else {
             panic!("page1 must be a {{Batch, Cont}} tuple, got {page1:?}");
         };
         assert_eq!(p1_elems.len(), 2, "must be {{Batch, Cont}}");
         let p1_batch = term_to_list(&p1_elems[0]).unwrap();
         assert_eq!(p1_batch.len(), 2);
         assert!(
-            matches!(&p1_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(5))),
+            matches!(p1_batch[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(5))),
             "first object in page1 must have key 5, got {:?}",
             p1_batch[0]
         );
         assert!(
-            matches!(&p1_batch[1].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(4))),
+            matches!(p1_batch[1].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(4))),
             "second object in page1 must have key 4, got {:?}",
             p1_batch[1]
         );
@@ -4853,26 +4853,32 @@ mod tests {
         // Page 2: continue -> [{3,30},{2,20}] + Cont2.
         let cont1 = p1_elems[1].clone();
         let page2 = reg.select_reverse_continue(&cont1).unwrap();
-        let Repr::Tuple(p2_elems) = &page2.0 else {
+        let ReprView::Tuple(p2_elems) = page2.view() else {
             panic!("page2 must be a tuple");
         };
         let p2_batch = term_to_list(&p2_elems[0]).unwrap();
         assert_eq!(p2_batch.len(), 2);
-        assert!(matches!(&p2_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(3))));
-        assert!(matches!(&p2_batch[1].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(2))));
+        assert!(
+            matches!(p2_batch[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(3)))
+        );
+        assert!(
+            matches!(p2_batch[1].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(2)))
+        );
 
         // Page 3 (last, short): continue -> [{1,10}] + '$end_of_table'.
         let cont2 = p2_elems[1].clone();
         let page3 = reg.select_reverse_continue(&cont2).unwrap();
-        let Repr::Tuple(p3_elems) = &page3.0 else {
+        let ReprView::Tuple(p3_elems) = page3.view() else {
             panic!("page3 must be a tuple");
         };
         let p3_batch = term_to_list(&p3_elems[0]).unwrap();
         assert_eq!(p3_batch.len(), 1);
-        assert!(matches!(&p3_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(1))));
+        assert!(
+            matches!(p3_batch[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(1)))
+        );
         // Continuation slot must be '$end_of_table' (short last page).
         assert!(
-            matches!(&p3_elems[1].0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(p3_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "last page continuation must be $end_of_table, got {:?}",
             p3_elems[1]
         );
@@ -4894,13 +4900,13 @@ mod tests {
         }
         let spec = match_all_spec_2();
         let result = reg.select_reverse3(&tid, &owner, &spec, 100).unwrap();
-        let Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("must be a tuple");
         };
         let batch = term_to_list(&elems[0]).unwrap();
         assert_eq!(batch.len(), 5);
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "short page: continuation must be $end_of_table"
         );
     }
@@ -4918,7 +4924,7 @@ mod tests {
         let spec = match_all_spec_2();
         let result = reg.select_reverse3(&tid, &owner, &spec, 10).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "empty table must return $end_of_table, got {result:?}"
         );
     }
@@ -4981,7 +4987,7 @@ mod tests {
         let objs0 = term_to_list(&s0).unwrap();
         assert_eq!(objs0.len(), 1);
         assert!(
-            matches!(&objs0[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(1))),
+            matches!(objs0[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(1))),
             "slot 0 must be {{1, a}}, got {:?}",
             objs0[0]
         );
@@ -4989,7 +4995,7 @@ mod tests {
         let objs1 = term_to_list(&s1).unwrap();
         assert_eq!(objs1.len(), 1);
         assert!(
-            matches!(&objs1[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(2))),
+            matches!(objs1[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(2))),
             "slot 1 must be {{2, b}}, got {:?}",
             objs1[0]
         );
@@ -4997,7 +5003,7 @@ mod tests {
         let objs2 = term_to_list(&s2).unwrap();
         assert_eq!(objs2.len(), 1);
         assert!(
-            matches!(&objs2[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(3))),
+            matches!(objs2[0].view(), ReprView::Tuple(e) if matches!(e[0].view(), ReprView::Int(3))),
             "slot 2 must be {{3, c}}, got {:?}",
             objs2[0]
         );
@@ -5021,7 +5027,7 @@ mod tests {
 
         let result = reg.slot(&tid, &owner, &int(3)).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "slot at size must return $end_of_table, got {result:?}"
         );
     }
@@ -5055,7 +5061,7 @@ mod tests {
         let tid = ordered_set_table(&mut reg, &owner);
         let result = reg.slot(&tid, &owner, &int(0)).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table"),
             "empty table slot 0 must return $end_of_table, got {result:?}"
         );
     }
@@ -5082,8 +5088,8 @@ mod tests {
         let mut slot_idx = 0i64;
         loop {
             let result = reg.slot(&tid, &owner, &int(slot_idx)).unwrap();
-            match &result.0 {
-                Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            match result.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
                 _ => {
                     let objs = term_to_list(&result).unwrap();
                     all_objects.extend(objs);
@@ -5128,8 +5134,8 @@ mod tests {
         let mut slot_idx = 0i64;
         loop {
             let result = reg.slot(&tid, &owner, &int(slot_idx)).unwrap();
-            match &result.0 {
-                Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            match result.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
                 _ => {
                     let objs = term_to_list(&result).unwrap();
                     all_objects.extend(objs);

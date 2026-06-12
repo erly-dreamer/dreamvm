@@ -5,7 +5,7 @@
 //! the BIF table.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::ProcessBifCtx;
 
@@ -72,8 +72,8 @@ pub(crate) fn dispatch_erts_internal_bif(
             let _ = ctx;
             use std::sync::atomic::Ordering;
             let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
-            let new_enabled = match &args[0].0 {
-                Repr::Atom(a) => match a.atom().as_str() {
+            let new_enabled = match args[0].view() {
+                ReprView::Atom(a) => match a.atom().as_str() {
                     "true" => true,
                     "false" => false,
                     _ => return Some(Err(Exception::badarg_no_interner())),
@@ -126,12 +126,12 @@ pub(crate) fn dispatch_erts_internal_bif(
         // old-generation tracking (`docs/crates/dreamvm-code-server.md`).
         ("purge_module", 2) => {
             // Validate: Mod must be an atom, Op must be an atom.
-            match &args[0].0 {
-                Repr::Atom(_) => {}
+            match args[0].view() {
+                ReprView::Atom(_) => {}
                 _ => return Some(Err(Exception::badarg_no_interner())),
             }
-            let op = match &args[1].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let op = match args[1].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             let result = match op.as_str() {

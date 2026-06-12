@@ -25,7 +25,7 @@
 use std::path::PathBuf;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// Extract a filesystem path from a `Term` argument.
 ///
@@ -67,26 +67,26 @@ pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
 /// Returns `None` for an improper list, a non-integer / negative element, or
 /// any other Term shape.
 fn path_bytes(arg: &Term) -> Option<Vec<u8>> {
-    match &arg.0 {
-        Repr::Binary(bytes) => Some((**bytes).clone()),
-        Repr::Atom(a) => Some(a.atom().as_str().as_bytes().to_vec()),
-        Repr::Nil => Some(Vec::new()),
-        Repr::Cons(_) => {
+    match arg.view() {
+        ReprView::Binary(bytes) => Some(bytes.to_vec()),
+        ReprView::Atom(a) => Some(a.atom().as_str().as_bytes().to_vec()),
+        ReprView::Nil => Some(Vec::new()),
+        ReprView::Cons(_, _) => {
             let mut out = Vec::new();
             let mut buf = [0u8; 4];
             let mut cur = arg;
             loop {
-                match &cur.0 {
-                    Repr::Nil => return Some(out),
-                    Repr::Cons(cell) => {
-                        match &cell.0.0 {
-                            Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                                let c = char::from_u32(*n as u32)?;
+                match cur.view() {
+                    ReprView::Nil => return Some(out),
+                    ReprView::Cons(cell_h, cell_t) => {
+                        match cell_h.view() {
+                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                let c = char::from_u32(n as u32)?;
                                 out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                             }
                             _ => return None,
                         }
-                        cur = &cell.1;
+                        cur = cell_t;
                     }
                     _ => return None,
                 }

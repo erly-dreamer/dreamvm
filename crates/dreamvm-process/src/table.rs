@@ -57,7 +57,7 @@ use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
-use dreamvm_term::{AtomIndex, Pid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
@@ -333,8 +333,8 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
     if !tracing::enabled!(target: "dreamvm_process::send", tracing::Level::TRACE) {
         return;
     }
-    match &to.0 {
-        Repr::Pid(p) => {
+    match to.view() {
+        ReprView::Pid(p) => {
             let t = p.inner();
             let same = t.node() == local_node;
             tracing::trace!(
@@ -346,19 +346,19 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
                 "deliver_send pid",
             );
         }
-        Repr::Atom(a) => tracing::trace!(
+        ReprView::Atom(a) => tracing::trace!(
             target: "dreamvm_process::send",
             name = a.atom().as_str(),
             from = caller.id(),
             "deliver_send atom",
         ),
-        Repr::Tuple(t) if t.len() == 2 => {
-            let name = match &t[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+        ReprView::Tuple(t) if t.len() == 2 => {
+            let name = match t[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 _ => "<non-atom>".to_owned(),
             };
-            let node = match &t[1].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let node = match t[1].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 _ => "<non-atom>".to_owned(),
             };
             tracing::trace!(
@@ -370,7 +370,7 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
                 "deliver_send tuple",
             );
         }
-        Repr::Ref(_) => tracing::trace!(
+        ReprView::Ref(_) => tracing::trace!(
             target: "dreamvm_process::send",
             from = caller.id(),
             "deliver_send ref",
@@ -1011,8 +1011,8 @@ impl ProcessTable {
                 t.clone()
             });
 
-        match &to.0 {
-            Repr::Pid(p) => {
+        match to.view() {
+            ReprView::Pid(p) => {
                 let target = p.inner().clone();
                 if target.node() == self.local_node() {
                     if self.send_with_token(&target, msg, sender_token) {
@@ -1033,7 +1033,7 @@ impl ProcessTable {
                     Ok(None)
                 }
             }
-            Repr::Atom(name_idx) => {
+            ReprView::Atom(name_idx) => {
                 if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
                     && self.send_with_token(&target_pid, msg, sender_token)
                 {
@@ -1044,8 +1044,9 @@ impl ProcessTable {
                 }
                 Ok(None)
             }
-            Repr::Tuple(fields) if fields.len() == 2 => {
-                let (Repr::Atom(name_idx), Repr::Atom(node_idx)) = (&fields[0].0, &fields[1].0)
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
+                    (fields[0].view(), fields[1].view())
                 else {
                     return Err(SendError::BadTarget);
                 };
@@ -1072,7 +1073,7 @@ impl ProcessTable {
                 }
                 Ok(None)
             }
-            Repr::Ref(r) => {
+            ReprView::Ref(r) => {
                 let inner = r.inner().clone();
                 // Check whether this is a local alias or a remote one.
                 //
@@ -1673,10 +1674,10 @@ impl ProcessTable {
             // must pop it there); DREAM's trap-slot design means the message
             // must reach exactly one destination: either the slot (matched
             // waiter) or the mailbox (unmatched / legacy path).
-            if let Repr::Tuple(fields) = &msg.0
+            if let ReprView::Tuple(fields) = msg.view()
                 && fields.len() == 3
-                && matches!(&fields[0].0, Repr::Atom(a) if a.atom().as_str() == "io_reply")
-                && let Repr::Ref(reply_as_ref) = &fields[1].0
+                && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
+                && let ReprView::Ref(reply_as_ref) = fields[1].view()
             {
                 let erl_ref = reply_as_ref.inner().clone();
                 if let Some(slot) = proc.io_reply_waiters.remove(&erl_ref) {
@@ -2411,7 +2412,9 @@ impl ProcessTable {
             // `c_p->i` and reschedules -- no mailbox append (`emu/msg_instrs.tab`
             // `wait.src`/`wait.int`).
             if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
-                let Repr::Pid(p) = &dest.0 else { continue };
+                let ReprView::Pid(p) = dest.view() else {
+                    continue;
+                };
                 let target = p.inner().clone();
                 if let Some(proc) = self.processes.get_mut(&target) {
                     // Only fire if this is still the armed timer: a message that
@@ -2437,13 +2440,13 @@ impl ProcessTable {
             // targets that pid directly; an atom Term is a registered name
             // resolved via the local registry. Anything else, or an
             // unregistered name, drops silently (dead-dest send is a no-op).
-            let target = match &dest.0 {
-                Repr::Pid(p) => Some(p.inner().clone()),
+            let target = match dest.view() {
+                ReprView::Pid(p) => Some(p.inner().clone()),
                 // A registered name resolves to its target at fire time. Only a
                 // pid target has a process mailbox; a name bound to a port has
                 // no mailbox here, so the timeout drops silently (dead-dest
                 // send is a no-op).
-                Repr::Atom(name) => match self.whereis_name(name) {
+                ReprView::Atom(name) => match self.whereis_name(name) {
                     Some(RegName::Pid(p)) => Some(p),
                     Some(RegName::Port(_)) | None => None,
                 },
@@ -2503,12 +2506,12 @@ impl ProcessTable {
             Some(proc) => Term::pid(proc.pid.clone()),
             None => return,
         };
-        // The receive-after timer carries no payload; `Term(Repr::Nil)` is a
+        // The receive-after timer carries no payload; `Term::nil()` is a
         // placeholder the `ReceiveTimeout` branch of `expire_timers` ignores.
         let timer_ref = self.timers.start_abs(
             deadline,
             pid_term,
-            Term(Repr::Nil),
+            Term::nil(),
             dreamvm_timer::DeliveryKind::ReceiveTimeout,
         );
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -2565,7 +2568,7 @@ impl ProcessTable {
             .intern("timeout")
             .expect("interning the static atom \"timeout\" must succeed");
         Term::tuple(vec![
-            Term(Repr::Atom(timeout_atom)),
+            Term::atom_indexed(timeout_atom),
             Term::reference(dreamvm_term::Ref::new(timer_ref)),
             msg,
         ])
@@ -4008,7 +4011,7 @@ mod tests {
             gl,
             module.clone(),
             function.clone(),
-            vec![Term(Repr::Int(7))],
+            vec![Term::int(7)],
             true,
             false,
         );
@@ -4284,7 +4287,7 @@ mod tests {
         // only signals links it finds in the LOCAL table; the remote parent is
         // not local, so it is skipped here (the outbound DOP_EXIT is the dist
         // layer's job). This must not panic and the child must be gone.
-        t.exit_process(&child, ExitReason::from(Term(Repr::Int(42))));
+        t.exit_process(&child, ExitReason::from(Term::int(42)));
         assert!(
             t.get(&child).is_none(),
             "child must be removed from the table after exit"

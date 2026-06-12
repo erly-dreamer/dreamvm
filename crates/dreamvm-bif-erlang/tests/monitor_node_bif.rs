@@ -23,7 +23,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -44,7 +44,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -135,8 +135,8 @@ fn monitor_node_2_true_on_unknown_node_delivers_nodedown() {
         .mailbox
         .peek_all();
     assert_eq!(messages.len(), 1, "exactly one nodedown message expected");
-    match &messages[0].0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match messages[0].view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(elems[0], atom_term("nodedown"), "tag must be nodedown");
             assert_eq!(elems[1], atom_term("ghost@nowhere"), "node must match");
         }
@@ -292,8 +292,8 @@ fn monitor_node_3_allow_passive_connect_on_unknown_node_delivers_nodedown() {
         .mailbox
         .peek_all();
     assert_eq!(messages.len(), 1, "exactly one nodedown message expected");
-    match &messages[0].0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match messages[0].view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(elems[0], atom_term("nodedown"), "tag must be nodedown");
             assert_eq!(elems[1], atom_term("ghost@nowhere"), "node must match");
         }

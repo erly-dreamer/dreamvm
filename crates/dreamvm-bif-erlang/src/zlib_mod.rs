@@ -68,7 +68,7 @@ use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, 
 use std::io::Read;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -107,12 +107,12 @@ fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Binary(v) => {
+    match term.view() {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
         _ => Err(badarg()),
     }
 }
@@ -120,14 +120,14 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 append_iolist_elem(head, out)?;
                 cursor = tail;
             }
-            Repr::Binary(v) => {
+            ReprView::Binary(v) => {
                 out.extend_from_slice(v);
                 return Ok(());
             }
@@ -137,16 +137,16 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 }
 
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &elem.0 {
-        Repr::Int(n) if (0..=255).contains(n) => {
-            out.push(*n as u8);
+    match elem.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => {
+            out.push(n as u8);
             Ok(())
         }
-        Repr::Binary(v) => {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
         _ => Err(badarg()),
     }
 }
@@ -160,15 +160,15 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// OTP accepts: `none` (0), `default` (-1/flate2::Default), `best_speed` (1),
 /// `best_compression` (9), or any integer 0..9.
 fn parse_level(level: &Term) -> Result<Compression, Exception> {
-    match &level.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match level.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "none" => Ok(Compression::none()),
             "default" => Ok(Compression::default()),
             "best_speed" => Ok(Compression::fast()),
             "best_compression" => Ok(Compression::best()),
             _ => Err(badarg()),
         },
-        Repr::Int(n) if (0..=9).contains(n) => Ok(Compression::new(*n as u32)),
+        ReprView::Int(n) if (0..=9).contains(&n) => Ok(Compression::new(n as u32)),
         _ => Err(badarg()),
     }
 }
@@ -185,8 +185,8 @@ pub(crate) enum FlushKind {
 }
 
 fn parse_flush(flush_term: &Term) -> Result<FlushKind, Exception> {
-    match &flush_term.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match flush_term.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "none" => Ok(FlushKind::None),
             "sync" => Ok(FlushKind::Sync),
             "full" => Ok(FlushKind::Full),
@@ -341,8 +341,8 @@ fn with_stream<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&ZlibStreamResource) -> Result<R, Exception>,
 {
-    match &term.0 {
-        Repr::Resource(r) => {
+    match term.view() {
+        ReprView::Resource(r) => {
             if r.type_name() != std::any::type_name::<ZlibStreamResource>() {
                 return Err(badarg());
             }
@@ -561,8 +561,8 @@ pub fn bif_zlib_deflate_init_6(
 ) -> Result<Term, Exception> {
     let compression = parse_level(&level)?;
     // Parse WindowBits to determine mode.
-    let wbits: i32 = match &window_bits.0 {
-        Repr::Int(n) => *n as i32,
+    let wbits: i32 = match window_bits.view() {
+        ReprView::Int(n) => n as i32,
         _ => return Err(badarg()),
     };
     let (mode, zlib_header) = if wbits < 0 {
@@ -609,7 +609,7 @@ pub fn bif_zlib_deflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
                 // NIF also computes it manually (see zlib_nif.c line ~660).
                 let adler = adler32_slice(&dict);
                 ds.enc.set_dictionary(&dict).map_err(|_| badarg())?;
-                Ok(Term(Repr::Int(adler as i64)))
+                Ok(Term::int(adler as i64))
             }
             StreamState::Uninit => Err(not_initialized()),
             _ => Err(badarg()),
@@ -730,8 +730,8 @@ pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/2`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflateInit", arity = 2, cost = 5)]
 pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Exception> {
-    let wbits: i32 = match &window_bits.0 {
-        Repr::Int(n) => *n as i32,
+    let wbits: i32 = match window_bits.view() {
+        ReprView::Int(n) => n as i32,
         _ => return Err(badarg()),
     };
     // 32+ means auto-detect gzip or zlib; treat as zlib for simplicity.
@@ -782,14 +782,14 @@ pub fn bif_zlib_inflate_init_3(
     window_bits: Term,
     eos_behavior_term: Term,
 ) -> Result<Term, Exception> {
-    let wbits: i32 = match &window_bits.0 {
-        Repr::Int(n) => *n as i32,
+    let wbits: i32 = match window_bits.view() {
+        ReprView::Int(n) => n as i32,
         _ => return Err(badarg()),
     };
     // Validate and parse EosBehavior atom.  OTP's `arg_eos_behavior/1` raises
     // `error:bad_eos_behavior` for unrecognised atoms (not `badarg`).
-    let eos_behavior = match &eos_behavior_term.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let eos_behavior = match eos_behavior_term.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "cut" => EosBehavior::Cut,
             "reset" => EosBehavior::Reset,
             "error" => EosBehavior::Error,
@@ -966,10 +966,10 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
 
                 // Build output as an Erlang list containing the binary.
                 let output_list = if out.is_empty() {
-                    Term(Repr::Nil)
+                    Term::nil()
                 } else {
                     let bin = binary_term(out);
-                    Term::cons(bin, Term(Repr::Nil))
+                    Term::cons(bin, Term::nil())
                 };
 
                 Ok(Term::tuple(vec![tag, output_list]))
@@ -1128,8 +1128,8 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
 pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<Term, Exception> {
     let compression = parse_level(&level)?;
     // Validate strategy atom (OTP: bad_compression_strategy on unknown).
-    match &strategy.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match strategy.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "default" | "filtered" | "huffman_only" | "rle" => {}
             _ => {
                 static BAD_STRATEGY: std::sync::OnceLock<erly_symbols::Atom> =
@@ -1399,7 +1399,7 @@ fn need_dictionary_error_2(adler: u32) -> Exception {
             erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom")
         })
         .clone();
-    let reason = Term::tuple(vec![Term::atom(atom), Term(Repr::Int(adler as i64))]);
+    let reason = Term::tuple(vec![Term::atom(atom), Term::int(adler as i64)]);
     Exception::error(reason)
 }
 
@@ -1415,11 +1415,7 @@ fn need_dictionary_error_3(adler: u32) -> Exception {
             erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom")
         })
         .clone();
-    let reason = Term::tuple(vec![
-        Term::atom(atom),
-        Term(Repr::Int(adler as i64)),
-        Term(Repr::Nil),
-    ]);
+    let reason = Term::tuple(vec![Term::atom(atom), Term::int(adler as i64), Term::nil()]);
     Exception::error(reason)
 }
 
@@ -1456,8 +1452,8 @@ mod tests {
         let input = b"hello zlib world!";
         let compressed = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
         let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
-        match &decompressed.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
+        match decompressed.view() {
+            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
             _ => panic!("expected binary"),
         }
     }
@@ -1467,8 +1463,8 @@ mod tests {
         let input = b"raw deflate test";
         let zipped = bif_zlib_zip_inner(Term::binary(input.to_vec())).unwrap();
         let unzipped = bif_zlib_unzip_inner(zipped).unwrap();
-        match &unzipped.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
+        match unzipped.view() {
+            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
             _ => panic!("expected binary"),
         }
     }
@@ -1478,8 +1474,8 @@ mod tests {
         let input = b"gzip test content";
         let gzipped = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
         let gunzipped = bif_zlib_gunzip_inner(gzipped).unwrap();
-        match &gunzipped.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
+        match gunzipped.view() {
+            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
             _ => panic!("expected binary"),
         }
     }
@@ -1509,8 +1505,8 @@ mod tests {
         // inflate.
         let decompressed = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
 
-        match &decompressed.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
+        match decompressed.view() {
+            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
             _ => panic!("expected binary"),
         }
 
@@ -1538,8 +1534,8 @@ mod tests {
         // Set dictionary; must return the adler32 of the dict.
         let adler_term =
             bif_zlib_deflate_set_dictionary_inner(z.clone(), Term::binary(dict.to_vec())).unwrap();
-        match &adler_term.0 {
-            Repr::Int(n) => assert_eq!(*n as u32, expected_adler),
+        match adler_term.view() {
+            ReprView::Int(n) => assert_eq!(n as u32, expected_adler),
             _ => panic!("expected integer adler32"),
         }
 
@@ -1554,8 +1550,8 @@ mod tests {
         // Decompress: inflate/2 on zlib-format data with a dict requires
         // inflateSetDictionary (out of scope here). Instead, verify the
         // compressed output is non-empty and shorter/equal-length to input.
-        match &compressed.0 {
-            Repr::Binary(b) => assert!(!b.is_empty()),
+        match compressed.view() {
+            ReprView::Binary(b) => assert!(!b.is_empty()),
             _ => panic!("expected binary"),
         }
     }
@@ -1569,8 +1565,8 @@ mod tests {
         // Prepare compressed data using one-shot compress.
         let input = b"HPACK-style header data goes here, repeated repeated repeated";
         let compressed_term = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
-        let compressed_bytes = match &compressed_term.0 {
-            Repr::Binary(b) => b.clone(),
+        let compressed_bytes = match compressed_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary"),
         };
 
@@ -1579,30 +1575,30 @@ mod tests {
 
         // Feed all the compressed data in a single safeInflate call.
         let result =
-            bif_zlib_safe_inflate_inner(z.clone(), Term(Repr::Binary(compressed_bytes))).unwrap();
+            bif_zlib_safe_inflate_inner(z.clone(), Term::binary(compressed_bytes)).unwrap();
 
         // Expect a 2-tuple {finished, [Binary]}.
-        match &result.0 {
-            Repr::Tuple(elems) => {
+        match result.view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
-                match &elems[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "finished"),
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "finished"),
                     _ => panic!("expected 'finished' atom, got {:?}", elems[0]),
                 }
                 // Collect output from the iolist.
                 let mut out = Vec::new();
                 let mut cursor = &elems[1];
                 loop {
-                    match &cursor.0 {
-                        Repr::Nil => break,
-                        Repr::Cons(cell) => {
-                            let (head, tail) = cell.as_ref();
-                            if let Repr::Binary(b) = &head.0 {
+                    match cursor.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(cell_h, cell_t) => {
+                            let (head, tail) = (cell_h, cell_t);
+                            if let ReprView::Binary(b) = head.view() {
                                 out.extend_from_slice(b);
                             }
                             cursor = tail;
                         }
-                        Repr::Binary(b) => {
+                        ReprView::Binary(b) => {
                             out.extend_from_slice(b);
                             break;
                         }
@@ -1628,8 +1624,8 @@ mod tests {
         // Compress something to get valid zlib bytes.
         let input = b"incremental test";
         let compressed_term = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
-        let compressed_bytes = match &compressed_term.0 {
-            Repr::Binary(b) => b.clone(),
+        let compressed_bytes = match compressed_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary"),
         };
 
@@ -1644,9 +1640,9 @@ mod tests {
         .unwrap();
 
         // Regardless of first result, check the tag is an atom.
-        match &_first.0 {
-            Repr::Tuple(elems) => match &elems[0].0 {
-                Repr::Atom(a) => {
+        match _first.view() {
+            ReprView::Tuple(elems) => match elems[0].view() {
+                ReprView::Atom(a) => {
                     let tag = a.atom().as_str();
                     assert!(
                         tag == "continue" || tag == "finished",
@@ -1695,8 +1691,8 @@ mod tests {
 
         // Reset -- returns ok, preserves compression params.
         let r = bif_zlib_deflate_reset_inner(z.clone()).unwrap();
-        match &r.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+        match r.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             _ => panic!("deflateReset did not return ok"),
         }
 
@@ -1715,8 +1711,8 @@ mod tests {
 
         // The compressed output must be a valid independent zlib stream.
         let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
-        match &decompressed.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), b"second message"),
+        match decompressed.view() {
+            ReprView::Binary(b) => assert_eq!(b, b"second message"),
             _ => panic!("expected binary after deflateReset round-trip"),
         }
     }
@@ -1729,8 +1725,8 @@ mod tests {
     fn deflate_reset_on_uninit_raises_not_initialized() {
         let z = bif_zlib_open_inner().unwrap();
         let err = bif_zlib_deflate_reset_inner(z.clone()).unwrap_err();
-        match &err.value.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
+        match err.value.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
             _ => panic!("expected not_initialized atom, got {:?}", err.value),
         }
         bif_zlib_close_inner(z).unwrap();
@@ -1753,21 +1749,21 @@ mod tests {
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
 
         let out1 = bif_zlib_inflate_2_inner(z.clone(), c1).unwrap();
-        match &out1.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), b"first stream"),
+        match out1.view() {
+            ReprView::Binary(b) => assert_eq!(b, b"first stream"),
             _ => panic!("expected binary for stream 1"),
         }
 
         // Reset -- returns ok.
         let r = bif_zlib_inflate_reset_inner(z.clone()).unwrap();
-        match &r.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+        match r.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             _ => panic!("inflateReset did not return ok"),
         }
 
         let out2 = bif_zlib_inflate_2_inner(z.clone(), c2).unwrap();
-        match &out2.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), b"second stream"),
+        match out2.view() {
+            ReprView::Binary(b) => assert_eq!(b, b"second stream"),
             _ => panic!("expected binary for stream 2 after reset"),
         }
 
@@ -1780,8 +1776,8 @@ mod tests {
     fn inflate_reset_on_uninit_raises_not_initialized() {
         let z = bif_zlib_open_inner().unwrap();
         let err = bif_zlib_inflate_reset_inner(z.clone()).unwrap_err();
-        match &err.value.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
+        match err.value.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
             _ => panic!("expected not_initialized, got {:?}", err.value),
         }
         bif_zlib_close_inner(z).unwrap();
@@ -1815,8 +1811,8 @@ mod tests {
         let best_speed =
             Term::atom(erly_symbols::Atom::from_utf8(b"best_speed").expect("best_speed atom"));
         let r = bif_zlib_deflate_params_inner(z.clone(), best_speed, default_atom.clone()).unwrap();
-        match &r.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+        match r.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             _ => panic!("deflateParams did not return ok"),
         }
 
@@ -1835,7 +1831,7 @@ mod tests {
         // The overall stream must be decompressible.
         // Note: only "data after params" is in this stream since the flush
         // before params discarded the earlier data.
-        assert!(matches!(&compressed.0, Repr::Binary(b) if !b.is_empty()));
+        assert!(matches!(compressed.view(), ReprView::Binary(b) if !b.is_empty()));
     }
 
     /// `deflateParams/3` with an unknown strategy raises `bad_compression_strategy`.
@@ -1852,8 +1848,8 @@ mod tests {
         let bad_strategy = Term::atom(erly_symbols::Atom::from_utf8(b"fixed").expect("fixed atom"));
         let err = bif_zlib_deflate_params_inner(z.clone(), default_atom.clone(), bad_strategy)
             .unwrap_err();
-        match &err.value.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "bad_compression_strategy"),
+        match err.value.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "bad_compression_strategy"),
             _ => panic!("expected bad_compression_strategy, got {:?}", err.value),
         }
 
@@ -1894,14 +1890,14 @@ mod tests {
 
         let inflate_err = bif_zlib_inflate_2_inner(dec.clone(), compressed).unwrap_err();
         // Verify it's {need_dictionary, Adler32}.
-        match &inflate_err.value.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "need_dictionary"),
+        match inflate_err.value.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "need_dictionary"),
                     _ => panic!("expected need_dictionary atom"),
                 }
-                match &elems[1].0 {
-                    Repr::Int(n) => assert!(*n > 0, "adler32 should be nonzero"),
+                match elems[1].view() {
+                    ReprView::Int(n) => assert!(n > 0, "adler32 should be nonzero"),
                     _ => panic!("expected adler32 integer"),
                 }
             }
@@ -1925,9 +1921,9 @@ mod tests {
         // Try again -- inflate should raise need_dictionary again after reset.
         let inflate_err2 = bif_zlib_inflate_2_inner(dec.clone(), compressed2.clone()).unwrap_err();
         // Extract adler32 from the error.
-        let adler = match &inflate_err2.value.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
-                Repr::Int(n) => *n as u32,
+        let adler = match inflate_err2.value.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Int(n) => n as u32,
                 _ => panic!("expected adler32 int"),
             },
             _ => panic!("unexpected reason shape: {:?}", inflate_err2.value),
@@ -1961,15 +1957,15 @@ mod tests {
         let set_ok =
             bif_zlib_inflate_set_dictionary_inner(dec.clone(), Term::binary(dict.to_vec()))
                 .unwrap();
-        match &set_ok.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+        match set_ok.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             _ => panic!("inflateSetDictionary did not return ok"),
         }
 
         // inflateGetDictionary should now return the dict bytes.
         let got_dict = bif_zlib_inflate_get_dictionary_inner(dec.clone()).unwrap();
-        match &got_dict.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), dict.as_slice()),
+        match got_dict.view() {
+            ReprView::Binary(b) => assert_eq!(b, dict.as_slice()),
             _ => panic!("expected binary from inflateGetDictionary"),
         }
 
@@ -1987,8 +1983,8 @@ mod tests {
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
 
         let r = bif_zlib_inflate_get_dictionary_inner(z.clone()).unwrap();
-        match &r.0 {
-            Repr::Binary(b) => assert!(b.is_empty(), "expected empty binary, got {:?}", b),
+        match r.view() {
+            ReprView::Binary(b) => assert!(b.is_empty(), "expected empty binary, got {:?}", b),
             _ => panic!("expected binary"),
         }
 
@@ -2010,8 +2006,8 @@ mod tests {
     fn inflate_get_dictionary_on_uninit_raises_not_initialized() {
         let z = bif_zlib_open_inner().unwrap();
         let err = bif_zlib_inflate_get_dictionary_inner(z.clone()).unwrap_err();
-        match &err.value.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
+        match err.value.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
             _ => panic!("expected not_initialized, got {:?}", err.value),
         }
         bif_zlib_close_inner(z).unwrap();
@@ -2022,7 +2018,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn int_term(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
     fn atom_term(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
@@ -2037,7 +2033,7 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "expected ok, got {:?}",
             r
         );
@@ -2053,7 +2049,7 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(31), atom_term("reset")).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "expected ok, got {:?}",
             r
         );
@@ -2068,7 +2064,7 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("error")).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "expected ok, got {:?}",
             r
         );
@@ -2085,8 +2081,8 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         let err = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("bad_atom"))
             .unwrap_err();
-        match &err.value.0 {
-            Repr::Atom(a) => assert_eq!(
+        match err.value.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "bad_eos_behavior",
                 "expected bad_eos_behavior, got {:?}",
@@ -2108,8 +2104,8 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
         let out = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
-        match &out.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), input),
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(b, input),
             _ => panic!("expected binary, got {:?}", out),
         }
         bif_zlib_inflate_end_inner(z.clone()).unwrap();

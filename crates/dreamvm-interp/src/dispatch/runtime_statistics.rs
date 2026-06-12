@@ -4,7 +4,7 @@
 //! BEAM-faithful value, and the `stats_last_call` sub-module that tracks
 //! per-key delta state across successive calls.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::ProcessBifCtx;
 
@@ -140,7 +140,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
         "run_queue_lengths" | "run_queue_lengths_all" => {
             let n = ctx.table.len() as i64;
-            let list = Term::cons(int(n), Term(Repr::Nil));
+            let list = Term::cons(int(n), Term::nil());
             Some(list)
         }
         // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
@@ -149,7 +149,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9372.
         "active_tasks" | "active_tasks_all" => {
             let n = ctx.table.len() as i64;
-            let list = Term::cons(int(n), Term(Repr::Nil));
+            let list = Term::cons(int(n), Term::nil());
             Some(list)
         }
         // `ActiveTasks` total (scalar) -- proxy: process table length.
@@ -190,7 +190,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let total = vm.total_us.load(Ordering::Relaxed) as i64;
             // `{1, ActiveUs, TotalUs}` -- scheduler-id 1, single scheduler.
             let entry = tuple(vec![int(1), int(active), int(total)]);
-            Some(Term::cons(entry, Term(Repr::Nil)))
+            Some(Term::cons(entry, Term::nil()))
         }
         // `undefined` -- microstate accounting not implemented.
         // OTP returns `undefined` when msacc is disabled (which is the default).
@@ -226,7 +226,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
 mod tests {
     use dreamvm_bif_erlang::ProcessBifTable;
     use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
     use std::sync::Arc;
 
     use crate::ProcessBifCtx;
@@ -256,15 +256,15 @@ mod tests {
         let t = stats("run_queues").expect(
             "statistics(run_queues) must return Some (OTP statistics_1:4301 returns a tuple)",
         );
-        match &t.0 {
-            Repr::Tuple(elems) => {
+        match t.view() {
+            ReprView::Tuple(elems) => {
                 assert!(
                     !elems.is_empty(),
                     "statistics(run_queues) tuple must have at least 1 element"
                 );
                 for (i, elem) in elems.iter().enumerate() {
                     assert!(
-                        matches!(elem.0, Repr::Int(_)),
+                        matches!(elem.view(), ReprView::Int(_)),
                         "statistics(run_queues) tuple element {i} must be integer, got {:?}",
                         elem.0
                     );

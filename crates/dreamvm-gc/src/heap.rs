@@ -611,6 +611,8 @@ fn grow(current: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_term::ReprView;
+
     use super::*;
 
     fn int(n: i64) -> Term {
@@ -750,8 +752,8 @@ mod tests {
         struct TrackingHook(Arc<Mutex<Vec<i64>>>);
         impl ResourceDropHook for TrackingHook {
             fn on_term_dropped(&self, term: &Term) {
-                if let dreamvm_term::Repr::Int(n) = &term.0 {
-                    self.0.lock().unwrap().push(*n);
+                if let ReprView::Int(n) = term.view() {
+                    self.0.lock().unwrap().push(n);
                 }
             }
         }
@@ -779,8 +781,8 @@ mod tests {
         struct TrackingHook(Arc<Mutex<Vec<i64>>>);
         impl ResourceDropHook for TrackingHook {
             fn on_term_dropped(&self, term: &Term) {
-                if let dreamvm_term::Repr::Int(n) = &term.0 {
-                    self.0.lock().unwrap().push(*n);
+                if let ReprView::Int(n) = term.view() {
+                    self.0.lock().unwrap().push(n);
                 }
             }
         }
@@ -855,8 +857,8 @@ mod tests {
         struct TrackingHook(Arc<Mutex<Vec<i64>>>);
         impl ResourceDropHook for TrackingHook {
             fn on_term_dropped(&self, term: &Term) {
-                if let dreamvm_term::Repr::Int(n) = &term.0 {
-                    self.0.lock().unwrap().push(*n);
+                if let ReprView::Int(n) = term.view() {
+                    self.0.lock().unwrap().push(n);
                 }
             }
         }
@@ -936,8 +938,8 @@ mod tests {
         struct TrackingHook(Arc<Mutex<Vec<i64>>>);
         impl ResourceDropHook for TrackingHook {
             fn on_term_dropped(&self, term: &Term) {
-                if let dreamvm_term::Repr::Int(n) = &term.0 {
-                    self.0.lock().unwrap().push(*n);
+                if let ReprView::Int(n) = term.view() {
+                    self.0.lock().unwrap().push(n);
                 }
             }
         }

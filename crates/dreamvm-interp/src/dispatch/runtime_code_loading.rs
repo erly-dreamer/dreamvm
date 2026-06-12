@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::{AtomTableLowerer, ProcessBifCtx};
 
@@ -42,10 +42,10 @@ pub(crate) fn dispatch_code_loading_bif(
         // erts/preloaded/src/erlang.erl::check_process_code/2,3.
         ("check_process_code", 2) | ("check_process_code", 3) => {
             // Validate pid + module shape.
-            if !matches!(&args[0].0, Repr::Pid(_)) {
+            if !matches!(args[0].view(), ReprView::Pid(_)) {
                 return Some(Err(Exception::badarg_no_interner()));
             }
-            if !matches!(&args[1].0, Repr::Atom(_)) {
+            if !matches!(args[1].view(), ReprView::Atom(_)) {
                 return Some(Err(Exception::badarg_no_interner()));
             }
             Some(Ok(atom("false")))
@@ -72,8 +72,8 @@ pub(crate) fn dispatch_code_loading_bif(
             // while a module reached via the auto-load hook lands in both.
             // Check `module_table` if present, else fall back to the code
             // server.
-            let m_atom = match &args[0].0 {
-                Repr::Atom(a) => a.atom().clone(),
+            let m_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
@@ -118,8 +118,8 @@ pub(crate) fn dispatch_code_loading_bif(
         // Unknown Key in /2 raises `badarg` (BEAM-compat). Unloaded
         // module in /1 or /2 raises `badarg` (same).
         ("get_module_info", 1) | ("get_module_info", 2) => {
-            let m_atom = match &args[0].0 {
-                Repr::Atom(a) => a.atom().clone(),
+            let m_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             // Module lookup mirrors `module_loaded/1`: check the dispatch
@@ -189,10 +189,10 @@ pub(crate) fn dispatch_code_loading_bif(
             let mut prepared: Vec<(Vec<u8>, erly_symbols::Atom)> = Vec::new();
             let mut cur = args[0].clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
                         match extract_prepared_code_bytes(&head) {
                             Ok((bytes, mod_atom)) => {
                                 prepared.push((bytes, mod_atom));
@@ -277,13 +277,13 @@ pub(crate) fn dispatch_code_loading_bif(
         // calls `finish_after_on_load(Mod, false)`, we roll back the load.
         ("finish_after_on_load", 2) => {
             // Validate Module is an atom and Keep is true|false; badarg otherwise.
-            let mod_atom = match &args[0].0 {
-                Repr::Atom(a) => a.atom().clone(),
+            let mod_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            let keep = match &args[1].0 {
-                Repr::Atom(a) if a.atom().as_str() == "true" => true,
-                Repr::Atom(a) if a.atom().as_str() == "false" => false,
+            let keep = match args[1].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+                ReprView::Atom(a) if a.atom().as_str() == "false" => false,
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
 
@@ -378,8 +378,8 @@ pub(crate) fn dispatch_code_loading_bif(
         // Raises `badarg` if `Module` is not an atom (matching OTP's
         // `BIF_ERROR(BIF_P, BADARG)` on a non-atom input).
         ("check_old_code", 1) => {
-            let m_atom = match &args[0].0 {
-                Repr::Atom(a) => a.atom().clone(),
+            let m_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             let has_old = ctx
@@ -410,13 +410,13 @@ fn charlist_to_string(term: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(out),
-            Repr::Cons(pair) => {
-                let (head, tail) = pair.as_ref();
-                match &head.0 {
-                    Repr::Int(n) => {
-                        let cp = u32::try_from(*n).ok()?;
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(pair_h, pair_t) => {
+                let (head, tail) = (pair_h, pair_t);
+                match head.view() {
+                    ReprView::Int(n) => {
+                        let cp = u32::try_from(n).ok()?;
                         let ch = char::from_u32(cp)?;
                         out.push(ch);
                     }

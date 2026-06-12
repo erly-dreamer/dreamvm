@@ -215,7 +215,7 @@ fn force_close_resource_drop_hook_gates_on_last_reference() {
     // unconditional-close behaviour (which would close at strong_count == 2).
     use dreamvm_gc::{ForceCloseResourceDropHook, ResourceDropHook};
     use dreamvm_resources::Resource;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     let dropped = Arc::new(AtomicBool::new(false));
     let notifier = DropNotifier {
@@ -244,7 +244,7 @@ fn force_close_resource_drop_hook_gates_on_last_reference() {
         dropped.load(Ordering::SeqCst),
         "hook closes the resource when collecting its last reference"
     );
-    if let Repr::Resource(ref r) = term.0 {
+    if let ReprView::Resource(r) = term.view() {
         assert!(
             r.is_closed(),
             "the resource is observably closed after force_close"

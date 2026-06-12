@@ -12,7 +12,7 @@
 //! - Proplist `[{K, V}, ...]` detection: deferred to a follow-up sub-chunk.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, Term};
 
 use crate::jiffy_error;
 
@@ -55,33 +55,33 @@ pub fn encode_term(term: Term) -> Result<Term, Exception> {
 /// Improper lists (tail is not Nil or Cons) raise `error:{invalid_ejson, Tail}`
 /// and non-UTF-8 binaries raise `error:{invalid_string, Bin}`.
 fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
-    match term.into_repr() {
-        Repr::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(n))),
-        Repr::Float(v) => {
+    match term.into_repr_owned() {
+        ReprOwned::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(n))),
+        ReprOwned::Float(v) => {
             // serde_json::Number::from_f64 returns None for NaN / infinity,
             // neither of which is a valid JSON number. jiffy emits non-standard
             // tokens (NaN, Infinity) here; DREAM rejects them as un-encodable
             // EJSON (the safer of the two non-standard answers).
             match serde_json::Number::from_f64(v) {
                 Some(num) => Ok(serde_json::Value::Number(num)),
-                None => Err(jiffy_error::invalid_ejson(Term(Repr::Float(v)))),
+                None => Err(jiffy_error::invalid_ejson(Term::float(v))),
             }
         }
-        Repr::Atom(a) => atom_to_json(a.atom().as_str()),
-        Repr::Binary(bytes) => {
+        ReprOwned::Atom(a) => atom_to_json(a.atom().as_str()),
+        ReprOwned::Binary(bytes) => {
             // Encode as a JSON string. The binary must be valid UTF-8.
             match std::str::from_utf8(&bytes) {
                 Ok(s) => Ok(serde_json::Value::String(s.to_string())),
-                Err(_) => Err(jiffy_error::invalid_string(*bytes)),
+                Err(_) => Err(jiffy_error::invalid_string(bytes)),
             }
         }
-        Repr::Nil => Ok(serde_json::Value::Array(vec![])),
-        Repr::Cons(cell) => cons_to_json_array(*cell),
+        ReprOwned::Nil => Ok(serde_json::Value::Array(vec![])),
+        ReprOwned::Cons(cell_h, cell_t) => cons_to_json_array((cell_h, cell_t)),
         // Tuples: proplist encoding ({K, V} in a list) is deferred to a
         // follow-up sub-chunk; until then a tuple has no JSON representation.
-        Repr::Tuple(items) => Err(jiffy_error::invalid_ejson(Term(Repr::Tuple(items)))),
-        Repr::Map(sm) => map_to_json(sm.into_vec()),
-        Repr::HamtMap(hamt) => {
+        ReprOwned::Tuple(items) => Err(jiffy_error::invalid_ejson(Term::tuple(items))),
+        ReprOwned::Map(sm) => map_to_json(sm.into_vec()),
+        ReprOwned::HamtMap(hamt) => {
             // Encode large map; sort for deterministic JSON output.
             let mut pairs: Vec<(Term, Term)> = hamt.into_iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -91,22 +91,24 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         // integer type; encoding a BigInt as a JSON number would silently lose
         // precision on most JSON parsers. String-encoding (jiffy's `force_utf8`)
         // lands with the option surface in a future chunk.
-        Repr::BigInt(n) => Err(jiffy_error::invalid_ejson(Term(Repr::BigInt(n)))),
+        ReprOwned::BigInt(n) => Err(jiffy_error::invalid_ejson(Term::bigint(n))),
         // Fun: not JSON-serialisable (no representation for a closure).
-        Repr::Fun(f) => Err(jiffy_error::invalid_ejson(Term(Repr::Fun(f)))),
+        ReprOwned::Fun(f) => Err(jiffy_error::invalid_ejson(Term::fun(f))),
         // Ref, Port, Pid, Resource, NonValue, MatchContext: no JSON representation.
         // A sub-byte bitstring is likewise invalid EJSON (only whole-byte,
         // UTF-8 binaries encode as JSON strings; OTP jiffy rejects a bitstring).
         // The canonical-repr invariant means no sub-byte BitBinary can exist as
         // of bit-binary chunk 1, so this is currently unreachable; the arm is
         // forward-correct for when chunks 2-3 construct sub-byte values.
-        other @ (Repr::Ref(_)
-        | Repr::Port(_)
-        | Repr::Resource(_)
-        | Repr::Pid(_)
-        | Repr::BitBinary(_)
-        | Repr::NonValue
-        | Repr::MatchContext(_)) => Err(jiffy_error::invalid_ejson(Term(other))),
+        other @ (ReprOwned::Ref(_)
+        | ReprOwned::Port(_)
+        | ReprOwned::Resource(_)
+        | ReprOwned::Pid(_)
+        | ReprOwned::BitBinary(_)
+        | ReprOwned::NonValue
+        | ReprOwned::MatchContext(_)) => {
+            Err(jiffy_error::invalid_ejson(Term::from_repr_owned(other)))
+        }
     }
 }
 
@@ -131,13 +133,17 @@ fn atom_to_json(name: &str) -> Result<serde_json::Value, Exception> {
 fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception> {
     let mut obj = serde_json::Map::new();
     for (k, v) in pairs {
-        let key_str = match k.into_repr() {
-            Repr::Binary(bytes) => match std::str::from_utf8(&bytes) {
+        let key_str = match k.into_repr_owned() {
+            ReprOwned::Binary(bytes) => match std::str::from_utf8(&bytes) {
                 Ok(s) => s.to_string(),
-                Err(_) => return Err(jiffy_error::invalid_string(*bytes)),
+                Err(_) => return Err(jiffy_error::invalid_string(bytes)),
             },
-            Repr::Atom(a) => a.atom().as_str().to_string(),
-            other => return Err(jiffy_error::invalid_object_member_key(Term(other))),
+            ReprOwned::Atom(a) => a.atom().as_str().to_string(),
+            other => {
+                return Err(jiffy_error::invalid_object_member_key(
+                    Term::from_repr_owned(other),
+                ));
+            }
         };
         let val_json = term_to_json(v)?;
         obj.insert(key_str, val_json);
@@ -157,17 +163,17 @@ fn cons_to_json_array(first_cell: (Term, Term)) -> Result<serde_json::Value, Exc
     items.push(term_to_json(head)?);
 
     loop {
-        match tail.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                head = cell.0;
-                tail = cell.1;
+        match tail.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                head = cell_h;
+                tail = cell_t;
                 items.push(term_to_json(head)?);
             }
             other => {
                 // Improper list: tail is not Nil or Cons. The offending tail
                 // has no JSON representation.
-                return Err(jiffy_error::invalid_ejson(Term(other)));
+                return Err(jiffy_error::invalid_ejson(Term::from_repr_owned(other)));
             }
         }
     }

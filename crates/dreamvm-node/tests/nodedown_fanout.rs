@@ -38,7 +38,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -186,8 +186,8 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         .expect("subscriber alive")
         .mailbox
         .peek_all();
-    let got_nodedown = msgs.iter().any(|m| match &m.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    let got_nodedown = msgs.iter().any(|m| match m.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             is_atom(&elems[0], &atom_table, "nodedown") && is_atom(&elems[1], &atom_table, PEER)
         }
         _ => false,
@@ -236,8 +236,8 @@ fn drain_find(
 }
 
 fn is_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) -> bool {
-    match &term.0 {
-        Repr::Atom(idx) => at
+    match term.view() {
+        ReprView::Atom(idx) => at
             .by_index(idx.clone())
             .map(|n| &*n == expected)
             .unwrap_or(false),

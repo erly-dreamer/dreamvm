@@ -66,7 +66,7 @@
 
 use std::cell::Cell;
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 thread_local! {
     /// The currently-dispatching process's pid label, for the trace event.
@@ -338,17 +338,17 @@ fn emit_send(site: &str, from: u64, to: &Term, msg: &Term) {
 /// type tag for malformed targets (the send itself will badarg; the
 /// trace still names the shape).
 fn send_target_summary(to: &Term) -> String {
-    match &to.0 {
-        Repr::Pid(p) => format!("pid<{}>", p.inner().id()),
-        Repr::Atom(a) => format!("name:{}", a.atom()),
-        Repr::Tuple(e) if e.len() == 2 => match (&e[0].0, &e[1].0) {
-            (Repr::Atom(name), Repr::Atom(node)) => {
+    match to.view() {
+        ReprView::Pid(p) => format!("pid<{}>", p.inner().id()),
+        ReprView::Atom(a) => format!("name:{}", a.atom()),
+        ReprView::Tuple(e) if e.len() == 2 => match (e[0].view(), e[1].view()) {
+            (ReprView::Atom(name), ReprView::Atom(node)) => {
                 format!("name:{}@{}", name.atom(), node.atom())
             }
             _ => "tuple/2".to_string(),
         },
-        Repr::Ref(_) => "alias".to_string(),
-        Repr::Port(_) => "port".to_string(),
+        ReprView::Ref(_) => "alias".to_string(),
+        ReprView::Port(_) => "port".to_string(),
         _ => payload_summary(to),
     }
 }
@@ -358,23 +358,23 @@ fn send_target_summary(to: &Term) -> String {
 /// length). Deliberately NOT a full term formatting -- payloads are
 /// unbounded and the send target is high-volume even when enabled.
 fn payload_summary(t: &Term) -> String {
-    match &t.0 {
-        Repr::Int(_) | Repr::BigInt(_) => "integer".to_string(),
-        Repr::Float(_) => "float".to_string(),
-        Repr::Atom(a) => format!("atom:{}", a.atom()),
-        Repr::Ref(_) => "ref".to_string(),
-        Repr::Fun(_) => "fun".to_string(),
-        Repr::Port(_) => "port".to_string(),
-        Repr::Resource(_) => "resource".to_string(),
-        Repr::Pid(_) => "pid".to_string(),
-        Repr::Tuple(e) => match e.first().map(|h| &h.0) {
-            Some(Repr::Atom(a)) => format!("tuple/{}:{}", e.len(), a.atom()),
+    match t.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => "integer".to_string(),
+        ReprView::Float(_) => "float".to_string(),
+        ReprView::Atom(a) => format!("atom:{}", a.atom()),
+        ReprView::Ref(_) => "ref".to_string(),
+        ReprView::Fun(_) => "fun".to_string(),
+        ReprView::Port(_) => "port".to_string(),
+        ReprView::Resource(_) => "resource".to_string(),
+        ReprView::Pid(_) => "pid".to_string(),
+        ReprView::Tuple(e) => match e.first().map(|h| h.view()) {
+            Some(ReprView::Atom(a)) => format!("tuple/{}:{}", e.len(), a.atom()),
             _ => format!("tuple/{}", e.len()),
         },
-        Repr::Map(_) | Repr::HamtMap(_) => "map".to_string(),
-        Repr::Nil => "[]".to_string(),
-        Repr::Cons(_) => "list".to_string(),
-        Repr::Binary(b) => format!("binary/{}", b.len()),
+        ReprView::Map(_) | ReprView::HamtMap(_) => "map".to_string(),
+        ReprView::Nil => "[]".to_string(),
+        ReprView::Cons(_, _) => "list".to_string(),
+        ReprView::Binary(b) => format!("binary/{}", b.len()),
         _ => "term".to_string(),
     }
 }
@@ -411,19 +411,19 @@ mod tests {
         assert_eq!(
             payload_summary(&Term::tuple(vec![
                 atom("io_request"),
-                Term(Repr::Int(1)),
-                Term(Repr::Int(2)),
-                Term(Repr::Nil),
+                Term::int(1),
+                Term::int(2),
+                Term::nil(),
             ])),
             "tuple/4:io_request"
         );
         assert_eq!(
-            payload_summary(&Term::tuple(vec![Term(Repr::Int(3)), Term(Repr::Int(4))])),
+            payload_summary(&Term::tuple(vec![Term::int(3), Term::int(4)])),
             "tuple/2"
         );
         assert_eq!(payload_summary(&Term::nil()), "[]");
         assert_eq!(
-            payload_summary(&Term::cons(Term(Repr::Int(1)), Term(Repr::Nil))),
+            payload_summary(&Term::cons(Term::int(1), Term::nil())),
             "list"
         );
         assert_eq!(payload_summary(&Term::binary(vec![1, 2, 3])), "binary/3");

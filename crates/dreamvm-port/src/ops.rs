@@ -22,7 +22,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Port, Repr, Term};
+use dreamvm_term::{Port, ReprOwned, ReprView, Term};
 use erly_symbols::Port as ErlPort;
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -153,15 +153,15 @@ pub(crate) enum PortNameTag {
 ///
 /// Returns `(program_string, args_from_spawn_name, tag)`.
 fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Exception> {
-    let Repr::Tuple(elems) = t.into_repr() else {
+    let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
         return Err(badarg());
     };
     if elems.len() != 2 {
         return Err(badarg());
     }
 
-    let tag = match &elems[0].0 {
-        Repr::Atom(idx) => idx.clone(),
+    let tag = match elems[0].view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => return Err(badarg()),
     };
     let tag_str = tag.atom().as_str();
@@ -213,10 +213,10 @@ fn parse_port_opts(
     // Walk the proper list.
     let mut cur = opts;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 parse_one_opt(
                     &head,
                     name_tag,
@@ -261,9 +261,9 @@ fn parse_one_opt(
     env: &mut Vec<(String, Option<String>)>,
     stderr_to_stdout: &mut bool,
 ) -> Result<(), Exception> {
-    match &opt.0 {
+    match opt.view() {
         // Recognised atom options.
-        Repr::Atom(idx) => match idx.atom().as_str() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
             "binary" => *binary_mode = true,
             "eof" => *eof = true,
             "exit_status" => *exit_status = true,
@@ -293,9 +293,9 @@ fn parse_one_opt(
             _ => return Err(badarg()),
         },
         // Recognised tuple options.
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let key_str = match &elems[0].0 {
-                Repr::Atom(k) => k.atom().as_str().to_string(),
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let key_str = match elems[0].view() {
+                ReprView::Atom(k) => k.atom().as_str().to_string(),
                 _ => return Err(badarg()),
             };
             match key_str.as_str() {
@@ -335,8 +335,8 @@ fn parse_one_opt(
                     // MaxLineLen must be a positive integer; we accept and use Line
                     // mode but do not cap at the caller's limit (DREAM's line reader
                     // already handles arbitrary lengths).
-                    match &elems[1].0 {
-                        Repr::Int(n) if *n > 0 => {}
+                    match elems[1].view() {
+                        ReprView::Int(n) if n > 0 => {}
                         _ => return Err(badarg()),
                     }
                     *packet = Some(PacketMode::Line);
@@ -365,12 +365,12 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
     let mut out = Vec::new();
     let mut cur = t.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 // Each element must be a 2-tuple `{Key, Val | false}`.
-                let Repr::Tuple(pair) = head.into_repr() else {
+                let ReprOwned::Tuple(pair) = head.into_repr_owned() else {
                     return Err(badarg());
                 };
                 if pair.len() != 2 {
@@ -378,8 +378,8 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
                 }
                 let key = term_to_string(&pair[0])?;
                 // Val is either a string (charlist/binary) or the atom `false`.
-                let val = match &pair[1].0 {
-                    Repr::Atom(a) if a.atom().as_str() == "false" => None,
+                let val = match pair[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "false" => None,
                     _ => Some(term_to_string(&pair[1])?),
                 };
                 out.push((key, val));
@@ -399,15 +399,15 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
 ///
 /// OTP: `erts/preloaded/src/erlang.erl` port option `{packet, PacketType}`.
 fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
-    match &t.0 {
-        Repr::Int(n) => match n {
+    match t.view() {
+        ReprView::Int(n) => match n {
             0 => Ok(PacketMode::Raw),
             1 => Ok(PacketMode::N1),
             2 => Ok(PacketMode::N2),
             4 => Ok(PacketMode::N4),
             _ => Err(badarg()),
         },
-        Repr::Atom(a) => match a.atom().as_str() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "raw" => Ok(PacketMode::Raw),
             "line" => Ok(PacketMode::Line),
             _ => Err(badarg()),
@@ -450,8 +450,8 @@ pub fn port_command(
     // For the on-slot (BifReturn::Trap) path: the future resolves to the `true`
     // atom directly; the scheduler writes it into X[0] on resume.
     match &bif_return {
-        BifReturn::Term(t) => match &t.0 {
-            dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
+        BifReturn::Term(t) => match t.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
             _ => Ok(bif_return),
         },
         BifReturn::Trap(_) => Ok(bif_return),
@@ -526,7 +526,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
     let mut pairs = vec![
         // `name` is a charlist in OTP (`buf_to_intlist`), not a binary.
         info_pair("name", string_to_charlist(&port.name)),
-        info_pair("links", Term(Repr::Nil)),
+        info_pair("links", Term::nil()),
         info_pair("id", Term::from(port.id.id() as i64)),
         info_pair(
             "connected",
@@ -581,8 +581,8 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_info_2`.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
-    let item_str = match &item.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let item_str = match item.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(badarg()),
     };
 
@@ -847,7 +847,7 @@ pub fn dispatch_bang_op(
     }
 
     // OTP `erts_port_command` line 3987: message must be a 2-tuple.
-    let Repr::Tuple(mut outer) = msg.into_repr() else {
+    let ReprOwned::Tuple(mut outer) = msg.into_repr_owned() else {
         return BangOpResult::Badsig;
     };
     if outer.len() != 2 {
@@ -866,8 +866,8 @@ pub fn dispatch_bang_op(
     // `set_port_connected`).  In well-formed BEAM code a process always writes
     // `Port ! {self(), ...}` so `cntd_pid == from_pid`, but the ownership check
     // is against the message field, not the scheduler-level sender.
-    let cntd_pid = match cntd_term.into_repr() {
-        Repr::Pid(p) => p.inner().clone(),
+    let cntd_pid = match cntd_term.into_repr_owned() {
+        ReprOwned::Pid(p) => p.inner().clone(),
         _ => return BangOpResult::Badsig,
     };
     let _ = from_pid; // ownership checked via cntd_pid below, per OTP.
@@ -879,10 +879,10 @@ pub fn dispatch_bang_op(
     //     if tp[2][1] == am_command -> erts_port_output
     //     if tp[2][1] == am_connect -> erts_port_connect
     //   else -> bad_port_signal (badsig)
-    match inner_term.into_repr() {
+    match inner_term.into_repr_owned() {
         // `{Pid, close}` -- close the port.
         // OTP: `io.c` line 3992: `if (tp[2] == am_close)`.
-        Repr::Atom(a) if a.atom().as_str() == "close" => {
+        ReprOwned::Atom(a) if a.atom().as_str() == "close" => {
             // OTP: bang-op close validates cntd == owner (io.c line 2180):
             // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
             let owner = {
@@ -902,13 +902,13 @@ pub fn dispatch_bang_op(
 
         // `{Pid, {Tag, Payload}}` -- connect or command.
         // OTP: `io.c` line 3995: `else if (is_tuple_arity(tp[2], 2))`.
-        Repr::Tuple(mut inner) if inner.len() == 2 => {
+        ReprOwned::Tuple(mut inner) if inner.len() == 2 => {
             // Destructure inner 2-tuple.
             let payload_term = inner.pop().expect("len==2 checked above");
             let tag_term = inner.pop().expect("len==2 checked above");
 
-            let tag_str = match tag_term.into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let tag_str = match tag_term.into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_string(),
                 _ => return BangOpResult::Badsig,
             };
 
@@ -916,8 +916,8 @@ pub fn dispatch_bang_op(
                 // `{Pid, {connect, NewOwner}}` -- reparent the port.
                 // OTP: `io.c` line 4000-4002: `if (tp[1] == am_connect)`.
                 "connect" => {
-                    let new_owner = match payload_term.into_repr() {
-                        Repr::Pid(p) => p.inner().clone(),
+                    let new_owner = match payload_term.into_repr_owned() {
+                        ReprOwned::Pid(p) => p.inner().clone(),
                         _ => return BangOpResult::Badsig,
                     };
 
@@ -987,8 +987,8 @@ pub fn dispatch_bang_op(
 
 /// Extract the `erly_symbols::Pid` from a `Repr::Pid` term.
 fn extract_pid(t: &Term) -> Result<ErlPid, Exception> {
-    match &t.0 {
-        Repr::Pid(p) => Ok(p.inner().clone()),
+    match t.view() {
+        ReprView::Pid(p) => Ok(p.inner().clone()),
         _ => Err(badarg()),
     }
 }
@@ -999,32 +999,32 @@ fn extract_pid(t: &Term) -> Result<ErlPid, Exception> {
 
 /// Extract the numeric port ID from a `Repr::Port` term.
 fn extract_port_id(t: &Term) -> Result<u64, Exception> {
-    match &t.0 {
-        Repr::Port(p) => Ok(p.inner().id()),
+    match t.view() {
+        ReprView::Port(p) => Ok(p.inner().id()),
         _ => Err(badarg()),
     }
 }
 
 /// Convert a `Term` to a `String` (accepts `Repr::Binary` or `Repr::Atom`).
 fn term_to_string(t: &Term) -> Result<String, Exception> {
-    match &t.0 {
-        Repr::Binary(b) => String::from_utf8((**b).clone()).map_err(|_| badarg()),
-        Repr::Atom(a) => Ok(a.atom().as_str().to_string()),
+    match t.view() {
+        ReprView::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| badarg()),
+        ReprView::Atom(a) => Ok(a.atom().as_str().to_string()),
         // Charlist: a proper list of unicode codepoints (integers).
         // OTP's open_port accepts charlists for the path in
         // {spawn_executable, Path} and {spawn, Cmd} -- same as file:open.
         // Collect the codepoints and build a UTF-8 string.
-        Repr::Nil => Ok(String::new()),
-        Repr::Cons(_) => {
+        ReprView::Nil => Ok(String::new()),
+        ReprView::Cons(_, _) => {
             let mut chars = Vec::new();
             let mut cur = t.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        match head.into_repr() {
-                            Repr::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        match head.into_repr_owned() {
+                            ReprOwned::Int(n) if (0..=0x10FFFF).contains(&n) => {
                                 let cp = n as u32;
                                 let c = char::from_u32(cp).ok_or_else(badarg)?;
                                 chars.push(c);
@@ -1050,15 +1050,15 @@ fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn flatten_iodata_inner(t: Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match t.into_repr() {
-        Repr::Binary(b) => out.extend_from_slice(&b),
-        Repr::Nil => {}
-        Repr::Cons(cell) => {
-            let (head, tail) = *cell;
+    match t.into_repr_owned() {
+        ReprOwned::Binary(b) => out.extend_from_slice(&b),
+        ReprOwned::Nil => {}
+        ReprOwned::Cons(cell_h, cell_t) => {
+            let (head, tail) = (cell_h, cell_t);
             flatten_iodata_inner(head, out)?;
             flatten_iodata_inner(tail, out)?;
         }
-        Repr::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
+        ReprOwned::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
         _ => return Err(badarg()),
     }
     Ok(())
@@ -1069,10 +1069,10 @@ fn list_to_strings(t: &Term) -> Result<Vec<String>, Exception> {
     let mut out = Vec::new();
     let mut cur = t.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 out.push(term_to_string(&head)?);
                 cur = tail;
             }
@@ -1096,9 +1096,9 @@ fn info_pair(key: &str, value: Term) -> Term {
 /// does `is_list(Name)` or pattern-matches `{name, [_|_]}` on the return value
 /// relies on this; returning a binary is a silent BEAM divergence.
 fn string_to_charlist(s: &str) -> Term {
-    s.chars().rev().fold(Term(Repr::Nil), |acc, c| {
-        Term::cons(Term::from(c as i64), acc)
-    })
+    s.chars()
+        .rev()
+        .fold(Term::nil(), |acc, c| Term::cons(Term::from(c as i64), acc))
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,7 +1128,7 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
-        open_port(port_name, Term(Repr::Nil), test_owner(), table, handle).expect("open_port")
+        open_port(port_name, Term::nil(), test_owner(), table, handle).expect("open_port")
     }
 
     /// Build a proper Erlang list from a `Vec<Term>`.
@@ -1136,7 +1136,7 @@ mod tests {
         items
             .into_iter()
             .rev()
-            .fold(Term(Repr::Nil), |acc, item| Term::cons(item, acc))
+            .fold(Term::nil(), |acc, item| Term::cons(item, acc))
     }
 
     /// Decode an Erlang charlist (proper list of codepoint integers) back to a
@@ -1146,13 +1146,13 @@ mod tests {
         let mut out = String::new();
         let mut cur = t.clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    match &head.0 {
-                        Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                            out.push(char::from_u32(*n as u32).expect("valid codepoint"));
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    match head.view() {
+                        ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                            out.push(char::from_u32(n as u32).expect("valid codepoint"));
                         }
                         other => panic!("charlist element not a codepoint: {other:?}"),
                     }
@@ -1166,9 +1166,9 @@ mod tests {
 
     fn make_echo_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
         // {spawn_executable, "/bin/echo"} with {args, ["hello"]}
-        let args_list = Term::cons(Term::binary(b"hello".to_vec()), Term(Repr::Nil));
+        let args_list = Term::cons(Term::binary(b"hello".to_vec()), Term::nil());
         let args_opt = Term::tuple(vec![atom_term("args"), args_list]);
-        let opts = Term::cons(args_opt, Term(Repr::Nil));
+        let opts = Term::cons(args_opt, Term::nil());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/bin/echo".to_vec()),
@@ -1186,7 +1186,7 @@ mod tests {
         let mut table = PortTable::new();
         let result = make_cat_port(&mut table, &handle);
         assert!(
-            matches!(result.0, Repr::Port(_)),
+            matches!(result.view(), ReprView::Port(_)),
             "open_port must return a Port term"
         );
         assert_eq!(table.len(), 1);
@@ -1201,13 +1201,7 @@ mod tests {
             atom_term("bad_type"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
-        let result = open_port(
-            port_name,
-            Term(Repr::Nil),
-            test_owner(),
-            &mut table,
-            &handle,
-        );
+        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
         assert!(result.is_err(), "invalid port name must raise badarg");
     }
 
@@ -1219,13 +1213,7 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/nonexistent/program".to_vec()),
         ]);
-        let result = open_port(
-            port_name,
-            Term(Repr::Nil),
-            test_owner(),
-            &mut table,
-            &handle,
-        );
+        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
         assert!(result.is_err(), "nonexistent program must raise badarg");
     }
 
@@ -1238,21 +1226,15 @@ mod tests {
             atom_term("spawn"),
             Term::binary(b"echo hello".to_vec()),
         ]);
-        let port_term = open_port(
-            port_name,
-            Term(Repr::Nil),
-            test_owner(),
-            &mut table,
-            &handle,
-        )
-        .expect("open_port spawn must succeed");
-        assert!(matches!(port_term.0, Repr::Port(_)));
+        let port_term = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
+            .expect("open_port spawn must succeed");
+        assert!(matches!(port_term.view(), ReprView::Port(_)));
 
         // Give the shell time to run and echo output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
@@ -1286,9 +1268,9 @@ mod tests {
         ]);
         let args_opt = Term::tuple(vec![
             atom_term("args"),
-            Term::cons(Term::binary(b"ignored".to_vec()), Term(Repr::Nil)),
+            Term::cons(Term::binary(b"ignored".to_vec()), Term::nil()),
         ]);
-        let opts = Term::cons(args_opt, Term(Repr::Nil));
+        let opts = Term::cons(args_opt, Term::nil());
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
         assert!(
             result.is_err(),
@@ -1314,7 +1296,7 @@ mod tests {
             Term::binary(b"/bin/sh".to_vec()),
         ]);
         let hide_opt = atom_term("hide");
-        let opts = Term::cons(hide_opt, Term(Repr::Nil));
+        let opts = Term::cons(hide_opt, Term::nil());
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
         assert!(
             result.is_ok(),
@@ -1339,7 +1321,7 @@ mod tests {
         let mut table = PortTable::new();
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         let use_stdio_opt = atom_term("use_stdio");
-        let opts = Term::cons(use_stdio_opt, Term(Repr::Nil));
+        let opts = Term::cons(use_stdio_opt, Term::nil());
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
         assert!(
             result.is_ok(),
@@ -1358,7 +1340,7 @@ mod tests {
         let mut table = PortTable::new();
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         let nouse_stdio_opt = atom_term("nouse_stdio");
-        let opts = Term::cons(nouse_stdio_opt, Term(Repr::Nil));
+        let opts = Term::cons(nouse_stdio_opt, Term::nil());
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
         assert!(
             result.is_ok(),
@@ -1416,9 +1398,9 @@ mod tests {
             Term::binary(b"DREAM_TEST_VAR".to_vec()),
             Term::binary(b"bar".to_vec()),
         ]);
-        let kv_list = Term::cons(kv_pair, Term(Repr::Nil));
+        let kv_list = Term::cons(kv_pair, Term::nil());
         let env_opt = Term::tuple(vec![atom_term("env"), kv_list]);
-        let opts = Term::cons(env_opt, Term(Repr::Nil));
+        let opts = Term::cons(env_opt, Term::nil());
 
         let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
             .expect("open_port with env option must succeed");
@@ -1426,8 +1408,8 @@ mod tests {
         // Give the child time to run and produce output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
@@ -1472,17 +1454,17 @@ mod tests {
         ]);
         // Build [{env, [{"PATH", false}]}]
         let kv_pair = Term::tuple(vec![Term::binary(b"PATH".to_vec()), atom_term("false")]);
-        let kv_list = Term::cons(kv_pair, Term(Repr::Nil));
+        let kv_list = Term::cons(kv_pair, Term::nil());
         let env_opt = Term::tuple(vec![atom_term("env"), kv_list]);
-        let opts = Term::cons(env_opt, Term(Repr::Nil));
+        let opts = Term::cons(env_opt, Term::nil());
 
         let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
             .expect("open_port with env false must succeed");
 
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
@@ -1545,8 +1527,8 @@ mod tests {
         let port_term = make_cat_port(&mut table, &handle);
 
         // Close the port first.
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port term"),
         };
         table.close_port(port_id, &handle);
@@ -1616,7 +1598,7 @@ mod tests {
         let t = result.unwrap();
         // Must be {id, N}.
         assert!(
-            matches!(t.0, Repr::Tuple(_)),
+            matches!(t.view(), ReprView::Tuple(_)),
             "port_info id must return a tuple"
         );
     }
@@ -1630,7 +1612,7 @@ mod tests {
         let result = port_info_2(port_term, atom_term("name"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info name must return tuple");
         };
         assert_eq!(elems.len(), 2);
@@ -1653,11 +1635,11 @@ mod tests {
         assert!(result.is_ok());
         let t = result.unwrap();
         // Must be {os_pid, N} where N is an integer.
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info os_pid must return tuple");
         };
         assert!(
-            matches!(&elems[1].0, Repr::Int(_)),
+            matches!(elems[1].view(), ReprView::Int(_)),
             "os_pid must be an integer"
         );
     }
@@ -1672,16 +1654,16 @@ mod tests {
         assert!(result.is_ok());
         let t = result.unwrap();
         // Must be {connected, Pid}.
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info connected must return tuple");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "connected"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "connected"),
             "key must be atom 'connected'"
         );
         assert!(
-            matches!(&elems[1].0, Repr::Pid(_)),
+            matches!(elems[1].view(), ReprView::Pid(_)),
             "connected value must be a Pid"
         );
     }
@@ -1699,13 +1681,13 @@ mod tests {
         let mut cur = list;
         let mut found_connected = false;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Tuple(ref elems) = head.0
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Tuple(elems) = head.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == "connected"
                     {
                         found_connected = true;
@@ -1734,13 +1716,13 @@ mod tests {
         let mut cur = list;
         let mut name_val: Option<Term> = None;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Tuple(ref elems) = head.0
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Tuple(elems) = head.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == "name"
                     {
                         name_val = Some(elems[1].clone());
@@ -1752,7 +1734,7 @@ mod tests {
         }
         let name = name_val.expect("port_info/1 must include a {name, _} entry");
         assert!(
-            matches!(&name.0, Repr::Cons(_)),
+            matches!(name.view(), ReprView::Cons(_, _)),
             "name must be a charlist (cons), not a binary; got {:?}",
             name.0
         );
@@ -1779,11 +1761,11 @@ mod tests {
 
         // Verify port_info/2 now shows the new owner.
         let connected = port_info_2(port_term, atom_term("connected"), &table).unwrap();
-        let Repr::Tuple(elems) = connected.into_repr() else {
+        let ReprOwned::Tuple(elems) = connected.into_repr_owned() else {
             panic!("must be tuple");
         };
         assert!(
-            matches!(&elems[1].0, Repr::Pid(p) if p.inner() == &new_owner_pid),
+            matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == &new_owner_pid),
             "connected must show new owner"
         );
     }
@@ -1804,8 +1786,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
         table.close_port(port_id, &handle);
@@ -1828,15 +1810,18 @@ mod tests {
         let result = port_info_2(port_term, atom_term("input"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info input must return a tuple");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "input"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "input"),
             "key must be atom 'input'"
         );
-        assert!(matches!(&elems[1].0, Repr::Int(0)), "input stub must be 0");
+        assert!(
+            matches!(elems[1].view(), ReprView::Int(0)),
+            "input stub must be 0"
+        );
     }
 
     #[test]
@@ -1849,12 +1834,12 @@ mod tests {
         let result = port_info_2(port_term, atom_term("locking"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info locking must return a tuple");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "port_level"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "port_level"),
             "locking stub must be port_level"
         );
     }
@@ -1870,12 +1855,12 @@ mod tests {
         let result = port_info_2(port_term, atom_term("monitors"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info monitors must return a tuple");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[1].0, Repr::Nil),
+            matches!(elems[1].view(), ReprView::Nil),
             "monitors stub must be empty list"
         );
     }
@@ -1891,12 +1876,12 @@ mod tests {
         let result = port_info_2(port_term, atom_term("registered_name"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.into_repr() else {
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
             panic!("port_info registered_name must return a tuple");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[1].0, Repr::Nil),
+            matches!(elems[1].view(), ReprView::Nil),
             "registered_name must be empty list when unregistered"
         );
     }
@@ -1908,8 +1893,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port term"),
         };
         table.close_port(port_id, &handle);
@@ -1938,13 +1923,13 @@ mod tests {
         let mut keys: Vec<String> = Vec::new();
         let mut cur = list;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Tuple(elems) = head.into_repr()
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprOwned::Tuple(elems) = head.into_repr_owned()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                     {
                         keys.push(a.atom().as_str().to_string());
                     }
@@ -1984,8 +1969,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_echo_port(&mut table, &handle);
-        let port_id_val = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id_val = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
 
@@ -2004,16 +1989,16 @@ mod tests {
         // The PortMessage::Data delivers raw bytes -- caller builds the term.
         let term = port_data_message(erl_port, bytes.clone());
         // Shape: {Port, {data, Binary}}.
-        let Repr::Tuple(outer) = term.into_repr() else {
+        let ReprOwned::Tuple(outer) = term.into_repr_owned() else {
             panic!("outer must be tuple");
         };
         assert_eq!(outer.len(), 2);
-        assert!(matches!(&outer[0].0, Repr::Port(_)));
-        let Repr::Tuple(ref inner) = outer[1].0 else {
+        assert!(matches!(outer[0].view(), ReprView::Port(_)));
+        let ReprView::Tuple(inner) = outer[1].view() else {
             panic!("inner must be tuple");
         };
         assert_eq!(inner.len(), 2);
-        assert!(matches!(&inner[0].0, Repr::Atom(_)));
+        assert!(matches!(inner[0].view(), ReprView::Atom(_)));
         assert_eq!(bytes.as_slice(), b"hello\n");
 
         table.close_port(port_id_val, &handle);
@@ -2028,13 +2013,13 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
         let erl_port = ErlPort::new(node, 1, 0);
         let msg = port_closed_message(&erl_port);
-        let Repr::Tuple(elems) = msg.into_repr() else {
+        let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("must be tuple");
         };
         assert_eq!(elems.len(), 2);
-        assert!(matches!(&elems[0].0, Repr::Port(_)));
+        assert!(matches!(elems[0].view(), ReprView::Port(_)));
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "closed"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "closed"),
             "second element must be atom 'closed'"
         );
     }
@@ -2054,7 +2039,7 @@ mod tests {
     fn flatten_iodata_list_of_binaries() {
         let list = Term::cons(
             Term::binary(b"hel".to_vec()),
-            Term::cons(Term::binary(b"lo".to_vec()), Term(Repr::Nil)),
+            Term::cons(Term::binary(b"lo".to_vec()), Term::nil()),
         );
         let result = flatten_iodata(list).expect("flatten list");
         assert_eq!(result, b"hello");
@@ -2135,16 +2120,16 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
         let erl_port = ErlPort::new(node, 1, 0);
         let msg = port_connected_message(&erl_port);
-        let Repr::Tuple(elems) = msg.into_repr() else {
+        let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("must be a 2-tuple");
         };
         assert_eq!(elems.len(), 2, "{{Port, connected}} must be a 2-tuple");
         assert!(
-            matches!(&elems[0].0, Repr::Port(_)),
+            matches!(elems[0].view(), ReprView::Port(_)),
             "first element must be a Port"
         );
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "connected"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "connected"),
             "second element must be the atom 'connected'"
         );
     }
@@ -2182,8 +2167,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
 
@@ -2225,8 +2210,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
 
@@ -2257,8 +2242,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
 
@@ -2284,8 +2269,8 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
-        let port_id = match &port_term.0 {
-            Repr::Port(p) => p.inner().id(),
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
             _ => panic!("expected port"),
         };
 

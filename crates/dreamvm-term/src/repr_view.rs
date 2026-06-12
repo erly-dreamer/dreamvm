@@ -301,6 +301,38 @@ impl Term {
             Repr::MatchContext(c) => ReprOwned::MatchContext(*c),
         }
     }
+
+    /// Reconstruct a [`Term`] from an owned [`ReprOwned`] projection.
+    ///
+    /// The inverse of [`Term::into_repr_owned`]: it consumes an owned-payload
+    /// projection and rebuilds the storage. Use where a consumer destructured a
+    /// term via `into_repr_owned`, handled some arms, and needs to rebuild the
+    /// original term for the fall-through arms (e.g. an error path that wants
+    /// the offending term back). TODAY this re-boxes the N0 enum; step 4
+    /// re-implements it over the tagged `u64` word. See the
+    /// [module docs](self::repr_view).
+    pub fn from_repr_owned(owned: ReprOwned) -> Term {
+        match owned {
+            ReprOwned::Int(n) => Term(Repr::Int(n)),
+            ReprOwned::BigInt(n) => Term(Repr::BigInt(Box::new(n))),
+            ReprOwned::Float(v) => Term(Repr::Float(v)),
+            ReprOwned::Atom(a) => Term(Repr::Atom(a)),
+            ReprOwned::Ref(r) => Term(Repr::Ref(Box::new(r))),
+            ReprOwned::Fun(c) => Term(Repr::Fun(Box::new(c))),
+            ReprOwned::Port(p) => Term(Repr::Port(Box::new(p))),
+            ReprOwned::Resource(r) => Term(Repr::Resource(Box::new(r))),
+            ReprOwned::Pid(p) => Term(Repr::Pid(Box::new(p))),
+            ReprOwned::Tuple(elems) => Term(Repr::Tuple(Box::new(elems))),
+            ReprOwned::Map(sm) => Term(Repr::Map(Box::new(sm))),
+            ReprOwned::HamtMap(hamt) => Term(Repr::HamtMap(Box::new(hamt))),
+            ReprOwned::Nil => Term(Repr::Nil),
+            ReprOwned::Cons(head, tail) => Term(Repr::Cons(Box::new((head, tail)))),
+            ReprOwned::Binary(bytes) => Term(Repr::Binary(Box::new(bytes))),
+            ReprOwned::BitBinary(bb) => Term(Repr::BitBinary(Box::new(bb))),
+            ReprOwned::NonValue => Term(Repr::NonValue),
+            ReprOwned::MatchContext(c) => Term(Repr::MatchContext(Box::new(c))),
+        }
+    }
 }
 
 #[cfg(test)]

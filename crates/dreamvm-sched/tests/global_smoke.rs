@@ -86,7 +86,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -308,8 +308,8 @@ fn global_start_link_single_node() {
 
     let paths = vec![kernel_ebin(), stdlib_ebin()];
     match drive(&dir, "global_start_link_probe", &paths, 50_000) {
-        Ok(v) => match &v.0 {
-            Repr::Atom(a) if a.atom().as_str() == "ok" => {}
+        Ok(v) => match v.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
             other => panic!("global:start_link expected `ok`, got {other:?}"),
         },
         Err(e) => panic!("global:start_link raised: {e}"),
@@ -364,8 +364,8 @@ fn global_register_and_whereis_single_node() {
 
     let paths = vec![kernel_ebin(), stdlib_ebin()];
     match drive(&dir, "global_register_probe", &paths, 100_000) {
-        Ok(v) => match &v.0 {
-            Repr::Atom(a) if a.atom().as_str() == "ok" => {}
+        Ok(v) => match v.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
             other => panic!("global register probe expected `ok`, got {other:?}"),
         },
         Err(e) => panic!("global register probe raised: {e}"),

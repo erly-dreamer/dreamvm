@@ -15,7 +15,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
@@ -33,7 +33,7 @@ fn bin_term(b: Vec<u8>) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -57,8 +57,8 @@ fn unwrap_term(r: Result<BifReturn, Exception>, context: &str) -> Term {
 }
 
 fn unpack_tuple2(t: Term, context: &str) -> (Term, Term) {
-    match t.into_repr() {
-        Repr::Tuple(v) if v.len() == 2 => {
+    match t.into_repr_owned() {
+        ReprOwned::Tuple(v) if v.len() == 2 => {
             let mut it = v.into_iter();
             (it.next().unwrap(), it.next().unwrap())
         }
@@ -67,14 +67,14 @@ fn unpack_tuple2(t: Term, context: &str) -> (Term, Term) {
 }
 
 fn binary_bytes(t: Term, context: &str) -> Vec<u8> {
-    match t.into_repr() {
-        Repr::Binary(b) => *b,
+    match t.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
         other => panic!("{context}: expected Binary, got {other:?}"),
     }
 }
 
 fn is_true(t: &Term) -> bool {
-    matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "true")
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
 
 /// Generate a P-256 key pair via `crypto:generate_key(ecdh, secp256r1)`.
@@ -261,8 +261,8 @@ fn ecdsa_digest_form_wrong_length_is_badarg() {
         ],
     );
     match res {
-        Err(e) => match &e.value.0 {
-            Repr::Atom(a) => assert_eq!(
+        Err(e) => match e.value.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "badarg",
                 "wrong-length digest must raise error:badarg"

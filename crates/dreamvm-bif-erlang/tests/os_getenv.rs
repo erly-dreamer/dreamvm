@@ -8,7 +8,7 @@
 //! contains).
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
 fn atom_term(name: &str) -> Term {
@@ -16,7 +16,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn charlist(s: &str) -> Term {
@@ -48,12 +48,12 @@ fn flatten_charlist(t: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = t.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let n = match head.into_repr() {
-                    Repr::Int(n) => n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let n = match head.into_repr_owned() {
+                    ReprOwned::Int(n) => n,
                     _ => return None,
                 };
                 out.push(char::from_u32(n as u32)?);
@@ -164,13 +164,13 @@ fn getenv_2_returns_value_on_hit_ignoring_default() {
 fn walk_env_list(list: Term, mut f: impl FnMut(String, String)) {
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 // Each element must be a 2-tuple {KeyCharlist, ValueCharlist}.
-                let pair = match head.into_repr() {
-                    Repr::Tuple(v) if v.len() == 2 => v,
+                let pair = match head.into_repr_owned() {
+                    ReprOwned::Tuple(v) if v.len() == 2 => v,
                     other => panic!("os:env/0 entry must be a 2-tuple, got {other:?}"),
                 };
                 let key = flatten_charlist(&pair[0]).expect("os:env/0 key must be a charlist");
@@ -262,12 +262,12 @@ fn pre_loaded_returns_dreams_effectively_preloaded_set() {
     let mut names: Vec<String> = Vec::new();
     let mut cur = result;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match head.into_repr() {
-                    Repr::Atom(a) => names.push(a.atom().as_str().to_owned()),
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.into_repr_owned() {
+                    ReprOwned::Atom(a) => names.push(a.atom().as_str().to_owned()),
                     other => panic!("pre_loaded entries must be atoms, got {other:?}"),
                 }
                 cur = tail;

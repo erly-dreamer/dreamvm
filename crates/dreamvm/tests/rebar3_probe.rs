@@ -57,7 +57,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -360,10 +360,10 @@ fn rebar3_escript_startup_probe() {
     // When the probe advances past step 3 (set_primary_archive wired),
     // the next blocker will surface here. Update the investigation doc when
     // that happens.
-    match &result.0 {
-        Repr::Tuple(elems)
+    match result.view() {
+        ReprView::Tuple(elems)
             if elems.len() == 2
-                && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok") =>
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok") =>
         {
             eprintln!("rebar3_probe: ADVANCED to green state: {outcome_str}");
             // Green state: rebar3_loaded. Update the investigation doc.
@@ -400,27 +400,26 @@ fn term_to_string(t: &Term) -> Option<String> {
 }
 
 fn format_term(t: &Term) -> String {
-    match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
-        Repr::Int(n) => n.to_string(),
-        Repr::Nil => "[]".to_owned(),
-        Repr::Tuple(elems) => {
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+        ReprView::Int(n) => n.to_string(),
+        ReprView::Nil => "[]".to_owned(),
+        ReprView::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(format_term).collect();
             format!("{{{}}}", inner.join(", "))
         }
-        Repr::Cons(pair) => {
+        ReprView::Cons(pair_h, pair_t) => {
             // Check if this is a charlist (all integers in printable ASCII range).
             let mut chars: Vec<char> = Vec::new();
             let mut cur: &Term = t;
             let mut is_charlist = true;
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(p) => {
-                        let (h, tail) = p.as_ref();
-                        if let Repr::Int(n) = &h.0 {
-                            if *n >= 32 && *n <= 126 {
-                                chars.push(char::from_u32(*n as u32).unwrap_or('?'));
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(h, tail) => {
+                        if let ReprView::Int(n) = h.view() {
+                            if (32..=126).contains(&n) {
+                                chars.push(char::from_u32(n as u32).unwrap_or('?'));
                                 cur = tail;
                             } else {
                                 is_charlist = false;
@@ -441,7 +440,7 @@ fn format_term(t: &Term) -> String {
                 return format!("\"{}\"", chars.iter().collect::<String>());
             }
             // Otherwise format as a list.
-            let (h, tl) = pair.as_ref();
+            let (h, tl) = (pair_h, pair_t);
             format!("[{} | {}]", format_term(h), format_term(tl))
         }
         _ => format!("{t:?}"),

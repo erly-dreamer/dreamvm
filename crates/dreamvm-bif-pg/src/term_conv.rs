@@ -53,7 +53,7 @@
 //! the pid-list result from `get_members` / `get_local_members`.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
 
@@ -69,16 +69,16 @@ use crate::error::PgBifError;
 /// appear as group names in practice (Phoenix.PubSub uses binaries and atoms).
 /// Returns `Err(PgBifError::UnsupportedGroupShape)` for shapes not handled.
 pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
-    match &term.0 {
-        Repr::Nil => Ok(EtfTerm::Nil),
+    match term.view() {
+        ReprView::Nil => Ok(EtfTerm::Nil),
 
-        Repr::Int(n) => {
-            if let Ok(s) = i32::try_from(*n) {
+        ReprView::Int(n) => {
+            if let Ok(s) = i32::try_from(n) {
                 Ok(EtfTerm::Integer(s))
             } else {
                 // Represent as a BigInt in ETF for values outside i32.
                 // erly_etf::BigInt is little-endian base-256 magnitude + sign.
-                let (sign_etf, magnitude) = if *n < 0 {
+                let (sign_etf, magnitude) = if n < 0 {
                     let magnitude = n.unsigned_abs().to_le_bytes();
                     let trimmed: Vec<u8> = magnitude
                         .iter()
@@ -110,30 +110,30 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
             }
         }
 
-        Repr::Atom(idx) => {
+        ReprView::Atom(idx) => {
             let atom = idx.atom().clone();
             Ok(EtfTerm::Atom(atom))
         }
 
-        Repr::Binary(bytes) => Ok(EtfTerm::Binary((**bytes).clone())),
+        ReprView::Binary(bytes) => Ok(EtfTerm::Binary(bytes.to_vec())),
 
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             let converted: Result<Vec<EtfTerm>, PgBifError> =
                 elems.iter().map(dream_to_etf_group).collect();
             Ok(EtfTerm::Tuple(converted?))
         }
 
-        Repr::Cons(_cell) => {
+        ReprView::Cons(_, _) => {
             // Flatten the cons chain into elements + tail for EtfTerm::List.
             let mut elems = Vec::new();
             let mut cursor: &Term = term;
             loop {
-                match &cursor.0 {
-                    Repr::Cons(c) => {
-                        elems.push(dream_to_etf_group(&c.0)?);
-                        cursor = &c.1;
+                match cursor.view() {
+                    ReprView::Cons(c_h, c_t) => {
+                        elems.push(dream_to_etf_group(c_h)?);
+                        cursor = c_t;
                     }
-                    Repr::Nil => {
+                    ReprView::Nil => {
                         return Ok(EtfTerm::List {
                             elements: elems,
                             tail: Box::new(EtfTerm::Nil),
@@ -152,7 +152,7 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
             }
         }
 
-        Repr::Pid(p) => Ok(EtfTerm::Pid(p.inner().clone())),
+        ReprView::Pid(p) => Ok(EtfTerm::Pid(p.inner().clone())),
 
         // OTP defines `-type group() :: term()` (`pg.erl` line 168): any term
         // is a valid group name. The shapes below have no `is_atom`/`is_*`
@@ -160,38 +160,38 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // them rather than rejecting with badarg.
 
         // NEW_FLOAT_EXT (tag 70). `EtfFloat::try_from` rejects NaN/Infinity,
-        // which OTP's term graph never produces; a non-finite Repr::Float is a
+        // which OTP's term graph never produces; a non-finite ReprView::Float is a
         // DREAM-internal anomaly with no faithful ETF encoding, so it stays an
         // error. OTP source: `external.c` enc_term NEW_FLOAT_EXT arm.
-        Repr::Float(f) => erly_etf::EtfFloat::try_from(*f)
+        ReprView::Float(f) => erly_etf::EtfFloat::try_from(f)
             .map(EtfTerm::Float)
             .map_err(|_| PgBifError::UnsupportedGroupShape("non-finite Float")),
 
         // SMALL_BIG_EXT (tag 110) / LARGE_BIG_EXT (tag 111): sign byte plus
         // little-endian base-256 magnitude. erly-etf selects the tag by digit
         // count at encode time. OTP source: `external.c` enc_big.
-        Repr::BigInt(n) => Ok(num_bigint_to_etf(n)),
+        ReprView::BigInt(n) => Ok(num_bigint_to_etf(n)),
 
         // NEWER_REFERENCE_EXT (tag 90). The canonical `erly_symbols::Ref` is
         // carried verbatim (ADR 0004).
-        Repr::Ref(r) => Ok(EtfTerm::Reference(r.inner().clone())),
+        ReprView::Ref(r) => Ok(EtfTerm::Reference(r.inner().clone())),
 
         // V4_PORT_EXT (tag 120). The canonical `erly_symbols::Port` carried
         // verbatim (ADR 0004).
-        Repr::Port(p) => Ok(EtfTerm::Port(p.inner().clone())),
+        ReprView::Port(p) => Ok(EtfTerm::Port(p.inner().clone())),
 
         // MAP_EXT (tag 116). Keys and values converted recursively. DREAM
         // stores map pairs in term-sorted key order; OTP's map iteration order
         // is implementation-defined, so the emitted pair order is a documented
         // BEAM-safe choice. OTP source: `external.c` enc_term MAP_EXT arm.
-        Repr::Map(sm) => {
+        ReprView::Map(sm) => {
             let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = sm
                 .iter()
                 .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))
                 .collect();
             Ok(EtfTerm::Map(converted?))
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map: encode in sorted-key order for deterministic ETF output.
             let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -210,18 +210,18 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // silent BEAM-compat violation. A fun group name is exotic in practice
         // (Phoenix.PubSub uses atoms/binaries), so this stays an error rather
         // than a fabricated encoding.
-        Repr::Fun(_) => Err(PgBifError::UnsupportedGroupShape("Fun")),
+        ReprView::Fun(_) => Err(PgBifError::UnsupportedGroupShape("Fun")),
 
         // Resources are DREAM-internal (NIF-style opaque handles) with no OTP
         // ETF representation -- OTP's `erts_encode_ext` fails on them too.
-        Repr::Resource(_) => Err(PgBifError::UnsupportedGroupShape("Resource")),
+        ReprView::Resource(_) => Err(PgBifError::UnsupportedGroupShape("Resource")),
 
         // NonValue is an internal sentinel and must never be serialised.
-        Repr::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
+        ReprView::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
 
         // A binary match context is a transient internal interpreter value and
         // must never be serialised.
-        Repr::MatchContext(_) => Err(PgBifError::UnsupportedGroupShape("MatchContext")),
+        ReprView::MatchContext(_) => Err(PgBifError::UnsupportedGroupShape("MatchContext")),
 
         // A sub-byte bitstring group name is encodable as BIT_BINARY_EXT
         // (tag 77); wiring that path is bit-binary chunk 5 (the ETF consumer-
@@ -229,7 +229,7 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // BitBinary can exist as of chunk 1, so this is unreachable; it returns
         // the same shaped error as the other not-yet-encoded shapes until
         // chunk 5 lands.
-        Repr::BitBinary(_) => Err(PgBifError::UnsupportedGroupShape("BitBinary")),
+        ReprView::BitBinary(_) => Err(PgBifError::UnsupportedGroupShape("BitBinary")),
     }
 }
 
@@ -261,7 +261,7 @@ fn num_bigint_to_etf(n: &num_bigint::BigInt) -> EtfTerm {
 /// Convert a `Vec<erly_symbols::Pid>` (as returned by `PgClient::get_members`
 /// and `get_local_members`) into a proper DREAM `Term` list.
 ///
-/// Returns `Term(Repr::Nil)` for an empty slice.
+/// Returns `Term::nil()` for an empty slice.
 ///
 /// OTP reference: `pg:get_members/2` returns `[pid()]`
 /// (`lib/kernel/src/pg.erl` lines 357-375).
@@ -310,15 +310,15 @@ pub fn etf_groups_to_dream_list(
 /// the canonical `dreamvm-etf` converter); they raise `UnsupportedGroupShape`.
 fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgBifError> {
     match etf {
-        EtfTerm::Nil => Ok(Term(Repr::Nil)),
+        EtfTerm::Nil => Ok(Term::nil()),
 
-        EtfTerm::SmallInteger(n) => Ok(Term(Repr::Int(*n as i64))),
+        EtfTerm::SmallInteger(n) => Ok(Term::int(*n as i64)),
 
-        EtfTerm::Integer(n) => Ok(Term(Repr::Int(*n as i64))),
+        EtfTerm::Integer(n) => Ok(Term::int(*n as i64)),
 
         EtfTerm::Atom(a) => {
             let idx = intern_atom(a, atom_table)?;
-            Ok(Term(Repr::Atom(idx)))
+            Ok(Term::atom_indexed(idx))
         }
 
         EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
@@ -346,7 +346,7 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
             Ok(result)
         }
 
-        EtfTerm::Float(f) => Ok(Term(Repr::Float(f.value()))),
+        EtfTerm::Float(f) => Ok(Term::float(f.value())),
 
         EtfTerm::BigInt(b) => {
             use num_bigint::{BigInt, Sign};
@@ -410,8 +410,8 @@ pub fn intern_atom(atom: &ErlAtom, atom_table: &AtomTable) -> Result<AtomIndex, 
 /// OTP reference: pg scope is always an atom per `pg.erl` function specs
 /// (`lib/kernel/src/pg.erl` line 412: `Scope :: atom()`).
 pub fn extract_scope_atom(scope: &Term) -> Result<ErlAtom, PgBifError> {
-    match &scope.0 {
-        Repr::Atom(idx) => Ok(idx.atom().clone()),
+    match scope.view() {
+        ReprView::Atom(idx) => Ok(idx.atom().clone()),
         _ => Err(PgBifError::ScopeNotAtom),
     }
 }
@@ -426,8 +426,8 @@ pub fn extract_scope_atom(scope: &Term) -> Result<ErlAtom, PgBifError> {
 /// dispatch arm returns `[]` rather than raising. `which_groups/1` does NOT
 /// use this helper -- it has a clause guard and raises `function_clause`.
 pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
-    match &scope.0 {
-        Repr::Atom(idx) => Some(idx.atom().clone()),
+    match scope.view() {
+        ReprView::Atom(idx) => Some(idx.atom().clone()),
         _ => None,
     }
 }
@@ -443,8 +443,8 @@ pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
 /// outside the `join`/`leave` argument path (which has its own `{nolocal, _}` /
 /// `function_clause` shaping via [`extract_pids`]).
 pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
-    match &term.0 {
-        Repr::Pid(p) => Ok(p.inner().clone()),
+    match term.view() {
+        ReprView::Pid(p) => Ok(p.inner().clone()),
         _ => Err(PgBifError::NotAPid),
     }
 }
@@ -477,8 +477,8 @@ pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgB
     // True iff `pid` is local to this node.
     let is_local = |pid: &ErlPid| pid.node().as_str() == self_node.as_str();
 
-    match &term.0 {
-        Repr::Pid(p) => {
+    match term.view() {
+        ReprView::Pid(p) => {
             let pid = p.inner();
             if is_local(pid) {
                 Ok(vec![pid.clone()])
@@ -488,22 +488,22 @@ pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgB
                 Err(PgBifError::NotLocal(term.clone()))
             }
         }
-        Repr::Nil => Ok(vec![]),
-        Repr::Cons(_) => {
+        ReprView::Nil => Ok(vec![]),
+        ReprView::Cons(_, _) => {
             let mut out = Vec::new();
             let mut cursor: &Term = term;
             loop {
-                match &cursor.0 {
-                    Repr::Cons(c) => {
-                        match &c.0.0 {
+                match cursor.view() {
+                    ReprView::Cons(c_h, c_t) => {
+                        match c_h.view() {
                             // First bad-in-order wins: a non-pid OR a non-local
                             // pid is `{nolocal, Element}`.
-                            Repr::Pid(p) if is_local(p.inner()) => out.push(p.inner().clone()),
-                            _ => return Err(PgBifError::NotLocal(c.0.clone())),
+                            ReprView::Pid(p) if is_local(p.inner()) => out.push(p.inner().clone()),
+                            _ => return Err(PgBifError::NotLocal(c_h.clone())),
                         }
-                        cursor = &c.1;
+                        cursor = c_t;
                     }
-                    Repr::Nil => return Ok(out),
+                    ReprView::Nil => return Ok(out),
                     // Improper list tail: OTP's lists:foreach crashes with
                     // function_clause on the non-list tail.
                     _ => return Err(PgBifError::PidOrPidsGuardMiss),
@@ -523,8 +523,8 @@ pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgB
 /// `pg:demonitor(Scope, Ref)` requires a monitor ref previously returned by
 /// `monitor_scope/1` or `monitor/2` (`pg.erl::demonitor/2`).
 pub fn extract_ref(term: &Term) -> Result<ErlRef, PgBifError> {
-    match &term.0 {
-        Repr::Ref(r) => Ok(r.inner().clone()),
+    match term.view() {
+        ReprView::Ref(r) => Ok(r.inner().clone()),
         _ => Err(PgBifError::NotARef),
     }
 }

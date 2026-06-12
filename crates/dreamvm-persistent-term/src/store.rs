@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Term heap-word estimator
@@ -43,30 +43,34 @@ fn term_heap_words(term: &Term) -> usize {
     let mut words: usize = 0;
 
     while let Some(t) = stack.pop() {
-        match &t.0 {
+        match t.view() {
             // Immediates: no heap allocation in OTP.
-            Repr::Int(_) | Repr::Atom(_) | Repr::Nil | Repr::Pid(_) | Repr::Port(_) => {}
+            ReprView::Int(_)
+            | ReprView::Atom(_)
+            | ReprView::Nil
+            | ReprView::Pid(_)
+            | ReprView::Port(_) => {}
 
             // Float: FLOAT_SIZE_OBJECT = 3 words (header + 2 words for f64).
             // OTP: `erts/emulator/beam/erl_term.h` FLOAT_SIZE_OBJECT.
-            Repr::Float(_) => words += 3,
+            ReprView::Float(_) => words += 3,
 
             // Bignum: 2-word header + limb words.
             // OTP: `big_thing_size(p)` = `1 + BIG_ARITY(p)` where each limb is
             // one machine word; plus 1 header word => ~2 + digits.
             // `num_bigint::BigInt` stores digits in u64 limbs.
-            Repr::BigInt(n) => {
+            ReprView::BigInt(n) => {
                 let limbs = (n.bits() as usize).div_ceil(64).max(1);
                 words += 2 + limbs;
             }
 
             // Reference: ERTS_REF_THING_SIZE = 5 words.
             // OTP: `erts/emulator/beam/erl_term.h` ERTS_REF_THING_SIZE.
-            Repr::Ref(_) => words += 5,
+            ReprView::Ref(_) => words += 5,
 
             // Fun closure: ~10 words for the fun entry/header fields + env.
             // OTP: sizeof(ErlFunThing) / sizeof(Eterm) ~= 10 + num_free.
-            Repr::Fun(f) => {
+            ReprView::Fun(f) => {
                 words += 10 + f.env.len();
                 for e in &f.env {
                     stack.push(e);
@@ -75,7 +79,7 @@ fn term_heap_words(term: &Term) -> usize {
 
             // Tuple of N: 1 header word + N element words.
             // OTP: `ERTS_TUPLE_SIZE(N) = N + 1`.
-            Repr::Tuple(elems) => {
+            ReprView::Tuple(elems) => {
                 words += 1 + elems.len();
                 for e in elems.iter() {
                     stack.push(e);
@@ -84,17 +88,17 @@ fn term_heap_words(term: &Term) -> usize {
 
             // Cons cell: 2 words (head + tail), then recurse.
             // OTP: each cons cell = 2 machine words.
-            Repr::Cons(cell) => {
+            ReprView::Cons(cell_h, cell_t) => {
                 words += 2;
-                stack.push(&cell.0);
-                stack.push(&cell.1);
+                stack.push(cell_h);
+                stack.push(cell_t);
             }
 
             // Map (small, sorted-vec): header (1) + size (1) + keys-vec (N+1) +
             // values-vec (N+1) = 4 + 2*N, matching OTP's flatmap layout.
             // OTP: `flatmap_t` = arity_val + keys_ptr + N values; keys is a
             // tuple of N, adding N+1 words: total = 3 + (N+1) + N = 4 + 2*N.
-            Repr::Map(sm) => {
+            ReprView::Map(sm) => {
                 let n = sm.len();
                 words += 4 + 2 * n;
                 for (k, v) in sm.iter() {
@@ -107,7 +111,7 @@ fn term_heap_words(term: &Term) -> usize {
             // OTP's hashmap nodes are ~5-9 words each; use 7 as an average.
             // For a count-N HAMT, the node count is O(N), so ~7*N words plus
             // the root overhead.
-            Repr::HamtMap(m) => {
+            ReprView::HamtMap(m) => {
                 let n = m.len();
                 words += 4 + 7 * n;
                 for (k, v) in m.iter() {
@@ -118,7 +122,7 @@ fn term_heap_words(term: &Term) -> usize {
 
             // Binary: 3-word header + ceil(byte_len / word_size) data words.
             // OTP heap binary: `PROC_BIN_SIZE` = 3 words header + data.
-            Repr::Binary(bytes) => {
+            ReprView::Binary(bytes) => {
                 let word_bytes = std::mem::size_of::<usize>();
                 words += 3 + bytes.len().div_ceil(word_bytes);
             }
@@ -128,17 +132,17 @@ fn term_heap_words(term: &Term) -> usize {
             // sub-byte BitBinary can exist as of bit-binary chunk 1 (canonical-
             // repr invariant), so this is currently unreachable; the estimate
             // is forward-correct for when chunks 2-3 land.
-            Repr::BitBinary(bb) => {
+            ReprView::BitBinary(bb) => {
                 let word_bytes = std::mem::size_of::<usize>();
                 let byte_len = bb.bit_len().div_ceil(8) as usize;
                 words += 3 + byte_len.div_ceil(word_bytes);
             }
 
             // Resource: opaque handle; no heap decomposition.
-            Repr::Resource(_) => {}
+            ReprView::Resource(_) => {}
 
             // Internal sentinels: never stored in the persistent-term table.
-            Repr::NonValue | Repr::MatchContext(_) => {}
+            ReprView::NonValue | ReprView::MatchContext(_) => {}
         }
     }
 

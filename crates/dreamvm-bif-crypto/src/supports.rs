@@ -55,7 +55,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::hash::atom_badarg;
@@ -310,8 +310,8 @@ pub fn bif_supports_0() -> Result<Term, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:889`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 1, cost = 1)]
 pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
-    let atoms = match &category.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let atoms = match category.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "hashs" => hash_atoms(),
             "ciphers" => cipher_atoms(),
             "kems" => kem_atoms(),
@@ -331,17 +331,17 @@ mod tests {
     use super::*;
 
     fn term_is_atom(t: &Term, name: &str) -> bool {
-        matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == name)
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
     }
 
     /// Walk a proper-list Term, collecting each Cons head into `out`.
     fn collect_list(t: &Term, out: &mut Vec<Term>) {
         let mut cursor = t;
         loop {
-            match &cursor.0 {
-                Repr::Nil => return,
-                Repr::Cons(cell) => {
-                    let (head, tail) = cell.as_ref();
+            match cursor.view() {
+                ReprView::Nil => return,
+                ReprView::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
                     out.push(head.clone());
                     cursor = tail;
                 }
@@ -357,12 +357,12 @@ mod tests {
         collect_list(&out, &mut entries);
         assert_eq!(entries.len(), 7, "seven category entries");
         for entry in &entries {
-            let Repr::Tuple(pair) = &entry.0 else {
+            let ReprView::Tuple(pair) = entry.view() else {
                 panic!("each entry is a {{Key, Value}} 2-tuple");
             };
             assert_eq!(pair.len(), 2);
             // Each key is an atom.
-            assert!(matches!(&pair[0].0, Repr::Atom(_)));
+            assert!(matches!(pair[0].view(), ReprView::Atom(_)));
         }
     }
 

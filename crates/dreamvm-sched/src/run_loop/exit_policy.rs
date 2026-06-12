@@ -4,7 +4,7 @@
 //! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
 
 use dreamvm_process::{ExitReason, ProcessStatus};
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::Scheduler;
@@ -94,8 +94,8 @@ impl Scheduler {
         exited_pid: &ErlPid,
         reason_term: &Term,
     ) -> Option<Term> {
-        let reason_atom = match &reason_term.0 {
-            dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        let reason_atom = match reason_term.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
         // Lock controllers (outermost lock), call master_exited, then drop the
@@ -122,16 +122,13 @@ impl Scheduler {
         self.deliver_node_teardown();
         // OTP {application_terminated, AppName, Reason} -- the term the
         // controller `{stop, ...}`s on (application_controller.erl:1251).
-        let atom = |s: &str| {
-            Term(dreamvm_term::Repr::Atom(
-                self.env.atom_table.intern(s).expect("atom table cap"),
-            ))
-        };
-        Some(Term(dreamvm_term::Repr::Tuple(Box::new(vec![
+        let atom =
+            |s: &str| Term::atom_indexed(self.env.atom_table.intern(s).expect("atom table cap"));
+        Some(Term::tuple(vec![
             atom("application_terminated"),
             atom(&app_name),
             reason_term.clone(),
-        ]))))
+        ]))
     }
 
     /// Deliver `exit(Master, shutdown)` to every remaining running application
@@ -157,12 +154,12 @@ impl Scheduler {
             return;
         }
         let from = dreamvm_term::Pid::new(controller);
-        let shutdown = Term(dreamvm_term::Repr::Atom(
+        let shutdown = Term::atom_indexed(
             self.env
                 .atom_table
                 .intern("shutdown")
                 .expect("atom table cap"),
-        ));
+        );
         for (_app, master) in masters {
             // Exit-to trace: node teardown delivers `shutdown` to each
             // remaining application master. Match on the master's registered

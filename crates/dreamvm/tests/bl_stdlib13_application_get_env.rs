@@ -55,7 +55,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -303,8 +303,8 @@ fn application_get_env_via_real_ac() {
     let result = drive_entry(&mut sched, &entry, 500_000);
 
     // Assertion: the probe must return the atom `pass`.
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "pass" => {
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
             // All four contract variants passed.
         }
         other => panic!(

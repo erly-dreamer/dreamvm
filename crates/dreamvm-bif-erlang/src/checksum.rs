@@ -40,7 +40,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -67,12 +67,12 @@ fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Binary(v) => {
+    match term.view() {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
         _ => Err(badarg()),
     }
 }
@@ -80,14 +80,14 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 append_iolist_elem(head, out)?;
                 cursor = tail;
             }
-            Repr::Binary(v) => {
+            ReprView::Binary(v) => {
                 out.extend_from_slice(v);
                 return Ok(());
             }
@@ -97,16 +97,16 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 }
 
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &elem.0 {
-        Repr::Int(n) if (0..=255).contains(n) => {
-            out.push(*n as u8);
+    match elem.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => {
+            out.push(n as u8);
             Ok(())
         }
-        Repr::Binary(v) => {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
         _ => Err(badarg()),
     }
 }
@@ -446,8 +446,8 @@ pub fn bif_md5_init_0() -> Result<Term, Exception> {
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_update", arity = 2, cost = 10)]
 pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
-    let ctx_bytes = match &context.0 {
-        Repr::Binary(b) => b.clone(),
+    let ctx_bytes = match context.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(badarg()),
     };
     let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
@@ -468,8 +468,8 @@ pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
 pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
-    let ctx_bytes = match &context.0 {
-        Repr::Binary(b) => b.clone(),
+    let ctx_bytes = match context.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(badarg()),
     };
     let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
@@ -642,16 +642,16 @@ fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
 // ---------------------------------------------------------------------------
 
 fn term_to_u32(t: &Term) -> Result<u32, Exception> {
-    match &t.0 {
-        Repr::Int(n) if *n >= 0 && *n <= u32::MAX as i64 => Ok(*n as u32),
+    match t.view() {
+        ReprView::Int(n) if n >= 0 && n <= u32::MAX as i64 => Ok(n as u32),
         _ => Err(badarg()),
     }
 }
 
 fn term_to_u64(t: &Term) -> Result<u64, Exception> {
-    match &t.0 {
-        Repr::Int(n) if *n >= 0 => Ok(*n as u64),
-        Repr::BigInt(b) => {
+    match t.view() {
+        ReprView::Int(n) if n >= 0 => Ok(n as u64),
+        ReprView::BigInt(b) => {
             use num_traits::ToPrimitive;
             b.to_u64().ok_or_else(badarg)
         }
@@ -666,6 +666,7 @@ fn term_to_u64(t: &Term) -> Result<u64, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprOwned;
     use dreamvm_term::Term;
 
     #[test]
@@ -673,7 +674,7 @@ mod tests {
         // RFC 1321 test vector: MD5("abc") = 900150983cd24fb0d6963f7d28e17f72
         let data = Term::binary(b"abc".to_vec());
         let result = bif_md5_1_inner(data).expect("md5(abc)");
-        let Repr::Binary(bytes) = result.into_repr() else {
+        let ReprOwned::Binary(bytes) = result.into_repr_owned() else {
             panic!("expected binary");
         };
         assert_eq!(
@@ -694,10 +695,10 @@ mod tests {
         let ctx = bif_md5_update_2_inner(ctx, Term::binary(data.to_vec())).unwrap();
         let final_digest = bif_md5_final_1_inner(ctx).unwrap();
 
-        let Repr::Binary(os) = oneshot.into_repr() else {
+        let ReprOwned::Binary(os) = oneshot.into_repr_owned() else {
             panic!("expected binary")
         };
-        let Repr::Binary(fd) = final_digest.into_repr() else {
+        let ReprOwned::Binary(fd) = final_digest.into_repr_owned() else {
             panic!("expected binary")
         };
         assert_eq!(os, fd);
@@ -708,8 +709,8 @@ mod tests {
         // OTP: erlang:crc32(<<"abc">>) = 891568578
         let data = Term::binary(b"abc".to_vec());
         let result = bif_crc32_1_inner(data).unwrap();
-        match result.into_repr() {
-            Repr::Int(n) => assert_eq!(n, 891568578),
+        match result.into_repr_owned() {
+            ReprOwned::Int(n) => assert_eq!(n, 891568578),
             other => panic!("expected Int, got {other:?}"),
         }
     }
@@ -719,8 +720,8 @@ mod tests {
         // OTP: erlang:adler32(<<"abc">>) = 38600999
         let data = Term::binary(b"abc".to_vec());
         let result = bif_adler32_1_inner(data).unwrap();
-        match result.into_repr() {
-            Repr::Int(n) => assert_eq!(n, 38600999),
+        match result.into_repr_owned() {
+            ReprOwned::Int(n) => assert_eq!(n, 38600999),
             other => panic!("expected Int, got {other:?}"),
         }
     }
@@ -735,10 +736,10 @@ mod tests {
         let ctx = bif_md5_update_2_inner(ctx, Term::binary(b"world".to_vec())).unwrap();
         let final_digest = bif_md5_final_1_inner(ctx).unwrap();
 
-        let Repr::Binary(os) = oneshot.into_repr() else {
+        let ReprOwned::Binary(os) = oneshot.into_repr_owned() else {
             panic!("expected binary")
         };
-        let Repr::Binary(fd) = final_digest.into_repr() else {
+        let ReprOwned::Binary(fd) = final_digest.into_repr_owned() else {
             panic!("expected binary")
         };
         assert_eq!(os, fd);

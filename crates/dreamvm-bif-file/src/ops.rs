@@ -44,7 +44,7 @@
 use std::env;
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_file::FileTimeFormat;
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
@@ -251,18 +251,18 @@ pub(crate) enum TimeOpt {
 pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
     let mut cur = opts;
     loop {
-        match &cur.0 {
+        match cur.view() {
             // proplist_get_value(_, [], Default) -> Default.
-            Repr::Nil => return Ok(TimeOpt::Known(FileTimeFormat::Local)),
-            Repr::Cons(pair) => {
+            ReprView::Nil => return Ok(TimeOpt::Known(FileTimeFormat::Local)),
+            ReprView::Cons(pair_h, pair_t) => {
                 // Match `{time, Value}` (the `[{Key, Value} | _]` clause).
-                if let Repr::Tuple(elems) = &pair.0.0
+                if let ReprView::Tuple(elems) = pair_h.view()
                     && elems.len() == 2
-                    && let Repr::Atom(key) = &elems[0].0
+                    && let ReprView::Atom(key) = elems[0].view()
                     && key.atom().as_str() == "time"
                 {
-                    return Ok(match &elems[1].0 {
-                        Repr::Atom(val) => match val.atom().as_str() {
+                    return Ok(match elems[1].view() {
+                        ReprView::Atom(val) => match val.atom().as_str() {
                             "posix" => TimeOpt::Known(FileTimeFormat::Posix),
                             "universal" => TimeOpt::Known(FileTimeFormat::Universal),
                             "local" => TimeOpt::Known(FileTimeFormat::Local),
@@ -274,7 +274,7 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
                     });
                 }
                 // Any other head: recurse on the tail (`[_Other | Rest]`).
-                cur = &pair.1;
+                cur = pair_t;
             }
             // Non-list `Opts`, or an improper tail: no clause matches.
             _ => return Err(Exception::function_clause_no_interner()),
@@ -445,17 +445,17 @@ fn parse_write_modes(modes: &Term) -> Result<(bool, bool), Exception> {
     let mut exclusive = false;
     let mut cur = modes;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                if let Repr::Atom(a) = &cell.0.0 {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Atom(a) = cell_h.view() {
                     match a.atom().as_str() {
                         "append" => append = true,
                         "exclusive" => exclusive = true,
                         _ => {}
                     }
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }

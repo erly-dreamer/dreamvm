@@ -31,7 +31,7 @@ use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
 use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
@@ -64,13 +64,13 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
     let mut out = Vec::new();
     let mut cursor = term;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return out,
-            Repr::Cons(c) => {
-                if let Repr::Pid(p) = &c.0.0 {
+        match cursor.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(c_h, c_t) => {
+                if let ReprView::Pid(p) = c_h.view() {
                     out.push(p.inner().clone());
                 }
-                cursor = &c.1;
+                cursor = c_t;
             }
             other => panic!("expected proper list, got {other:?}"),
         }
@@ -231,7 +231,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
                 &test_caller,
             )
             .expect("get_members ok");
-        if !matches!(members.0, Repr::Nil) {
+        if !matches!(members.view(), ReprView::Nil) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -323,9 +323,9 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
         // Send a pg `discover` term to the scope name on the peer.
         let from = DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1));
         let discover = Term::tuple(vec![
-            Term(Repr::Atom(AtomIndex::pack(erl_atom("discover"), 0, 0))),
+            Term::atom_indexed(AtomIndex::pack(erl_atom("discover"), 0, 0)),
             Term::pid(from.clone()),
-            Term(Repr::Int(1)),
+            Term::int(1),
         ]);
         node.send_pg_protocol(peer_node, SCOPE, &discover, &from)
             .await

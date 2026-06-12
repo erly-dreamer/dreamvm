@@ -5,7 +5,7 @@
 //! and builds the flat instruction vector plus the `Label -> offset` table.
 
 use dreamvm_loader::ModuleRepr;
-use dreamvm_term::{AtomIndex, BifRef, BifResolver, Repr, Term};
+use dreamvm_term::{AtomIndex, BifRef, BifResolver, Term};
 use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
@@ -3036,7 +3036,7 @@ fn lower_operand_val(
         }
         DisasmOperand::Atom(Some(atom)) => {
             let atom_idx = atom_table.lower_atom(atom);
-            Ok(Operand::Literal(Term(Repr::Atom(atom_idx))))
+            Ok(Operand::Literal(Term::atom_indexed(atom_idx)))
         }
         DisasmOperand::Atom(None) => {
             // Nil atom -- maps to Term::Nil (the empty list, per BEAM convention).
@@ -3486,7 +3486,7 @@ fn lower_to_term(
         }
         DisasmOperand::Atom(Some(atom)) => {
             let atom_idx = atom_table.lower_atom(atom);
-            Ok(Term(Repr::Atom(atom_idx)))
+            Ok(Term::atom_indexed(atom_idx))
         }
         DisasmOperand::Atom(None) => Ok(term_nil()),
         DisasmOperand::Literal(t) => {
@@ -3589,7 +3589,7 @@ fn convert_etf_to_term(
         E::Float(v) => Ok(Term::from(v.value())),
         E::Atom(a) => {
             let atom_idx = atom_table.lower_atom(a);
-            Ok(Term(Repr::Atom(atom_idx)))
+            Ok(Term::atom_indexed(atom_idx))
         }
         E::Nil => Ok(term_nil()),
         E::Binary(bytes) => Ok(Term::binary(bytes.clone())),

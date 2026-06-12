@@ -49,7 +49,7 @@ use std::sync::OnceLock;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_mailbox::Mailbox;
-use dreamvm_term::{AtomIndex, Pid, Ref, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 use erly_symbols::Ref as ErlRef;
 
 use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken};
@@ -182,7 +182,7 @@ impl MonitorRef {
 fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
     let exit_atom_idx = atom_table.intern("EXIT").expect("atom table cap exceeded");
     Term::tuple(vec![
-        Term(Repr::Atom(exit_atom_idx)),
+        Term::atom_indexed(exit_atom_idx),
         Term::pid(from_pid.clone()),
         reason,
     ])
@@ -641,16 +641,16 @@ fn down_atom_index() -> &'static AtomIndex {
 /// 5-tuple whose second element is the target ref would be flushed --
 /// a latent bug once v0.3+ introduces other 5-tuple signal shapes.
 fn is_down_for_ref(term: &Term, target_ref: &Ref) -> bool {
-    if let Repr::Tuple(elems) = &term.0
+    if let ReprView::Tuple(elems) = term.view()
         && elems.len() == 5
     {
         // Check the first element is the atom 'DOWN'.
-        if let Repr::Atom(a) = &elems[0].0
+        if let ReprView::Atom(a) = elems[0].view()
             && a == down_atom_index()
         {
             // Check the ref matches.
-            if let Repr::Ref(r) = &elems[1].0
-                && r.as_ref() == target_ref
+            if let ReprView::Ref(r) = elems[1].view()
+                && r == target_ref
             {
                 return true;
             }
@@ -669,7 +669,7 @@ mod tests {
     use crate::pid_gen::PidGenerator;
     use crate::process::{Process, ProcessPriority, SpawnOpts};
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprOwned, ReprView, Term};
     use erly_symbols::Atom;
 
     fn atom_table() -> AtomTable {
@@ -1065,11 +1065,11 @@ mod tests {
         // The EXIT message must carry reason `kill`, not `killed`.
         let kill_idx = at.intern("kill").expect("intern kill");
         let msg = b.mailbox.drain().next().expect("one message");
-        let Repr::Tuple(elems) = msg.into_repr() else {
+        let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("EXIT message must be a tuple");
         };
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a == &kill_idx),
+            matches!(elems[2].view(), ReprView::Atom(a) if a == &kill_idx),
             "link-propagated kill must keep reason `kill` (not `killed`); got {:?}",
             elems[2]
         );
@@ -1321,11 +1321,11 @@ mod tests {
         // Inject a 5-tuple with the matching ref but a non-'DOWN' tag atom.
         let down_ref = dreamvm_term::Ref::new(r.clone());
         let not_down = Term::tuple(vec![
-            Term(Repr::Atom(at.intern("DEFINITELY_NOT_DOWN").unwrap())),
+            Term::atom_indexed(at.intern("DEFINITELY_NOT_DOWN").unwrap()),
             Term::reference(down_ref),
-            Term(Repr::Atom(at.intern("process").unwrap())),
+            Term::atom_indexed(at.intern("process").unwrap()),
             Term::pid(target.pid.clone()),
-            Term(Repr::Atom(at.intern("normal").unwrap())),
+            Term::atom_indexed(at.intern("normal").unwrap()),
         ]);
         observer.push_with_token(not_down, None);
         assert_eq!(observer.mailbox.len(), 1);
@@ -1351,11 +1351,11 @@ mod tests {
         // (simulating what exit_process would do).
         let down_ref = dreamvm_term::Ref::new(r.clone());
         let down = Term::tuple(vec![
-            Term(Repr::Atom(at.intern("DOWN").unwrap())),
+            Term::atom_indexed(at.intern("DOWN").unwrap()),
             Term::reference(down_ref),
-            Term(Repr::Atom(at.intern("process").unwrap())),
+            Term::atom_indexed(at.intern("process").unwrap()),
             Term::pid(target.pid.clone()),
-            Term(Repr::Atom(at.intern("normal").unwrap())),
+            Term::atom_indexed(at.intern("normal").unwrap()),
         ]);
         observer.push_with_token(down, None);
         assert_eq!(observer.mailbox.len(), 1);

@@ -132,7 +132,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -1029,8 +1029,8 @@ fn next_u64_val(s: &mut [u64; 4]) -> u64 {
 // integer()}`. The 3-tuple path matches OTP's exact per-algorithm seeding.
 
 fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
-    let words = match &seed.0 {
-        Repr::Tuple(parts) if parts.len() == 3 => {
+    let words = match seed.view() {
+        ReprView::Tuple(parts) if parts.len() == 3 => {
             let a1 = int_to_u64(&parts[0])?;
             let a2 = int_to_u64(&parts[1])?;
             let a3 = int_to_u64(&parts[2])?;
@@ -1040,22 +1040,22 @@ fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
                 Alg::Exsplus => exsplus_seed_triple(a1, a2, a3),
             }
         }
-        Repr::Int(i) => {
-            let x = *i as u64;
+        ReprView::Int(i) => {
+            let x = i as u64;
             match alg {
                 Alg::Exsss => exsss_seed_int(x),
                 Alg::Exrop => exrop_seed_int(x),
                 Alg::Exsplus => exsplus_seed_int(x),
             }
         }
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let mut acc: u64 = 0x9E3779B97F4A7C15;
             let mut cur = seed.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(boxed) => {
-                        let (head, tail) = *boxed;
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(boxed_h, boxed_t) => {
+                        let (head, tail) = (boxed_h, boxed_t);
                         let v = int_to_u64(&head)?;
                         acc ^= v.wrapping_mul(0xBF58476D1CE4E5B9);
                         acc = acc.rotate_left(17);
@@ -1076,8 +1076,8 @@ fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
 }
 
 fn int_to_u64(t: &Term) -> Result<u64, Exception> {
-    match &t.0 {
-        Repr::Int(i) => Ok(*i as u64),
+    match t.view() {
+        ReprView::Int(i) => Ok(i as u64),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -1093,13 +1093,10 @@ fn atom_named(s: &str) -> Term {
 fn state_tuple(alg: Alg, words: [u64; 2]) -> Term {
     let handler = Term::map_from_pairs(vec![
         (atom_named("type"), atom_named(alg.atom_name())),
-        (atom_named("bits"), Term(Repr::Int(58))),
-        (atom_named("max"), Term(Repr::Int((1i64 << 58) - 1))),
+        (atom_named("bits"), Term::int(58)),
+        (atom_named("max"), Term::int((1i64 << 58) - 1)),
     ]);
-    let alg_state = Term::tuple(vec![
-        Term(Repr::Int(words[0] as i64)),
-        Term(Repr::Int(words[1] as i64)),
-    ]);
+    let alg_state = Term::tuple(vec![Term::int(words[0] as i64), Term::int(words[1] as i64)]);
     Term::tuple(vec![handler, alg_state])
 }
 
@@ -1108,19 +1105,19 @@ fn packed_to_tuple(s: &[u64; 4]) -> Term {
 }
 
 fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
-    let Repr::Tuple(parts) = &t.0 else {
+    let ReprView::Tuple(parts) = t.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if parts.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
-    let alg = match &parts[0].0 {
-        Repr::Map(m) => {
+    let alg = match parts[0].view() {
+        ReprView::Map(m) => {
             let type_key = atom_named("type");
             m.iter()
                 .find(|(k, _)| k.cmp_equiv_eq(&type_key))
                 .and_then(|(_, v)| {
-                    if let Repr::Atom(a) = &v.0 {
+                    if let ReprView::Atom(a) = v.view() {
                         Alg::from_str(a.atom().as_str())
                     } else {
                         None
@@ -1128,14 +1125,14 @@ fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
                 })
                 .ok_or_else(Exception::badarg_no_interner)?
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // rand handler maps have at most ~4 keys, so hitting this arm
             // requires a hand-crafted >32-key state -- not reachable from OTP's
             // rand module. Guard it anyway for completeness.
             let type_key = atom_named("type");
             hamt.get(&type_key)
                 .and_then(|v| {
-                    if let Repr::Atom(a) = &v.0 {
+                    if let ReprView::Atom(a) = v.view() {
                         Alg::from_str(a.atom().as_str())
                     } else {
                         None
@@ -1143,13 +1140,13 @@ fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
                 })
                 .ok_or_else(Exception::badarg_no_interner)?
         }
-        Repr::Atom(a) => {
+        ReprView::Atom(a) => {
             // Atom form: the state exported by rand:export_seed/0 uses the alg atom directly.
             Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let Repr::Tuple(state_parts) = &parts[1].0 else {
+    let ReprView::Tuple(state_parts) = parts[1].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if state_parts.len() != 2 {
@@ -1179,8 +1176,8 @@ pub fn bif_rand_seed_1(
     arg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let state = match &arg.0 {
-        Repr::Atom(a) => {
+    let state = match arg.view() {
+        ReprView::Atom(a) => {
             let alg = Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?;
             let seed = default_seed_for(caller);
             let words = match alg {
@@ -1190,7 +1187,7 @@ pub fn bif_rand_seed_1(
             };
             pack(words, alg)
         }
-        Repr::Tuple(_) => decode_state_tuple(&arg)?,
+        ReprView::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
     write_state(caller, table, state);
@@ -1220,8 +1217,8 @@ pub fn bif_rand_seed_2(
     seed: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let alg = match &alg_term.0 {
-        Repr::Atom(a) => {
+    let alg = match alg_term.view() {
+        ReprView::Atom(a) => {
             Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
         }
         _ => return Err(Exception::badarg_no_interner()),
@@ -1253,7 +1250,7 @@ pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term
     write_state(caller, table, s);
     let new_state_tuple = packed_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
-    Ok(Term(Repr::Float(f)))
+    Ok(Term::float(f))
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,8 +1272,8 @@ pub fn bif_rand_uniform_1(
     n: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let n = match &n.0 {
-        Repr::Int(i) if *i >= 1 => *i as u64,
+    let n = match n.view() {
+        ReprView::Int(i) if i >= 1 => i as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = read_state(caller, table);
@@ -1284,7 +1281,7 @@ pub fn bif_rand_uniform_1(
     write_state(caller, table, s);
     let new_state_tuple = packed_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
-    Ok(Term(Repr::Int((v % n) as i64 + 1)))
+    Ok(Term::int((v % n) as i64 + 1))
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,10 +1310,7 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
         None => Ok(atom_named("undefined")),
         Some(s) => {
             let alg_atom = atom_named(alg_of_packed(&s).atom_name());
-            let alg_state = Term::tuple(vec![
-                Term(Repr::Int(s[0] as i64)),
-                Term(Repr::Int(s[1] as i64)),
-            ]);
+            let alg_state = Term::tuple(vec![Term::int(s[0] as i64), Term::int(s[1] as i64)]);
             Ok(Term::tuple(vec![alg_atom, alg_state]))
         }
     }
@@ -1331,8 +1325,8 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_s/1`.
 #[bif(module = "rand", name = "seed_s", arity = 1, cost = 5)]
 pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
-    let state = match &arg.0 {
-        Repr::Atom(a) => {
+    let state = match arg.view() {
+        ReprView::Atom(a) => {
             let alg = Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?;
             use std::time::{SystemTime, UNIX_EPOCH};
             let seed = SystemTime::now()
@@ -1346,7 +1340,7 @@ pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
             };
             pack(words, alg)
         }
-        Repr::Tuple(_) => decode_state_tuple(&arg)?,
+        ReprView::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
     Ok(packed_to_tuple(&state))
@@ -1357,8 +1351,8 @@ pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_s/2`.
 #[bif(module = "rand", name = "seed_s", arity = 2, cost = 5)]
 pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> {
-    let alg = match &alg_term.0 {
-        Repr::Atom(a) => {
+    let alg = match alg_term.view() {
+        ReprView::Atom(a) => {
             Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
         }
         _ => return Err(Exception::badarg_no_interner()),
@@ -1374,7 +1368,7 @@ pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> 
 pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
     let f = next_float(&mut s);
-    Ok(Term::tuple(vec![Term(Repr::Float(f)), packed_to_tuple(&s)]))
+    Ok(Term::tuple(vec![Term::float(f), packed_to_tuple(&s)]))
 }
 
 /// `rand:uniform_s/2` -- `{Int, NewState}` from `(N, State)`.
@@ -1382,14 +1376,14 @@ pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform_s/2`.
 #[bif(module = "rand", name = "uniform_s", arity = 2, cost = 5)]
 pub fn bif_rand_uniform_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
-    let n = match &n.0 {
-        Repr::Int(i) if *i >= 1 => *i as u64,
+    let n = match n.view() {
+        ReprView::Int(i) if i >= 1 => i as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = decode_state_tuple(&s_term)?;
     let v = next_u64_val(&mut s);
     Ok(Term::tuple(vec![
-        Term(Repr::Int((v % n) as i64 + 1)),
+        Term::int((v % n) as i64 + 1),
         packed_to_tuple(&s),
     ]))
 }
@@ -1501,7 +1495,7 @@ pub fn normal_s_impl(s: &mut [u64; 4]) -> f64 {
 pub fn bif_rand_normal_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
-    Ok(Term::tuple(vec![Term(Repr::Float(x)), packed_to_tuple(&s)]))
+    Ok(Term::tuple(vec![Term::float(x), packed_to_tuple(&s)]))
 }
 
 /// `rand:normal_s/3` -- N(mean, variance) state-passing.
@@ -1514,23 +1508,20 @@ pub fn bif_rand_normal_s_1(s_term: Term) -> Result<Term, Exception> {
 ///     {Mean + math:sqrt(Variance) * X, State}.`
 #[bif(module = "rand", name = "normal_s", arity = 3, cost = 10)]
 pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<Term, Exception> {
-    let mean_f = match &mean.0 {
-        Repr::Float(f) => *f,
-        Repr::Int(i) => *i as f64,
+    let mean_f = match mean.view() {
+        ReprView::Float(f) => f,
+        ReprView::Int(i) => i as f64,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let var_f = match &variance.0 {
-        Repr::Float(f) if *f >= 0.0 => *f,
-        Repr::Int(i) if *i >= 0 => *i as f64,
+    let var_f = match variance.view() {
+        ReprView::Float(f) if f >= 0.0 => f,
+        ReprView::Int(i) if i >= 0 => i as f64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
     let result = mean_f + var_f.sqrt() * x;
-    Ok(Term::tuple(vec![
-        Term(Repr::Float(result)),
-        packed_to_tuple(&s),
-    ]))
+    Ok(Term::tuple(vec![Term::float(result), packed_to_tuple(&s)]))
 }
 
 /// `rand:normal/0` -- standard normal via pdict state.
@@ -1551,7 +1542,7 @@ pub fn bif_rand_normal_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
     write_state(caller, table, s);
     let new_state_tuple = packed_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
-    Ok(Term(Repr::Float(x)))
+    Ok(Term::float(x))
 }
 
 /// `rand:normal/2` -- N(mean, variance) via pdict state.
@@ -1571,14 +1562,14 @@ pub fn bif_rand_normal_2(
     variance: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let mean_f = match &mean.0 {
-        Repr::Float(f) => *f,
-        Repr::Int(i) => *i as f64,
+    let mean_f = match mean.view() {
+        ReprView::Float(f) => f,
+        ReprView::Int(i) => i as f64,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let var_f = match &variance.0 {
-        Repr::Float(f) if *f >= 0.0 => *f,
-        Repr::Int(i) if *i >= 0 => *i as f64,
+    let var_f = match variance.view() {
+        ReprView::Float(f) if f >= 0.0 => f,
+        ReprView::Int(i) if i >= 0 => i as f64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = read_state(caller, table);
@@ -1587,7 +1578,7 @@ pub fn bif_rand_normal_2(
     write_state(caller, table, s);
     let new_state_tuple = packed_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
-    Ok(Term(Repr::Float(result)))
+    Ok(Term::float(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -1629,11 +1620,7 @@ mod tests {
 
     #[test]
     fn otp_parity_exsss_seed_1_2_3_floats() {
-        let seed = Term::tuple(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-            Term(Repr::Int(3)),
-        ]);
+        let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
         let mut s =
             bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
 
@@ -1651,10 +1638,10 @@ mod tests {
         ];
         for (i, &exp) in expected.iter().enumerate() {
             let r = bif_rand_uniform_s_1_inner(s).expect("uniform_s/1 must succeed");
-            let Repr::Tuple(parts) = r.into_repr() else {
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
                 panic!("draw {} not a tuple", i);
             };
-            let Repr::Float(got) = parts[0].clone().into_repr() else {
+            let ReprOwned::Float(got) = parts[0].clone().into_repr_owned() else {
                 panic!("draw {} not a float", i);
             };
             s = parts[1].clone();
@@ -1673,11 +1660,7 @@ mod tests {
     ///    298474,  37519, 890324, 700913, 388939]
     #[test]
     fn otp_parity_exsss_seed_1_2_3_ints() {
-        let seed = Term::tuple(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-            Term(Repr::Int(3)),
-        ]);
+        let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
         let mut s =
             bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
 
@@ -1685,12 +1668,12 @@ mod tests {
             878027, 466641, 126475, 331639, 540331, 298474, 37519, 890324, 700913, 388939,
         ];
         for (i, &exp) in expected.iter().enumerate() {
-            let r = bif_rand_uniform_s_2_inner(Term(Repr::Int(1_000_000)), s)
+            let r = bif_rand_uniform_s_2_inner(Term::int(1_000_000), s)
                 .expect("uniform_s/2 must succeed");
-            let Repr::Tuple(parts) = r.into_repr() else {
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
                 panic!("draw {} not a tuple", i);
             };
-            let Repr::Int(got) = parts[0].clone().into_repr() else {
+            let ReprOwned::Int(got) = parts[0].clone().into_repr_owned() else {
                 panic!("draw {} not an int", i);
             };
             s = parts[1].clone();
@@ -1710,19 +1693,18 @@ mod tests {
     fn seed_2_returns_state_tuple_shape() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let result = bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(4711)),
-            &mut table,
-        )
-        .unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let result =
+            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(4711), &mut table)
+                .unwrap();
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("expected tuple, got {:?}", result.0);
         };
         assert_eq!(parts.len(), 2, "state() is a 2-tuple per OTP");
-        assert!(matches!(parts[0].0, Repr::Map(_)), "handler is a map");
-        let Repr::Tuple(alg_state) = &parts[1].0 else {
+        assert!(
+            matches!(parts[0].view(), ReprView::Map(_)),
+            "handler is a map"
+        );
+        let ReprView::Tuple(alg_state) = parts[1].view() else {
             panic!("alg_state should be a tuple");
         };
         assert_eq!(alg_state.len(), 2, "exsss state has two words");
@@ -1733,12 +1715,11 @@ mod tests {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let result =
-            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-                .unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("expected tuple");
         };
-        let Repr::Map(handler) = &parts[0].0 else {
+        let ReprView::Map(handler) = parts[0].view() else {
             panic!("handler should be a map");
         };
         let type_key = atom_named("type");
@@ -1747,38 +1728,29 @@ mod tests {
             .find(|(k, _)| k.cmp_equiv_eq(&type_key))
             .map(|(_, v)| v.clone())
             .expect("handler should carry a `type` field");
-        assert!(matches!(type_val.0, Repr::Atom(_)), "type is an atom");
+        assert!(
+            matches!(type_val.view(), ReprView::Atom(_)),
+            "type is an atom"
+        );
     }
 
     #[test]
     fn seed_2_makes_uniform_reproducible() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(12345)),
-            &mut table,
-        )
-        .unwrap();
-        let Repr::Int(first) =
-            bif_rand_uniform_1_inner(&caller, Term(Repr::Int(1_000_000)), &mut table)
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
+        let ReprView::Int(first) =
+            bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
                 .unwrap()
-                .0
+                .view()
         else {
             panic!("uniform/1 should return an int");
         };
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(12345)),
-            &mut table,
-        )
-        .unwrap();
-        let Repr::Int(second) =
-            bif_rand_uniform_1_inner(&caller, Term(Repr::Int(1_000_000)), &mut table)
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
+        let ReprView::Int(second) =
+            bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
                 .unwrap()
-                .0
+                .view()
         else {
             panic!();
         };
@@ -1789,15 +1761,9 @@ mod tests {
     fn uniform_0_returns_float_in_unit_interval() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(99)),
-            &mut table,
-        )
-        .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(99), &mut table).unwrap();
         let result = bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
-        let Repr::Float(f) = result.0 else {
+        let ReprView::Float(f) = result.view() else {
             panic!("uniform/0 must return a float, got {:?}", result.0);
         };
         assert!(
@@ -1811,20 +1777,19 @@ mod tests {
     fn uniform_0_varies_across_calls() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(7)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(7), &mut table).unwrap();
         let a = match bif_rand_uniform_0_inner(&caller, &mut table)
             .unwrap()
-            .into_repr()
+            .into_repr_owned()
         {
-            Repr::Float(f) => f,
+            ReprOwned::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
         };
         let b = match bif_rand_uniform_0_inner(&caller, &mut table)
             .unwrap()
-            .into_repr()
+            .into_repr_owned()
         {
-            Repr::Float(f) => f,
+            ReprOwned::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
         };
         assert_ne!(a, b);
@@ -1836,9 +1801,8 @@ mod tests {
         let caller = spawn_pid(&mut table);
         for n in [1i64, 2, 7, 100, 1_000_000] {
             for _ in 0..32 {
-                let result =
-                    bif_rand_uniform_1_inner(&caller, Term(Repr::Int(n)), &mut table).unwrap();
-                let Repr::Int(v) = result.0 else {
+                let result = bif_rand_uniform_1_inner(&caller, Term::int(n), &mut table).unwrap();
+                let ReprView::Int(v) = result.view() else {
                     panic!("uniform/1 must return an int");
                 };
                 assert!(
@@ -1853,9 +1817,9 @@ mod tests {
     fn uniform_1_rejects_non_positive() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let err = bif_rand_uniform_1_inner(&caller, Term(Repr::Int(0)), &mut table).unwrap_err();
+        let err = bif_rand_uniform_1_inner(&caller, Term::int(0), &mut table).unwrap_err();
         assert_eq!(format!("{:?}", err.class), "Error");
-        let err = bif_rand_uniform_1_inner(&caller, Term(Repr::Int(-3)), &mut table).unwrap_err();
+        let err = bif_rand_uniform_1_inner(&caller, Term::int(-3), &mut table).unwrap_err();
         assert_eq!(format!("{:?}", err.class), "Error");
     }
 
@@ -1863,14 +1827,10 @@ mod tests {
     fn seed_2_accepts_three_tuple_seed() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let three = Term::tuple(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(2)),
-            Term(Repr::Int(3)),
-        ]);
+        let three = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
         let result =
             bif_rand_seed_2_inner(&caller, atom_named("exsss"), three, &mut table).unwrap();
-        let Repr::Tuple(_) = &result.0 else {
+        let ReprView::Tuple(_) = result.view() else {
             panic!("seed/2 must return a tuple");
         };
     }
@@ -1879,28 +1839,35 @@ mod tests {
     fn seed_1_round_trip_reproduces_stream() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let s0 = bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(42)),
-            &mut table,
-        )
-        .unwrap();
-        let a1 = match bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let s0 =
+            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(42), &mut table).unwrap();
+        let a1 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .view()
+        {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let a2 = match bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let a2 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .view()
+        {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
         bif_rand_seed_1_inner(&caller, s0, &mut table).unwrap();
-        let b1 = match bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let b1 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .view()
+        {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let b2 = match bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let b2 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .view()
+        {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
         assert_eq!(a1, b1, "first draw should match after state restore");
@@ -1912,20 +1879,20 @@ mod tests {
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&p1, atom_named("exsss"), Term(Repr::Int(123)), &mut table).unwrap();
-        bif_rand_seed_2_inner(&p2, atom_named("exsss"), Term(Repr::Int(123)), &mut table).unwrap();
+        bif_rand_seed_2_inner(&p1, atom_named("exsss"), Term::int(123), &mut table).unwrap();
+        bif_rand_seed_2_inner(&p2, atom_named("exsss"), Term::int(123), &mut table).unwrap();
         let p1_draws: Vec<f64> = (0..4)
             .map(
-                |_| match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().0 {
-                    Repr::Float(f) => f,
+                |_| match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().view() {
+                    ReprView::Float(f) => f,
                     _ => panic!(),
                 },
             )
             .collect();
         let p2_draws: Vec<f64> = (0..4)
             .map(
-                |_| match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().0 {
-                    Repr::Float(f) => f,
+                |_| match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().view() {
+                    ReprView::Float(f) => f,
                     _ => panic!(),
                 },
             )
@@ -1941,26 +1908,26 @@ mod tests {
     fn seed_s_1_with_atom_returns_valid_state() {
         let state = bif_rand_seed_s_1_inner(atom_named("exsss")).unwrap();
         let result = bif_rand_uniform_s_1_inner(state).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("uniform_s/1 must return a 2-tuple");
         };
         assert_eq!(parts.len(), 2, "uniform_s returns {{Val, NewState}}");
         assert!(
-            matches!(parts[0].0, Repr::Float(_)),
+            matches!(parts[0].view(), ReprView::Float(_)),
             "first element is float"
         );
     }
 
     #[test]
     fn seed_s_2_with_seed_is_reproducible() {
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
-        let s1 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(99)).unwrap();
+        let s1 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(99)).unwrap();
         let result0 = bif_rand_uniform_s_1_inner(s0).unwrap();
         let result1 = bif_rand_uniform_s_1_inner(s1).unwrap();
-        let Repr::Tuple(p0) = &result0.0 else {
+        let ReprView::Tuple(p0) = result0.view() else {
             panic!()
         };
-        let Repr::Tuple(p1) = &result1.0 else {
+        let ReprView::Tuple(p1) = result1.view() else {
             panic!()
         };
         assert_eq!(p0[0], p1[0], "same seed must produce same first draw");
@@ -1968,40 +1935,43 @@ mod tests {
 
     #[test]
     fn uniform_s_1_returns_float_in_unit_interval() {
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(7))).unwrap();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(7)).unwrap();
         let result = bif_rand_uniform_s_1_inner(state).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!()
         };
-        let Repr::Float(f) = &parts[0].0 else {
+        let ReprView::Float(f) = parts[0].view() else {
             panic!("expected float, got {:?}", parts[0].0);
         };
-        assert!((0.0..1.0).contains(f), "uniform_s/1 must be in [0.0, 1.0)");
+        assert!((0.0..1.0).contains(&f), "uniform_s/1 must be in [0.0, 1.0)");
     }
 
     #[test]
     fn uniform_s_2_returns_int_in_range() {
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(42))).unwrap();
-        let result = bif_rand_uniform_s_2_inner(Term(Repr::Int(100)), state).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(42)).unwrap();
+        let result = bif_rand_uniform_s_2_inner(Term::int(100), state).unwrap();
+        let ReprView::Tuple(parts) = result.view() else {
             panic!()
         };
-        let Repr::Int(n) = &parts[0].0 else {
+        let ReprView::Int(n) = parts[0].view() else {
             panic!("expected int, got {:?}", parts[0].0);
         };
-        assert!((1..=100).contains(n), "uniform_s/2(100) must be in 1..=100");
+        assert!(
+            (1..=100).contains(&n),
+            "uniform_s/2(100) must be in 1..=100"
+        );
     }
 
     #[test]
     fn uniform_s_state_chain_produces_advancing_stream() {
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(1))).unwrap();
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(1)).unwrap();
         let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();
-        let Repr::Tuple(p0) = r0.into_repr() else {
+        let ReprOwned::Tuple(p0) = r0.into_repr_owned() else {
             panic!()
         };
         let (v0, s1) = (p0[0].clone(), p0[1].clone());
         let r1 = bif_rand_uniform_s_1_inner(s1).unwrap();
-        let Repr::Tuple(p1) = r1.into_repr() else {
+        let ReprOwned::Tuple(p1) = r1.into_repr_owned() else {
             panic!()
         };
         let v1 = p1[0].clone();
@@ -2013,12 +1983,12 @@ mod tests {
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
-        let p1_first = match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let p1_first = match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().view() {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let p2_first = match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().0 {
-            Repr::Float(f) => f,
+        let p2_first = match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().view() {
+            ReprView::Float(f) => f,
             _ => panic!(),
         };
         assert_ne!(p1_first, p2_first);
@@ -2034,7 +2004,7 @@ mod tests {
         let caller = spawn_pid(&mut table);
         let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "export_seed/0 must return undefined before any seed"
         );
     }
@@ -2043,24 +2013,18 @@ mod tests {
     fn export_seed_returns_algorithm_and_state_after_seed() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(4711)),
-            &mut table,
-        )
-        .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(4711), &mut table).unwrap();
         let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("export_seed/0 must return a 2-tuple after seed/2");
         };
         assert_eq!(parts.len(), 2);
         assert!(
-            matches!(parts[0].0, Repr::Atom(_)),
+            matches!(parts[0].view(), ReprView::Atom(_)),
             "first element is alg atom"
         );
         assert!(
-            matches!(parts[1].0, Repr::Tuple(_)),
+            matches!(parts[1].view(), ReprView::Tuple(_)),
             "second element is alg_state tuple"
         );
     }
@@ -2069,28 +2033,24 @@ mod tests {
     fn export_seed_round_trips_through_seed_s() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("exsss"),
-            Term(Repr::Int(12345)),
-            &mut table,
-        )
-        .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
         let exported = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
-        let Repr::Float(direct_draw) = bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0
+        let ReprView::Float(direct_draw) = bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .view()
         else {
             panic!();
         };
         let state = bif_rand_seed_s_1_inner(exported).unwrap();
         let via_state = bif_rand_uniform_s_1_inner(state).unwrap();
-        let Repr::Tuple(parts) = &via_state.0 else {
+        let ReprView::Tuple(parts) = via_state.view() else {
             panic!()
         };
-        let Repr::Float(via_draw) = &parts[0].0 else {
+        let ReprView::Float(via_draw) = parts[0].view() else {
             panic!()
         };
         assert_eq!(
-            direct_draw, *via_draw,
+            direct_draw, via_draw,
             "export -> seed_s -> uniform_s must reproduce the same draw"
         );
     }
@@ -2103,16 +2063,18 @@ mod tests {
     fn exrop_seed_produces_valid_state_and_stream() {
         let seed = Term::int(42);
         let s0 = bif_rand_seed_s_2_inner(atom_named("exrop"), seed).unwrap();
-        let Repr::Tuple(parts) = &s0.0 else {
+        let ReprView::Tuple(parts) = s0.view() else {
             panic!("exrop state must be a tuple");
         };
         assert_eq!(parts.len(), 2);
         let r = bif_rand_uniform_s_1_inner(s0).unwrap();
-        let Repr::Tuple(p) = &r.0 else { panic!() };
-        let Repr::Float(f) = &p[0].0 else {
+        let ReprView::Tuple(p) = r.view() else {
+            panic!()
+        };
+        let ReprView::Float(f) = p[0].view() else {
             panic!("exrop draw must be float");
         };
-        assert!((0.0..1.0).contains(f));
+        assert!((0.0..1.0).contains(&f));
     }
 
     // -----------------------------------------------------------------------
@@ -2123,23 +2085,27 @@ mod tests {
     fn exsplus_seed_produces_valid_state_and_stream() {
         let seed = Term::int(42);
         let s0 = bif_rand_seed_s_2_inner(atom_named("exsplus"), seed).unwrap();
-        let Repr::Tuple(parts) = &s0.0 else {
+        let ReprView::Tuple(parts) = s0.view() else {
             panic!("exsplus state must be a 2-tuple");
         };
         assert_eq!(parts.len(), 2);
         let r = bif_rand_uniform_s_1_inner(s0).unwrap();
-        let Repr::Tuple(p) = &r.0 else { panic!() };
-        let Repr::Float(f) = &p[0].0 else {
+        let ReprView::Tuple(p) = r.view() else {
+            panic!()
+        };
+        let ReprView::Float(f) = p[0].view() else {
             panic!("exsplus draw must be float");
         };
-        assert!((0.0..1.0).contains(f));
+        assert!((0.0..1.0).contains(&f));
     }
 
     #[test]
     fn exsplus_handler_type_atom() {
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsplus"), Term(Repr::Int(1))).unwrap();
-        let Repr::Tuple(parts) = &s0.0 else { panic!() };
-        let Repr::Map(handler) = &parts[0].0 else {
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsplus"), Term::int(1)).unwrap();
+        let ReprView::Tuple(parts) = s0.view() else {
+            panic!()
+        };
+        let ReprView::Map(handler) = parts[0].view() else {
             panic!("handler should be a map");
         };
         let type_key = atom_named("type");
@@ -2148,7 +2114,7 @@ mod tests {
             .find(|(k, _)| k.cmp_equiv_eq(&type_key))
             .map(|(_, v)| v.clone())
             .expect("handler must have type field");
-        let Repr::Atom(a) = &type_val.0 else {
+        let ReprView::Atom(a) = type_val.view() else {
             panic!("type must be an atom");
         };
         assert_eq!(a.atom().as_str(), "exsplus");
@@ -2157,9 +2123,11 @@ mod tests {
     #[test]
     fn exsp_alias_seeds_exsplus() {
         // `exsp` is an OTP alias for exsplus
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsp"), Term(Repr::Int(7))).unwrap();
-        let Repr::Tuple(parts) = &s0.0 else { panic!() };
-        let Repr::Map(handler) = &parts[0].0 else {
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsp"), Term::int(7)).unwrap();
+        let ReprView::Tuple(parts) = s0.view() else {
+            panic!()
+        };
+        let ReprView::Map(handler) = parts[0].view() else {
             panic!()
         };
         let type_key = atom_named("type");
@@ -2168,24 +2136,26 @@ mod tests {
             .find(|(k, _)| k.cmp_equiv_eq(&type_key))
             .map(|(_, v)| v.clone())
             .expect("handler must have type field");
-        let Repr::Atom(a) = &type_val.0 else { panic!() };
+        let ReprView::Atom(a) = type_val.view() else {
+            panic!()
+        };
         // exsp aliases to exsplus in DREAM; atom name is "exsplus"
         assert_eq!(a.atom().as_str(), "exsplus");
     }
 
     #[test]
     fn exsplus_triple_seed_reproducible() {
-        let seed = Term::tuple(vec![
-            Term(Repr::Int(10)),
-            Term(Repr::Int(20)),
-            Term(Repr::Int(30)),
-        ]);
+        let seed = Term::tuple(vec![Term::int(10), Term::int(20), Term::int(30)]);
         let s0 = bif_rand_seed_s_2_inner(atom_named("exsplus"), seed.clone()).unwrap();
         let s1 = bif_rand_seed_s_2_inner(atom_named("exsplus"), seed).unwrap();
         let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();
         let r1 = bif_rand_uniform_s_1_inner(s1).unwrap();
-        let Repr::Tuple(p0) = &r0.0 else { panic!() };
-        let Repr::Tuple(p1) = &r1.0 else { panic!() };
+        let ReprView::Tuple(p0) = r0.view() else {
+            panic!()
+        };
+        let ReprView::Tuple(p1) = r1.view() else {
+            panic!()
+        };
         assert_eq!(p0[0], p1[0], "same seed must produce same first draw");
     }
 
@@ -2195,14 +2165,14 @@ mod tests {
 
     #[test]
     fn normal_s_1_returns_float() {
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(42))).unwrap();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(42)).unwrap();
         let result = bif_rand_normal_s_1_inner(state).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("normal_s/1 must return a 2-tuple");
         };
         assert_eq!(parts.len(), 2);
         assert!(
-            matches!(parts[0].0, Repr::Float(_)),
+            matches!(parts[0].view(), ReprView::Float(_)),
             "first element must be float"
         );
     }
@@ -2210,26 +2180,29 @@ mod tests {
     #[test]
     fn normal_s_1_deterministic() {
         // Same seed -> same standard normal draw.
-        let make_state =
-            || bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(9999))).unwrap();
+        let make_state = || bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(9999)).unwrap();
         let r0 = bif_rand_normal_s_1_inner(make_state()).unwrap();
         let r1 = bif_rand_normal_s_1_inner(make_state()).unwrap();
-        let Repr::Tuple(p0) = &r0.0 else { panic!() };
-        let Repr::Tuple(p1) = &r1.0 else { panic!() };
+        let ReprView::Tuple(p0) = r0.view() else {
+            panic!()
+        };
+        let ReprView::Tuple(p1) = r1.view() else {
+            panic!()
+        };
         assert_eq!(p0[0], p1[0], "same seed must produce same normal draw");
     }
 
     #[test]
     fn normal_s_1_advances_state() {
         // Consecutive draws differ.
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(1))).unwrap();
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(1)).unwrap();
         let r0 = bif_rand_normal_s_1_inner(s0).unwrap();
-        let Repr::Tuple(p0) = r0.into_repr() else {
+        let ReprOwned::Tuple(p0) = r0.into_repr_owned() else {
             panic!()
         };
         let (v0, s1) = (p0[0].clone(), p0[1].clone());
         let r1 = bif_rand_normal_s_1_inner(s1).unwrap();
-        let Repr::Tuple(p1) = r1.into_repr() else {
+        let ReprOwned::Tuple(p1) = r1.into_repr_owned() else {
             panic!()
         };
         let v1 = p1[0].clone();
@@ -2239,16 +2212,14 @@ mod tests {
 
     #[test]
     fn normal_s_3_mean_variance_shape() {
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(77))).unwrap();
-        let result =
-            bif_rand_normal_s_3_inner(Term(Repr::Float(5.0)), Term(Repr::Float(1.0)), state)
-                .unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(77)).unwrap();
+        let result = bif_rand_normal_s_3_inner(Term::float(5.0), Term::float(1.0), state).unwrap();
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("normal_s/3 must return a 2-tuple");
         };
         assert_eq!(parts.len(), 2);
         assert!(
-            matches!(parts[0].0, Repr::Float(_)),
+            matches!(parts[0].view(), ReprView::Float(_)),
             "first element must be float"
         );
     }
@@ -2257,24 +2228,22 @@ mod tests {
     fn normal_s_3_zero_variance_returns_mean() {
         // N(mean, 0) must return exactly mean.
         let mean = 7.5_f64;
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(1))).unwrap();
-        let result =
-            bif_rand_normal_s_3_inner(Term(Repr::Float(mean)), Term(Repr::Float(0.0)), state)
-                .unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(1)).unwrap();
+        let result = bif_rand_normal_s_3_inner(Term::float(mean), Term::float(0.0), state).unwrap();
+        let ReprView::Tuple(parts) = result.view() else {
             panic!()
         };
-        let Repr::Float(v) = &parts[0].0 else {
+        let ReprView::Float(v) = parts[0].view() else {
             panic!()
         };
-        assert_eq!(*v, mean, "N({mean}, 0) must return {mean}; got {v}");
+        assert_eq!(v, mean, "N({mean}, 0) must return {mean}; got {v}");
     }
 
     #[test]
     fn normal_s_3_rejects_negative_variance() {
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(1))).unwrap();
-        let err = bif_rand_normal_s_3_inner(Term(Repr::Float(0.0)), Term(Repr::Float(-1.0)), state)
-            .unwrap_err();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(1)).unwrap();
+        let err =
+            bif_rand_normal_s_3_inner(Term::float(0.0), Term::float(-1.0), state).unwrap_err();
         assert_eq!(
             format!("{:?}", err.class),
             "Error",
@@ -2290,11 +2259,10 @@ mod tests {
     fn normal_0_returns_float() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         let result = bif_rand_normal_0_inner(&caller, &mut table).unwrap();
         assert!(
-            matches!(result.0, Repr::Float(_)),
+            matches!(result.view(), ReprView::Float(_)),
             "normal/0 must return float"
         );
     }
@@ -2303,17 +2271,12 @@ mod tests {
     fn normal_2_returns_float() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-            .unwrap();
-        let result = bif_rand_normal_2_inner(
-            &caller,
-            Term(Repr::Float(0.0)),
-            Term(Repr::Float(1.0)),
-            &mut table,
-        )
-        .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        let result =
+            bif_rand_normal_2_inner(&caller, Term::float(0.0), Term::float(1.0), &mut table)
+                .unwrap();
         assert!(
-            matches!(result.0, Repr::Float(_)),
+            matches!(result.view(), ReprView::Float(_)),
             "normal/2 must return float"
         );
     }
@@ -2323,8 +2286,7 @@ mod tests {
         // queue_pdict_rand_seed must have pushed a pending write.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         // Drain the seed write first.
         table
             .get_mut(caller.inner())
@@ -2349,8 +2311,7 @@ mod tests {
     fn seed_2_queues_pdict_write() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         let proc = table.get_mut(caller.inner()).unwrap();
         assert_eq!(
             proc.pending_pdict_writes.len(),
@@ -2364,7 +2325,7 @@ mod tests {
         );
         // The value must be the state tuple shape.
         assert!(
-            matches!(proc.pending_pdict_writes[0].1.0, Repr::Tuple(_)),
+            matches!(proc.pending_pdict_writes[0].1.view(), ReprView::Tuple(_)),
             "queued value must be state tuple"
         );
     }
@@ -2373,8 +2334,7 @@ mod tests {
     fn uniform_0_queues_pdict_write() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(1)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         // Clear the seed write; then draw.
         table
             .get_mut(caller.inner())
@@ -2395,11 +2355,11 @@ mod tests {
         // State-passing BIFs must not write pdict.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(7))).unwrap();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term::int(7)).unwrap();
         // uniform_s/1 is stateless; it has no access to ProcessTable.
         // Just verify it returns the right shape and doesn't panic.
         let result = bif_rand_uniform_s_1_inner(state).unwrap();
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!()
         };
         assert_eq!(parts.len(), 2);

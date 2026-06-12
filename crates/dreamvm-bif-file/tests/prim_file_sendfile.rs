@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
 
@@ -77,7 +77,7 @@ fn int_term(n: i64) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn binary_term(b: &[u8]) -> Term {
@@ -85,7 +85,7 @@ fn binary_term(b: &[u8]) -> Term {
 }
 
 fn list1(a: Term) -> Term {
-    Term::cons(a, Term(Repr::Nil))
+    Term::cons(a, Term::nil())
 }
 
 /// Extract the `Term` from a `BifReturn`, panicking on `Trap`.
@@ -99,7 +99,7 @@ fn expect_bif_term(br: BifReturn) -> Term {
 
 /// Unwrap `{ok, V}` from a reply term.
 fn expect_ok(reply: Term) -> Term {
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "expected 2-tuple, got {reply:?}");
         assert_eq!(elems[0], atom_term("ok"), "expected ok, got {reply:?}");
         elems[1].clone()
@@ -134,7 +134,7 @@ fn make_socket_pair() -> (Term, std::net::TcpStream) {
     // Get the bound port.
     let port_reply =
         expect_bif_term((port_bif.func)(std::slice::from_ref(&listener_term)).expect("port"));
-    let port = if let Repr::Int(n) = expect_ok(port_reply).0 {
+    let port = if let ReprView::Int(n) = expect_ok(port_reply).view() {
         n as u16
     } else {
         panic!("expected port integer");
@@ -220,8 +220,8 @@ fn sendfile_whole_file_matches_content() {
 
     // Expect {ok, BytesSent}.
     let sent = expect_ok(reply);
-    let sent_n = if let Repr::Int(n) = &sent.0 {
-        *n as usize
+    let sent_n = if let ReprView::Int(n) = sent.view() {
+        n as usize
     } else {
         panic!("expected integer bytes-sent, got {sent:?}");
     };
@@ -255,8 +255,8 @@ fn sendfile_partial_offset_and_bytes() {
     // Send bytes 5..15 (offset=5, count=10).
     let reply = expect_bif_term(call_sendfile(&fd, &server_sock, 5, 10));
     let sent = expect_ok(reply);
-    let sent_n = if let Repr::Int(n) = &sent.0 {
-        *n as usize
+    let sent_n = if let ReprView::Int(n) = sent.view() {
+        n as usize
     } else {
         panic!("expected integer, got {sent:?}");
     };
@@ -296,7 +296,7 @@ fn sendfile_nonempty_headers_returns_enotsup() {
         .expect("BIF should not raise"),
     );
 
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems[0], atom_term("error"), "expected error tuple");
         assert_eq!(elems[1], atom_term("enotsup"), "expected enotsup");
     } else {
@@ -334,7 +334,7 @@ fn sendfile_atom_bytes_is_badarg() {
         ])
         .expect("BIF should not raise"),
     );
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems[0], atom_term("error"), "expected error tuple");
         assert_eq!(elems[1], atom_term("badarg"), "expected badarg");
     } else {
@@ -356,7 +356,7 @@ fn sendfile_closed_fd_returns_ebadf() {
     close_fd(&fd);
 
     let reply = expect_bif_term(call_sendfile(&fd, &server_sock, 0, 0));
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems[0], atom_term("error"), "expected error tuple");
         assert_eq!(elems[1], atom_term("ebadf"), "expected ebadf");
     } else {

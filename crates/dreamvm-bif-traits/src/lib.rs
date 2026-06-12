@@ -213,10 +213,7 @@ mod tests {
             self.last_fun_term = Some(fun_term.clone());
             self.last_args = args.to_vec();
             // Mock returns the first arg as the result, or Nil if empty.
-            Ok(args
-                .first()
-                .cloned()
-                .unwrap_or(Term(dreamvm_term::Repr::Nil)))
+            Ok(args.first().cloned().unwrap_or(Term::nil()))
         }
     }
 
@@ -229,8 +226,8 @@ mod tests {
     #[test]
     fn apply_fun_trait_surface_dispatches_to_impl() {
         let mut mock = MockProcess::new();
-        let fun_term = Term(dreamvm_term::Repr::Int(1));
-        let arg = Term(dreamvm_term::Repr::Int(2));
+        let fun_term = Term::int(1);
+        let arg = Term::int(2);
         let result = mock.apply_fun(&fun_term, std::slice::from_ref(&arg), None);
         assert!(
             mock.apply_fun_called,

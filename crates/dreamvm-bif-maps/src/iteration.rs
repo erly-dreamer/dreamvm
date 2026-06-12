@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::helpers::{as_map, badarg, badmap, vec_to_list};
@@ -64,7 +64,7 @@ pub fn maps_values(map: Term) -> Result<Term, Exception> {
 pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
     let _ = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     // [0 | Map] -- improper list. Zero is the integer path for erts_internal:map_next.
-    Ok(make_iterator(Term(Repr::Int(0)), map))
+    Ok(make_iterator(Term::int(0), map))
 }
 
 // ---------------------------------------------------------------------------
@@ -119,27 +119,27 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
     // on is_map(M), so a non-map falls to the final badarg clause.
     let pairs = as_map(&map).ok_or_else(badarg)?;
 
-    match &order.0 {
+    match order.view() {
         // undefined: any order -- integer path.
-        Repr::Atom(a) if a.atom().as_str() == "undefined" => {
-            Ok(make_iterator(Term(Repr::Int(0)), map))
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
+            Ok(make_iterator(Term::int(0), map))
         }
         // ordered: ascending BEAM term order. DREAM's Vec is already sorted,
         // so the key sequence is the keys as-is. Return [Keys | Map].
-        Repr::Atom(a) if a.atom().as_str() == "ordered" => {
+        ReprView::Atom(a) if a.atom().as_str() == "ordered" => {
             let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
             let key_list = vec_to_list(keys);
             Ok(make_iterator(key_list, map))
         }
         // reversed: descending order -- reverse the key list.
-        Repr::Atom(a) if a.atom().as_str() == "reversed" => {
+        ReprView::Atom(a) if a.atom().as_str() == "reversed" => {
             let rev_keys: Vec<Term> = pairs.iter().rev().map(|(k, _)| k.clone()).collect();
             let key_list = vec_to_list(rev_keys);
             Ok(make_iterator(key_list, map))
         }
         // Fun: handled by the HO path; pure-BIF form raises badarg.
         // The interpreter dispatches Fun Order to maps_iterator_2_fun_ho.
-        Repr::Fun(_) => Err(badarg()),
+        ReprView::Fun(_) => Err(badarg()),
         // Unknown order atom or non-fun/non-atom.
         _ => Err(badarg()),
     }
@@ -166,13 +166,13 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
 /// `next(none) -> none`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "next", arity = 1, cost = 2)]
 pub fn maps_next(iter: Term) -> Result<Term, Exception> {
-    match &iter.0 {
+    match iter.view() {
         // Already-decoded triple: return as-is.
-        Repr::Tuple(parts) if parts.len() == 3 => Ok(iter.clone()),
+        ReprView::Tuple(parts) if parts.len() == 3 => Ok(iter.clone()),
         // Improper list [Path | Map] -- dispatch to map_next logic.
-        Repr::Cons(cell) => {
-            let path = cell.0.clone();
-            let tail = &cell.1;
+        ReprView::Cons(cell_h, cell_t) => {
+            let path = cell_h.clone();
+            let tail = cell_t;
             // Validate that the tail is a map.
             let _ = as_map(tail).ok_or_else(Exception::badarg_no_interner)?;
             let iterator_mode_term = iterator_atom();
@@ -180,7 +180,7 @@ pub fn maps_next(iter: Term) -> Result<Term, Exception> {
             crate::erts_internal::bif_map_next_inner(path, tail.clone(), iterator_mode_term)
         }
         // Exhausted.
-        Repr::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
+        ReprView::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -220,10 +220,9 @@ fn iterator_atom() -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn atom(s: &str) -> Term {
@@ -247,11 +246,11 @@ mod tests {
         let m = map_from_int_pairs(vec![(1, 10), (2, 20)]);
         let iter = maps_iterator_1_inner(m.clone()).unwrap();
         // Should be [0 | Map].
-        let Repr::Cons(cell) = &iter.0 else {
+        let ReprView::Cons(cell_h, cell_t) = iter.view() else {
             panic!("expected Cons");
         };
-        assert_eq!(cell.0, int(0), "path must be 0");
-        assert_eq!(cell.1, m, "tail must be the map");
+        assert_eq!(*cell_h, int(0), "path must be 0");
+        assert_eq!(*cell_t, m, "tail must be the map");
     }
 
     #[test]
@@ -268,11 +267,11 @@ mod tests {
     fn iterator_2_undefined_returns_integer_path() {
         let m = map_from_int_pairs(vec![(1, 10)]);
         let r = maps_iterator_2_inner(m.clone(), atom("undefined")).unwrap();
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected Cons");
         };
-        assert_eq!(cell.0, int(0));
-        assert_eq!(cell.1, m);
+        assert_eq!(*cell_h, int(0));
+        assert_eq!(*cell_t, m);
     }
 
     #[test]
@@ -282,12 +281,12 @@ mod tests {
         // head must be the key list, NOT the integer 0.
         let m = map_from_int_pairs(vec![(2, 20), (1, 10)]);
         let r = maps_iterator_2_inner(m.clone(), atom("ordered")).unwrap();
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected Cons");
         };
-        let keys = crate::helpers::list_to_vec(&cell.0).expect("path must be a proper list");
+        let keys = crate::helpers::list_to_vec(cell_h).expect("path must be a proper list");
         assert_eq!(keys, vec![int(1), int(2)], "ordered keys must be ascending");
-        assert_eq!(cell.1, m, "tail must be the map");
+        assert_eq!(*cell_t, m, "tail must be the map");
     }
 
     #[test]
@@ -295,11 +294,14 @@ mod tests {
         // OTP: maps:iterator(#{}, ordered) -> [[] | #{}].
         let m = map_from_int_pairs(vec![]);
         let r = maps_iterator_2_inner(m.clone(), atom("ordered")).unwrap();
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected Cons");
         };
-        assert!(matches!(cell.0.0, Repr::Nil), "empty map: key list is []");
-        assert_eq!(cell.1, m);
+        assert!(
+            matches!(cell_h.view(), ReprView::Nil),
+            "empty map: key list is []"
+        );
+        assert_eq!(*cell_t, m);
     }
 
     #[test]
@@ -315,11 +317,11 @@ mod tests {
         // Map has sorted keys [1, 2, 3]; reversed iterator visits [3, 2, 1].
         let m = map_from_int_pairs(vec![(1, 10), (2, 20), (3, 30)]);
         let r = maps_iterator_2_inner(m.clone(), atom("reversed")).unwrap();
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, _cell_t) = r.view() else {
             panic!("expected Cons");
         };
         // Path should be the key list [3, 2, 1].
-        let keys = crate::helpers::list_to_vec(&cell.0).expect("path must be a proper list");
+        let keys = crate::helpers::list_to_vec(cell_h).expect("path must be a proper list");
         assert_eq!(keys, vec![int(3), int(2), int(1)]);
     }
 
@@ -337,7 +339,7 @@ mod tests {
     #[test]
     fn next_on_none_returns_none() {
         let r = maps_next_inner(atom("none")).unwrap();
-        assert!(matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "none"));
+        assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
@@ -353,7 +355,7 @@ mod tests {
         let iter = maps_iterator_1_inner(m).unwrap();
         let r = maps_next_inner(iter).unwrap();
         // Should be {1, 10, {2, 20, none}}.
-        let Repr::Tuple(parts) = &r.0 else {
+        let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r.0);
         };
         assert_eq!(parts[0], int(1));
@@ -365,7 +367,7 @@ mod tests {
         let m = map_from_int_pairs(vec![(1, 10), (2, 20), (3, 30)]);
         let iter = maps_iterator_2_inner(m, atom("reversed")).unwrap();
         let r = maps_next_inner(iter).unwrap();
-        let Repr::Tuple(parts) = &r.0 else {
+        let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple");
         };
         assert_eq!(parts[0], int(3), "reversed iterator must visit key 3 first");
@@ -385,9 +387,9 @@ mod tests {
         let mut keys = vec![];
         loop {
             let stepped = maps_next_inner(iter).unwrap();
-            match &stepped.0 {
-                Repr::Atom(a) if a.atom().as_str() == "none" => break,
-                Repr::Tuple(parts) => {
+            match stepped.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "none" => break,
+                ReprView::Tuple(parts) => {
                     keys.push(parts[0].clone());
                     iter = parts[2].clone();
                 }

@@ -31,7 +31,7 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_etf::{Term as EtfTerm, decode_with_prefix, encode_with_prefix};
 use num_bigint::BigInt as NumBigInt;
 
@@ -123,7 +123,7 @@ fn round_trip(t: &Term, at: &AtomTable) -> (Vec<u8>, Term) {
 fn rt_nil() {
     let at = atom_table();
     let (_, out) = round_trip(&Term::nil(), &at);
-    assert_eq!(out, Term(Repr::Nil));
+    assert_eq!(out, Term::nil());
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn rt_atom_short() {
     let idx = at.intern("hello").unwrap();
     let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
-    let Repr::Atom(ref out_idx) = out.0 else {
+    let ReprView::Atom(out_idx) = out.view() else {
         panic!("expected Atom repr, got {:?}", out.0);
     };
     assert_eq!(at.by_index(out_idx.clone()).unwrap().as_ref(), "hello");
@@ -266,7 +266,7 @@ fn rt_atom_unicode() {
     let idx = at.intern("naive\u{e9}").unwrap();
     let t = Term::atom_indexed(idx);
     let (_, out) = round_trip(&t, &at);
-    let Repr::Atom(ref out_idx) = out.0 else {
+    let ReprView::Atom(out_idx) = out.view() else {
         panic!("expected Atom repr, got {:?}", out.0);
     };
     assert_eq!(
@@ -280,7 +280,7 @@ fn rt_empty_tuple() {
     let at = atom_table();
     let t = Term::tuple(Vec::new());
     let (_, out) = round_trip(&t, &at);
-    let Repr::Tuple(ref elems) = out.0 else {
+    let ReprView::Tuple(elems) = out.view() else {
         panic!("expected Tuple repr");
     };
     assert!(elems.is_empty());
@@ -292,7 +292,7 @@ fn rt_nested_tuple() {
     let inner = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
     let outer = Term::tuple(vec![inner, Term::from(3i64)]);
     let (_, out) = round_trip(&outer, &at);
-    let Repr::Tuple(ref elems) = out.0 else {
+    let ReprView::Tuple(elems) = out.view() else {
         panic!("expected Tuple repr");
     };
     assert_eq!(elems.len(), 2);
@@ -303,7 +303,7 @@ fn rt_empty_list() {
     let at = atom_table();
     let t = Term::nil();
     let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, Term(Repr::Nil));
+    assert_eq!(out, Term::nil());
 }
 
 #[test]
@@ -312,14 +312,11 @@ fn rt_proper_list() {
     // Build [1, 2, 3] as a cons chain.
     let t = Term::cons(
         Term::from(1i64),
-        Term::cons(
-            Term::from(2i64),
-            Term::cons(Term::from(3i64), Term(Repr::Nil)),
-        ),
+        Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
     );
     let (_, out) = round_trip(&t, &at);
     // After round-trip the list is reconstructed as nested Cons.
-    assert!(matches!(out.0, Repr::Cons(_)));
+    assert!(matches!(out.view(), ReprView::Cons(_, _)));
 }
 
 #[test]
@@ -328,7 +325,7 @@ fn rt_improper_list() {
     let at = atom_table();
     let t = Term::cons(Term::from(1i64), Term::from(2i64));
     let (_, out) = round_trip(&t, &at);
-    assert!(matches!(out.0, Repr::Cons(_)));
+    assert!(matches!(out.view(), ReprView::Cons(_, _)));
 }
 
 #[test]

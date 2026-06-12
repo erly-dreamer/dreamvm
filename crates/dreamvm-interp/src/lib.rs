@@ -28,7 +28,9 @@ use dreamvm_ir::{
 };
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch, SystemTaskKind};
-use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Port as DreamPort, Repr, Term};
+use dreamvm_term::{
+    AtomIndex, BifRef, FunClosure, Pid, Port as DreamPort, ReprOwned, ReprView, Term,
+};
 use thiserror::Error;
 
 mod dispatch;
@@ -104,7 +106,7 @@ fn maybe_emit_call_trace(
         list
     };
     let msg_args = if trace_flags & TRACE_ARITY_ONLY != 0 {
-        Term(Repr::Int(arity as i64))
+        Term::int(arity as i64)
     } else {
         real_args_list.clone()
     };
@@ -1837,12 +1839,12 @@ fn resolve_hibernate3(
     let f = &x_regs[1];
     let a = &x_regs[2];
 
-    let m_idx = match &m.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let m_idx = match m.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => return HibernateSetup::Badarg,
     };
-    let f_idx = match &f.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let f_idx = match f.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => return HibernateSetup::Badarg,
     };
 
@@ -1852,14 +1854,14 @@ fn resolve_hibernate3(
     let mut args: Vec<Term> = Vec::new();
     let mut cur = a;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
                 if args.len() >= MAX_ARG {
                     return HibernateSetup::SystemLimit;
                 }
-                args.push(pair.0.clone());
-                cur = &pair.1;
+                args.push(pair_h.clone());
+                cur = pair_t;
             }
             _ => return HibernateSetup::Badarg,
         }
@@ -1933,7 +1935,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
 
     // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
     if args.len() > process.x_regs.len() {
-        process.x_regs.resize(args.len(), Term(Repr::Nil));
+        process.x_regs.resize(args.len(), Term::nil());
     }
     for (i, arg) in args.iter().enumerate() {
         process.x_regs[i] = arg.clone();
@@ -2106,22 +2108,22 @@ fn dispatch_init<P: SchedulingPolicy>(
         // OTP source: erts/preloaded/src/init.erl stop/1, is_bytelist/1.
         ("stop", 1) => {
             let status = &args[0];
-            match &status.0 {
-                Repr::Int(n) if *n >= 0 => {
+            match status.view() {
+                ReprView::Int(n) if n >= 0 => {
                     if let Some(req) = ctx.halt_request.as_deref_mut() {
-                        *req = Some(*n as i32);
+                        *req = Some(n as i32);
                     }
                     Some(Ok(ok_atom()))
                 }
-                Repr::Nil | Repr::Cons(_) => {
+                ReprView::Nil | ReprView::Cons(_, _) => {
                     // List: must be a bytelist (elements all integers 0..=255).
                     // Anything else (non-integer head, value outside 0..=255,
                     // or improper tail) is badarg per init.erl::is_bytelist/1.
                     let mut slogan = String::new();
                     let mut valid = true;
                     for elem in proper_list_iter(status) {
-                        match elem.0 {
-                            Repr::Int(b) if (0..=255_i64).contains(&b) => {
+                        match elem.view() {
+                            ReprView::Int(b) if (0..=255_i64).contains(&b) => {
                                 // Safety: b is in 0..=255, always valid latin-1.
                                 slogan.push(b as u8 as char);
                             }
@@ -2365,8 +2367,8 @@ fn init_get_argument_answer(
         acc
     };
 
-    let flag_name = match &flag.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let flag_name = match flag.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return None,
     };
 
@@ -2375,18 +2377,13 @@ fn init_get_argument_answer(
     let ok_one_value = |value: Term| {
         Term::tuple(vec![
             atom("ok"),
-            Term::cons(Term::cons(value, Term(Repr::Nil)), Term(Repr::Nil)),
+            Term::cons(Term::cons(value, Term::nil()), Term::nil()),
         ])
     };
 
     // Helper: shape `{ok, [[]]}` -- a flag that is present but has no
     // associated value (boolean-style flags like `-nouser`, `-noshell`).
-    let ok_empty_value = || {
-        Term::tuple(vec![
-            atom("ok"),
-            Term::cons(Term(Repr::Nil), Term(Repr::Nil)),
-        ])
-    };
+    let ok_empty_value = || Term::tuple(vec![atom("ok"), Term::cons(Term::nil(), Term::nil())]);
 
     // Helper: shape `{ok, [[V1, V2, ...], [V1, V2, ...], ...]}` -- the
     // full OTP shape for a flag that appeared one or more times on the
@@ -2552,9 +2549,9 @@ fn dispatch_erl_prim_loader(
     let delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match bif_table.dispatch(bif_ref, args) {
-            Ok(BifReturn::Term(term)) => match &term.0 {
-                Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
-                    Repr::Atom(a) if a.atom().as_str() == "ok" => Some(term),
+            Ok(BifReturn::Term(term)) => match term.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "ok" => Some(term),
                     _ => Some(atom("error")),
                 },
                 _ => Some(atom("error")),
@@ -2632,8 +2629,8 @@ fn dispatch_erl_prim_loader(
         // returns `{ok, []}` (OTP line 369-370).
         ("set_primary_archive", 4) => {
             // Arg 0: File -- charlist path or atom `undefined`.
-            let file_str = match &args[0].0 {
-                Repr::Atom(a) if a.atom().as_str() == "undefined" => None,
+            let file_str = match args[0].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "undefined" => None,
                 _ => term_to_path_string(&args[0]),
             };
 
@@ -2647,8 +2644,8 @@ fn dispatch_erl_prim_loader(
             }
 
             // Arg 1: ArchiveBin -- Repr::Binary carrying the zip bytes.
-            let archive_bytes = match &args[1].0 {
-                Repr::Binary(b) => (**b).clone(),
+            let archive_bytes = match args[1].view() {
+                ReprView::Binary(b) => b.to_vec(),
                 _ => return Some(atom("error")),
             };
 
@@ -2740,15 +2737,15 @@ fn dispatch_file_bif(
     ) -> Option<Result<Term, Exception>> {
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
         let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
-            Some(Ok(t)) => match t.0 {
-                Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
-                    Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
-                        Repr::Binary(b) => b.clone(),
+            Some(Ok(t)) => match t.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "ok" => match elems[1].view() {
+                        ReprView::Binary(b) => b.to_vec(),
                         _ => {
                             return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
                         }
                     },
-                    Repr::Atom(a) if a.atom().as_str() == "error" => {
+                    ReprView::Atom(a) if a.atom().as_str() == "error" => {
                         return Some(Ok(t.clone()));
                     }
                     _ => {
@@ -2770,13 +2767,13 @@ fn dispatch_file_bif(
                 let cap = limit.min(bytes.len() as u64) as usize;
                 bytes[..cap].to_vec()
             }
-            None => *bytes,
+            None => bytes,
         };
         let byte_count = bytes.len() as i64;
         let write_args = vec![dest.clone(), Term::binary(bytes)];
         match delegate(bif_table, "write_file", &write_args) {
-            Some(Ok(t)) => match &t.0 {
-                Repr::Atom(a) if a.atom().as_str() == "ok" => {
+            Some(Ok(t)) => match t.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "ok" => {
                     Some(Ok(Term::tuple(vec![atom("ok"), Term::from(byte_count)])))
                 }
                 _ => Some(Ok(t.clone())),
@@ -2859,7 +2856,9 @@ fn dispatch_file_bif(
         //             file.erl:2001-2026 (copy_int Pid io-loop branch).
         ("copy", 2) => {
             // Pid source or dest: fall through to file.beam's io-loop.
-            if matches!(args[0].0, Repr::Pid(_)) || matches!(args[1].0, Repr::Pid(_)) {
+            if matches!(args[0].view(), ReprView::Pid(_))
+                || matches!(args[1].view(), ReprView::Pid(_))
+            {
                 return None;
             }
             copy_path_to_path(&args[0], &args[1], None, bif_table)
@@ -2879,12 +2878,14 @@ fn dispatch_file_bif(
         //             file.erl:2001-2026 (copy_int Pid io-loop branch).
         ("copy", 3) => {
             // Pid source or dest: fall through to file.beam's io-loop.
-            if matches!(args[0].0, Repr::Pid(_)) || matches!(args[1].0, Repr::Pid(_)) {
+            if matches!(args[0].view(), ReprView::Pid(_))
+                || matches!(args[1].view(), ReprView::Pid(_))
+            {
                 return None;
             }
-            let byte_limit = match &args[2].0 {
-                Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-                Repr::Int(n) if *n >= 0 => Some(*n as u64),
+            let byte_limit = match args[2].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
+                ReprView::Int(n) if n >= 0 => Some(n as u64),
                 _ => {
                     let atom = |s: &str| {
                         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
@@ -2916,7 +2917,7 @@ fn dispatch_file_bif(
 /// A meaningful list becomes interesting once code:ensure_loaded honours
 /// the moddb cache (v0.6+ hot-code-loading optimisation).
 fn init_fetch_loaded_answer() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -> Term {
@@ -2928,7 +2929,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         }
         acc
     };
-    let singleton_charlist = |s: &str| Term::cons(charlist(s), Term(Repr::Nil));
+    let singleton_charlist = |s: &str| Term::cons(charlist(s), Term::nil());
 
     // Match `init:get_argument/1`'s answer: `root -> [<otp_root>]` when the
     // OTP root is derivable. `mode` uses the init_args value when present,
@@ -3058,19 +3059,19 @@ fn dispatch_file_consult(
             // prim_file:read_file not registered -- fall back to {error, enoent}.
             return Ok(Term::tuple(vec![atom("error"), atom("enoent")]));
         }
-        Some(t) => match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) if a.atom().as_str() == "ok" => {
+        Some(t) => match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "ok" => {
                         // {ok, Binary} -- extract the binary bytes.
-                        match &elems[1].0 {
-                            Repr::Binary(b) => b.clone(),
+                        match elems[1].view() {
+                            ReprView::Binary(b) => b.to_vec(),
                             _ => {
                                 return Ok(Term::tuple(vec![atom("error"), atom("badarg")]));
                             }
                         }
                     }
-                    Repr::Atom(a) if a.atom().as_str() == "error" => {
+                    ReprView::Atom(a) if a.atom().as_str() == "error" => {
                         // {error, Reason} -- propagate the reason verbatim.
                         return Ok(t.clone());
                     }
@@ -3125,9 +3126,9 @@ fn dispatch_file_consult(
 /// `code:add_path/1` accepts a directory string; `code:which/1`,
 /// `code:lib_dir/1`, `code:priv_dir/1` accept atoms (module/app names).
 fn term_to_path_string(term: &Term) -> Option<String> {
-    match &term.0 {
-        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
-        Repr::Nil | Repr::Cons(_) => term_to_string(term),
+    match term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+        ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
         _ => None,
     }
 }
@@ -3173,8 +3174,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
     // The module-name argument as an `erly_symbols::Atom` (for ensure_loaded /
     // which / load_file). Returns the badarg outcome for a non-atom.
     let module_atom = |t: &Term| -> Option<erly_symbols::Atom> {
-        match &t.0 {
-            Repr::Atom(a) => Some(a.atom().clone()),
+        match t.view() {
+            ReprView::Atom(a) => Some(a.atom().clone()),
             _ => None,
         }
     };
@@ -3250,14 +3251,14 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 let mut cur = &args[0];
                 loop {
-                    match &cur.0 {
-                        Repr::Nil => break,
-                        Repr::Cons(pair) => {
-                            match &pair.0.0 {
-                                Repr::Atom(a) => modules.push(a.atom().clone()),
+                    match cur.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(pair_h, pair_t) => {
+                            match pair_h.view() {
+                                ReprView::Atom(a) => modules.push(a.atom().clone()),
                                 _ => return Some(Err(Exception::badarg_no_interner())),
                             }
-                            cur = &pair.1;
+                            cur = pair_t;
                         }
                         _ => return Some(Err(Exception::badarg_no_interner())),
                     }
@@ -3723,8 +3724,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
             }
             // Binary arg: must be a Repr::Binary carrying the .beam bytes.
-            let beam_bytes = match &args[2].0 {
-                Repr::Binary(b) => b.clone(),
+            let beam_bytes = match args[2].view() {
+                ReprView::Binary(b) => b.to_vec(),
                 _ => return Some(Ok(tuple(vec![atom("error"), atom("badarg")]))),
             };
             // Parse the .beam bytes.
@@ -3814,21 +3815,23 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let mut mods: Vec<erly_symbols::Atom> = Vec::new();
             let mut cur = args[0].clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        let entry = match &head.0 {
-                            Repr::Atom(a) => Some(Entry::Mod(a.atom().clone())),
-                            Repr::Tuple(elems) if elems.len() == 3 => {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        let entry = match head.view() {
+                            ReprView::Atom(a) => Some(Entry::Mod(a.atom().clone())),
+                            ReprView::Tuple(elems) if elems.len() == 3 => {
                                 // {Module, File, Binary} with M atom,
                                 // File a list (OTP checks is_list(File)),
                                 // Bin a binary -- anything else is a shape
                                 // violation, not a per-module error.
-                                match (&elems[0].0, &elems[1].0, &elems[2].0) {
-                                    (Repr::Atom(m), Repr::Cons(_) | Repr::Nil, Repr::Binary(b)) => {
-                                        Some(Entry::Bin(m.atom().clone(), (**b).clone()))
-                                    }
+                                match (elems[0].view(), elems[1].view(), elems[2].view()) {
+                                    (
+                                        ReprView::Atom(m),
+                                        ReprView::Cons(_, _) | ReprView::Nil,
+                                        ReprView::Binary(b),
+                                    ) => Some(Entry::Bin(m.atom().clone(), b.to_vec())),
                                     _ => None,
                                 }
                             }
@@ -4063,7 +4066,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // code:get_coverage/2 -> []
         // OTP source: erts/emulator/beam/erl_bif_coverage.c; spec
         // lib/kernel/src/code.erl:2220-2232.
-        ("get_coverage", 2) => Some(Ok(Term(Repr::Nil))),
+        ("get_coverage", 2) => Some(Ok(Term::nil())),
 
         // code:reset_coverage/1 -> ok
         // OTP source: erts/emulator/beam/erl_bif_coverage.c:444; spec
@@ -4338,8 +4341,8 @@ fn code_module_status(
 /// path or `{error, bad_name}` (OTP's outcome when the app is not on the path).
 fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) -> Term {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let Some(app) = (match &app_term.0 {
-        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+    let Some(app) = (match app_term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
         _ => None,
     }) else {
         return Term::tuple(vec![atom("error"), atom("bad_name")]);
@@ -4472,17 +4475,17 @@ fn dispatch_erlang_runtime_bif(
             // Tuple-form key: e.g. erlang:system_info({wordsize, internal}).
             // OTP source: erl_bif_info.c::system_info_1 -- handles both
             // atom keys and specific tuple keys like {wordsize, internal|external}.
-            let key = match &args[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
-                Repr::Tuple(elems) if !elems.is_empty() => {
+            let key = match args[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                ReprView::Tuple(elems) if !elems.is_empty() => {
                     // Synthesise a string key from the tuple shape so
                     // `system_info_value` can handle it with a single match arm.
                     // Supported shapes:
                     //   {wordsize, internal} -> "wordsize_internal"
                     //   {wordsize, external} -> "wordsize_external"
                     // Unknown tuple shapes fall through to badarg (OTP-compat).
-                    match (&elems[0].0, elems.get(1).map(|t| &t.0)) {
-                        (Repr::Atom(head), Some(Repr::Atom(tail))) => {
+                    match (elems[0].view(), elems.get(1).map(|t| t.view())) {
+                        (ReprView::Atom(head), Some(ReprView::Atom(tail))) => {
                             format!("{}_{}", head.atom().as_str(), tail.atom().as_str())
                         }
                         _ => return Some(Err(Exception::badarg_no_interner())),
@@ -4498,8 +4501,8 @@ fn dispatch_erlang_runtime_bif(
         ("memory", 0) => dispatch::runtime_memory::dispatch_memory_0(ctx),
         ("memory", 1) => dispatch::runtime_memory::dispatch_memory_1(args, ctx),
         ("statistics", 1) => {
-            let key = match &args[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let key = match args[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             match dispatch::runtime_statistics::statistics_value(&key, ctx) {
@@ -4652,15 +4655,15 @@ fn inline_load_module(
 /// string-shaped charlist. Used for `.app` `vsn`/`description` values, which
 /// OTP carries as strings.
 fn term_to_string(term: &Term) -> Option<String> {
-    match &term.0 {
-        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
-        Repr::Binary(b) => String::from_utf8((**b).clone()).ok(),
-        Repr::Nil => Some(String::new()),
-        Repr::Cons(_) => {
+    match term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+        ReprView::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+        ReprView::Nil => Some(String::new()),
+        ReprView::Cons(_, _) => {
             // charlist -> String
             let mut s = String::new();
             for ch in proper_list_iter(term) {
-                if let Repr::Int(c) = ch.0
+                if let ReprView::Int(c) = ch.view()
                     && (0..=0x10FFFF).contains(&c)
                     && let Some(ch) = char::from_u32(c as u32)
                 {
@@ -4679,9 +4682,9 @@ fn term_to_string(term: &Term) -> Option<String> {
 fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
     let mut cur = list.clone();
     std::iter::from_fn(move || {
-        if let Repr::Cons(pair) = &cur.0 {
-            let head = pair.0.clone();
-            cur = pair.1.clone();
+        if let ReprView::Cons(pair_h, pair_t) = cur.view() {
+            let head = pair_h.clone();
+            cur = pair_t.clone();
             Some(head)
         } else {
             None
@@ -4724,7 +4727,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fr_regs: Vec::new(),
             failed_autoload: None,
             pending_apply_fun: Vec::new(),
-            caught_stacktrace: Term(Repr::Nil),
+            caught_stacktrace: Term::nil(),
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
@@ -5062,8 +5065,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Option<()>, Exception> {
-        let closure = match &fun_term.0 {
-            Repr::Fun(f) => f.as_ref().clone(),
+        let closure = match fun_term.view() {
+            ReprView::Fun(f) => f.clone(),
             _ => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
                     fun_term.clone(),
@@ -5076,7 +5079,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let args_list = args
                 .iter()
                 .rev()
-                .fold(Term(Repr::Nil), |acc, t| Term::cons(t.clone(), acc));
+                .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
             return Err(dreamvm_error::Exception::badarity_no_interner(
                 fun_term.clone(),
                 args_list,
@@ -5184,8 +5187,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
-        let closure = match &fun_term.0 {
-            Repr::Fun(f) => f.as_ref().clone(),
+        let closure = match fun_term.view() {
+            ReprView::Fun(f) => f.clone(),
             _ => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
                     fun_term.clone(),
@@ -5199,7 +5202,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let args_list = args
                 .iter()
                 .rev()
-                .fold(Term(Repr::Nil), |acc, t| Term::cons(t.clone(), acc));
+                .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
             return Err(dreamvm_error::Exception::badarity_no_interner(
                 fun_term.clone(),
                 args_list,
@@ -5337,8 +5340,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // OTP semantics: external fun `fun M:F/A` whose target M.F/A
                 // doesn't exist after autoload raises `undef`, not `badfun`.
                 return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
-                    Term(Repr::Atom(closure.module.clone())),
-                    Term(Repr::Atom(closure.function.clone())),
+                    Term::atom_indexed(closure.module.clone()),
+                    Term::atom_indexed(closure.function.clone()),
                     args_list_from_slice(args),
                 ));
             };
@@ -5874,8 +5877,8 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     let apply_fun = process.x_regs[0].clone();
     let apply_a = process.x_regs[1].clone();
 
-    let closure = match &apply_fun.0 {
-        Repr::Fun(f) => f.as_ref().clone(),
+    let closure = match apply_fun.view() {
+        ReprView::Fun(f) => f.clone(),
         _ => return Err(dreamvm_error::Exception::badfun_no_interner(apply_fun)),
     };
 
@@ -5884,11 +5887,11 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     {
         let mut cur_arg = &apply_a;
         loop {
-            match &cur_arg.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    expanded.push(pair.0.clone());
-                    cur_arg = &pair.1;
+            match cur_arg.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    expanded.push(pair_h.clone());
+                    cur_arg = pair_t;
                 }
                 _ => return Err(Exception::badarg_no_interner()),
             }
@@ -5969,8 +5972,8 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 // already gave the loader a chance to fetch M; reaching here
                 // means M is loaded but the F/A export is missing.
                 dreamvm_error::Exception::undef_with_mfa_no_interner(
-                    Term(Repr::Atom(closure.module.clone())),
-                    Term(Repr::Atom(closure.function.clone())),
+                    Term::atom_indexed(closure.module.clone()),
+                    Term::atom_indexed(closure.function.clone()),
                     args_list_from_slice(&expanded),
                 )
             })?;
@@ -6021,7 +6024,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     let arity_usize = eff_arity as usize;
     let needed = arity_usize + closure.env.len();
     if needed > process.x_regs.len() {
-        process.x_regs.resize(needed, Term(Repr::Nil));
+        process.x_regs.resize(needed, Term::nil());
     }
     for (i, arg) in expanded.into_iter().enumerate() {
         process.x_regs[i] = arg;
@@ -6415,7 +6418,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module == "maps"
             && func == "iterator"
             && arity == 2
-            && matches!(self.process.x_regs[1].0, Repr::Fun(_))
+            && matches!(self.process.x_regs[1].view(), ReprView::Fun(_))
     }
 
     /// Signal the D1b auto-load hook for a cross-module miss.
@@ -6443,8 +6446,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP patterns like `{error, undef, [{Mod, check_config, [Config], _}|_]}`
             // (in `logger_server:check_formatter`) match correctly.
             let exc = Exception::undef_with_mfa_no_interner(
-                Term(Repr::Atom(target_module.clone())),
-                Term(Repr::Atom(function_atom.clone())),
+                Term::atom_indexed(target_module.clone()),
+                Term::atom_indexed(function_atom.clone()),
                 self.args_list_for_undef(arity),
             );
             return Err(InterpError::Exception(exc));
@@ -7097,12 +7100,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // failing-function frame).
         let mut args_list = Term::nil();
         for i in (0..*fi_arity as usize).rev() {
-            let arg = self
-                .process
-                .x_regs
-                .get(i)
-                .cloned()
-                .unwrap_or(Term(Repr::Nil));
+            let arg = self.process.x_regs.get(i).cloned().unwrap_or(Term::nil());
             args_list = Term::cons(arg, args_list);
         }
         if tracing::enabled!(target: "dreamvm_interp::funcinfo", tracing::Level::TRACE) {
@@ -7135,8 +7133,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let mut exc = dreamvm_error::Exception::function_clause_no_interner();
         exc.synthetic_top_frame = Some(Box::new((
-            Term(Repr::Atom(fi_module.clone())),
-            Term(Repr::Atom(fi_function.clone())),
+            Term::atom_indexed(fi_module.clone()),
+            Term::atom_indexed(fi_function.clone()),
             args_list,
         )));
         Err(InterpError::Exception(exc))
@@ -8234,10 +8232,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let mut cur = flags.clone();
                         let mut ok = true;
                         loop {
-                            match cur.into_repr() {
-                                dreamvm_term::Repr::Nil => break,
-                                dreamvm_term::Repr::Cons(cell) => {
-                                    let (_head, tail) = *cell;
+                            match cur.into_repr_owned() {
+                                ReprOwned::Nil => break,
+                                ReprOwned::Cons(cell_h, cell_t) => {
+                                    let (_head, tail) = (cell_h, cell_t);
                                     cur = tail;
                                 }
                                 _ => {
@@ -8442,12 +8440,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let apply_m = self.process.x_regs[0].clone();
         let apply_f = self.process.x_regs[1].clone();
         let apply_a = self.process.x_regs[2].clone();
-        let m_idx = match &apply_m.0 {
-            Repr::Atom(idx) => idx.clone(),
+        let m_idx = match apply_m.view() {
+            ReprView::Atom(idx) => idx.clone(),
             _ => return Some(Err(InterpError::Exception(Exception::badarg_no_interner()))),
         };
-        let f_idx = match &apply_f.0 {
-            Repr::Atom(idx) => idx.clone(),
+        let f_idx = match apply_f.view() {
+            ReprView::Atom(idx) => idx.clone(),
             _ => return Some(Err(InterpError::Exception(Exception::badarg_no_interner()))),
         };
         // Expand args list (BEFORE the destructive x_regs splat -- a
@@ -8456,11 +8454,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             let mut cur_arg = &apply_a;
             loop {
-                match &cur_arg.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(pair) => {
-                        expanded.push(pair.0.clone());
-                        cur_arg = &pair.1;
+                match cur_arg.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(pair_h, pair_t) => {
+                        expanded.push(pair_h.clone());
+                        cur_arg = pair_t;
                     }
                     _ => {
                         return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
@@ -8677,7 +8675,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let expanded_args = expanded.clone();
         for (i, arg) in expanded.into_iter().enumerate() {
             if i >= self.process.x_regs.len() {
-                self.process.x_regs.resize(i + 1, Term(Repr::Nil));
+                self.process.x_regs.resize(i + 1, Term::nil());
             }
             self.process.x_regs[i] = arg;
         }
@@ -8970,8 +8968,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // malformed args list or an arity mismatch falls through to
         // `prepare_apply2_dispatch`, which owns the badarg/badarity
         // shapes.
-        let ext_closure = match &self.process.x_regs[0].0 {
-            Repr::Fun(f) if f.fun_label == u32::MAX => Some(f.as_ref().clone()),
+        let ext_closure = match self.process.x_regs[0].view() {
+            ReprView::Fun(f) if f.fun_label == u32::MAX => Some(f.clone()),
             _ => None,
         };
         if let Some(closure) = ext_closure {
@@ -8979,11 +8977,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let mut proper = true;
             let mut cur = &self.process.x_regs[1];
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(pair) => {
-                        args.push(pair.0.clone());
-                        cur = &pair.1;
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(pair_h, pair_t) => {
+                        args.push(pair_h.clone());
+                        cur = pair_t;
                     }
                     _ => {
                         proper = false;
@@ -9118,14 +9116,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // shape). x_regs are intact here -- prepare resolves the
                     // target before any register splat.
                     let is_external = matches!(
-                        &self.process.x_regs[0].0,
-                        Repr::Fun(f) if f.fun_label == u32::MAX
+                        self.process.x_regs[0].view(),
+                        ReprView::Fun(f) if f.fun_label == u32::MAX
                     );
                     if is_external {
                         Some(Err(InterpError::Exception(
                             Exception::undef_with_mfa_no_interner(
-                                Term(Repr::Atom(target_module)),
-                                Term(Repr::Atom(target_function)),
+                                Term::atom_indexed(target_module),
+                                Term::atom_indexed(target_function),
                                 self.process.x_regs[1].clone(),
                             ),
                         )))
@@ -9249,13 +9247,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
             return None;
         }
-        let target_erl = match &self.process.x_regs[0].0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let target_erl = match self.process.x_regs[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
             _ => return None,
         };
         // Map the key to a snapshot item set. O4a: current_stacktrace only.
-        let items = match &self.process.x_regs[1].0 {
-            Repr::Atom(idx) if idx.atom().as_str() == "current_stacktrace" => {
+        let items = match self.process.x_regs[1].view() {
+            ReprView::Atom(idx) if idx.atom().as_str() == "current_stacktrace" => {
                 dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace
             }
             _ => return None,
@@ -9410,8 +9408,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let args_list = vec_to_list_term(args);
                         Err(InterpError::Exception(
                             Exception::undef_with_mfa_no_interner(
-                                Term(Repr::Atom(m)),
-                                Term(Repr::Atom(f)),
+                                Term::atom_indexed(m),
+                                Term::atom_indexed(f),
                                 args_list,
                             ),
                         ))
@@ -10127,7 +10125,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         target_module.clone(),
                                         target_function.clone(),
                                         dest_arity,
-                                        Term(Repr::Int(dest_arity as i64)),
+                                        Term::int(dest_arity as i64),
                                         can_autoload,
                                     );
                                 }
@@ -10215,8 +10213,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     );
                                     return Err(InterpError::Exception(
                                         Exception::undef_with_mfa_no_interner(
-                                            Term(Repr::Atom(target_module)),
-                                            Term(Repr::Atom(target_function)),
+                                            Term::atom_indexed(target_module),
+                                            Term::atom_indexed(target_function),
                                             self.args_list_for_undef(dest_arity),
                                         ),
                                     ));
@@ -10297,7 +10295,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     target_module.clone(),
                                     target_function.clone(),
                                     dest_arity,
-                                    Term(Repr::Int(dest_arity as i64)),
+                                    Term::int(dest_arity as i64),
                                     false,
                                 );
                             }
@@ -10310,8 +10308,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             );
                             return Err(InterpError::Exception(
                                 Exception::undef_with_mfa_no_interner(
-                                    Term(Repr::Atom(target_module)),
-                                    Term(Repr::Atom(target_function)),
+                                    Term::atom_indexed(target_module),
+                                    Term::atom_indexed(target_function),
                                     self.args_list_for_undef(dest_arity),
                                 ),
                             ));
@@ -11083,7 +11081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         target_module.clone(),
                                         target_function.clone(),
                                         dest_arity,
-                                        Term(Repr::Int(dest_arity as i64)),
+                                        Term::int(dest_arity as i64),
                                         can_autoload,
                                     );
                                 }
@@ -11096,8 +11094,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 );
                                 return Err(InterpError::Exception(
                                     Exception::undef_with_mfa_no_interner(
-                                        Term(Repr::Atom(target_module)),
-                                        Term(Repr::Atom(target_function)),
+                                        Term::atom_indexed(target_module),
+                                        Term::atom_indexed(target_function),
                                         self.args_list_for_undef(dest_arity),
                                     ),
                                 ));
@@ -11160,7 +11158,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     target_module.clone(),
                                     target_function.clone(),
                                     dest_arity,
-                                    Term(Repr::Int(dest_arity as i64)),
+                                    Term::int(dest_arity as i64),
                                     false,
                                 );
                             }
@@ -11173,8 +11171,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             );
                             return Err(InterpError::Exception(
                                 Exception::undef_with_mfa_no_interner(
-                                    Term(Repr::Atom(target_module)),
-                                    Term(Repr::Atom(target_function)),
+                                    Term::atom_indexed(target_module),
+                                    Term::atom_indexed(target_function),
                                     self.args_list_for_undef(dest_arity),
                                 ),
                             ));
@@ -11206,7 +11204,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Any existing latent data in the buffer above the old watermark
         // is overwritten: Allocate always starts a new logical frame.
         if self.process.y_stack.len() < new_top {
-            self.process.y_stack.resize(new_top, Term(Repr::Nil));
+            self.process.y_stack.resize(new_top, Term::nil());
         } else {
             // Buffer is large enough (latent slots); reset the newly-live
             // range to Nil to match OTP's "clean frame" guarantee.
@@ -11807,8 +11805,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let v = eval_operand(src, self.process)?;
-        match v.0 {
-            Repr::Float(d) => {
+        match v.view() {
+            ReprView::Float(d) => {
                 write_freg(self.process, *dst, d);
                 self.process.ip += 1;
             }
@@ -11835,7 +11833,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let d = read_freg(self.process, *src);
-        store_register(*dst, Term(Repr::Float(d)), self.process)?;
+        store_register(*dst, Term::float(d), self.process)?;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -12324,7 +12322,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         for &idx in regs {
             let idx = idx as usize;
             if idx < y_top {
-                self.process.y_stack[y_top - 1 - idx] = dreamvm_term::Term(Repr::Nil);
+                self.process.y_stack[y_top - 1 - idx] = dreamvm_term::Term::nil();
             }
             // Out-of-range: ignore; the slot was never allocated.
         }
@@ -12382,7 +12380,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Port-targeted send: `Port ! Msg` dispatches via OTP's
             // `erts_port_command` semantics rather than the process mailbox.
             // OTP: `bif.c:2541-2593` `do_send` `is_internal_port(to)` branch.
-            if let Repr::Port(p) = &to_term.0 {
+            if let ReprView::Port(p) = to_term.view() {
                 let port_id = p.inner().id();
                 let caller_pid = self.process.pid.inner().clone();
                 if let Some(port_table) = ctx.port_table.as_mut() {
@@ -12450,7 +12448,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // silent drop (the inner pid / alias / remote peer is just
             // gone); we propagate that as a no-op.
             let caller = self.process.pid.clone();
-            let target_was_atom = matches!(&to_term.0, Repr::Atom(_));
+            let target_was_atom = matches!(to_term.view(), ReprView::Atom(_));
             let delivered = ctx
                 .table
                 .deliver_send(caller.inner(), &to_term, msg_term.clone(), false)
@@ -12478,8 +12476,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         } else {
             // No self.process context: only Pid sends are supported.
-            match &to_term.0 {
-                Repr::Pid(_) => {}
+            match to_term.view() {
+                ReprView::Pid(_) => {}
                 _ => {
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::badarg_no_interner(),
@@ -12556,9 +12554,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ctx.table
                     .get_mut(&caller_erl_pid)
                     .and_then(|p| p.mailbox.peek_current().cloned())
-                    .unwrap_or(dreamvm_term::Term(Repr::Nil))
+                    .unwrap_or(dreamvm_term::Term::nil())
             } else {
-                dreamvm_term::Term(Repr::Nil)
+                dreamvm_term::Term::nil()
             };
             store_register(*dst, msg, self.process)?;
             self.process.ip += 1;
@@ -12885,8 +12883,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let v = eval_operand(src, self.process)?;
-        let arity = match &v.0 {
-            Repr::Tuple(elems) => elems.len() as u32,
+        let arity = match v.view() {
+            ReprView::Tuple(elems) => elems.len() as u32,
             _ => {
                 // Not a tuple: branch to fail (compiler always guards with
                 // is_tuple first; reaching here indicates a logic bug).
@@ -12954,14 +12952,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let src_val = eval_operand(src, self.process)?;
-        let new_tuple = match &src_val.0 {
-            Repr::Tuple(elems) => {
+        let new_tuple = match src_val.view() {
+            ReprView::Tuple(elems) => {
                 if elems.len() != *size as usize {
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::badarg_no_interner(),
                     ));
                 }
-                let mut new_elems = elems.clone();
+                let mut new_elems = elems.to_vec();
                 for (offset, val_op) in updates {
                     let val = eval_operand(val_op, self.process)?;
                     // offset is 1-based (BEAM tuple field index).
@@ -12974,7 +12972,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ));
                     }
                 }
-                Term(Repr::Tuple(new_elems))
+                Term::tuple(new_elems)
             }
             _ => {
                 return Err(InterpError::Exception(
@@ -13032,9 +13030,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             // Classify the timeout operand.
             let timeout_val = eval_operand(timeout, self.process)?;
-            let timeout_ms: Option<u64> = match &timeout_val.0 {
-                Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-                Repr::Int(n) if *n >= 0 => Some(*n as u64),
+            let timeout_ms: Option<u64> = match timeout_val.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
+                ReprView::Int(n) if n >= 0 => Some(n as u64),
                 // Negative, non-integer, or bigint (always out of the
                 // 0..=ERTS_MAX_PROCESS_TIMER ms range) timeout values are
                 // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
@@ -13236,12 +13234,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.x_regs[0].is_non_value() {
             // X[3] holds the exception class atom.
             let class_atom = self.process.x_regs[3].clone();
-            let is_throw = match &class_atom.0 {
-                Repr::Atom(idx) => idx.atom().as_str() == "throw",
+            let is_throw = match class_atom.view() {
+                ReprView::Atom(idx) => idx.atom().as_str() == "throw",
                 _ => false,
             };
-            let is_error = match &class_atom.0 {
-                Repr::Atom(idx) => idx.atom().as_str() == "error",
+            let is_error = match class_atom.view() {
+                ReprView::Atom(idx) => idx.atom().as_str() == "error",
                 _ => false,
             };
             if is_throw {
@@ -13395,14 +13393,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let reason_val = eval_operand(reason, self.process)?;
         // Reconstruct exception class from X[0] (set by try_case).
         let class_term = self.process.x_regs[0].clone();
-        let exc = match &class_term.0 {
-            Repr::Atom(a) if a.atom().as_str() == "throw" => {
+        let exc = match class_term.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "throw" => {
                 dreamvm_error::Exception::throw(reason_val)
             }
-            Repr::Atom(a) if a.atom().as_str() == "exit" => {
+            ReprView::Atom(a) if a.atom().as_str() == "exit" => {
                 dreamvm_error::Exception::exit(reason_val)
             }
-            Repr::Atom(a) if a.atom().as_str() == "error" => {
+            ReprView::Atom(a) if a.atom().as_str() == "error" => {
                 dreamvm_error::Exception::error(reason_val)
             }
             // X[0] can hold anything when this opcode is reached via the
@@ -13546,15 +13544,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         label: &'static str,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
-        let closure = match &fun_term.0 {
-            Repr::Fun(f) => f.as_ref().clone(),
+        let closure = match fun_term.view() {
+            ReprView::Fun(f) => f.clone(),
             _ => {
                 let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                 return Err(InterpError::Exception(exc));
             }
         };
         if closure.arity as usize != arity_usize {
-            let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                 Term::cons(self.process.x_regs[i].clone(), acc)
             });
             let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
@@ -13742,7 +13740,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let autoload_possible = self.proc_ctx.is_some()
                         && !self.process.autoload_already_failed(&closure.module);
                     if autoload_possible {
-                        let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                             Term::cons(self.process.x_regs[i].clone(), acc)
                         });
                         return self.signal_autoload(
@@ -13799,7 +13797,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let autoload_possible = self.proc_ctx.is_some()
                     && !self.process.autoload_already_failed(&closure.module);
                 if autoload_possible {
-                    let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                    let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                         Term::cons(self.process.x_regs[i].clone(), acc)
                     });
                     return self.signal_autoload(
@@ -13864,8 +13862,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mod_term = self.process.x_regs[arity_usize].clone();
         let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
         // Both M and F must be atoms.
-        let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
-            (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
+        let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
+            (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
             _ => {
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badarg_no_interner(),
@@ -14105,8 +14103,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         };
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term(Repr::Atom(mod_idx.clone())),
-                                Term(Repr::Atom(fun_idx.clone())),
+                                Term::atom_indexed(mod_idx.clone()),
+                                Term::atom_indexed(fun_idx.clone()),
                                 args_term,
                             ),
                         ));
@@ -14118,7 +14116,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     mod_idx.clone(),
                     fun_idx.clone(),
                     *arity,
-                    Term(Repr::Int(*arity as i64)),
+                    Term::int(*arity as i64),
                     ctx.code_server.is_some(),
                 );
             } else {
@@ -14133,8 +14131,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::undef_with_mfa_no_interner(
-                        Term(Repr::Atom(mod_idx.clone())),
-                        Term(Repr::Atom(fun_idx.clone())),
+                        Term::atom_indexed(mod_idx.clone()),
+                        Term::atom_indexed(fun_idx.clone()),
                         {
                             let mut list = Term::nil();
                             for arg in args.iter().rev() {
@@ -14170,8 +14168,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let arity_usize = *arity as usize;
         let mod_term = self.process.x_regs[arity_usize].clone();
         let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
-        let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
-            (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
+        let (mod_idx, fun_idx) = match (mod_term.view(), fun_term_arg.view()) {
+            (ReprView::Atom(m), ReprView::Atom(f)) => (m.clone(), f.clone()),
             _ => {
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badarg_no_interner(),
@@ -14308,7 +14306,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 mod_idx.clone(),
                 fun_idx.clone(),
                 *arity,
-                Term(Repr::Int(*arity as i64)),
+                Term::int(*arity as i64),
                 can_autoload,
             );
         }
@@ -14493,8 +14491,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::undef_with_mfa_no_interner(
-                            Term(Repr::Atom(mod_idx.clone())),
-                            Term(Repr::Atom(fun_idx.clone())),
+                            Term::atom_indexed(mod_idx.clone()),
+                            Term::atom_indexed(fun_idx.clone()),
                             self.args_list_for_undef(*arity),
                         ),
                     ));
@@ -14512,8 +14510,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::undef_with_mfa_no_interner(
-                    Term(Repr::Atom(mod_idx.clone())),
-                    Term(Repr::Atom(fun_idx.clone())),
+                    Term::atom_indexed(mod_idx.clone()),
+                    Term::atom_indexed(fun_idx.clone()),
                     self.args_list_for_undef(*arity),
                 ),
             ));
@@ -15113,16 +15111,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let v = eval_operand(src, self.process)?;
-        let req_arity = match eval_operand(arity, self.process)?.0 {
-            Repr::Int(n) => n as u32,
+        let req_arity = match eval_operand(arity, self.process)?.view() {
+            ReprView::Int(n) => n as u32,
             _ => {
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badarg_no_interner(),
                 ));
             }
         };
-        let is_fun_of_arity = match &v.0 {
-            Repr::Fun(f) => f.arity == req_arity,
+        let is_fun_of_arity = match v.view() {
+            ReprView::Fun(f) => f.arity == req_arity,
             _ => false,
         };
         if is_fun_of_arity {
@@ -15193,8 +15191,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // the atom `badarg` as a value, it does not raise.
         // (OTP `erts/emulator/beam/emu/instrs.tab:1253-1262`; the class check
         // mirrors `erlang:raise/3` at `erts/emulator/beam/bif.c:1539-1563`.)
-        let class = match &class_term.0 {
-            Repr::Atom(idx) => match idx.atom().as_str() {
+        let class = match class_term.view() {
+            ReprView::Atom(idx) => match idx.atom().as_str() {
                 "error" => dreamvm_error::Class::Error,
                 "exit" => dreamvm_error::Class::Exit,
                 "throw" => dreamvm_error::Class::Throw,
@@ -15815,8 +15813,8 @@ fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>)
             }
         }
     };
-    match term.0 {
-        Repr::Int(n) => Some(n),
+    match term.view() {
+        ReprView::Int(n) => Some(n),
         _ => None,
     }
 }
@@ -15891,15 +15889,15 @@ fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value
 /// Mirrors OTP's `fconv` (`float_instrs.tab`): small integer -> `(double)`,
 /// bignum -> `big_to_double`, float -> identity, anything else -> `badarith`.
 fn float_of_term(t: &Term) -> Option<f64> {
-    match &t.0 {
-        Repr::Float(d) => Some(*d),
-        Repr::Int(n) => Some(*n as f64),
+    match t.view() {
+        ReprView::Float(d) => Some(d),
+        ReprView::Int(n) => Some(n as f64),
         // Bignum -> double (OTP's `big_to_double`). Parsing the decimal string
         // yields the correctly-rounded nearest double without pulling a
         // `num-traits` dependency into the interpreter crate. An out-of-range
         // bignum parses to +/-inf; OTP's `big_to_double` returns `< 0` (->
         // badarith) in that case, so we reject a non-finite result.
-        Repr::BigInt(n) => {
+        ReprView::BigInt(n) => {
             let d: f64 = n.to_string().parse().ok()?;
             d.is_finite().then_some(d)
         }
@@ -16023,7 +16021,7 @@ fn build_stacktrace_term(
                 Some(args) => args.clone(),
                 None => Term::int(func.arity as i64),
             };
-            let info_term = extra_proplist.unwrap_or(Term(Repr::Nil));
+            let info_term = extra_proplist.unwrap_or(Term::nil());
             frames.push(Term::tuple(vec![
                 mod_term,
                 fun_term,
@@ -16051,7 +16049,7 @@ fn build_stacktrace_term(
         let ei_term = Term::atom(ei_atom.clone());
         Some(Term::cons(
             Term::tuple(vec![ei_term, map.clone()]),
-            Term(Repr::Nil),
+            Term::nil(),
         ))
     } else if with_ip_diagnostic {
         // OTP-compat location: `[{ip, N}]` for the uncaught-error capture
@@ -16064,7 +16062,7 @@ fn build_stacktrace_term(
         let ip_term = Term::atom(ip_atom.clone());
         Some(Term::cons(
             Term::tuple(vec![ip_term, Term::from(cur_ip as i64)]),
-            Term(Repr::Nil),
+            Term::nil(),
         ))
     } else {
         None
@@ -16084,7 +16082,7 @@ fn build_stacktrace_term(
             m.clone(),
             f.clone(),
             args_or_arity.clone(),
-            Term(Repr::Nil),
+            Term::nil(),
         ]));
     }
 
@@ -16163,10 +16161,10 @@ fn process_info_self_exec_state(
     //
     // For `self()`, pdict is live and readable here; return the real value so
     // `:dbg`'s `process_info(DbgPid, [{dictionary, node()}])` probe works.
-    if let Repr::Tuple(elems) = &key.0 {
+    if let ReprView::Tuple(elems) = key.view() {
         if elems.len() == 2 {
             use erly_symbols::Atom as EAtom;
-            let is_dict_key = matches!(&elems[0].0, Repr::Atom(idx)
+            let is_dict_key = matches!(elems[0].view(), ReprView::Atom(idx)
                 if idx.atom().as_str() == "dictionary");
             if is_dict_key {
                 let lookup_key = &elems[1];
@@ -16193,8 +16191,8 @@ fn process_info_self_exec_state(
         return None;
     }
 
-    let key_name = match &key.0 {
-        Repr::Atom(idx) => idx.atom(),
+    let key_name = match key.view() {
+        ReprView::Atom(idx) => idx.atom(),
         _ => return None,
     };
     let key_str = key_name.as_str();
@@ -16227,7 +16225,7 @@ fn process_info_self_exec_state(
                         Term::tuple(vec![m_term, f_term, a_term])
                     } else {
                         // current_location: {M, F, A, []}.
-                        Term::tuple(vec![m_term, f_term, a_term, Term(Repr::Nil)])
+                        Term::tuple(vec![m_term, f_term, a_term, Term::nil()])
                     }
                 }
                 // No identifiable frame: OTP returns `undefined`.
@@ -16361,7 +16359,7 @@ fn serve_introspect_items(
             // degrade to an empty stacktrace rather than panic on user-facing
             // infrastructure (resilience.md).
             process_info_self_exec_state(&key, cur_module, cur_ip, call_stack, pdict)
-                .unwrap_or_else(|| Term::tuple(vec![key, Term(Repr::Nil)]))
+                .unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
         }
     }
 }
@@ -16369,8 +16367,8 @@ fn serve_introspect_items(
 /// Whether `pid_term` refers to the running process `self_pid` -- the gate for
 /// serving the execution-state `process_info` keys from the interpreter.
 fn process_info_targets_self(pid_term: &Term, self_pid: &Pid) -> bool {
-    match &pid_term.0 {
-        Repr::Pid(p) => p.as_ref() == self_pid,
+    match pid_term.view() {
+        ReprView::Pid(p) => p == self_pid,
         _ => false,
     }
 }
@@ -16489,7 +16487,7 @@ fn raise_exception<P: SchedulingPolicy>(
         process.y_top = y_target;
         if process.y_stack.len() < y_target {
             // Defensive: should not occur in correct bytecode.
-            process.y_stack.resize(y_target, Term(Repr::Nil));
+            process.y_stack.resize(y_target, Term::nil());
         }
 
         // Set up exception registers per OTP beam_common.c:524-545.
@@ -16589,7 +16587,7 @@ mod tests {
     use dreamvm_ets::{TableOptions, TableType};
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
-    use dreamvm_term::{AtomIndex, FunClosure, Repr, Term};
+    use dreamvm_term::{AtomIndex, FunClosure, ReprOwned, ReprView, Term};
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -16638,8 +16636,8 @@ mod tests {
             Term::tuple(vec![Term::atom(
                 erly_symbols::Atom::from_utf8(b"user").unwrap(),
             )]),
-            Term::cons(Term::from(1i64), Term(Repr::Nil)),
-            Term(Repr::Nil),
+            Term::cons(Term::from(1i64), Term::nil()),
+            Term::nil(),
         ];
         for flag in cases {
             assert_eq!(
@@ -16659,8 +16657,8 @@ mod tests {
         let answer = init_get_argument_answer(&flag, Some("/opt/otp"), None).expect("Some(...)");
 
         // Walk the shape: {ok, [[$/, $o, $p, $t, $/, $o, $t, $p]]}.
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(tuple.len(), 2);
@@ -16669,27 +16667,27 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
         // tuple[1] is [[Charlist]] -- two layers of cons.
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        assert_eq!(outer.1, Term::nil(), "outer list must be one element");
         // outer.0 is the inner [Charlist] -- a one-element list of the
         // charlist. Walk into the inner cons and assert the codepoints.
-        let inner_cons = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let inner_cons = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
-        assert_eq!(inner_cons.1, Term(Repr::Nil), "inner list must be one elem");
+        assert_eq!(inner_cons.1, Term::nil(), "inner list must be one elem");
         let mut chars: Vec<char> = Vec::new();
         let mut cur = inner_cons.0;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (h, t) = *cell;
-                    let cp = match h.into_repr() {
-                        Repr::Int(n) => n,
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (h, t) = (cell_h, cell_t);
+                    let cp = match h.into_repr_owned() {
+                        ReprOwned::Int(n) => n,
                         other => panic!("expected Int codepoint, got {other:?}"),
                     };
                     chars.push(char::from_u32(cp as u32).unwrap());
@@ -16783,8 +16781,8 @@ mod tests {
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
         // Walk shape `{ok, [["foo"]]}`.
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(tuple.len(), 2);
@@ -16792,16 +16790,16 @@ mod tests {
             tuple[0],
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
-        let inner = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        assert_eq!(outer.1, Term::nil(), "outer list must be one element");
+        let inner = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
-        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(inner.1, Term::nil(), "inner list must be one element");
         assert_eq!(charlist_to_string(inner.0), "foo");
     }
 
@@ -16839,24 +16837,24 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(
             tuple[0],
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
-        let inner = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        assert_eq!(outer.1, Term::nil(), "outer list must be one element");
+        let inner = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
-        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(inner.1, Term::nil(), "inner list must be one element");
         assert_eq!(
             charlist_to_string(inner.0),
             "peer",
@@ -16874,24 +16872,24 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(
             tuple[0],
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
-        let inner = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        assert_eq!(outer.1, Term::nil(), "outer list must be one element");
+        let inner = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
-        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(inner.1, Term::nil(), "inner list must be one element");
         assert_eq!(
             charlist_to_string(inner.0),
             "dreamvm_user_io",
@@ -16910,8 +16908,8 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(
@@ -16921,12 +16919,12 @@ mod tests {
         let mut got: Vec<String> = Vec::new();
         let mut cur = tuple[1].clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    let inner_cons = match head.into_repr() {
-                        Repr::Cons(c) => *c,
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    let inner_cons = match head.into_repr_owned() {
+                        ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
                         other => panic!("expected inner Cons, got {other:?}"),
                     };
                     got.push(charlist_to_string(inner_cons.0));
@@ -16977,20 +16975,20 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(
             tuple[0],
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        let inner = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let inner = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
         assert_eq!(
@@ -17063,20 +17061,20 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"pa").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         // Outer list has two elements; each is a one-element list.
         let mut got: Vec<String> = Vec::new();
         let mut cur = tuple[1].clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    let inner_cons = match head.into_repr() {
-                        Repr::Cons(c) => *c,
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    let inner_cons = match head.into_repr_owned() {
+                        ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
                         other => panic!("expected inner Cons, got {other:?}"),
                     };
                     got.push(charlist_to_string(inner_cons.0));
@@ -17096,16 +17094,16 @@ mod tests {
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"noshell").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
 
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        assert_eq!(outer.0, Term(Repr::Nil), "inner list must be empty");
-        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        assert_eq!(outer.0, Term::nil(), "inner list must be empty");
+        assert_eq!(outer.1, Term::nil(), "outer list must be one element");
     }
 
     #[test]
@@ -17132,20 +17130,20 @@ mod tests {
         // `{ok, [["embedded"]]}` -- the canonical DREAM default.
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"mode").unwrap());
         let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
-        let tuple = match answer.into_repr() {
-            Repr::Tuple(elems) => elems,
+        let tuple = match answer.into_repr_owned() {
+            ReprOwned::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
         assert_eq!(
             tuple[0],
             Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
         );
-        let outer = match &tuple[1].0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let outer = match tuple[1].view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected outer Cons, got {other:?}"),
         };
-        let inner_cons = match &outer.0.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
+        let inner_cons = match outer.0.view() {
+            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
             other => panic!("expected inner Cons, got {other:?}"),
         };
         let mode = charlist_to_string(inner_cons.0.clone());
@@ -17163,20 +17161,20 @@ mod tests {
             let flag = Term::atom(erly_symbols::Atom::from_utf8(b"mode").unwrap());
             let answer =
                 init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
-            let tuple = match answer.into_repr() {
-                Repr::Tuple(elems) => elems,
+            let tuple = match answer.into_repr_owned() {
+                ReprOwned::Tuple(elems) => elems,
                 other => panic!("expected Tuple, got {other:?}"),
             };
             assert_eq!(
                 tuple[0],
                 Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
             );
-            let outer = match &tuple[1].0 {
-                Repr::Cons(c) => c.as_ref().clone(),
+            let outer = match tuple[1].view() {
+                ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
                 other => panic!("expected outer Cons, got {other:?}"),
             };
-            let inner_cons = match &outer.0.0 {
-                Repr::Cons(c) => c.as_ref().clone(),
+            let inner_cons = match outer.0.view() {
+                ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
                 other => panic!("expected inner Cons, got {other:?}"),
             };
             let got = charlist_to_string(inner_cons.0.clone());
@@ -17195,19 +17193,19 @@ mod tests {
         let mut found_mode: Option<String> = None;
         let mut cur = list;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Tuple(elems) = &head.0
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Tuple(elems) = head.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == "mode"
                     {
                         // Value is a singleton list containing a charlist.
                         let val_list = elems[1].clone();
-                        if let Repr::Cons(outer) = val_list.into_repr() {
-                            let charlist = outer.0.clone();
+                        if let ReprOwned::Cons(outer_h, _outer_t) = val_list.into_repr_owned() {
+                            let charlist = outer_h.clone();
                             found_mode = Some(charlist_to_string(charlist));
                         }
                     }
@@ -17233,8 +17231,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn atom_str(t: &Term) -> &str {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str(),
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str(),
             other => panic!("expected Atom, got {other:?}"),
         }
     }
@@ -17330,11 +17328,11 @@ mod tests {
     }
 
     fn is_ok_atom(t: &Term) -> bool {
-        matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
     }
 
     fn is_badarg(exc: &Exception) -> bool {
-        matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg")
+        matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
     }
 
     #[test]
@@ -17349,7 +17347,7 @@ mod tests {
 
     #[test]
     fn init_stop_1_integer_sets_halt_code_and_returns_ok() {
-        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(42))]);
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term::int(42)]);
         assert!(
             matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
             "init:stop/1 integer must return ok, got {result:?}"
@@ -17363,7 +17361,7 @@ mod tests {
 
     #[test]
     fn init_stop_1_zero_is_clean_exit() {
-        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(0))]);
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term::int(0)]);
         assert!(matches!(result, Some(Ok(_))), "init:stop(0) must return ok");
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
     }
@@ -17392,7 +17390,7 @@ mod tests {
         // Build a bytelist: "stop reason" -- all chars are ASCII (bytes 0..=127).
         let mut status = Term::nil();
         for b in b"stop reason".iter().rev() {
-            status = Term::cons(Term(Repr::Int(*b as i64)), status);
+            status = Term::cons(Term::int(*b as i64), status);
         }
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
@@ -17411,7 +17409,7 @@ mod tests {
     #[test]
     fn init_stop_1_bytelist_high_latin1_exits_one() {
         // Build a list with byte value 200 (valid latin-1, 0..=255).
-        let status = Term::cons(Term(Repr::Int(200)), Term(Repr::Nil));
+        let status = Term::cons(Term::int(200), Term::nil());
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
             matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
@@ -17425,7 +17423,7 @@ mod tests {
     #[test]
     fn init_stop_1_charlist_with_high_codepoint_raises_badarg() {
         // Unicode snowflake U+2603 (codepoint 9731 > 255) is not a valid bytelist.
-        let status = Term::cons(Term(Repr::Int(0x2603)), Term(Repr::Nil));
+        let status = Term::cons(Term::int(0x2603), Term::nil());
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
             matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
@@ -17487,7 +17485,7 @@ mod tests {
         let Some(Ok(term)) = result else {
             panic!("init:script_id/0 must be intercepted and return Ok, got {result:?}");
         };
-        let Repr::Tuple(elems) = &term.0 else {
+        let ReprView::Tuple(elems) = term.view() else {
             panic!("init:script_id/0 must return a 2-tuple, got {term:?}");
         };
         assert_eq!(
@@ -17518,12 +17516,12 @@ mod tests {
         let mut chars: Vec<char> = Vec::new();
         let mut cur = term;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (h, t) = *cell;
-                    let cp = match h.into_repr() {
-                        Repr::Int(n) => n,
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (h, t) = (cell_h, cell_t);
+                    let cp = match h.into_repr_owned() {
+                        ReprOwned::Int(n) => n,
                         other => panic!("expected Int codepoint, got {other:?}"),
                     };
                     chars.push(char::from_u32(cp as u32).unwrap());
@@ -17576,10 +17574,10 @@ mod tests {
         let mut result = Vec::new();
         let mut cur = term;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
                     result.push(charlist_to_string(head));
                     cur = tail;
                 }
@@ -17598,7 +17596,7 @@ mod tests {
             call_dispatch_init_with_init_args("get_plain_arguments", &init_args).expect("Some");
         let term = result.expect("Ok(term)");
         assert!(
-            matches!(term.0, Repr::Nil),
+            matches!(term.view(), ReprView::Nil),
             "get_plain_arguments/0 must return [] when no -extra was given, got {term:?}"
         );
     }
@@ -17665,7 +17663,7 @@ mod tests {
         let result = dispatch_init(&mut process, &mut ctx, "get_plain_arguments", 0).expect("Some");
         let term = result.expect("Ok(term)");
         assert!(
-            matches!(term.0, Repr::Nil),
+            matches!(term.view(), ReprView::Nil),
             "get_plain_arguments/0 must return [] when init_args is None, got {term:?}"
         );
     }
@@ -17673,13 +17671,13 @@ mod tests {
     fn get_arguments_contains_key(answer: Term, key: &str) -> bool {
         let mut cur = answer;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => return false,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Tuple(elems) = &head.0
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => return false,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Tuple(elems) = head.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == key
                     {
                         return true;
@@ -17785,10 +17783,10 @@ mod tests {
 
         // Attributes: [{vsn, [1]}] -- a typical OTP attribute shape.
         let vsn_atom = Term::atom(Sym::from_utf8(b"vsn").unwrap());
-        let vsn_list = Term::cons(Term::from(1i64), Term(Repr::Nil));
+        let vsn_list = Term::cons(Term::from(1i64), Term::nil());
         let attributes = Some(Term::cons(
             Term::tuple(vec![vsn_atom, vsn_list]),
-            Term(Repr::Nil),
+            Term::nil(),
         ));
 
         let metadata = ModuleMetadata {
@@ -17819,13 +17817,13 @@ mod tests {
         // /1 returns a proper list; flatten and check each pair's key.
         let mut keys: Vec<String> = Vec::new();
         let mut cur = &result;
-        while let Repr::Cons(cell) = &cur.0 {
-            if let Repr::Tuple(elems) = &cell.0.0
-                && let Repr::Atom(a) = &elems[0].0
+        while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+            if let ReprView::Tuple(elems) = cell_h.view()
+                && let ReprView::Atom(a) = elems[0].view()
             {
                 keys.push(a.atom().as_str().to_string());
             }
-            cur = &cell.1;
+            cur = cell_t;
         }
         assert_eq!(
             keys,
@@ -17851,17 +17849,20 @@ mod tests {
             dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
                 .unwrap();
         // Expect a single {public_fun, 0} pair.
-        let Repr::Cons(cell) = &result.0 else {
+        let ReprView::Cons(cell_h, cell_t) = result.view() else {
             panic!("exports must be a non-empty list, got {result:?}");
         };
-        let Repr::Tuple(elems) = &cell.0.0 else {
+        let ReprView::Tuple(elems) = cell_h.view() else {
             panic!("exports head must be a tuple");
         };
-        let Repr::Atom(name) = &elems[0].0 else {
+        let ReprView::Atom(name) = elems[0].view() else {
             panic!("exports tuple's first must be an atom");
         };
         assert_eq!(name.atom().as_str(), "public_fun");
-        assert!(matches!(cell.1.0, Repr::Nil), "exports list has one entry");
+        assert!(
+            matches!(cell_t.view(), ReprView::Nil),
+            "exports list has one entry"
+        );
     }
 
     #[test]
@@ -17876,13 +17877,13 @@ mod tests {
         // Both public_fun and private_fun must appear.
         let mut names: Vec<String> = Vec::new();
         let mut cur = &result;
-        while let Repr::Cons(cell) = &cur.0 {
-            if let Repr::Tuple(elems) = &cell.0.0
-                && let Repr::Atom(a) = &elems[0].0
+        while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+            if let ReprView::Tuple(elems) = cell_h.view()
+                && let ReprView::Atom(a) = elems[0].view()
             {
                 names.push(a.atom().as_str().to_string());
             }
-            cur = &cell.1;
+            cur = cell_t;
         }
         assert_eq!(names, vec!["public_fun", "private_fun"]);
     }
@@ -17909,7 +17910,7 @@ mod tests {
             dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
                 .unwrap();
         // The lowered attributes term: [{vsn, [1]}].
-        assert!(matches!(result.0, Repr::Cons(_)));
+        assert!(matches!(result.view(), ReprView::Cons(_, _)));
     }
 
     #[test]
@@ -18139,7 +18140,7 @@ mod tests {
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term(Repr::Nil)),
+                src: Operand::Literal(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise, // ip 7
@@ -18158,7 +18159,7 @@ mod tests {
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term(Repr::Nil)),
+                src: Operand::Literal(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise, // ip 15
@@ -18212,7 +18213,7 @@ mod tests {
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term(Repr::Nil)),
+                src: Operand::Literal(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise,
@@ -18618,11 +18619,11 @@ mod tests {
     fn is_integer_passes_for_bignum() {
         let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let big = Term(Repr::BigInt(Box::new(
+        let big = Term::bigint(
             "99999999999999999999999999"
                 .parse::<num_bigint::BigInt>()
                 .unwrap(),
-        )));
+        );
 
         let module = minimal_module(vec![
             Instruction::IsInteger {
@@ -18665,7 +18666,7 @@ mod tests {
             .collect();
         let big_map = Term::map_from_pairs(pairs);
         assert!(
-            matches!(big_map.0, Repr::HamtMap(_)),
+            matches!(big_map.view(), ReprView::HamtMap(_)),
             "64 entries must build a HamtMap, got {:?}",
             std::mem::discriminant(&big_map.0)
         );
@@ -18942,7 +18943,7 @@ mod tests {
         let result = call_function(
             &module,
             func,
-            &[Term::from(1i64), Term(Repr::Float(1.0))],
+            &[Term::from(1i64), Term::float(1.0)],
             &bif_table,
         )
         .unwrap();
@@ -19282,7 +19283,7 @@ mod tests {
         let expected_idx = atom_table.intern("true").unwrap();
         assert_eq!(
             result,
-            Term(Repr::Atom(expected_idx)),
+            Term::atom_indexed(expected_idx),
             "CallExt erlang:is_integer/1 on 42 must return true"
         );
     }
@@ -19459,7 +19460,7 @@ mod tests {
 
         // The result must be a Pid equal to the caller's Pid.
         assert!(
-            matches!(&result.0, Repr::Pid(p) if p.as_ref() == &caller_pid),
+            matches!(result.view(), ReprView::Pid(p) if p == &caller_pid),
             "dispatch_loop ProcessBifTable fallback for erlang:self/0 must return the caller Pid; \
              got: {result:?}"
         );
@@ -19517,11 +19518,11 @@ mod tests {
         let mut count = 0usize;
         let mut cur = &trace;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(_pair_h, pair_t) => {
                     count += 1;
-                    cur = &pair.1;
+                    cur = pair_t;
                 }
                 other => panic!("malformed stacktrace list tail: {other:?}"),
             }
@@ -19579,29 +19580,26 @@ mod tests {
         }];
 
         // error(my_reason, [1, 2]) -- the Args list for the top frame.
-        let args_list = Term::cons(
-            Term::from(1i64),
-            Term::cons(Term::from(2i64), Term(Repr::Nil)),
-        );
+        let args_list = Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil()));
 
         let trace =
             build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false, None);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
-        let head = match &trace.0 {
-            Repr::Cons(pair) => &pair.0,
+        let head = match trace.view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
             other => panic!("stacktrace must be a non-empty list; got {other:?}"),
         };
-        match &head.0 {
-            Repr::Tuple(elems) if elems.len() == 4 => {
+        match head.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
                 assert_eq!(
                     elems[2], args_list,
                     "top frame's 3rd element must be the error/2 Args list [1,2], not arity"
                 );
                 assert_ne!(
                     elems[2],
-                    Term(Repr::Int(2)),
+                    Term::int(2),
                     "top frame must NOT report the arity when error/2 supplies an arglist"
                 );
             }
@@ -19609,19 +19607,19 @@ mod tests {
         }
 
         // The deeper (caller) frame still reports its arity, not the arglist.
-        let tail = match &trace.0 {
-            Repr::Cons(pair) => &pair.1,
+        let tail = match trace.view() {
+            ReprView::Cons(_pair_h, pair_t) => pair_t,
             _ => unreachable!(),
         };
-        let second = match &tail.0 {
-            Repr::Cons(pair) => &pair.0,
+        let second = match tail.view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
             other => panic!("expected a second frame; got {other:?}"),
         };
-        match &second.0 {
-            Repr::Tuple(elems) if elems.len() == 4 => {
+        match second.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
                 assert_eq!(
                     elems[2],
-                    Term(Repr::Int(2)),
+                    Term::int(2),
                     "deeper frames keep arity; only the top frame gets the arglist"
                 );
             }
@@ -19675,24 +19673,24 @@ mod tests {
         }];
 
         // The error_info map: an empty map #{} is a valid EEP-54 map term.
-        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
+        let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
 
         let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, Some(&map));
 
         // Top (head) frame: Extra must be `[{error_info, #{}}]`.
-        let head = match &trace.0 {
-            Repr::Cons(pair) => &pair.0,
+        let head = match trace.view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
             other => panic!("expected non-empty list; got {other:?}"),
         };
-        match &head.0 {
-            Repr::Tuple(elems) if elems.len() == 4 => {
+        match head.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
                 // 4th element must be [{error_info, Map}].
-                match &elems[3].0 {
-                    Repr::Cons(pair) => {
-                        match &pair.0.0 {
-                            Repr::Tuple(kv) if kv.len() == 2 => {
-                                match &kv[0].0 {
-                                    Repr::Atom(a) => assert_eq!(
+                match elems[3].view() {
+                    ReprView::Cons(pair_h, pair_t) => {
+                        match pair_h.view() {
+                            ReprView::Tuple(kv) if kv.len() == 2 => {
+                                match kv[0].view() {
+                                    ReprView::Atom(a) => assert_eq!(
                                         a.atom().as_str(),
                                         "error_info",
                                         "Extra key must be 'error_info'"
@@ -19704,8 +19702,8 @@ mod tests {
                             other => panic!("expected 2-tuple in Extra list; got {other:?}"),
                         }
                         assert_eq!(
-                            pair.1,
-                            Term(Repr::Nil),
+                            *pair_t,
+                            Term::nil(),
                             "Extra list must have exactly one entry"
                         );
                     }
@@ -19716,18 +19714,18 @@ mod tests {
         }
 
         // Deeper (second) frame: Extra must be `[]`.
-        let second = match &trace.0 {
-            Repr::Cons(pair) => match &pair.1.0 {
-                Repr::Cons(pair2) => &pair2.0,
+        let second = match trace.view() {
+            ReprView::Cons(_pair_h, pair_t) => match pair_t.view() {
+                ReprView::Cons(pair2_h, _pair2_t) => pair2_h,
                 other => panic!("expected second frame; got {other:?}"),
             },
             _ => unreachable!(),
         };
-        match &second.0 {
-            Repr::Tuple(elems) if elems.len() == 4 => {
+        match second.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
                 assert_eq!(
                     elems[3],
-                    Term(Repr::Nil),
+                    Term::nil(),
                     "deeper frames must carry [] as Extra, not error_info"
                 );
             }
@@ -19759,15 +19757,15 @@ mod tests {
 
         let trace = build_stacktrace_term(&module, 0, &[], None, None, false, None);
 
-        let head = match &trace.0 {
-            Repr::Cons(pair) => &pair.0,
+        let head = match trace.view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
             other => panic!("expected non-empty list; got {other:?}"),
         };
-        match &head.0 {
-            Repr::Tuple(elems) if elems.len() == 4 => {
+        match head.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
                 assert_eq!(
                     elems[3],
-                    Term(Repr::Nil),
+                    Term::nil(),
                     "top frame Extra must be [] when no error_info is set"
                 );
             }
@@ -19839,26 +19837,26 @@ mod tests {
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        match &result.0 {
-            Repr::Tuple(kv) if kv.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(kv) if kv.len() == 2 => {
                 assert!(
-                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_function"),
+                    matches!(kv[0].view(), ReprView::Atom(a) if a.atom().as_str() == "current_function"),
                     "key tag must be current_function; got {:?}",
                     kv[0]
                 );
-                match &kv[1].0 {
-                    Repr::Tuple(mfa) if mfa.len() == 3 => {
+                match kv[1].view() {
+                    ReprView::Tuple(mfa) if mfa.len() == 3 => {
                         assert!(
-                            matches!(&mfa[0].0, Repr::Atom(a) if a.atom().as_str() == "pi_test"),
+                            matches!(mfa[0].view(), ReprView::Atom(a) if a.atom().as_str() == "pi_test"),
                             "module must be pi_test; got {:?}",
                             mfa[0]
                         );
                         assert!(
-                            matches!(&mfa[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                            matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "caller"),
                             "function must be caller; got {:?}",
                             mfa[1]
                         );
-                        assert_eq!(mfa[2], Term(Repr::Int(0)), "arity must be 0");
+                        assert_eq!(mfa[2], Term::int(0), "arity must be 0");
                     }
                     other => panic!("expected {{M, F, A}} tuple, got {other:?}"),
                 }
@@ -19882,21 +19880,21 @@ mod tests {
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        match &result.0 {
-            Repr::Tuple(kv) if kv.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(kv) if kv.len() == 2 => {
                 assert!(
-                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_location"),
+                    matches!(kv[0].view(), ReprView::Atom(a) if a.atom().as_str() == "current_location"),
                     "key tag must be current_location; got {:?}",
                     kv[0]
                 );
-                match &kv[1].0 {
-                    Repr::Tuple(mfa) if mfa.len() == 4 => {
+                match kv[1].view() {
+                    ReprView::Tuple(mfa) if mfa.len() == 4 => {
                         assert!(
-                            matches!(&mfa[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                            matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "caller"),
                             "function must be caller; got {:?}",
                             mfa[1]
                         );
-                        assert_eq!(mfa[3], Term(Repr::Nil), "v0.4 location must be []");
+                        assert_eq!(mfa[3], Term::nil(), "v0.4 location must be []");
                     }
                     other => panic!("expected {{M, F, A, Loc}} tuple, got {other:?}"),
                 }
@@ -19921,29 +19919,29 @@ mod tests {
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        match &result.0 {
-            Repr::Tuple(kv) if kv.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(kv) if kv.len() == 2 => {
                 assert!(
-                    matches!(&kv[0].0, Repr::Atom(a) if a.atom().as_str() == "current_stacktrace"),
+                    matches!(kv[0].view(), ReprView::Atom(a) if a.atom().as_str() == "current_stacktrace"),
                     "key tag must be current_stacktrace; got {:?}",
                     kv[0]
                 );
                 // Head of the trace is the calling frame: {pi_test, caller, 0, []}.
-                match &kv[1].0 {
-                    Repr::Cons(pair) => match &pair.0.0 {
-                        Repr::Tuple(frame) if frame.len() == 4 => {
+                match kv[1].view() {
+                    ReprView::Cons(pair_h, _pair_t) => match pair_h.view() {
+                        ReprView::Tuple(frame) if frame.len() == 4 => {
                             assert!(
-                                matches!(&frame[0].0, Repr::Atom(a) if a.atom().as_str() == "pi_test"),
+                                matches!(frame[0].view(), ReprView::Atom(a) if a.atom().as_str() == "pi_test"),
                                 "head frame module must be pi_test; got {:?}",
                                 frame[0]
                             );
                             assert!(
-                                matches!(&frame[1].0, Repr::Atom(a) if a.atom().as_str() == "caller"),
+                                matches!(frame[1].view(), ReprView::Atom(a) if a.atom().as_str() == "caller"),
                                 "head frame function must be caller; got {:?}",
                                 frame[1]
                             );
-                            assert_eq!(frame[2], Term(Repr::Int(0)), "head frame arity must be 0");
-                            assert_eq!(frame[3], Term(Repr::Nil), "head frame loc must be []");
+                            assert_eq!(frame[2], Term::int(0), "head frame arity must be 0");
+                            assert_eq!(frame[3], Term::nil(), "head frame loc must be []");
                         }
                         other => panic!("expected {{M,F,A,Loc}} head frame, got {other:?}"),
                     },
@@ -19989,12 +19987,12 @@ mod tests {
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // Expect `{{dictionary, mykey}, 42}`.
-        let Repr::Tuple(outer) = &result.0 else {
+        let ReprView::Tuple(outer) = result.view() else {
             panic!("expected 2-tuple result, got {result:?}");
         };
         assert_eq!(outer.len(), 2, "result must be a 2-tuple");
         // Key: `{dictionary, mykey}`.
-        let Repr::Tuple(key_inner) = &outer[0].0 else {
+        let ReprView::Tuple(key_inner) = outer[0].view() else {
             panic!(
                 "result key must be a tuple {{dictionary, Key}}, got {:?}",
                 outer[0]
@@ -20002,12 +20000,12 @@ mod tests {
         };
         assert_eq!(key_inner.len(), 2);
         assert!(
-            matches!(&key_inner[0].0, Repr::Atom(a) if a.atom().as_str() == "dictionary"),
+            matches!(key_inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "dictionary"),
             "key[0] must be `dictionary`, got {:?}",
             key_inner[0]
         );
         assert!(
-            matches!(&key_inner[1].0, Repr::Atom(a) if a.atom().as_str() == "mykey"),
+            matches!(key_inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "mykey"),
             "key[1] must be `mykey`, got {:?}",
             key_inner[1]
         );
@@ -20038,12 +20036,12 @@ mod tests {
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // Expect `{{dictionary, absent_key}, undefined}`.
-        let Repr::Tuple(outer) = &result.0 else {
+        let ReprView::Tuple(outer) = result.view() else {
             panic!("expected 2-tuple result, got {result:?}");
         };
         assert_eq!(outer.len(), 2, "result must be a 2-tuple");
         assert!(
-            matches!(&outer[1].0, Repr::Atom(a) if a.atom().as_str() == "undefined"),
+            matches!(outer[1].view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
             "absent key must return `undefined`, got {:?}",
             outer[1]
         );
@@ -20078,10 +20076,10 @@ mod tests {
             "apply_fun non-fun exception class must be Error"
         );
         // Reason must be {badfun, 42}.
-        match &exc.value.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match exc.value.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badfun"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badfun"),
                     "exception reason tag must be 'badfun'; got {:?}",
                     elems[0]
                 );
@@ -20215,7 +20213,7 @@ mod tests {
             .expect_err("apply_fun at the cap must refuse with an exception");
         assert_eq!(exc.class, Class::Error);
         assert!(
-            matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "system_limit"),
+            matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "system_limit"),
             "expected error:system_limit, got {:?}",
             exc.value
         );
@@ -20257,7 +20255,7 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error, "expected error class");
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "undef"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
                     "expected error:undef, got {:?}",
                     exc.value
                 );
@@ -20286,7 +20284,7 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "undef"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
                     "expected error:undef, got {:?}",
                     exc.value
                 );
@@ -20339,10 +20337,10 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 // value must be {case_clause, 99}
-                match &exc.value.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
+                match exc.value.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
                         assert!(
-                            matches!(&elems[0].0, Repr::Atom(_)),
+                            matches!(elems[0].view(), ReprView::Atom(_)),
                             "first elem must be atom case_clause"
                         );
                         assert_eq!(elems[1], Term::from(99i64));
@@ -20393,10 +20391,10 @@ mod tests {
         process.ip = 0;
         // Must NOT escape as Err -- the catch frame handles it.
         let result = run(&mut process, &module, &bif_table, None).unwrap();
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "first elem must be atom case_clause"
                 );
                 assert_eq!(elems[1], Term::from(99i64));
@@ -20790,8 +20788,8 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // Result should be #{a => 99}
-        match &result.0 {
-            Repr::Map(pairs) => {
+        match result.view() {
+            ReprView::Map(pairs) => {
                 assert_eq!(pairs.len(), 1);
                 assert_eq!(pairs[0].0, key);
                 assert_eq!(pairs[0].1, new_val);
@@ -20821,8 +20819,8 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // Result should be {1, 99, 3}
-        match &result.0 {
-            Repr::Tuple(elems) => {
+        match result.view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 3);
                 assert_eq!(elems[0], Term::from(1i64));
                 assert_eq!(elems[1], Term::from(99i64));
@@ -20838,7 +20836,7 @@ mod tests {
         let result = run_fixture("jump_test", "branch", &[Term::from(1i64)]).unwrap();
         let atom_table = make_atom_table();
         let yes_idx = atom_table.intern("yes").unwrap();
-        assert!(matches!(&result.0, Repr::Atom(a) if *a == yes_idx));
+        assert!(matches!(result.view(), ReprView::Atom(a) if *a == yes_idx));
     }
 
     #[test]
@@ -20846,7 +20844,7 @@ mod tests {
         let result = run_fixture("jump_test", "branch", &[Term::from(0i64)]).unwrap();
         let atom_table = make_atom_table();
         let no_idx = atom_table.intern("no").unwrap();
-        assert!(matches!(&result.0, Repr::Atom(a) if *a == no_idx));
+        assert!(matches!(result.view(), ReprView::Atom(a) if *a == no_idx));
     }
 
     #[test]
@@ -20856,7 +20854,7 @@ mod tests {
         let arg = Term::atom_indexed(a_idx);
         let result = run_fixture("function_clause_test", "test", &[arg]).unwrap();
         let hit_a_idx = atom_table.intern("hit_a").unwrap();
-        assert!(matches!(&result.0, Repr::Atom(a) if *a == hit_a_idx));
+        assert!(matches!(result.view(), ReprView::Atom(a) if *a == hit_a_idx));
     }
 
     // OTP compiles `test(a) -> hit_a; test(b) -> hit_b.` to `select_val` with
@@ -20879,7 +20877,7 @@ mod tests {
                 assert_eq!(exc.class, Class::Error);
                 // The exception value is the atom `function_clause`.
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "function_clause"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "function_clause"),
                     "expected function_clause atom, got {:?}",
                     exc.value
                 );
@@ -20890,7 +20888,7 @@ mod tests {
 
     #[test]
     fn fixture_cons_ops_head() {
-        let cons = Term::cons(Term::from(42i64), Term(Repr::Nil));
+        let cons = Term::cons(Term::from(42i64), Term::nil());
         let result = run_fixture("cons_ops_test", "head", &[cons]).unwrap();
         assert_eq!(result, Term::from(42i64));
     }
@@ -20908,7 +20906,7 @@ mod tests {
         let result = run_fixture("select_arity_test", "arity", &[t1]).unwrap();
         let atom_table = make_atom_table();
         let one_idx = atom_table.intern("one").unwrap();
-        assert!(matches!(&result.0, Repr::Atom(a) if *a == one_idx));
+        assert!(matches!(result.view(), ReprView::Atom(a) if *a == one_idx));
     }
 
     #[test]
@@ -20917,7 +20915,7 @@ mod tests {
         let result = run_fixture("select_arity_test", "arity", &[t2]).unwrap();
         let atom_table = make_atom_table();
         let two_idx = atom_table.intern("two").unwrap();
-        assert!(matches!(&result.0, Repr::Atom(a) if *a == two_idx));
+        assert!(matches!(result.view(), ReprView::Atom(a) if *a == two_idx));
     }
 
     #[test]
@@ -20937,15 +20935,15 @@ mod tests {
         let atom_table = make_atom_table();
         let point_idx = atom_table.intern("point").unwrap();
         let src = Term::tuple(vec![
-            Term(Repr::Atom(point_idx)),
+            Term::atom_indexed(point_idx),
             Term::from(1i64),
             Term::from(2i64),
             Term::from(3i64),
         ]);
         let result = run_fixture("update_record_test", "shift_x", &[src, Term::from(10i64)]);
         match result {
-            Ok(t) => match &t.0 {
-                Repr::Tuple(elems) if elems.len() == 4 => {
+            Ok(t) => match t.view() {
+                ReprView::Tuple(elems) if elems.len() == 4 => {
                     assert_eq!(elems[1], Term::from(11i64), "x should be 11");
                     assert_eq!(elems[2], Term::from(2i64), "y should stay 2");
                 }
@@ -20982,7 +20980,7 @@ mod tests {
         ]);
 
         // Cons cell: should fall through.
-        let cons = Term::cons(Term::from(42i64), Term(Repr::Nil));
+        let cons = Term::cons(Term::from(42i64), Term::nil());
         let mut p = make_process();
         p.x_regs[0] = cons;
         p.ip = 0;
@@ -21049,8 +21047,8 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // X[1] on handler entry = exception value = {badrecord, 42}
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert_eq!(
                     elems[1], bad_val,
                     "badrecord tuple must contain the offending value"
@@ -21060,8 +21058,8 @@ mod tests {
         }
         // X[3] holds class atom; verify exception class was Error.
         let class_term = &process.x_regs[3];
-        match &class_term.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be error"),
+        match class_term.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be error"),
             other => panic!("expected class atom, got {other:?}"),
         }
     }
@@ -21171,25 +21169,25 @@ mod tests {
         // OTP wraps the error class reason with its stacktrace via
         // add_stacktrace before the {'EXIT', _} wrap. Per
         // erts/emulator/beam/jit/x86/instr_common.cpp emit_catch_end_shared.
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "EXIT"),
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "EXIT"),
                     other => panic!("expected 'EXIT' atom, got {other:?}"),
                 }
                 // elems[1] = {Reason, Stacktrace} = {{badrecord, 7}, Stack}
-                match &elems[1].0 {
-                    Repr::Tuple(inner) if inner.len() == 2 => {
+                match elems[1].view() {
+                    ReprView::Tuple(inner) if inner.len() == 2 => {
                         // inner[0] = {badrecord, 7}
-                        match &inner[0].0 {
-                            Repr::Tuple(reason) if reason.len() == 2 => {
+                        match inner[0].view() {
+                            ReprView::Tuple(reason) if reason.len() == 2 => {
                                 assert_eq!(reason[1], bad_val, "badrecord payload must be 7");
                             }
                             other => panic!("expected {{badrecord, 7}}, got {other:?}"),
                         }
                         // inner[1] = stacktrace -- a (possibly empty) list.
-                        match &inner[1].0 {
-                            Repr::Nil | Repr::Cons(_) => {}
+                        match inner[1].view() {
+                            ReprView::Nil | ReprView::Cons(_, _) => {}
                             other => panic!("expected stacktrace list, got {other:?}"),
                         }
                     }
@@ -21271,8 +21269,8 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         // After try_case: X[0] = X[3] = class atom 'error'.
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "error",
                 "try_case must expose class atom 'error' in X[0]"
@@ -21306,10 +21304,10 @@ mod tests {
         let reason = Term::atom_indexed(reason_idx.clone());
         let result =
             run_fixture("try_catch_test", "try_error", std::slice::from_ref(&reason)).unwrap();
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) => {
                         assert_eq!(
                             a.atom().as_str(),
                             "caught",
@@ -21334,10 +21332,10 @@ mod tests {
             &[Term::from(10i64), Term::from(2i64)],
         )
         .unwrap();
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) => {
                         assert_eq!(a.atom().as_str(), "ok", "first element must be 'ok'")
                     }
                     other => panic!("expected 'ok' atom, got {other:?}"),
@@ -21360,16 +21358,16 @@ mod tests {
             &[Term::from(10i64), Term::from(0i64)],
         )
         .unwrap();
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) => {
                         assert_eq!(a.atom().as_str(), "error", "first element must be 'error'")
                     }
                     other => panic!("expected 'error' atom, got {other:?}"),
                 }
-                match &elems[1].0 {
-                    Repr::Atom(a) => {
+                match elems[1].view() {
+                    ReprView::Atom(a) => {
                         assert_eq!(*a, badarith_idx, "second element must be 'badarith' atom")
                     }
                     other => panic!("expected 'badarith' atom, got {other:?}"),
@@ -21392,46 +21390,46 @@ mod tests {
     #[test]
     fn fixture_crash_capture_stack_returns_populated_trace() {
         let result = run_fixture("try_catch_test", "crash_capture_stack", &[]).unwrap();
-        let elems = match &result.0 {
-            Repr::Tuple(e) if e.len() == 3 => e,
+        let elems = match result.view() {
+            ReprView::Tuple(e) if e.len() == 3 => e,
             other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
         };
         // Class is the atom 'error'.
-        match &elems[0].0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
+        match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
             other => panic!("expected class atom 'error', got {other:?}"),
         }
         // Reason is the atom 'boom' (matches erlang:error(boom)).
-        match &elems[1].0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "boom", "reason must be 'boom'"),
+        match elems[1].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "boom", "reason must be 'boom'"),
             other => panic!("expected reason atom 'boom', got {other:?}"),
         }
         // Stack is a non-empty proper list whose innermost frame names
         // try_catch_test:crash_capture_stack as the raise-site MFA. The
         // v0.4 placeholder regressed this to Nil; assert non-empty
         // explicitly so it cannot reappear silently.
-        let head = match &elems[2].0 {
-            Repr::Cons(pair) => &pair.0,
-            Repr::Nil => panic!(
+        let head = match elems[2].view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
+            ReprView::Nil => panic!(
                 "build_stacktrace produced an EMPTY list -- the v0.4 \
                  x_regs[0] = Nil placeholder has regressed"
             ),
             other => panic!("expected stack to be a cons list, got {other:?}"),
         };
-        let frame = match &head.0 {
-            Repr::Tuple(t) if t.len() == 4 => t,
+        let frame = match head.view() {
+            ReprView::Tuple(t) if t.len() == 4 => t,
             other => panic!("expected innermost frame as {{M,F,A,Loc}}, got {other:?}"),
         };
-        match &frame[0].0 {
-            Repr::Atom(a) => assert_eq!(
+        match frame[0].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "try_catch_test",
                 "innermost frame's module must be try_catch_test"
             ),
             other => panic!("expected module atom, got {other:?}"),
         }
-        match &frame[1].0 {
-            Repr::Atom(a) => assert_eq!(
+        match frame[1].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "crash_capture_stack",
                 "innermost frame's function must be crash_capture_stack"
@@ -21451,37 +21449,37 @@ mod tests {
     #[test]
     fn fixture_undef_capture_stack_synthesises_missing_mfa_top_frame() {
         let result = run_fixture("try_catch_test", "undef_capture_stack", &[]).unwrap();
-        let elems = match &result.0 {
-            Repr::Tuple(e) if e.len() == 3 => e,
+        let elems = match result.view() {
+            ReprView::Tuple(e) if e.len() == 3 => e,
             other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
         };
-        match &elems[0].0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
+        match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
             other => panic!("expected class atom 'error', got {other:?}"),
         }
-        match &elems[1].0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undef", "reason must be 'undef'"),
+        match elems[1].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "undef", "reason must be 'undef'"),
             other => panic!("expected reason atom 'undef', got {other:?}"),
         }
-        let head = match &elems[2].0 {
-            Repr::Cons(pair) => &pair.0,
-            Repr::Nil => panic!("undef stack should not be empty"),
+        let head = match elems[2].view() {
+            ReprView::Cons(pair_h, _pair_t) => pair_h,
+            ReprView::Nil => panic!("undef stack should not be empty"),
             other => panic!("expected stack to be a cons list, got {other:?}"),
         };
-        let frame = match &head.0 {
-            Repr::Tuple(t) if t.len() == 4 => t,
+        let frame = match head.view() {
+            ReprView::Tuple(t) if t.len() == 4 => t,
             other => panic!("expected top frame as {{M,F,A,Loc}}, got {other:?}"),
         };
-        match &frame[0].0 {
-            Repr::Atom(a) => assert_eq!(
+        match frame[0].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "nonexistent",
                 "top frame's module must be the missing-MFA module 'nonexistent', got {a:?}"
             ),
             other => panic!("expected module atom 'nonexistent', got {other:?}"),
         }
-        match &frame[1].0 {
-            Repr::Atom(a) => assert_eq!(
+        match frame[1].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "missing_fn",
                 "top frame's function must be the missing-MFA function 'missing_fn', got {a:?}"
@@ -21546,10 +21544,10 @@ mod tests {
         match result {
             Err(InterpError::Exception(exc)) => {
                 // Should be error:{badfun, 42}.
-                match &exc.value.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        match &elems[0].0 {
-                            Repr::Atom(a) => assert_eq!(
+                match exc.value.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        match elems[0].view() {
+                            ReprView::Atom(a) => assert_eq!(
                                 a.atom().as_str(),
                                 "badfun",
                                 "exception reason tuple tag must be 'badfun'"
@@ -21582,7 +21580,7 @@ mod tests {
         let result = run_fixture(
             "fun_call_test",
             "apply_local",
-            &[Term::from(42i64), Term(Repr::Nil)],
+            &[Term::from(42i64), Term::nil()],
         );
         // Accept either a typed exception or an UnsupportedInstruction error:
         // both indicate the non-fun was rejected rather than silently producing
@@ -21627,7 +21625,8 @@ mod tests {
         let result = call_function(&module, func_name, &[], &bif_table);
         match result {
             Ok(term) => {
-                let is_timeout = matches!(&term.0, Repr::Atom(a) if a.atom().as_str() == "timeout");
+                let is_timeout =
+                    matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "timeout");
                 assert!(
                     is_timeout,
                     "recv_with_timeout/0 must return the atom `timeout`; got {term:?}"
@@ -21668,7 +21667,7 @@ mod tests {
         let expected_idx = atom_table.intern("badfun_caught").unwrap();
         assert_eq!(
             result,
-            Term(Repr::Atom(expected_idx)),
+            Term::atom_indexed(expected_idx),
             "badfun_raises/0 must return the atom 'badfun_caught'"
         );
     }
@@ -21757,7 +21756,7 @@ mod tests {
         let mut process = make_process();
         // X[0] = Fun; X[1] = [99] (proper list).
         process.x_regs[0] = Term::fun(closure);
-        process.x_regs[1] = Term::cons(Term::from(99i64), Term(Repr::Nil));
+        process.x_regs[1] = Term::cons(Term::from(99i64), Term::nil());
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None)
@@ -21801,7 +21800,7 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
                     "expected error:badarg, got {:?}",
                     exc.value
                 );
@@ -21830,10 +21829,10 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 // Reason is {badfun, 42}.
-                match &exc.value.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
+                match exc.value.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
                         assert!(
-                            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badfun"),
+                            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badfun"),
                             "reason tag must be 'badfun'; got {:?}",
                             elems[0]
                         );
@@ -21878,10 +21877,10 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 // Reason is {badarity, {Fun, Args}}.
-                match &exc.value.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
+                match exc.value.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
                         assert!(
-                            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badarity"),
+                            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badarity"),
                             "reason tag must be 'badarity'; got {:?}",
                             elems[0]
                         );
@@ -22010,7 +22009,7 @@ mod tests {
             InterpError::Exception(exc) => {
                 assert_eq!(exc.class, Class::Error);
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
                     "expected error:badarg, got {:?}",
                     exc.value
                 );
@@ -22186,7 +22185,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_signal(Signal::Exit {
                 from: make_signal_sender_pid(),
-                reason: ExitReason::Abnormal(Term(Repr::Atom(die_idx.clone()))),
+                reason: ExitReason::Abnormal(Term::atom_indexed(die_idx.clone())),
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
@@ -22211,12 +22210,12 @@ mod tests {
                 assert_eq!(exc.class, Class::Exit, "abnormal exit is exit-class");
                 assert_eq!(
                     exc.value,
-                    Term(Repr::Atom(die_idx)),
+                    Term::atom_indexed(die_idx),
                     "exit reason must be the signal's reason `die`, not `killed`"
                 );
                 assert_ne!(
                     exc.value,
-                    Term(Repr::Atom(killed_idx)),
+                    Term::atom_indexed(killed_idx),
                     "must not hardcode `killed` for non-kill abnormal exits"
                 );
             }
@@ -22284,25 +22283,25 @@ mod tests {
         .expect("DOWN signal drained at LoopRec must inject a mailbox message and return it");
 
         // Result must be {'DOWN', Ref, process, Pid, 42}.
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 5 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 5 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "DOWN"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN"),
                     "element 0 must be 'DOWN'; got {:?}",
                     elems[0]
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Ref(_)),
+                    matches!(elems[1].view(), ReprView::Ref(_)),
                     "element 1 must be a Ref; got {:?}",
                     elems[1]
                 );
                 assert!(
-                    matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "process"),
+                    matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"),
                     "element 2 must be 'process'; got {:?}",
                     elems[2]
                 );
                 assert!(
-                    matches!(&elems[3].0, Repr::Pid(p) if p.as_ref() == &sender_pid),
+                    matches!(elems[3].view(), ReprView::Pid(p) if p == &sender_pid),
                     "element 3 must be the sender Pid; got {:?}",
                     elems[3]
                 );
@@ -22425,15 +22424,15 @@ mod tests {
 
         // X(1) holds the second message -- {'EXIT', Pid, 99}.
         let second = process.x_regs[1].clone();
-        match &second.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match second.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"),
                     "second message tag must be 'EXIT'; got {:?}",
                     elems[0]
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Pid(p) if p.as_ref() == &sender),
+                    matches!(elems[1].view(), ReprView::Pid(p) if p == &sender),
                     "EXIT From must match sender; got {:?}",
                     elems[1]
                 );
@@ -22809,7 +22808,9 @@ mod tests {
             let reason = match reason_kind {
                 MatrixReason::Normal => ExitReason::Normal,
                 MatrixReason::Kill => ExitReason::Kill,
-                MatrixReason::Abnormal => ExitReason::Abnormal(Term(Repr::Atom(boom_idx.clone()))),
+                MatrixReason::Abnormal => {
+                    ExitReason::Abnormal(Term::atom_indexed(boom_idx.clone()))
+                }
             };
 
             if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
@@ -22864,7 +22865,7 @@ mod tests {
                             assert_eq!(exc.class, Class::Exit, "{label}: must be exit-class");
                             assert_eq!(
                                 exc.value,
-                                Term(Repr::Atom(want_idx)),
+                                Term::atom_indexed(want_idx),
                                 "{label}: exit reason must be `{want}`"
                             );
                         }
@@ -22876,21 +22877,21 @@ mod tests {
                     let got = result.unwrap_or_else(|e| {
                         panic!("{label}: expected {{'EXIT',From,{want}}} message, got Err({e:?})")
                     });
-                    match &got.0 {
-                        Repr::Tuple(elems) if elems.len() == 3 => {
+                    match got.view() {
+                        ReprView::Tuple(elems) if elems.len() == 3 => {
                             assert!(
-                                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"),
+                                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"),
                                 "{label}: tag must be 'EXIT'; got {:?}",
                                 elems[0]
                             );
                             assert!(
-                                matches!(&elems[1].0, Repr::Pid(p) if p.as_ref() == &sender),
+                                matches!(elems[1].view(), ReprView::Pid(p) if p == &sender),
                                 "{label}: From must be the sender; got {:?}",
                                 elems[1]
                             );
                             assert_eq!(
                                 elems[2],
-                                Term(Repr::Atom(want_idx)),
+                                Term::atom_indexed(want_idx),
                                 "{label}: EXIT reason must be `{want}`"
                             );
                         }
@@ -22944,7 +22945,7 @@ mod tests {
                 },
                 Instruction::Timeout,
                 Instruction::Move {
-                    src: Operand::Literal(Term(Repr::Atom(ok))),
+                    src: Operand::Literal(Term::atom_indexed(ok)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -22975,7 +22976,7 @@ mod tests {
     fn wait_timeout_infinity_parks_without_timer() {
         let atom_table = make_atom_table();
         let infinity = atom_table.intern("infinity").unwrap();
-        match run_wait_timeout(Operand::Literal(Term(Repr::Atom(infinity)))) {
+        match run_wait_timeout(Operand::Literal(Term::atom_indexed(infinity))) {
             Err(InterpError::WaitingForMessage { resume_ip }) => {
                 assert_eq!(resume_ip, 0, "infinity must park at the LoopRec head");
             }
@@ -23008,7 +23009,7 @@ mod tests {
         // after-clause body, returning `ok`.
         match run_wait_timeout(Operand::Literal(Term::from(0i64))) {
             Ok(v) => assert!(
-                matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "`after 0` must run the after-clause and return ok, got {v:?}"
             ),
             other => panic!("`after 0` must not park, got {other:?}"),
@@ -23022,7 +23023,7 @@ mod tests {
             Err(InterpError::Exception(exc)) => {
                 assert_eq!(exc.class, Class::Error);
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "timeout_value"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "timeout_value"),
                     "negative timeout must raise error:timeout_value, got {:?}",
                     exc.value
                 );
@@ -23046,7 +23047,7 @@ mod tests {
         let result = run_fixture("float_arith", function, args)
             .unwrap_or_else(|e| panic!("{function} must run: {e:?}"));
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "{function}{args:?} must return true, got {result:?}"
         );
     }
@@ -23061,7 +23062,7 @@ mod tests {
                     "{function} must be error class"
                 );
                 assert!(
-                    matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarith"),
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarith"),
                     "{function}{args:?} must raise error:badarith, got reason {:?}",
                     exc.value
                 );
@@ -24102,7 +24103,7 @@ mod tests {
         let result = run_fixture("map_large_iteration", "run", &[]);
         match result {
             Ok(t) => assert!(
-                matches!(t.0, dreamvm_term::Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "map_large_iteration:run/0 must return ok; got {t:?}"
             ),
             Err(e) => panic!("map_large_iteration:run/0 raised exception: {e:?}"),
@@ -24123,7 +24124,7 @@ mod tests {
         let result = run_fixture("map_compare", "run", &[]);
         match result {
             Ok(t) => assert!(
-                matches!(t.0, dreamvm_term::Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "map_compare:run/0 must return ok; got {t:?}"
             ),
             Err(e) => panic!("map_compare:run/0 raised exception: {e:?}"),
@@ -24241,7 +24242,7 @@ mod tests {
                     // ip 2 -- guard: x0 == go?
                     fail: Label(2),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term(Repr::Atom(go))),
+                    b: Operand::Literal(Term::atom_indexed(go)),
                 },
                 Instruction::RemoveMessage,  // ip 3
                 Instruction::Return,         // ip 4 -- returns X(0) = go
@@ -24293,7 +24294,7 @@ mod tests {
                 proc.push_with_token(Term::from(i as i64), None);
             }
             let go = atom_table.intern("go").unwrap();
-            proc.push_with_token(Term(Repr::Atom(go)), None);
+            proc.push_with_token(Term::atom_indexed(go), None);
         }
 
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
@@ -24340,8 +24341,8 @@ mod tests {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             match Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run() {
-                Ok(term) => match &term.0 {
-                    Repr::Atom(a) if a.atom().as_str() == go_atom_str => return,
+                Ok(term) => match term.view() {
+                    ReprView::Atom(a) if a.atom().as_str() == go_atom_str => return,
                     other => panic!(
                         "selective receive returned wrong value: {other:?}; \
                          expected atom `go`"
@@ -24466,7 +24467,7 @@ mod tests {
 
         // Insert three key-value pairs.  Key is always element 1 of the tuple.
         for k in 1..=3i64 {
-            let obj = Term::tuple(vec![Term(Repr::Int(k)), Term(Repr::Int(k * 10))]);
+            let obj = Term::tuple(vec![Term::int(k), Term::int(k * 10)]);
             reg.read()
                 .unwrap()
                 .insert(&tid_term, &owner_erl, obj)
@@ -24495,7 +24496,7 @@ mod tests {
         );
         // Key must be one of 1..=3.
         assert!(
-            matches!(&key.0, Repr::Int(n) if (1..=3).contains(n)),
+            matches!(key.view(), ReprView::Int(n) if (1..=3).contains(&n)),
             "key must be in 1..=3, got {key:?}"
         );
     }
@@ -24523,7 +24524,7 @@ mod tests {
         let tid_term = tid.to_term();
 
         // Insert one entry with key 42.
-        let obj = Term::tuple(vec![Term(Repr::Int(42)), Term(Repr::Int(0))]);
+        let obj = Term::tuple(vec![Term::int(42), Term::int(0)]);
         reg.read()
             .unwrap()
             .insert(&tid_term, &owner_erl, obj)
@@ -24548,7 +24549,7 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        assert_eq!(first_key, Term(Repr::Int(42)));
+        assert_eq!(first_key, Term::int(42));
 
         // next(42) -> '$end_of_table'
         let mut ctx2 = make_ets_ctx(
@@ -24807,11 +24808,11 @@ mod tests {
         let mut chars = Vec::new();
         let mut cur = term;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (h, t) = *cell;
-                    let Repr::Int(codepoint) = h.into_repr() else {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (h, t) = (cell_h, cell_t);
+                    let ReprOwned::Int(codepoint) = h.into_repr_owned() else {
                         panic!("charlist element must be Int");
                     };
                     chars.push(codepoint as u8 as char);
@@ -24896,7 +24897,7 @@ mod tests {
             panic!("dispatch_code_bif must intercept ensure_modules_loaded/1, got {result:?}");
         };
         assert!(
-            matches!(term.0, Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+            matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "ensure_modules_loaded with known modules must return ok, got {term:?}"
         );
     }
@@ -24957,33 +24958,33 @@ mod tests {
         };
 
         // Expect {error, [{ghost_module_does_not_exist, nofile}]}.
-        let Repr::Tuple(ref elems) = term.0 else {
+        let ReprView::Tuple(elems) = term.view() else {
             panic!("expected {{error, [...]}} tuple, got {term:?}");
         };
         assert_eq!(elems.len(), 2, "expected 2-tuple");
         assert!(
-            matches!(elems[0].0, Repr::Atom(ref a) if a.atom().as_str() == "error"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
             "first element must be error atom"
         );
         // The error list must contain exactly one entry: {ghost_module_does_not_exist, nofile}.
-        let Repr::Cons(ref cell) = elems[1].0 else {
+        let ReprView::Cons(cell_h, cell_t) = elems[1].view() else {
             panic!("error list must be non-empty, got {:?}", elems[1]);
         };
-        let Repr::Tuple(ref err_pair) = cell.0.0 else {
-            panic!("error entry must be a tuple, got {:?}", cell.0);
+        let ReprView::Tuple(err_pair) = cell_h.view() else {
+            panic!("error entry must be a tuple, got {:?}", cell_h);
         };
         assert_eq!(err_pair.len(), 2, "error entry must be a 2-tuple");
         assert!(
-            matches!(err_pair[0].0, Repr::Atom(ref a) if a.atom().as_str() == "ghost_module_does_not_exist"),
+            matches!(err_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ghost_module_does_not_exist"),
             "error entry module must be ghost_module_does_not_exist"
         );
         assert!(
-            matches!(err_pair[1].0, Repr::Atom(ref a) if a.atom().as_str() == "nofile"),
+            matches!(err_pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "nofile"),
             "error entry reason must be nofile"
         );
         // The tail of the error list must be nil (exactly one error).
         assert!(
-            matches!(cell.1.0, Repr::Nil),
+            matches!(cell_t.view(), ReprView::Nil),
             "error list must have exactly one entry"
         );
     }
@@ -25052,17 +25053,17 @@ mod tests {
         let Some(Ok(term)) = result else {
             panic!("expected Some(Ok(_)), got {result:?}");
         };
-        let Repr::Tuple(ref elems) = term.0 else {
+        let ReprView::Tuple(elems) = term.view() else {
             panic!("expected tuple, got {term:?}");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "first element must be ok, got {:?}",
             elems[0]
         );
         assert!(
-            matches!(&elems[1].0, Repr::Int(n) if *n == limit),
+            matches!(elems[1].view(), ReprView::Int(n) if n == limit),
             "byte count must be {limit}, got {:?}",
             elems[1]
         );
@@ -25095,18 +25096,18 @@ mod tests {
         let Some(Ok(term)) = result else {
             panic!("expected Some(Ok(_)), got {result:?}");
         };
-        let Repr::Tuple(ref elems) = term.0 else {
+        let ReprView::Tuple(elems) = term.view() else {
             panic!("expected tuple, got {term:?}");
         };
         assert_eq!(elems.len(), 2);
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "first element must be ok, got {:?}",
             elems[0]
         );
         let expected_size = content.len() as i64;
         assert!(
-            matches!(&elems[1].0, Repr::Int(n) if *n == expected_size),
+            matches!(elems[1].view(), ReprView::Int(n) if n == expected_size),
             "byte count must be {expected_size}, got {:?}",
             elems[1]
         );
@@ -25156,17 +25157,17 @@ mod tests {
         let Some(term) = result else {
             panic!("set_primary_archive/4 must intercept the call, got None");
         };
-        let Repr::Tuple(ref elems) = term.0 else {
+        let ReprView::Tuple(elems) = term.view() else {
             panic!("expected tuple, got {term:?}");
         };
         assert_eq!(elems.len(), 2, "expected 2-tuple");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
             "first element must be error atom, got {:?}",
             elems[0]
         );
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "no_code_path"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "no_code_path"),
             "second element must be no_code_path atom, got {:?}",
             elems[1]
         );
@@ -25211,7 +25212,7 @@ mod tests {
             Instruction::PutRecord {
                 fail: Label::NO_FAIL,
                 id: Operand::Literal(id_term.clone()),
-                src: Operand::Literal(Term(Repr::Nil)), // creation form (Src=nil)
+                src: Operand::Literal(Term::nil()), // creation form (Src=nil)
                 dst: Register::X(0),
                 updates: Vec::new(),
             },
@@ -25238,10 +25239,10 @@ mod tests {
 
         // X[1] on handler entry holds the badrecord exception value.
         // Shape: {badrecord, point} -- a 2-tuple.
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badrecord"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badrecord"),
                     "first element must be badrecord atom, got {:?}",
                     elems[0]
                 );
@@ -25253,8 +25254,8 @@ mod tests {
             other => panic!("expected {{badrecord, point}} 2-tuple, got {other:?}"),
         }
         // X[3] on handler entry holds the exception class atom.
-        match &process.x_regs[3].0 {
-            Repr::Atom(a) => {
+        match process.x_regs[3].view() {
+            ReprView::Atom(a) => {
                 assert_eq!(a.atom().as_str(), "error", "exception class must be error")
             }
             other => panic!("expected error class atom, got {other:?}"),
@@ -25353,7 +25354,7 @@ mod tests {
         .expect("get_seed/0 must succeed");
 
         assert!(
-            matches!(&after_seed.0, Repr::Tuple(_)),
+            matches!(after_seed.view(), ReprView::Tuple(_)),
             "after seed_default/0, rand_seed must be a state tuple; got {after_seed:?}"
         );
 
@@ -25383,7 +25384,7 @@ mod tests {
 
         // The return value is a float in [0.0, 1.0).
         assert!(
-            matches!(&uniform_result.0, Repr::Float(_)),
+            matches!(uniform_result.view(), ReprView::Float(_)),
             "rand:uniform/0 must return a float; got {uniform_result:?}"
         );
 
@@ -25409,7 +25410,7 @@ mod tests {
         .expect("get_seed/0 must succeed");
 
         assert!(
-            matches!(&seed_after_uniform.0, Repr::Tuple(_)),
+            matches!(seed_after_uniform.view(), ReprView::Tuple(_)),
             "after tail_uniform/0, rand_seed must be a state tuple; \
              got {seed_after_uniform:?} (pre-fix: `undefined` if drain was missing at CallExtOnly)"
         );
@@ -25646,7 +25647,7 @@ mod tests {
         };
         let rand_seed_val = process.pdict_get(&rand_seed_key);
         assert!(
-            matches!(&rand_seed_val.0, Repr::Tuple(_)),
+            matches!(rand_seed_val.view(), ReprView::Tuple(_)),
             "rand_seed must be in pdict after tail_uniform/0; got {rand_seed_val:?}"
         );
     }

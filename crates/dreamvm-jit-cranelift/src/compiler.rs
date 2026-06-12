@@ -59,7 +59,7 @@ use cranelift_module::{FuncId, Linkage, Module};
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{InterpError, call_function};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
@@ -420,7 +420,7 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
             // This branch is dead in correct compilations. Return a sentinel
             // that encodes a nil literal so codegen is well-formed even if
             // somehow reached; the function should have been rejected earlier.
-            state.pin_literal(Term(Repr::Nil)) | LIT_FLAG
+            state.pin_literal(Term::nil()) | LIT_FLAG
         }
         Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
     }
@@ -610,7 +610,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let nil_ptr = state.pin_literal(Term(Repr::Nil));
+                let nil_ptr = state.pin_literal(Term::nil());
                 let np = builder.ins().iconst(I64, nil_ptr as i64);
                 for &yi in regs {
                     let d = builder.ins().iconst(I64, yi as i64);
@@ -1534,7 +1534,7 @@ pub fn execute_jit(
         x_regs[i] = arg.clone();
     }
 
-    let mut y_stack: Vec<Term> = vec![Term(Repr::Nil); 256];
+    let mut y_stack: Vec<Term> = vec![Term::nil(); 256];
     let y_cap = y_stack.capacity();
 
     let call_stack: Box<Vec<usize>> = Box::<Vec<usize>>::default();
@@ -1576,7 +1576,7 @@ pub fn execute_jit(
         JITFRAME_EXCEPTION => {
             // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
             let exc = unsafe { take_frame_exception(&mut frame) }
-                .unwrap_or_else(|| Exception::error(Term(Repr::Nil)));
+                .unwrap_or_else(|| Exception::error(Term::nil()));
             Err(InterpError::Exception(exc))
         }
         _ => call_function(module, name, args, bif_table),

@@ -25,7 +25,7 @@
 //! - SYSTEM_LIMIT on overly-large left shifts: `erl_arith.c` line 221.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use num_traits::ToPrimitive;
 
 use crate::numeric::as_bigint;
@@ -44,8 +44,8 @@ const MAX_SHIFT_BITS: i64 = 1 << 24; // ~16 million bits ~ 2 MiB of bignum.
 /// `erlang:band/2` -- bitwise AND.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 2)]
 pub fn bif_band(a: Term, b: Term) -> Result<Term, Exception> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x & y)),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Ok(Term::from(x & y)),
         _ => match (as_bigint(&a), as_bigint(&b)) {
             (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai & bi)),
             _ => Err(Exception::badarith_no_interner()),
@@ -60,8 +60,8 @@ pub fn bif_band(a: Term, b: Term) -> Result<Term, Exception> {
 /// `erlang:bor/2` -- bitwise OR.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 2)]
 pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x | y)),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Ok(Term::from(x | y)),
         _ => match (as_bigint(&a), as_bigint(&b)) {
             (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai | bi)),
             _ => Err(Exception::badarith_no_interner()),
@@ -76,8 +76,8 @@ pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
 /// `erlang:bxor/2` -- bitwise XOR.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
 pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Ok(Term::from(x ^ y)),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Ok(Term::from(x ^ y)),
         _ => match (as_bigint(&a), as_bigint(&b)) {
             (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai ^ bi)),
             _ => Err(Exception::badarith_no_interner()),
@@ -92,9 +92,9 @@ pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
 /// `erlang:bnot/1` -- bitwise complement.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
 pub fn bif_bnot(a: Term) -> Result<Term, Exception> {
-    match &a.0 {
-        Repr::Int(x) => Ok(Term::from(!x)),
-        Repr::BigInt(n) => Ok(Term::bigint_or_int(!(**n).clone())),
+    match a.view() {
+        ReprView::Int(x) => Ok(Term::from(!x)),
+        ReprView::BigInt(n) => Ok(Term::bigint_or_int(!(*n).clone())),
         _ => Err(Exception::badarith_no_interner()),
     }
 }
@@ -261,12 +261,12 @@ mod tests {
     fn bsl_promotes_to_bignum() {
         // 1 bsl 100 overflows i64; should produce a BigInt.
         let result = bif_bsl_inner(int(1), int(100)).unwrap();
-        assert!(matches!(result.0, Repr::BigInt(_)));
+        assert!(matches!(result.view(), ReprView::BigInt(_)));
     }
 
     fn reason_atom(exc: &Exception) -> Option<&str> {
-        match &exc.value.0 {
-            Repr::Atom(a) => Some(a.atom().as_str()),
+        match exc.value.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str()),
             _ => None,
         }
     }

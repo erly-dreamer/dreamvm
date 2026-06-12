@@ -61,7 +61,7 @@ use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, RegName, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use harness::{EpmdGuard, epmd_available};
@@ -271,8 +271,8 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             m1.node.node_creation(),
         ));
         let msg = Term::tuple(vec![
-            Term(Repr::Atom(m1.atoms.intern("ping").unwrap())),
-            Term(Repr::Int(42)),
+            Term::atom_indexed(m1.atoms.intern("ping").unwrap()),
+            Term::int(42),
         ]);
         let sent = m1
             .node
@@ -331,7 +331,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             if mn
                 .mailbox_of("mesh_rx")
                 .iter()
-                .any(|m| is_nodedown(&m.0, &victim))
+                .any(|m| is_nodedown(m.view(), &victim))
             {
                 saw_nodedown = true;
                 break;
@@ -456,8 +456,8 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     }
     for (mn, who) in [(&n1, NODE_NAMES[0]), (&n2, NODE_NAMES[1])] {
         let down = mn.mailbox_of("mesh_rx").iter().any(|m| {
-            matches!(&m.0, Repr::Tuple(e) if !e.is_empty()
-                && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "nodedown"))
+            matches!(m.view(), ReprView::Tuple(e) if !e.is_empty()
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "nodedown"))
         });
         assert!(
             !down,
@@ -477,17 +477,17 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
 }
 
 /// Whether `msg` (a mailbox term head) is a `{nodedown, Node}` for `victim`.
-fn is_nodedown(msg: &Repr, victim: &str) -> bool {
-    let Repr::Tuple(elems) = msg else {
+fn is_nodedown(msg: ReprView, victim: &str) -> bool {
+    let ReprView::Tuple(elems) = msg else {
         return false;
     };
     if elems.len() != 2 {
         return false;
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return false;
     };
-    let Repr::Atom(node) = &elems[1].0 else {
+    let ReprView::Atom(node) = elems[1].view() else {
         return false;
     };
     tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim

@@ -12,7 +12,7 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 fn atom_term(name: &str) -> Term {
@@ -21,7 +21,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {

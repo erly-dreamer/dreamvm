@@ -24,7 +24,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle file types
@@ -257,8 +257,8 @@ fn strong_rand_bytes_returns_correct_length() {
         let result = unwrap_bif_return(bif_table.dispatch(bif_ref, &[arg]))
             .unwrap_or_else(|e| panic!("strong_rand_bytes({n}) raised exception: {:?}", e.value));
 
-        match result.into_repr() {
-            Repr::Binary(ref b) => {
+        match result.into_repr_owned() {
+            ReprOwned::Binary(b) => {
                 assert_eq!(
                     b.len(),
                     n,
@@ -350,7 +350,7 @@ fn hash_blake2b_returns_correct_digest() {
     let data = Term::binary(b"abc".to_vec());
     let result = bif_table.dispatch(bif_ref, &[algo, data]);
     let term = unwrap_bif_return(result).expect("hash(blake2b, abc) must succeed");
-    let Repr::Binary(bytes) = term.into_repr() else {
+    let ReprOwned::Binary(bytes) = term.into_repr_owned() else {
         panic!("expected binary result");
     };
     assert_eq!(bytes.len(), 64, "blake2b output is 64 bytes");
@@ -486,8 +486,8 @@ fn streaming_hash_sha256_equals_oneshot() {
     let streaming = unwrap_bif_return(bif_table.dispatch(final_ref, &[state2]))
         .expect("hash_final must succeed");
 
-    match (&oneshot.0, &streaming.0) {
-        (Repr::Binary(a), Repr::Binary(b)) => {
+    match (oneshot.view(), streaming.view()) {
+        (ReprView::Binary(a), ReprView::Binary(b)) => {
             assert_eq!(a, b, "streaming SHA-256 must equal one-shot SHA-256");
         }
         _ => panic!("expected Binary from both hash paths"),
@@ -532,18 +532,18 @@ fn streaming_hash_copy_on_update() {
     )
     .expect("oneshot b");
 
-    match (&digest_a.0, &oneshot_a.0) {
-        (Repr::Binary(a), Repr::Binary(b)) => assert_eq!(a, b, "stream(a) != oneshot(a)"),
+    match (digest_a.view(), oneshot_a.view()) {
+        (ReprView::Binary(a), ReprView::Binary(b)) => assert_eq!(a, b, "stream(a) != oneshot(a)"),
         _ => panic!("expected Binary"),
     }
-    match (&digest_b.0, &oneshot_b.0) {
-        (Repr::Binary(a), Repr::Binary(b)) => assert_eq!(a, b, "stream(b) != oneshot(b)"),
+    match (digest_b.view(), oneshot_b.view()) {
+        (ReprView::Binary(a), ReprView::Binary(b)) => assert_eq!(a, b, "stream(b) != oneshot(b)"),
         _ => panic!("expected Binary"),
     }
 
     // The two digests must differ.
-    match (&digest_a.0, &digest_b.0) {
-        (Repr::Binary(a), Repr::Binary(b)) => {
+    match (digest_a.view(), digest_b.view()) {
+        (ReprView::Binary(a), ReprView::Binary(b)) => {
             assert_ne!(a, b, "hash('a') must differ from hash('b')");
         }
         _ => panic!("expected Binary"),
@@ -595,13 +595,10 @@ fn hash_accepts_iolist() {
 
     // iolist: [<<"a">>, [$b, $c]] -- binary chunk then a byte list.
     let byte_list = cons(
-        Term(Repr::Int(b'b' as i64)),
-        cons(Term(Repr::Int(b'c' as i64)), Term(Repr::Nil)),
+        Term::int(b'b' as i64),
+        cons(Term::int(b'c' as i64), Term::nil()),
     );
-    let iolist = cons(
-        Term::binary(b"a".to_vec()),
-        cons(byte_list, Term(Repr::Nil)),
-    );
+    let iolist = cons(Term::binary(b"a".to_vec()), cons(byte_list, Term::nil()));
 
     let from_iolist = unwrap_bif_return(bif_table.dispatch(hash_ref, &[algo.clone(), iolist]))
         .expect("hash(sha256, iolist) must succeed");
@@ -609,8 +606,8 @@ fn hash_accepts_iolist() {
         unwrap_bif_return(bif_table.dispatch(hash_ref, &[algo, Term::binary(b"abc".to_vec())]))
             .expect("hash(sha256, <<\"abc\">>) must succeed");
 
-    match (&from_iolist.0, &from_binary.0) {
-        (Repr::Binary(a), Repr::Binary(b)) => {
+    match (from_iolist.view(), from_binary.view()) {
+        (ReprView::Binary(a), ReprView::Binary(b)) => {
             assert_eq!(a, b, "hash of iolist must equal hash of flattened binary")
         }
         _ => panic!("expected Binary from both"),
@@ -625,7 +622,7 @@ fn hash_accepts_empty_iolist() {
     let algo = atom_term("sha256");
 
     let from_nil = bif_table
-        .dispatch(hash_ref, &[algo.clone(), Term(Repr::Nil)])
+        .dispatch(hash_ref, &[algo.clone(), Term::nil()])
         .expect("hash(sha256, []) must succeed");
     let from_empty = bif_table
         .dispatch(hash_ref, &[algo, Term::binary(Vec::new())])
@@ -639,7 +636,7 @@ fn hash_accepts_empty_iolist() {
 fn hash_iolist_out_of_range_byte_raises_badarg() {
     let bif_table = BifTable::new();
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
-    let bad = cons(Term(Repr::Int(256)), Term(Repr::Nil));
+    let bad = cons(Term::int(256), Term::nil());
     let result = bif_table.dispatch(hash_ref, &[atom_term("sha256"), bad]);
     assert!(result.is_err(), "hash(sha256, [256]) must raise badarg");
 }
@@ -653,11 +650,11 @@ fn mac_accepts_iolist_key_and_data() {
 
     let key_iolist = cons(
         Term::binary(b"te".to_vec()),
-        cons(string_list("stkey"), Term(Repr::Nil)),
+        cons(string_list("stkey"), Term::nil()),
     );
     let data_iolist = cons(
         Term::binary(b"hello ".to_vec()),
-        cons(string_list("world"), Term(Repr::Nil)),
+        cons(string_list("world"), Term::nil()),
     );
 
     let from_iolist = bif_table
@@ -704,7 +701,7 @@ fn hash_update_accepts_iolist() {
     // Feed [<<"ab">>, "c"] as a single iolist chunk.
     let chunk = cons(
         Term::binary(b"ab".to_vec()),
-        cons(string_list("c"), Term(Repr::Nil)),
+        cons(string_list("c"), Term::nil()),
     );
     let state1 = unwrap_bif_return(bif_table.dispatch(update_ref, &[state0, chunk]))
         .expect("hash_update with iolist must succeed");
@@ -733,7 +730,7 @@ fn hash_xof_non_binary_data_raises_badarg() {
         &[
             atom_term("shake128"),
             atom_term("not_a_binary"),
-            Term(Repr::Int(256)),
+            Term::int(256),
         ],
     );
     assert_eq!(error_reason(&result), "badarg");
@@ -765,7 +762,7 @@ fn hash_xof_negative_length_raises_badarg() {
         &[
             atom_term("shake128"),
             Term::binary(b"abc".to_vec()),
-            Term(Repr::Int(-8)),
+            Term::int(-8),
         ],
     );
     assert_eq!(error_reason(&result), "badarg");
@@ -778,11 +775,7 @@ fn hash_xof_non_atom_algo_raises_badarg() {
     let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
     let result = bif_table.dispatch(
         bif_ref,
-        &[
-            Term(Repr::Int(7)),
-            Term::binary(b"abc".to_vec()),
-            Term(Repr::Int(256)),
-        ],
+        &[Term::int(7), Term::binary(b"abc".to_vec()), Term::int(256)],
     );
     assert_eq!(error_reason(&result), "badarg");
 }
@@ -797,7 +790,7 @@ fn hash_xof_unknown_atom_algo_raises_notsup() {
         &[
             atom_term("blake3"),
             Term::binary(b"abc".to_vec()),
-            Term(Repr::Int(256)),
+            Term::int(256),
         ],
     );
     assert_eq!(error_reason(&result), "notsup");
@@ -817,7 +810,7 @@ fn mac_non_binary_key_raises_badarg() {
         &[
             atom_term("hmac"),
             atom_term("sha256"),
-            Term(Repr::Int(42)),
+            Term::int(42),
             Term::binary(b"data".to_vec()),
         ],
     );
@@ -835,7 +828,7 @@ fn mac_non_binary_data_raises_badarg() {
             atom_term("hmac"),
             atom_term("sha256"),
             Term::binary(b"key".to_vec()),
-            Term(Repr::Int(42)),
+            Term::int(42),
         ],
     );
     assert_eq!(error_reason(&result), "badarg");
@@ -849,7 +842,7 @@ fn mac_non_atom_mac_type_raises_badarg() {
     let result = bif_table.dispatch(
         bif_ref,
         &[
-            Term(Repr::Int(1)),
+            Term::int(1),
             atom_term("sha256"),
             Term::binary(b"key".to_vec()),
             Term::binary(b"data".to_vec()),
@@ -867,7 +860,7 @@ fn mac_non_atom_hash_algo_raises_badarg() {
         bif_ref,
         &[
             atom_term("hmac"),
-            Term(Repr::Int(7)),
+            Term::int(7),
             Term::binary(b"key".to_vec()),
             Term::binary(b"data".to_vec()),
         ],
@@ -901,7 +894,7 @@ fn mac_unknown_hash_algo_raises_notsup() {
 fn hash_init_non_atom_raises_badarg() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[Term(Repr::Int(7))]);
+    let result = bif_table.dispatch(bif_ref, &[Term::int(7)]);
     assert_eq!(error_reason(&result), "badarg");
 }
 
@@ -914,7 +907,7 @@ fn hash_init_xof_creates_state() {
     let result = bif_table.dispatch(init_ref, &[atom_term("shake128")]);
     let state = unwrap_bif_return(result).expect("hash_init(shake128) must succeed in v0.6");
     assert!(
-        matches!(state.0, Repr::Resource(_)),
+        matches!(state.view(), ReprView::Resource(_)),
         "hash_init(shake128) must return a resource term"
     );
 }
@@ -1107,8 +1100,8 @@ fn crypto_init_rejects_aead_ciphers_with_badarg() {
             ],
         );
         match res {
-            Err(e) => match &e.value.0 {
-                Repr::Atom(a) => assert_eq!(
+            Err(e) => match e.value.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "badarg",
                     "crypto_init({cipher}, ...) must raise error:badarg"
@@ -1178,8 +1171,8 @@ fn streaming_ctr_aes_128_ctr_round_trip() {
     // Collect ciphertext.
     let mut ciphertext = Vec::new();
     for t in [ct1, ct2, ct3, final_bytes] {
-        match t.0 {
-            Repr::Binary(ref b) => ciphertext.extend_from_slice(b),
+        match t.view() {
+            ReprView::Binary(b) => ciphertext.extend_from_slice(b),
             _ => panic!("expected binary from CTR update/final"),
         }
     }
@@ -1197,8 +1190,8 @@ fn streaming_ctr_aes_128_ctr_round_trip() {
         ],
     ))
     .expect("crypto_one_time/5 must succeed");
-    let oneshot_ct = match oneshot.0 {
-        Repr::Binary(ref b) => (**b).clone(),
+    let oneshot_ct = match oneshot.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => panic!("expected binary from crypto_one_time"),
     };
 
@@ -1230,8 +1223,8 @@ fn streaming_ctr_aes_128_ctr_round_trip() {
     let pt_final = dispatch(&bt, "crypto", "crypto_final", 1, &[dec_state]);
     let mut recovered = Vec::new();
     for t in [pt_out, pt_final] {
-        match t.0 {
-            Repr::Binary(ref b) => recovered.extend_from_slice(b),
+        match t.view() {
+            ReprView::Binary(b) => recovered.extend_from_slice(b),
             _ => panic!("expected binary"),
         }
     }
@@ -1276,8 +1269,8 @@ fn streaming_ctr_state_reusable_after_final() {
         ],
     ))
     .expect("crypto_one_time/5 must succeed");
-    let oneshot_ct = match oneshot.0 {
-        Repr::Binary(ref b) => (**b).clone(),
+    let oneshot_ct = match oneshot.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => panic!("expected binary"),
     };
 
@@ -1310,8 +1303,8 @@ fn streaming_ctr_state_reusable_after_final() {
         1,
         std::slice::from_ref(&state),
     );
-    match &final_1.0 {
-        Repr::Binary(b) => assert!(
+    match final_1.view() {
+        ReprView::Binary(b) => assert!(
             b.is_empty(),
             "non-AEAD crypto_final must return <<>>, got {} bytes",
             b.len()
@@ -1330,15 +1323,15 @@ fn streaming_ctr_state_reusable_after_final() {
 
     // A second crypto_final must also return <<>> without error.
     let final_2 = dispatch(&bt, "crypto", "crypto_final", 1, &[state]);
-    match &final_2.0 {
-        Repr::Binary(b) => assert!(b.is_empty(), "second crypto_final must return <<>>"),
+    match final_2.view() {
+        ReprView::Binary(b) => assert!(b.is_empty(), "second crypto_final must return <<>>"),
         _ => panic!("second crypto_final must return a binary"),
     }
 
     let mut streamed = Vec::new();
     for t in [ct_a, ct_b] {
-        match t.0 {
-            Repr::Binary(ref b) => streamed.extend_from_slice(b),
+        match t.view() {
+            ReprView::Binary(b) => streamed.extend_from_slice(b),
             _ => panic!("expected binary from CTR update"),
         }
     }
@@ -1360,7 +1353,7 @@ fn crypto_init_pkcs_padding_option_is_notsup() {
     let init = bt.lookup("crypto", "crypto_init", 4).unwrap();
     let opts = cons(
         Term::tuple(vec![atom_term("padding"), atom_term("pkcs_padding")]),
-        Term(Repr::Nil),
+        Term::nil(),
     );
     let res = bt.dispatch(
         init,
@@ -1372,8 +1365,8 @@ fn crypto_init_pkcs_padding_option_is_notsup() {
         ],
     );
     match res {
-        Err(e) => match &e.value.0 {
-            Repr::Atom(a) => assert_eq!(
+        Err(e) => match e.value.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "notsup",
                 "an unwired padding mode must raise error:notsup"
@@ -1386,7 +1379,7 @@ fn crypto_init_pkcs_padding_option_is_notsup() {
     // The no-padding form must still succeed.
     let none_opts = cons(
         Term::tuple(vec![atom_term("padding"), atom_term("none")]),
-        Term(Repr::Nil),
+        Term::nil(),
     );
     let ok = bt.dispatch(
         init,
@@ -1428,15 +1421,15 @@ fn one_time_aead_tampered_tag_raises_decrypt_error() {
             Term::binary(iv.to_vec()),
             Term::binary(plaintext.to_vec()),
             Term::binary(Vec::new()),
-            Term(Repr::Int(16)),
+            Term::int(16),
             atom_term("true"),
         ],
     ))
     .expect("one-shot encrypt");
 
-    let ct = match oneshot_result.0 {
-        Repr::Tuple(ref elems) => match &elems[0].0 {
-            Repr::Binary(b) => b.clone(),
+    let ct = match oneshot_result.view() {
+        ReprView::Tuple(elems) => match elems[0].view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary CT"),
         },
         _ => panic!("expected {{CT, Tag}} tuple"),
@@ -1452,7 +1445,7 @@ fn one_time_aead_tampered_tag_raises_decrypt_error() {
             atom_term("aes_128_gcm"),
             Term::binary(key.to_vec()),
             Term::binary(iv.to_vec()),
-            Term(Repr::Binary(ct)),
+            Term::binary(ct),
             Term::binary(Vec::new()),
             Term::binary(bad_tag),
             atom_term("false"),
@@ -1472,9 +1465,9 @@ fn cons(head: Term, tail: Term) -> Term {
 
 /// Build an Erlang string (a list of byte integers) from ASCII text.
 fn string_list(s: &str) -> Term {
-    s.bytes().rev().fold(Term(Repr::Nil), |tail, b| {
-        cons(Term(Repr::Int(b as i64)), tail)
-    })
+    s.bytes()
+        .rev()
+        .fold(Term::nil(), |tail, b| cons(Term::int(b as i64), tail))
 }
 
 /// Extract the reason atom string from an expected-error result. Panics if the
@@ -1482,8 +1475,8 @@ fn string_list(s: &str) -> Term {
 fn error_reason(result: &Result<BifReturn, dreamvm_error::Exception>) -> String {
     match result {
         Ok(br) => panic!("expected an exception, got Ok({br:?})"),
-        Err(exc) => match &exc.value.0 {
-            Repr::Atom(a) => a.atom().as_str().to_string(),
+        Err(exc) => match exc.value.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected an atom reason, got {other:?}"),
         },
     }
@@ -1519,10 +1512,10 @@ fn check_result(
         // Success: compare output bytes.
         (&Ok(got), Some(expected_hex), None) => {
             let expected_bytes = from_hex(expected_hex);
-            match &got.0 {
-                Repr::Binary(b) => {
+            match got.view() {
+                ReprView::Binary(b) => {
                     assert_eq!(
-                        **b,
+                        *b,
                         expected_bytes,
                         "oracle entry {:?}: {}({}, ...) -- \
                          expected {} bytes {:?}, got {:?}",
@@ -1565,8 +1558,8 @@ fn check_result(
                 exc.class.as_str(),
             );
 
-            match &exc.value.0 {
-                Repr::Atom(a) => assert_eq!(
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     expected_reason,
                     "oracle entry {:?}: {}({}, ...) -- expected reason atom {:?}, got {:?}",

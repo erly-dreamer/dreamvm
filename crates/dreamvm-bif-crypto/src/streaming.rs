@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
 use md5::Md5;
 use ripemd::Ripemd160;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
@@ -356,8 +356,8 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 /// Raises `error:badarg` if Algorithm is not an atom.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
-    match &algo.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match algo.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "sha" | "sha1" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Sha1(RingSha1Ctx::new()));
                 Ok(Term::resource(arc.into_resource_ref()))
@@ -456,8 +456,8 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
 pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     let data_bytes = crate::hash::flatten_iodata(&data)?;
 
-    let resource_ref = match &state.0 {
-        Repr::Resource(r) => r,
+    let resource_ref = match state.view() {
+        ReprView::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -478,8 +478,8 @@ pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// Raises `error:badarg` if State is not a hash resource or is a XOF state.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final", arity = 1, cost = 10)]
 pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
-    let resource_ref = match state.into_repr() {
-        Repr::Resource(r) => r,
+    let resource_ref = match state.into_repr_owned() {
+        ReprOwned::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -502,13 +502,13 @@ pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
 /// a non-negative integer.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final_xof", arity = 2, cost = 10)]
 pub fn bif_hash_final_xof_2(state: Term, length: Term) -> Result<Term, Exception> {
-    let out_bits = match &length.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let out_bits = match length.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    let resource_ref = match state.into_repr() {
-        Repr::Resource(r) => r,
+    let resource_ref = match state.into_repr_owned() {
+        ReprOwned::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 

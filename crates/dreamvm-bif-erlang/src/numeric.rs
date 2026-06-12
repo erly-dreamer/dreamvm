@@ -4,7 +4,7 @@
 //! integer/bignum split is a `Term` internal, and BIF callers should use
 //! `Term::is_integer` / `Term::int` / `Term::bigint` at the public surface.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
 
 /// Extract a `Term`'s integer value as a `NumBigInt`, or `None` if the
@@ -17,9 +17,9 @@ use num_bigint::BigInt as NumBigInt;
 /// bitwise family (`band`, `bor`, `bxor`, `bsl`, `bsr`, `bnot`).
 #[inline]
 pub(crate) fn as_bigint(t: &Term) -> Option<NumBigInt> {
-    match &t.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some((**n).clone()),
+    match t.view() {
+        ReprView::Int(n) => Some(NumBigInt::from(n)),
+        ReprView::BigInt(n) => Some((*n).clone()),
         _ => None,
     }
 }

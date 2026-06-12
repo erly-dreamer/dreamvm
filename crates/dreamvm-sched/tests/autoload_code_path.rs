@@ -32,7 +32,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 28.3).
 fn erlc_path() -> Option<PathBuf> {
@@ -150,8 +150,8 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
 
 fn expect_int(outcome: Outcome, want: i64, what: &str) {
     match outcome {
-        Outcome::Exited(v) => match &v.0 {
-            Repr::Int(n) => assert_eq!(*n, want, "{what}: expected {want}, got {n}"),
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Int(n) => assert_eq!(n, want, "{what}: expected {want}, got {n}"),
             other => panic!("{what}: expected integer {want}, got {other:?}"),
         },
         Outcome::Raised => panic!("{what}: process RAISED instead of auto-loading + returning"),
@@ -339,8 +339,8 @@ fn present_module_missing_export_raises_catchable_undef() {
     );
     let (mut sched, entry) = setup(&dir, "d1b_noexport", 7);
     match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match &v.0 {
-            Repr::Atom(a) => assert_eq!(
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "caught",
                 "missing export must raise a CATCHABLE undef"
@@ -375,8 +375,8 @@ fn unresolvable_callee_raises_catchable_undef() {
     );
     let (mut sched, entry) = setup(&dir, "d1b_ghost_caller", 7);
     match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match &v.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "caught"),
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "caught"),
             other => panic!("expected atom `caught`, got {other:?}"),
         },
         Outcome::Raised => panic!("undef should be catchable, not an abnormal exit"),
@@ -428,8 +428,8 @@ fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
     );
     let (mut sched, entry) = setup(&dir, "iter36_sentinel", 0);
     match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match &v.0 {
-            Repr::Atom(a) => assert_eq!(
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "done",
                 "closure-tail process-BIF must not load APPLY_FUN_RETURN_SENTINEL as IP"

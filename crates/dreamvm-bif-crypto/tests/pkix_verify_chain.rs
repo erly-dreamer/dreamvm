@@ -35,7 +35,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 fn hex(s: &str) -> Vec<u8> {
@@ -51,7 +51,7 @@ fn bin(b: Vec<u8>) -> Term {
     Term::binary(b)
 }
 fn list2(a: Term, b: Term) -> Term {
-    Term::cons(a, Term::cons(b, Term(Repr::Nil)))
+    Term::cons(a, Term::cons(b, Term::nil()))
 }
 
 /// Drive the registered `crypto:verify/5` BIF; return the boolean result, or
@@ -61,9 +61,9 @@ fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
         .lookup("crypto", "verify", 5)
         .expect("crypto:verify/5 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match &t.0 {
-            Repr::Atom(a) if a.atom().as_str() == "true" => Ok(true),
-            Repr::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+        Ok(BifReturn::Term(t)) => match t.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
+            ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
             other => panic!("crypto:verify/5 returned non-boolean: {other:?}"),
         },
         Ok(_) => panic!("crypto:verify/5 must not trap"),
@@ -193,7 +193,7 @@ fn ecdsa_malformed_point_raises_badarg() {
     );
     match r {
         Err(v) => assert!(
-            matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "malformed EC point must raise badarg, got {v:?}"
         ),
         Ok(b) => panic!("malformed EC point must raise badarg, returned {b}"),

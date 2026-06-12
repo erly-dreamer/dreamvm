@@ -61,7 +61,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
@@ -235,34 +235,34 @@ fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
 }
 
 /// Whether `msg` is a `{nodeup, victim}` tuple.
-fn is_nodeup(msg: &Repr, victim: &str) -> bool {
-    let Repr::Tuple(elems) = msg else {
+fn is_nodeup(msg: ReprView, victim: &str) -> bool {
+    let ReprView::Tuple(elems) = msg else {
         return false;
     };
     if elems.len() != 2 {
         return false;
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return false;
     };
-    let Repr::Atom(node) = &elems[1].0 else {
+    let ReprView::Atom(node) = elems[1].view() else {
         return false;
     };
     tag.atom().as_str() == "nodeup" && node.atom().as_str() == victim
 }
 
 /// Whether `msg` is a `{nodedown, victim}` tuple.
-fn is_nodedown(msg: &Repr, victim: &str) -> bool {
-    let Repr::Tuple(elems) = msg else {
+fn is_nodedown(msg: ReprView, victim: &str) -> bool {
+    let ReprView::Tuple(elems) = msg else {
         return false;
     };
     if elems.len() != 2 {
         return false;
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return false;
     };
-    let Repr::Atom(node) = &elems[1].0 else {
+    let ReprView::Atom(node) = elems[1].view() else {
         return false;
     };
     tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim
@@ -455,7 +455,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             if n1
                 .mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodeup(&m.0, n4_name))
+                .any(|m| is_nodeup(m.view(), n4_name))
             {
                 return true;
             }
@@ -538,7 +538,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             if n1
                 .mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodedown(&m.0, n4_name))
+                .any(|m| is_nodedown(m.view(), n4_name))
             {
                 return true;
             }

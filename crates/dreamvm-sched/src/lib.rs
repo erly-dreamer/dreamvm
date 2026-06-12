@@ -135,7 +135,7 @@ use dreamvm_port::PortTable;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -1593,8 +1593,8 @@ impl Scheduler {
                 .expect("ets registry lock poisoned");
             ctrl.ac
                 .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
-                .and_then(|v| match v.0 {
-                    Repr::Int(n) if n > 0 => Some(n as u64),
+                .and_then(|v| match v.view() {
+                    ReprView::Int(n) if n > 0 => Some(n as u64),
                     _ => None,
                 })
         };
@@ -1627,14 +1627,14 @@ impl Scheduler {
                 .expect("ets registry lock poisoned");
             ctrl.ac
                 .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
-                .and_then(|v| match v.0 {
-                    Repr::Tuple(ref elems) if elems.len() == 2 => {
-                        let m = match &elems[0].0 {
-                            Repr::Atom(a) => a.atom().as_str().to_owned(),
+                .and_then(|v| match v.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        let m = match elems[0].view() {
+                            ReprView::Atom(a) => a.atom().as_str().to_owned(),
                             _ => return None,
                         };
-                        let f = match &elems[1].0 {
-                            Repr::Atom(a) => a.atom().as_str().to_owned(),
+                        let f = match elems[1].view() {
+                            ReprView::Atom(a) => a.atom().as_str().to_owned(),
                             _ => return None,
                         };
                         Some((m, f))
@@ -1870,7 +1870,7 @@ mod tests {
                     },
                 },
                 Instruction::Move {
-                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(ok))),
+                    src: Operand::Literal(Term::atom_indexed(ok)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -1999,15 +1999,15 @@ mod tests {
         match result {
             RunResult::NodeTerminated(reason) => {
                 // {application_terminated, myapp, normal}
-                if let dreamvm_term::Repr::Tuple(elems) = &reason.0 {
+                if let ReprView::Tuple(elems) = reason.view() {
                     assert_eq!(elems.len(), 3);
                     assert!(
-                        matches!(&elems[0].0, dreamvm_term::Repr::Atom(a)
+                        matches!(elems[0].view(), ReprView::Atom(a)
                             if a.atom().as_str() == "application_terminated"),
                         "tag must be application_terminated, got {reason:?}"
                     );
                     assert!(
-                        matches!(&elems[1].0, dreamvm_term::Repr::Atom(a)
+                        matches!(elems[1].view(), ReprView::Atom(a)
                             if a.atom().as_str() == "myapp"),
                         "app name must be myapp, got {reason:?}"
                     );
@@ -2110,8 +2110,8 @@ mod tests {
             }
         };
         assert!(
-            matches!(&perm_slot.0, dreamvm_term::Repr::Tuple(e)
-                if matches!(&e[0].0, dreamvm_term::Repr::Atom(a)
+            matches!(perm_slot.view(), ReprView::Tuple(e)
+                if matches!(e[0].view(), ReprView::Atom(a)
                     if a.atom().as_str() == "application_terminated")),
             "node-down reason must be application_terminated, got {perm_slot:?}"
         );
@@ -2215,7 +2215,7 @@ mod tests {
     #[test]
     fn timer_fires_and_delivers_timeout_tuple_with_concurrent_activity() {
         use dreamvm_process::{ProcessStatus, SpawnOpts};
-        use dreamvm_term::{Pid, Repr, Term};
+        use dreamvm_term::{Pid, ReprView, Term};
 
         let atom_table = AtomTable::default();
         let (worker_module, worker_fn) = trivial_module(&atom_table, "worker", 1);
@@ -2260,14 +2260,14 @@ mod tests {
             .expect("target must still be live (it was parked, not run)");
         let msgs = proc.mailbox.peek_all();
         let msg = msgs.first().expect("timer must deliver a timeout message");
-        match &msg.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match msg.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "timeout"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "timeout"),
                     "element 0 must be the atom `timeout`"
                 );
-                match &elems[1].0 {
-                    Repr::Ref(r) => assert_eq!(
+                match elems[1].view() {
+                    ReprView::Ref(r) => assert_eq!(
                         *r.inner(),
                         timer_ref,
                         "element 1 must be the timer ref returned by start"
@@ -2275,7 +2275,7 @@ mod tests {
                     other => panic!("element 1 must be the timer ref, got {other:?}"),
                 }
                 assert!(
-                    matches!(&elems[2].0, Repr::Int(99)),
+                    matches!(elems[2].view(), ReprView::Int(99)),
                     "element 2 must be the user payload Msg"
                 );
             }
@@ -2722,7 +2722,7 @@ mod tests {
             vec![
                 Instruction::Label { n: 1 },
                 Instruction::Move {
-                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(normal))),
+                    src: Operand::Literal(Term::atom_indexed(normal)),
                     dst: Register::X(0),
                 },
                 Instruction::CallExt {
@@ -2953,7 +2953,7 @@ mod tests {
     /// message to the process mailbox and records a wakeup entry.
     #[test]
     fn apply_send_live_target_delivers_message() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2963,7 +2963,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: dream_pid,
-            msg: Term(Repr::Int(42)),
+            msg: Term::int(42),
             trace_token: None,
         }]);
 
@@ -2979,7 +2979,7 @@ mod tests {
     /// no-op: the message is dropped and no wakeup is recorded.
     #[test]
     fn apply_send_dead_target_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2990,7 +2990,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: DreamPid::new(dead),
-            msg: Term(Repr::Int(1)),
+            msg: Term::int(1),
             trace_token: None,
         }]);
 
@@ -3004,8 +3004,6 @@ mod tests {
     /// delivers the message to the resolved pid's mailbox.
     #[test]
     fn apply_reg_send_live_name_delivers_message() {
-        use dreamvm_term::Repr;
-
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("my_service").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3018,7 +3016,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "my_service".to_string(),
-            msg: Term(Repr::Int(77)),
+            msg: Term::int(77),
             trace_token: None,
         }]);
 
@@ -3030,8 +3028,6 @@ mod tests {
     /// is silently dropped -- no panic, no wakeup.
     #[test]
     fn apply_reg_send_unknown_name_is_noop() {
-        use dreamvm_term::Repr;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
@@ -3040,7 +3036,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "nobody_registered_this".to_string(),
-            msg: Term(Repr::Int(0)),
+            msg: Term::int(0),
             trace_token: None,
         }]);
 
@@ -3769,7 +3765,6 @@ mod tests {
     #[test]
     fn apply_node_up_delivers_to_subscribers() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_term::Repr;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3802,16 +3797,16 @@ mod tests {
             1,
             "monitor_nodes subscriber must receive one {{nodeup, Node}} message"
         );
-        match &proc.mailbox.peek_all()[0].0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match proc.mailbox.peek_all()[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
                 let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodeup_idx),
+                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
                     "first element must be `nodeup`"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(idx) if *idx == peer_idx),
+                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
                     "second element must be the peer node atom"
                 );
             }
@@ -3834,7 +3829,7 @@ mod tests {
         use dreamvm_process::SpawnOpts;
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_resources::DistInboxNodeDownCause;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3892,7 +3887,7 @@ mod tests {
         assert!(link_exit, "nodedown link exit must be link-propagated");
         let noconn_idx = sched.env.atom_table().intern("noconnection").unwrap();
         assert!(
-            matches!(&reason, dreamvm_process::ExitReason::Abnormal(t) if matches!(&t.0, Repr::Atom(idx) if *idx == noconn_idx)),
+            matches!(&reason, dreamvm_process::ExitReason::Abnormal(t) if matches!(t.view(), ReprView::Atom(idx) if *idx == noconn_idx)),
             "link exit reason must be `noconnection`"
         );
 
@@ -3912,7 +3907,7 @@ mod tests {
             panic!("expected Signal::Down");
         };
         assert!(
-            matches!(&reason.0, Repr::Atom(idx) if *idx == noconn_idx),
+            matches!(reason.view(), ReprView::Atom(idx) if *idx == noconn_idx),
             "DOWN reason must be `noconnection`"
         );
 
@@ -3923,16 +3918,16 @@ mod tests {
             1,
             "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
         );
-        match &sub_proc.mailbox.peek_all()[0].0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match sub_proc.mailbox.peek_all()[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
                 let gone_idx = sched.env.atom_table().intern("gone@host").unwrap();
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodedown_idx),
+                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
                     "first element must be `nodedown`"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(idx) if *idx == gone_idx),
+                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == gone_idx),
                     "second element must be the gone node atom"
                 );
             }
@@ -3959,7 +3954,7 @@ mod tests {
     /// only that the drain ran, not that the process was scheduled.
     #[test]
     fn dist_inbox_drain_delivers_send_via_run_one() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -3975,7 +3970,7 @@ mod tests {
         // chunk 4 once route_events is fully migrated.
         tx.push(DistEvent::Send {
             to: dream_pid,
-            msg: dreamvm_term::Term(Repr::Int(99)),
+            msg: dreamvm_term::Term::int(99),
             trace_token: None,
         });
 
@@ -4012,14 +4007,14 @@ mod tests {
     #[test]
     fn host_op_reply_delivers_into_mailbox_and_unparks_caller() {
         use dreamvm_node_substrate::HostOp;
-        use dreamvm_term::{Repr, Term as DreamTerm};
+        use dreamvm_term::Term as DreamTerm;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
 
         // The host (C3) builds the {Tag, Reply} term; here we stand in with a
         // simple tagged tuple so the assertion does not depend on ref minting.
-        let reply_term = DreamTerm::tuple(vec![DreamTerm(Repr::Int(7)), DreamTerm(Repr::Int(99))]);
+        let reply_term = DreamTerm::tuple(vec![DreamTerm::int(7), DreamTerm::int(99)]);
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::Reply {
@@ -4052,7 +4047,7 @@ mod tests {
     #[test]
     fn host_op_send_local_pid_delivers() {
         use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::{Repr, Term as DreamTerm};
+        use dreamvm_term::Term as DreamTerm;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
@@ -4060,7 +4055,7 @@ mod tests {
         let tx = sched.host_op_sender();
         tx.send(HostOp::Send {
             dest: SendDest::LocalPid(pid.clone()),
-            msg: DreamTerm(Repr::Int(42)),
+            msg: DreamTerm::int(42),
         })
         .expect("scheduler holds the receiver");
 
@@ -4135,7 +4130,7 @@ mod tests {
     /// unblocks immediately rather than waiting for the safety-net timeout.
     #[tokio::test]
     async fn dist_inbox_notify_wakes_idle_select_on_push() {
-        use dreamvm_term::{Pid as DreamPid, Repr};
+        use dreamvm_term::Pid as DreamPid;
         use std::time::{Duration, Instant};
 
         let atom_table = AtomTable::default();
@@ -4155,7 +4150,7 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
         tx.push(DistEvent::Send {
             to: DreamPid::new(erly_symbols::Pid::new(node, 1, 0, 0)),
-            msg: dreamvm_term::Term(Repr::Int(42)),
+            msg: dreamvm_term::Term::int(42),
             trace_token: None,
         });
         notify.notify_one();

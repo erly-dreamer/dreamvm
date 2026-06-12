@@ -32,7 +32,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_error::Class;
 use dreamvm_host_runtime::PgHostHandle;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 use tokio::runtime::Runtime;
@@ -69,7 +69,7 @@ fn erl_atom(name: &str) -> ErlAtom {
 }
 
 fn atom_term(name: &str) -> Term {
-    Term(Repr::Atom(AtomIndex::pack(erl_atom(name), 0, 0)))
+    Term::atom_indexed(AtomIndex::pack(erl_atom(name), 0, 0))
 }
 
 fn binary_term(s: &str) -> Term {
@@ -109,14 +109,14 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
     let mut out = Vec::new();
     let mut cursor = term;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return out,
-            Repr::Cons(c) => {
-                let Repr::Pid(p) = &c.0.0 else {
-                    panic!("list element must be a pid, got {:?}", c.0);
+        match cursor.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(c_h, c_t) => {
+                let ReprView::Pid(p) = c_h.view() else {
+                    panic!("list element must be a pid, got {:?}", c_h);
                 };
                 out.push(p.inner().clone());
-                cursor = &c.1;
+                cursor = c_t;
             }
             other => panic!("expected a proper list, got {other:?}"),
         }
@@ -127,18 +127,18 @@ fn group_atoms(term: &Term) -> Vec<String> {
     let mut out = Vec::new();
     let mut cursor = term;
     loop {
-        match &cursor.0 {
-            Repr::Nil => {
+        match cursor.view() {
+            ReprView::Nil => {
                 out.sort();
                 return out;
             }
-            Repr::Cons(c) => {
-                match &c.0.0 {
-                    Repr::Atom(idx) => out.push(idx.atom().as_str().to_string()),
-                    Repr::Binary(b) => out.push(String::from_utf8_lossy(b).into_owned()),
+            ReprView::Cons(c_h, c_t) => {
+                match c_h.view() {
+                    ReprView::Atom(idx) => out.push(idx.atom().as_str().to_string()),
+                    ReprView::Binary(b) => out.push(String::from_utf8_lossy(b).into_owned()),
                     other => panic!("unexpected group key shape: {other:?}"),
                 }
-                cursor = &c.1;
+                cursor = c_t;
             }
             other => panic!("expected a proper list, got {other:?}"),
         }
@@ -148,8 +148,8 @@ fn group_atoms(term: &Term) -> Vec<String> {
 /// Assert the reason atom on an error-class exception equals `reason`.
 fn assert_reason_atom(exc: &dreamvm_error::Exception, reason: &str) {
     assert_eq!(exc.class, Class::Error, "expected error class");
-    match &exc.value.0 {
-        Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), reason, "exception reason atom"),
+    match exc.value.view() {
+        ReprView::Atom(idx) => assert_eq!(idx.atom().as_str(), reason, "exception reason atom"),
         other => panic!("expected {reason} atom reason, got {other:?}"),
     }
 }
@@ -157,9 +157,9 @@ fn assert_reason_atom(exc: &dreamvm_error::Exception, reason: &str) {
 /// Assert an error-class exception's reason is `{nolocal, _}`.
 fn assert_nolocal(exc: &dreamvm_error::Exception) {
     assert_eq!(exc.class, Class::Error, "{{nolocal, _}} is error class");
-    match &exc.value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
-            Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "nolocal", "reason tag"),
+    match exc.value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+            ReprView::Atom(idx) => assert_eq!(idx.atom().as_str(), "nolocal", "reason tag"),
             other => panic!("expected nolocal tag, got {other:?}"),
         },
         other => panic!("expected {{nolocal, Bad}} tuple, got {other:?}"),
@@ -229,15 +229,15 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
         }
         "get_members_non_atom_scope_returns_empty" => {
             let got = d
-                .dispatch(get_members, &[Term(Repr::Int(42)), atom_term("g")], &pid)
+                .dispatch(get_members, &[Term::int(42), atom_term("g")], &pid)
                 .expect("non-atom scope must not raise");
-            assert!(matches!(got.0, Repr::Nil), "{}", entry.name);
+            assert!(matches!(got.view(), ReprView::Nil), "{}", entry.name);
         }
         "get_local_members_non_atom_scope_returns_empty" => {
             let got = d
                 .dispatch(get_local, &[binary_term("x"), atom_term("g")], &pid)
                 .expect("non-atom scope must not raise");
-            assert!(matches!(got.0, Repr::Nil), "{}", entry.name);
+            assert!(matches!(got.view(), ReprView::Nil), "{}", entry.name);
         }
         "get_members_unknown_group_returns_empty" => {
             let got = d
@@ -247,11 +247,11 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
                     &pid,
                 )
                 .expect("unknown group must not raise");
-            assert!(matches!(got.0, Repr::Nil), "{}", entry.name);
+            assert!(matches!(got.view(), ReprView::Nil), "{}", entry.name);
         }
         "which_groups_non_atom_scope_raises_function_clause" => {
             let exc = d
-                .dispatch(which, &[Term(Repr::Int(42))], &pid)
+                .dispatch(which, &[Term::int(42)], &pid)
                 .expect_err("non-atom scope must raise");
             assert_reason_atom(&exc, "function_clause");
         }
@@ -267,7 +267,7 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
         }
         "join_non_local_pid_raises_nolocal" => {
             // A list containing a non-pid takes ensure_local's {nolocal, Bad} path.
-            let bad = Term::cons(atom_term("notapid"), Term(Repr::Nil));
+            let bad = Term::cons(atom_term("notapid"), Term::nil());
             let exc = d
                 .dispatch(join, &[atom_term("pg"), atom_term("g"), bad], &pid)
                 .expect_err("non-local pid must raise");
@@ -277,7 +277,7 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
             let res = d
                 .dispatch(monitor_scope, &[atom_term("pg")], &pid)
                 .expect("monitor_scope");
-            let Repr::Tuple(elems) = &res.0 else {
+            let ReprView::Tuple(elems) = res.view() else {
                 panic!("monitor_scope returns a tuple");
             };
             let ref_term = elems[0].clone();

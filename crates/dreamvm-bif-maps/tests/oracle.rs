@@ -23,7 +23,7 @@
 //! - Exception entries: asserted as `Err(_)`.
 
 use dreamvm_bif_maps::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::{OracleProvenance, load_oracle, parse_term_notation};
 
 // ---------------------------------------------------------------------------
@@ -318,8 +318,8 @@ fn dispatch_by_tag(
             return Some(result.map(|br| {
                 let iter = unwrap_br(br);
                 // Validate it's a Cons and return a sentinel integer (1 = is_cons).
-                match &iter.0 {
-                    Repr::Cons(_) => Term::from(1i64),
+                match iter.view() {
+                    ReprView::Cons(_, _) => Term::from(1i64),
                     _ => panic!("iterator/1 on empty map must return a Cons, got {iter:?}"),
                 }
             }));
@@ -332,9 +332,9 @@ fn dispatch_by_tag(
             let result = bif_table.dispatch(bif_ref, &[map_empty(), make_atom("ordered")]);
             return Some(result.map(|br| {
                 let iter = unwrap_br(br);
-                match &iter.0 {
-                    Repr::Cons(cell) => match &cell.0.0 {
-                        Repr::Nil => Term::from(1i64),
+                match iter.view() {
+                    ReprView::Cons(cell_h, _cell_t) => match cell_h.view() {
+                        ReprView::Nil => Term::from(1i64),
                         other => panic!(
                             "iterator/2 ordered on #{{}} must have head [] (key list), got {other:?}"
                         ),
@@ -349,11 +349,11 @@ fn dispatch_by_tag(
             let result = bif_table.dispatch(bif_ref, &[map_three(), make_atom("ordered")]);
             return Some(result.map(|br| {
                 let iter = unwrap_br(br);
-                let Repr::Cons(cell) = &iter.0 else {
+                let ReprView::Cons(cell_h, _cell_t) = iter.view() else {
                     panic!("iterator/2 ordered must return a Cons, got {iter:?}");
                 };
                 // Head must be the proper list [1, 2, 3].
-                let keys = list_to_vec_or_panic(&cell.0);
+                let keys = list_to_vec_or_panic(cell_h);
                 assert_eq!(
                     keys,
                     vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)],
@@ -421,8 +421,8 @@ fn dispatch_by_tag(
             let result = bif_table.dispatch(bif_ref, &[iter]);
             return Some(result.map(|br| {
                 let triple = unwrap_br(br);
-                match &triple.0 {
-                    Repr::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
+                match triple.view() {
+                    ReprView::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
                     _ => panic!("next must return 3-tuple, got {triple:?}"),
                 }
             }));
@@ -439,7 +439,9 @@ fn dispatch_by_tag(
                 // conditions), so suppress the lint.
                 #[allow(clippy::while_let_loop)]
                 loop {
-                    let Repr::Tuple(parts) = &cur.0 else { break };
+                    let ReprView::Tuple(parts) = cur.view() else {
+                        break;
+                    };
                     if parts.len() != 3 {
                         break;
                     }
@@ -452,8 +454,8 @@ fn dispatch_by_tag(
                         )
                         .expect("next step");
                     let next_term = unwrap_br(next_result);
-                    match &next_term.0 {
-                        Repr::Atom(a) if a.atom().as_str() == "none" => break,
+                    match next_term.view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "none" => break,
                         _ => {
                             count += 1;
                             cur = next_term;
@@ -479,15 +481,15 @@ fn dispatch_by_tag(
 // ---------------------------------------------------------------------------
 
 fn map_size(t: &Term) -> Term {
-    match &t.0 {
-        Repr::Map(pairs) => Term::from(pairs.len() as i64),
+    match t.view() {
+        ReprView::Map(pairs) => Term::from(pairs.len() as i64),
         _ => panic!("map_size: expected Map, got {t:?}"),
     }
 }
 
 fn map_get_key(t: &Term, key: i64) -> Term {
-    match &t.0 {
-        Repr::Map(pairs) => {
+    match t.view() {
+        ReprView::Map(pairs) => {
             let k = Term::from(key);
             for (kk, vv) in pairs.iter() {
                 if *kk == k {
@@ -501,8 +503,8 @@ fn map_get_key(t: &Term, key: i64) -> Term {
 }
 
 fn tuple_first(t: &Term) -> Term {
-    match &t.0 {
-        Repr::Tuple(elems) => elems[0].clone(),
+    match t.view() {
+        ReprView::Tuple(elems) => elems[0].clone(),
         _ => panic!("tuple_first: expected Tuple, got {t:?}"),
     }
 }
@@ -511,11 +513,11 @@ fn list_length(t: &Term) -> Term {
     let mut count = 0i64;
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Term::from(count),
-            Repr::Cons(cell) => {
+        match cur.view() {
+            ReprView::Nil => return Term::from(count),
+            ReprView::Cons(_cell_h, cell_t) => {
                 count += 1;
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => panic!("list_length: not a proper list: {t:?}"),
         }
@@ -527,11 +529,11 @@ fn list_to_vec_or_panic(t: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => return out,
-            Repr::Cons(cell) => {
-                out.push(cell.0.clone());
-                cur = &cell.1;
+        match cur.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(cell_h, cell_t) => {
+                out.push(cell_h.clone());
+                cur = cell_t;
             }
             _ => panic!("list_to_vec_or_panic: not a proper list: {t:?}"),
         }
@@ -652,8 +654,8 @@ fn maps_oracle_passes() {
                 // Special case: map_shape expects the result to be a map (size 0).
                 let expected = if entry.oracle_tag.as_deref() == Some("map_shape") {
                     // maps:new/0 result: just assert it's a map of size 0.
-                    match &got.0 {
-                        Repr::Map(pairs) => {
+                    match got.view() {
+                        ReprView::Map(pairs) => {
                             assert_eq!(
                                 pairs.len(),
                                 0,

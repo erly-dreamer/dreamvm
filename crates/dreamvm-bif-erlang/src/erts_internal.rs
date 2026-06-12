@@ -185,7 +185,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -291,7 +291,7 @@ fn with_atomics<F, R>(ref_term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&AtomicsResource) -> Result<R, Exception>,
 {
-    let Repr::Resource(res) = &ref_term.0 else {
+    let ReprView::Resource(res) = ref_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if res.type_name() != std::any::type_name::<AtomicsResource>() {
@@ -306,8 +306,8 @@ where
 
 /// Extract a 1-based index into a 0-based cell offset, validating bounds.
 fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n < 1 {
@@ -322,8 +322,8 @@ fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
 
 /// Accept a 64-bit integer argument. Rejects bignums larger than i64.
 fn int64_arg(t: &Term) -> Result<i64, Exception> {
-    match &t.0 {
-        Repr::Int(n) => Ok(*n),
+    match t.view() {
+        ReprView::Int(n) => Ok(n),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -342,14 +342,14 @@ fn int64_arg(t: &Term) -> Result<i64, Exception> {
 /// `erts/emulator/beam/erl_bif_atomics.c` `erts_internal_atomics_new_2`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "atomics_new", arity = 2, cost = 2)]
 pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
-    let size = match &arity.0 {
-        Repr::Int(n) if *n > 0 => *n as usize,
+    let size = match arity.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // EncodedOpts is an integer bitmask. Bit 0 = signed (default).
     // Any other bits are unknown opts -> badarg per OTP behaviour.
-    let opt_bits = match &opts.0 {
-        Repr::Int(n) => *n,
+    let opt_bits = match opts.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Only bit 0 is defined (ERTS_AF_SIGNED). Reject if any other bits are set.
@@ -378,7 +378,7 @@ pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Ex
 pub fn bif_atomics_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        Ok(Term(Repr::Int(a.cells[idx].load(Ordering::SeqCst))))
+        Ok(Term::int(a.cells[idx].load(Ordering::SeqCst)))
     })
 }
 
@@ -418,7 +418,7 @@ pub fn bif_atomics_add_get(ref_term: Term, index: Term, incr: Term) -> Result<Te
         let idx = atomics_cell_index(&index, a.cells.len())?;
         let delta = int64_arg(&incr)?;
         let prev = a.cells[idx].fetch_add(delta, Ordering::SeqCst);
-        Ok(Term(Repr::Int(prev.wrapping_add(delta))))
+        Ok(Term::int(prev.wrapping_add(delta)))
     })
 }
 
@@ -432,7 +432,7 @@ pub fn bif_atomics_exchange(ref_term: Term, index: Term, desired: Term) -> Resul
         let idx = atomics_cell_index(&index, a.cells.len())?;
         let new_val = int64_arg(&desired)?;
         let old = a.cells[idx].swap(new_val, Ordering::SeqCst);
-        Ok(Term(Repr::Int(old)))
+        Ok(Term::int(old))
     })
 }
 
@@ -454,7 +454,7 @@ pub fn bif_atomics_compare_exchange(
         let new_val = int64_arg(&desired)?;
         match a.cells[idx].compare_exchange(exp, new_val, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => Ok(ok()),
-            Err(actual) => Ok(Term(Repr::Int(actual))),
+            Err(actual) => Ok(Term::int(actual)),
         }
     })
 }
@@ -478,10 +478,10 @@ pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
         // Memory: approximate allocation (Vec<AtomicI64> = 8 bytes each).
         let memory = size * 8;
         let pairs = vec![
-            (atom_named("size"), Term(Repr::Int(size))),
-            (atom_named("max"), Term(Repr::Int(max_val))),
-            (atom_named("min"), Term(Repr::Int(min_val))),
-            (atom_named("memory"), Term(Repr::Int(memory))),
+            (atom_named("size"), Term::int(size)),
+            (atom_named("max"), Term::int(max_val)),
+            (atom_named("min"), Term::int(min_val)),
+            (atom_named("memory"), Term::int(memory)),
         ];
         Ok(Term::map_from_pairs(pairs))
     })
@@ -506,8 +506,8 @@ pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
 /// (OTP_SIGNED = 1 bsl 0, default = OPT_SIGNED).
 #[dreamvm_bif_macro::bif(module = "atomics", name = "new", arity = 2, cost = 2)]
 pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
-    let size = match &arity.0 {
-        Repr::Int(n) if *n > 0 => *n as usize,
+    let size = match arity.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Decode [{signed, true|false}] into a bitmask. Default is signed (bit 0 set).
@@ -515,25 +515,24 @@ pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
     let mut opt_bits: i64 = 1; // default: signed
     let mut cur = &opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (head, tail) = pair.as_ref();
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let (head, tail) = (pair_h, pair_t);
                 // Each head must be `{signed, true|false}`.
-                match &head.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
+                match head.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
                         let key = &elems[0];
                         let val = &elems[1];
-                        let is_signed_key =
-                            matches!(&key.0, Repr::Atom(a) if a.atom().as_str() == "signed");
+                        let is_signed_key = matches!(key.view(), ReprView::Atom(a) if a.atom().as_str() == "signed");
                         if !is_signed_key {
                             return Err(Exception::badarg_no_interner());
                         }
-                        match &val.0 {
-                            Repr::Atom(a) if a.atom().as_str() == "true" => {
+                        match val.view() {
+                            ReprView::Atom(a) if a.atom().as_str() == "true" => {
                                 opt_bits |= 1;
                             }
-                            Repr::Atom(a) if a.atom().as_str() == "false" => {
+                            ReprView::Atom(a) if a.atom().as_str() == "false" => {
                                 opt_bits &= !1;
                             }
                             _ => return Err(Exception::badarg_no_interner()),
@@ -597,7 +596,7 @@ pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Te
         let idx = atomics_cell_index(&index, a.cells.len())?;
         let delta = int64_arg(&decr)?;
         let prev = a.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
-        Ok(Term(Repr::Int(prev.wrapping_add(delta.wrapping_neg()))))
+        Ok(Term::int(prev.wrapping_add(delta.wrapping_neg())))
     })
 }
 
@@ -624,8 +623,8 @@ pub fn bif_erts_internal_binary_to_integer(binary: Term, base: Term) -> Result<T
 
 /// Extract an integer base in 2..=36 from a term, or return `badarg`.
 fn extract_base(base: &Term) -> Result<u32, Exception> {
-    match &base.0 {
-        Repr::Int(b) if (2..=36).contains(b) => Ok(*b as u32),
+    match base.view() {
+        ReprView::Int(b) if (2..=36).contains(&b) => Ok(b as u32),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -648,7 +647,7 @@ fn extract_base(base: &Term) -> Result<u32, Exception> {
 pub fn bif_erts_internal_time_unit() -> Result<Term, Exception> {
     // NATIVE_TIME_UNIT = 1_000_000_000 (nanoseconds per second), matching
     // DREAM's clock resolution (see dreamvm-bif-erlang::stdlib NATIVE_TIME_UNIT).
-    Ok(Term(Repr::Int(1_000_000_000)))
+    Ok(Term::int(1_000_000_000))
 }
 
 /// `erts_internal:perf_counter_unit() -> pos_integer()`.
@@ -664,7 +663,7 @@ pub fn bif_erts_internal_time_unit() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_perf_counter_unit() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(1_000_000_000)))
+    Ok(Term::int(1_000_000_000))
 }
 
 // ---------------------------------------------------------------------------
@@ -710,9 +709,9 @@ pub fn bif_erts_internal_term_to_string_1(term: Term) -> Result<Term, Exception>
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 2, cost = 2)]
 pub fn bif_erts_internal_term_to_string_2(term: Term, limit: Term) -> Result<Term, Exception> {
     // Decode the limit: integer > 1, or the atom `undefined`.
-    let max_chars: Option<usize> = match &limit.0 {
-        Repr::Int(n) if *n > 1 && *n < i64::MAX => Some(*n as usize),
-        Repr::Atom(a) if a.atom().as_str() == "undefined" => None,
+    let max_chars: Option<usize> = match limit.view() {
+        ReprView::Int(n) if n > 1 && n < i64::MAX => Some(n as usize),
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => None,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -741,7 +740,7 @@ pub fn bif_erts_internal_term_to_string_2(term: Term, limit: Term) -> Result<Ter
 fn str_to_charlist(s: &str) -> Term {
     let mut list = Term::nil();
     for cp in s.chars().rev() {
-        list = Term::cons(Term(Repr::Int(cp as i64)), list);
+        list = Term::cons(Term::int(cp as i64), list);
     }
     list
 }
@@ -766,7 +765,7 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
         CmpOrd::Equal => 0,
         CmpOrd::Greater => 1,
     };
-    Ok(Term(Repr::Int(result)))
+    Ok(Term::int(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -807,42 +806,42 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
 /// the only known caller, but `erts_internal:term_type/1` is a general BIF).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_type", arity = 1, cost = 1)]
 pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
-    let type_atom = match &term.0 {
-        Repr::Atom(_) => "atom",
-        Repr::Int(_) => "fixnum",
-        Repr::Float(_) => "hfloat",
-        Repr::Nil => "nil",
-        Repr::Cons(_) => "list",
-        Repr::Tuple(_) => "tuple",
-        Repr::Map(_) => "flatmap",
-        Repr::HamtMap(_) => "hashmap",
+    let type_atom = match term.view() {
+        ReprView::Atom(_) => "atom",
+        ReprView::Int(_) => "fixnum",
+        ReprView::Float(_) => "hfloat",
+        ReprView::Nil => "nil",
+        ReprView::Cons(_, _) => "list",
+        ReprView::Tuple(_) => "tuple",
+        ReprView::Map(_) => "flatmap",
+        ReprView::HamtMap(_) => "hashmap",
         // All binary variants (heap binary, refc binary, sub-binary) look the
         // same in DREAM's term model.  OTP distinguishes heap_binary / refc_binary
         // / sub_binary by the box header; DREAM always reports `sub_binary` (the
         // most common internal form in OTP as well, and the only form that has
         // any callers).
-        Repr::Binary(_) => "sub_binary",
+        ReprView::Binary(_) => "sub_binary",
         // A sub-byte bitstring is a bitstring shape; DREAM reports it as
         // `sub_binary` like every other binary form (OTP's box-header
         // distinctions -- heap_bits / sub_bits -- are not modelled). No
         // sub-byte BitBinary exists as of bit-binary chunk 1 (canonical-repr
         // invariant), so this is currently unreachable.
-        Repr::BitBinary(_) => "sub_binary",
-        Repr::Pid(_) => "pid",
-        Repr::Resource(_) => "reference",
+        ReprView::BitBinary(_) => "sub_binary",
+        ReprView::Pid(_) => "pid",
+        ReprView::Resource(_) => "reference",
         // BigInt is DREAM's arbitrary-precision integer (OTP calls it `bignum`).
-        Repr::BigInt(_) => "bignum",
+        ReprView::BigInt(_) => "bignum",
         // OTP distinguishes local funs (`fun`) from external (export/`fun M:F/A`)
-        // funs. DREAM stores both in `Repr::Fun`; the `FunClosure::kind` field
+        // funs. DREAM stores both in `ReprView::Fun`; the `FunClosure::kind` field
         // carries the `FunKind::Local` / `FunKind::External` discriminant.
-        Repr::Fun(closure) => match closure.kind {
+        ReprView::Fun(closure) => match closure.kind {
             dreamvm_term::FunKind::Local => "fun",
             dreamvm_term::FunKind::External => "export",
         },
-        Repr::Port(_) => "port",
-        Repr::Ref(_) => "reference",
+        ReprView::Port(_) => "port",
+        ReprView::Ref(_) => "reference",
         // Internal sentinels: not valid BEAM terms, should never reach here.
-        Repr::NonValue | Repr::MatchContext(_) => {
+        ReprView::NonValue | ReprView::MatchContext(_) => {
             // Sentinel: guard against impossible states rather than silently
             // returning a wrong type name.
             return Err(Exception::badarg_no_interner());
@@ -868,13 +867,13 @@ pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
     cost = 2
 )]
 pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::Map(pairs) => {
+    match map.view() {
+        ReprView::Map(pairs) => {
             // Keys are already in sorted order (Vec<(Term,Term)> sorted invariant).
             let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
             Ok(Term::tuple(keys))
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // OTP calls `erts_internal:map_to_tuple_keys` only on flatmap nodes;
             // hashmap inputs go through `erts_internal:map_hashmap_children/1`
             // to walk the trie. DREAM has no HAMT trie nodes, so we materialise
@@ -933,16 +932,16 @@ pub fn bif_erts_internal_beamfile_chunk(
 ) -> Result<Term, Exception> {
     use erly_beam_format::ParsedBeam;
 
-    let bytes = match &beam_binary.0 {
-        Repr::Binary(b) => b.as_slice(),
+    let bytes = match beam_binary.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
     // Chunk name: binary (e.g. <<"Abst">>) or atom. Must be exactly 4 bytes.
     let chunk_id: erly_beam_format::ChunkId = {
-        let name_bytes: &[u8] = match &chunk_name.0 {
-            Repr::Binary(b) => b.as_slice(),
-            Repr::Atom(a) => a.atom().as_str().as_bytes(),
+        let name_bytes: &[u8] = match chunk_name.view() {
+            ReprView::Binary(b) => b,
+            ReprView::Atom(a) => a.atom().as_str().as_bytes(),
             _ => return Err(Exception::badarg_no_interner()),
         };
         if name_bytes.len() != 4 {
@@ -978,8 +977,8 @@ pub fn bif_erts_internal_beamfile_chunk(
 pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, Exception> {
     use erly_beam_format::ParsedBeam;
 
-    let bytes = match &beam_binary.0 {
-        Repr::Binary(b) => b.as_slice(),
+    let bytes = match beam_binary.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -1129,8 +1128,8 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Exception> {
-    let flag = match &enable.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let flag = match enable.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => true,
             "false" => false,
             _ => return Err(Exception::function_clause_no_interner()),
@@ -1164,7 +1163,7 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
     cost = 1
 )]
 pub fn bif_erts_internal_no_aux_work_threads() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(1)))
+    Ok(Term::int(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,11 +1235,11 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
 
     Ok(Term::tuple(vec![
         atom_named("erts_dflags"),
-        Term(Repr::Int(DFLT)),
-        Term(Repr::Int(MANDATORY)),
-        Term(Repr::Int(ADDABLE)),
-        Term(Repr::Int(REJECTABLE)),
-        Term(Repr::Int(STRICT)),
+        Term::int(DFLT),
+        Term::int(MANDATORY),
+        Term::int(ADDABLE),
+        Term::int(REJECTABLE),
+        Term::int(STRICT),
     ]))
 }
 
@@ -1267,7 +1266,7 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
     // Spec: pos_integer(). On a non-distributed node creation=0; return 1
     // as the pre-EPMD placeholder (dist_util only calls this on live dist).
     let value = if creation == 0 { 1 } else { creation };
-    Ok(Term(Repr::Int(value as i64)))
+    Ok(Term::int(value as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,7 +1371,7 @@ pub fn bif_erts_internal_trace_info_3(
     // by `trace:session_info/1` to enumerate active sessions.  The v0.6 stub
     // returns `{session, []}` (empty list); full session enumeration is a
     // follow-on chunk.
-    if let Repr::Atom(a) = &item.0
+    if let ReprView::Atom(a) = item.view()
         && a.atom().as_str() == "session"
     {
         return Ok(Term::tuple(vec![atom_named("session"), Term::nil()]));
@@ -1380,8 +1379,8 @@ pub fn bif_erts_internal_trace_info_3(
 
     // Resolve the session ID.  `any` is the session_info probe; treat it as
     // SESSION_DEFAULT for query purposes (no session-specific info available).
-    let session_id = match &session.0 {
-        Repr::Atom(a) if a.atom().as_str() == "any" => crate::trace::SESSION_DEFAULT,
+    let session_id = match session.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "any" => crate::trace::SESSION_DEFAULT,
         _ => crate::trace::session_id_from_term(&session).unwrap_or(crate::trace::SESSION_DEFAULT),
     };
 
@@ -1418,11 +1417,11 @@ pub fn bif_erts_internal_system_monitor_3(
     pid: Term,
     opts: Term,
 ) -> Result<Term, Exception> {
-    match &pid.0 {
-        dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+    match pid.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(crate::trace::set_system_monitor(None, Term::nil()))
         }
-        dreamvm_term::Repr::Pid(p) => Ok(crate::trace::set_system_monitor(
+        ReprView::Pid(p) => Ok(crate::trace::set_system_monitor(
             Some(p.inner().clone()),
             opts,
         )),
@@ -1547,12 +1546,12 @@ pub fn bif_erts_internal_notify_breakpoint_hit(
 )]
 pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Term, Exception> {
     // First arg must be an atom (the module name).
-    if !matches!(&module.0, Repr::Atom(_)) {
+    if !matches!(module.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     // Second arg must be a binary (the .beam bytes).
-    let bytes = match &code.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match code.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -1668,7 +1667,7 @@ pub fn bif_erts_internal_check_process_code_self(_module: Term) -> Result<Term, 
 )]
 pub fn bif_erts_internal_gather_alloc_histograms(_arg: Term) -> Result<Term, Exception> {
     // 0 = no messages; instrument:allocations/1 returns {error, not_enabled}.
-    Ok(Term(Repr::Int(0)))
+    Ok(Term::int(0))
 }
 
 /// `erts_internal:gather_carrier_info(ArgTuple) -> MsgCount`.
@@ -1687,7 +1686,7 @@ pub fn bif_erts_internal_gather_alloc_histograms(_arg: Term) -> Result<Term, Exc
 )]
 pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Exception> {
     // 0 = no messages; instrument:carriers/1 returns {error, not_enabled}.
-    Ok(Term(Repr::Int(0)))
+    Ok(Term::int(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,7 +1721,7 @@ pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Excepti
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "new_connection", arity = 1, cost = 1)]
 pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
     // Must be an atom (a node name).
-    let Repr::Atom(a) = &node.0 else {
+    let ReprView::Atom(a) = node.view() else {
         return Err(Exception::badarg_no_interner());
     };
 
@@ -1855,8 +1854,8 @@ pub fn bif_erts_internal_ets_lookup_binary_info(_tab: Term, _key: Term) -> Resul
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "ets_super_user", arity = 1, cost = 1)]
 pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
     // Validate: must be true | false atom.
-    match &flag.0 {
-        Repr::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
+    match flag.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     Ok(ok())
@@ -1934,17 +1933,17 @@ pub fn bif_erts_internal_create_dist_channel(
     opts: Term,
 ) -> Result<Term, Exception> {
     // Node must be an atom.
-    if !matches!(&node.0, Repr::Atom(_)) {
+    if !matches!(node.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
 
     // DistCtrlr must be a pid or port.
-    if !matches!(&dist_ctrlr.0, Repr::Pid(_) | Repr::Port(_)) {
+    if !matches!(dist_ctrlr.view(), ReprView::Pid(_) | ReprView::Port(_)) {
         return Err(Exception::badarg_no_interner());
     }
 
     // Third argument must be a 2-tuple {Flags, Creation}.
-    if !matches!(&opts.0, Repr::Tuple(v) if v.len() == 2) {
+    if !matches!(opts.view(), ReprView::Tuple(v) if v.len() == 2) {
         return Err(Exception::badarg_no_interner());
     }
 
@@ -2043,8 +2042,8 @@ pub fn bif_erts_internal_get_internal_state(key: Term) -> Result<Term, Exception
     // Source: erts/emulator/beam/dist.h line 213.
     const DEFAULT_DIST_BUF_BUSY_LIMIT: i64 = 1_048_576;
 
-    let key_str = match &key.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let key_str = match key.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Ok(atom_undefined()),
     };
 
@@ -2059,7 +2058,7 @@ pub fn bif_erts_internal_get_internal_state(key: Term) -> Result<Term, Exception
             // OTP source: `erts/emulator/beam/erl_monitor_link.h` (no fixed
             // constant; callers use this for informational display only).
             // Values {1, 1_000_000} match the OTP internal defaults.
-            Term::tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(1_000_000))])
+            Term::tuple(vec![Term::int(1), Term::int(1_000_000)])
         }
         _ => atom_undefined(),
     };
@@ -2242,8 +2241,8 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, Exception> {
     // {{input, 0}, {output, 0}}
-    let input_tuple = Term::tuple(vec![atom_named("input"), Term(Repr::Int(0))]);
-    let output_tuple = Term::tuple(vec![atom_named("output"), Term(Repr::Int(0))]);
+    let input_tuple = Term::tuple(vec![atom_named("input"), Term::int(0)]);
+    let output_tuple = Term::tuple(vec![atom_named("output"), Term::int(0)]);
     Ok(Term::tuple(vec![input_tuple, output_tuple]))
 }
 
@@ -2693,10 +2692,10 @@ pub fn bif_erts_internal_port_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn nil() -> Term {
@@ -2723,7 +2722,7 @@ mod tests {
         // opts = 0 -> unsigned
         let ref_term = bif_erts_internal_atomics_new_inner(int(2), int(0)).unwrap();
         let info = bif_atomics_info_inner(ref_term).unwrap();
-        if let Repr::Map(pairs) = &info.0 {
+        if let ReprView::Map(pairs) = info.view() {
             let map_lookup = |key: &str| -> Option<Term> {
                 let k = atom_named(key);
                 pairs
@@ -2818,7 +2817,7 @@ mod tests {
         let opts = list(vec![tuple(vec![atom_term("signed"), atom_term("true")])]);
         let r = bif_atomics_new_inner(int(2), opts).unwrap();
         let info = bif_atomics_info_inner(r).unwrap();
-        if let Repr::Map(pairs) = &info.0 {
+        if let ReprView::Map(pairs) = info.view() {
             let lookup = |key: &str| {
                 let k = atom_named(key);
                 pairs
@@ -2839,7 +2838,7 @@ mod tests {
         let opts = list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]);
         let r = bif_atomics_new_inner(int(1), opts).unwrap();
         let info = bif_atomics_info_inner(r).unwrap();
-        if let Repr::Map(pairs) = &info.0 {
+        if let ReprView::Map(pairs) = info.view() {
             let lookup = |key: &str| {
                 let k = atom_named(key);
                 pairs
@@ -2856,9 +2855,9 @@ mod tests {
     #[test]
     fn atomics_new_empty_opts_is_signed_default() {
         // atomics:new(3, []) -> signed (default)
-        let r = bif_atomics_new_inner(int(3), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(3), Term::nil()).unwrap();
         let info = bif_atomics_info_inner(r).unwrap();
-        if let Repr::Map(pairs) = &info.0 {
+        if let ReprView::Map(pairs) = info.view() {
             let lookup = |key: &str| {
                 let k = atom_named(key);
                 pairs
@@ -2892,7 +2891,7 @@ mod tests {
     #[test]
     fn atomics_sub_decrements_and_returns_ok() {
         // atomics:new(1, []) -> r; put(r,1,100); sub(r,1,30) -> ok; get(r,1) -> 70
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         bif_atomics_put_inner(r.clone(), int(1), int(100)).unwrap();
         let result = bif_atomics_sub_inner(r.clone(), int(1), int(30)).unwrap();
         assert_eq!(result, atom_named("ok"));
@@ -2902,7 +2901,7 @@ mod tests {
 
     #[test]
     fn atomics_sub_out_of_bounds_is_badarg() {
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         assert!(bif_atomics_sub_inner(r.clone(), int(0), int(1)).is_err());
         assert!(bif_atomics_sub_inner(r, int(2), int(1)).is_err());
     }
@@ -2910,7 +2909,7 @@ mod tests {
     #[test]
     fn atomics_sub_wraps_at_i64_min() {
         // sub(r,1,1) from i64::MIN wraps to i64::MAX (two's-complement).
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         bif_atomics_put_inner(r.clone(), int(1), int(i64::MIN)).unwrap();
         bif_atomics_sub_inner(r.clone(), int(1), int(1)).unwrap();
         let cur = bif_atomics_get_inner(r, int(1)).unwrap();
@@ -2922,7 +2921,7 @@ mod tests {
     #[test]
     fn atomics_sub_get_returns_new_value() {
         // put(r,1,50); sub_get(r,1,8) -> 42; get(r,1) -> 42
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         bif_atomics_put_inner(r.clone(), int(1), int(50)).unwrap();
         let new_val = bif_atomics_sub_get_inner(r.clone(), int(1), int(8)).unwrap();
         assert_eq!(new_val, int(42));
@@ -2932,7 +2931,7 @@ mod tests {
 
     #[test]
     fn atomics_sub_get_out_of_bounds_is_badarg() {
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         assert!(bif_atomics_sub_get_inner(r.clone(), int(0), int(1)).is_err());
         assert!(bif_atomics_sub_get_inner(r, int(2), int(1)).is_err());
     }
@@ -2940,7 +2939,7 @@ mod tests {
     #[test]
     fn atomics_sub_get_wraps_at_i64_min() {
         // sub_get(r,1,1) from i64::MIN wraps to i64::MAX.
-        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap();
         bif_atomics_put_inner(r.clone(), int(1), int(i64::MIN)).unwrap();
         let new_val = bif_atomics_sub_get_inner(r.clone(), int(1), int(1)).unwrap();
         assert_eq!(new_val, int(i64::MAX));
@@ -3044,7 +3043,7 @@ mod tests {
         // `++ ` (list concat) in init:things_to_string/1 does not crash.
         let r = bif_erts_internal_term_to_string_1_inner(int(1)).unwrap();
         assert!(
-            matches!(r.0, Repr::Cons(_) | Repr::Nil),
+            matches!(r.view(), ReprView::Cons(_, _) | ReprView::Nil),
             "term_to_string must return a charlist, not a binary"
         );
     }
@@ -3056,10 +3055,12 @@ mod tests {
         let lt = bif_erts_internal_cmp_term_inner(int(1), int(2)).unwrap();
         let eq = bif_erts_internal_cmp_term_inner(int(3), int(3)).unwrap();
         let gt = bif_erts_internal_cmp_term_inner(int(5), int(4)).unwrap();
-        if let (Repr::Int(l), Repr::Int(e), Repr::Int(g)) = (&lt.0, &eq.0, &gt.0) {
-            assert!(*l < 0);
-            assert_eq!(*e, 0);
-            assert!(*g > 0);
+        if let (ReprView::Int(l), ReprView::Int(e), ReprView::Int(g)) =
+            (lt.view(), eq.view(), gt.view())
+        {
+            assert!(l < 0);
+            assert_eq!(e, 0);
+            assert!(g > 0);
         } else {
             panic!("cmp_term must return integers");
         }
@@ -3091,7 +3092,7 @@ mod tests {
         let map_term =
             Term::map_from_pairs(vec![(atom_named("b"), int(2)), (atom_named("a"), int(1))]);
         let r = bif_erts_internal_map_to_tuple_keys_inner(map_term).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2);
             assert_eq!(elems[0], atom_named("a"));
             assert_eq!(elems[1], atom_named("b"));
@@ -3209,7 +3210,7 @@ mod tests {
     #[test]
     fn get_creation_is_positive() {
         let r = bif_erts_internal_get_creation_inner().unwrap();
-        assert!(matches!(r.0, Repr::Int(n) if n > 0));
+        assert!(matches!(r.view(), ReprView::Int(n) if n > 0));
     }
 
     // ---- get_dflags ----
@@ -3217,30 +3218,30 @@ mod tests {
     #[test]
     fn get_dflags_returns_6_tuple_with_nonzero_default() {
         let r = bif_erts_internal_get_dflags_inner().unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 6, "get_dflags must return a 6-tuple");
             // elems[0] = erts_dflags atom
             assert_eq!(elems[0], atom_named("erts_dflags"));
             // elems[1] = Default (must be non-zero; DREAM advertises a full flag set)
             assert!(
-                matches!(elems[1].0, Repr::Int(n) if n > 0),
+                matches!(elems[1].view(), ReprView::Int(n) if n > 0),
                 "get_dflags Default must be non-zero"
             );
             // elems[2] = Mandatory (non-zero)
             assert!(
-                matches!(elems[2].0, Repr::Int(n) if n > 0),
+                matches!(elems[2].view(), ReprView::Int(n) if n > 0),
                 "get_dflags Mandatory must be non-zero"
             );
             // elems[3] = Addable (== Default)
             assert_eq!(elems[3], elems[1], "Addable must equal Default");
             // elems[4] = Rejectable (non-zero; DIST_HDR_ATOM_CACHE | FRAGMENTS | ...)
             assert!(
-                matches!(elems[4].0, Repr::Int(n) if n > 0),
+                matches!(elems[4].view(), ReprView::Int(n) if n > 0),
                 "get_dflags Rejectable must be non-zero"
             );
             // elems[5] = StrictOrder (non-zero; DIST_HDR_ATOM_CACHE)
             assert!(
-                matches!(elems[5].0, Repr::Int(n) if n > 0),
+                matches!(elems[5].view(), ReprView::Int(n) if n > 0),
                 "get_dflags StrictOrder must be non-zero"
             );
         } else {
@@ -3257,7 +3258,7 @@ mod tests {
     #[test]
     fn trace_session_create_returns_resource() {
         let r = bif_erts_internal_trace_session_create_inner(nil(), nil(), nil()).unwrap();
-        assert!(matches!(r.0, Repr::Resource(_)));
+        assert!(matches!(r.view(), ReprView::Resource(_)));
     }
 
     /// `session_destroy` returns `true` when given a real session handle.
@@ -3302,7 +3303,7 @@ mod tests {
             &mut table,
         )
         .unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2);
             assert_eq!(elems[0], atom_named("session"));
             assert_eq!(elems[1], Term::nil());
@@ -3329,7 +3330,7 @@ mod tests {
         let beam_term = Term::binary(bytes.to_vec());
         let r = bif_erts_internal_prepare_loading_inner(mod_name, beam_term).unwrap();
         // Must NOT be {error, _}.
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_ne!(
                 elems.first(),
                 Some(&atom_named("error")),
@@ -3349,7 +3350,7 @@ mod tests {
         let mod_name = atom_named("whatever");
         let junk = Term::binary(b"not a beam file at all".to_vec());
         let r = bif_erts_internal_prepare_loading_inner(mod_name, junk).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2);
             assert_eq!(elems[0], atom_named("error"));
             assert_eq!(elems[1], atom_named("badfile"));
@@ -3468,10 +3469,10 @@ mod tests {
     fn new_connection_remote_node_returns_tuple() {
         let remote = atom_named("other_node@host");
         let r = bif_erts_internal_new_connection_inner(remote).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2, "new_connection must return a 2-tuple");
             assert!(
-                matches!(elems[0].0, Repr::Int(1)),
+                matches!(elems[0].view(), ReprView::Int(1)),
                 "conn_id must be 1 (v0.6 stub)"
             );
         } else {
@@ -3604,12 +3605,12 @@ mod tests {
         };
         let opts = Term::tuple(vec![int(0), int(6)]);
         let r = bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, opts).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2, "create_dist_channel must return a 2-tuple");
             assert_eq!(elems[0], atom_named("ok"), "first element must be ok");
             // The handle must be a non-empty/non-nil value (placeholder atom).
             assert!(
-                !matches!(elems[1].0, Repr::Nil),
+                !matches!(elems[1].view(), ReprView::Nil),
                 "dist handle must not be nil"
             );
         } else {
@@ -3699,7 +3700,7 @@ mod tests {
         let key = atom_named("dist_buf_busy_limit");
         let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
         assert!(
-            matches!(r.0, Repr::Int(n) if n > 0),
+            matches!(r.view(), ReprView::Int(n) if n > 0),
             "dist_buf_busy_limit must be a positive integer"
         );
         assert_eq!(
@@ -3716,7 +3717,7 @@ mod tests {
     fn get_internal_state_node_and_dist_references() {
         let key = atom_named("node_and_dist_references");
         let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2, "node_and_dist_references must be a 2-tuple");
             assert_eq!(elems[0], Term::nil(), "node refs must be []");
             assert_eq!(elems[1], Term::nil(), "dist refs must be []");
@@ -3732,7 +3733,7 @@ mod tests {
     fn get_internal_state_monitor_size_limits() {
         let key = atom_named("monitor_size_limits");
         let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
+        if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2, "monitor_size_limits must be a 2-tuple");
             assert_eq!(elems[0], int(1), "min must be 1");
             assert_eq!(elems[1], int(1_000_000), "max must be 1_000_000");
@@ -3866,17 +3867,17 @@ mod tests {
     fn gather_io_bytes_returns_zero_totals() {
         // OTP calls gather_io_bytes(Ref, NumSchedulers).  DREAM ignores both.
         let r = bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap();
-        if let Repr::Tuple(outer) = &r.0 {
+        if let ReprView::Tuple(outer) = r.view() {
             assert_eq!(outer.len(), 2, "outer must be a 2-tuple");
             // First element: {input, 0}
-            if let Repr::Tuple(inp) = &outer[0].0 {
+            if let ReprView::Tuple(inp) = outer[0].view() {
                 assert_eq!(inp[0], atom_named("input"), "first tag must be input");
                 assert_eq!(inp[1], int(0), "input count must be 0");
             } else {
                 panic!("first element must be a tuple, got {:?}", outer[0]);
             }
             // Second element: {output, 0}
-            if let Repr::Tuple(out) = &outer[1].0 {
+            if let ReprView::Tuple(out) = outer[1].view() {
                 assert_eq!(out[0], atom_named("output"), "second tag must be output");
                 assert_eq!(out[1], int(0), "output count must be 0");
             } else {
@@ -4217,7 +4218,7 @@ mod tests {
         let mfa = Term::tuple(vec![
             atom_named("my_module"),
             atom_named("my_fun"),
-            Term(Repr::Int(0)),
+            Term::int(0),
         ]);
         let line = Term::int(42);
         let resume_action = atom_named("dummy_closure");

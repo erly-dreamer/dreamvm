@@ -68,7 +68,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -369,20 +369,20 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     // The exact type depends on file_io_server's read_mode. We accept either and
     // check the content.
     fn term_to_string(t: &Term) -> Option<String> {
-        match &t.0 {
-            Repr::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        match t.view() {
+            ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
             _ => {
                 // List of integer codepoints.
                 let mut s = String::new();
                 let mut cur = t;
                 loop {
-                    match &cur.0 {
-                        Repr::Nil => return Some(s),
-                        Repr::Cons(pair) => {
-                            let (h, tail) = pair.as_ref();
-                            match &h.0 {
-                                Repr::Int(n) if *n >= 0 && *n <= 0x10FFFF => {
-                                    s.push(char::from_u32(*n as u32)?);
+                    match cur.view() {
+                        ReprView::Nil => return Some(s),
+                        ReprView::Cons(pair_h, pair_t) => {
+                            let (h, tail) = (pair_h, pair_t);
+                            match h.view() {
+                                ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                    s.push(char::from_u32(n as u32)?);
                                     cur = tail;
                                 }
                                 _ => return None,
@@ -402,8 +402,8 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     //
     // file_io_server returns data in list mode (read_mode=list) for [read] opens.
     // io:get_line in OTP's file_io_server returns a charlist (list of codepoints).
-    let (read_data, get_line_data) = match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
+    let (read_data, get_line_data) = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
         _ => panic!("expected {{ReadData, GetLineData}} tuple, got: {result:?}"),
     };
     let read_str =

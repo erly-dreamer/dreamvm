@@ -160,7 +160,7 @@ impl BifResolver for BifTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     #[test]
     fn registry_has_three_bifs() {
@@ -197,10 +197,10 @@ mod tests {
             _ => panic!("expected BifReturn::Term, got Trap"),
         };
         // Result: {{2, <<0>>}, <<>>}
-        match result.0 {
-            Repr::Tuple(ref e) if e.len() == 2 => match e[0].0 {
-                Repr::Tuple(ref inner) if inner.len() == 2 => {
-                    assert_eq!(inner[0], Term(Repr::Int(2)));
+        match result.view() {
+            ReprView::Tuple(e) if e.len() == 2 => match e[0].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
+                    assert_eq!(inner[0], Term::int(2));
                 }
                 _ => panic!("TLV must be {{Tag, Value}} tuple"),
             },

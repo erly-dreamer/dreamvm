@@ -25,7 +25,7 @@
 use std::str::FromStr;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::{Atom, Pid, Port, Ref};
 use num_bigint::BigInt;
 
@@ -43,7 +43,7 @@ fn atom_term(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 fn cons(head: Term, tail: Term) -> Term {
     Term::cons(head, tail)
@@ -101,8 +101,8 @@ fn phash2_1(t: &Term) -> i64 {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
-    match r.into_repr() {
-        Repr::Int(n) => n,
+    match r.into_repr_owned() {
+        ReprOwned::Int(n) => n,
         other => panic!("phash2/1 returned non-int: {other:?}"),
     }
 }
@@ -121,8 +121,8 @@ fn phash2_2(t: &Term, range: i64) -> i64 {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
-    match r.into_repr() {
-        Repr::Int(n) => n,
+    match r.into_repr_owned() {
+        ReprOwned::Int(n) => n,
         other => panic!("phash2/2 returned non-int: {other:?}"),
     }
 }
@@ -485,8 +485,8 @@ fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
-    match r.into_repr() {
-        Repr::Binary(bytes) => *bytes,
+    match r.into_repr_owned() {
+        ReprOwned::Binary(bytes) => bytes,
         other => panic!("term_to_binary/1 returned non-binary: {other:?}"),
     }
 }

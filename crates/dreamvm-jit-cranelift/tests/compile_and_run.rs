@@ -40,7 +40,7 @@ use dreamvm_ir::{
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -110,12 +110,12 @@ fn run_or_interpret_arith_add_matches_interpreter() {
     let interp_result = dreamvm_interp::call_function(
         &module,
         add_atom.clone(),
-        &[Term(Repr::Int(3)), Term(Repr::Int(4))],
+        &[Term::int(3), Term::int(4)],
         bif_table.as_ref(),
     )
     .expect("interpreter must compute add(3, 4)");
 
-    assert_eq!(interp_result, Term(Repr::Int(7)), "add(3, 4) must equal 7");
+    assert_eq!(interp_result, Term::int(7), "add(3, 4) must equal 7");
 
     // JIT path.
     let mut cache = JitCache::new();
@@ -127,7 +127,7 @@ fn run_or_interpret_arith_add_matches_interpreter() {
         &module,
         add_atom,
         2,
-        &[Term(Repr::Int(3)), Term(Repr::Int(4))],
+        &[Term::int(3), Term::int(4)],
         bif_table.as_ref(),
     )
     .expect("run_or_interpret must compute add(3, 4)");
@@ -160,7 +160,7 @@ fn factorial_falls_back_to_interpreter() {
         &module,
         fact_atom.clone(),
         1,
-        &[Term(Repr::Int(20))],
+        &[Term::int(20)],
         bif_table.as_ref(),
     )
     .expect("fact(20) must succeed via interpreter fallback");
@@ -168,7 +168,7 @@ fn factorial_falls_back_to_interpreter() {
     // Result must equal the interpreter's answer.
     assert_eq!(
         result,
-        Term(Repr::Int(2_432_902_008_176_640_000i64)),
+        Term::int(2_432_902_008_176_640_000i64),
         "factorial(20) must equal 2432902008176640000"
     );
 
@@ -211,12 +211,12 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
         &arith_module,
         add_atom.clone(),
         2,
-        &[Term(Repr::Int(10)), Term(Repr::Int(32))],
+        &[Term::int(10), Term::int(32)],
         bif_table.as_ref(),
     )
     .expect("add(10, 32) must succeed");
 
-    assert_eq!(add_result, Term(Repr::Int(42)), "add(10, 32) must equal 42");
+    assert_eq!(add_result, Term::int(42), "add(10, 32) must equal 42");
     assert!(
         cache
             .get_compiled(&arith_module.name, &add_atom, 2)
@@ -235,11 +235,11 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
         &arith_module,
         add_atom.clone(),
         2,
-        &[Term(Repr::Int(5)), Term(Repr::Int(5))],
+        &[Term::int(5), Term::int(5)],
         bif_table.as_ref(),
     )
     .expect("add(5, 5) must succeed");
-    assert_eq!(add_result2, Term(Repr::Int(10)), "add(5, 5) must equal 10");
+    assert_eq!(add_result2, Term::int(10), "add(5, 5) must equal 10");
 }
 
 /// `JitCompiler::compile_function` returns `JitError::FunctionNotFound` for a
@@ -295,7 +295,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         Instruction::IsEqExact {
             fail: Label(0),
             a: Operand::Register(Register::Y(0)),
-            b: Operand::Literal(Term(Repr::Int(42))),
+            b: Operand::Literal(Term::int(42)),
         },
         Instruction::Return,
     ];
@@ -507,7 +507,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::IsGe {
                 fail: Label(0),
                 a: Operand::Register(Register::Y(0)),
-                b: Operand::Literal(Term(Repr::Int(0))),
+                b: Operand::Literal(Term::int(0)),
             },
             Instruction::Return,
         ];
@@ -547,7 +547,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::Label { n: 4 },
             Instruction::IsLt {
                 fail: Label(0),
-                a: Operand::Literal(Term(Repr::Int(0))),
+                a: Operand::Literal(Term::int(0)),
                 b: Operand::Register(Register::Y(0)),
             },
             Instruction::Return,
@@ -635,7 +635,7 @@ fn y_reg_deopt_routes_to_interpreter_only() {
         &module,
         func_atom.clone(),
         1,
-        &[Term(Repr::Int(0))],
+        &[Term::int(0)],
         bif_table.as_ref(),
     );
 
@@ -684,7 +684,7 @@ fn unguarded_bif_failure_propagates_exception() {
         &module,
         div_atom,
         2,
-        &[Term(Repr::Int(10)), Term(Repr::Int(0))],
+        &[Term::int(10), Term::int(0)],
         bif_table.as_ref(),
     );
 
@@ -798,12 +798,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
         label_offsets,
     );
 
-    let args = [
-        Term(Repr::Int(1)),
-        Term(Repr::Int(2)),
-        Term(Repr::Int(3)),
-        Term(Repr::Int(4)),
-    ];
+    let args = [Term::int(1), Term::int(2), Term::int(3), Term::int(4)];
 
     // Reference: interpreter result.
     let interp_result =
@@ -813,7 +808,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     // Y[0] = 1+2 = 3; Y[1] = 3+4 = 7; return Y[0] = 3.
     assert_eq!(
         interp_result,
-        Term(Repr::Int(3)),
+        Term::int(3),
         "interpreter: two_adds(1,2,3,4) must return 3 (Y[0]=1+2)"
     );
 
@@ -834,7 +829,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
 
     assert_eq!(
         jit_result,
-        Term(Repr::Int(3)),
+        Term::int(3),
         "JIT: two_adds(1,2,3,4) must return 3 (Y[0]=1+2), not 7 (would indicate scratch collision)"
     );
 }
@@ -888,19 +883,19 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         Instruction::SelectVal {
             src: Operand::Register(Register::X(0)),
             fail: Label(4),
-            cases: vec![(Term(Repr::Float(1.0)), Label(3))],
+            cases: vec![(Term::float(1.0), Label(3))],
         },
         Instruction::Label { n: 3 },
         // Reached only if Int(1) matched Float(1.0) -- wrong; result 42 flags the bug.
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Int(42))),
+            src: Operand::Literal(Term::int(42)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         // Reached when no case matched -- correct =:= behaviour; result 99.
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Int(99))),
+            src: Operand::Literal(Term::int(99)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -924,7 +919,7 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         label_offsets,
     );
 
-    let args = [Term(Repr::Int(1))];
+    let args = [Term::int(1)];
 
     // Reference: interpreter.
     let interp_result =
@@ -933,7 +928,7 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
 
     assert_eq!(
         interp_result,
-        Term(Repr::Int(99)),
+        Term::int(99),
         "interpreter: Int(1) must not match Float(1.0) in select_val (=:= semantics)"
     );
 
@@ -954,7 +949,7 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
 
     assert_eq!(
         jit_result,
-        Term(Repr::Int(99)),
+        Term::int(99),
         "JIT: Int(1) must not match Float(1.0) in select_val (=:= semantics); \
          result 42 would indicate numeric coercion bug"
     );
@@ -1104,7 +1099,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term(Repr::Int(1))),
+                src: Operand::Literal(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -1191,7 +1186,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
 
     assert_eq!(
         a_result,
-        Term(Repr::Int(1)),
+        Term::int(1),
         "mod_a:foo/0 must return its own body's result (1)"
     );
     assert!(
@@ -1276,7 +1271,7 @@ fn heap_term_survives_register_move_chain() {
     );
 
     // A heap-owning argument: the cons cell [42].
-    let heap_arg = Term::cons(Term(Repr::Int(42)), Term(Repr::Nil));
+    let heap_arg = Term::cons(Term::int(42), Term::nil());
     let args = [heap_arg.clone()];
 
     let mut cache = JitCache::new();
@@ -1302,7 +1297,7 @@ fn heap_term_survives_register_move_chain() {
     // the shared allocation: the input must still be intact.
     assert_eq!(
         heap_arg,
-        Term::cons(Term(Repr::Int(42)), Term(Repr::Nil)),
+        Term::cons(Term::int(42), Term::nil()),
         "the original heap term must be untouched by the JIT run"
     );
 }

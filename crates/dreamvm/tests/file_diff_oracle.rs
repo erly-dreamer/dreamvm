@@ -62,7 +62,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -306,9 +306,9 @@ fn dream_result(otp_root: &Path, beam_dir: &Path, ebins: &[PathBuf], sandbox: &P
 
 /// Build a charlist `Term` (cons of small ints, nil tail) for a path string.
 fn charlist(s: &str) -> Term {
-    let mut term = Term(Repr::Nil);
+    let mut term = Term::nil();
     for &b in s.as_bytes().iter().rev() {
-        term = Term(Repr::Cons(Box::new((Term(Repr::Int(i64::from(b))), term))));
+        term = Term::cons(Term::int(i64::from(b)), term);
     }
     term
 }

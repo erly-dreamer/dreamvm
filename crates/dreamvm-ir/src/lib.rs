@@ -25,7 +25,7 @@ mod lower;
 
 pub use lower::lower;
 
-use dreamvm_term::{AtomIndex, BifRef, Repr, Term};
+use dreamvm_term::{AtomIndex, BifRef, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -3016,7 +3016,7 @@ pub fn opcode_name(opcode: u32) -> &'static str {
 
 /// Build a `Term::Nil` value.
 pub(crate) fn term_nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 // ---------------------------------------------------------------------------

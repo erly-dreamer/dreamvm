@@ -34,7 +34,7 @@
 use std::fs::File;
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -51,8 +51,8 @@ use erly_symbols::Atom;
 /// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
 /// DREAM implements here.
 pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Exception> {
-    let size: usize = match &size_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let size: usize = match size_term.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -143,17 +143,17 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
 /// - `{eof, Offset}` or `eof` -> `SeekFrom::End(Offset)`.
 /// - bare integer N -> `SeekFrom::Start(N)` (equiv to `{bof, N}`).
 fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
-    match &loc.0 {
+    match loc.view() {
         // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`)
-        Repr::Int(n) if *n >= 0 => Ok(rustix::fs::SeekFrom::Start(*n as u64)),
+        ReprView::Int(n) if n >= 0 => Ok(rustix::fs::SeekFrom::Start(n as u64)),
         // {bof, N} or {cur, N} or {eof, N}
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let Repr::Atom(mark_atom) = &elems[0].0 else {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let ReprView::Atom(mark_atom) = elems[0].view() else {
                 return Err(Exception::badarg_no_interner());
             };
             let mark = mark_atom.atom().as_str();
-            let offset = match &elems[1].0 {
-                Repr::Int(n) => *n,
+            let offset = match elems[1].view() {
+                ReprView::Int(n) => n,
                 _ => return Err(Exception::badarg_no_interner()),
             };
             match mark {
@@ -164,7 +164,7 @@ fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
             }
         }
         // bare atom: bof, cur, eof
-        Repr::Atom(a) => match a.atom().as_str() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "bof" => Ok(rustix::fs::SeekFrom::Start(0)),
             "cur" => Ok(rustix::fs::SeekFrom::Current(0)),
             "eof" => Ok(rustix::fs::SeekFrom::End(0)),
@@ -361,7 +361,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use dreamvm_term::{ErasedResource, Repr};
+    use dreamvm_term::{ErasedResource, ReprView};
     use tempfile::NamedTempFile;
 
     /// Shared tokio runtime for off-slot BIF tests.
@@ -389,14 +389,14 @@ mod tests {
                 Term::atom(Atom::from_utf8(b"write").expect("atom")),
                 Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
-                    Term(Repr::Nil),
+                    Term::nil(),
                 ),
             ),
         );
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
         // fd_result = {ok, {file_descriptor, prim_file, <Resource>}}
-        let fd_term = if let Repr::Tuple(ref elems) = fd_result.0 {
+        let fd_term = if let ReprView::Tuple(elems) = fd_result.view() {
             elems[1].clone()
         } else {
             panic!("expected outer ok-tuple from open");
@@ -406,10 +406,10 @@ mod tests {
 
     /// Extract the result kind ("ok", "eof", "error") from a reply term.
     fn term_tag(t: &Term) -> &str {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str(),
-            Repr::Tuple(elems) => {
-                if let Repr::Atom(a) = &elems[0].0 {
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str(),
+            ReprView::Tuple(elems) => {
+                if let ReprView::Atom(a) = elems[0].view() {
                     a.atom().as_str()
                 } else {
                     "<unknown>"
@@ -442,10 +442,10 @@ mod tests {
         // Read 5 bytes.
         let size = Term::from(5i64);
         let result = unwrap_bif(read(&fd, &size).expect("read ok"));
-        let (tag, data_bytes) = if let Repr::Tuple(ref elems) = result.0 {
+        let (tag, data_bytes) = if let ReprView::Tuple(elems) = result.view() {
             let tag = term_tag(&elems[0]).to_owned();
-            let bytes = if let Repr::Binary(ref b) = elems[1].0 {
-                b.clone()
+            let bytes = if let ReprView::Binary(b) = elems[1].view() {
+                b.to_vec()
             } else {
                 panic!("expected binary in read result");
             };
@@ -478,9 +478,9 @@ mod tests {
             Term::from(4i64),
         ]);
         let result = unwrap_bif(position(&fd, &loc).expect("position ok"));
-        let (tag, new_pos) = if let Repr::Tuple(ref elems) = result.0 {
+        let (tag, new_pos) = if let ReprView::Tuple(elems) = result.view() {
             let tag = term_tag(&elems[0]).to_owned();
-            let pos = if let Repr::Int(n) = elems[1].0 {
+            let pos = if let ReprView::Int(n) = elems[1].view() {
                 n
             } else {
                 panic!("expected int new_pos");
@@ -540,9 +540,9 @@ mod tests {
         // truncate checks closed before async dispatch -> BifReturn::Term({error, einval})
         let _guard = rt().enter();
         let result = unwrap_bif(truncate(&fd).expect("truncate should not raise"));
-        let (tag, reason_str) = if let Repr::Tuple(ref elems) = result.0 {
+        let (tag, reason_str) = if let ReprView::Tuple(elems) = result.view() {
             let tag = term_tag(&elems[0]).to_owned();
-            let reason = if let Repr::Atom(ref a) = elems[1].0 {
+            let reason = if let ReprView::Atom(a) = elems[1].view() {
                 a.atom().as_str().to_owned()
             } else {
                 panic!("expected atom reason");

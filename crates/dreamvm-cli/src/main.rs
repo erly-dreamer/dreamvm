@@ -909,7 +909,7 @@ mod unit_tests {
     // N1 (ADR 0013): lib body routes construction through `Term::*`; the
     // remaining `Repr::` sites here are test-only match patterns (N3
     // exception). Import scoped to tests so module-top stays Repr-free.
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     // -- argv[0] basename extraction --
 
@@ -1005,7 +1005,7 @@ mod unit_tests {
     #[test]
     fn parse_nil() {
         let t = parse_one("[]").unwrap();
-        assert_eq!(t, Term(Repr::Nil));
+        assert_eq!(t, Term::nil());
     }
 
     #[test]
@@ -1013,10 +1013,7 @@ mod unit_tests {
         let t = parse_one("[1,2,3]").unwrap();
         let expected = Term::cons(
             Term::from(1i64),
-            Term::cons(
-                Term::from(2i64),
-                Term::cons(Term::from(3i64), Term(Repr::Nil)),
-            ),
+            Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
         );
         assert_eq!(t, expected);
     }
@@ -1044,7 +1041,7 @@ mod unit_tests {
         let table = AtomTable::default();
         let t = parse_term_arg("{'a,b'}", &table).unwrap();
         let expected_atom = table.intern("a,b").unwrap();
-        assert_eq!(t, Term::tuple(vec![Term(Repr::Atom(expected_atom))]));
+        assert_eq!(t, Term::tuple(vec![Term::atom_indexed(expected_atom)]));
     }
 
     /// A quoted atom holding a comma sits correctly alongside other elements:
@@ -1056,8 +1053,8 @@ mod unit_tests {
         let comma_atom = table.intern("a,b").unwrap();
         let ok_atom = table.intern("ok").unwrap();
         let expected = Term::cons(
-            Term(Repr::Atom(comma_atom)),
-            Term::cons(Term(Repr::Atom(ok_atom)), Term(Repr::Nil)),
+            Term::atom_indexed(comma_atom),
+            Term::cons(Term::atom_indexed(ok_atom), Term::nil()),
         );
         assert_eq!(t, expected);
     }
@@ -1088,13 +1085,13 @@ mod unit_tests {
     #[test]
     fn parse_unquoted_atom_ok() {
         let t = parse_one("ok").unwrap();
-        assert!(matches!(t.0, Repr::Atom(_)));
+        assert!(matches!(t.view(), ReprView::Atom(_)));
     }
 
     #[test]
     fn parse_quoted_atom() {
         let t = parse_one("'My Atom'").unwrap();
-        assert!(matches!(t.0, Repr::Atom(_)));
+        assert!(matches!(t.view(), ReprView::Atom(_)));
     }
 
     /// Regression: atoms minted across separate `parse_term_arg` calls on a

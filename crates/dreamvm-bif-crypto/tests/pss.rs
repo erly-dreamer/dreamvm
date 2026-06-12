@@ -35,7 +35,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -52,11 +52,11 @@ fn bin_term(b: Vec<u8>) -> Term {
 }
 
 fn int_term(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -95,13 +95,13 @@ fn unwrap_term(r: Result<BifReturn, Exception>, ctx: &str) -> Term {
 }
 
 fn is_true(t: &Term) -> bool {
-    matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "true")
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
 
 fn err_reason(r: Result<BifReturn, Exception>) -> String {
     match r {
-        Err(e) => match e.value.into_repr() {
-            Repr::Atom(a) => a.atom().as_str().to_string(),
+        Err(e) => match e.value.into_repr_owned() {
+            ReprOwned::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected atom reason, got {other:?}"),
         },
         Ok(t) => panic!("expected an exception, got Ok({t:?})"),
@@ -252,8 +252,8 @@ fn gen_rsa(tbl: &BifTable) -> (Term, Term) {
         ),
         "generate_key(rsa, {2048, 65537})",
     );
-    match res.into_repr() {
-        Repr::Tuple(v) if v.len() == 2 => {
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(v) if v.len() == 2 => {
             let mut it = v.into_iter();
             (it.next().unwrap(), it.next().unwrap())
         }
@@ -294,8 +294,8 @@ fn pss_round_trip(saltlen: Option<i64>) {
         ),
         "PSS sign/5",
     );
-    let sig_bytes = match sig.into_repr() {
-        Repr::Binary(b) => *b,
+    let sig_bytes = match sig.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
         other => panic!("expected signature binary, got {other:?}"),
     };
 
@@ -565,8 +565,8 @@ fn sign5_pkcs1_matches_sign4() {
         ),
         "sign/5 pkcs1",
     );
-    let sig_bytes = match sig.into_repr() {
-        Repr::Binary(b) => *b,
+    let sig_bytes = match sig.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
         other => panic!("expected signature, got {other:?}"),
     };
     let out = unwrap_term(

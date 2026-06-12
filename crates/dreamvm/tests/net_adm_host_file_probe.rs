@@ -81,7 +81,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 #[allow(unused_imports)]
 use dreamvm_sched::{EntryPoint, InitArgs, RunResult, Scheduler, SpawnOpts};
 #[allow(unused_imports)]
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as code_root_dir_probe.rs)
@@ -273,12 +273,12 @@ fn net_adm_host_file_returns_host_list() {
         let mut cur = term;
         let mut idx = 0;
         loop {
-            match &cur.0 {
-                Repr::Nil => return idx == expected.len(),
-                Repr::Cons(pair) => {
-                    let (head, tail) = pair.as_ref();
-                    match &head.0 {
-                        Repr::Atom(a) if idx < expected.len() => {
+            match cur.view() {
+                ReprView::Nil => return idx == expected.len(),
+                ReprView::Cons(pair_h, pair_t) => {
+                    let (head, tail) = (pair_h, pair_t);
+                    match head.view() {
+                        ReprView::Atom(a) if idx < expected.len() => {
                             if a.atom().as_str() != expected[idx] {
                                 return false;
                             }

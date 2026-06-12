@@ -19,7 +19,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -134,8 +134,8 @@ fn open_port_spawn_executable_returns_port() {
     );
 
     let value = drive_with_tokio(&dir, "port_open_test");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "open_port must return a Port; is_port must return true"
@@ -169,10 +169,10 @@ fn crc32_1_matches_otp_reference_value() {
     );
 
     let value = drive_with_tokio(&dir, "crc32_test");
-    match &value.0 {
+    match value.view() {
         // OTP: erlang:crc32(<<"hello">>) =:= 907060870
-        Repr::Int(n) => assert_eq!(
-            *n, 907_060_870,
+        ReprView::Int(n) => assert_eq!(
+            n, 907_060_870,
             "crc32(<<\"hello\">>) must equal 907060870 (OTP 29.0.1 reference)"
         ),
         _ => panic!("expected integer, got {value:?}"),
@@ -203,9 +203,9 @@ fn crc32_2_with_initial_zero_matches_crc32_1() {
     );
 
     let value = drive_with_tokio(&dir, "crc32_2_test");
-    match &value.0 {
-        Repr::Int(n) => assert_eq!(
-            *n, 907_060_870,
+    match value.view() {
+        ReprView::Int(n) => assert_eq!(
+            n, 907_060_870,
             "crc32(0, <<\"hello\">>) must equal 907060870 (same as crc32/1)"
         ),
         _ => panic!("expected integer, got {value:?}"),
@@ -249,8 +249,10 @@ fn port_info_1_returns_proplist_for_open_port() {
     );
 
     let value = drive_with_tokio(&dir, "port_info_test");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true", "port_info/1 must return a list"),
+    match value.view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "true", "port_info/1 must return a list")
+        }
         _ => panic!("expected 'true' atom, got {value:?}"),
     }
 

@@ -62,7 +62,7 @@ mod shims_impl {
     use std::ptr;
 
     use dreamvm_error::BifReturn;
-    use dreamvm_term::{BifRef, Repr, Term};
+    use dreamvm_term::{BifRef, ReprView, Term};
 
     use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
     use crate::shims::ShimCtx;
@@ -284,7 +284,7 @@ mod shims_impl {
             }
             let y_ptr = (*frame).y_regs;
             for i in (*frame).y_len..new_len {
-                ptr::write(y_ptr.add(i), Term(Repr::Nil));
+                ptr::write(y_ptr.add(i), Term::nil());
             }
             (*frame).y_len = new_len;
         }
@@ -307,7 +307,7 @@ mod shims_impl {
             let y_ptr = (*frame).y_regs;
             for i in (new_len..cur_len).rev() {
                 ptr::drop_in_place(y_ptr.add(i));
-                ptr::write(y_ptr.add(i), Term(Repr::Nil));
+                ptr::write(y_ptr.add(i), Term::nil());
             }
             (*frame).y_len = new_len;
         }
@@ -497,7 +497,7 @@ mod shims_impl {
         _unused2: u64,
     ) -> u64 {
         let v = unsafe { decode_operand(frame, src_enc) };
-        if matches!(v.0, Repr::Int(_) | Repr::BigInt(_)) {
+        if matches!(v.view(), ReprView::Int(_) | ReprView::BigInt(_)) {
             1
         } else {
             0
@@ -513,7 +513,11 @@ mod shims_impl {
         _unused2: u64,
     ) -> u64 {
         let v = unsafe { decode_operand(frame, src_enc) };
-        if matches!(v.0, Repr::Atom(_)) { 1 } else { 0 }
+        if matches!(v.view(), ReprView::Atom(_)) {
+            1
+        } else {
+            0
+        }
     }
 
     // -----------------------------------------------------------------------

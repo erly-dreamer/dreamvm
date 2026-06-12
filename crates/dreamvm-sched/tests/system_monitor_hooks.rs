@@ -44,7 +44,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -117,16 +117,16 @@ fn run_fixture(fixture_name: &str) -> Term {
 /// Assert the return value is the atom `pass` or `skip` (acceptable for timing-
 /// sensitive tests where the event may not fire on a very fast machine).
 fn assert_pass_or_skip(result: &Term, fixture_name: &str) {
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "pass" || a.atom().as_str() == "skip" => {}
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" || a.atom().as_str() == "skip" => {}
         other => panic!("{fixture_name}: expected `pass` or `skip`, got {other:?}"),
     }
 }
 
 /// Assert the return value is strictly the atom `pass`.
 fn assert_pass(result: &Term, fixture_name: &str) {
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "pass" => {}
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!("{fixture_name}: expected `pass`, got {other:?}"),
     }
 }
@@ -261,13 +261,13 @@ fn busy_port_options_round_trip_without_badarg() {
     let mon_pid = ErlPid::new(node, 7, 0, 0);
     // [busy_port, busy_dist_port, {long_message_queue, {2, 5}}]
     let opts = Term::cons(
-        Term(Repr::Atom(atom("busy_port"))),
+        Term::atom_indexed(atom("busy_port")),
         Term::cons(
-            Term(Repr::Atom(atom("busy_dist_port"))),
+            Term::atom_indexed(atom("busy_dist_port")),
             Term::cons(
                 Term::tuple(vec![
-                    Term(Repr::Atom(atom("long_message_queue"))),
-                    Term::tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(5))]),
+                    Term::atom_indexed(atom("long_message_queue")),
+                    Term::tuple(vec![Term::int(2), Term::int(5)]),
                 ]),
                 Term::nil(),
             ),
@@ -296,8 +296,8 @@ fn long_message_queue_invalid_watermark_pair_is_badarg() {
 
     let off_eq_on = Term::cons(
         Term::tuple(vec![
-            Term(Repr::Atom(atom("long_message_queue"))),
-            Term::tuple(vec![Term(Repr::Int(5)), Term(Repr::Int(5))]),
+            Term::atom_indexed(atom("long_message_queue")),
+            Term::tuple(vec![Term::int(5), Term::int(5)]),
         ]),
         Term::nil(),
     );
@@ -308,8 +308,8 @@ fn long_message_queue_invalid_watermark_pair_is_badarg() {
 
     let disable = Term::cons(
         Term::tuple(vec![
-            Term(Repr::Atom(atom("long_message_queue"))),
-            Term(Repr::Atom(atom("false"))),
+            Term::atom_indexed(atom("long_message_queue")),
+            Term::atom_indexed(atom("false")),
         ]),
         Term::nil(),
     );
@@ -332,24 +332,24 @@ fn busy_port_monitor_message_shape_matches_otp() {
 
     for (dist, expected_tag) in [(false, "busy_port"), (true, "busy_dist_port")] {
         let msg = build_busy_port_monitor_msg_for_test(&sus_pid, port.clone(), dist, &atom_table);
-        let Repr::Tuple(elems) = &msg.0 else {
+        let ReprView::Tuple(elems) = msg.view() else {
             panic!("busy_port monitor message must be a tuple");
         };
         assert_eq!(elems.len(), 4, "TUPLE4 {{monitor, Pid, Tag, Port}}");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "monitor"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "monitor"),
             "element 0 must be `monitor`"
         );
         assert!(
-            matches!(&elems[1].0, Repr::Pid(_)),
+            matches!(elems[1].view(), ReprView::Pid(_)),
             "element 1 must be the suspended pid"
         );
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == expected_tag),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == expected_tag),
             "element 2 must be `{expected_tag}`"
         );
         assert!(
-            matches!(&elems[3].0, Repr::Port(_)),
+            matches!(elems[3].view(), ReprView::Port(_)),
             "element 3 must be the Port"
         );
     }

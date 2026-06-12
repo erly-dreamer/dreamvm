@@ -51,7 +51,7 @@ use std::path::Path;
 
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
-pub use dreamvm_term::{AtomIndex, Repr, Term};
+pub use dreamvm_term::{AtomIndex, Repr, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Public: build_bif_table
@@ -674,7 +674,6 @@ impl Default for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     // -----------------------------------------------------------------------
     // Construction
@@ -875,7 +874,7 @@ mod tests {
             .expect("guards:is_int/1 must not error");
         // Result should be the atom `true`.
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "is_int(1) must return an atom"
         );
     }
@@ -1054,14 +1053,14 @@ mod tests {
             .unwrap();
 
         let result = vm
-            .call("g1_counter", "init", &[Term(Repr::Nil)])
+            .call("g1_counter", "init", &[Term::nil()])
             .expect("g1_counter:init/1 must not error");
 
         // Expected: {ok, 0}
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "first element of init/1 result must be an atom (ok)"
                 );
                 assert_eq!(
@@ -1094,14 +1093,14 @@ mod tests {
             .expect("g1_counter:handle_call/3 must not error");
 
         // Expected: {reply, ok, 6}
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "tag must be an atom (reply)"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(_)),
+                    matches!(elems[1].view(), ReprView::Atom(_)),
                     "reply value must be an atom (ok)"
                 );
                 assert_eq!(elems[2], Term::from(6i64), "new state must be 6 (5+1)");
@@ -1133,10 +1132,10 @@ mod tests {
             .expect("g1_counter:handle_call(get_count) must not error");
 
         // Expected: {reply, 42, 42}
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "tag must be an atom (reply)"
                 );
                 assert_eq!(elems[1], Term::from(42i64), "reply value must be 42");
@@ -1164,10 +1163,10 @@ mod tests {
             .expect("g1_counter:handle_cast/2 must not error");
 
         // Expected: {noreply, 7}
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "tag must be an atom (noreply)"
                 );
                 assert_eq!(elems[1], Term::from(7i64), "state must be unchanged (7)");
@@ -1191,7 +1190,7 @@ mod tests {
             .expect("g1_counter:terminate/2 must not error");
 
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "terminate/2 must return an atom (ok), got: {:?}",
             result
         );
@@ -1213,17 +1212,17 @@ mod tests {
             .unwrap();
 
         let result = vm
-            .call("g1_crasher", "init", &[Term(Repr::Nil)])
+            .call("g1_crasher", "init", &[Term::nil()])
             .expect("g1_crasher:init/1 must not error");
 
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(_)),
+                    matches!(elems[0].view(), ReprView::Atom(_)),
                     "first element must be an atom (ok)"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(_)),
+                    matches!(elems[1].view(), ReprView::Atom(_)),
                     "second element must be an atom (alive)"
                 );
             }
@@ -1246,10 +1245,10 @@ mod tests {
             .call("g1_crasher", "handle_call", &[ping, dummy_from, alive])
             .expect("g1_crasher:handle_call(ping) must not error");
 
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(_)),
+                    matches!(elems[1].view(), ReprView::Atom(_)),
                     "reply must be an atom (pong)"
                 );
             }
@@ -1601,9 +1600,7 @@ mod tests {
 
     /// Build a binary Term carrying a filesystem path.
     fn path_arg(p: &std::path::Path) -> Term {
-        Term(dreamvm_term::Repr::Binary(Box::new(
-            p.as_os_str().as_encoded_bytes().to_vec(),
-        )))
+        Term::binary(p.as_os_str().as_encoded_bytes().to_vec())
     }
 
     fn build_file_bif_vm() -> Vm {
@@ -1630,15 +1627,15 @@ mod tests {
         // Expect `{ok, Bin}` where Bin includes "application" so we know the
         // BIF returned the actual file bytes (not a placeholder / empty
         // binary).
-        let dreamvm_term::Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("expected {{ok, Bin}} tuple, got {result:?}");
         };
         assert_eq!(elems.len(), 2);
-        let dreamvm_term::Repr::Atom(tag) = &elems[0].0 else {
+        let ReprView::Atom(tag) = elems[0].view() else {
             panic!("expected `ok` atom tag, got {:?}", elems[0]);
         };
         assert_eq!(tag.atom().as_str(), "ok");
-        let dreamvm_term::Repr::Binary(bytes) = &elems[1].0 else {
+        let ReprView::Binary(bytes) = elems[1].view() else {
             panic!("expected binary payload, got {:?}", elems[1]);
         };
         assert!(
@@ -1665,7 +1662,7 @@ mod tests {
             .run_scheduled("file_bif_test", "loader_read", &[path_arg(&missing)])
             .expect("file_bif_test:loader_read/1 must complete without error");
 
-        let dreamvm_term::Repr::Atom(tag) = &result.0 else {
+        let ReprView::Atom(tag) = result.view() else {
             panic!("expected bare `error` atom, got {result:?}");
         };
         assert_eq!(
@@ -1689,15 +1686,15 @@ mod tests {
             .run_scheduled("file_bif_test", "loader_read", &[path_arg(&app_path)])
             .expect("file_bif_test:loader_read/1 must complete without error");
 
-        let dreamvm_term::Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("expected {{ok, Bin}} tuple, got {result:?}");
         };
         assert_eq!(elems.len(), 2);
-        let dreamvm_term::Repr::Atom(tag) = &elems[0].0 else {
+        let ReprView::Atom(tag) = elems[0].view() else {
             panic!("expected `ok` atom tag, got {:?}", elems[0]);
         };
         assert_eq!(tag.atom().as_str(), "ok");
-        assert!(matches!(elems[1].0, dreamvm_term::Repr::Binary(_)));
+        assert!(matches!(elems[1].view(), ReprView::Binary(_)));
     }
 
     // -----------------------------------------------------------------------
@@ -1868,7 +1865,7 @@ mod tests {
         let result = vm
             .run_scheduled("g1d_sup_probe", "run", &[])
             .expect("g1d_sup_probe:run/0 must complete");
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(idx.atom().as_str(), "pass");
         } else {
             panic!("expected atom `pass`, got: {result:?}");
@@ -1881,7 +1878,7 @@ mod tests {
         let result = vm
             .run_scheduled("g1d_sup_smoke", "run", &[])
             .expect("g1d_sup_smoke:run/0 must complete");
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(idx.atom().as_str(), "pass");
         } else {
             panic!("expected atom `pass`, got: {result:?}");
@@ -1934,10 +1931,10 @@ mod tests {
             .expect("g1d_sup_driver:run/0 must complete without error");
 
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "g1d_sup_driver:run/0 must return an atom (`pass`), got: {result:?}",
         );
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             let name = idx.atom().as_str();
             assert_eq!(
                 name, "pass",
@@ -1964,12 +1961,12 @@ mod tests {
             .expect("g1b_driver:run/0 must complete without error");
 
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "g1b_driver:run/0 must return an atom (`pass`), got: {:?}",
             result
         );
         // Verify the atom string is actually "pass".
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             let name = idx.atom().as_str();
             assert_eq!(
                 name, "pass",
@@ -2047,11 +2044,11 @@ mod tests {
             .expect("g3_code_change_test:run/0 must complete without error");
 
         assert!(
-            matches!(result.0, Repr::Atom(_)),
+            matches!(result.view(), ReprView::Atom(_)),
             "g3_code_change_test:run/0 must return an atom (`pass`), got: {:?}",
             result
         );
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             let name = idx.atom().as_str();
             assert_eq!(
                 name, "pass",
@@ -2135,7 +2132,7 @@ mod tests {
             .run_scheduled("g3_cc_error_test", "run", &[])
             .expect("g3_cc_error_test:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2175,7 +2172,7 @@ mod tests {
             .run_scheduled("g3_cc_exception_test", "run", &[])
             .expect("g3_cc_exception_test:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2220,7 +2217,7 @@ mod tests {
             .run_scheduled("g3_cc_undef_test", "run", &[])
             .expect("g3_cc_undef_test:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2298,7 +2295,7 @@ mod tests {
             .run_scheduled("g3_statem_cc_test", "run", &[])
             .expect("g3_statem_cc_test:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2357,7 +2354,7 @@ mod tests {
         let result = vm
             .run_scheduled(module, "run", &[])
             .unwrap_or_else(|e| panic!("{module}:run/0 must complete without error: {e}"));
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2544,8 +2541,8 @@ mod tests {
             .run_scheduled("wait_timeout_test", "block", &[])
             .expect("wait_timeout_test:block/0 must complete (timer must fire)");
 
-        match &result.0 {
-            Repr::Atom(idx) => assert_eq!(
+        match result.view() {
+            ReprView::Atom(idx) => assert_eq!(
                 idx.atom().as_str(),
                 "timed_out",
                 "block/0 must take the `after` clause when no message arrives"
@@ -2570,8 +2567,8 @@ mod tests {
             .run_scheduled("wait_timeout_test", "poll", &[])
             .expect("wait_timeout_test:poll/0 must complete");
 
-        match &result.0 {
-            Repr::Atom(idx) => assert_eq!(
+        match result.view() {
+            ReprView::Atom(idx) => assert_eq!(
                 idx.atom().as_str(),
                 "got_hello",
                 "poll/0 must match the message before the timeout"
@@ -2653,7 +2650,7 @@ mod tests {
             .run_scheduled("g4_max_restart_driver", "run", &[])
             .expect("g4_max_restart_driver:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2756,7 +2753,7 @@ mod tests {
             .run_scheduled("g5_one_for_all_driver", "run", &[])
             .expect("g5_one_for_all_driver:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2800,7 +2797,7 @@ mod tests {
             .run_scheduled("g5_rest_for_one_driver", "run", &[])
             .expect("g5_rest_for_one_driver:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",
@@ -2844,7 +2841,7 @@ mod tests {
             .run_scheduled("g5_simple_one_for_one_driver", "run", &[])
             .expect("g5_simple_one_for_one_driver:run/0 must complete without error");
 
-        if let Repr::Atom(idx) = &result.0 {
+        if let ReprView::Atom(idx) = result.view() {
             assert_eq!(
                 idx.atom().as_str(),
                 "pass",

@@ -36,7 +36,7 @@ use std::fs::File;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::iolist::flatten_iolist;
@@ -53,12 +53,12 @@ pub(crate) fn pread3(
     offset_term: &Term,
     size_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let offset: u64 = match &offset_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
+    let offset: u64 = match offset_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let size: usize = match &size_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let size: usize = match size_term.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -132,25 +132,25 @@ fn parse_loc_nums(term: &Term) -> Result<Vec<(u64, usize)>, Exception> {
     let mut pairs = Vec::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let Repr::Tuple(elems) = &cell.0.0 else {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let ReprView::Tuple(elems) = cell_h.view() else {
                     return Err(Exception::badarg_no_interner());
                 };
                 if elems.len() != 2 {
                     return Err(Exception::badarg_no_interner());
                 }
-                let offset = match &elems[0].0 {
-                    Repr::Int(n) if *n >= 0 => *n as u64,
+                let offset = match elems[0].view() {
+                    ReprView::Int(n) if n >= 0 => n as u64,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
-                let size = match &elems[1].0 {
-                    Repr::Int(n) if *n >= 0 => *n as usize,
+                let size = match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => n as usize,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 pairs.push((offset, size));
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -212,8 +212,8 @@ pub(crate) fn pwrite3(
     offset_term: &Term,
     data_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let offset: u64 = match &offset_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
+    let offset: u64 = match offset_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let data = flatten_iolist(data_term).ok_or_else(Exception::badarg_no_interner)?;
@@ -287,22 +287,22 @@ fn parse_loc_bytes(term: &Term) -> Result<Vec<(u64, Vec<u8>)>, Exception> {
     let mut pairs = Vec::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let Repr::Tuple(elems) = &cell.0.0 else {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let ReprView::Tuple(elems) = cell_h.view() else {
                     return Err(Exception::badarg_no_interner());
                 };
                 if elems.len() != 2 {
                     return Err(Exception::badarg_no_interner());
                 }
-                let offset = match &elems[0].0 {
-                    Repr::Int(n) if *n >= 0 => *n as u64,
+                let offset = match elems[0].view() {
+                    ReprView::Int(n) if n >= 0 => n as u64,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 let data = flatten_iolist(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
                 pairs.push((offset, data));
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -378,15 +378,15 @@ pub(crate) fn ipread_s32bu_p32bu3(
     offset_term: &Term,
     max_size_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let pointer_offset: u64 = match &offset_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
+    let pointer_offset: u64 = match offset_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // `infinity` is substituted by prim_file.erl before calling the NIF, but
     // DREAM intercepts before prim_file.erl runs, so handle it here.
-    let max_payload_size: u64 = match &max_size_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => (1u64 << 31) - 1,
+    let max_payload_size: u64 = match max_size_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => (1u64 << 31) - 1,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -647,7 +647,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use dreamvm_term::{ErasedResource, Repr};
+    use dreamvm_term::{ErasedResource, ReprView};
     use tempfile::NamedTempFile;
 
     fn rt() -> &'static tokio::runtime::Runtime {
@@ -672,13 +672,13 @@ mod tests {
                 Term::atom(Atom::from_utf8(b"write").expect("atom")),
                 Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
-                    Term(Repr::Nil),
+                    Term::nil(),
                 ),
             ),
         );
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
-        let fd_term = if let Repr::Tuple(ref elems) = fd_result.0 {
+        let fd_term = if let ReprView::Tuple(elems) = fd_result.view() {
             elems[1].clone()
         } else {
             panic!("expected outer ok-tuple from open");
@@ -687,10 +687,10 @@ mod tests {
     }
 
     fn term_tag(t: &Term) -> String {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
-            Repr::Tuple(elems) => {
-                if let Repr::Atom(a) = &elems[0].0 {
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            ReprView::Tuple(elems) => {
+                if let ReprView::Atom(a) = elems[0].view() {
                     a.atom().as_str().to_owned()
                 } else {
                     "<unknown>".to_owned()
@@ -710,10 +710,10 @@ mod tests {
         let offset = Term::from(3i64);
         let size = Term::from(4i64);
         let result = unwrap_bif(pread3(&fd, &offset, &size).expect("pread3 ok"));
-        let (tag, data_bytes) = if let Repr::Tuple(ref elems) = result.0 {
+        let (tag, data_bytes) = if let ReprView::Tuple(elems) = result.view() {
             let tag = term_tag(&elems[0]);
-            let bytes = if let Repr::Binary(ref b) = elems[1].0 {
-                b.clone()
+            let bytes = if let ReprView::Binary(b) = elems[1].view() {
+                b.to_vec()
             } else {
                 panic!("expected binary payload");
             };
@@ -749,12 +749,15 @@ mod tests {
             Term::tuple(vec![Term::from(0i64), Term::from(3i64)]),
             Term::cons(
                 Term::tuple(vec![Term::from(5i64), Term::from(2i64)]),
-                Term(Repr::Nil),
+                Term::nil(),
             ),
         );
         let result = unwrap_bif(pread2(&fd, &loc_nums).expect("pread2 ok"));
-        let (tag, list_is_cons) = if let Repr::Tuple(ref elems) = result.0 {
-            (term_tag(&elems[0]), matches!(&elems[1].0, Repr::Cons(_)))
+        let (tag, list_is_cons) = if let ReprView::Tuple(elems) = result.view() {
+            (
+                term_tag(&elems[0]),
+                matches!(elems[1].view(), ReprView::Cons(_, _)),
+            )
         } else {
             panic!("expected outer ok-tuple from pread2");
         };
@@ -834,11 +837,11 @@ mod tests {
                 Term::atom(Atom::from_utf8(b"read").expect("atom")),
                 Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
-                    Term(Repr::Nil),
+                    Term::nil(),
                 ),
             );
             let res = crate::handles::open(tmp.path(), &modes).expect("open ok");
-            if let Repr::Tuple(ref elems) = res.0 {
+            if let ReprView::Tuple(elems) = res.view() {
                 elems[1].clone()
             } else {
                 panic!("bad open result")
@@ -853,21 +856,21 @@ mod tests {
             unwrap_bif(ipread_s32bu_p32bu3(&fd_term, &offset_term, &max_term).expect("ipread ok"));
 
         // Expected: {ok, {21, 8, <<...21 bytes...>>}}.
-        let Repr::Tuple(outer) = &result.0 else {
+        let ReprView::Tuple(outer) = result.view() else {
             panic!("expected outer tuple")
         };
         assert_eq!(outer.len(), 2);
         assert_eq!(term_tag(&outer[0]), "ok");
-        let Repr::Tuple(inner) = &outer[1].0 else {
+        let ReprView::Tuple(inner) = outer[1].view() else {
             panic!("expected inner tuple")
         };
         assert_eq!(inner.len(), 3);
         // size = 21
-        assert!(matches!(&inner[0].0, Repr::Int(21)));
+        assert!(matches!(inner[0].view(), ReprView::Int(21)));
         // pointer = 8
-        assert!(matches!(&inner[1].0, Repr::Int(8)));
+        assert!(matches!(inner[1].view(), ReprView::Int(8)));
         // data = 21 bytes
-        let Repr::Binary(data) = &inner[2].0 else {
+        let ReprView::Binary(data) = inner[2].view() else {
             panic!("expected binary data")
         };
         assert_eq!(data.len(), 21);
@@ -884,10 +887,10 @@ mod tests {
 
         let modes = Term::cons(
             Term::atom(Atom::from_utf8(b"read").expect("atom")),
-            Term(Repr::Nil),
+            Term::nil(),
         );
         let res = crate::handles::open(tmp.path(), &modes).expect("open ok");
-        let fd_term = if let Repr::Tuple(ref elems) = res.0 {
+        let fd_term = if let ReprView::Tuple(elems) = res.view() {
             elems[1].clone()
         } else {
             panic!("bad open result")
@@ -900,17 +903,17 @@ mod tests {
 
         // Empty slot: payload_size=0, payload_offset=0, payload read returns 0 bytes.
         // Rust implementation: returns {ok, {0, 0, eof}} (size==0 forces eof path).
-        let Repr::Tuple(outer) = &result.0 else {
+        let ReprView::Tuple(outer) = result.view() else {
             panic!("expected outer tuple")
         };
         assert_eq!(outer.len(), 2);
         assert_eq!(term_tag(&outer[0]), "ok");
-        let Repr::Tuple(inner) = &outer[1].0 else {
+        let ReprView::Tuple(inner) = outer[1].view() else {
             panic!("expected inner tuple")
         };
         assert_eq!(inner.len(), 3);
-        assert!(matches!(&inner[0].0, Repr::Int(0)));
-        assert!(matches!(&inner[1].0, Repr::Int(0)));
+        assert!(matches!(inner[0].view(), ReprView::Int(0)));
+        assert!(matches!(inner[1].view(), ReprView::Int(0)));
         assert_eq!(term_tag(&inner[2]), "eof");
     }
 
@@ -924,7 +927,7 @@ mod tests {
             Term::tuple(vec![Term::from(0i64), Term::binary(b"foo".to_vec())]),
             Term::cons(
                 Term::tuple(vec![Term::from(6i64), Term::binary(b"bar".to_vec())]),
-                Term(Repr::Nil),
+                Term::nil(),
             ),
         );
         let result = unwrap_bif(pwrite2(&fd, &loc_bytes).expect("pwrite2 ok"));
@@ -980,7 +983,7 @@ mod tests {
             .force_close();
         let loc_bytes = Term::cons(
             Term::tuple(vec![Term::from(0i64), Term::binary(b"x".to_vec())]),
-            Term(Repr::Nil),
+            Term::nil(),
         );
         let result = unwrap_bif(pwrite2(&fd, &loc_bytes).expect("no raise"));
         assert_eq!(result, closed_pwrite2_einval_term());

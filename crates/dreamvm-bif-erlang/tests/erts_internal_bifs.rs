@@ -52,7 +52,7 @@
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -76,7 +76,7 @@ fn binary(b: &[u8]) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(elems: Vec<Term>) -> Term {
@@ -340,13 +340,13 @@ fn term_to_string_1_returns_charlist() {
     let result = ei_call(&t, "term_to_string", &[atom_term("hello")]).expect("term_to_string/1");
     // Must be a list (charlist), not a binary.
     assert!(
-        matches!(&result.0, Repr::Cons(_)),
+        matches!(result.view(), ReprView::Cons(_, _)),
         "term_to_string/1 must return a charlist (list), not {:?}",
         result
     );
     // First codepoint is 'h' = 104.
-    if let Repr::Cons(cell) = &result.0 {
-        let (head, _) = cell.as_ref();
+    if let ReprView::Cons(cell_h, cell_t) = result.view() {
+        let (head, _) = (cell_h, cell_t);
         assert_eq!(
             *head,
             int(104),
@@ -365,7 +365,7 @@ fn term_to_string_2_with_limit_returns_charlist() {
     let result =
         ei_call(&t, "term_to_string", &[atom_term("hello"), int(32768)]).expect("term_to_string/2");
     assert!(
-        matches!(&result.0, Repr::Cons(_)),
+        matches!(result.view(), ReprView::Cons(_, _)),
         "term_to_string/2 must return a charlist"
     );
 }
@@ -383,7 +383,7 @@ fn term_to_string_2_undefined_limit() {
     )
     .expect("term_to_string/2 undefined");
     assert!(
-        matches!(&result.0, Repr::Cons(_)),
+        matches!(result.view(), ReprView::Cons(_, _)),
         "term_to_string/2 with undefined limit must return a charlist"
     );
 }
@@ -403,8 +403,8 @@ fn term_to_string_2_undefined_limit() {
 fn cmp_term_less_than() {
     let t = BifTable::new();
     let result = ei_call(&t, "cmp_term", &[int(1), int(2)]).expect("cmp_term(1,2)");
-    match result.0 {
-        Repr::Int(n) => assert!(n < 0, "cmp_term(1,2) must be negative, got {n}"),
+    match result.view() {
+        ReprView::Int(n) => assert!(n < 0, "cmp_term(1,2) must be negative, got {n}"),
         _ => panic!("cmp_term must return an integer"),
     }
 }
@@ -416,8 +416,8 @@ fn cmp_term_less_than() {
 fn cmp_term_greater_than() {
     let t = BifTable::new();
     let result = ei_call(&t, "cmp_term", &[int(2), int(1)]).expect("cmp_term(2,1)");
-    match result.0 {
-        Repr::Int(n) => assert!(n > 0, "cmp_term(2,1) must be positive, got {n}"),
+    match result.view() {
+        ReprView::Int(n) => assert!(n > 0, "cmp_term(2,1) must be positive, got {n}"),
         _ => panic!("cmp_term must return an integer"),
     }
 }
@@ -465,9 +465,9 @@ fn get_creation_returns_integer_on_non_distributed_node() {
     // DREAM returns 1 (not `undefined` as OTP does) for a non-distributed node.
     // Both are acceptable from dist_util's perspective since it only calls this
     // on live connections.
-    match &result.0 {
-        Repr::Int(n) => assert!(*n >= 0, "get_creation must be non-negative, got {n}"),
-        Repr::Atom(a) if a.atom().as_str() == "undefined" => {} // OTP shape -- also valid
+    match result.view() {
+        ReprView::Int(n) => assert!(n >= 0, "get_creation must be non-negative, got {n}"),
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {} // OTP shape -- also valid
         _ => panic!("get_creation returned unexpected shape: {:?}", result),
     }
 }
@@ -495,7 +495,7 @@ fn erts_internal_atomics_new_signed_opts_bitmask() {
     let result =
         ei_call(&t, "atomics_new", &[int(3), int(1)]).expect("erts_internal:atomics_new(3,1)");
     assert!(
-        matches!(result.0, Repr::Resource(_)),
+        matches!(result.view(), ReprView::Resource(_)),
         "erts_internal:atomics_new must return a resource (opaque ref), got {:?}",
         result
     );
@@ -508,7 +508,7 @@ fn erts_internal_atomics_new_unsigned_opts_bitmask() {
     let result =
         ei_call(&t, "atomics_new", &[int(3), int(0)]).expect("erts_internal:atomics_new(3,0)");
     assert!(
-        matches!(result.0, Repr::Resource(_)),
+        matches!(result.view(), ReprView::Resource(_)),
         "erts_internal:atomics_new(3,0) must return a resource"
     );
 }
@@ -544,7 +544,7 @@ fn atomics_new_signed_opts_list() {
     let opts = list(vec![opt]);
     let result = call(&t, "atomics", "new", &[int(3), opts]).expect("atomics:new signed");
     assert!(
-        matches!(result.0, Repr::Resource(_)),
+        matches!(result.view(), ReprView::Resource(_)),
         "atomics:new must return a resource"
     );
 }
@@ -557,7 +557,7 @@ fn atomics_new_unsigned_opts_list() {
     let opts = list(vec![opt]);
     let result = call(&t, "atomics", "new", &[int(3), opts]).expect("atomics:new unsigned");
     assert!(
-        matches!(result.0, Repr::Resource(_)),
+        matches!(result.view(), ReprView::Resource(_)),
         "atomics:new unsigned must return a resource"
     );
 }
@@ -677,7 +677,7 @@ fn atomics_compare_exchange_failure_returns_actual_value() {
 
 /// Look up an atom key in a `Repr::Map` term (helper for info-map assertions).
 fn map_get_key<'a>(m: &'a Term, key: &str) -> Option<&'a Term> {
-    let Repr::Map(pairs) = &m.0 else {
+    let ReprView::Map(pairs) = m.view() else {
         return None;
     };
     let k = atom_term(key);
@@ -696,7 +696,7 @@ fn atomics_info_signed_returns_correct_map_shape() {
     let r = call(&t, "atomics", "new", &[int(5), opts]).expect("new");
     let info = call(&t, "atomics", "info", &[r]).expect("info");
     assert!(
-        matches!(info.0, Repr::Map(_)),
+        matches!(info.view(), ReprView::Map(_)),
         "atomics:info must return a map"
     );
     // `size` key: 5
@@ -714,8 +714,8 @@ fn atomics_info_signed_returns_correct_map_shape() {
         "min for signed must be i64::MIN (OTP-pinned: -9223372036854775808)"
     );
     // `memory` must be a non-negative integer.
-    match map_get_key(&info, "memory") {
-        Some(Term(Repr::Int(n))) => assert!(*n >= 0, "memory must be non-negative"),
+    match map_get_key(&info, "memory").map(|t| t.view()) {
+        Some(ReprView::Int(n)) => assert!(n >= 0, "memory must be non-negative"),
         other => panic!("memory key missing or non-integer: {other:?}"),
     }
 }
@@ -757,9 +757,9 @@ fn prim_buffer_write_with_singleton_binary_list_otp_wrapper_shape() {
     // Verify the data was written.
     let size = match pb_call(&t, "size", std::slice::from_ref(&buf))
         .expect("size")
-        .0
+        .view()
     {
-        Repr::Int(n) => n as usize,
+        ReprView::Int(n) => n as usize,
         _ => panic!("size must be integer"),
     };
     assert_eq!(size, 5, "5 bytes after writing [<<\"hello\">>]");
@@ -778,9 +778,9 @@ fn prim_buffer_write_with_multi_binary_iovec_otp_wrapper_shape() {
     assert_eq!(result, atom_term("ok"), "write([b1,b2]) must return ok");
     let size = match pb_call(&t, "size", std::slice::from_ref(&buf))
         .expect("size")
-        .0
+        .view()
     {
-        Repr::Int(n) => n as usize,
+        ReprView::Int(n) => n as usize,
         _ => panic!("size must be integer"),
     };
     assert_eq!(size, 6, "6 bytes after writing [<<foo>>, <<bar>>]");

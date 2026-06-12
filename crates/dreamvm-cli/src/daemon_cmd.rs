@@ -4619,12 +4619,12 @@ fn deliver_noconnection_spawn_reply(
     ) else {
         return;
     };
-    use dreamvm_term::{Ref as DreamRef, Repr, Term};
+    use dreamvm_term::{Ref as DreamRef, Term};
     let msg = Term::tuple(vec![
-        Term(Repr::Atom(spawn_reply_idx)),
+        Term::atom_indexed(spawn_reply_idx),
         Term::reference(DreamRef::new(request_ref)),
-        Term(Repr::Atom(error_idx)),
-        Term(Repr::Atom(noconn_idx)),
+        Term::atom_indexed(error_idx),
+        Term::atom_indexed(noconn_idx),
     ]);
     if scheduler.process_table_mut().deliver_external(&to, msg) {
         scheduler.wake_for_signal(to);

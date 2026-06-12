@@ -12,7 +12,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{Pid, Ref as DreamRef, ReprView, Term};
 
 // `erly_symbols` needed for atom_term helper below.
 
@@ -81,8 +81,8 @@ fn group_leader_0_returns_self_when_unset() {
         .expect("group_leader/0 must not raise");
 
     // When group_leader is None (unset), the BIF returns self().
-    match &result.0 {
-        Repr::Pid(p) => assert_eq!(
+    match result.view() {
+        ReprView::Pid(p) => assert_eq!(
             p.inner(),
             caller.inner(),
             "unset group_leader must return self()"
@@ -116,8 +116,8 @@ fn group_leader_0_returns_set_leader() {
     let result = dispatch(&table, "erlang", "group_leader", 0, &caller, &[], &mut pt)
         .expect("group_leader/0 must not raise after GL set");
 
-    match &result.0 {
-        Repr::Pid(p) => assert_eq!(
+    match result.view() {
+        ReprView::Pid(p) => assert_eq!(
             p.inner(),
             leader.inner(),
             "group_leader/0 must return the set leader"
@@ -152,8 +152,10 @@ fn group_leader_2_returns_true_on_success() {
     )
     .expect("group_leader/2 must not raise");
 
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true", "group_leader/2 must return true"),
+    match result.view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "true", "group_leader/2 must return true")
+        }
         other => panic!("expected atom 'true', got {other:?}"),
     }
 }
@@ -256,8 +258,8 @@ fn garbage_collect_0_returns_true() {
     )
     .expect("garbage_collect/0 must not raise");
 
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "garbage_collect/0 must return true"
@@ -289,8 +291,8 @@ fn garbage_collect_1_returns_true_for_live_pid() {
     )
     .expect("garbage_collect/1 must not raise for live pid");
 
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "garbage_collect/1 must return true for live pid"
@@ -318,8 +320,8 @@ fn garbage_collect_1_returns_false_for_dead_pid() {
     )
     .expect("garbage_collect/1 must not raise for dead pid");
 
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "false",
             "garbage_collect/1 must return false for dead pid"
@@ -446,9 +448,9 @@ fn process_info_initial_call_returns_undefined_when_not_set() {
     .expect("process_info/2 initial_call must not raise");
 
     // {initial_call, undefined} when not set (root process).
-    match &result.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
-            Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "undefined",
                 "initial_call must be undefined when not set"
@@ -487,19 +489,19 @@ fn process_info_initial_call_returns_mfa_when_set() {
     .expect("process_info/2 initial_call must not raise");
 
     // {initial_call, {my_module, my_fun, 3}}
-    match &result.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
-            Repr::Tuple(mfa) if mfa.len() == 3 => {
-                match &mfa[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "my_module"),
+    match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
+            ReprView::Tuple(mfa) if mfa.len() == 3 => {
+                match mfa[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "my_module"),
                     other => panic!("expected atom mod, got {other:?}"),
                 }
-                match &mfa[1].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "my_fun"),
+                match mfa[1].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "my_fun"),
                     other => panic!("expected atom fun, got {other:?}"),
                 }
-                match &mfa[2].0 {
-                    Repr::Int(n) => assert_eq!(*n, 3),
+                match mfa[2].view() {
+                    ReprView::Int(n) => assert_eq!(n, 3),
                     other => panic!("expected int arity, got {other:?}"),
                 }
             }
@@ -532,10 +534,10 @@ fn process_info_monitored_by_returns_empty_list_when_none() {
     )
     .expect("process_info/2 monitored_by must not raise");
 
-    match &result.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => {
             assert!(
-                matches!(parts[1].0, Repr::Nil),
+                matches!(parts[1].view(), ReprView::Nil),
                 "monitored_by must be [] when no monitors are set"
             );
         }
@@ -566,10 +568,10 @@ fn process_info_backtrace_returns_tuple_with_binary() {
     )
     .expect("process_info/2 backtrace must not raise");
 
-    match &result.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => {
+    match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => {
             assert!(
-                matches!(parts[1].0, Repr::Binary(_)),
+                matches!(parts[1].view(), ReprView::Binary(_)),
                 "backtrace value must be a binary"
             );
         }
@@ -596,9 +598,9 @@ fn process_info_last_calls_returns_false_stub() {
     )
     .expect("process_info/2 last_calls must not raise");
 
-    match &result.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
-            Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "false",
                 "last_calls must return false when call history not enabled"

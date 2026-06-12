@@ -23,7 +23,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_process::{ProcessTable, SeqTraceToken};
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 use dreamvm_bif_macro::bif;
@@ -33,7 +33,7 @@ fn atom(s: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn bool_term(b: bool) -> Term {
@@ -43,8 +43,8 @@ fn bool_term(b: bool) -> Term {
 /// Read `b` from a Term: accepts the atoms `true` / `false`. Returns None
 /// on non-boolean input.
 fn term_to_bool(t: &Term) -> Option<bool> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,
@@ -57,15 +57,15 @@ fn term_to_bool(t: &Term) -> Option<bool> {
 /// accepted by OTP but stored as the canonical-shape default 0 here so the
 /// internal field can stay `i64` (v0.6 simplification noted in scope doc).
 fn term_to_label(t: &Term) -> i64 {
-    match &t.0 {
-        Repr::Int(n) => *n,
+    match t.view() {
+        ReprView::Int(n) => n,
         _ => 0,
     }
 }
 
 /// Encode a `serial` value as `{Prev, Curr}` tuple.
 fn serial_tuple(prev: i64, curr: i64) -> Term {
-    Term::tuple(vec![Term(Repr::Int(prev)), Term(Repr::Int(curr))])
+    Term::tuple(vec![Term::int(prev), Term::int(curr)])
 }
 
 /// `erlang:seq_trace/2(Component, Val)` -- set a seq_trace token component
@@ -92,8 +92,8 @@ fn bif_seq_trace_2(
     value: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let comp_str = match &component.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let comp_str = match component.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let pid = caller.inner().clone();
@@ -109,7 +109,7 @@ fn bif_seq_trace_2(
     let prior: Term = match comp_str.as_str() {
         "label" => {
             let prev = if had_token {
-                Term(Repr::Int(token.label))
+                Term::int(token.label)
             } else {
                 nil()
             };
@@ -122,11 +122,12 @@ fn bif_seq_trace_2(
             } else {
                 nil()
             };
-            match &value.0 {
-                Repr::Tuple(elems) if elems.len() == 2 => {
-                    if let (Repr::Int(p), Repr::Int(c)) = (&elems[0].0, &elems[1].0) {
-                        token.serial_prev = *p;
-                        token.serial_curr = *c;
+            match value.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => {
+                    if let (ReprView::Int(p), ReprView::Int(c)) = (elems[0].view(), elems[1].view())
+                    {
+                        token.serial_prev = p;
+                        token.serial_curr = c;
                     } else {
                         return Err(Exception::badarg_no_interner());
                     }
@@ -230,8 +231,8 @@ fn bif_seq_trace_info_1(
     what: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let what_str = match &what.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let what_str = match what.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let pid = caller.inner().clone();
@@ -305,8 +306,8 @@ fn bif_seq_trace_print_2(
     _term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let label_val = match &label.0 {
-        Repr::Int(n) => *n,
+    let label_val = match label.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let pid = caller.inner().clone();
@@ -335,7 +336,7 @@ mod tests {
     fn seq_trace_info_returns_nil_when_no_token() {
         let (mut table, pid) = setup();
         let res = bif_seq_trace_info_1_inner(&Pid::new(pid), atom("send"), &mut table).unwrap();
-        assert!(matches!(res.0, Repr::Nil));
+        assert!(matches!(res.view(), ReprView::Nil));
     }
 
     #[test]
@@ -343,14 +344,14 @@ mod tests {
         let (mut table, pid) = setup();
         let caller = Pid::new(pid);
         let prev =
-            bif_seq_trace_2_inner(&caller, atom("label"), Term(Repr::Int(42)), &mut table).unwrap();
+            bif_seq_trace_2_inner(&caller, atom("label"), Term::int(42), &mut table).unwrap();
         // Previously no token, so [] is returned.
-        assert!(matches!(prev.0, Repr::Nil));
+        assert!(matches!(prev.view(), ReprView::Nil));
         let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
-        match &info.0 {
-            Repr::Tuple(elems) => {
+        match info.view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
-                assert!(matches!(&elems[1].0, Repr::Int(42)));
+                assert!(matches!(elems[1].view(), ReprView::Int(42)));
             }
             _ => panic!("expected {{label, 42}}"),
         }
@@ -362,10 +363,10 @@ mod tests {
         let caller = Pid::new(pid);
         // No print flag set yet -- seq_trace_print/1 must return false.
         let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
-        assert!(matches!(&fires.0, Repr::Atom(a) if a.atom().as_str() == "false"));
+        assert!(matches!(fires.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
         let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
-        assert!(matches!(&fires.0, Repr::Atom(a) if a.atom().as_str() == "true"));
+        assert!(matches!(fires.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
     #[test]
@@ -375,14 +376,14 @@ mod tests {
         let serial = serial_tuple(0, 7);
         bif_seq_trace_2_inner(&caller, atom("serial"), serial, &mut table).unwrap();
         let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
-        match &info.0 {
-            Repr::Tuple(outer) => {
+        match info.view() {
+            ReprView::Tuple(outer) => {
                 assert_eq!(outer.len(), 2);
-                match &outer[1].0 {
-                    Repr::Tuple(inner) => {
+                match outer[1].view() {
+                    ReprView::Tuple(inner) => {
                         assert_eq!(inner.len(), 2);
-                        assert!(matches!(&inner[0].0, Repr::Int(0)));
-                        assert!(matches!(&inner[1].0, Repr::Int(7)));
+                        assert!(matches!(inner[0].view(), ReprView::Int(0)));
+                        assert!(matches!(inner[1].view(), ReprView::Int(7)));
                     }
                     _ => panic!("inner tuple"),
                 }
@@ -403,16 +404,14 @@ mod tests {
     fn seq_trace_print_2_requires_matching_label() {
         let (mut table, pid) = setup();
         let caller = Pid::new(pid);
-        bif_seq_trace_2_inner(&caller, atom("label"), Term(Repr::Int(7)), &mut table).unwrap();
+        bif_seq_trace_2_inner(&caller, atom("label"), Term::int(7), &mut table).unwrap();
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
         // Mismatched label -> false.
-        let res =
-            bif_seq_trace_print_2_inner(&caller, Term(Repr::Int(99)), nil(), &mut table).unwrap();
-        assert!(matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "false"));
+        let res = bif_seq_trace_print_2_inner(&caller, Term::int(99), nil(), &mut table).unwrap();
+        assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
         // Matching label -> true.
-        let res =
-            bif_seq_trace_print_2_inner(&caller, Term(Repr::Int(7)), nil(), &mut table).unwrap();
-        assert!(matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"));
+        let res = bif_seq_trace_print_2_inner(&caller, Term::int(7), nil(), &mut table).unwrap();
+        assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
     // -----------------------------------------------------------------------
@@ -440,7 +439,7 @@ mod tests {
         let sender = Pid::new(sender_pid.clone());
 
         // Set label=42 on sender.
-        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(42)), &mut table).unwrap();
+        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
 
         // Send a message from sender to receiver.
         let msg = Term::int(99);
@@ -485,15 +484,15 @@ mod tests {
         let sender = Pid::new(sender_pid.clone());
         let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
 
-        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(7)), &mut table).unwrap();
+        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
 
         // First send.
         table
-            .deliver_send(&sender_pid, &to, Term(Repr::Int(1)), false)
+            .deliver_send(&sender_pid, &to, Term::int(1), false)
             .unwrap();
         // Second send.
         table
-            .deliver_send(&sender_pid, &to, Term(Repr::Int(2)), false)
+            .deliver_send(&sender_pid, &to, Term::int(2), false)
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
@@ -527,9 +526,9 @@ mod tests {
         let sender = Pid::new(sender_pid.clone());
         let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
 
-        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(55)), &mut table).unwrap();
+        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(55), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term(Repr::Int(0)), false)
+            .deliver_send(&sender_pid, &to, Term::int(0), false)
             .unwrap();
 
         // Simulate op_remove_message on the receiver.
@@ -573,9 +572,9 @@ mod tests {
         let to_c = Term::pid(dreamvm_term::Pid::new(c_pid.clone()));
 
         // A sets label=99 and sends to B (A's send: serial 0->1).
-        bif_seq_trace_2_inner(&a, atom("label"), Term(Repr::Int(99)), &mut table).unwrap();
+        bif_seq_trace_2_inner(&a, atom("label"), Term::int(99), &mut table).unwrap();
         table
-            .deliver_send(&a_pid, &to_b, Term(Repr::Int(1)), false)
+            .deliver_send(&a_pid, &to_b, Term::int(1), false)
             .unwrap();
 
         // B receives the message: install A's token (serial_curr=1).
@@ -591,7 +590,7 @@ mod tests {
 
         // B sends to C (B's send: serial 1->2).
         table
-            .deliver_send(&b_pid, &to_c, Term(Repr::Int(2)), false)
+            .deliver_send(&b_pid, &to_c, Term::int(2), false)
             .unwrap();
 
         // C's mailbox_tokens must have serial_curr=2.
@@ -621,7 +620,7 @@ mod tests {
 
         let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
         table
-            .deliver_send(&sender_pid, &to, Term(Repr::Int(42)), false)
+            .deliver_send(&sender_pid, &to, Term::int(42), false)
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers shared with other probe tests in this suite
@@ -103,12 +103,12 @@ fn charlist_to_string(term: &Term) -> Option<String> {
     let mut buf = String::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(buf),
-            Repr::Cons(pair) => {
-                let (head, tail) = pair.as_ref();
-                match head.0 {
-                    Repr::Int(n) if (0..=0x10FFFF).contains(&n) => {
+        match cur.view() {
+            ReprView::Nil => return Some(buf),
+            ReprView::Cons(pair_h, pair_t) => {
+                let (head, tail) = (pair_h, pair_t);
+                match head.view() {
+                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
                         let ch = char::from_u32(n as u32)?;
                         buf.push(ch);
                         cur = tail;
@@ -198,10 +198,10 @@ fn code_root_dir_returns_non_empty_charlist() {
     let result = drive(&mut sched, &entry);
 
     // Expected: {ok, Root, Lib} where both are non-empty charlists.
-    match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => {
-            match &elems[0].0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+    match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
+            match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                 other => panic!("expected ok atom in first position, got {other:?}"),
             }
             let root_str = charlist_to_string(&elems[1]).expect(

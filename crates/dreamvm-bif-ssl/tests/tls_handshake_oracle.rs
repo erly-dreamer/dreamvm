@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_ssl::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -133,7 +133,7 @@ fn int(n: i64) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(items: Vec<Term>) -> Term {
@@ -167,17 +167,17 @@ fn dispatch(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Te
 }
 
 fn is_ok_tuple(t: &Term) -> bool {
-    match &t.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
         }
         _ => false,
     }
 }
 
 fn extract_inner(t: &Term) -> &Term {
-    match &t.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => &elems[1],
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => &elems[1],
         _ => panic!("expected 2-tuple, got {t:?}"),
     }
 }
@@ -412,8 +412,8 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
 // ---------------------------------------------------------------------------
 
 fn atom_str(t: &Term) -> String {
-    match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom, got {other:?}"),
     }
 }
@@ -421,17 +421,17 @@ fn atom_str(t: &Term) -> String {
 fn find_proplist_value(proplist: &Term, key_name: &str) -> Option<Term> {
     let mut cur = proplist;
     loop {
-        match &cur.0 {
-            Repr::Nil => return None,
-            Repr::Cons(cell) => {
-                if let Repr::Tuple(pair) = &cell.0.0
+        match cur.view() {
+            ReprView::Nil => return None,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(pair) = cell_h.view()
                     && pair.len() == 2
-                    && let Repr::Atom(k) = &pair[0].0
+                    && let ReprView::Atom(k) = pair[0].view()
                     && k.atom().as_str() == key_name
                 {
                     return Some(pair[1].clone());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return None,
         }
@@ -439,9 +439,9 @@ fn find_proplist_value(proplist: &Term, key_name: &str) -> Option<Term> {
 }
 
 fn map_get<'a>(map: &'a Term, key: &str) -> Option<&'a Term> {
-    match &map.0 {
-        Repr::Map(pairs) => pairs.iter().find_map(|(k, v)| {
-            if let Repr::Atom(a) = &k.0
+    match map.view() {
+        ReprView::Map(pairs) => pairs.iter().find_map(|(k, v)| {
+            if let ReprView::Atom(a) = k.view()
                 && a.atom().as_str() == key
             {
                 Some(v)
@@ -586,8 +586,8 @@ fn tls_handshake_oracle_passes() {
                                 "entry {:?}: expected peercert present, got {pc:?}",
                                 entry.name
                             );
-                            match &extract_inner(&pc).0 {
-                                Repr::Binary(b) => assert!(
+                            match extract_inner(&pc).view() {
+                                ReprView::Binary(b) => assert!(
                                     !b.is_empty(),
                                     "entry {:?}: peercert binary must be non-empty",
                                     entry.name
@@ -622,8 +622,8 @@ fn tls_handshake_oracle_passes() {
                         "entry {:?}: expected negotiated_protocol {{ok, _}}, got {np:?}",
                         entry.name
                     );
-                    match &extract_inner(&np).0 {
-                        Repr::Binary(b) => {
+                    match extract_inner(&np).view() {
+                        ReprView::Binary(b) => {
                             let got = std::str::from_utf8(b).unwrap_or("<non-utf8>");
                             assert_eq!(
                                 got,
@@ -649,14 +649,14 @@ fn tls_handshake_oracle_passes() {
 
                 // --- error tag ---
                 if let Some(ref expected_tag) = entry.expected_error_tag {
-                    match &result.0 {
-                        Repr::Tuple(outer) if outer.len() == 2 => {
+                    match result.view() {
+                        ReprView::Tuple(outer) if outer.len() == 2 => {
                             let reason = &outer[1];
-                            let tag = match &reason.0 {
+                            let tag = match reason.view() {
                                 // {error, {tls_alert, _}}
-                                Repr::Tuple(inner) if inner.len() == 2 => atom_str(&inner[0]),
+                                ReprView::Tuple(inner) if inner.len() == 2 => atom_str(&inner[0]),
                                 // {error, atom}
-                                Repr::Atom(_) => atom_str(reason),
+                                ReprView::Atom(_) => atom_str(reason),
                                 other => panic!(
                                     "entry {:?}: unexpected error reason shape {other:?}",
                                     entry.name

@@ -27,7 +27,7 @@
 use std::cmp::Ordering;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::construction::{term_to_vec, vec_to_list};
 
@@ -74,26 +74,26 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 /// tuple with at least N elements, or the input is not a list.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysort", arity = 2, cost = 5)]
 pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
-    let n_int = match n.0 {
-        Repr::Int(v) if v >= 1 => v as usize,
+    let n_int = match n.view() {
+        ReprView::Int(v) if v >= 1 => v as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     // Validate all elements are tuples with at least n_int elements.
     for e in &elems {
-        match &e.0 {
-            Repr::Tuple(v) if v.len() >= n_int => {}
+        match e.view() {
+            ReprView::Tuple(v) if v.len() >= n_int => {}
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
     // Stable sort by key at position n_int - 1.
     elems.sort_by(|a, b| {
-        let ka = match &a.0 {
-            Repr::Tuple(v) => &v[n_int - 1],
+        let ka = match a.view() {
+            ReprView::Tuple(v) => &v[n_int - 1],
             _ => unreachable!("validated above"),
         };
-        let kb = match &b.0 {
-            Repr::Tuple(v) => &v[n_int - 1],
+        let kb = match b.view() {
+            ReprView::Tuple(v) => &v[n_int - 1],
             _ => unreachable!("validated above"),
         };
         // BEAM `==` ordering on keys: keysort is stable and keeps input order

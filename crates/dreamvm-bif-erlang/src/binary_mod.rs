@@ -32,7 +32,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
 
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
@@ -138,25 +138,25 @@ enum PatternArg {
 ///
 /// OTP source: `erl_bif_binary.c` inline unwrap at ~line 1253.
 fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
-    match &pattern.0 {
-        Repr::Binary(b) => Some(PatternArg::Raw(vec![(**b).clone()])),
-        Repr::Nil => Some(PatternArg::Raw(Vec::new())),
-        Repr::Cons(_) => Some(PatternArg::Raw(extract_raw_pattern_list(pattern)?)),
-        Repr::Tuple(items) if items.len() == 2 => {
-            let tag = match &items[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match pattern.view() {
+        ReprView::Binary(b) => Some(PatternArg::Raw(vec![b.to_vec()])),
+        ReprView::Nil => Some(PatternArg::Raw(Vec::new())),
+        ReprView::Cons(_, _) => Some(PatternArg::Raw(extract_raw_pattern_list(pattern)?)),
+        ReprView::Tuple(items) if items.len() == 2 => {
+            let tag = match items[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 _ => return None,
             };
             if tag != "bm" && tag != "ac" {
                 return None;
             }
-            let Repr::Resource(res) = &items[1].0 else {
+            let ReprView::Resource(res) = items[1].view() else {
                 return None;
             };
             if res.type_name() != std::any::type_name::<CompiledPattern>() {
                 return None;
             }
-            Some(PatternArg::Compiled((**res).clone()))
+            Some(PatternArg::Compiled((*res).clone()))
         }
         _ => None,
     }
@@ -166,12 +166,12 @@ fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut cur = list.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Binary(b) => out.push((**b).clone()),
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Binary(b) => out.push(b.to_vec()),
                     _ => return None,
                 }
                 cur = tail;
@@ -281,14 +281,14 @@ pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
 fn normalise_compile_pattern_arg(
     pattern: &Term,
 ) -> Result<(&'static str, Vec<Vec<u8>>), Exception> {
-    match &pattern.0 {
-        Repr::Binary(b) => {
+    match pattern.view() {
+        ReprView::Binary(b) => {
             if b.is_empty() {
                 return Err(Exception::badarg_no_interner());
             }
-            Ok(("bm", vec![(**b).clone()]))
+            Ok(("bm", vec![b.to_vec()]))
         }
-        Repr::Cons(_) => {
+        ReprView::Cons(_, _) => {
             let pats =
                 extract_raw_pattern_list(pattern).ok_or_else(Exception::badarg_no_interner)?;
             if pats.is_empty() {
@@ -327,8 +327,8 @@ pub fn bif_binary_split_3(subject: Term, pattern: Term, options: Term) -> Result
 }
 
 fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -345,10 +345,10 @@ fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, E
     parts.push(Term::binary(bytes[last..].to_vec()));
 
     if trim_all {
-        parts.retain(|p| !matches!(&p.0, Repr::Binary(b) if b.is_empty()));
+        parts.retain(|p| !matches!(p.view(), ReprView::Binary(b) if b.is_empty()));
     } else if trim {
         while let Some(last_part) = parts.last() {
-            if matches!(&last_part.0, Repr::Binary(b) if b.is_empty()) {
+            if matches!(last_part.view(), ReprView::Binary(b) if b.is_empty()) {
                 parts.pop();
             } else {
                 break;
@@ -365,18 +365,18 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool), Exception> {
     let mut trim_all = false;
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok((global, trim, trim_all)),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok((global, trim, trim_all)),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => global = true,
                         "trim" => trim = true,
                         "trim_all" => trim_all = true,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
-                    Repr::Tuple(_) => return Err(Exception::badarg_no_interner()),
+                    ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -402,8 +402,8 @@ pub fn bif_binary_match_3(subject: Term, pattern: Term, _options: Term) -> Resul
 }
 
 fn match_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -434,8 +434,8 @@ pub fn bif_binary_matches_3(
 }
 
 fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -454,8 +454,8 @@ fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
 /// `binary:copy(Subject) -> binary()`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 1, cost = 1)]
 pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
-    match &subject.0 {
-        Repr::Binary(b) => Ok(Term::binary((**b).clone())),
+    match subject.view() {
+        ReprView::Binary(b) => Ok(Term::binary(b.to_vec())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -463,12 +463,12 @@ pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
 /// `binary:copy(Subject, N) -> binary()`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
 pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let count = match &n.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let count = match n.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut out = Vec::with_capacity(bytes.len() * count);
@@ -485,8 +485,8 @@ pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
 /// `binary:bin_to_list(Subject) -> [byte()]`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 1, cost = 1)]
 pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
-    match &subject.0 {
-        Repr::Binary(b) => Ok(b.iter().rev().fold(Term::nil(), |acc, &byte| {
+    match subject.view() {
+        ReprView::Binary(b) => Ok(b.iter().rev().fold(Term::nil(), |acc, &byte| {
             Term::cons(Term::int(byte as i64), acc)
         })),
         _ => Err(Exception::badarg_no_interner()),
@@ -500,8 +500,8 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
 /// `binary:first(Subject) -> byte()`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
 pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
-    match &subject.0 {
-        Repr::Binary(b) if !b.is_empty() => Ok(Term::int(b[0] as i64)),
+    match subject.view() {
+        ReprView::Binary(b) if !b.is_empty() => Ok(Term::int(b[0] as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -509,8 +509,8 @@ pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
 /// `binary:last(Subject) -> byte()`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
 pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
-    match &subject.0 {
-        Repr::Binary(b) if !b.is_empty() => Ok(Term::int(b[b.len() - 1] as i64)),
+    match subject.view() {
+        ReprView::Binary(b) if !b.is_empty() => Ok(Term::int(b[b.len() - 1] as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -518,9 +518,9 @@ pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
 /// `binary:at(Subject, Pos) -> byte()`. Pos is 0-based.
 #[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
 pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
-    match (&subject.0, &pos.0) {
-        (Repr::Binary(b), Repr::Int(i)) if *i >= 0 && (*i as usize) < b.len() => {
-            Ok(Term::int(b[*i as usize] as i64))
+    match (subject.view(), pos.view()) {
+        (ReprView::Binary(b), ReprView::Int(i)) if i >= 0 && (i as usize) < b.len() => {
+            Ok(Term::int(b[i as usize] as i64))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -536,12 +536,12 @@ pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<Term, Exception>
     let mut bs: Vec<Vec<u8>> = Vec::new();
     let mut cur = bins;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match head.into_repr() {
-                    Repr::Binary(b) => bs.push(*b),
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.into_repr_owned() {
+                    ReprOwned::Binary(b) => bs.push(b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -616,12 +616,12 @@ fn replace_inner(
     replacement: &Term,
     options: &Term,
 ) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let repl_bytes = match &replacement.0 {
-        Repr::Binary(b) => b.clone(),
+    let repl_bytes = match replacement.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -630,7 +630,7 @@ fn replace_inner(
 
     let ms = find_matches(&bytes, &arg, global);
     if ms.is_empty() {
-        return Ok(Term::binary(*bytes));
+        return Ok(Term::binary(bytes));
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -648,16 +648,16 @@ fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
     let mut global = false;
     let mut cur = options.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok(global),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(global),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => global = true,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
-                    Repr::Tuple(_) => return Err(Exception::badarg_no_interner()),
+                    ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -690,8 +690,8 @@ fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
 /// OTP source: `lib/stdlib/src/binary.erl` `join/2` (~line 1122).
 #[dreamvm_bif_macro::bif(module = "binary", name = "join", arity = 2, cost = 1)]
 pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<Term, Exception> {
-    let sep = match &separator.0 {
-        Repr::Binary(b) => b.clone(),
+    let sep = match separator.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -699,12 +699,12 @@ pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<Term, Except
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut cur = bin_list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match head.into_repr() {
-                    Repr::Binary(b) => parts.push(*b),
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.into_repr_owned() {
+                    ReprOwned::Binary(b) => parts.push(b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -770,9 +770,9 @@ pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<
 /// Accepts `Repr::Int` (non-negative) or `Repr::BigInt` (positive).
 /// Returns a minimum-width big- or little-endian binary.
 fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exception> {
-    let magnitude: NumBigInt = match &unsigned.0 {
-        Repr::Int(n) if *n >= 0 => NumBigInt::from(*n),
-        Repr::BigInt(n) if n.sign() != Sign::Minus => (**n).clone(),
+    let magnitude: NumBigInt = match unsigned.view() {
+        ReprView::Int(n) if n >= 0 => NumBigInt::from(n),
+        ReprView::BigInt(n) if n.sign() != Sign::Minus => (*n).clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -829,8 +829,8 @@ pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term,
 /// byte order.  Leading zero bytes (MSB side) are ignored, matching OTP's
 /// behaviour of stripping them before constructing the integer.
 fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception> {
-    let bytes = match &bin.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -875,8 +875,8 @@ fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception
 /// Returns `true` for `big`, `false` for `little`.  Raises `badarg` for
 /// anything else -- including non-atom terms.
 fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
-    match &endianness.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match endianness.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "big" => Ok(true),
             "little" => Ok(false),
             _ => Err(Exception::badarg_no_interner()),
@@ -952,12 +952,12 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
     let mut bs: Vec<Vec<u8>> = Vec::new();
     let mut cur = bins;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match head.into_repr() {
-                    Repr::Binary(b) => bs.push(*b),
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.into_repr_owned() {
+                    ReprOwned::Binary(b) => bs.push(b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -1026,8 +1026,8 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
 /// Residual: sub-binary / refc accounting deferred -- see scope doc.
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
 pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
-    match &binary.0 {
-        Repr::Binary(b) => Ok(Term::int(b.len() as i64)),
+    match binary.view() {
+        ReprView::Binary(b) => Ok(Term::int(b.len() as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -1066,12 +1066,12 @@ mod tests {
     #[test]
     fn compile_pattern_single_binary_shape() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
-        let Repr::Tuple(items) = &cp.0 else {
+        let ReprView::Tuple(items) = cp.view() else {
             panic!("expected tuple");
         };
         assert_eq!(items.len(), 2);
         assert_eq!(items[0], atom_named("bm"));
-        assert!(matches!(&items[1].0, Repr::Resource(_)));
+        assert!(matches!(items[1].view(), ReprView::Resource(_)));
     }
 
     /// Multi-pattern list -> `{ac, Resource}`.
@@ -1082,11 +1082,11 @@ mod tests {
     fn compile_pattern_multi_pattern_shape() {
         let pat = list_of_bins(&[b"foo", b"bar"]);
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
-        let Repr::Tuple(items) = &cp.0 else {
+        let ReprView::Tuple(items) = cp.view() else {
             panic!("expected tuple");
         };
         assert_eq!(items[0], atom_named("ac"));
-        assert!(matches!(&items[1].0, Repr::Resource(_)));
+        assert!(matches!(items[1].view(), ReprView::Resource(_)));
     }
 
     /// Empty binary pattern is badarg.
@@ -1237,7 +1237,7 @@ mod tests {
     /// Non-binary replacement is badarg.
     #[test]
     fn replace_3_non_binary_replacement_is_badarg() {
-        let result = bif_binary_replace_3_inner(bin(b"hello"), bin(b"l"), Term(Repr::Int(42)));
+        let result = bif_binary_replace_3_inner(bin(b"hello"), bin(b"l"), Term::int(42));
         assert!(result.is_err());
     }
 

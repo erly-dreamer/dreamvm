@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{Repr, Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -160,7 +160,7 @@ impl DreamSubstrateTx {
                 let alias_atom = "alias".parse::<Atom>().expect("'alias' is a valid atom");
                 // [alias | Mref] -- an improper list (Cons with a ref tail).
                 let alias_tag = DreamTerm::cons(
-                    DreamTerm(Repr::Atom(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0))),
+                    DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0)),
                     DreamTerm::reference(dreamvm_term::Ref::new(alias_ref.clone())),
                 );
                 DreamTerm::tuple(vec![alias_tag, reply])

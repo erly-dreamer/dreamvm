@@ -54,7 +54,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -153,28 +153,27 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 
 /// Format an Erlang-ish term for diagnostic output.
 fn fmt(t: &Term) -> String {
-    match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
-        Repr::Int(n) => n.to_string(),
-        Repr::Nil => "[]".to_owned(),
-        Repr::Binary(b) => format!("<<{} bytes>>", b.len()),
-        Repr::Tuple(elems) => {
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+        ReprView::Int(n) => n.to_string(),
+        ReprView::Nil => "[]".to_owned(),
+        ReprView::Binary(b) => format!("<<{} bytes>>", b.len()),
+        ReprView::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(fmt).collect();
             format!("{{{}}}", inner.join(", "))
         }
-        Repr::Cons(pair) => {
+        ReprView::Cons(pair_h, pair_t) => {
             // Try charlist first.
             let mut chars: Vec<char> = Vec::new();
             let mut cur: &Term = t;
             let mut is_charlist = true;
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(p) => {
-                        let (h, tail) = p.as_ref();
-                        if let Repr::Int(n) = &h.0 {
-                            if *n >= 32 && *n <= 126 {
-                                chars.push(char::from_u32(*n as u32).unwrap_or('?'));
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(h, tail) => {
+                        if let ReprView::Int(n) = h.view() {
+                            if (32..=126).contains(&n) {
+                                chars.push(char::from_u32(n as u32).unwrap_or('?'));
                                 cur = tail;
                             } else {
                                 is_charlist = false;
@@ -194,7 +193,7 @@ fn fmt(t: &Term) -> String {
             if is_charlist && !chars.is_empty() {
                 return format!("\"{}\"", chars.iter().collect::<String>());
             }
-            let (h, tl) = pair.as_ref();
+            let (h, tl) = (pair_h, pair_t);
             format!("[{} | {}]", fmt(h), fmt(tl))
         }
         _ => format!("{t:?}"),
@@ -402,10 +401,10 @@ fn rebar3_cliff4_post_compile() {
 
     // Green state: {cliff4_ok, {step1_ok, step2_ok, step3_ok}}
     let is_green = matches!(
-        &result.0,
-        Repr::Tuple(elems)
+        result.view(),
+        ReprView::Tuple(elems)
             if elems.len() == 2
-                && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "cliff4_ok")
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "cliff4_ok")
     );
 
     if is_green {

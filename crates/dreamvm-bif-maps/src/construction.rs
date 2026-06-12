@@ -2,7 +2,7 @@
 //! `from_keys/2`, `size/1`, `is_key/2`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
     as_map, badarg, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_repr,
@@ -40,8 +40,8 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
     let items = list_to_vec(&list).ok_or_else(badarg)?;
     let mut pairs = Vec::with_capacity(items.len());
     for item in items {
-        match item.0 {
-            Repr::Tuple(ref elems) if elems.len() == 2 => {
+        match item.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 pairs.push((elems[0].clone(), elems[1].clone()));
             }
             _ => return Err(badarg()),
@@ -92,14 +92,14 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
     let mut cur = iter.clone();
     loop {
         let stepped = crate::iteration::maps_next_inner(cur)?;
-        match &stepped.0 {
+        match stepped.view() {
             // {K, V, NextIter}: collect the pair, continue.
-            Repr::Tuple(parts) if parts.len() == 3 => {
+            ReprView::Tuple(parts) if parts.len() == 3 => {
                 tuples.push(Term::tuple(vec![parts[0].clone(), parts[1].clone()]));
                 cur = parts[2].clone();
             }
             // none: exhausted.
-            Repr::Atom(a) if a.atom().as_str() == "none" => break,
+            ReprView::Atom(a) if a.atom().as_str() == "none" => break,
             // Anything else is not a valid iterator step.
             _ => return Err(badmap(iter.clone())),
         }
@@ -198,7 +198,6 @@ pub(crate) fn bool_term(b: bool) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     fn large_hamt(n: i64) -> Term {
         assert!(n > 32);
@@ -217,7 +216,7 @@ mod tests {
     #[test]
     fn size_hamt_returns_correct_count() {
         let m = large_hamt(50);
-        assert!(matches!(m.0, Repr::HamtMap(_)), "must be HamtMap");
+        assert!(matches!(m.view(), ReprView::HamtMap(_)), "must be HamtMap");
         let result = maps_size_inner(m).expect("size must not raise");
         assert_eq!(result, int(50));
     }
@@ -235,7 +234,7 @@ mod tests {
         let m = large_hamt(50);
         let result = maps_is_key_inner(int(25), m).expect("is_key must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "present key must return true"
         );
     }
@@ -245,7 +244,7 @@ mod tests {
         let m = large_hamt(50);
         let result = maps_is_key_inner(int(999), m).expect("is_key must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "absent key must return false"
         );
     }
@@ -271,12 +270,12 @@ mod tests {
         // Expect [{1,10}, {2,20}].
         let items = list_to_vec(&r).expect("result is a proper list");
         assert_eq!(items.len(), 2);
-        let Repr::Tuple(t0) = &items[0].0 else {
+        let ReprView::Tuple(t0) = items[0].view() else {
             panic!("expected tuple");
         };
         assert_eq!(t0[0], int(1));
         assert_eq!(t0[1], int(10));
-        let Repr::Tuple(t1) = &items[1].0 else {
+        let ReprView::Tuple(t1) = items[1].view() else {
             panic!("expected tuple");
         };
         assert_eq!(t1[0], int(2));
@@ -287,7 +286,7 @@ mod tests {
     #[test]
     fn to_list_accepts_none_iterator() {
         let r = maps_to_list_inner(atom("none")).expect("to_list(none) must succeed");
-        assert!(matches!(r.0, Repr::Nil), "to_list(none) is []");
+        assert!(matches!(r.view(), ReprView::Nil), "to_list(none) is []");
     }
 
     /// `maps:to_list/1` on a non-map, non-iterator raises `{badmap, _}`.

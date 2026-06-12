@@ -90,10 +90,7 @@ where
                         let atom = |s: &[u8]| {
                             Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
                         };
-                        Ok(Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-                            atom(b"error"),
-                            atom(b"closed"),
-                        ]))))
+                        Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
                     }
                 }
             });

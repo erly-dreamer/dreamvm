@@ -44,7 +44,7 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use sm3::Sm3;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
@@ -59,17 +59,17 @@ pub fn bif_pbkdf2_hmac_5(
 ) -> Result<Term, Exception> {
     let pw = flatten_iodata(&password)?;
     let salt_bytes = flatten_iodata(&salt)?;
-    let iter_count: u32 = match &iterations.0 {
-        Repr::Int(n) if *n > 0 && *n <= u32::MAX as i64 => *n as u32,
+    let iter_count: u32 = match iterations.view() {
+        ReprView::Int(n) if n > 0 && n <= u32::MAX as i64 => n as u32,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let out_len: usize = match &length.0 {
-        Repr::Int(n) if *n > 0 => *n as usize,
+    let out_len: usize = match length.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    let algo = match &hash_algo.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let algo = match hash_algo.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 

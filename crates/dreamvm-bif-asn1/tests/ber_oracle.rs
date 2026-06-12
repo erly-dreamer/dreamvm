@@ -31,7 +31,7 @@
 
 use dreamvm_bif_asn1::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle entry types -- custom schema for the BER oracle.
@@ -107,11 +107,11 @@ fn collect_list(list: &Term) -> Vec<Term> {
     let mut result = Vec::new();
     let mut node = list;
     loop {
-        match &node.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                result.push(cell.0.clone());
-                node = &cell.1;
+        match node.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                result.push(cell_h.clone());
+                node = cell_t;
             }
             _ => panic!("expected proper list, got: {:?}", node),
         }
@@ -176,8 +176,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             };
 
             // Unpack {TLV, Rest}.
-            let (tlv, rest) = match result.0 {
-                Repr::Tuple(ref e) if e.len() == 2 => (e[0].clone(), e[1].clone()),
+            let (tlv, rest) = match result.view() {
+                ReprView::Tuple(e) if e.len() == 2 => (e[0].clone(), e[1].clone()),
                 _ => panic!(
                     "oracle entry {:?}: expected {{TLV, Rest}} tuple",
                     entry.name
@@ -187,9 +187,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             // Check rest bytes.
             if let Some(ref rest_hex) = entry.expected_rest_hex {
                 let expected_rest = hex_to_bytes(rest_hex);
-                match rest.0 {
-                    Repr::Binary(ref b) => assert_eq!(
-                        b.as_slice(),
+                match rest.view() {
+                    ReprView::Binary(b) => assert_eq!(
+                        b,
                         expected_rest.as_slice(),
                         "oracle entry {:?}: rest mismatch",
                         entry.name
@@ -199,8 +199,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             }
 
             // Unpack {Tag, Value}.
-            let (tag_term, value_term) = match tlv.0 {
-                Repr::Tuple(ref e) if e.len() == 2 => (e[0].clone(), e[1].clone()),
+            let (tag_term, value_term) = match tlv.view() {
+                ReprView::Tuple(e) if e.len() == 2 => (e[0].clone(), e[1].clone()),
                 _ => panic!(
                     "oracle entry {:?}: TLV must be {{Tag, Value}} tuple",
                     entry.name
@@ -211,7 +211,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             if let Some(expected_tag) = entry.expected_tag {
                 assert_eq!(
                     tag_term,
-                    Term(Repr::Int(expected_tag)),
+                    Term::int(expected_tag),
                     "oracle entry {:?}: tag mismatch",
                     entry.name
                 );
@@ -225,9 +225,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         .as_ref()
                         .map(|h| hex_to_bytes(h))
                         .unwrap_or_default();
-                    match value_term.0 {
-                        Repr::Binary(ref b) => assert_eq!(
-                            b.as_slice(),
+                    match value_term.view() {
+                        ReprView::Binary(b) => assert_eq!(
+                            b,
                             expected_bytes.as_slice(),
                             "oracle entry {:?}: primitive value mismatch",
                             entry.name
@@ -281,8 +281,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 }
             };
 
-            let tlv = match decoded.0 {
-                Repr::Tuple(ref e) => e[0].clone(),
+            let tlv = match decoded.view() {
+                ReprView::Tuple(e) => e[0].clone(),
                 _ => panic!("oracle entry {:?}: decode result not a tuple", entry.name),
             };
 
@@ -299,8 +299,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 }
             };
 
-            let encoded_bytes = match encoded.into_repr() {
-                Repr::Binary(b) => b,
+            let encoded_bytes = match encoded.into_repr_owned() {
+                ReprOwned::Binary(b) => b,
                 _ => panic!("oracle entry {:?}: encode result not Binary", entry.name),
             };
 
@@ -311,8 +311,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 .unwrap_or_else(|| input_bytes.clone());
 
             assert_eq!(
-                encoded_bytes,
-                Box::new(expected),
+                encoded_bytes, expected,
                 "oracle entry {:?}: roundtrip mismatch",
                 entry.name
             );
@@ -343,8 +342,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
 
             if let Some(expected_code) = entry.expected_error_code {
                 // Expect a normal {error, Code} tuple.
-                match result.into_repr() {
-                    Repr::Tuple(ref e) if e.len() == 2 => {
+                match result.into_repr_owned() {
+                    ReprOwned::Tuple(e) if e.len() == 2 => {
                         assert_eq!(
                             e[0],
                             Term::atom("error".parse().expect("static atom")),
@@ -353,7 +352,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         );
                         assert_eq!(
                             e[1],
-                            Term(Repr::Int(expected_code)),
+                            Term::int(expected_code),
                             "oracle entry {:?}: error code mismatch",
                             entry.name
                         );
@@ -369,8 +368,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     .as_ref()
                     .map(|h| hex_to_bytes(h))
                     .unwrap_or_default();
-                match result.into_repr() {
-                    Repr::Binary(ref b) => assert_eq!(
+                match result.into_repr_owned() {
+                    ReprOwned::Binary(ref b) => assert_eq!(
                         b.as_slice(),
                         expected.as_slice(),
                         "oracle entry {:?}: PER output mismatch",
@@ -401,8 +400,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             };
             let reason = exc.value.clone();
             // {error, {asn1, {Reason, Pos}}}
-            let outer = match &reason.0 {
-                Repr::Tuple(e) if e.len() == 2 => e,
+            let outer = match reason.view() {
+                ReprView::Tuple(e) if e.len() == 2 => e,
                 other => panic!(
                     "oracle entry {:?}: expected {{error, _}}, got {other:?}",
                     entry.name
@@ -414,8 +413,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 "oracle entry {:?}: outer atom must be `error`",
                 entry.name
             );
-            let asn1_tuple = match &outer[1].0 {
-                Repr::Tuple(e) if e.len() == 2 => e,
+            let asn1_tuple = match outer[1].view() {
+                ReprView::Tuple(e) if e.len() == 2 => e,
                 other => panic!(
                     "oracle entry {:?}: expected {{asn1, _}}, got {other:?}",
                     entry.name
@@ -427,8 +426,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 "oracle entry {:?}: inner atom must be `asn1`",
                 entry.name
             );
-            let reason_pos = match &asn1_tuple[1].0 {
-                Repr::Tuple(e) if e.len() == 2 => e,
+            let reason_pos = match asn1_tuple[1].view() {
+                ReprView::Tuple(e) if e.len() == 2 => e,
                 other => panic!(
                     "oracle entry {:?}: expected {{Reason, Pos}}, got {other:?}",
                     entry.name
@@ -449,7 +448,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 .expect("decode_error entry needs expected_decode_error_pos");
             assert_eq!(
                 reason_pos[1],
-                Term(Repr::Int(expected_pos)),
+                Term::int(expected_pos),
                 "oracle entry {:?}: decode-error position mismatch",
                 entry.name
             );
@@ -477,7 +476,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     entry.name, other
                 ),
             };
-            let tlv = Term::tuple(vec![Term(Repr::Int(tag)), value]);
+            let tlv = Term::tuple(vec![Term::int(tag), value]);
 
             let bif_ref = table
                 .lookup("asn1rt_nif", "encode_ber_tlv", 1)
@@ -499,8 +498,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             };
 
             if let Some(expected_code) = entry.expected_encode_error_code {
-                match result.into_repr() {
-                    Repr::Tuple(ref e) if e.len() == 2 => {
+                match result.into_repr_owned() {
+                    ReprOwned::Tuple(e) if e.len() == 2 => {
                         assert_eq!(
                             e[0],
                             Term::atom("error".parse().expect("static atom")),
@@ -509,7 +508,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         );
                         assert_eq!(
                             e[1],
-                            Term(Repr::Int(expected_code)),
+                            Term::int(expected_code),
                             "oracle entry {:?}: encode error code mismatch",
                             entry.name
                         );
@@ -525,8 +524,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     .as_ref()
                     .map(|h| hex_to_bytes(h))
                     .unwrap_or_default();
-                match result.into_repr() {
-                    Repr::Binary(ref b) => assert_eq!(
+                match result.into_repr_owned() {
+                    ReprOwned::Binary(ref b) => assert_eq!(
                         b.as_slice(),
                         expected.as_slice(),
                         "oracle entry {:?}: encode output mismatch",

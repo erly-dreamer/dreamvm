@@ -20,7 +20,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -124,13 +124,13 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
 
     let value = drive_caller(&dir, "erts_internal_purge_test");
 
-    let Repr::Tuple(elems) = &value.0 else {
+    let ReprView::Tuple(elems) = value.view() else {
         panic!("expected 4-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 4, "expected 4 elements, got {value:?}");
 
-    let atom_str = |t: &Term| match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let atom_str = |t: &Term| match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         other => panic!("expected atom, got {other:?}"),
     };
 
@@ -186,8 +186,8 @@ fn erts_internal_purge_module_unknown_op_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "erts_internal_purge_bad_op");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "caught_badarg",
             "unknown Op must raise badarg"
@@ -222,8 +222,8 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
     );
 
     let value = drive_caller(&dir, "erts_internal_purge_bad_mod");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "caught_badarg",
             "non-atom module must raise badarg"
@@ -270,8 +270,8 @@ fn erts_internal_breakpoint_returns_ok() {
     );
 
     let value = drive_caller(&dir, "erts_internal_breakpoint_test");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "breakpoint/4 must return ok"),
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "breakpoint/4 must return ok"),
         other => panic!("expected ok atom, got {other:?}"),
     }
 
@@ -303,8 +303,8 @@ fn erts_internal_notify_breakpoint_hit_returns_ok() {
     );
 
     let value = drive_caller(&dir, "erts_internal_notify_bp_test");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "ok",
             "notify_breakpoint_hit/3 must return ok"

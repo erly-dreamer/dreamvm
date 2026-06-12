@@ -28,7 +28,7 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::BifReturn;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 use num_bigint::BigInt as NumBigInt;
 use serde::Deserialize;
@@ -44,7 +44,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 /// Construct a `Term` from a `num_bigint::BigInt`, using the eager-demote
@@ -58,7 +58,7 @@ fn tuple(elems: Vec<Term>) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(v: Vec<Term>) -> Term {
@@ -520,9 +520,11 @@ fn oracle_info_type_set() {
         .unwrap();
     let tid = id.to_term();
     let typ = reg.info_item(&tid, &owner, "type").unwrap();
-    assert!(matches!(typ.0, Repr::Atom(_)));
+    assert!(matches!(typ.view(), ReprView::Atom(_)));
     // Verify it is the "set" atom.
-    let Repr::Atom(a) = &typ.0 else { panic!() };
+    let ReprView::Atom(a) = typ.view() else {
+        panic!()
+    };
     assert_eq!(a.atom().as_str(), "set");
 }
 
@@ -537,7 +539,9 @@ fn oracle_info_type_ordered_set() {
     let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
     let tid = id.to_term();
     let typ = reg.info_item(&tid, &owner, "type").unwrap();
-    let Repr::Atom(a) = &typ.0 else { panic!() };
+    let ReprView::Atom(a) = typ.view() else {
+        panic!()
+    };
     assert_eq!(a.atom().as_str(), "ordered_set");
 }
 
@@ -609,7 +613,7 @@ fn oracle_select_is_integer_guard_matches_bignum() {
     let tid = id.to_term();
     let big = bigint(NumBigInt::from(1u8) << 65);
     assert!(
-        matches!(big.0, Repr::BigInt(_)),
+        matches!(big.view(), ReprView::BigInt(_)),
         "1 bsl 65 must store as Repr::BigInt under the eager-demote invariant"
     );
     reg.insert(&tid, &owner, tuple(vec![big.clone(), atom_term("big")]))
@@ -784,7 +788,7 @@ fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
     assert!(nonatom_tag.is_empty(), "non-atom Tag must guard-fail");
 
     // Float Size: neither small int nor atom -> runtime badarg -> guard-fail.
-    let float_size = select_with_guard(&reg, atom_term("foo"), Term(Repr::Float(3.0)));
+    let float_size = select_with_guard(&reg, atom_term("foo"), Term::float(3.0));
     assert!(float_size.is_empty(), "float Size must guard-fail");
 }
 
@@ -913,7 +917,7 @@ fn oracle_select_body_comparisons_return_booleans() {
     );
 
     // Exact equality does not coerce: 1 =:= 1.0 is false on every row.
-    let exact_int_float = tuple(vec![atom_term("=:="), int(1), Term(Repr::Float(1.0))]);
+    let exact_int_float = tuple(vec![atom_term("=:="), int(1), Term::float(1.0)]);
     assert_eq!(
         select_body(&reg, &tid, &owner, atom_term("$1"), vec![], exact_int_float),
         bools(&["false", "false", "false"])
@@ -1076,7 +1080,7 @@ fn oracle_select_is_integer3_range_form() {
     };
     let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
     let tid = id.to_term();
-    for v in [int(0), int(5), int(11), Term(Repr::Float(5.0))] {
+    for v in [int(0), int(5), int(11), Term::float(5.0)] {
         reg.insert(&tid, &owner, tuple(vec![v])).unwrap();
     }
 
@@ -1308,12 +1312,12 @@ fn oracle_select_min_max_arithmetic_order() {
     assert_eq!(apply2("min", atom_term("a"), int(1)), vec![int(1)]);
     assert_eq!(apply2("max", atom_term("a"), int(1)), vec![atom_term("a")]);
     // Tie: first arg wins.
-    assert_eq!(apply2("min", int(1), Term(Repr::Float(1.0))), vec![int(1)]);
+    assert_eq!(apply2("min", int(1), Term::float(1.0)), vec![int(1)]);
     assert_eq!(
-        apply2("min", Term(Repr::Float(1.0)), int(1)),
-        vec![Term(Repr::Float(1.0))]
+        apply2("min", Term::float(1.0), int(1)),
+        vec![Term::float(1.0)]
     );
-    assert_eq!(apply2("max", int(1), Term(Repr::Float(1.0))), vec![int(1)]);
+    assert_eq!(apply2("max", int(1), Term::float(1.0)), vec![int(1)]);
 }
 
 /// Wrap a runtime value as a `{const, V}` so it is treated as a literal in
@@ -1848,19 +1852,19 @@ fn oracle_give_away_transfer_message_shape() {
         .give_away(&tid, &owner, new_owner.clone(), atom_term("gift_data"))
         .unwrap();
     // Message must be a 4-tuple {'ETS-TRANSFER', Tid, FromPid, Data}.
-    let Repr::Tuple(elems) = &msg.0 else {
+    let ReprView::Tuple(elems) = msg.view() else {
         panic!("give_away message must be a tuple");
     };
     assert_eq!(elems.len(), 4, "ETS-TRANSFER must be a 4-tuple");
     // First element: 'ETS-TRANSFER' atom.
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         panic!("first element must be atom");
     };
     assert_eq!(tag.atom().as_str(), "ETS-TRANSFER");
     // Second element: the table id.
-    assert!(matches!(elems[1].0, Repr::Int(_)));
+    assert!(matches!(elems[1].view(), ReprView::Int(_)));
     // Fourth element: gift_data.
-    let Repr::Atom(data) = &elems[3].0 else {
+    let ReprView::Atom(data) = elems[3].view() else {
         panic!("fourth element must be atom");
     };
     assert_eq!(data.atom().as_str(), "gift_data");
@@ -1888,21 +1892,21 @@ impl BifProcess for SumFoldProcess {
         _ctx: Option<&mut ()>,
     ) -> Result<Term, dreamvm_error::Exception> {
         // args[0] = {Key, Value}; args[1] = Acc (Int).
-        let val = match &args[0].0 {
-            Repr::Tuple(elems) => match elems.get(1) {
-                Some(t) => match t.0 {
-                    Repr::Int(n) => n,
+        let val = match args[0].view() {
+            ReprView::Tuple(elems) => match elems.get(1) {
+                Some(t) => match t.view() {
+                    ReprView::Int(n) => n,
                     _ => 0,
                 },
                 None => 0,
             },
             _ => 0,
         };
-        let acc = match args[1].0 {
-            Repr::Int(n) => n,
+        let acc = match args[1].view() {
+            ReprView::Int(n) => n,
             _ => 0,
         };
-        Ok(Term(Repr::Int(acc + val)))
+        Ok(Term::int(acc + val))
     }
 }
 
@@ -2332,10 +2336,10 @@ fn drain_select(reg: &EtsRegistry, first: Term) -> Vec<Term> {
     let mut acc = Vec::new();
     let mut cur = first;
     loop {
-        match &cur.0 {
+        match cur.view() {
             // '$end_of_table'
-            Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
-            Repr::Tuple(elems) if elems.len() == 2 => {
+            ReprView::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 acc.extend(term_to_list_vec(&elems[0]));
                 cur = reg.select_continue(&elems[1]).unwrap();
             }
@@ -2365,7 +2369,7 @@ fn oracle_select3_batches_ordered_set_then_end_of_table() {
     ])]);
 
     let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
-    let Repr::Tuple(b1e) = &b1.0 else {
+    let ReprView::Tuple(b1e) = b1.view() else {
         panic!("select/3 must return a 2-tuple");
     };
     assert_eq!(
@@ -2399,7 +2403,9 @@ fn oracle_select3_limit_ge_size_then_end_of_table() {
         list(vec![atom_term("$_")]),
     ])]);
     let b = reg.select3(&tid, &owner, &ms, 10).unwrap();
-    let Repr::Tuple(be) = &b.0 else { panic!() };
+    let ReprView::Tuple(be) = b.view() else {
+        panic!()
+    };
     assert_eq!(term_to_list_vec(&be[0]).len(), 4);
     let next = reg.select_continue(&be[1]).unwrap();
     assert_eq!(next, atom_term("$end_of_table"));
@@ -2740,11 +2746,7 @@ fn oracle_guard_arith_eq_coerces_int_float() {
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
         .unwrap();
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
-    let guard = tuple(vec![
-        atom_term("=="),
-        atom_term("$1"),
-        Term(Repr::Float(1.0)),
-    ]);
+    let guard = tuple(vec![atom_term("=="), atom_term("$1"), Term::float(1.0)]);
     let ms = list(vec![tuple(vec![
         head,
         list(vec![guard]),
@@ -2764,11 +2766,7 @@ fn oracle_guard_exact_eq_does_not_coerce_int_float() {
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
         .unwrap();
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
-    let guard = tuple(vec![
-        atom_term("=:="),
-        atom_term("$1"),
-        Term(Repr::Float(1.0)),
-    ]);
+    let guard = tuple(vec![atom_term("=:="), atom_term("$1"), Term::float(1.0)]);
     let ms = list(vec![tuple(vec![
         head,
         list(vec![guard]),
@@ -2846,7 +2844,7 @@ fn select_cmp_row(op: &str, rhs: Term) -> bool {
         list(vec![atom_term("matched")]),
     ])]);
     let r = reg.select(&tid, &owner, &ms).unwrap();
-    !matches!(r.0, Repr::Nil)
+    !matches!(r.view(), ReprView::Nil)
 }
 
 #[test]
@@ -2877,11 +2875,11 @@ fn oracle_guard_comparators_unequal_float_order_by_value() {
     // OTP 29.0.1: unequal numeric values order by arithmetic value across
     // int/float; the tie handling does not disturb this.
     assert!(
-        select_cmp_row("<", Term(Repr::Float(2.0))),
+        select_cmp_row("<", Term::float(2.0)),
         "1 < 2.0 must be true"
     );
     assert!(
-        !select_cmp_row("<", Term(Repr::Float(0.5))),
+        !select_cmp_row("<", Term::float(0.5)),
         "1 < 0.5 must be false"
     );
 }
@@ -3305,12 +3303,12 @@ fn oracle_match_spec_compile_returns_opaque_form() {
     ])]);
     let cms = reg.match_spec_compile(&spec).unwrap();
     // Must be a tuple whose first element is the internal tag.
-    let Repr::Tuple(elems) = &cms.0 else {
+    let ReprView::Tuple(elems) = cms.view() else {
         panic!("compiled MS must be a tuple, got {:?}", cms);
     };
     assert_eq!(elems.len(), 2);
-    match &elems[0].0 {
-        Repr::Atom(a) => assert!(
+    match elems[0].view() {
+        ReprView::Atom(a) => assert!(
             a.atom().as_str().starts_with('$'),
             "compiled MS tag must start with '$'"
         ),
@@ -3406,7 +3404,9 @@ fn oracle_repair_continuation_returns_cont_unchanged() {
     ])]);
     // Get a real continuation from select/3.
     let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
-    let Repr::Tuple(b1e) = &b1.0 else { panic!() };
+    let ReprView::Tuple(b1e) = b1.view() else {
+        panic!()
+    };
     let cont = b1e[1].clone();
 
     // repair_continuation with the same MS returns the continuation unchanged.
@@ -3685,9 +3685,9 @@ fn drain_match(reg: &EtsRegistry, first: Term) -> Vec<Term> {
     let mut acc = Vec::new();
     let mut cur = first;
     loop {
-        match &cur.0 {
-            Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match cur.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 acc.extend(term_to_list_vec(&elems[0]));
                 cur = reg.match_continue(&elems[1]).unwrap();
             }
@@ -3714,7 +3714,7 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
 
     let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
-    let Repr::Tuple(p1e) = &p1.0 else {
+    let ReprView::Tuple(p1e) = p1.view() else {
         panic!("match/3 must return a 2-tuple, got {p1:?}");
     };
     assert_eq!(
@@ -3725,11 +3725,11 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
 
     // Resume to the end; assert the short last page carries '$end_of_table'.
     let p2 = reg.match_continue(&p1e[1]).unwrap();
-    let Repr::Tuple(p2e) = &p2.0 else {
+    let ReprView::Tuple(p2e) = p2.view() else {
         panic!("page 2 must be a 2-tuple");
     };
     let p3 = reg.match_continue(&p2e[1]).unwrap();
-    let Repr::Tuple(p3e) = &p3.0 else {
+    let ReprView::Tuple(p3e) = p3.view() else {
         panic!("page 3 must be a 2-tuple");
     };
     assert_eq!(
@@ -3765,9 +3765,13 @@ fn oracle_match3_full_last_page_then_end_of_table() {
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
 
     let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
-    let Repr::Tuple(p1e) = &p1.0 else { panic!() };
+    let ReprView::Tuple(p1e) = p1.view() else {
+        panic!()
+    };
     let p2 = reg.match_continue(&p1e[1]).unwrap();
-    let Repr::Tuple(p2e) = &p2.0 else { panic!() };
+    let ReprView::Tuple(p2e) = p2.view() else {
+        panic!()
+    };
     assert_eq!(
         term_to_list_vec(&p2e[0]),
         vec![list(vec![int(3), int(30)]), list(vec![int(4), int(40)])],
@@ -3797,7 +3801,7 @@ fn oracle_match3_limit_ge_size_one_page() {
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
     let r = reg.match3(&tid, &owner, &pattern, 10).unwrap();
-    let Repr::Tuple(re) = &r.0 else {
+    let ReprView::Tuple(re) = r.view() else {
         panic!("must be a single page tuple");
     };
     assert_eq!(term_to_list_vec(&re[0]).len(), 3);
@@ -3836,7 +3840,9 @@ fn oracle_match_object3_paginates_full_objects() {
     }
     let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
     let p1 = reg.match_object3(&tid, &owner, &pattern, 2).unwrap();
-    let Repr::Tuple(p1e) = &p1.0 else { panic!() };
+    let ReprView::Tuple(p1e) = p1.view() else {
+        panic!()
+    };
     assert_eq!(
         term_to_list_vec(&p1e[0]),
         vec![tuple(vec![int(1), int(10)]), tuple(vec![int(2), int(20)])],
@@ -3845,7 +3851,7 @@ fn oracle_match_object3_paginates_full_objects() {
     // Drain via match_object_continue (shares the select/1 decoder).
     let mut acc = term_to_list_vec(&p1e[0]);
     let mut cur = reg.match_object_continue(&p1e[1]).unwrap();
-    while let Repr::Tuple(e) = &cur.0 {
+    while let ReprView::Tuple(e) = cur.view() {
         if e.len() != 2 {
             break;
         }
@@ -3904,9 +3910,9 @@ fn oracle_select_replace_doubles_non_key_field() {
 
     // Verify the rows: second field doubled, key + third field intact.
     let mut rows = term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap());
-    rows.sort_by_key(|t| match &t.0 {
-        Repr::Tuple(e) => match &e[0].0 {
-            Repr::Int(n) => *n,
+    rows.sort_by_key(|t| match t.view() {
+        ReprView::Tuple(e) => match e[0].view() {
+            ReprView::Int(n) => n,
             _ => 0,
         },
         _ => 0,
@@ -3939,9 +3945,9 @@ fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
     );
     // Table is unchanged (atomicity).
     let mut rows = term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap());
-    rows.sort_by_key(|t| match &t.0 {
-        Repr::Tuple(e) => match &e[0].0 {
-            Repr::Int(n) => *n,
+    rows.sort_by_key(|t| match t.view() {
+        ReprView::Tuple(e) => match e[0].view() {
+            ReprView::Int(n) => n,
             _ => 0,
         },
         _ => 0,
@@ -4095,7 +4101,7 @@ fn oracle_select_replace_exact_key_check_rejects_float_promotion() {
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("x")]))
         .unwrap();
     let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
-    let body_tuple = tuple(vec![tuple(vec![Term(Repr::Float(1.0)), atom_term("$2")])]);
+    let body_tuple = tuple(vec![tuple(vec![Term::float(1.0), atom_term("$2")])]);
     let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
     assert!(
         reg.select_replace(&tid, &owner, &spec).is_err(),

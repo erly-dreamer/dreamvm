@@ -9,7 +9,7 @@
 //! - `lib/kernel/src/os.erl:153-155` -- `getpid/0`
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -21,7 +21,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn charlist(s: &str) -> Term {
@@ -33,7 +33,7 @@ fn charlist(s: &str) -> Term {
 }
 
 fn map_term(pairs: Vec<(Term, Term)>) -> Term {
-    Term(Repr::Map(Box::new(dreamvm_term::SortedMap::new(pairs))))
+    Term::map_from_sorted_map(dreamvm_term::SortedMap::new(pairs))
 }
 
 fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
@@ -59,12 +59,12 @@ fn flatten_charlist(t: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = t.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let n = match head.into_repr() {
-                    Repr::Int(n) => n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let n = match head.into_repr_owned() {
+                    ReprOwned::Int(n) => n,
                     _ => return None,
                 };
                 out.push(char::from_u32(n as u32)?);
@@ -191,8 +191,8 @@ fn cmd_2_return_binary_yields_binary_term() {
     let t = BifTable::new();
     let opts = map_term(vec![(atom_term("return"), atom_term("binary"))]);
     let got = call_os(&t, "cmd", &[charlist("echo binout"), opts]).expect("cmd/2 return binary");
-    match got.into_repr() {
-        Repr::Binary(b) => {
+    match got.into_repr_owned() {
+        ReprOwned::Binary(b) => {
             assert_eq!(b.as_slice(), b"binout\n");
         }
         other => panic!("expected Binary, got {other:?}"),
@@ -239,14 +239,14 @@ fn cmd_2_unknown_opts_key_is_badarg() {
 fn type_0_returns_unix_linux_on_linux() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr() {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match got.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            let family = match elems[0].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match elems[1].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             assert_eq!(family, "unix");
@@ -262,14 +262,14 @@ fn type_0_returns_unix_linux_on_linux() {
 fn type_0_returns_unix_darwin_on_macos() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr() {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match got.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            let family = match elems[0].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match elems[1].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             assert_eq!(family, "unix");
@@ -286,14 +286,14 @@ fn type_0_returns_unix_darwin_on_macos() {
 fn type_0_returns_unix_family_tuple_on_unix() {
     let t = BifTable::new();
     let got = call_os(&t, "type", &[]).expect("type/0");
-    match got.into_repr() {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let family = match elems[0].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match got.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            let family = match elems[0].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for family, got {other:?}"),
             };
-            let name = match elems[1].clone().into_repr() {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
+            let name = match elems[1].clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
                 other => panic!("expected atom for name, got {other:?}"),
             };
             // On all unix variants, family must be "unix".

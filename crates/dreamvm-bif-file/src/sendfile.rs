@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
 use erly_symbols::Atom;
 
@@ -114,16 +114,17 @@ pub(crate) fn sendfile(
     // (`erts/preloaded/src/prim_inet.erl:729-735`,
     // `erts/preloaded/src/prim_file.erl:432-437`). So a non-integer Offset or
     // Bytes yields the tuple `{error, badarg}`, not a raised exception.
-    let (Repr::Int(offset_n), Repr::Int(bytes_n)) = (&offset_term.0, &bytes_term.0) else {
+    let (ReprView::Int(offset_n), ReprView::Int(bytes_n)) = (offset_term.view(), bytes_term.view())
+    else {
         return Ok(BifReturn::Term(error_term(atom_badarg())));
     };
-    if *offset_n < 0 || *bytes_n < 0 {
+    if offset_n < 0 || bytes_n < 0 {
         return Ok(BifReturn::Term(error_term(atom_badarg())));
     }
-    let offset = *offset_n as u64;
+    let offset = offset_n as u64;
     // Bytes = 0 is OTP's whole-file sentinel (`prim_inet.erl:767`); there is no
     // `infinity` shorthand -- a non-integer Bytes is rejected above.
-    let byte_count = *bytes_n as u64;
+    let byte_count = bytes_n as u64;
 
     // Dispatch the blocking I/O as a tokio task so the scheduler thread is
     // not wedged for the duration of the transfer.
@@ -337,7 +338,7 @@ fn transfer_fallback(
 
 /// Check whether a `Term` is the Erlang empty-list `[]`.
 fn is_nil(t: &Term) -> bool {
-    matches!(&t.0, Repr::Nil)
+    matches!(t.view(), ReprView::Nil)
 }
 
 /// Map a `rustix::io::Errno` to a `PosixError`.

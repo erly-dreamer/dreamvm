@@ -40,7 +40,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_ets::{AccessMode, EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_app_resource::App;
 use erly_config::SysConfig;
 use erly_symbols::Pid as ErlPid;
@@ -376,7 +376,7 @@ fn put_env(
 ) {
     let tid_term = ensure_ac_tab(ets, atoms, controller_pid);
     let env_tuple = Term::tuple(vec![
-        Term(Repr::Atom(atoms.intern("env").expect("atom cap"))),
+        Term::atom_indexed(atoms.intern("env").expect("atom cap")),
         atom_term(atoms, app),
         key,
     ]);
@@ -411,15 +411,15 @@ fn ensure_ac_tab(ets: &mut EtsRegistry, atoms: &AtomTable, controller_pid: &ErlP
 
 /// Intern an atom name into a DREAM atom term.
 fn atom_term(atoms: &AtomTable, name: &str) -> Term {
-    Term(Repr::Atom(
-        atoms.intern(name).expect("atom table cap exceeded seeding"),
-    ))
+    Term::atom_indexed(atoms.intern(name).expect("atom table cap exceeded seeding"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use dreamvm_term::ReprView;
     use erly_config::parse_sys_config;
+
+    use super::*;
     use erly_symbols::{Atom, Pid as ErlPid};
 
     fn controller_pid() -> ErlPid {
@@ -441,19 +441,19 @@ mod tests {
         // Use the atom name as tid (named-table resolution in EtsRegistry).
         let tid = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
         let env_key = Term::tuple(vec![
-            Term(Repr::Atom(atoms.intern("env").unwrap())),
-            Term(Repr::Atom(atoms.intern(app).unwrap())),
-            Term(Repr::Atom(atoms.intern(key).unwrap())),
+            Term::atom_indexed(atoms.intern("env").unwrap()),
+            Term::atom_indexed(atoms.intern(app).unwrap()),
+            Term::atom_indexed(atoms.intern(key).unwrap()),
         ]);
         let objects = ets.lookup(&tid, controller_pid, env_key).ok()?;
         let mut cur = &objects;
-        while let Repr::Cons(pair) = &cur.0 {
-            if let Repr::Tuple(elems) = &pair.0.0
+        while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+            if let ReprView::Tuple(elems) = pair_h.view()
                 && elems.len() >= 2
             {
                 return Some(elems[1].clone());
             }
-            cur = &pair.1;
+            cur = pair_t;
         }
         None
     }

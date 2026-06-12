@@ -36,7 +36,7 @@
 //! ADR 0008, regeneration happens only via `cargo xtask gen-gc-oracle` when
 //! the OTP version is bumped.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
 
 // ---------------------------------------------------------------------------
@@ -164,10 +164,10 @@ fn gc_truncate_y_stack_latent_slots_does_not_corrupt_try_catch() {
     // Assert {ok, 5}.  If y_stack truncation corrupts the Y-register frame,
     // the result will be wrong or the process will fault before reaching here.
     let value = result.expect_ok();
-    match &value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            match &elems[0].0 {
-                Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "ok",
                     "y_stack truncation: first element must be 'ok'"

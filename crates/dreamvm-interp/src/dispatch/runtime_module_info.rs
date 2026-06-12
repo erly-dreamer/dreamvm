@@ -6,7 +6,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_ir::DreamModule;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// Compute the answer for `erlang:get_module_info/{1,2}` against a loaded
 /// module.
@@ -89,7 +89,7 @@ pub(crate) fn module_info_answer(
             "compile" => Some(module.metadata.compile.clone().unwrap_or_else(Term::nil)),
             "md5" => Some(Term::binary(module.metadata.md5.to_vec())),
             "native" => Some(atom("false")),
-            "nifs" | "deprecated" => Some(Term(Repr::Nil)),
+            "nifs" | "deprecated" => Some(Term::nil()),
             _ => None,
         }
     };
@@ -113,8 +113,8 @@ pub(crate) fn module_info_answer(
         Ok(list)
     } else {
         // /2 -- single-key answer.
-        let key = match key_arg.map(|t| &t.0) {
-            Some(Repr::Atom(a)) => a.atom().as_str().to_string(),
+        let key = match key_arg.map(|t| t.view()) {
+            Some(ReprView::Atom(a)) => a.atom().as_str().to_string(),
             _ => return Err(Exception::badarg_no_interner()),
         };
         match answer_for(&key) {
@@ -132,24 +132,24 @@ pub(crate) fn module_info_answer(
 pub(crate) fn extract_prepared_code_bytes(
     handle: &Term,
 ) -> Result<(Vec<u8>, erly_symbols::Atom), ()> {
-    let Repr::Tuple(elems) = &handle.0 else {
+    let ReprView::Tuple(elems) = handle.view() else {
         return Err(());
     };
     if elems.len() != 3 {
         return Err(());
     }
-    let Repr::Atom(sentinel) = &elems[0].0 else {
+    let ReprView::Atom(sentinel) = elems[0].view() else {
         return Err(());
     };
     if sentinel.atom().as_str() != "$dream_prepared_code" {
         return Err(());
     }
-    let Repr::Atom(mod_atom_idx) = &elems[1].0 else {
+    let ReprView::Atom(mod_atom_idx) = elems[1].view() else {
         return Err(());
     };
     let mod_atom = mod_atom_idx.atom().clone();
-    match &elems[2].0 {
-        Repr::Binary(b) => Ok(((**b).clone(), mod_atom)),
+    match elems[2].view() {
+        ReprView::Binary(b) => Ok((b.to_vec(), mod_atom)),
         _ => Err(()),
     }
 }

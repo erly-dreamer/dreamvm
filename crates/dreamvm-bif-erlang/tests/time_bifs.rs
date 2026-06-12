@@ -28,7 +28,7 @@ use std::collections::HashSet;
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 fn int(n: i64) -> Term {
@@ -40,7 +40,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(elems: Vec<Term>) -> Term {
@@ -69,8 +69,8 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
 }
 
 fn as_int(t: &Term) -> i64 {
-    match &t.0 {
-        Repr::Int(n) => *n,
+    match t.view() {
+        ReprView::Int(n) => n,
         other => panic!("expected integer, got {other:?}"),
     }
 }
@@ -381,8 +381,8 @@ fn make_ref_values_are_unique() {
     let mut seen = HashSet::new();
     for _ in 0..100_000 {
         let r = call(&t, "make_ref", &[]).expect("make_ref/0 must not error");
-        match &r.0 {
-            Repr::Ref(rf) => {
+        match r.view() {
+            ReprView::Ref(rf) => {
                 // The full ref identity (all id words) must be distinct. Render
                 // it to a stable string for set membership.
                 let key = format!("{rf:?}");

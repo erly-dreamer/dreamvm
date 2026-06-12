@@ -7,10 +7,10 @@
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn atom(name: &str) -> Term {
@@ -18,7 +18,7 @@ fn atom(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -136,7 +136,7 @@ fn seq_3_normal_small_range_unaffected() {
 }
 
 fn float(f: f64) -> Term {
-    Term(Repr::Float(f))
+    Term::float(f)
 }
 
 // ---------------------------------------------------------------------------

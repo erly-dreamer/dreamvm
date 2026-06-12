@@ -53,7 +53,7 @@ use std::sync::RwLock;
 
 use num_bigint::BigInt as NumBigInt;
 
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, ReprViewMut, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::error::EtsError;
@@ -104,26 +104,26 @@ pub(crate) struct CounterOp {
 ///
 /// Callers must ensure both `a` and `b` are integer terms.
 fn counter_add(a: &Term, b: &Term) -> Term {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            if let Some(result) = x.checked_add(*y) {
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            if let Some(result) = x.checked_add(y) {
                 Term::from(result)
             } else {
                 // Overflow: promote to BigInt.
-                let big = NumBigInt::from(*x) + NumBigInt::from(*y);
+                let big = NumBigInt::from(x) + NumBigInt::from(y);
                 Term::bigint(big)
             }
         }
-        (Repr::Int(x), Repr::BigInt(y)) => {
-            let big = NumBigInt::from(*x) + y.as_ref();
+        (ReprView::Int(x), ReprView::BigInt(y)) => {
+            let big = NumBigInt::from(x) + y;
             Term::bigint(big)
         }
-        (Repr::BigInt(x), Repr::Int(y)) => {
-            let big = x.as_ref() + NumBigInt::from(*y);
+        (ReprView::BigInt(x), ReprView::Int(y)) => {
+            let big = x + NumBigInt::from(y);
             Term::bigint(big)
         }
-        (Repr::BigInt(x), Repr::BigInt(y)) => {
-            let big = x.as_ref() + y.as_ref();
+        (ReprView::BigInt(x), ReprView::BigInt(y)) => {
+            let big = x + y;
             Term::bigint(big)
         }
         // Callers are responsible for passing only integer terms.
@@ -137,9 +137,9 @@ fn counter_add(a: &Term, b: &Term) -> Term {
 /// `CMP(incr, make_small(0)) < 0` test in `do_update_counter` (erl_db.c
 /// line 1645).
 fn counter_term_is_negative(t: &Term) -> bool {
-    match &t.0 {
-        Repr::Int(n) => *n < 0,
-        Repr::BigInt(n) => **n < NumBigInt::ZERO,
+    match t.view() {
+        ReprView::Int(n) => n < 0,
+        ReprView::BigInt(n) => *n < NumBigInt::ZERO,
         _ => false,
     }
 }
@@ -543,7 +543,7 @@ impl Table {
     /// OTP source: `erl_db_util.c::db_getkey` which dereferences
     /// `tuple->val[keypos - 1]` (1-based).
     pub(crate) fn extract_key<'a>(&self, obj: &'a Term) -> Result<&'a Term, EtsError> {
-        let Repr::Tuple(elems) = &obj.0 else {
+        let ReprView::Tuple(elems) = obj.view() else {
             return Err(EtsError::NotATuple);
         };
         let pos = self.options.keypos; // 1-based
@@ -748,7 +748,7 @@ impl Table {
             // any object's arity is < pos, raise (OTP: `error:badarg`).
             let mut elems: Vec<Term> = Vec::with_capacity(objects.len());
             for obj in &objects {
-                let Repr::Tuple(t) = &obj.0 else {
+                let ReprView::Tuple(t) = obj.view() else {
                     return Err(EtsError::ElementNotFound);
                 };
                 let el = t.get(idx).ok_or(EtsError::ElementNotFound)?;
@@ -762,7 +762,7 @@ impl Table {
         }
         // set / ordered_set: at most one object; return its pos-th element bare.
         let obj = objects.into_iter().next().unwrap(); // non-empty checked above
-        let Repr::Tuple(elems) = &obj.0 else {
+        let ReprView::Tuple(elems) = obj.view() else {
             return Err(EtsError::ElementNotFound);
         };
         elems.get(idx).cloned().ok_or(EtsError::ElementNotFound)
@@ -1035,7 +1035,7 @@ impl Table {
                     // Defensive: the new object must carry the key at keypos.
                     // The upstream static check guarantees this for well-formed
                     // specs; reject otherwise rather than corrupt the index.
-                    let key_ok = matches!(&new_obj.0, Repr::Tuple(e) if e.len() >= keypos);
+                    let key_ok = matches!(new_obj.view(), ReprView::Tuple(e) if e.len() >= keypos);
                     if !key_ok {
                         return Err(EtsError::BadArg);
                     }
@@ -1124,8 +1124,8 @@ impl Table {
         };
 
         // Validate that all positions are within the tuple arity.
-        let arity = match &obj.0 {
-            Repr::Tuple(elems) => elems.len(),
+        let arity = match obj.view() {
+            ReprView::Tuple(elems) => elems.len(),
             _ => return Err(EtsError::BadArg),
         };
         for (pos, _) in updates {
@@ -1136,7 +1136,7 @@ impl Table {
         }
 
         // Apply updates: mutate the tuple in place.
-        let Repr::Tuple(elems) = &mut obj.0 else {
+        let ReprViewMut::Tuple(elems) = obj.view_mut() else {
             return Err(EtsError::BadArg);
         };
         for (pos, val) in updates {
@@ -1202,8 +1202,8 @@ impl Table {
             return Ok(None);
         };
 
-        let arity = match &obj.0 {
-            Repr::Tuple(elems) => elems.len(),
+        let arity = match obj.view() {
+            ReprView::Tuple(elems) => elems.len(),
             _ => return Err(EtsError::BadArg),
         };
 
@@ -1214,10 +1214,13 @@ impl Table {
             if op.pos > arity {
                 return Err(EtsError::BadArg);
             }
-            let Repr::Tuple(elems) = &obj.0 else {
+            let ReprView::Tuple(elems) = obj.view() else {
                 return Err(EtsError::BadArg);
             };
-            if !matches!(elems[op.pos - 1].0, Repr::Int(_) | Repr::BigInt(_)) {
+            if !matches!(
+                elems[op.pos - 1].view(),
+                ReprView::Int(_) | ReprView::BigInt(_)
+            ) {
                 // OTP: counter field must be an integer (small or big).
                 return Err(EtsError::BadArg);
             }
@@ -1225,7 +1228,7 @@ impl Table {
 
         // Apply ops.
         let mut results = Vec::with_capacity(ops.len());
-        let Repr::Tuple(elems) = &mut obj.0 else {
+        let ReprViewMut::Tuple(elems) = obj.view_mut() else {
             return Err(EtsError::BadArg);
         };
         for op in ops {
@@ -1408,10 +1411,10 @@ impl Table {
         let name_term = self.name.clone().unwrap_or_else(|| atom_term("undefined"));
         vec![
             ("name", name_term),
-            ("size", Term(Repr::Int(nitems as i64))),
+            ("size", Term::int(nitems as i64)),
             ("type", atom_term(type_atom)),
             ("protection", atom_term(prot_atom)),
-            ("keypos", Term(Repr::Int(self.options.keypos as i64))),
+            ("keypos", Term::int(self.options.keypos as i64)),
             (
                 "named_table",
                 atom_term(if self.options.named_table {
@@ -1492,7 +1495,7 @@ pub(crate) fn pid_term(p: ErlPid) -> Term {
 /// object for deletion.  OTP compares the body result against `am_true`
 /// (`erl_db_hash.c::select_delete_on_match_res`).
 fn is_true_atom(t: &Term) -> bool {
-    matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "true")
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
 
 #[cfg(test)]
@@ -1513,11 +1516,11 @@ mod tests {
     }
 
     fn tuple_obj(key: i64, val: i64) -> Term {
-        Term::tuple(vec![Term(Repr::Int(key)), Term(Repr::Int(val))])
+        Term::tuple(vec![Term::int(key), Term::int(val)])
     }
 
     fn key(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     // -----------------------------------------------------------------------
@@ -1630,11 +1633,11 @@ mod tests {
     }
 
     fn float_obj(key: f64, val: i64) -> Term {
-        Term::tuple(vec![Term(Repr::Float(key)), Term(Repr::Int(val))])
+        Term::tuple(vec![Term::float(key), Term::int(val)])
     }
 
     fn float_key(n: f64) -> Term {
-        Term(Repr::Float(n))
+        Term::float(n)
     }
 
     // ordered_set key identity uses ETS term comparison (`==`), so a float and
@@ -1691,7 +1694,7 @@ mod tests {
         let t = make_table(TableType::Set);
         t.insert_one(tuple_obj(42, 99)).unwrap();
         let elem = t.lookup_element(&key(42), 2).unwrap();
-        assert_eq!(elem, Term(Repr::Int(99)));
+        assert_eq!(elem, Term::int(99));
     }
 
     #[test]
@@ -1715,11 +1718,11 @@ mod tests {
         let mut seen: Vec<i64> = Vec::new();
         let mut cur = t;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    let (head, tail) = pair.as_ref();
-                    if let Repr::Int(n) = head.0 {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    let (head, tail) = (pair_h, pair_t);
+                    if let ReprView::Int(n) = head.view() {
                         seen.push(n);
                     } else {
                         panic!("expected Int in list");
@@ -1825,16 +1828,16 @@ mod tests {
     #[test]
     fn info_item_size_reflects_insertions() {
         let t = make_table(TableType::Set);
-        assert_eq!(t.info_item("size"), Some(Term(Repr::Int(0))));
+        assert_eq!(t.info_item("size"), Some(Term::int(0)));
         t.insert_one(tuple_obj(1, 10)).unwrap();
-        assert_eq!(t.info_item("size"), Some(Term(Repr::Int(1))));
+        assert_eq!(t.info_item("size"), Some(Term::int(1)));
     }
 
     #[test]
     fn info_item_type_reflects_table_type() {
         let t = make_table(TableType::Bag);
         let v = t.info_item("type").unwrap();
-        assert!(matches!(v.0, Repr::Atom(_)));
+        assert!(matches!(v.view(), ReprView::Atom(_)));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 use mock_interner::{false_term, true_term};
 
@@ -261,8 +261,3 @@ fn gte_smaller_returns_false() {
 fn gte_cost_is_1() {
     assert_eq!(find_bif(">=", 2).cost, 1);
 }
-
-// ---------------------------------------------------------------------------
-// Unused import suppression
-// ---------------------------------------------------------------------------
-fn _use_repr(_r: Repr) {}

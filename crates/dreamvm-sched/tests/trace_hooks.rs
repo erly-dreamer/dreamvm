@@ -31,7 +31,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{SpawnOpts, trace_flags};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -193,7 +193,7 @@ fn send_trace_event_emitted() {
         module,
         EntryPoint {
             function: send_fn,
-            args: vec![tracer_term.clone(), Term(Repr::Int(42))],
+            args: vec![tracer_term.clone(), Term::int(42)],
         },
         SpawnOpts::default(),
     );
@@ -217,14 +217,14 @@ fn send_trace_event_emitted() {
     let msg = result.expect("tracer must receive a message");
     // The tracer receives the trace event (first thing in its mailbox).
     // Shape: {trace, From, send, Msg, To}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
             "first element must be 'trace'"
         );
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "send"),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"),
             "third element must be 'send', got {:?}",
             elems[2]
         );
@@ -292,15 +292,15 @@ fn recv_trace_event_emitted() {
     let msg = result.expect("tracer must receive the recv trace event");
 
     // Shape: {trace, Pid, 'receive', Msg}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "receive"),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"),
             "third element must be 'receive'"
         );
         // The message payload must be 99.
         assert!(
-            matches!(&elems[3].0, Repr::Int(99)),
+            matches!(elems[3].view(), ReprView::Int(99)),
             "fourth element must be 99"
         );
     } else {
@@ -349,24 +349,24 @@ fn spawn_trace_event_emitted() {
     let msg = result.expect("tracer must receive spawn event");
 
     // Shape: {trace, Parent, spawn, Child, {M, F, Args}}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
             "first element must be 'trace'"
         );
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "spawn"),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn"),
             "third element must be 'spawn'"
         );
         // elems[3] is the child pid.
         assert!(
-            matches!(&elems[3].0, Repr::Pid(_)),
+            matches!(elems[3].view(), ReprView::Pid(_)),
             "fourth element must be a pid (child)"
         );
         // elems[4] is {M, F, Args}
         assert!(
-            matches!(&elems[4].0, Repr::Tuple(t) if t.len() == 3),
+            matches!(elems[4].view(), ReprView::Tuple(t) if t.len() == 3),
             "fifth element must be a 3-tuple {{M, F, Args}}"
         );
     } else {
@@ -415,14 +415,14 @@ fn exit_trace_event_emitted() {
     let msg = result.expect("tracer must receive exit event");
 
     // Shape: {trace, Pid, exit, Reason}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "exit"),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "exit"),
             "third element must be 'exit'"
         );
         assert!(
-            matches!(&elems[3].0, Repr::Atom(a) if a.atom().as_str() == "normal"),
+            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "normal"),
             "fourth element must be 'normal'"
         );
     } else {
@@ -476,14 +476,14 @@ fn gc_trace_event_emitted() {
     let msg = result.expect("tracer must receive gc trace event");
 
     // Shape: {trace, Pid, gc_minor_start | gc_minor_end, Info}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
             "first element must be 'trace'"
         );
-        let tag = match &elems[2].0 {
-            Repr::Atom(a) => a.atom().as_str().to_string(),
+        let tag = match elems[2].view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
             _ => panic!("third element must be an atom tag"),
         };
         assert!(
@@ -492,7 +492,7 @@ fn gc_trace_event_emitted() {
         );
         // Info is a proplist [{heap_size, N}].
         assert!(
-            matches!(&elems[3].0, Repr::Cons(_) | Repr::Nil),
+            matches!(elems[3].view(), ReprView::Cons(_, _) | ReprView::Nil),
             "fourth element must be a list (proplist)"
         );
     } else {
@@ -566,8 +566,8 @@ fn gc_trace_start_emitted_before_end() {
 
     // Extract the tag atom from a `{trace, Pid, Tag, Info}` tuple.
     fn tag(msg: &Term) -> String {
-        if let Repr::Tuple(elems) = &msg.0
-            && let Repr::Atom(a) = &elems[2].0
+        if let ReprView::Tuple(elems) = msg.view()
+            && let ReprView::Atom(a) = elems[2].view()
         {
             return a.atom().as_str().to_string();
         }
@@ -612,7 +612,7 @@ fn return_to_trace_event_emitted() {
         module,
         EntryPoint {
             function: add_fn,
-            args: vec![Term(Repr::Int(3)), Term(Repr::Int(4))],
+            args: vec![Term::int(3), Term::int(4)],
         },
         SpawnOpts::default(),
     );
@@ -633,16 +633,16 @@ fn return_to_trace_event_emitted() {
     let msg = result.expect("tracer must receive return_to trace event");
 
     // Shape: {trace, Pid, return_to, {M, F, Arity}}
-    if let Repr::Tuple(elems) = &msg.0 {
+    if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "return_to"),
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "return_to"),
             "third element must be 'return_to', got {:?}",
             elems[2]
         );
         // elems[3] is {M, F, Arity}
         assert!(
-            matches!(&elems[3].0, Repr::Tuple(t) if t.len() == 3),
+            matches!(elems[3].view(), ReprView::Tuple(t) if t.len() == 3),
             "fourth element must be a 3-tuple {{M, F, Arity}}"
         );
     } else {

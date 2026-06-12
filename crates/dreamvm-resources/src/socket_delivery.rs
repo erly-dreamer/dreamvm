@@ -606,15 +606,14 @@ where
 ///
 /// IPv4: `{A, B, C, D}`. IPv6: `{S0, .., S7}`.
 fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
-    use dreamvm_term::Repr;
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
             Term::tuple(vec![
-                Term(Repr::Int(o[0] as i64)),
-                Term(Repr::Int(o[1] as i64)),
-                Term(Repr::Int(o[2] as i64)),
-                Term(Repr::Int(o[3] as i64)),
+                Term::int(o[0] as i64),
+                Term::int(o[1] as i64),
+                Term::int(o[2] as i64),
+                Term::int(o[3] as i64),
             ])
         }
         std::net::IpAddr::V6(v6) => {

@@ -112,7 +112,7 @@ pub fn write_prim_file_fd(
     fd_term: &dreamvm_term::Term,
     bytes: &[u8],
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-    let data_term = dreamvm_term::Term(dreamvm_term::Repr::Binary(Box::new(bytes.to_vec())));
+    let data_term = dreamvm_term::Term::binary(bytes.to_vec());
     handles::write(fd_term, &data_term)
 }
 
@@ -131,15 +131,15 @@ pub fn write_prim_file_fd(
 pub fn open_prim_file_fd_for_write(
     path: &std::path::Path,
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
     // Build modes list: [write]
     let write_atom = Term::atom(erly_symbols::Atom::from_utf8(b"write").expect("static atom"));
-    let modes = Term::cons(write_atom, Term(Repr::Nil));
+    let modes = Term::cons(write_atom, Term::nil());
     let result = handles::open(path, &modes)?;
     // handles::open returns {ok, Fd} or {error, Posix}; unwrap the ok tuple.
-    match result.0 {
-        Repr::Tuple(ref elems) if elems.len() == 2 => {
-            if let Repr::Atom(tag) = &elems[0].0
+    match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            if let ReprView::Atom(tag) = elems[0].view()
                 && tag.atom().as_str() == "ok"
             {
                 Ok(elems[1].clone())

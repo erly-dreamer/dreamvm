@@ -85,7 +85,7 @@
 //! `FUN_SUBTAG` arms (line ~1222 in OTP 29's `erl_term_hashing.c`).
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use num_traits::Signed;
 
 // ---------------------------------------------------------------------------
@@ -428,7 +428,7 @@ fn hash_float(h: &mut Hasher, f: f64) {
 /// a small integer in `0 ..= 255`.
 #[inline]
 fn is_byte(t: &Term) -> bool {
-    matches!(&t.0, Repr::Int(v) if (0..=255).contains(v))
+    matches!(t.view(), ReprView::Int(v) if (0..=255).contains(&v))
 }
 
 /// Compute the full 32-bit `make_hash2` of `term`. BEAM-exact.
@@ -478,8 +478,8 @@ fn make_hash2(term: &Term) -> u32 {
 /// Hash a single term node, pushing any children onto `stack` for the
 /// `hash2_common` loop to process. Does not itself recurse.
 fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, term: Term) {
-    match term.into_repr() {
-        Repr::Int(v) => {
+    match term.into_repr_owned() {
+        ReprOwned::Int(v) => {
             if is_otp_small(v) {
                 hash_small_int(h, v);
             } else {
@@ -487,10 +487,10 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 hash_bignum(h, &num_bigint::BigInt::from(v));
             }
         }
-        Repr::BigInt(ref b) => {
+        ReprOwned::BigInt(ref b) => {
             // A BigInt whose value happens to fit OTP's small range hashes
             // as a small; classify by value, not by Repr variant.
-            if let Ok(v) = i64::try_from(b.as_ref())
+            if let Ok(v) = i64::try_from(b)
                 && is_otp_small(v)
             {
                 hash_small_int(h, v);
@@ -498,8 +498,8 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             }
             hash_bignum(h, b);
         }
-        Repr::Float(f) => hash_float(h, f),
-        Repr::Atom(a) => {
+        ReprOwned::Float(f) => hash_float(h, f),
+        ReprOwned::Atom(a) => {
             let ah = atom_hash(a.atom().as_bytes());
             if h.hash == 0 {
                 h.hash = ah;
@@ -507,29 +507,29 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 h.uint32_hash(ah, HCONST_3);
             }
         }
-        Repr::Nil => {
+        ReprOwned::Nil => {
             if h.hash == 0 {
                 h.hash = NIL_SEED;
             } else {
                 h.uint32_hash(NIL_DEF, HCONST_2);
             }
         }
-        Repr::Pid(p) => {
+        ReprOwned::Pid(p) => {
             // Only the pid number (id) is hashed; serial is not.
             h.uint32_hash(p.inner().id(), HCONST_5);
         }
-        Repr::Port(p) => {
+        ReprOwned::Port(p) => {
             let number = p.inner().id();
             let low = (number & 0xffff_ffff) as u32;
             let high = (number >> 32) as u32;
             h.uint32_hash_2(low, high, HCONST_6);
         }
-        Repr::Ref(r) => {
+        ReprOwned::Ref(r) => {
             // Only the first id word is hashed.
             let first = r.inner().ids().first().copied().unwrap_or(0);
             h.uint32_hash(first, HCONST_7);
         }
-        Repr::Tuple(elems) => {
+        ReprOwned::Tuple(elems) => {
             let arity = elems.len() as u32;
             h.uint32_hash(arity, HCONST_9);
             // Push elements so they are popped in index order (elem[0] first).
@@ -537,10 +537,10 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 stack.push(Work::Term(e));
             }
         }
-        Repr::Cons(cell) => {
-            hash_list(h, stack, Term(Repr::Cons(cell)));
+        ReprOwned::Cons(cell_h, cell_t) => {
+            hash_list(h, stack, Term::cons(cell_h, cell_t));
         }
-        Repr::Map(sm) => {
+        ReprOwned::Map(sm) => {
             let size = sm.len() as u32;
             h.uint32_hash(size, HCONST_16);
             if size == 0 {
@@ -561,7 +561,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 stack.push(Work::Term(k));
             }
         }
-        Repr::HamtMap(hamt) => {
+        ReprOwned::HamtMap(hamt) => {
             let size = hamt.len() as u32;
             h.uint32_hash(size, HCONST_16);
             if size == 0 {
@@ -582,7 +582,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 stack.push(Work::Term(k.clone()));
             }
         }
-        Repr::Binary(bytes) => {
+        ReprOwned::Binary(bytes) => {
             let con = HCONST_13.wrapping_add(h.hash);
             if bytes.is_empty() {
                 h.hash = con;
@@ -593,7 +593,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 let _ = HCONST_15;
             }
         }
-        Repr::BitBinary(bb) => {
+        ReprOwned::BitBinary(bb) => {
             // OTP `make_hash2` bitstring path (`erl_term_hashing.c` ~line 1270):
             // hash the full bytes with `block_hash`, then -- if there is a
             // sub-byte tail -- fold `(tail_bits, last_byte >> (8 - tail_bits))`
@@ -622,7 +622,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 }
             }
         }
-        Repr::Fun(closure) => {
+        ReprOwned::Fun(closure) => {
             use dreamvm_term::FunKind;
             match closure.kind {
                 FunKind::Local => {
@@ -652,7 +652,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 }
             }
         }
-        Repr::Resource(r) => {
+        ReprOwned::Resource(r) => {
             // Resources are a DREAM additive extension (OTP has no equivalent
             // value-hashable resource type in `make_hash2`). The previous
             // stub hashed a stable zero word, which meant every resource
@@ -670,7 +670,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             h.uint32_hash((ptr & 0xFFFF_FFFF) as u32, HCONST);
             h.uint32_hash((ptr >> 32) as u32, HCONST_14);
         }
-        Repr::NonValue | Repr::MatchContext(_) => {
+        ReprOwned::NonValue | ReprOwned::MatchContext(_) => {
             // NON_VALUE and a binary match context are internal sentinels,
             // never user terms; if one reaches here it is a dispatch bug. Hash
             // deterministically rather than panic inside a BIF body.
@@ -692,22 +692,23 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
 
     loop {
         // `current` is a cons cell here.
-        let cell = match current.into_repr() {
-            Repr::Cons(cell) => cell,
+        let (head, tail) = match current.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
             other => {
                 // Not a list anymore: this is the (improper or nil) tail.
                 // Flush any partial byte run, then hand the tail to the common loop.
                 if c > 0 {
                     h.uint32_hash(sh, HCONST_4);
                 }
-                stack.push(Work::Term(Term(other)));
+                stack.push(Work::Term(Term::from_repr_owned(other)));
                 return;
             }
         };
-        let (head, tail) = *cell;
 
         if is_byte(&head) {
-            let Repr::Int(b) = head.0 else { unreachable!() };
+            let ReprView::Int(b) = head.view() else {
+                unreachable!()
+            };
             sh = (sh << 8).wrapping_add(b as u32);
             if c == 3 {
                 h.uint32_hash(sh, HCONST_4);
@@ -717,7 +718,7 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
                 c += 1;
             }
             // Advance to the tail; if it is not a cons, break out and hash it.
-            if matches!(tail.0, Repr::Cons(_)) {
+            if matches!(tail.view(), ReprView::Cons(_, _)) {
                 current = tail;
                 continue;
             }
@@ -768,9 +769,9 @@ pub fn bif_phash2_1(term: Term) -> Result<Term, Exception> {
 pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
     // Decode Range. Accept a non-negative integer in 1 ..= 2^32.
     // 2^32 is the documented special case meaning "no modulus" (full hash).
-    let range_u: u64 = match &range.0 {
-        Repr::Int(v) if *v >= 1 => *v as u64,
-        Repr::BigInt(b) => match u64::try_from(b.as_ref()) {
+    let range_u: u64 = match range.view() {
+        ReprView::Int(v) if v >= 1 => v as u64,
+        ReprView::BigInt(b) => match u64::try_from(b) {
             Ok(u) if u >= 1 => u,
             _ => return Err(Exception::badarg_no_interner()),
         },

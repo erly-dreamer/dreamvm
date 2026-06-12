@@ -34,7 +34,7 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Map representation helpers
@@ -62,9 +62,9 @@ pub enum MapRepr<'a> {
 /// avoiding the O(n log n) full-sort that `as_map` pays for `Repr::HamtMap`.
 #[inline]
 pub fn map_repr(t: &Term) -> Option<MapRepr<'_>> {
-    match &t.0 {
-        Repr::Map(sm) => Some(MapRepr::Small(sm.as_slice())),
-        Repr::HamtMap(hamt) => Some(MapRepr::Large(hamt)),
+    match t.view() {
+        ReprView::Map(sm) => Some(MapRepr::Small(sm.as_slice())),
+        ReprView::HamtMap(hamt) => Some(MapRepr::Large(hamt)),
         _ => None,
     }
 }
@@ -116,9 +116,9 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
 /// Callers that need an owned `Vec` for mutation call `.into_owned()`.
 #[inline]
 pub fn as_map(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
-    match &t.0 {
-        Repr::Map(sm) => Some(Cow::Borrowed(sm.as_slice())),
-        Repr::HamtMap(hamt) => {
+    match t.view() {
+        ReprView::Map(sm) => Some(Cow::Borrowed(sm.as_slice())),
+        ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<(Term, Term)> =
                 hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -316,7 +316,7 @@ pub fn badarg() -> Exception {
 /// that is not a fun, or a fun of the wrong arity, fails the guard.
 #[inline]
 pub fn is_function_of_arity(t: &Term, arity: u32) -> bool {
-    matches!(&t.0, Repr::Fun(f) if f.arity == arity)
+    matches!(t.view(), ReprView::Fun(f) if f.arity == arity)
 }
 
 /// Build a proper list (Cons chain) from a Vec of Terms.
@@ -338,11 +338,11 @@ pub fn list_to_vec(t: &Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                out.push(cell.0.clone());
-                cur = &cell.1;
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(cell_h, cell_t) => {
+                out.push(cell_h.clone());
+                cur = cell_t;
             }
             _ => return None,
         }
@@ -411,7 +411,7 @@ mod tests {
         let m = large_hamt(50);
         // Verify the input is actually a HamtMap (not a small SortedMap).
         assert!(
-            matches!(m.0, Repr::HamtMap(_)),
+            matches!(m.view(), ReprView::HamtMap(_)),
             "50-entry map must be HamtMap"
         );
         let repr = map_repr(&m).expect("HamtMap must produce Some(MapRepr::Large)");

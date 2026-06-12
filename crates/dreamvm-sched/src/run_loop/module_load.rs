@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dreamvm_interp::InterpError;
 use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_term::{AtomIndex, Repr};
+use dreamvm_term::{AtomIndex, ReprView};
 
 use super::helpers::SchedAtomLowerer;
 use crate::{EntryPoint, OnLoadOutcome, RunResult, Scheduler};
@@ -301,7 +301,8 @@ impl Scheduler {
                     // on_load runner exited normally. The return value (X[0])
                     // must be the atom `ok` for the load to succeed.
                     // OTP: code_server.erl:1361 -- `Keep = OnLoadRes =:= ok`.
-                    let is_ok = matches!(&value.0, Repr::Atom(a) if a.atom().as_str() == "ok");
+                    let is_ok =
+                        matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
                     if is_ok {
                         return OnLoadOutcome::Ok;
                     } else {

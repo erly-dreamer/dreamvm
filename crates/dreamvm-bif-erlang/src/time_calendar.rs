@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::process::is_builtin_by_idx;
 
@@ -56,20 +56,12 @@ use crate::process::is_builtin_by_idx;
 
 /// Build a `{Year, Month, Day}` tuple.
 fn date_tuple(y: i64, m: i64, d: i64) -> Term {
-    Term::tuple(vec![
-        Term(Repr::Int(y)),
-        Term(Repr::Int(m)),
-        Term(Repr::Int(d)),
-    ])
+    Term::tuple(vec![Term::int(y), Term::int(m), Term::int(d)])
 }
 
 /// Build a `{Hour, Minute, Second}` tuple.
 fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
-    Term::tuple(vec![
-        Term(Repr::Int(h)),
-        Term(Repr::Int(mi)),
-        Term(Repr::Int(s)),
-    ])
+    Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)])
 }
 
 /// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
@@ -86,41 +78,43 @@ pub(crate) fn extract_datetime_pub(dt: &Term) -> Option<(i64, u32, u32, u32, u32
 }
 
 fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let Repr::Tuple(top) = &dt.0 else { return None };
+    let ReprView::Tuple(top) = dt.view() else {
+        return None;
+    };
     if top.len() != 2 {
         return None;
     }
-    let Repr::Tuple(date) = &top[0].0 else {
+    let ReprView::Tuple(date) = top[0].view() else {
         return None;
     };
-    let Repr::Tuple(time) = &top[1].0 else {
+    let ReprView::Tuple(time) = top[1].view() else {
         return None;
     };
     if date.len() != 3 || time.len() != 3 {
         return None;
     }
-    let yi = match &date[0].0 {
-        Repr::Int(n) => *n,
+    let yi = match date[0].view() {
+        ReprView::Int(n) => n,
         _ => return None,
     };
-    let mo = match &date[1].0 {
-        Repr::Int(n) if *n >= 1 && *n <= 12 => *n as u32,
+    let mo = match date[1].view() {
+        ReprView::Int(n) if (1..=12).contains(&n) => n as u32,
         _ => return None,
     };
-    let dy = match &date[2].0 {
-        Repr::Int(n) if *n >= 1 && *n <= 31 => *n as u32,
+    let dy = match date[2].view() {
+        ReprView::Int(n) if (1..=31).contains(&n) => n as u32,
         _ => return None,
     };
-    let h = match &time[0].0 {
-        Repr::Int(n) if *n >= 0 && *n <= 23 => *n as u32,
+    let h = match time[0].view() {
+        ReprView::Int(n) if (0..=23).contains(&n) => n as u32,
         _ => return None,
     };
-    let mi = match &time[1].0 {
-        Repr::Int(n) if *n >= 0 && *n <= 59 => *n as u32,
+    let mi = match time[1].view() {
+        ReprView::Int(n) if (0..=59).contains(&n) => n as u32,
         _ => return None,
     };
-    let s = match &time[2].0 {
-        Repr::Int(n) if *n >= 0 && *n <= 59 => *n as u32,
+    let s = match time[2].view() {
+        ReprView::Int(n) if (0..=59).contains(&n) => n as u32,
         _ => return None,
     };
     Some((yi, mo, dy, h, mi, s))
@@ -229,9 +223,9 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
     }
     let (mega, secs, micros) = us_to_triple(us);
     Ok(Term::tuple(vec![
-        Term(Repr::Int(mega)),
-        Term(Repr::Int(secs)),
-        Term(Repr::Int(micros)),
+        Term::int(mega),
+        Term::int(secs),
+        Term::int(micros),
     ]))
 }
 
@@ -253,9 +247,9 @@ pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
     let us = os_system_time_us();
     let (mega, secs, micros) = us_to_triple(us);
     Ok(Term::tuple(vec![
-        Term(Repr::Int(mega)),
-        Term(Repr::Int(secs)),
-        Term(Repr::Int(micros)),
+        Term::int(mega),
+        Term::int(secs),
+        Term::int(micros),
     ]))
 }
 
@@ -374,8 +368,8 @@ pub fn bif_erlang_localtime_to_universaltime_2(
     local_dt: Term,
     dst: Term,
 ) -> Result<Term, Exception> {
-    let hint = match &dst.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let hint = match dst.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => DstHint::On,
             "false" => DstHint::Off,
             "unknown" => DstHint::Unknown,
@@ -455,7 +449,7 @@ fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception>
 pub fn bif_erlang_universaltime_to_posixtime_1(utc_dt: Term) -> Result<Term, Exception> {
     let (y, mo, d, h, mi, s) =
         extract_datetime(&utc_dt).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term(Repr::Int(calendar_to_posix(y, mo, d, h, mi, s))))
+    Ok(Term::int(calendar_to_posix(y, mo, d, h, mi, s)))
 }
 
 /// Convert POSIX seconds to a `{{Y,M,D},{H,Mi,S}}` UTC tuple.
@@ -493,16 +487,16 @@ pub fn bif_erlang_is_builtin_3(
     function: Term,
     arity: Term,
 ) -> Result<Term, Exception> {
-    let mod_idx = match &module.0 {
-        Repr::Atom(a) => a.clone(),
+    let mod_idx = match module.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let fun_idx = match &function.0 {
-        Repr::Atom(a) => a.clone(),
+    let fun_idx = match function.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let ar: u32 = match &arity.0 {
-        Repr::Int(n) if *n >= 0 => *n as u32,
+    let ar: u32 = match arity.view() {
+        ReprView::Int(n) if n >= 0 => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -512,21 +506,21 @@ pub fn bif_erlang_is_builtin_3(
     } else {
         erly_symbols::Atom::from_utf8(b"false").expect("false")
     };
-    Ok(Term(Repr::Atom(
+    Ok(Term::atom_indexed(
         dreamvm_atom_table::AtomTable::default()
             .intern(atom.as_str())
             .expect("intern"),
-    )))
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
     use erly_symbols::Atom;
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn atom_term(name: &str) -> Term {
@@ -540,8 +534,8 @@ mod tests {
 
     /// Extract the atom name from a Term, panicking if it is not an atom.
     fn atom_name(t: &Term) -> String {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
             _ => panic!("expected Atom, got {:?}", t),
         }
     }
@@ -551,12 +545,15 @@ mod tests {
     #[test]
     fn now_returns_three_tuple() {
         let t = bif_erlang_now_0_inner().expect("now ok");
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "now/0 must return a 3-tuple");
         for e in elems.iter() {
-            assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
+            assert!(
+                matches!(e.view(), ReprView::Int(_)),
+                "each element must be Int"
+            );
         }
     }
 
@@ -566,14 +563,18 @@ mod tests {
         let t2 = bif_erlang_now_0_inner().expect("now ok");
         // Convert both to microseconds.
         fn to_us(t: &Term) -> i64 {
-            let Repr::Tuple(elems) = &t.0 else { panic!() };
-            let Repr::Int(mega) = &elems[0].0 else {
+            let ReprView::Tuple(elems) = t.view() else {
                 panic!()
             };
-            let Repr::Int(secs) = &elems[1].0 else {
+            let ReprView::Int(mega) = elems[0].view() else {
                 panic!()
             };
-            let Repr::Int(us) = &elems[2].0 else { panic!() };
+            let ReprView::Int(secs) = elems[1].view() else {
+                panic!()
+            };
+            let ReprView::Int(us) = elems[2].view() else {
+                panic!()
+            };
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
@@ -584,24 +585,29 @@ mod tests {
     #[test]
     fn timestamp_returns_three_tuple() {
         let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "timestamp/0 must return a 3-tuple");
         for e in elems.iter() {
-            assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
+            assert!(
+                matches!(e.view(), ReprView::Int(_)),
+                "each element must be Int"
+            );
         }
     }
 
     #[test]
     fn timestamp_megasecs_positive() {
         let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
-        let Repr::Tuple(elems) = &t.0 else { panic!() };
-        let Repr::Int(mega) = &elems[0].0 else {
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!()
+        };
+        let ReprView::Int(mega) = elems[0].view() else {
             panic!()
         };
         // We are well past year 2000; MegaSecs >= 1
-        assert!(*mega >= 1, "megasecs should be >= 1 post-2000");
+        assert!(mega >= 1, "megasecs should be >= 1 post-2000");
     }
 
     // -- date/0 --
@@ -609,22 +615,22 @@ mod tests {
     #[test]
     fn date_returns_date_triple() {
         let t = bif_erlang_date_0_inner().expect("date ok");
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "date/0 must return a 3-tuple");
-        let Repr::Int(y) = &elems[0].0 else {
+        let ReprView::Int(y) = elems[0].view() else {
             panic!("year")
         };
-        let Repr::Int(m) = &elems[1].0 else {
+        let ReprView::Int(m) = elems[1].view() else {
             panic!("month")
         };
-        let Repr::Int(d) = &elems[2].0 else {
+        let ReprView::Int(d) = elems[2].view() else {
             panic!("day")
         };
-        assert!(*y >= 2024, "year >= 2024");
-        assert!(*m >= 1 && *m <= 12, "month in 1-12");
-        assert!(*d >= 1 && *d <= 31, "day in 1-31");
+        assert!(y >= 2024, "year >= 2024");
+        assert!((1..=12).contains(&m), "month in 1-12");
+        assert!((1..=31).contains(&d), "day in 1-31");
     }
 
     // -- time/0 --
@@ -632,22 +638,22 @@ mod tests {
     #[test]
     fn time_returns_time_triple() {
         let t = bif_erlang_time_0_inner().expect("time ok");
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "time/0 must return a 3-tuple");
-        let Repr::Int(h) = &elems[0].0 else {
+        let ReprView::Int(h) = elems[0].view() else {
             panic!("hour")
         };
-        let Repr::Int(mi) = &elems[1].0 else {
+        let ReprView::Int(mi) = elems[1].view() else {
             panic!("minute")
         };
-        let Repr::Int(s) = &elems[2].0 else {
+        let ReprView::Int(s) = elems[2].view() else {
             panic!("second")
         };
-        assert!(*h >= 0 && *h <= 23, "hour in 0-23");
-        assert!(*mi >= 0 && *mi <= 59, "minute in 0-59");
-        assert!(*s >= 0 && *s <= 59, "second in 0-59");
+        assert!((0..=23).contains(&h), "hour in 0-23");
+        assert!((0..=59).contains(&mi), "minute in 0-59");
+        assert!((0..=59).contains(&s), "second in 0-59");
     }
 
     // -- localtime/0 --
@@ -655,14 +661,14 @@ mod tests {
     #[test]
     fn localtime_returns_nested_tuple() {
         let t = bif_erlang_localtime_0_inner().expect("localtime ok");
-        let Repr::Tuple(top) = &t.0 else {
+        let ReprView::Tuple(top) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(top.len(), 2, "localtime/0 must be {{Date,Time}}");
-        let Repr::Tuple(date) = &top[0].0 else {
+        let ReprView::Tuple(date) = top[0].view() else {
             panic!("expected date tuple")
         };
-        let Repr::Tuple(time) = &top[1].0 else {
+        let ReprView::Tuple(time) = top[1].view() else {
             panic!("expected time tuple")
         };
         assert_eq!(date.len(), 3, "date must be 3-tuple");
@@ -674,22 +680,22 @@ mod tests {
     #[test]
     fn universaltime_returns_nested_tuple() {
         let t = bif_erlang_universaltime_0_inner().expect("universaltime ok");
-        let Repr::Tuple(top) = &t.0 else {
+        let ReprView::Tuple(top) = t.view() else {
             panic!("expected tuple")
         };
         assert_eq!(top.len(), 2, "universaltime/0 must be {{Date,Time}}");
-        let Repr::Tuple(date) = &top[0].0 else {
+        let ReprView::Tuple(date) = top[0].view() else {
             panic!("expected date tuple")
         };
-        let Repr::Tuple(time) = &top[1].0 else {
+        let ReprView::Tuple(time) = top[1].view() else {
             panic!("expected time tuple")
         };
         assert_eq!(date.len(), 3, "date 3-tuple");
         assert_eq!(time.len(), 3, "time 3-tuple");
-        let Repr::Int(y) = &date[0].0 else {
+        let ReprView::Int(y) = date[0].view() else {
             panic!("year")
         };
-        assert!(*y >= 2024, "universaltime year >= 2024");
+        assert!(y >= 2024, "universaltime year >= 2024");
     }
 
     // -- universaltime_to_posixtime/1 --
@@ -700,7 +706,7 @@ mod tests {
         // Build {{1970,1,1},{0,0,0}}
         let dt = datetime_tuple(1970, 1, 1, 0, 0, 0);
         let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
-        assert_eq!(result, Term(Repr::Int(0)), "epoch -> 0");
+        assert_eq!(result, Term::int(0), "epoch -> 0");
     }
 
     /// Reference: `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`
@@ -708,7 +714,7 @@ mod tests {
     fn universaltime_to_posixtime_known_value() {
         let dt = datetime_tuple(2023, 11, 14, 22, 13, 20);
         let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
-        assert_eq!(result, Term(Repr::Int(1700000000)), "known posix value");
+        assert_eq!(result, Term::int(1700000000), "known posix value");
     }
 
     #[test]
@@ -726,11 +732,11 @@ mod tests {
         // but we only check the shape, not the exact value, since TZ varies).
         let dt = datetime_tuple(2024, 1, 1, 12, 0, 0);
         let result = bif_erlang_localtime_to_universaltime_1_inner(dt).expect("ok");
-        let Repr::Tuple(top) = &result.0 else {
+        let ReprView::Tuple(top) = result.view() else {
             panic!("expected tuple")
         };
         assert_eq!(top.len(), 2, "{{Date,Time}}");
-        let Repr::Tuple(date) = &top[0].0 else {
+        let ReprView::Tuple(date) = top[0].view() else {
             panic!()
         };
         assert_eq!(date.len(), 3);
@@ -749,7 +755,7 @@ mod tests {
         let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
         let dst = atom_term("unknown");
         let result = bif_erlang_localtime_to_universaltime_2_inner(dt, dst).expect("ok");
-        let Repr::Tuple(top) = &result.0 else {
+        let ReprView::Tuple(top) = result.view() else {
             panic!()
         };
         assert_eq!(top.len(), 2);

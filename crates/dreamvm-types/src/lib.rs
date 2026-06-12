@@ -48,7 +48,7 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_term::{Repr, Term, UNTABLED_GEN};
+use dreamvm_term::{ReprView, Term, UNTABLED_GEN};
 
 // ---------------------------------------------------------------------------
 // Type
@@ -183,46 +183,46 @@ impl Type {
 /// assert_eq!(classify(&t), Type::Integer { min: 42, max: 42 });
 /// ```
 pub fn classify(term: &Term) -> Type {
-    match &term.0 {
-        Repr::Int(n) => Type::Integer { min: *n, max: *n },
-        Repr::BigInt(_) => Type::BigInt,
-        Repr::Float(_) => Type::Float,
+    match term.view() {
+        ReprView::Int(n) => Type::Integer { min: n, max: n },
+        ReprView::BigInt(_) => Type::BigInt,
+        ReprView::Float(_) => Type::Float,
         // Atoms constructed via `Term::atom()` bypass the table and carry
         // `generation == UNTABLED_GEN` (0xFFFF). Their `index()` is 0, which
         // would collide with slot-0 in the table. Guard against it: return
         // `Type::Atom { specific: None }` (any atom) for untabled atoms.
-        Repr::Atom(a) => Type::Atom {
+        ReprView::Atom(a) => Type::Atom {
             specific: if a.generation() == UNTABLED_GEN {
                 None
             } else {
                 Some(a.index())
             },
         },
-        Repr::Ref(_) => Type::Reference,
-        Repr::Fun(c) => Type::Fun {
+        ReprView::Ref(_) => Type::Reference,
+        ReprView::Fun(c) => Type::Fun {
             arity: Some(c.arity),
         },
-        Repr::Port(_) => Type::Port,
-        Repr::Resource(_) => Type::Resource,
-        Repr::Pid(_) => Type::Pid,
-        Repr::Tuple(elems) => Type::Tuple {
+        ReprView::Port(_) => Type::Port,
+        ReprView::Resource(_) => Type::Resource,
+        ReprView::Pid(_) => Type::Pid,
+        ReprView::Tuple(elems) => Type::Tuple {
             arity: Some(elems.len() as u32),
         },
-        Repr::Map(_) | Repr::HamtMap(_) => Type::Map,
-        Repr::Nil => Type::List,
-        Repr::Cons(_) => Type::List,
-        Repr::Binary(_) => Type::Binary,
+        ReprView::Map(_) | ReprView::HamtMap(_) => Type::Map,
+        ReprView::Nil => Type::List,
+        ReprView::Cons(_, _) => Type::List,
+        ReprView::Binary(_) => Type::Binary,
         // A sub-byte bitstring classifies as Binary in this lattice (there is
         // no separate Bitstring type; the JIT type inference treats both as
         // the binary shape). The canonical-repr invariant means no sub-byte
         // BitBinary can exist as of bit-binary chunk 1, so this arm is
         // currently unreachable; it lands now so the lattice is total.
-        Repr::BitBinary(_) => Type::Binary,
+        ReprView::BitBinary(_) => Type::Binary,
         // NonValue is not a BEAM value; map to None (the empty type).
-        Repr::NonValue => Type::None,
+        ReprView::NonValue => Type::None,
         // A binary match context is an internal interpreter value, never a
         // BEAM value the type lattice classifies. Map to None.
-        Repr::MatchContext(_) => Type::None,
+        ReprView::MatchContext(_) => Type::None,
     }
 }
 
@@ -442,14 +442,14 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
     match ty {
         Type::Any => true,
         Type::None => false,
-        Type::Integer { min, max } => match &term.0 {
-            Repr::Int(n) => n >= min && n <= max,
+        Type::Integer { min, max } => match term.view() {
+            ReprView::Int(n) => n >= *min && n <= *max,
             _ => false,
         },
-        Type::BigInt => matches!(&term.0, Repr::BigInt(_)),
-        Type::Float => matches!(&term.0, Repr::Float(_)),
-        Type::Atom { specific } => match &term.0 {
-            Repr::Atom(a) => match specific {
+        Type::BigInt => matches!(term.view(), ReprView::BigInt(_)),
+        Type::Float => matches!(term.view(), ReprView::Float(_)),
+        Type::Atom { specific } => match term.view() {
+            ReprView::Atom(a) => match specific {
                 None => true,
                 // A specific-index guard only matches a TABLED atom whose
                 // index equals `idx`. Untabled atoms (generation == UNTABLED_GEN)
@@ -459,25 +459,25 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
             },
             _ => false,
         },
-        Type::Tuple { arity } => match &term.0 {
-            Repr::Tuple(elems) => match arity {
+        Type::Tuple { arity } => match term.view() {
+            ReprView::Tuple(elems) => match arity {
                 None => true,
                 Some(n) => elems.len() == *n as usize,
             },
             _ => false,
         },
-        Type::List => matches!(&term.0, Repr::Nil | Repr::Cons(_)),
-        Type::Map => matches!(&term.0, Repr::Map(_) | Repr::HamtMap(_)),
+        Type::List => matches!(term.view(), ReprView::Nil | ReprView::Cons(_, _)),
+        Type::Map => matches!(term.view(), ReprView::Map(_) | ReprView::HamtMap(_)),
         // Consistent with `classify`: a sub-byte bitstring is a member of
         // `Type::Binary` (no separate Bitstring type in this lattice). No
         // sub-byte BitBinary exists as of bit-binary chunk 1.
-        Type::Binary => matches!(&term.0, Repr::Binary(_) | Repr::BitBinary(_)),
-        Type::Pid => matches!(&term.0, Repr::Pid(_)),
-        Type::Reference => matches!(&term.0, Repr::Ref(_)),
-        Type::Port => matches!(&term.0, Repr::Port(_)),
-        Type::Resource => matches!(&term.0, Repr::Resource(_)),
-        Type::Fun { arity } => match &term.0 {
-            Repr::Fun(c) => match arity {
+        Type::Binary => matches!(term.view(), ReprView::Binary(_) | ReprView::BitBinary(_)),
+        Type::Pid => matches!(term.view(), ReprView::Pid(_)),
+        Type::Reference => matches!(term.view(), ReprView::Ref(_)),
+        Type::Port => matches!(term.view(), ReprView::Port(_)),
+        Type::Resource => matches!(term.view(), ReprView::Resource(_)),
+        Type::Fun { arity } => match term.view() {
+            ReprView::Fun(c) => match arity {
                 None => true,
                 Some(n) => c.arity == *n,
             },
@@ -571,7 +571,7 @@ mod tests {
     fn satisfies_untabled_atom_does_not_match_specific_index_zero() {
         let untabled = Term::atom("bar".parse().expect("valid atom"));
         // Confirm it really is untabled: index=0, generation=UNTABLED_GEN.
-        if let dreamvm_term::Repr::Atom(ref ai) = untabled.0 {
+        if let ReprView::Atom(ai) = untabled.view() {
             assert_eq!(ai.generation(), UNTABLED_GEN);
             assert_eq!(ai.index(), 0);
         } else {
@@ -856,7 +856,7 @@ mod tests {
         let nil_term = Term::nil();
 
         // Cons
-        let cons_term = Term::cons(Term::from(1i64), Term(Repr::Nil));
+        let cons_term = Term::cons(Term::from(1i64), Term::nil());
 
         // Binary
         let binary_term = Term::binary(vec![0xDE, 0xAD]);

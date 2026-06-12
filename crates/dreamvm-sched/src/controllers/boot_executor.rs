@@ -61,7 +61,7 @@ use std::sync::Arc;
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
@@ -320,9 +320,12 @@ impl<'a> BootExecutor<'a> {
 fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term, String> {
     let atom_table = scheduler.arc_atom_table();
     let intern = |s: &str| {
-        Term(Repr::Atom(scheduler.atom_table().intern(s).expect(
-            "atom table cap exceeded interning boot-script atom",
-        )))
+        Term::atom_indexed(
+            scheduler
+                .atom_table()
+                .intern(s)
+                .expect("atom table cap exceeded interning boot-script atom"),
+        )
     };
     let intern_owned = |a: &Atom| intern(a.as_str());
     let mut items: Vec<Term> = Vec::with_capacity(script.instructions.len());
@@ -595,7 +598,7 @@ fn boot_failed_to_error(reason: &Term) -> BootExecError {
 
 /// Match `{boot_failed, Inner}` and return `Inner`.
 fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
-    let Repr::Tuple(elems) = &reason.0 else {
+    let ReprView::Tuple(elems) = reason.view() else {
         return None;
     };
     if elems.len() != 2 {
@@ -610,7 +613,7 @@ fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
 
 /// Match `{prim_load, Module, Reason}` from the driver.
 fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
-    let Repr::Tuple(elems) = &inner.0 else {
+    let ReprView::Tuple(elems) = inner.view() else {
         return None;
     };
     if elems.len() != 3 || atom_str(&elems[0])? != "prim_load" {
@@ -623,7 +626,7 @@ fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
 
 /// Match `{kernel_process, Server, Mod, Fun, Arity, FailReason}`.
 fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
-    let Repr::Tuple(elems) = &inner.0 else {
+    let ReprView::Tuple(elems) = inner.view() else {
         return None;
     };
     if elems.len() != 6 || atom_str(&elems[0])? != "kernel_process" {
@@ -645,7 +648,7 @@ fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
 
 /// Match `{apply, Mod, Fun, Arity, FailReason}`.
 fn decode_apply(inner: &Term) -> Option<BootExecError> {
-    let Repr::Tuple(elems) = &inner.0 else {
+    let ReprView::Tuple(elems) = inner.view() else {
         return None;
     };
     if elems.len() != 5 || atom_str(&elems[0])? != "apply" {
@@ -665,16 +668,16 @@ fn decode_apply(inner: &Term) -> Option<BootExecError> {
 
 /// Read an atom term as `&str` for shape matching.
 fn atom_str(t: &Term) -> Option<&str> {
-    match &t.0 {
-        Repr::Atom(a) => Some(a.atom().as_str()),
+    match t.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str()),
         _ => None,
     }
 }
 
 /// Read a small integer term as i64.
 fn small_int(t: &Term) -> Option<i64> {
-    match &t.0 {
-        Repr::Int(n) => Some(*n),
+    match t.view() {
+        ReprView::Int(n) => Some(n),
         _ => None,
     }
 }

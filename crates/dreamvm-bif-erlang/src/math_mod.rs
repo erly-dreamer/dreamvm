@@ -43,7 +43,7 @@
 //! `|x| ~ 27` where `exp(-x^2)` finally underflows -- matching libm.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use num_traits::ToPrimitive;
 
 /// Coerce a numeric Term to `f64`, returning `badarg` on non-numbers and
@@ -59,10 +59,10 @@ use num_traits::ToPrimitive;
 /// returning `1.0`, matching OTP).
 #[inline]
 fn coerce_f64(t: &Term) -> Result<f64, Exception> {
-    match &t.0 {
-        Repr::Float(f) => Ok(*f),
-        Repr::Int(i) => Ok(*i as f64),
-        Repr::BigInt(n) => {
+    match t.view() {
+        ReprView::Float(f) => Ok(f),
+        ReprView::Int(i) => Ok(i as f64),
+        ReprView::BigInt(n) => {
             // num_bigint's to_f64 returns Some(+/-inf) on overflow
             // (never None), so the .unwrap_or is unreachable; we
             // bounce on the non-finite check below either way.
@@ -84,7 +84,7 @@ fn coerce_f64(t: &Term) -> Result<f64, Exception> {
 #[inline]
 fn finite_or_badarith(r: f64) -> Result<Term, Exception> {
     if r.is_finite() {
-        Ok(Term(Repr::Float(r)))
+        Ok(Term::float(r))
     } else {
         Err(Exception::badarith_no_interner())
     }
@@ -109,7 +109,7 @@ fn binary(a: Term, b: Term, f: fn(f64, f64) -> f64) -> Result<Term, Exception> {
 /// as a BIF; the value is `std::f64::consts::PI` which is identical.
 #[dreamvm_bif_macro::bif(module = "math", name = "pi", arity = 0, cost = 1)]
 pub fn bif_math_pi_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Float(std::f64::consts::PI)))
+    Ok(Term::float(std::f64::consts::PI))
 }
 
 /// `math:tau/0` -- returns tau (2*pi) as a Float.
@@ -119,7 +119,7 @@ pub fn bif_math_pi_0() -> Result<Term, Exception> {
 /// as a BIF; the value is `std::f64::consts::TAU` which is identical.
 #[dreamvm_bif_macro::bif(module = "math", name = "tau", arity = 0, cost = 1)]
 pub fn bif_math_tau_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Float(std::f64::consts::TAU)))
+    Ok(Term::float(std::f64::consts::TAU))
 }
 
 // --- trig --------------------------------------------------------------
@@ -393,24 +393,27 @@ pub fn bif_math_fmod_2(x: Term, y: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprOwned;
 
     fn f(x: f64) -> Term {
-        Term(Repr::Float(x))
+        Term::float(x)
     }
     fn i(x: i64) -> Term {
-        Term(Repr::Int(x))
+        Term::int(x)
     }
 
     fn unwrap_float(t: Term) -> f64 {
-        match t.into_repr() {
-            Repr::Float(f) => f,
+        match t.into_repr_owned() {
+            ReprOwned::Float(f) => f,
             other => panic!("expected Float, got {other:?}"),
         }
     }
 
     fn assert_reason(exc: &Exception, expected: &str) {
-        match &exc.value.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "wrong exception reason atom"),
+        match exc.value.view() {
+            ReprView::Atom(a) => {
+                assert_eq!(a.atom().as_str(), expected, "wrong exception reason atom")
+            }
             other => panic!("expected atom reason, got {other:?}"),
         }
     }
@@ -527,7 +530,7 @@ mod tests {
     fn bigint_in_range_works() {
         // 2^60 fits comfortably in f64. log(2^60) ~= 41.589.
         use num_bigint::BigInt as NumBigInt;
-        let big = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 60)));
+        let big = Term::bigint(NumBigInt::from(1u64) << 60);
         let r = unwrap_float(bif_math_log_1_inner(big).unwrap());
         assert!((r - 60.0 * std::f64::consts::LN_2).abs() < 1e-10);
     }
@@ -538,7 +541,7 @@ mod tests {
         // the math function is invoked, mirroring OTP's big_to_double
         // returning -1.
         use num_bigint::BigInt as NumBigInt;
-        let huge = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 2000)));
+        let huge = Term::bigint(NumBigInt::from(1u64) << 2000);
         let err = bif_math_tanh_1_inner(huge).unwrap_err();
         assert_reason(&err, "badarith");
     }
@@ -745,7 +748,7 @@ mod tests {
         // 2^2000 overflows f64; coerce_f64 should raise badarith
         // before erf_impl is invoked, mirroring math:tanh behaviour.
         use num_bigint::BigInt as NumBigInt;
-        let huge = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 2000)));
+        let huge = Term::bigint(NumBigInt::from(1u64) << 2000);
         let err = bif_math_erf_1_inner(huge).unwrap_err();
         assert_reason(&err, "badarith");
     }

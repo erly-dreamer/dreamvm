@@ -13,7 +13,7 @@ use dreamvm_ir::{
     AtomLowerer, DreamModule, FReg, Instruction, IrError, Label, Operand, Register, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_beam_disasm::Instruction as DisasmInstruction;
 use erly_symbols::Atom;
 
@@ -331,7 +331,7 @@ fn nil_atom_operand_lowers_to_literal_nil() {
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        assert_eq!(*src, Operand::Literal(Term(Repr::Nil)));
+        assert_eq!(*src, Operand::Literal(Term::nil()));
     }
 }
 
@@ -1037,7 +1037,7 @@ fn factorial_contains_is_eq_exact_for_zero_case() {
                 b: Operand::Literal(t),
                 ..
             }
-            if matches!(t, Term(Repr::Int(0)))
+            if matches!(t.view(), ReprView::Int(0))
         )
     });
 
@@ -1187,7 +1187,7 @@ fn factorial_instruction_count_is_known_value() {
 /// every BIF addition. The name is stable across registry layout changes.
 fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> String {
     use dreamvm_ir::{Instruction, Label, Operand, Register};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
     use std::fmt::Write as _;
 
     fn atom_str(idx: &AtomIndex, table: &AtomTable) -> String {
@@ -1224,17 +1224,17 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
     }
 
     fn term_str(t: &Term, table: &AtomTable) -> String {
-        match &t.0 {
-            Repr::Int(n) => format!("{n}"),
-            Repr::Float(v) => format!("{v}"),
-            Repr::Atom(a) => atom_str(a, table),
-            Repr::Nil => "nil".to_string(),
-            Repr::Cons(_) => "cons(...)".to_string(),
-            Repr::Tuple(elems) => {
+        match t.view() {
+            ReprView::Int(n) => format!("{n}"),
+            ReprView::Float(v) => format!("{v}"),
+            ReprView::Atom(a) => atom_str(a, table),
+            ReprView::Nil => "nil".to_string(),
+            ReprView::Cons(_, _) => "cons(...)".to_string(),
+            ReprView::Tuple(elems) => {
                 let inner: Vec<_> = elems.iter().map(|e| term_str(e, table)).collect();
                 format!("{{{}}}", inner.join(", "))
             }
-            Repr::Binary(b) => format!("bin({} bytes)", b.len()),
+            ReprView::Binary(b) => format!("bin({} bytes)", b.len()),
             _ => "?".to_string(),
         }
     }
@@ -1484,8 +1484,6 @@ fn factorial_ir_matches_golden_snapshot() {
 
 #[test]
 fn lower_populates_metadata_from_real_beam_fixture() {
-    use dreamvm_term::Repr;
-
     let table = AtomTable::default();
     let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
@@ -1518,7 +1516,7 @@ fn lower_populates_metadata_from_real_beam_fixture() {
         .as_ref()
         .expect("real .beam fixtures must populate metadata.compile from CInf");
     assert!(
-        !matches!(compile.0, Repr::Nil),
+        !matches!(compile.view(), ReprView::Nil),
         "factorial.beam is not stripped; metadata.compile must be a non-empty list",
     );
 
@@ -1779,20 +1777,22 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
         .expect("must have a Move instruction");
 
     if let Instruction::Move { src, .. } = move_instr {
-        if let Operand::Literal(Term(Repr::Map(pairs))) = src {
+        if let Operand::Literal(lit) = src
+            && let ReprView::Map(pairs) = lit.view()
+        {
             assert_eq!(pairs.len(), 2, "map must have 2 entries");
             // First key must be `aardvark` (lower lexicographic order).
             let aardvark_idx = table.intern("aardvark").unwrap();
             let zebra_idx = table.intern("zebra").unwrap();
             assert_eq!(
                 pairs[0].0,
-                Term(Repr::Atom(aardvark_idx)),
+                Term::atom_indexed(aardvark_idx),
                 "first key after sort must be `aardvark`, got {:?}",
                 pairs[0].0
             );
             assert_eq!(
                 pairs[1].0,
-                Term(Repr::Atom(zebra_idx)),
+                Term::atom_indexed(zebra_idx),
                 "second key after sort must be `zebra`, got {:?}",
                 pairs[1].0
             );
@@ -1837,9 +1837,14 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
         .iter()
         .find_map(|i| match i {
             Instruction::Move {
-                src: Operand::Literal(Term(Repr::Tuple(elems))),
+                src: Operand::Literal(lit),
                 ..
-            } if elems.len() == 2 => Some(elems.clone()),
+            } if matches!(lit.view(), ReprView::Tuple(e) if e.len() == 2) => {
+                let ReprView::Tuple(elems) = lit.view() else {
+                    unreachable!()
+                };
+                Some(elems.to_vec())
+            }
             _ => None,
         })
         .expect("must lower a 2-tuple literal holding the two bignums");

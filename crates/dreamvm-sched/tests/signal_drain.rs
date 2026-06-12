@@ -32,7 +32,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Atom(ok_idx.clone()))),
+            src: Operand::Literal(Term::atom_indexed(ok_idx.clone())),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -210,7 +210,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
     let from = dummy_sender_pid(999);
     let die_reason = {
         let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+        ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
         .process_table_mut()
@@ -246,7 +246,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
             let die_idx = sched.atom_table().intern("die").expect("intern");
             assert_eq!(
                 exc.value,
-                Term(Repr::Atom(die_idx)),
+                Term::atom_indexed(die_idx),
                 "exit reason must be the signal's `die`, not a hardcoded `killed`"
             );
         }
@@ -313,7 +313,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     let from = dummy_sender_pid(998);
     let die_reason = {
         let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+        ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
         .process_table_mut()
@@ -394,7 +394,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
     let from = dummy_sender_pid(997);
     let die_reason = {
         let die_idx = sched.atom_table().intern("die").expect("intern");
-        ExitReason::Abnormal(Term(Repr::Atom(die_idx)))
+        ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
         .process_table_mut()
@@ -608,15 +608,15 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // Verify the shape of the reply: must be {42, ok}.
     let all_msgs = requester_proc.mailbox.peek_all();
     let reply = all_msgs.into_iter().next().unwrap();
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "reply tuple must have 2 elements");
         assert_eq!(
             elems[0],
-            Term(Repr::Int(42)),
+            Term::int(42),
             "reply[0] must be the RequestId (42)"
         );
         assert!(
-            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "reply[1] must be the atom `ok`"
         );
     } else {
@@ -689,7 +689,7 @@ fn system_task_dead_target_produces_no_reply() {
         .get_mut(&requester_pid)
         .expect("requester must be in table")
         .push_signal(Signal::SystemTask {
-            request_id: Term(Repr::Int(99)),
+            request_id: Term::int(99),
             requester: dead_requester,
             kind: SystemTaskKind::GarbageCollect,
         });
@@ -793,7 +793,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
             let killed_idx = sched.atom_table().intern("killed").expect("intern");
             assert_eq!(
                 exc.value,
-                Term(Repr::Atom(killed_idx)),
+                Term::atom_indexed(killed_idx),
                 "kill exit reason must become `killed` in the exception, got {:?}",
                 exc.value
             );

@@ -17,7 +17,7 @@ use dreamvm_process::{
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
@@ -1301,9 +1301,9 @@ impl Scheduler {
 
                     let msg = if ok {
                         Term::tuple(vec![
-                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term::atom_indexed(spawn_reply_idx),
                             Term::reference(DreamRef::new(request_id.into_inner())),
-                            Term(Repr::Atom(ok_idx)),
+                            Term::atom_indexed(ok_idx),
                             Term::pid(DreamPid::new(pid.into_inner())),
                         ])
                     } else {
@@ -1312,9 +1312,9 @@ impl Scheduler {
                             Err(_) => Term::atom_indexed(error_idx.clone()),
                         };
                         Term::tuple(vec![
-                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term::atom_indexed(spawn_reply_idx),
                             Term::reference(DreamRef::new(request_id.into_inner())),
-                            Term(Repr::Atom(error_idx)),
+                            Term::atom_indexed(error_idx),
                             reason,
                         ])
                     };
@@ -1474,7 +1474,7 @@ impl Scheduler {
             // Deliver `{notify, SignalAtom}` -- matches OTP's `{notify, type}` shape.
             let msg = Term::tuple(vec![
                 self.intern_atom("notify"),
-                Term(Repr::Atom(signal_atom_idx)),
+                Term::atom_indexed(signal_atom_idx),
             ]);
             self.deliver_to_mailbox(&server_pid, msg);
         }
@@ -1583,12 +1583,12 @@ impl Scheduler {
     /// Intern an atom name into an atom `Term`. Helper for building delivery
     /// message tuples.
     fn intern_atom(&self, name: &str) -> Term {
-        Term(Repr::Atom(
+        Term::atom_indexed(
             self.env
                 .atom_table
                 .intern(name)
                 .expect("atom table cap exceeded"),
-        ))
+        )
     }
 
     /// Convert a [`PortMessage`] into its BEAM mailbox term.
@@ -1751,12 +1751,12 @@ impl Scheduler {
                             // Exit the spawned process with noproc.
                             self.table.exit_process(
                                 &pid,
-                                ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
+                                ExitReason::Abnormal(dreamvm_term::Term::atom_indexed(
                                     self.env
                                         .atom_table
                                         .intern("noproc")
                                         .expect("atom table cap exceeded"),
-                                ))),
+                                )),
                             );
                             continue;
                         }
@@ -1846,14 +1846,8 @@ impl Scheduler {
                         erly_symbols::Atom::from_utf8(b"badarity")
                             .expect("badarity is a valid atom"),
                     );
-                    let inner = dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-                        closure,
-                        dreamvm_term::Term(dreamvm_term::Repr::Nil),
-                    ])));
-                    let reason = dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-                        badarity_atom,
-                        inner,
-                    ])));
+                    let inner = dreamvm_term::Term::tuple(vec![closure, dreamvm_term::Term::nil()]);
+                    let reason = dreamvm_term::Term::tuple(vec![badarity_atom, inner]);
                     self.table.exit_process(&pid, ExitReason::Abnormal(reason));
                 }
             }

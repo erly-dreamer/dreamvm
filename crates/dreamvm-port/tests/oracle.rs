@@ -13,7 +13,7 @@
 
 use dreamvm_port::ops::{port_closed_message, port_data_message, port_info_1, port_info_2};
 use dreamvm_port::{PortConfig, PortTable};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle file schema
@@ -79,31 +79,31 @@ fn dispatch_tag(tag: &str) -> String {
         // --- data message shape ---
         "data_msg_outer_arity" => {
             let msg = port_data_message(&erl_port, b"hi\n".to_vec());
-            match &msg.0 {
-                Repr::Tuple(elems) => elems.len().to_string(),
+            match msg.view() {
+                ReprView::Tuple(elems) => elems.len().to_string(),
                 _ => panic!("data message must be a tuple"),
             }
         }
         "data_msg_inner_arity" => {
             let msg = port_data_message(&erl_port, b"hi\n".to_vec());
-            let Repr::Tuple(ref outer) = msg.0 else {
+            let ReprView::Tuple(outer) = msg.view() else {
                 panic!("must be tuple");
             };
-            match &outer[1].0 {
-                Repr::Tuple(inner) => inner.len().to_string(),
+            match outer[1].view() {
+                ReprView::Tuple(inner) => inner.len().to_string(),
                 _ => panic!("inner must be tuple"),
             }
         }
         "data_msg_inner_tag" => {
             let msg = port_data_message(&erl_port, b"hi\n".to_vec());
-            let Repr::Tuple(ref outer) = msg.0 else {
+            let ReprView::Tuple(outer) = msg.view() else {
                 panic!("must be tuple");
             };
-            let Repr::Tuple(ref inner) = outer[1].0 else {
+            let ReprView::Tuple(inner) = outer[1].view() else {
                 panic!("inner must be tuple");
             };
-            match &inner[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            match inner[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => panic!("inner tag must be atom"),
             }
         }
@@ -111,18 +111,18 @@ fn dispatch_tag(tag: &str) -> String {
         // --- closed message shape ---
         "closed_msg_arity" => {
             let msg = port_closed_message(&erl_port);
-            match &msg.0 {
-                Repr::Tuple(elems) => elems.len().to_string(),
+            match msg.view() {
+                ReprView::Tuple(elems) => elems.len().to_string(),
                 _ => panic!("closed message must be a tuple"),
             }
         }
         "closed_msg_tag" => {
             let msg = port_closed_message(&erl_port);
-            let Repr::Tuple(ref elems) = msg.0 else {
+            let ReprView::Tuple(elems) = msg.view() else {
                 panic!("must be tuple");
             };
-            match &elems[1].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            match elems[1].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => panic!("closed tag must be atom"),
             }
         }
@@ -136,13 +136,13 @@ fn dispatch_tag(tag: &str) -> String {
             let mut cur = list;
             let mut found = false;
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        if let Repr::Tuple(ref elems) = head.0
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        if let ReprView::Tuple(elems) = head.view()
                             && elems.len() == 2
-                            && let Repr::Atom(a) = &elems[0].0
+                            && let ReprView::Atom(a) = elems[0].view()
                             && a.atom().as_str() == "connected"
                         {
                             found = true;
@@ -161,10 +161,10 @@ fn dispatch_tag(tag: &str) -> String {
             let result = port_info_2(port_term, connected_atom, &table)
                 .expect("port_info/2 connected must succeed");
             // result is {connected, Pid}
-            let Repr::Tuple(elems) = result.into_repr() else {
+            let ReprOwned::Tuple(elems) = result.into_repr_owned() else {
                 return "false".to_string();
             };
-            matches!(&elems[1].0, Repr::Pid(_)).to_string()
+            matches!(elems[1].view(), ReprView::Pid(_)).to_string()
         }
 
         // --- spawn mode ---

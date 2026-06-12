@@ -138,7 +138,7 @@ fn phase3_daemon_env_seed_after_ac() {
     // We look up the seeded value via a direct ETS lookup on the named table.
     // The key in the set table is the first element of the tuple: {env, myapp, mykey}.
     use dreamvm_process::RegName;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     let atoms = sched.arc_atom_table();
 
@@ -153,9 +153,9 @@ fn phase3_daemon_env_seed_after_ac() {
 
     let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom"));
     let lookup_key = Term::tuple(vec![
-        Term(Repr::Atom(atoms.intern("env").expect("atom"))),
-        Term(Repr::Atom(atoms.intern("myapp").expect("atom"))),
-        Term(Repr::Atom(atoms.intern("mykey").expect("atom"))),
+        Term::atom_indexed(atoms.intern("env").expect("atom")),
+        Term::atom_indexed(atoms.intern("myapp").expect("atom")),
+        Term::atom_indexed(atoms.intern("mykey").expect("atom")),
     ]);
 
     let (_ctrl, ets_lock) = sched.application_env_mut();
@@ -171,14 +171,14 @@ fn phase3_daemon_env_seed_after_ac() {
     let found_val: Option<Term> = {
         let mut cur = &result;
         let mut val = None;
-        while let Repr::Cons(pair) = &cur.0 {
-            if let Repr::Tuple(elems) = &pair.0.0
+        while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+            if let ReprView::Tuple(elems) = pair_h.view()
                 && elems.len() >= 2
             {
                 val = Some(elems[1].clone());
                 break;
             }
-            cur = &pair.1;
+            cur = pair_t;
         }
         val
     };

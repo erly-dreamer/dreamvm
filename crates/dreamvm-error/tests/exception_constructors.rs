@@ -9,7 +9,7 @@
 //! it is test infrastructure only.
 
 use dreamvm_error::{AtomInterner, Class, Exception};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::Atom;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ impl AtomInterner for MockInterner {
 // ---------------------------------------------------------------------------
 
 fn atom_term(interner: &MockInterner, name: &str) -> Term {
-    Term(Repr::Atom(interner.intern(name)))
+    Term::atom_indexed(interner.intern(name))
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
@@ -281,7 +281,7 @@ fn badarity_value_is_tuple_badarity_inner() {
 #[test]
 fn badarity_reason_code_index_is_11() {
     let i = MockInterner::new();
-    let ex = Exception::badarity(&i, Term::from(0i64), Term(Repr::Nil));
+    let ex = Exception::badarity(&i, Term::from(0i64), Term::nil());
     assert_eq!(ex.flags.reason_code_index(), 11);
 }
 
@@ -366,11 +366,7 @@ fn to_beam_tuple_shape_is_class_reason_nil() {
     let tuple = ex.to_beam_tuple(&i);
     // Expected: {error, badarg, []}
     let j = MockInterner::new();
-    let expected = tuple3(
-        atom_term(&j, "error"),
-        atom_term(&j, "badarg"),
-        Term(Repr::Nil),
-    );
+    let expected = tuple3(atom_term(&j, "error"), atom_term(&j, "badarg"), Term::nil());
     assert_eq!(tuple, expected);
 }
 
@@ -380,7 +376,7 @@ fn to_beam_tuple_exit_class() {
     let ex = Exception::exit(Term::from(42i64));
     let tuple = ex.to_beam_tuple(&i);
     let j = MockInterner::new();
-    let expected = tuple3(atom_term(&j, "exit"), Term::from(42i64), Term(Repr::Nil));
+    let expected = tuple3(atom_term(&j, "exit"), Term::from(42i64), Term::nil());
     assert_eq!(tuple, expected);
 }
 
@@ -390,7 +386,7 @@ fn to_beam_tuple_throw_class() {
     let ex = Exception::throw(Term::from(7i64));
     let tuple = ex.to_beam_tuple(&i);
     let j = MockInterner::new();
-    let expected = tuple3(atom_term(&j, "throw"), Term::from(7i64), Term(Repr::Nil));
+    let expected = tuple3(atom_term(&j, "throw"), Term::from(7i64), Term::nil());
     assert_eq!(tuple, expected);
 }
 

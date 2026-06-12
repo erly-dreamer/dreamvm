@@ -40,7 +40,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::helpers::as_map;
@@ -86,24 +86,24 @@ pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
         return bif_map_next_inner(zero, arg, iterator_atom);
     }
     // `[Path | Map]` improper-list iterator form.
-    if let Repr::Cons(cell) = &arg.0
-        && as_map(&cell.1).is_some()
+    if let ReprView::Cons(cell_h, cell_t) = arg.view()
+        && as_map(cell_t).is_some()
     {
-        let path = cell.0.clone();
-        let map = cell.1.clone();
+        let path = cell_h.clone();
+        let map = cell_t.clone();
         let iterator_atom =
             Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
         // OTP catches badarg here and returns []; we do the same.
         return Ok(bif_map_next_inner(path, map, iterator_atom).unwrap_or_else(|_| Term::nil()));
     }
     // `{K, V, Iter}` triple form: valid iterator -- return as-is.
-    if let Repr::Tuple(elems) = &arg.0
+    if let ReprView::Tuple(elems) = arg.view()
         && elems.len() == 3
     {
         return Ok(arg);
     }
     // `none`: valid iterator (exhausted).
-    if matches!(&arg.0, Repr::Atom(a) if a.atom().as_str() == "none") {
+    if matches!(arg.view(), ReprView::Atom(a) if a.atom().as_str() == "none") {
         return Ok(arg);
     }
     // Anything else: surface as `[]` (no iterations). Matches OTP's
@@ -125,11 +125,11 @@ pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
 /// OTP, which has only one clause and crashes on a shape mismatch.
 #[bif(module = "erts_internal", name = "mc_refill", arity = 1, cost = 1)]
 pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
-    if let Repr::Cons(cell) = &arg.0
-        && as_map(&cell.1).is_some()
+    if let ReprView::Cons(cell_h, cell_t) = arg.view()
+        && as_map(cell_t).is_some()
     {
-        let path = cell.0.clone();
-        let map = cell.1.clone();
+        let path = cell_h.clone();
+        let map = cell_t.clone();
         let iterator_atom =
             Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
         return bif_map_next_inner(path, map, iterator_atom);
@@ -165,7 +165,7 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
     // Two path forms:
     //  - Integer: index into the sorted Vec (used by undefined-order iterator).
     //  - List: ordered-key path (used by ordered/reversed/fun iterators).
-    if matches!(&path.0, Repr::Cons(_) | Repr::Nil) {
+    if matches!(path.view(), ReprView::Cons(_, _) | ReprView::Nil) {
         // List-path form: ordered iterator (keys listed in visit order).
         // Only iterator mode is supported for list paths; list-mode
         // accumulator is not needed for ordered iterators in practice.
@@ -194,8 +194,8 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
 /// code path in `bif_map_next`; this function is only called for
 /// integer paths.
 fn path_to_index(path: &Term) -> Result<usize, Exception> {
-    match &path.0 {
-        Repr::Int(n) if *n >= 0 => Ok(*n as usize),
+    match path.view() {
+        ReprView::Int(n) if n >= 0 => Ok(n as usize),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -218,16 +218,16 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result
     let mut key_list = keys;
     let mut ordered_pairs: Vec<(Term, Term)> = Vec::new();
     loop {
-        match &key_list.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let k = &cell.0;
+        match key_list.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let k = cell_h;
                 match crate::helpers::map_get(pairs, k) {
                     Some(v) => ordered_pairs.push((k.clone(), v.clone())),
                     // Key in the path but absent from the map: OTP raises badarg.
                     None => return Err(Exception::badarg_no_interner()),
                 }
-                key_list = &cell.1;
+                key_list = cell_t;
             }
             // Improper list tail (e.g. `[1 | 2]`): OTP raises badarg.
             _ => return Err(Exception::badarg_no_interner()),
@@ -246,11 +246,11 @@ fn none_atom_owned() -> Term {
 }
 
 fn is_iterator_atom(t: &Term) -> bool {
-    matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "iterator")
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "iterator")
 }
 
 fn is_list_or_nil(t: &Term) -> bool {
-    matches!(t.0, Repr::Nil | Repr::Cons(_))
+    matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
 }
 
 fn none_atom() -> Term {
@@ -290,7 +290,7 @@ mod tests {
     use super::*;
 
     fn int(i: i64) -> Term {
-        Term(Repr::Int(i))
+        Term::int(i)
     }
 
     fn atom(s: &str) -> Term {
@@ -305,21 +305,21 @@ mod tests {
     fn iterator_mode_empty_map_returns_none_atom() {
         let m = map_of(vec![]);
         let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
-        assert!(matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "none"));
+        assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
     fn iterator_mode_single_entry_returns_terminal_triple() {
         let m = map_of(vec![(atom("a"), int(1))]);
         let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
-        let Repr::Tuple(parts) = &r.0 else {
+        let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r.0);
         };
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0], atom("a"));
         assert_eq!(parts[1], int(1));
         // Tail should be `none`.
-        assert!(matches!(&parts[2].0, Repr::Atom(a) if a.atom().as_str() == "none"));
+        assert!(matches!(parts[2].view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
@@ -327,17 +327,17 @@ mod tests {
         // Sorted-key order: a < b, so the chain emits a first.
         let m = map_of(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
         let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
-        let Repr::Tuple(outer) = &r.0 else {
+        let ReprView::Tuple(outer) = r.view() else {
             panic!("expected 3-tuple");
         };
         assert_eq!(outer[0], atom("a"));
         assert_eq!(outer[1], int(1));
-        let Repr::Tuple(inner) = &outer[2].0 else {
+        let ReprView::Tuple(inner) = outer[2].view() else {
             panic!("inner must be a 3-tuple, got {:?}", outer[2].0);
         };
         assert_eq!(inner[0], atom("b"));
         assert_eq!(inner[1], int(2));
-        assert!(matches!(&inner[2].0, Repr::Atom(a) if a.atom().as_str() == "none"));
+        assert!(matches!(inner[2].view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         ]);
         // Start at index 1 -- skip 'a'; chain begins with 'b'.
         let r = bif_map_next_inner(int(1), m, atom("iterator")).unwrap();
-        let Repr::Tuple(parts) = &r.0 else {
+        let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple");
         };
         assert_eq!(parts[0], atom("b"));
@@ -362,43 +362,43 @@ mod tests {
         let acc = Term::nil();
         let r = bif_map_next_inner(int(0), m, acc).unwrap();
         // Expect: [{a,1}, {b,2}]
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected cons");
         };
-        let head1 = &cell.0;
-        let Repr::Tuple(t1) = &head1.0 else {
+        let head1 = cell_h;
+        let ReprView::Tuple(t1) = head1.view() else {
             panic!("expected tuple head");
         };
         assert_eq!(t1[0], atom("a"));
         assert_eq!(t1[1], int(1));
-        let Repr::Cons(cell2) = &cell.1.0 else {
+        let ReprView::Cons(cell2_h, cell2_t) = cell_t.view() else {
             panic!("expected second cons");
         };
-        let Repr::Tuple(t2) = &cell2.0.0 else {
+        let ReprView::Tuple(t2) = cell2_h.view() else {
             panic!("expected tuple in second cell");
         };
         assert_eq!(t2[0], atom("b"));
         assert_eq!(t2[1], int(2));
-        assert!(matches!(cell2.1.0, Repr::Nil));
+        assert!(matches!(cell2_t.view(), ReprView::Nil));
     }
 
     #[test]
     fn list_mode_preserves_provided_accumulator_tail() {
         let m = map_of(vec![(atom("a"), int(1))]);
-        let acc = Term::cons(atom("rest"), Term(Repr::Nil));
+        let acc = Term::cons(atom("rest"), Term::nil());
         let r = bif_map_next_inner(int(0), m, acc).unwrap();
         // Expect: [{a,1}, rest]
-        let Repr::Cons(cell) = &r.0 else {
+        let ReprView::Cons(head, tail) = r.view() else {
             panic!("expected cons");
         };
-        let Repr::Tuple(t1) = &cell.0.0 else {
+        let ReprView::Tuple(t1) = head.view() else {
             panic!("expected tuple head");
         };
         assert_eq!(t1[0], atom("a"));
-        let Repr::Cons(cell2) = &cell.1.0 else {
+        let ReprView::Cons(head2, _tail2) = tail.view() else {
             panic!("expected tail cons");
         };
-        assert_eq!(cell2.0, atom("rest"));
+        assert_eq!(*head2, atom("rest"));
     }
 
     #[test]
@@ -425,9 +425,9 @@ mod tests {
     fn list_path_well_formed_builds_chain_in_path_order() {
         // [2, 1] visits key 2 then key 1.
         let m = map_of(vec![(int(1), int(10)), (int(2), int(20))]);
-        let path = Term::cons(int(2), Term::cons(int(1), Term(Repr::Nil)));
+        let path = Term::cons(int(2), Term::cons(int(1), Term::nil()));
         let r = bif_map_next_inner(path, m, atom("iterator")).unwrap();
-        let Repr::Tuple(parts) = &r.0 else {
+        let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r.0);
         };
         assert_eq!(parts[0], int(2), "path order: key 2 visited first");
@@ -440,7 +440,7 @@ mod tests {
         // (erl_map.c `if (!value) goto ordered_badarg`).
         let m = map_of(vec![(int(1), int(10))]);
         // path [2] -- key 2 is not in the map.
-        let path = Term::cons(int(2), Term(Repr::Nil));
+        let path = Term::cons(int(2), Term::nil());
         let r = bif_map_next_inner(path, m, atom("iterator"));
         assert!(r.is_err(), "missing key in path must raise badarg");
     }

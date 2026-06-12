@@ -841,7 +841,7 @@ fn check_depth(payload: &[u8], max_depth: u32) -> Result<(), EtfError> {
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::Term;
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
@@ -930,7 +930,7 @@ mod tests {
     #[test]
     fn round_trip_nested() {
         let inner = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
-        let term = Term::cons(atom("a"), Term::cons(inner, Term(Repr::Nil)));
+        let term = Term::cons(atom("a"), Term::cons(inner, Term::nil()));
         let bytes = term_to_binary(&term).unwrap();
         assert_eq!(binary_to_term(&bytes).unwrap(), term);
     }
@@ -1174,7 +1174,7 @@ mod tests {
             atom("key_atom"),
             Term::cons(
                 atom("val_atom"),
-                Term::cons(Term::tuple(vec![atom("tup_atom")]), Term(Repr::Nil)),
+                Term::cons(Term::tuple(vec![atom("tup_atom")]), Term::nil()),
             ),
         )]);
         let bytes = term_to_binary(&term).unwrap();

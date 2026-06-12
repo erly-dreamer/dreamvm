@@ -785,13 +785,9 @@ impl Exception {
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_term::ReprView;
+
     use super::*;
-    // N1 (ADR 0013): the lib body routes all construction through `Term::*`
-    // constructors, so `Repr` is no longer used outside this test module. The
-    // tests still match on `Repr::` variants directly (an N3-documented
-    // exception -- multi-arm term inspection an accessor cannot express), so
-    // the import lives here rather than at module top.
-    use dreamvm_term::Repr;
 
     /// `badmap_no_interner` produces OTP's `error:{badmap, Val}` with reason
     /// code index 18 (`EXC_BADMAP`).
@@ -803,11 +799,11 @@ mod tests {
         assert_eq!(exc.class, Class::Error);
         assert_eq!(exc.flags.reason_code_index(), 18);
 
-        match &exc.value {
-            Term(Repr::Tuple(elems)) => {
+        match exc.value.view() {
+            ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
-                match &elems[0] {
-                    Term(Repr::Atom(a)) => assert_eq!(a.atom().as_str(), "badmap"),
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badmap"),
                     other => panic!("expected badmap tag atom, got {other:?}"),
                 }
                 assert_eq!(elems[1], arg);
@@ -826,10 +822,7 @@ mod tests {
     #[test]
     fn error_2_keeps_reason_and_captures_arglist() {
         let reason = Term::int(99);
-        let args = Term::cons(
-            Term(Repr::Int(1)),
-            Term::cons(Term(Repr::Int(2)), Term(Repr::Nil)),
-        );
+        let args = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
 
         let exc = Exception::error_2(reason.clone(), args.clone());
 
@@ -854,7 +847,7 @@ mod tests {
     /// `error/1` carries no arglist: the top frame keeps its arity.
     #[test]
     fn error_1_has_no_arglist() {
-        let exc = Exception::error(Term(Repr::Int(7)));
+        let exc = Exception::error(Term::int(7));
         assert_eq!(exc.top_frame_args, None);
         assert!(!exc.flags.is_arglist());
     }
@@ -869,13 +862,13 @@ mod tests {
     fn error_3_captures_error_info_and_sets_ext_info_flag() {
         use erly_symbols::Atom;
         let reason = Term::atom(Atom::from_utf8(b"badarg").unwrap());
-        let args = Term::cons(Term(Repr::Int(1)), Term(Repr::Nil));
+        let args = Term::cons(Term::int(1), Term::nil());
         // A minimal map term: an empty map `#{}`. `dreamvm-error` has no map
         // builder, but `Repr::Map(SortedMap)` with an empty sorted vec is a
         // valid, is_map()-true term. `SortedMap` has no `Default` impl so we
         // use a Tuple as a stand-in that is structurally distinguishable.
         // Actually Repr::Tuple with a tag is fine for round-trip identity.
-        let map = Term::tuple(vec![Term(Repr::Int(99)), Term(Repr::Int(42))]);
+        let map = Term::tuple(vec![Term::int(99), Term::int(42)]);
 
         let exc = Exception::error_3(reason.clone(), args.clone(), map.clone());
 
@@ -902,7 +895,7 @@ mod tests {
         assert!(exc.flags.is_savetrace());
         assert!(exc.flags.is_log());
         // error_1/2 never set top_frame_error_info.
-        let exc2 = Exception::error_2(Term(Repr::Int(0)), Term(Repr::Nil));
+        let exc2 = Exception::error_2(Term::int(0), Term::nil());
         assert_eq!(exc2.top_frame_error_info, None);
     }
 }

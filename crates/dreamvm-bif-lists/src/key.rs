@@ -8,7 +8,7 @@
 //! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::construction::{false_term, term_to_vec, value_atom_term, vec_to_list};
 
@@ -25,8 +25,8 @@ use crate::construction::{false_term, term_to_vec, value_atom_term, vec_to_list}
 pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
+    if let Some(pos) = elems.iter().position(|e| match e.view() {
+        ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems.remove(pos);
@@ -53,12 +53,12 @@ pub fn bif_keyreplace_4(
     new_tuple: Term,
 ) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
-    if !matches!(new_tuple.0, Repr::Tuple(_)) {
+    if !matches!(new_tuple.view(), ReprView::Tuple(_)) {
         return Err(Exception::badarg_no_interner());
     }
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
+    if let Some(pos) = elems.iter().position(|e| match e.view() {
+        ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems[pos] = new_tuple;
@@ -79,12 +79,12 @@ pub fn bif_keyreplace_4(
 #[dreamvm_bif_macro::bif(module = "lists", name = "keystore", arity = 4, cost = 3)]
 pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
-    if !matches!(new_tuple.0, Repr::Tuple(_)) {
+    if !matches!(new_tuple.view(), ReprView::Tuple(_)) {
         return Err(Exception::badarg_no_interner());
     }
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
+    if let Some(pos) = elems.iter().position(|e| match e.view() {
+        ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         elems[pos] = new_tuple;
@@ -107,8 +107,8 @@ pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result
 pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
     let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| match &e.0 {
-        Repr::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
+    if let Some(pos) = elems.iter().position(|e| match e.view() {
+        ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
     }) {
         let found = elems.remove(pos);
@@ -124,8 +124,8 @@ pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
 // ---------------------------------------------------------------------------
 
 fn extract_key_pos(n: &Term) -> Result<usize, Exception> {
-    match n.0 {
-        Repr::Int(v) if v >= 1 => Ok(v as usize),
+    match n.view() {
+        ReprView::Int(v) if v >= 1 => Ok(v as usize),
         _ => Err(Exception::badarg_no_interner()),
     }
 }

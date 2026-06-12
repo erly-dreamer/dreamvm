@@ -181,11 +181,11 @@ fn phase3_otp_ac_kernelprocess_boot() {
     );
 
     // Assertions 2 + 4 share a borrow of the ETS registry.
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::Term;
     let env_key = Term::tuple(vec![
-        Term(Repr::Atom(atoms.intern("env").expect("atom"))),
-        Term(Repr::Atom(atoms.intern("kernel").expect("atom"))),
-        Term(Repr::Atom(atoms.intern("logger_level").expect("atom"))),
+        Term::atom_indexed(atoms.intern("env").expect("atom")),
+        Term::atom_indexed(atoms.intern("kernel").expect("atom")),
+        Term::atom_indexed(atoms.intern("logger_level").expect("atom")),
     ]);
     let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom"));
     // Assertions 2 + 4: scoped so the mutable borrow from application_env_mut

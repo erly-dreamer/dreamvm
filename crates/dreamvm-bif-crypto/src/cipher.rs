@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex};
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 
 use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
@@ -223,24 +223,25 @@ fn downcast_cipher_resource(rr: &ResourceRef) -> Result<&CipherStateResource, Ex
 // ---------------------------------------------------------------------------
 
 fn parse_encrypt_flag(flag: &Term) -> Result<bool, Exception> {
-    match &flag.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match flag.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
-        Repr::Nil => Ok(true),
-        Repr::Cons(_) => {
+        ReprView::Nil => Ok(true),
+        ReprView::Cons(_, _) => {
             let mut encrypt = true;
             let mut cursor = flag;
             loop {
-                match &cursor.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = cell.as_ref();
-                        if let Repr::Tuple(pair) = &head.0
+                match cursor.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        if let ReprView::Tuple(pair) = head.view()
                             && pair.len() == 2
-                            && let (Repr::Atom(k), Repr::Atom(v)) = (&pair[0].0, &pair[1].0)
+                            && let (ReprView::Atom(k), ReprView::Atom(v)) =
+                                (pair[0].view(), pair[1].view())
                         {
                             match k.atom().as_str() {
                                 "encrypt" => encrypt = v.atom().as_str() == "true",
@@ -277,8 +278,8 @@ fn parse_encrypt_flag(flag: &Term) -> Result<bool, Exception> {
 }
 
 fn parse_bool_atom(flag: &Term) -> Result<bool, Exception> {
-    match &flag.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match flag.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -425,8 +426,8 @@ fn crypto_init_impl(
     iv: Term,
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
-    let name = match &cipher.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let name = match cipher.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let key_bytes = flatten_iodata(&key)?;
@@ -461,8 +462,8 @@ fn crypto_init_impl(
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_update", arity = 2, cost = 15)]
 pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     let data_bytes = flatten_iodata(&data)?;
-    let rr = match &state.0 {
-        Repr::Resource(r) => r,
+    let rr = match state.view() {
+        ReprView::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let cs = downcast_cipher_resource(rr)?;
@@ -485,8 +486,8 @@ pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_final/1`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_final", arity = 1, cost = 8)]
 pub fn bif_crypto_final_1(state: Term) -> Result<Term, Exception> {
-    let rr = match &state.0 {
-        Repr::Resource(r) => r,
+    let rr = match state.view() {
+        ReprView::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let cs = downcast_cipher_resource(rr)?;
@@ -532,8 +533,8 @@ fn one_time_impl(
     data: Term,
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
-    let name = match &cipher.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let name = match cipher.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let key_bytes = flatten_iodata(&key)?;
@@ -571,8 +572,8 @@ pub fn bif_crypto_one_time_aead_6(
     enc_flag: Term,
 ) -> Result<Term, Exception> {
     let encrypt = parse_bool_atom(&enc_flag)?;
-    let cipher_name = match &cipher.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let cipher_name = match cipher.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let key_bytes = flatten_iodata(&key)?;
@@ -620,8 +621,8 @@ fn aead_impl(
     tag_or_len: Term,
     encrypt: bool,
 ) -> Result<Term, Exception> {
-    let name = match &cipher.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let name = match cipher.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let iv_bytes = flatten_iodata(&iv)?;
@@ -763,8 +764,8 @@ where
     C: aes_gcm::aead::AeadInPlace,
 {
     if encrypt {
-        let tag_len = match &tag_or_len.0 {
-            Repr::Int(n) if *n > 0 => *n as usize,
+        let tag_len = match tag_or_len.view() {
+            ReprView::Int(n) if n > 0 => n as usize,
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         };
         let mut buf = data.to_vec();
@@ -775,8 +776,8 @@ where
         let tag = full_tag.as_slice()[..tag_len.min(full_tag.len())].to_vec();
         Ok(Term::tuple(vec![Term::binary(buf), Term::binary(tag)]))
     } else {
-        let tag_bytes = match &tag_or_len.0 {
-            Repr::Binary(b) => b.clone(),
+        let tag_bytes = match tag_or_len.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         };
         // Build a padded 16-byte tag array (AES-GCM tag is always 16 bytes).
@@ -816,8 +817,8 @@ fn chacha20_poly1305_op(
     let nonce = Nonce::from_slice(iv);
 
     if encrypt {
-        let _tag_len = match &tag_or_len.0 {
-            Repr::Int(n) if *n > 0 => *n as usize,
+        let _tag_len = match tag_or_len.view() {
+            ReprView::Int(n) if n > 0 => n as usize,
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         };
         // The crate appends the 16-byte tag to the ciphertext.
@@ -829,8 +830,8 @@ fn chacha20_poly1305_op(
         let tag = ct_with_tag[ct_len..].to_vec();
         Ok(Term::tuple(vec![Term::binary(ct), Term::binary(tag)]))
     } else {
-        let tag_bytes = match &tag_or_len.0 {
-            Repr::Binary(b) => b.clone(),
+        let tag_bytes = match tag_or_len.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         };
         // Reconstruct ct+tag.

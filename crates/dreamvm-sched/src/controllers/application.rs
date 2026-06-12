@@ -14,7 +14,7 @@ use std::sync::RwLock;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ets::{AccessMode, EtsRegistry, TableId, TableOptions, TableType};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 /// The OTP application start type (a.k.a. restart type).
@@ -619,8 +619,8 @@ impl ApplicationController {
             let env_now_term = self.get_all_env(app, ets, atoms);
             let mut env_now: Vec<(Term, Term)> = iter_list(&env_now_term)
                 .into_iter()
-                .filter_map(|t| match t.into_repr() {
-                    Repr::Tuple(kv) if kv.len() == 2 => {
+                .filter_map(|t| match t.into_repr_owned() {
+                    ReprOwned::Tuple(kv) if kv.len() == 2 => {
                         let mut it = kv.into_iter();
                         let k = it.next().unwrap();
                         let v = it.next().unwrap();
@@ -811,8 +811,8 @@ impl ApplicationController {
             .lookup(&tid.to_term(), &self.controller_pid, env_key)
             .ok()?;
         let first = iter_list(&objects).into_iter().next()?;
-        match first.into_repr() {
-            Repr::Tuple(elems) if elems.len() >= 2 => Some(elems[1].clone()),
+        match first.into_repr_owned() {
+            ReprOwned::Tuple(elems) if elems.len() >= 2 => Some(elems[1].clone()),
             _ => None,
         }
     }
@@ -837,9 +837,9 @@ impl ApplicationController {
         if let Ok(matched) = ets.match_object(&tid.to_term(), &self.controller_pid, &pattern) {
             for obj in iter_list(&matched) {
                 // obj is {{env, App, Key}, Val}; project to {Key, Val}.
-                if let Repr::Tuple(elems) = &obj.0
+                if let ReprView::Tuple(elems) = obj.view()
                     && elems.len() == 2
-                    && let Repr::Tuple(key_tuple) = &elems[0].0
+                    && let ReprView::Tuple(key_tuple) = elems[0].view()
                     && key_tuple.len() == 3
                 {
                     pairs.push(Term::tuple(vec![key_tuple[2].clone(), elems[1].clone()]));
@@ -883,7 +883,7 @@ impl ApplicationController {
                 // OTP returns {Module, StartArgs} for `mod`, or `[]` (the
                 // #appl_data{mod=[]} default) for a library application.
                 Some(cb) => Some(Term::tuple(vec![
-                    Term(Repr::Atom(cb.module.clone())),
+                    Term::atom_indexed(cb.module.clone()),
                     cb.start_args.clone(),
                 ])),
                 None => Some(Term::nil()),
@@ -966,7 +966,7 @@ impl ApplicationController {
     /// The `{env, App, Key}` ETS key term.
     fn env_key(&self, app: &str, key: &Term, atoms: &AtomTable) -> Term {
         Term::tuple(vec![
-            Term(Repr::Atom(atoms.intern("env").expect("atom cap"))),
+            Term::atom_indexed(atoms.intern("env").expect("atom cap")),
             intern_app(atoms, app),
             key.clone(),
         ])
@@ -1006,7 +1006,7 @@ impl ApplicationController {
         let pattern = Term::tuple(vec![Term::tuple(vec![env_atom, app_term, var1]), var2]);
         if let Ok(matched) = ets.match_object(&tid.to_term(), &self.controller_pid, &pattern) {
             for obj in iter_list(&matched) {
-                if let Repr::Tuple(elems) = &obj.0
+                if let ReprView::Tuple(elems) = obj.view()
                     && let Some(key) = elems.first()
                 {
                     let _ = ets.delete_key(&tid.to_term(), &self.controller_pid, key.clone());
@@ -1021,14 +1021,14 @@ impl ApplicationController {
 fn parse_env_before(env_before: &Term) -> HashMap<String, Vec<(Term, Term)>> {
     let mut map: HashMap<String, Vec<(Term, Term)>> = HashMap::new();
     for entry in iter_list(env_before) {
-        if let Repr::Tuple(kv) = &entry.0
+        if let ReprView::Tuple(kv) = entry.view()
             && kv.len() == 2
         {
             let app_name = atom_str_of(&kv[0]).unwrap_or("").to_owned();
             let pairs: Vec<(Term, Term)> = iter_list(&kv[1])
                 .into_iter()
-                .filter_map(|t| match t.into_repr() {
-                    Repr::Tuple(pair) if pair.len() == 2 => {
+                .filter_map(|t| match t.into_repr_owned() {
+                    ReprOwned::Tuple(pair) if pair.len() == 2 => {
                         let mut it = pair.into_iter();
                         let k = it.next().unwrap();
                         let v = it.next().unwrap();
@@ -1103,7 +1103,7 @@ fn term_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
 
 /// Intern an application name as an atom term.
 fn intern_app(atoms: &AtomTable, app: &str) -> Term {
-    Term(Repr::Atom(atoms.intern(app).expect("atom cap")))
+    Term::atom_indexed(atoms.intern(app).expect("atom cap"))
 }
 
 /// Build the `{application, Name, [{Key, Val}, ...]}` term shape that the real
@@ -1188,7 +1188,7 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
     }
     if let Some(cb) = &keys.callback {
         let mod_term = Term::tuple(vec![
-            Term(Repr::Atom(cb.module.clone())),
+            Term::atom_indexed(cb.module.clone()),
             cb.start_args.clone(),
         ]);
         props.push(pair("mod", mod_term));
@@ -1243,9 +1243,9 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 fn iter_list(list: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = list;
-    while let Repr::Cons(pair) = &cur.0 {
-        out.push(pair.0.clone());
-        cur = &pair.1;
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        out.push(pair_h.clone());
+        cur = pair_t;
     }
     out
 }
@@ -1260,8 +1260,8 @@ fn iter_list(list: &Term) -> Vec<Term> {
 /// `application_controller:load_application/1` handler.
 /// Parse `{application, Name, Opts}` from a Term into `(String, AppKeys)`.
 fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)> {
-    use dreamvm_term::Repr;
-    let Repr::Tuple(elems) = &term.0 else {
+    use dreamvm_term::ReprView;
+    let ReprView::Tuple(elems) = term.view() else {
         return None;
     };
     if elems.len() != 3 || atom_str_of(&elems[0]) != Some("application") {
@@ -1270,7 +1270,9 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
     let name = atom_str_of(&elems[1])?.to_owned();
     let mut keys = AppKeys::default();
     for opt in proper_list_iter_ac(&elems[2]) {
-        let Repr::Tuple(kv) = &opt.0 else { continue };
+        let ReprView::Tuple(kv) = opt.view() else {
+            continue;
+        };
         if kv.len() != 2 {
             continue;
         }
@@ -1313,7 +1315,7 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
                 keys.env = proper_list_iter_ac(&kv[1])
                     .into_iter()
                     .filter_map(|t| {
-                        if let Repr::Tuple(kv2) = &t.0 {
+                        if let ReprView::Tuple(kv2) = t.view() {
                             if kv2.len() == 2 {
                                 Some((kv2[0].clone(), kv2[1].clone()))
                             } else {
@@ -1326,9 +1328,9 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
                     .collect()
             }
             "mod" => {
-                if let Repr::Tuple(mc) = &kv[1].0
+                if let ReprView::Tuple(mc) = kv[1].view()
                     && mc.len() == 2
-                    && let Repr::Atom(mod_idx) = &mc[0].0
+                    && let ReprView::Atom(mod_idx) = mc[0].view()
                 {
                     keys.callback = Some(AppCallback {
                         module: mod_idx.clone(),
@@ -1346,7 +1348,7 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
                         proper_list_iter_ac(&kv[1])
                             .into_iter()
                             .filter_map(|t| {
-                                if let Repr::Tuple(sp) = &t.0 {
+                                if let ReprView::Tuple(sp) = t.view() {
                                     if sp.len() == 2 {
                                         Some((atom_str_of(&sp[0])?.to_owned(), sp[1].clone()))
                                     } else {
@@ -1368,40 +1370,40 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
 
 /// The atom name of a term if it's an atom.
 fn atom_str_of(term: &dreamvm_term::Term) -> Option<&str> {
-    match &term.0 {
-        dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str()),
+    match term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str()),
         _ => None,
     }
 }
 
 /// Parse a Term as MaxLimit.
 fn parse_max_limit_ac(term: &dreamvm_term::Term) -> MaxLimit {
-    match &term.0 {
-        dreamvm_term::Repr::Int(n) if *n > 0 => MaxLimit::Limit(*n as u64),
-        dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "infinity" => MaxLimit::Infinity,
+    match term.view() {
+        ReprView::Int(n) if n > 0 => MaxLimit::Limit(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => MaxLimit::Infinity,
         _ => MaxLimit::Infinity,
     }
 }
 
 /// Term to optional string (for description/vsn/id).
 fn term_to_string_ac(term: &dreamvm_term::Term) -> Option<String> {
-    match &term.0 {
-        dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
-        dreamvm_term::Repr::Binary(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+    match term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+        ReprView::Binary(bytes) => String::from_utf8(bytes.to_vec()).ok(),
         _ => {
             // Try charlist
             let mut s = String::new();
             let mut cur = term;
             loop {
-                match &cur.0 {
-                    dreamvm_term::Repr::Nil => break,
-                    dreamvm_term::Repr::Cons(pair) => {
-                        if let dreamvm_term::Repr::Int(c) = &pair.0.0
-                            && let Some(ch) = char::from_u32(*c as u32)
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(pair_h, pair_t) => {
+                        if let ReprView::Int(c) = pair_h.view()
+                            && let Some(ch) = char::from_u32(c as u32)
                         {
                             s.push(ch);
                         }
-                        cur = &pair.1;
+                        cur = pair_t;
                     }
                     _ => return None,
                 }
@@ -1415,9 +1417,9 @@ fn term_to_string_ac(term: &dreamvm_term::Term) -> Option<String> {
 fn proper_list_iter_ac(list: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
     let mut out = Vec::new();
     let mut cur = list;
-    while let dreamvm_term::Repr::Cons(pair) = &cur.0 {
-        out.push(pair.0.clone());
-        cur = &pair.1;
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        out.push(pair_h.clone());
+        cur = pair_t;
     }
     out
 }
@@ -1467,9 +1469,7 @@ pub fn load_app_keys_from_bytes(
     };
     let mut env = Vec::new();
     for (k, v) in &app.env {
-        let k_term = dreamvm_term::Term(dreamvm_term::Repr::Atom(
-            atoms.intern(k.as_str()).expect("atom cap"),
-        ));
+        let k_term = dreamvm_term::Term::atom_indexed(atoms.intern(k.as_str()).expect("atom cap"));
         let v_term = dreamvm_etf::etf_to_dream(v, atoms)
             .map_err(|e| AppKeysLoadError::Term(e.to_string()))?;
         env.push((k_term, v_term));
@@ -1568,17 +1568,15 @@ pub fn is_app_running(
         return false;
     }
     let key = Term::tuple(vec![
-        Term(Repr::Atom(
-            atoms.intern("application_master").expect("atom cap"),
-        )),
-        Term(Repr::Atom(atoms.intern(app).expect("atom cap"))),
+        Term::atom_indexed(atoms.intern("application_master").expect("atom cap")),
+        Term::atom_indexed(atoms.intern(app).expect("atom cap")),
     ]);
     // OTP source: `application_controller.erl:462`:
     //   `ets:lookup_element(ac_tab, {application_master, AppName}, 2, undefined)`.
     // Use plain `lookup` here (returns a list of objects) so we don't have to
     // produce an exception on miss; an empty result list means "not running".
     match ets.lookup(&tab, caller, key) {
-        Ok(list) => !matches!(list.0, Repr::Nil),
+        Ok(list) => !matches!(list.view(), ReprView::Nil),
         Err(_) => false,
     }
 }
@@ -1598,7 +1596,7 @@ mod tests {
     }
 
     fn intern(atoms: &AtomTable, s: &str) -> Term {
-        Term(Repr::Atom(atoms.intern(s).unwrap()))
+        Term::atom_indexed(atoms.intern(s).unwrap())
     }
 
     fn keys_with_env(atoms: &AtomTable) -> AppKeys {
@@ -1850,7 +1848,7 @@ mod tests {
         // mod is {Module, StartArgs}.
         assert_eq!(
             ctrl.get_key("a", "mod", &atoms),
-            Some(Term::tuple(vec![Term(Repr::Atom(modidx)), Term::nil(),]))
+            Some(Term::tuple(vec![Term::atom_indexed(modidx), Term::nil(),]))
         );
         // Full key surface (Phase 3 audit batch): every key OTP's
         // application_controller:get_key/2 projects from #appl/#appl_data
@@ -2102,8 +2100,8 @@ mod tests {
 
     /// Walk a packed descriptor's proplist looking for a `{key, val}` pair.
     fn pack_lookup(packed: &Term, key: &str) -> Option<Term> {
-        let elems = match &packed.0 {
-            Repr::Tuple(t) => t,
+        let elems = match packed.view() {
+            ReprView::Tuple(t) => t,
             _ => return None,
         };
         if elems.len() != 3 {
@@ -2111,9 +2109,9 @@ mod tests {
         }
         let proplist = &elems[2];
         for item in iter_list(proplist) {
-            if let Repr::Tuple(pair) = &item.0
+            if let ReprView::Tuple(pair) = item.view()
                 && pair.len() == 2
-                && let Repr::Atom(a) = &pair[0].0
+                && let ReprView::Atom(a) = pair[0].view()
                 && a.atom().as_str() == key
             {
                 return Some(pair[1].clone());
@@ -2124,15 +2122,15 @@ mod tests {
 
     /// Read the application name (the 2nd tuple element) from a packed term.
     fn pack_name(packed: &Term) -> Option<String> {
-        let elems = match &packed.0 {
-            Repr::Tuple(t) => t,
+        let elems = match packed.view() {
+            ReprView::Tuple(t) => t,
             _ => return None,
         };
         if elems.len() != 3 {
             return None;
         }
-        match &elems[1].0 {
-            Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        match elems[1].view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         }
     }
@@ -2142,13 +2140,13 @@ mod tests {
         let atoms = AtomTable::default();
         let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
         // Shape: {application, kernel, [...]}
-        let elems = match &packed.0 {
-            Repr::Tuple(t) => t,
+        let elems = match packed.view() {
+            ReprView::Tuple(t) => t,
             _ => panic!("expected tuple, got {packed:?}"),
         };
         assert_eq!(elems.len(), 3);
-        match &elems[0].0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "application"),
+        match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "application"),
             _ => panic!("first element must be the atom `application`"),
         }
         assert_eq!(pack_name(&packed).as_deref(), Some("kernel"));
@@ -2208,16 +2206,16 @@ mod tests {
         let packed = pack_app_descriptor_term("kernel", &keys, &atoms);
         let mod_val = pack_lookup(&packed, "mod").expect("mod must be present when callback set");
         // {Module, StartArgs}
-        let pair = match &mod_val.0 {
-            Repr::Tuple(t) => t,
+        let pair = match mod_val.view() {
+            ReprView::Tuple(t) => t,
             _ => panic!("mod must be a 2-tuple"),
         };
         assert_eq!(pair.len(), 2);
-        match &pair[0].0 {
-            Repr::Atom(a) => assert_eq!(a, &module_idx),
+        match pair[0].view() {
+            ReprView::Atom(a) => assert_eq!(a, &module_idx),
             _ => panic!("mod[0] must be an atom"),
         }
-        assert!(matches!(pair[1].0, Repr::Nil));
+        assert!(matches!(pair[1].view(), ReprView::Nil));
     }
 
     #[test]
@@ -2233,8 +2231,8 @@ mod tests {
         let env_term = pack_lookup(&packed, "env").expect("env present");
         let entries = iter_list(&env_term);
         assert_eq!(entries.len(), 1);
-        let pair = match &entries[0].0 {
-            Repr::Tuple(t) => t,
+        let pair = match entries[0].view() {
+            ReprView::Tuple(t) => t,
             _ => panic!("env entry must be a tuple"),
         };
         assert_eq!(pair.len(), 2);
@@ -2248,8 +2246,8 @@ mod tests {
         let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
         for k in ["maxP", "maxT"] {
             let v = pack_lookup(&packed, k).expect("present");
-            match &v.0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "infinity"),
+            match v.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "infinity"),
                 _ => panic!("{k:?} default must be atom `infinity`, got {v:?}"),
             }
         }
@@ -2274,7 +2272,7 @@ mod tests {
         let snapshot = ctrl.prep_config_change(&ets, &atoms);
         let entries = iter_list(&snapshot);
         assert_eq!(entries.len(), 1, "one running app in snapshot");
-        if let Repr::Tuple(kv) = &entries[0].0 {
+        if let ReprView::Tuple(kv) = entries[0].view() {
             assert_eq!(kv.len(), 2);
             assert_eq!(atom_str_of(&kv[0]), Some("myapp"));
             // Env list must contain {greeting, hello}.
@@ -2373,11 +2371,11 @@ mod tests {
         );
         let result = ctrl.config_change(&env_before, &ets, &atoms);
         // Result must be {error, [{module_not_defined, lib}]}.
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(atom_str_of(&elems[0]), Some("error"));
             let errors = iter_list(&elems[1]);
             assert_eq!(errors.len(), 1);
-            if let Repr::Tuple(err_kv) = &errors[0].0 {
+            if let ReprView::Tuple(err_kv) = errors[0].view() {
                 assert_eq!(atom_str_of(&err_kv[0]), Some("module_not_defined"));
                 assert_eq!(atom_str_of(&err_kv[1]), Some("lib"));
             } else {

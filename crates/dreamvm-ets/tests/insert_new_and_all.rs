@@ -4,7 +4,7 @@
 //! `ets:insert_new/2` as the atomic insert-if-absent primitive.
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 fn make_pid(id: u32) -> ErlPid {
@@ -17,7 +17,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
@@ -36,13 +36,13 @@ fn list_to_vec(t: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = t.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Cons(b) => {
-                let (head, tail) = *b;
+        match cur.into_repr_owned() {
+            ReprOwned::Cons(b_h, b_t) => {
+                let (head, tail) = (b_h, b_t);
                 out.push(head);
                 cur = tail;
             }
-            Repr::Nil => break,
+            ReprOwned::Nil => break,
             _ => panic!("not a proper list"),
         }
     }
@@ -74,7 +74,10 @@ fn insert_new_inserts_when_keys_are_fresh() {
         .expect("insert_new must not fail on a fresh table");
     assert!(inserted, "first insert must succeed");
     let looked = reg.lookup(&tid, &owner, int(1)).unwrap();
-    assert!(matches!(looked.0, Repr::Cons(_)), "key must be present");
+    assert!(
+        matches!(looked.view(), ReprView::Cons(_, _)),
+        "key must be present"
+    );
 }
 
 #[test]
@@ -110,9 +113,9 @@ fn insert_new_rejects_existing_key_and_inserts_nothing() {
     let by_1 = reg.lookup(&tid, &owner, int(1)).unwrap();
     let elems_1 = list_to_vec(&by_1);
     assert_eq!(elems_1.len(), 1);
-    match &elems_1[0].0 {
-        Repr::Tuple(t) => match &t[1].0 {
-            Repr::Int(n) => assert_eq!(*n, 100, "must keep original value"),
+    match elems_1[0].view() {
+        ReprView::Tuple(t) => match t[1].view() {
+            ReprView::Int(n) => assert_eq!(n, 100, "must keep original value"),
             other => panic!("value: {other:?}"),
         },
         other => panic!("expected tuple, got {other:?}"),
@@ -120,7 +123,7 @@ fn insert_new_rejects_existing_key_and_inserts_nothing() {
 
     let by_2 = reg.lookup(&tid, &owner, int(2)).unwrap();
     assert!(
-        matches!(by_2.0, Repr::Nil),
+        matches!(by_2.view(), ReprView::Nil),
         "key 2 must not have been inserted (atomic rollback)"
     );
 }
@@ -151,7 +154,10 @@ fn insert_new_rejects_internal_duplicate_in_batch() {
         .unwrap();
     assert!(!inserted, "must reject an internally-duplicated batch");
     let by_7 = reg.lookup(&tid, &owner, int(7)).unwrap();
-    assert!(matches!(by_7.0, Repr::Nil), "nothing inserted on rejection");
+    assert!(
+        matches!(by_7.view(), ReprView::Nil),
+        "nothing inserted on rejection"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -193,12 +199,12 @@ fn all_table_terms_returns_named_atom_and_anon_tid() {
     let mut atoms = 0;
     let mut ints = 0;
     for t in &terms {
-        match &t.0 {
-            Repr::Atom(a) => {
+        match t.view() {
+            ReprView::Atom(a) => {
                 atoms += 1;
                 assert_eq!(a.atom().as_str(), "a_named_table");
             }
-            Repr::Int(_) | Repr::Tuple(_) => {
+            ReprView::Int(_) | ReprView::Tuple(_) => {
                 // TableId::to_term may render as an int or as a tuple wrapper
                 // depending on the registry's representation -- accept either,
                 // and verify it matches the anon id's own term.

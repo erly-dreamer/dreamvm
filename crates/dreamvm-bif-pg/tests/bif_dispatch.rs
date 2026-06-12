@@ -26,7 +26,7 @@ use dreamvm_bif_pg::term_conv::{
 };
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
 use dreamvm_error::{BifReturn, Class};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_pg_tokio::PgClient;
@@ -42,7 +42,7 @@ fn atom_index(name: &str) -> AtomIndex {
 }
 
 fn atom_term(name: &str) -> Term {
-    Term(Repr::Atom(atom_index(name)))
+    Term::atom_indexed(atom_index(name))
 }
 
 fn etf_atom(name: &str) -> EtfTerm {
@@ -173,7 +173,7 @@ fn dream_to_etf_group_proper_list() {
     // Build [atom_workers, 42].
     let workers = atom_term("workers");
     let forty_two = Term::int(42);
-    let list = Term::cons(workers, Term::cons(forty_two, Term(Repr::Nil)));
+    let list = Term::cons(workers, Term::cons(forty_two, Term::nil()));
     let etf = dream_to_etf_group(&list).expect("convert list group");
     match etf {
         EtfTerm::List { elements, tail } => {
@@ -213,7 +213,7 @@ fn dream_to_etf_group_non_value_is_unsupported() {
 fn etf_pids_to_dream_list_empty_is_nil() {
     let result = etf_pids_to_dream_list(vec![]);
     assert!(
-        matches!(result.0, Repr::Nil),
+        matches!(result.view(), ReprView::Nil),
         "expected Nil, got {result:?}"
     );
 }
@@ -223,21 +223,21 @@ fn etf_pids_to_dream_list_empty_is_nil() {
 fn etf_pids_to_dream_list_single_pid() {
     let pid = make_erl_pid();
     let result = etf_pids_to_dream_list(vec![pid.clone()]);
-    match result.into_repr() {
-        Repr::Cons(cell) => {
+    match result.into_repr_owned() {
+        ReprOwned::Cons(cell_h, cell_t) => {
             // Head should be a Pid; tail should be Nil.
             assert!(
-                matches!(cell.0.0, Repr::Pid(_)),
+                matches!(cell_h.view(), ReprView::Pid(_)),
                 "head must be a Pid, got {:?}",
-                cell.0
+                cell_h
             );
             assert!(
-                matches!(cell.1.0, Repr::Nil),
+                matches!(cell_t.view(), ReprView::Nil),
                 "tail must be Nil, got {:?}",
-                cell.1
+                cell_t
             );
             // Verify pid identity.
-            if let Repr::Pid(dream_pid) = &cell.0.0 {
+            if let ReprView::Pid(dream_pid) = cell_h.view() {
                 assert_eq!(dream_pid.inner(), &pid);
             }
         }
@@ -258,22 +258,22 @@ fn etf_pids_to_dream_list_two_pids_preserves_order() {
     let mut items = Vec::new();
     let mut cursor = result;
     loop {
-        match cursor.into_repr() {
-            Repr::Cons(cell) => {
-                items.push(cell.0.clone());
-                cursor = cell.1;
+        match cursor.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => {
+                items.push(cell_h.clone());
+                cursor = cell_t;
             }
-            Repr::Nil => break,
+            ReprOwned::Nil => break,
             other => panic!("unexpected tail: {other:?}"),
         }
     }
     assert_eq!(items.len(), 2);
-    if let Repr::Pid(p) = &items[0].0 {
+    if let ReprView::Pid(p) = items[0].view() {
         assert_eq!(p.inner(), &pid0, "first pid should be pid0");
     } else {
         panic!("items[0] not a Pid: {:?}", items[0]);
     }
-    if let Repr::Pid(p) = &items[1].0 {
+    if let ReprView::Pid(p) = items[1].view() {
         assert_eq!(p.inner(), &pid1, "second pid should be pid1");
     } else {
         panic!("items[1] not a Pid: {:?}", items[1]);
@@ -290,7 +290,7 @@ fn etf_groups_to_dream_list_empty_is_nil() {
     let table = fresh_atom_table();
     let result = etf_groups_to_dream_list(vec![], &table).expect("convert groups");
     assert!(
-        matches!(result.0, Repr::Nil),
+        matches!(result.view(), ReprView::Nil),
         "expected Nil, got {result:?}"
     );
 }
@@ -301,20 +301,20 @@ fn etf_groups_to_dream_list_atom_group() {
     let table = fresh_atom_table();
     let groups = vec![etf_atom("workers")];
     let result = etf_groups_to_dream_list(groups, &table).expect("convert groups");
-    match result.into_repr() {
-        Repr::Cons(cell) => {
+    match result.into_repr_owned() {
+        ReprOwned::Cons(cell_h, cell_t) => {
             assert!(
-                matches!(cell.0.0, Repr::Atom(_)),
+                matches!(cell_h.view(), ReprView::Atom(_)),
                 "head must be an Atom, got {:?}",
-                cell.0
+                cell_h
             );
-            if let Repr::Atom(idx) = &cell.0.0 {
+            if let ReprView::Atom(idx) = cell_h.view() {
                 assert_eq!(idx.atom().as_str(), "workers");
             }
             assert!(
-                matches!(cell.1.0, Repr::Nil),
+                matches!(cell_t.view(), ReprView::Nil),
                 "tail must be Nil, got {:?}",
-                cell.1
+                cell_t
             );
         }
         other => panic!("expected Cons, got {other:?}"),
@@ -327,12 +327,12 @@ fn etf_groups_to_dream_list_binary_group() {
     let table = fresh_atom_table();
     let groups = vec![EtfTerm::Binary(b"my_channel".to_vec())];
     let result = etf_groups_to_dream_list(groups, &table).expect("convert groups");
-    match result.into_repr() {
-        Repr::Cons(cell) => {
+    match result.into_repr_owned() {
+        ReprOwned::Cons(cell_h, _cell_t) => {
             assert!(
-                matches!(&cell.0.0, Repr::Binary(b) if b.as_slice() == b"my_channel"),
+                matches!(cell_h.view(), ReprView::Binary(b) if b == b"my_channel"),
                 "head must be Binary(my_channel), got {:?}",
-                cell.0
+                cell_h
             );
         }
         other => panic!("expected Cons, got {other:?}"),
@@ -496,15 +496,15 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
     let mut items: Vec<String> = Vec::new();
     let mut cursor = result;
     loop {
-        match cursor.into_repr() {
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Atom(idx) => items.push(idx.atom().as_str().to_string()),
+        match cursor.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Atom(idx) => items.push(idx.atom().as_str().to_string()),
                     other => panic!("expected Atom in group list, got {other:?}"),
                 }
-                cursor = cell.1;
+                cursor = cell_t;
             }
-            Repr::Nil => break,
+            ReprOwned::Nil => break,
             other => panic!("expected proper list tail, got {other:?}"),
         }
     }
@@ -535,7 +535,7 @@ fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
         .expect("get_members/2 must be registered");
 
     let bif_return = dispatch
-        .dispatch(id, &[Term(Repr::Int(42)), atom_term("workers")])
+        .dispatch(id, &[Term::int(42), atom_term("workers")])
         .expect("non-atom Scope must return [] not raise");
 
     let result = match bif_return {
@@ -546,7 +546,7 @@ fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
         }
     };
     assert!(
-        matches!(result.0, Repr::Nil),
+        matches!(result.view(), ReprView::Nil),
         "non-atom Scope must yield [], got {result:?}"
     );
 }
@@ -577,7 +577,7 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
         }
     };
     assert!(
-        matches!(result.0, Repr::Nil),
+        matches!(result.view(), ReprView::Nil),
         "non-atom Scope must yield [], got {result:?}"
     );
 }
@@ -599,12 +599,12 @@ fn pg_bif_dispatch_which_groups_non_atom_scope_raises_function_clause() {
         .expect("which_groups/1 must be registered");
 
     let exc = dispatch
-        .dispatch(id, &[Term(Repr::Int(42))])
+        .dispatch(id, &[Term::int(42)])
         .expect_err("non-atom Scope must raise");
 
     assert_eq!(exc.class, Class::Error, "function_clause is error-class");
-    match &exc.value.0 {
-        Repr::Atom(idx) => assert_eq!(
+    match exc.value.view() {
+        ReprView::Atom(idx) => assert_eq!(
             idx.atom().as_str(),
             "function_clause",
             "reason must be the function_clause atom"
@@ -647,7 +647,7 @@ fn dream_to_etf_group_non_finite_float_is_unsupported() {
 fn dream_to_etf_group_bigint_converts() {
     use num_bigint::BigInt as NumBigInt;
     let big = NumBigInt::parse_bytes(b"123456789012345678901234567890", 10).expect("bigint");
-    let t = Term(Repr::BigInt(Box::new(big.clone())));
+    let t = Term::bigint(big.clone());
     let etf = dream_to_etf_group(&t).expect("bigint group is a valid term()");
     match etf {
         EtfTerm::BigInt(b) => {
@@ -721,12 +721,12 @@ fn dream_to_etf_group_map_converts() {
 fn etf_to_dream_group_round_trips_map_key() {
     let table = fresh_atom_table();
     // #{workers => 1}
-    let original = Term::map_from_pairs(vec![(atom_term("workers"), Term(Repr::Int(1)))]);
+    let original = Term::map_from_pairs(vec![(atom_term("workers"), Term::int(1))]);
     let etf = dream_to_etf_group(&original).expect("map group encodes");
     let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("map group decodes");
-    match decoded.into_repr() {
-        Repr::Cons(cell) => assert_eq!(
-            cell.0, original,
+    match decoded.into_repr_owned() {
+        ReprOwned::Cons(cell_h, _cell_t) => assert_eq!(
+            cell_h, original,
             "decoded map group must equal the original map term"
         ),
         other => panic!("expected a one-element list, got {other:?}"),
@@ -742,9 +742,9 @@ fn etf_to_dream_group_round_trips_port_key() {
     let original = Term::port(dreamvm_term::Port::new(erly_symbols::Port::new(node, 7, 1)));
     let etf = dream_to_etf_group(&original).expect("port group encodes");
     let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("port group decodes");
-    match decoded.into_repr() {
-        Repr::Cons(cell) => assert_eq!(
-            cell.0, original,
+    match decoded.into_repr_owned() {
+        ReprOwned::Cons(cell_h, _cell_t) => assert_eq!(
+            cell_h, original,
             "decoded port group must equal the original port term"
         ),
         other => panic!("expected a one-element list, got {other:?}"),
@@ -808,8 +808,8 @@ fn pg_bif_error_stopped_scope_badrpc_maps_to_badarg() {
     let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
 
     assert_eq!(exc.class, Class::Error);
-    match &exc.value.0 {
-        Repr::Atom(idx) => assert_eq!(
+    match exc.value.view() {
+        ReprView::Atom(idx) => assert_eq!(
             idx.atom().as_str(),
             "badarg",
             "stopped scope must re-raise error:badarg"
@@ -829,15 +829,15 @@ fn pg_bif_error_node_down_maps_to_pg_error_tuple() {
     let exc = dreamvm_bif_pg::PgBifError::Client(client_err).into_exception();
 
     assert_eq!(exc.class, Class::Error);
-    match &exc.value.0 {
-        Repr::Tuple(elems) => {
+    match exc.value.view() {
+        ReprView::Tuple(elems) => {
             assert_eq!(elems.len(), 2, "pg_error reason is a 2-tuple");
-            match &elems[0].0 {
-                Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "pg_error"),
+            match elems[0].view() {
+                ReprView::Atom(idx) => assert_eq!(idx.atom().as_str(), "pg_error"),
                 other => panic!("expected pg_error tag atom, got {other:?}"),
             }
             assert!(
-                matches!(&elems[1].0, Repr::Binary(_)),
+                matches!(elems[1].view(), ReprView::Binary(_)),
                 "second element is a message binary, got {:?}",
                 elems[1]
             );
@@ -895,11 +895,11 @@ fn pg_bif_dispatch_client_error_surfaces_as_exception_not_term() {
         Class::Error,
         "PgClientError must raise error-class exception"
     );
-    match &exc.value.0 {
-        Repr::Tuple(elems) => {
+    match exc.value.view() {
+        ReprView::Tuple(elems) => {
             assert_eq!(elems.len(), 2, "exception reason is {{pg_error, Msg}}");
-            match &elems[0].0 {
-                Repr::Atom(idx) => assert_eq!(
+            match elems[0].view() {
+                ReprView::Atom(idx) => assert_eq!(
                     idx.atom().as_str(),
                     "pg_error",
                     "exception tag must be pg_error, not a plain term like {{error, _}}"
@@ -947,8 +947,8 @@ fn pg_bif_dispatch_stopped_scope_surfaces_as_badarg_exception() {
         Class::Error,
         "stopped scope must raise error-class"
     );
-    match &exc.value.0 {
-        Repr::Atom(idx) => assert_eq!(
+    match exc.value.view() {
+        ReprView::Atom(idx) => assert_eq!(
             idx.atom().as_str(),
             "badarg",
             "stopped scope must produce error:badarg exception"

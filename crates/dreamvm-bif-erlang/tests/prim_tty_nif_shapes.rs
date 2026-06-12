@@ -44,7 +44,7 @@
 //! - `lib/kernel/src/prim_tty.erl:337` `case tigetnum("co") of {ok, Cs} -> Cs; _ -> default`
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -60,7 +60,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list_cons(head: Term, tail: Term) -> Term {
@@ -129,7 +129,7 @@ fn tigetnum_nif_returns_bare_integer_on_known_cap() {
     // When terminfo is not loaded or "co" is absent, tgetnum returns -1.
     // Either way: always an integer.
     assert!(
-        matches!(result.0, Repr::Int(_)),
+        matches!(result.view(), ReprView::Int(_)),
         "tigetnum_nif must return a bare integer, got {:?}. \
          OTP C NIF: `enif_make_int(env, tgetnum((char*)CAP.data))` \
          (prim_tty_nif.c:841). Previous DREAM bug: returned {{ok, N}} \
@@ -137,7 +137,7 @@ fn tigetnum_nif_returns_bare_integer_on_known_cap() {
         result
     );
     // Sanity: the value must be -1 (not present) or a non-negative column count.
-    if let Repr::Int(n) = result.0 {
+    if let ReprView::Int(n) = result.view() {
         assert!(
             n == -1 || n > 0,
             "tigetnum_nif result must be -1 (absent) or positive (col count), got {n}"
@@ -205,7 +205,7 @@ fn tigetflag_nif_returns_boolean_atom_with_wrapper_shape() {
     let result = call(&t, "tigetflag_nif", &[arg]).expect("tigetflag_nif([\"xn\", 0])");
     // Must be the atom `true` or `false`.
     assert!(
-        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false"),
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false"),
         "tigetflag_nif must return atom true or false, got {:?}. \
          OTP C NIF prim_tty_nif.c:852: `if (tgetflag(...)) return atom_true; return atom_false;`",
         result
@@ -285,12 +285,12 @@ fn tigetstr_nif_result_shape_is_ok_binary_or_false() {
     let arg = list(&[cap_name, int(0)]);
     let result = call(&t, "tigetstr_nif", &[arg]).expect("tigetstr_nif sgr0");
     // Valid results: {ok, Binary} (cap loaded) or false (terminfo absent).
-    let valid = match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
-                && matches!(&elems[1].0, Repr::Binary(_))
+    let valid = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
+                && matches!(elems[1].view(), ReprView::Binary(_))
         }
-        Repr::Atom(a) => a.atom().as_str() == "false",
+        ReprView::Atom(a) => a.atom().as_str() == "false",
         _ => false,
     };
     assert!(
@@ -340,10 +340,10 @@ fn wcwidth_control_char_returns_error_not_printable() {
     // Codepoint 1 (SOH) is a control character, wcwidth returns -1 -> {error, not_printable}
     let result = call(&t, "wcwidth", &[int(1)]).expect("wcwidth control");
     assert!(
-        matches!(&result.0, Repr::Tuple(elems)
+        matches!(result.view(), ReprView::Tuple(elems)
             if elems.len() == 2
-            && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error")
-            && matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "not_printable")),
+            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+            && matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "not_printable")),
         "wcwidth for control char must return {{error, not_printable}}, got {:?}. \
          OTP C NIF prim_tty_nif.c:316.",
         result

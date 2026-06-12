@@ -73,7 +73,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// `erlang:decode_packet(Type, Bin, Options) -> {ok, Packet, Rest}
 ///                                            | {more, Length}
@@ -92,18 +92,18 @@ pub fn bif_decode_packet_3(
     opts_term: Term,
 ) -> Result<Term, Exception> {
     // Decode the packet type -- atom or integer.
-    let ptype = match &type_term.0 {
-        Repr::Atom(a) => {
+    let ptype = match type_term.view() {
+        ReprView::Atom(a) => {
             PacketType::from_atom(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
         }
-        Repr::Int(i) => PacketType::from_int(*i).ok_or_else(Exception::badarg_no_interner)?,
+        ReprView::Int(i) => PacketType::from_int(i).ok_or_else(Exception::badarg_no_interner)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
     // Bin must be a binary.
-    let bytes: Vec<u8> = match &bin_term.0 {
-        Repr::Binary(b) => (**b).clone(),
-        Repr::Nil => Vec::new(),
+    let bytes: Vec<u8> = match bin_term.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Nil => Vec::new(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -612,17 +612,17 @@ fn extract_packet_size(opts: &Term) -> Result<Option<usize>, Exception> {
     // Walk a proper list of `{packet_size, N}` tuples (plus other keys).
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Ok(None),
-            Repr::Cons(c) => {
-                let head = &c.0;
-                if let Repr::Tuple(items) = &head.0
+        match cur.view() {
+            ReprView::Nil => return Ok(None),
+            ReprView::Cons(c_h, c_t) => {
+                let head = &c_h;
+                if let ReprView::Tuple(items) = head.view()
                     && items.len() == 2
-                    && let Repr::Atom(a) = &items[0].0
+                    && let ReprView::Atom(a) = items[0].view()
                     && a.atom().as_str() == "packet_size"
                 {
-                    let val = match &items[1].0 {
-                        Repr::Int(n) if *n >= 0 => *n as usize,
+                    let val = match items[1].view() {
+                        ReprView::Int(n) if n >= 0 => n as usize,
                         _ => return Err(Exception::badarg_no_interner()),
                     };
                     if val == 0 {
@@ -630,7 +630,7 @@ fn extract_packet_size(opts: &Term) -> Result<Option<usize>, Exception> {
                     }
                     return Ok(Some(val));
                 }
-                cur = &c.1;
+                cur = c_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -707,14 +707,14 @@ mod tests {
         let mut out = Vec::new();
         let mut cur = t;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    match &cell.0.0 {
-                        Repr::Int(n) => out.push(*n as u8),
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    match cell_h.view() {
+                        ReprView::Int(n) => out.push(n as u8),
                         _ => panic!("charlist element not integer"),
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => panic!("not a proper list: {:?}", cur.0),
             }
@@ -735,35 +735,35 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http_bin"),
             binary(b"GET /foo HTTP/1.1\r\nrest"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
                 // Packet = {http_request, 'GET', {abs_path, <<"/foo">>}, {1,1}}
-                match &items[1].0 {
-                    Repr::Tuple(p) => {
+                match items[1].view() {
+                    ReprView::Tuple(p) => {
                         assert_eq!(p.len(), 4);
                         // Method = atom 'GET'
-                        match &p[1].0 {
-                            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "GET"),
+                        match p[1].view() {
+                            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "GET"),
                             _ => panic!("method not atom"),
                         }
                         // Target = {abs_path, <<"/foo">>}
-                        match &p[2].0 {
-                            Repr::Tuple(uri) => {
+                        match p[2].view() {
+                            ReprView::Tuple(uri) => {
                                 assert_eq!(uri.len(), 2);
-                                match &uri[0].0 {
-                                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "abs_path"),
+                                match uri[0].view() {
+                                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "abs_path"),
                                     _ => panic!("not abs_path"),
                                 }
-                                match &uri[1].0 {
-                                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"/foo"),
+                                match uri[1].view() {
+                                    ReprView::Binary(b) => assert_eq!(b, b"/foo"),
                                     _ => panic!("abs_path not binary for http_bin"),
                                 }
                             }
@@ -772,8 +772,8 @@ mod tests {
                     }
                     _ => panic!("packet not tuple"),
                 }
-                match &items[2].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"rest"),
+                match items[2].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"rest"),
                     _ => panic!("not binary rest"),
                 }
             }
@@ -788,13 +788,13 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http_bin"),
             binary(b"PATCH /x HTTP/1.1\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => match &p[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"PATCH"),
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => match p[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"PATCH"),
                     _ => panic!("unknown method should be binary for http_bin"),
                 },
                 _ => panic!("packet not tuple"),
@@ -808,15 +808,15 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http_bin"),
             binary(b"GET /foo HTTP/1.1"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
         // {more, undefined}
-        match &result.0 {
-            Repr::Tuple(items) => {
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 2);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
                     _ => panic!("not more"),
                 }
             }
@@ -833,37 +833,37 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("httph_bin"),
             binary(b"Host: example.com\r\nrest"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[1].0 {
-                    Repr::Tuple(p) => {
+                match items[1].view() {
+                    ReprView::Tuple(p) => {
                         assert_eq!(p.len(), 5);
-                        match &p[0].0 {
-                            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "http_header"),
+                        match p[0].view() {
+                            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "http_header"),
                             _ => panic!("not http_header"),
                         }
                         // bit = 14 (1-based index of "Host")
-                        match &p[1].0 {
-                            Repr::Int(n) => assert_eq!(*n, 14),
+                        match p[1].view() {
+                            ReprView::Int(n) => assert_eq!(n, 14),
                             _ => panic!("bit not integer"),
                         }
                         // name = atom 'Host'
-                        match &p[2].0 {
-                            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "Host"),
+                        match p[2].view() {
+                            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "Host"),
                             _ => panic!("field name not atom for known header"),
                         }
                         // oname = <<"Host">> (binary for http_bin)
-                        match &p[3].0 {
-                            Repr::Binary(b) => assert_eq!(b.as_slice(), b"Host"),
+                        match p[3].view() {
+                            ReprView::Binary(b) => assert_eq!(b, b"Host"),
                             _ => panic!("oname not binary for http_bin"),
                         }
                         // value = <<"example.com">>
-                        match &p[4].0 {
-                            Repr::Binary(b) => assert_eq!(b.as_slice(), b"example.com"),
+                        match p[4].view() {
+                            ReprView::Binary(b) => assert_eq!(b, b"example.com"),
                             _ => panic!("value not binary"),
                         }
                     }
@@ -880,18 +880,18 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("httph_bin"),
             binary(b"X-Custom: value\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => {
-                    match &p[1].0 {
-                        Repr::Int(n) => assert_eq!(*n, 0, "bit must be 0 for unknown header"),
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => {
+                    match p[1].view() {
+                        ReprView::Int(n) => assert_eq!(n, 0, "bit must be 0 for unknown header"),
                         _ => panic!("bit not integer"),
                     }
-                    match &p[2].0 {
-                        Repr::Binary(b) => assert_eq!(b.as_slice(), b"X-Custom"),
+                    match p[2].view() {
+                        ReprView::Binary(b) => assert_eq!(b, b"X-Custom"),
                         _ => panic!("unknown header name not binary for httph_bin"),
                     }
                 }
@@ -904,11 +904,11 @@ mod tests {
     #[test]
     fn http_header_eoh() {
         let result =
-            bif_decode_packet_3_inner(type_atom("httph_bin"), binary(b"\r\nrest"), Term(Repr::Nil))
+            bif_decode_packet_3_inner(type_atom("httph_bin"), binary(b"\r\nrest"), Term::nil())
                 .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "http_eoh"),
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "http_eoh"),
                 _ => panic!("not http_eoh"),
             },
             _ => panic!("not tuple"),
@@ -927,13 +927,13 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http"),
             binary(b"GET / HTTP/1.1\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => match &p[1].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "GET"),
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => match p[1].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "GET"),
                     _ => panic!("known method must be atom for http"),
                 },
                 _ => panic!("packet not tuple"),
@@ -950,14 +950,14 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http"),
             binary(b"GET /foo HTTP/1.1\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => match &p[2].0 {
-                    Repr::Tuple(uri) => match &uri[1].0 {
-                        Repr::Cons(_) | Repr::Nil => {
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => match p[2].view() {
+                    ReprView::Tuple(uri) => match uri[1].view() {
+                        ReprView::Cons(_, _) | ReprView::Nil => {
                             let bytes = charlist_to_bytes(&uri[1]);
                             assert_eq!(bytes, b"/foo", "abs_path must be charlist for http");
                         }
@@ -977,13 +977,13 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("http"),
             binary(b"PATCH /x HTTP/1.1\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => match &p[1].0 {
-                    Repr::Cons(_) | Repr::Nil => {
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => match p[1].view() {
+                    ReprView::Cons(_, _) | ReprView::Nil => {
                         let bytes = charlist_to_bytes(&p[1]);
                         assert_eq!(bytes, b"PATCH");
                     }
@@ -1003,25 +1003,25 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("httph"),
             binary(b"Host: example.com\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => {
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => {
                     // bit = 14
-                    match &p[1].0 {
-                        Repr::Int(n) => assert_eq!(*n, 14),
+                    match p[1].view() {
+                        ReprView::Int(n) => assert_eq!(n, 14),
                         _ => panic!("bit not integer"),
                     }
                     // name = atom 'Host'
-                    match &p[2].0 {
-                        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "Host"),
+                    match p[2].view() {
+                        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "Host"),
                         _ => panic!("known header name not atom for httph"),
                     }
                     // value = charlist "example.com"
-                    match &p[4].0 {
-                        Repr::Cons(_) | Repr::Nil => {
+                    match p[4].view() {
+                        ReprView::Cons(_, _) | ReprView::Nil => {
                             let bytes = charlist_to_bytes(&p[4]);
                             assert_eq!(bytes, b"example.com");
                         }
@@ -1040,18 +1040,18 @@ mod tests {
         let result = bif_decode_packet_3_inner(
             type_atom("httph"),
             binary(b"X-Custom: value\r\n"),
-            Term(Repr::Nil),
+            Term::nil(),
         )
         .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[1].0 {
-                Repr::Tuple(p) => {
-                    match &p[1].0 {
-                        Repr::Int(n) => assert_eq!(*n, 0),
+        match result.view() {
+            ReprView::Tuple(items) => match items[1].view() {
+                ReprView::Tuple(p) => {
+                    match p[1].view() {
+                        ReprView::Int(n) => assert_eq!(n, 0),
                         _ => panic!("bit not integer"),
                     }
-                    match &p[2].0 {
-                        Repr::Cons(_) | Repr::Nil => {
+                    match p[2].view() {
+                        ReprView::Cons(_, _) | ReprView::Nil => {
                             let bytes = charlist_to_bytes(&p[2]);
                             assert_eq!(bytes, b"X-Custom");
                         }
@@ -1072,21 +1072,21 @@ mod tests {
     fn raw_returns_whole_buffer() {
         // decode_packet(raw, <<"hello">>, []) -> {ok, <<"hello">>, <<>>}
         // OTP: TCP_PB_RAW -- if n > 0, return all n bytes as one packet.
-        let result = bif_decode_packet_3_inner(type_atom("raw"), binary(b"hello"), Term(Repr::Nil))
-            .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        let result =
+            bif_decode_packet_3_inner(type_atom("raw"), binary(b"hello"), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
-                match &items[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"hello"),
+                match items[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"hello"),
                     _ => panic!("packet not binary"),
                 }
-                match &items[2].0 {
-                    Repr::Binary(b) => assert!(b.is_empty(), "rest must be empty"),
+                match items[2].view() {
+                    ReprView::Binary(b) => assert!(b.is_empty(), "rest must be empty"),
                     _ => panic!("rest not binary"),
                 }
             }
@@ -1098,12 +1098,12 @@ mod tests {
     fn raw_integer_zero_alias() {
         // decode_packet(0, <<"hi">>, []) == decode_packet(raw, <<"hi">>, [])
         let result =
-            bif_decode_packet_3_inner(Term::int(0), binary(b"hi"), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(Term::int(0), binary(b"hi"), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
             }
@@ -1115,12 +1115,12 @@ mod tests {
     fn raw_empty_buffer_returns_more() {
         // decode_packet(raw, <<>>, []) -> {more, undefined}
         let result =
-            bif_decode_packet_3_inner(type_atom("raw"), binary(b""), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(type_atom("raw"), binary(b""), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 2);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
                     _ => panic!("not more"),
                 }
             }
@@ -1138,20 +1138,20 @@ mod tests {
         // OTP: TCP_PB_1 -- 1-byte header encodes body length.
         let buf = [3u8, b'a', b'b', b'c', b'x'];
         let result =
-            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
-                match &items[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                match items[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"abc"),
                     _ => panic!("body not binary"),
                 }
-                match &items[2].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"x"),
+                match items[2].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"x"),
                     _ => panic!("rest not binary"),
                 }
             }
@@ -1162,18 +1162,17 @@ mod tests {
     #[test]
     fn sized1_more_when_header_missing() {
         // decode_packet(1, <<>>, []) -> {more, undefined}
-        let result =
-            bif_decode_packet_3_inner(Term::int(1), binary(b""), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        let result = bif_decode_packet_3_inner(Term::int(1), binary(b""), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 2);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
                     _ => panic!("not more"),
                 }
                 // undefined when we can't even read the header
-                match &items[1].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undefined"),
+                match items[1].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "undefined"),
                     _ => panic!("expected undefined"),
                 }
             }
@@ -1186,16 +1185,16 @@ mod tests {
         // decode_packet(1, <<5, $a, $b>>, []) -> {more, 6}  (need 1+5=6 total)
         let buf = [5u8, b'a', b'b'];
         let result =
-            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 2);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
                     _ => panic!("not more"),
                 }
-                match &items[1].0 {
-                    Repr::Int(n) => assert_eq!(*n, 6),
+                match items[1].view() {
+                    ReprView::Int(n) => assert_eq!(n, 6),
                     _ => panic!("expected integer total"),
                 }
             }
@@ -1208,12 +1207,12 @@ mod tests {
         // decode_packet(2, <<0, 3, $a, $b, $c>>, []) -> {ok, <<"abc">>, <<>>}
         let buf = [0u8, 3u8, b'a', b'b', b'c'];
         let result =
-            bif_decode_packet_3_inner(Term::int(2), binary(&buf), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(Term::int(2), binary(&buf), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                match items[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"abc"),
                     _ => panic!("body not binary"),
                 }
             }
@@ -1226,20 +1225,20 @@ mod tests {
         // decode_packet(4, <<0,0,0,3,$a,$b,$c,$d>>, []) -> {ok, <<"abc">>, <<"d">>}
         let buf = [0u8, 0, 0, 3, b'a', b'b', b'c', b'd'];
         let result =
-            bif_decode_packet_3_inner(Term::int(4), binary(&buf), Term(Repr::Nil)).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+            bif_decode_packet_3_inner(Term::int(4), binary(&buf), Term::nil()).expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
-                match &items[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                match items[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"abc"),
                     _ => panic!("body not binary"),
                 }
-                match &items[2].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"d"),
+                match items[2].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"d"),
                     _ => panic!("rest not binary"),
                 }
             }
@@ -1256,12 +1255,12 @@ mod tests {
         buf.extend_from_slice(b"0123456789");
         let opts = Term::cons(
             Term::tuple(vec![type_atom("packet_size"), Term::int(5)]),
-            Term(Repr::Nil),
+            Term::nil(),
         );
         let result = bif_decode_packet_3_inner(Term::int(1), binary(&buf), opts).expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => match &items[0].0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error"),
+        match result.view() {
+            ReprView::Tuple(items) => match items[0].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error"),
                 _ => panic!("not error"),
             },
             _ => panic!("not tuple"),
@@ -1277,21 +1276,21 @@ mod tests {
         // decode_packet(line, <<"hello\nworld">>, []) -> {ok, <<"hello\n">>, <<"world">>}
         // OTP: TCP_PB_LINE_LF -- newline included in packet.
         let result =
-            bif_decode_packet_3_inner(type_atom("line"), binary(b"hello\nworld"), Term(Repr::Nil))
+            bif_decode_packet_3_inner(type_atom("line"), binary(b"hello\nworld"), Term::nil())
                 .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 3);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
                     _ => panic!("not ok"),
                 }
-                match &items[1].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"hello\n"),
+                match items[1].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"hello\n"),
                     _ => panic!("packet not binary"),
                 }
-                match &items[2].0 {
-                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"world"),
+                match items[2].view() {
+                    ReprView::Binary(b) => assert_eq!(b, b"world"),
                     _ => panic!("rest not binary"),
                 }
             }
@@ -1302,14 +1301,13 @@ mod tests {
     #[test]
     fn line_no_newline_returns_more() {
         // decode_packet(line, <<"hello">>, []) -> {more, undefined}
-        let result =
-            bif_decode_packet_3_inner(type_atom("line"), binary(b"hello"), Term(Repr::Nil))
-                .expect("ok");
-        match &result.0 {
-            Repr::Tuple(items) => {
+        let result = bif_decode_packet_3_inner(type_atom("line"), binary(b"hello"), Term::nil())
+            .expect("ok");
+        match result.view() {
+            ReprView::Tuple(items) => {
                 assert_eq!(items.len(), 2);
-                match &items[0].0 {
-                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                match items[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
                     _ => panic!("not more"),
                 }
             }

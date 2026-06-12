@@ -85,7 +85,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, SortedMap, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, SortedMap, Term};
 use rustix::termios::{self, OptionalActions, Termios};
 
 // ---------------------------------------------------------------------------
@@ -254,7 +254,7 @@ fn with_state<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&ShellState) -> Result<R, Exception>,
 {
-    let Repr::Resource(r) = &term.0 else {
+    let ReprView::Resource(r) = term.view() else {
         return Err(badarg());
     };
     if r.type_name() != std::any::type_name::<ShellState>() {
@@ -276,8 +276,8 @@ where
 /// `prim_tty:tty_create/1` is called with one of these atoms by
 /// `prim_tty:init/1` (`{ofd, stdout}` in the options map).
 fn fd_atom_to_raw(t: &Term) -> Option<(i32, i32)> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "stdin" => Some((0, 1)),
             "stdout" => Some((0, 1)),
             "stderr" => Some((0, 2)),
@@ -323,8 +323,8 @@ pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
 pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception> {
     // Extract `input` mode from the options map. OTP options is a map
     // with `input => raw | cooked | disabled` and `output => raw | cooked`.
-    let input_mode = match &options.0 {
-        Repr::Map(m) => map_get_atom(m, "input").unwrap_or_else(|| "raw".to_string()),
+    let input_mode = match options.view() {
+        ReprView::Map(m) => map_get_atom(m, "input").unwrap_or_else(|| "raw".to_string()),
         _ => return Err(badarg()),
     };
 
@@ -393,9 +393,9 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
 /// `output` modes from the `tty_init` options map.
 fn map_get_atom(m: &SortedMap, key: &str) -> Option<String> {
     for (k, v) in m.iter() {
-        if let Repr::Atom(a) = &k.0
+        if let ReprView::Atom(a) = k.view()
             && a.atom().as_str() == key
-            && let Repr::Atom(av) = &v.0
+            && let ReprView::Atom(av) = v.view()
         {
             return Some(av.atom().as_str().to_string());
         }
@@ -426,8 +426,8 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 
     // Resolve atom fd name to fd_in (stdin) vs fd_out (stdout/stderr),
     // matching OTP's `tty_get_fd` atom dispatch (prim_tty_nif.c:228-239).
-    let use_fd_in = match &fd.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let use_fd_in = match fd.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "stdin" => true,
             "stdout" | "stderr" => false,
             _ => return Err(badarg()),
@@ -472,8 +472,8 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
     with_state(&tty, |state| match termios::tcgetwinsize(state.fd_out()) {
         Ok(ws) => Ok(ok_tuple(Term::tuple(vec![
-            Term(Repr::Int(ws.ws_col as i64)),
-            Term(Repr::Int(ws.ws_row as i64)),
+            Term::int(ws.ws_col as i64),
+            Term::int(ws.ws_row as i64),
         ]))),
         Err(_) => Ok(err_tuple(atom_enotsup())),
     })
@@ -643,15 +643,15 @@ fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
     // never as a list tail or the top-level term.
     let mut work: Vec<(&Term, bool)> = vec![(term, true)];
     while let Some((cur, is_tail)) = work.pop() {
-        match &cur.0 {
-            Repr::Nil => {}
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cur.view() {
+            ReprView::Nil => {}
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 work.push((tail, true));
                 work.push((head, false));
             }
-            Repr::Binary(v) => out.extend_from_slice(v),
-            Repr::Int(n) if !is_tail && (0..=255).contains(n) => out.push(*n as u8),
+            ReprView::Binary(v) => out.extend_from_slice(v),
+            ReprView::Int(n) if !is_tail && (0..=255).contains(&n) => out.push(n as u8),
             _ => return Err(badarg()),
         }
     }
@@ -686,8 +686,8 @@ fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "read_nif", arity = 3, cost = 1)]
 pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Term, Exception> {
     // Match OTP's cap: `n = n > 1024 ? 1024 : n;` (prim_tty_nif.c).
-    let n_req = match &n.0 {
-        Repr::Int(i) if *i >= 0 => (*i as usize).min(1024),
+    let n_req = match n.view() {
+        ReprView::Int(i) if i >= 0 => (i as usize).min(1024),
         _ => return Err(badarg()),
     };
 
@@ -756,7 +756,7 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
 /// targets Unix only in v0.6.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
 pub fn bif_prim_tty_sizeof_wchar() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(4)))
+    Ok(Term::int(4))
 }
 
 // ---------------------------------------------------------------------------
@@ -771,7 +771,7 @@ pub fn bif_prim_tty_sizeof_wchar() -> Result<Term, Exception> {
 /// the union of "would render visibly" cases.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
-    let Repr::Int(n) = cp.0 else {
+    let ReprView::Int(n) = cp.view() else {
         return Err(badarg());
     };
     let printable = u32::try_from(n)
@@ -808,7 +808,7 @@ pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
 /// (polish) since the immediate need is REPL prompt + ASCII echo.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
-    let Repr::Int(n) = cp.0 else {
+    let ReprView::Int(n) = cp.view() else {
         return Err(badarg());
     };
     let width = u32::try_from(n)
@@ -817,7 +817,7 @@ pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
         .map(width_estimate);
     match width {
         Some(-1) => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
-        Some(w) => Ok(Term(Repr::Int(w as i64))),
+        Some(w) => Ok(Term::int(w as i64)),
         None => Err(badarg()),
     }
 }
@@ -860,11 +860,11 @@ pub fn bif_prim_tty_wcswidth(list: Term) -> Result<Term, Exception> {
     let mut total: i64 = 0;
     let mut cursor = &list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(ok_tuple(Term(Repr::Int(total)))),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
-                let Repr::Int(n) = head.0 else {
+        match cursor.view() {
+            ReprView::Nil => return Ok(ok_tuple(Term::int(total))),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let ReprView::Int(n) = head.view() else {
                     return Err(badarg());
                 };
                 let Some(c) = u32::try_from(n).ok().and_then(char::from_u32) else {
@@ -1056,11 +1056,11 @@ pub fn bif_prim_tty_tinfo_nif() -> Result<Term, Exception> {
     let num_atom = cached_atom!(NUM, b"num");
     let str_atom = cached_atom!(STR, b"str");
     let entries = vec![
-        (bool_atom, Term(Repr::Nil)),
-        (num_atom, Term(Repr::Nil)),
-        (str_atom, Term(Repr::Nil)),
+        (bool_atom, Term::nil()),
+        (num_atom, Term::nil()),
+        (str_atom, Term::nil()),
     ];
-    Ok(Term(Repr::Map(Box::new(SortedMap::new(entries)))))
+    Ok(Term::map_from_sorted_map(SortedMap::new(entries)))
 }
 
 /// `prim_tty:tputs_nif(CapStrWithNul, ArgList) -> {ok, Binary}`.
@@ -1097,11 +1097,11 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
     let mut slot = 0usize;
     let mut cursor = &args;
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
-                let Repr::Int(n) = head.0 else {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let ReprView::Int(n) = head.view() else {
                     return Err(badarg());
                 };
                 if slot >= params.len() {
@@ -1141,11 +1141,11 @@ mod tests {
     }
 
     fn unwrap_ok_tuple(t: &Term) -> &Term {
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("not a tuple: {t:?}");
         };
         assert_eq!(elems.len(), 2);
-        let Repr::Atom(a) = &elems[0].0 else {
+        let ReprView::Atom(a) = elems[0].view() else {
             panic!("first elem not atom");
         };
         assert_eq!(a.atom().as_str(), "ok");
@@ -1155,10 +1155,12 @@ mod tests {
     #[test]
     fn tty_create_with_unknown_atom_returns_enotsup() {
         let r = bif_prim_tty_tty_create_inner(atom("not_a_real_fd")).expect("BIF return");
-        let Repr::Tuple(elems) = &r.0 else {
+        let ReprView::Tuple(elems) = r.view() else {
             panic!("expected error tuple")
         };
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        let ReprView::Atom(a) = elems[0].view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "error");
     }
 
@@ -1166,7 +1168,7 @@ mod tests {
     fn tty_create_stdout_returns_resource() {
         let r = bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
-        let Repr::Resource(res) = &inner.0 else {
+        let ReprView::Resource(res) = inner.view() else {
             panic!("expected resource")
         };
         assert!(res.type_name().contains("ShellState"));
@@ -1178,50 +1180,56 @@ mod tests {
             unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
                 .clone();
         let enc = bif_prim_tty_tty_encoding_inner(tty).expect("BIF return");
-        let Repr::Atom(a) = &enc.0 else { panic!() };
+        let ReprView::Atom(a) = enc.view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "utf8");
     }
 
     #[test]
     fn sizeof_wchar_is_four() {
         let r = bif_prim_tty_sizeof_wchar_inner().expect("BIF return");
-        assert_eq!(r, Term(Repr::Int(4)));
+        assert_eq!(r, Term::int(4));
     }
 
     #[test]
     fn isprint_ascii_letter_true() {
-        let r = bif_prim_tty_isprint_inner(Term(Repr::Int('A' as i64))).expect("BIF return");
+        let r = bif_prim_tty_isprint_inner(Term::int('A' as i64)).expect("BIF return");
         assert_eq!(r, atom_true());
     }
 
     #[test]
     fn isprint_control_char_false() {
-        let r = bif_prim_tty_isprint_inner(Term(Repr::Int(0x01))).expect("BIF return");
+        let r = bif_prim_tty_isprint_inner(Term::int(0x01)).expect("BIF return");
         assert_eq!(r, atom_false());
     }
 
     #[test]
     fn wcwidth_ascii_is_bare_one() {
         // The C NIF returns a BARE int (npwcwidth does arithmetic on it).
-        let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int('a' as i64))).expect("BIF return");
-        assert_eq!(r, Term(Repr::Int(1)));
+        let r = bif_prim_tty_wcwidth_inner(Term::int('a' as i64)).expect("BIF return");
+        assert_eq!(r, Term::int(1));
     }
 
     #[test]
     fn wcwidth_cjk_is_bare_two() {
         // U+4E2D '中'
-        let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int(0x4E2D))).expect("BIF return");
-        assert_eq!(r, Term(Repr::Int(2)));
+        let r = bif_prim_tty_wcwidth_inner(Term::int(0x4E2D)).expect("BIF return");
+        assert_eq!(r, Term::int(2));
     }
 
     #[test]
     fn wcwidth_control_char_is_not_printable_error() {
         // POSIX wcwidth(-1) -> {error, not_printable}; npwcwidth's first
         // clause matches exactly this tuple.
-        let r = bif_prim_tty_wcwidth_inner(Term(Repr::Int(0x01))).expect("BIF return");
-        let Repr::Tuple(elems) = &r.0 else { panic!() };
-        let Repr::Atom(e) = &elems[0].0 else { panic!() };
-        let Repr::Atom(reason) = &elems[1].0 else {
+        let r = bif_prim_tty_wcwidth_inner(Term::int(0x01)).expect("BIF return");
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!()
+        };
+        let ReprView::Atom(e) = elems[0].view() else {
+            panic!()
+        };
+        let ReprView::Atom(reason) = elems[1].view() else {
             panic!()
         };
         assert_eq!(e.atom().as_str(), "error");
@@ -1234,7 +1242,7 @@ mod tests {
         let chars = ['H', 'i', '中'];
         let mut acc = Term::nil();
         for c in chars.iter().rev() {
-            acc = Term::cons(Term(Repr::Int(*c as i64)), acc);
+            acc = Term::cons(Term::int(*c as i64), acc);
         }
         let r = bif_prim_tty_wcswidth_inner(acc).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
@@ -1247,7 +1255,9 @@ mod tests {
             unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
                 .clone();
         let r = bif_prim_tty_setlocale_inner(tty).expect("BIF return");
-        let Repr::Atom(a) = &r.0 else { panic!() };
+        let ReprView::Atom(a) = r.view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "primitive");
     }
 
@@ -1269,11 +1279,8 @@ mod tests {
     #[test]
     fn cap_name_accepts_nested_charlist_with_nul() {
         // [[99,111], 0] -- exactly prim_tty.erl:1406's [Char,0] shape.
-        let inner = Term::cons(
-            Term(Repr::Int(99)),
-            Term::cons(Term(Repr::Int(111)), Term(Repr::Nil)),
-        );
-        let arg = Term::cons(inner, Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)));
+        let inner = Term::cons(Term::int(99), Term::cons(Term::int(111), Term::nil()));
+        let arg = Term::cons(inner, Term::cons(Term::int(0), Term::nil()));
         assert_eq!(cap_name_from_iolist(&arg).expect("valid iolist"), "co");
     }
 
@@ -1281,7 +1288,7 @@ mod tests {
     /// flattener must badarg, matching `enif_inspect_iovec`.
     #[test]
     fn flatten_iovec_rejects_int_tail() {
-        let arg = Term::cons(Term::binary(b"a".to_vec()), Term(Repr::Int(5)));
+        let arg = Term::cons(Term::binary(b"a".to_vec()), Term::int(5));
         assert!(flatten_iovec(&arg).is_err(), "int tail must badarg");
     }
 
@@ -1299,7 +1306,7 @@ mod tests {
         let cols = tigetnum_with(db, "co");
         assert_eq!(
             cols,
-            Term(Repr::Int(80)),
+            Term::int(80),
             "tigetnum_with(\"co\") must return bare int 80"
         );
 
@@ -1312,17 +1319,17 @@ mod tests {
         // `tigetstr("clear")` -- ESC [ H ESC [ 2 J on xterm.
         let clear = tigetstr_with(db, "clear");
         let inner = unwrap_ok_tuple(&clear);
-        let Repr::Binary(bytes) = &inner.0 else {
+        let ReprView::Binary(bytes) = inner.view() else {
             panic!("clear: expected binary, got {inner:?}");
         };
-        assert_eq!(bytes.as_slice(), b"\x1b[H\x1b[2J");
+        assert_eq!(bytes, b"\x1b[H\x1b[2J");
 
         // Unknown numeric capability -- returns bare -1 (tgetnum sentinel).
         // OTP C NIF shape: bare integer, -1 for unknown cap.
         let r = tigetnum_with(db, "no_such_cap");
         assert_eq!(
             r,
-            Term(Repr::Int(-1)),
+            Term::int(-1),
             "tigetnum_with for absent cap must return bare -1"
         );
     }
@@ -1337,18 +1344,15 @@ mod tests {
         let cup = b"\x1b[%i%p1%d;%p2%dH";
         let cap_with_nul = Term::cons(
             Term::binary(cup.to_vec()),
-            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+            Term::cons(Term::int(0), Term::nil()),
         );
-        let params = Term::cons(
-            Term(Repr::Int(10)),
-            Term::cons(Term(Repr::Int(20)), Term(Repr::Nil)),
-        );
+        let params = Term::cons(Term::int(10), Term::cons(Term::int(20), Term::nil()));
         let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, params).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
-        let Repr::Binary(bytes) = &inner.0 else {
+        let ReprView::Binary(bytes) = inner.view() else {
             panic!("tputs: expected binary, got {inner:?}");
         };
-        assert_eq!(bytes.as_slice(), b"\x1b[11;21H");
+        assert_eq!(bytes, b"\x1b[11;21H");
     }
 
     /// `tputs_nif` with no parameters: the cap string is the literal
@@ -1359,14 +1363,14 @@ mod tests {
         let clear = b"\x1b[H\x1b[2J";
         let cap_with_nul = Term::cons(
             Term::binary(clear.to_vec()),
-            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+            Term::cons(Term::int(0), Term::nil()),
         );
-        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term(Repr::Nil)).expect("BIF return");
+        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term::nil()).expect("BIF return");
         let inner = unwrap_ok_tuple(&r);
-        let Repr::Binary(bytes) = &inner.0 else {
+        let ReprView::Binary(bytes) = inner.view() else {
             panic!()
         };
-        assert_eq!(bytes.as_slice(), clear);
+        assert_eq!(bytes, clear);
     }
 
     /// F3 fix: `tputs_nif` rejects i64 parameters outside i32 range with
@@ -1377,18 +1381,18 @@ mod tests {
         let cap = b"\x1b[%p1%dH";
         let cap_with_nul = Term::cons(
             Term::binary(cap.to_vec()),
-            Term::cons(Term(Repr::Int(0)), Term(Repr::Nil)),
+            Term::cons(Term::int(0), Term::nil()),
         );
 
         // i32::MAX + 1 should be rejected
-        let params_too_large = Term::cons(Term(Repr::Int(i32::MAX as i64 + 1)), Term(Repr::Nil));
+        let params_too_large = Term::cons(Term::int(i32::MAX as i64 + 1), Term::nil());
         assert!(
             bif_prim_tty_tputs_nif_inner(cap_with_nul.clone(), params_too_large).is_err(),
             "i64 > i32::MAX must return badarg"
         );
 
         // i32::MIN - 1 should be rejected
-        let params_too_small = Term::cons(Term(Repr::Int(i32::MIN as i64 - 1)), Term(Repr::Nil));
+        let params_too_small = Term::cons(Term::int(i32::MIN as i64 - 1), Term::nil());
         assert!(
             bif_prim_tty_tputs_nif_inner(cap_with_nul, params_too_small).is_err(),
             "i64 < i32::MIN must return badarg"
@@ -1401,7 +1405,7 @@ mod tests {
     #[test]
     fn tinfo_returns_three_key_map() {
         let info = bif_prim_tty_tinfo_nif_inner().expect("BIF return");
-        let Repr::Map(_) = &info.0 else {
+        let ReprView::Map(_) = info.view() else {
             panic!("tinfo: expected map, got {info:?}");
         };
     }
@@ -1443,9 +1447,9 @@ mod tests {
         let tty =
             unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
                 .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty.clone(), Term(Repr::Int(0)));
+        let r = bif_prim_tty_tty_is_open_inner(tty.clone(), Term::int(0));
         assert!(r.is_err(), "integer fd must be badarg, got {r:?}");
-        let r2 = bif_prim_tty_tty_is_open_inner(tty, Term(Repr::Int(1)));
+        let r2 = bif_prim_tty_tty_is_open_inner(tty, Term::int(1));
         assert!(r2.is_err(), "integer fd must be badarg, got {r2:?}");
     }
 
@@ -1629,15 +1633,17 @@ mod tests {
         let master = writer.join().expect("writer thread panicked");
 
         assert!(rearm, "a data read must request a select re-arm");
-        let Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("expected {{ok, _}} tuple, got {result:?}");
         };
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        let ReprView::Atom(a) = elems[0].view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "ok");
-        let Repr::Binary(bytes) = &elems[1].0 else {
+        let ReprView::Binary(bytes) = elems[1].view() else {
             panic!("expected binary, got {:?}", elems[1])
         };
-        assert_eq!(bytes.as_slice(), b"hello");
+        assert_eq!(bytes, b"hello");
 
         drop(slave);
         drop(master);
@@ -1660,12 +1666,16 @@ mod tests {
         let (result, rearm) = read_once(slave.as_fd(), 1024);
 
         assert!(!rearm, "EOF must not re-arm the select watcher");
-        let Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("expected tuple, got {result:?}");
         };
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        let ReprView::Atom(a) = elems[0].view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "error");
-        let Repr::Atom(b) = &elems[1].0 else { panic!() };
+        let ReprView::Atom(b) = elems[1].view() else {
+            panic!()
+        };
         assert_eq!(b.atom().as_str(), "closed");
 
         drop(slave);
@@ -1685,12 +1695,14 @@ mod tests {
         let (result, rearm) = read_once(slave.as_fd(), 1024);
 
         assert!(rearm, "EAGAIN must re-arm the select watcher");
-        let Repr::Tuple(elems) = &result.0 else {
+        let ReprView::Tuple(elems) = result.view() else {
             panic!("expected tuple, got {result:?}");
         };
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        let ReprView::Atom(a) = elems[0].view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "ok");
-        let Repr::Binary(bytes) = &elems[1].0 else {
+        let ReprView::Binary(bytes) = elems[1].view() else {
             panic!("expected empty binary, got {:?}", elems[1])
         };
         assert!(bytes.is_empty(), "EAGAIN read must yield <<>>");
@@ -1764,13 +1776,13 @@ mod tests {
             assert!(fired, "second watcher must fire after the master write");
 
             let (result, _rearm) = read_once(slave.as_fd(), 1024);
-            let Repr::Tuple(elems) = &result.0 else {
+            let ReprView::Tuple(elems) = result.view() else {
                 panic!("expected tuple, got {result:?}")
             };
-            let Repr::Binary(bytes) = &elems[1].0 else {
+            let ReprView::Binary(bytes) = elems[1].view() else {
                 panic!("expected binary in second elem, got {:?}", elems[1])
             };
-            assert_eq!(bytes.as_slice(), b"after_drop");
+            assert_eq!(bytes, b"after_drop");
         });
 
         writer.join().expect("writer thread panicked");
@@ -1785,7 +1797,7 @@ mod tests {
         let tty =
             unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
                 .clone();
-        let r = bif_prim_tty_read_nif_inner(tty, Term(Repr::Int(0)), Term(Repr::Int(-1)));
+        let r = bif_prim_tty_read_nif_inner(tty, Term::int(0), Term::int(-1));
         assert!(r.is_err(), "expected badarg, got {r:?}");
     }
 
@@ -1804,14 +1816,14 @@ mod tests {
             (atom("output"), atom("raw")),
         ];
         let map = SortedMap::new(entries);
-        let opts = Term(Repr::Map(Box::new(map)));
+        let opts = Term::map_from_sorted_map(map);
         let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
         // Cooked input must succeed even on a non-tty fd; that is the
         // catch-arm path `user_drv:init/1` (line 213) relies on to lift
         // a pipe-backed boot into dumb-mode shell. OTP source: the
         // `tty == unavailable` branch in `tty_init_nif`
         // (prim_tty_nif.c:1091-1095).
-        let Repr::Atom(a) = &r.0 else {
+        let ReprView::Atom(a) = r.view() else {
             panic!("expected `ok`, got {r:?}");
         };
         assert_eq!(a.atom().as_str(), "ok");
@@ -1838,12 +1850,14 @@ mod tests {
             (atom("input"), atom("raw")),
             (atom("output"), atom("cooked")),
         ];
-        let opts = Term(Repr::Map(Box::new(SortedMap::new(entries))));
+        let opts = Term::map_from_sorted_map(SortedMap::new(entries));
         let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
-        let Repr::Tuple(elems) = &r.0 else {
+        let ReprView::Tuple(elems) = r.view() else {
             panic!("expected error tuple, got {r:?}");
         };
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
+        let ReprView::Atom(a) = elems[0].view() else {
+            panic!()
+        };
         assert_eq!(a.atom().as_str(), "error");
     }
 }

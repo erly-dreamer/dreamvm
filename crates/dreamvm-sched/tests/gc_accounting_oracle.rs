@@ -56,7 +56,7 @@
 //!   `erts/emulator/beam/erl_bif_info.c` -- `process_info_2` `minor_gcs` key.
 
 use dreamvm_gc::ProcessHeap;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
 
 // ---------------------------------------------------------------------------
@@ -77,8 +77,8 @@ fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
     let result = call_result.expect_ok();
 
     // Expected: {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
-    match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 5 => {
+    match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 5 => {
             let compute = extract_int(&elems[0], "ComputeResult");
             let min_before = extract_int(&elems[1], "MinGcsBefore");
             let min_after = extract_int(&elems[2], "MinGcsAfter");
@@ -91,8 +91,8 @@ fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
 }
 
 fn extract_int(term: &Term, label: &str) -> i64 {
-    match &term.0 {
-        Repr::Int(n) => *n,
+    match term.view() {
+        ReprView::Int(n) => n,
         other => panic!("{label} must be an integer, got: {other:?}"),
     }
 }
@@ -361,12 +361,12 @@ fn sieve_via_scheduler_survives_heap_pressure_gc() {
     let mut primes = Vec::new();
     let mut cur = &result;
     loop {
-        match &cur.0 {
-            Repr::Cons(pair) => {
-                primes.push(extract_int(&pair.0, "prime"));
-                cur = &pair.1;
+        match cur.view() {
+            ReprView::Cons(pair_h, pair_t) => {
+                primes.push(extract_int(pair_h, "prime"));
+                cur = pair_t;
             }
-            Repr::Nil => break,
+            ReprView::Nil => break,
             other => panic!("sieve result must be a proper list, got tail: {other:?}"),
         }
     }

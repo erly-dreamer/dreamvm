@@ -56,7 +56,7 @@
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
@@ -66,11 +66,11 @@ fn proper_list(term: &Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                out.push(cell.0.clone());
-                cur = &cell.1;
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(cell_h, cell_t) => {
+                out.push(cell_h.clone());
+                cur = cell_t;
             }
             _ => return None,
         }
@@ -79,13 +79,13 @@ fn proper_list(term: &Term) -> Option<Vec<Term>> {
 
 /// Match an atom term by name.
 fn atom_is(term: &Term, name: &str) -> bool {
-    matches!(&term.0, Repr::Atom(a) if a.atom().as_str() == name)
+    matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
 /// Extract a small integer from a term, if it is one.
 fn as_int(term: &Term) -> Option<i64> {
-    match &term.0 {
-        Repr::Int(v) => Some(*v),
+    match term.view() {
+        ReprView::Int(v) => Some(v),
         _ => None,
     }
 }
@@ -106,7 +106,7 @@ fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
         out.compression = Some(6);
         return Ok(());
     }
-    if let Repr::Tuple(elems) = &opt.0
+    if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
     {
         // {minor_version, V} with V in 0..=2.
@@ -153,8 +153,8 @@ fn rewrite_nonode_pids(term: &Term) -> Term {
 }
 
 fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symbols::Atom) -> Term {
-    match &term.0 {
-        Repr::Pid(p) => {
+    match term.view() {
+        ReprView::Pid(p) => {
             if p.inner().node() == nonode {
                 // Re-stamp the Pid with the live node name.
                 let old = p.inner();
@@ -165,18 +165,18 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
                 term.clone()
             }
         }
-        Repr::Tuple(elems) => Term::tuple(
+        ReprView::Tuple(elems) => Term::tuple(
             elems
                 .iter()
                 .map(|e| rewrite_pids_inner(e, nonode, live))
                 .collect(),
         ),
-        Repr::Cons(cell) => {
-            let h = rewrite_pids_inner(&cell.0, nonode, live);
-            let t = rewrite_pids_inner(&cell.1, nonode, live);
+        ReprView::Cons(cell_h, cell_t) => {
+            let h = rewrite_pids_inner(cell_h, nonode, live);
+            let t = rewrite_pids_inner(cell_t, nonode, live);
             Term::cons(h, t)
         }
-        Repr::Map(sm) => Term::map_from_pairs(
+        ReprView::Map(sm) => Term::map_from_pairs(
             sm.iter()
                 .map(|(k, v)| {
                     (
@@ -186,7 +186,7 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
                 })
                 .collect(),
         ),
-        Repr::HamtMap(hamt) => Term::map_from_pairs(
+        ReprView::HamtMap(hamt) => Term::map_from_pairs(
             hamt.iter()
                 .map(|(k, v)| {
                     (
@@ -334,7 +334,7 @@ pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
     let bytes = encode_term(&term, &opts)?;
     let bin = Term::binary(bytes);
     // Single-element proper list: [bin].
-    Ok(Term::cons(bin, Term(Repr::Nil)))
+    Ok(Term::cons(bin, Term::nil()))
 }
 
 /// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
@@ -355,7 +355,7 @@ pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
     }
     let bytes = encode_term(&term, &parsed)?;
     let bin = Term::binary(bytes);
-    Ok(Term::cons(bin, Term(Repr::Nil)))
+    Ok(Term::cons(bin, Term::nil()))
 }
 
 /// Extended option parser for `term_to_iovec/2`.
@@ -366,7 +366,7 @@ pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
 /// implemented).
 fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     // Check for the iovec-specific atoms first.
-    if let Repr::Atom(a) = &opt.0 {
+    if let ReprView::Atom(a) = opt.view() {
         match a.atom().as_str() {
             "deterministic" | "local" => return Ok(()),
             _ => {}
@@ -377,8 +377,8 @@ fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Except
 
 /// Extract the byte slice from a binary term, or `badarg`.
 fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
-    match &term.0 {
-        Repr::Binary(bytes) => Ok(bytes),
+    match term.view() {
+        ReprView::Binary(bytes) => Ok(bytes),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -490,7 +490,7 @@ pub fn bif_binary_to_term_2(
     for opt in &options {
         if atom_is(opt, "safe") {
             safe = true;
-        } else if let Repr::Tuple(elems) = &opt.0
+        } else if let ReprView::Tuple(elems) = opt.view()
             && elems.len() == 2
         {
             if atom_is(&elems[0], "max_term_depth") {
@@ -529,6 +529,7 @@ pub fn bif_binary_to_term_2(
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_term::ReprOwned;
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
@@ -594,7 +595,7 @@ mod tests {
 
     fn rt(term: Term) {
         let bin = bif_term_to_binary_1_inner(term.clone()).unwrap();
-        let Repr::Binary(ref bytes) = bin.0 else {
+        let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary, got {:?}", bin.0);
         };
         assert_eq!(bytes[0], 131, "external format must carry the 131 prefix");
@@ -619,7 +620,7 @@ mod tests {
 
     #[test]
     fn round_trip_float_atom_binary() {
-        rt(Term(Repr::Float(-1.5)));
+        rt(Term::float(-1.5));
         rt(atom("hello"));
         rt(Term::binary(vec![1, 2, 3, 255, 0]));
     }
@@ -713,7 +714,7 @@ mod tests {
         assert_eq!(out, term, "compressed round-trip must preserve the term");
         // The output should be shorter than the uncompressed form for a
         // compressible input; verify the COMPRESSED_EXT tag is present.
-        let Repr::Binary(ref bytes) = bin.0 else {
+        let ReprView::Binary(bytes) = bin.view() else {
             panic!("expected binary");
         };
         assert_eq!(bytes[0], 131, "must carry ETF version prefix");
@@ -912,7 +913,7 @@ mod tests {
         // unchanged. OTP: `NEW_PID_EXT` tag (88) in erl_ext_dist.
         let pid = test_pid();
         let bin = bif_term_to_binary_1_inner(pid.clone()).unwrap();
-        let Repr::Binary(ref bytes) = bin.0 else {
+        let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
         assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
@@ -929,7 +930,7 @@ mod tests {
         // OTP: `NEWER_REFERENCE_EXT` tag (90) in erl_ext_dist.
         let r = test_ref();
         let bin = bif_term_to_binary_1_inner(r.clone()).unwrap();
-        let Repr::Binary(ref bytes) = bin.0 else {
+        let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
         assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
@@ -977,12 +978,12 @@ mod tests {
         let mut cur = iovec;
         let mut out = Vec::new();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    match &head.0 {
-                        Repr::Binary(b) => out.extend_from_slice(b),
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    match head.view() {
+                        ReprView::Binary(b) => out.extend_from_slice(b),
                         other => panic!("iovec element not a binary: {other:?}"),
                     }
                     cur = tail;
@@ -1006,13 +1007,13 @@ mod tests {
             tuple(vec![Term::from(1i64), atom("ok")]),
         ] {
             let expected = bif_term_to_binary_1_inner(term.clone()).unwrap();
-            let Repr::Binary(ref expected_bytes) = expected.0 else {
+            let ReprView::Binary(expected_bytes) = expected.view() else {
                 panic!("term_to_binary must return a binary");
             };
             let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
             let flat = flatten_iovec(iovec);
             assert_eq!(
-                flat, **expected_bytes,
+                flat, *expected_bytes,
                 "iovec flattened bytes must match term_to_binary for {term:?}"
             );
         }
@@ -1028,13 +1029,13 @@ mod tests {
         let term = Term::binary(big);
         let opts = list(vec![atom("compressed")]);
         let expected = bif_term_to_binary_2_inner(term.clone(), opts.clone()).unwrap();
-        let Repr::Binary(ref expected_bytes) = expected.0 else {
+        let ReprView::Binary(expected_bytes) = expected.view() else {
             panic!("expected binary");
         };
         let iovec = bif_term_to_iovec_2_inner(term, opts).unwrap();
         let flat = flatten_iovec(iovec);
         assert_eq!(
-            flat, **expected_bytes,
+            flat, *expected_bytes,
             "iovec with compressed must match term_to_binary with compressed"
         );
     }
@@ -1045,7 +1046,7 @@ mod tests {
         let iovec =
             bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("deterministic")])).unwrap();
         // Must be a non-empty list of binaries.
-        assert!(matches!(iovec.0, Repr::Cons(_)));
+        assert!(matches!(iovec.view(), ReprView::Cons(_, _)));
     }
 
     /// `term_to_iovec/2` with unknown option raises badarg.

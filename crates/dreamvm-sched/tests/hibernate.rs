@@ -26,14 +26,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 
 /// Build a list `Term` from elements (a proper list ending in `[]`).
 fn list_of(elems: Vec<Term>) -> Term {
     elems
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |acc, t| Term::cons(t, acc))
+        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
 }
 
 /// Build the hibernator module: `hib:start/0` loads `(M, F, Args)` into
@@ -264,7 +264,7 @@ fn hibernate3_non_atom_module_raises_badarg() {
             dst: Register::X(1),
         },
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Nil)),
+            src: Operand::Literal(Term::nil()),
             dst: Register::X(2),
         },
         Instruction::CallExt {
@@ -382,7 +382,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
     let result =
         drive_until_exit(&mut sched, &pid, 20).expect("hibernate/0 process must resume + exit");
     assert!(
-        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
         "hibernate/0 resumes the caller with `ok` (OTP 28), got {result:?}"
     );
 }

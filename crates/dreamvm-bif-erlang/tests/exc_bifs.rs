@@ -11,7 +11,7 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -99,13 +99,13 @@ fn error_2(reason: Term, args: Term) -> dreamvm_error::Exception {
 
 #[test]
 fn error_2_always_raises() {
-    let result = (find_bif("error", 2).func)(&[int(42), Term(Repr::Nil)]);
+    let result = (find_bif("error", 2).func)(&[int(42), Term::nil()]);
     assert!(result.is_err(), "erlang:error/2 must always return Err");
 }
 
 #[test]
 fn error_2_class_is_error() {
-    let ex = error_2(int(42), Term(Repr::Nil));
+    let ex = error_2(int(42), Term::nil());
     assert_eq!(ex.class, Class::Error);
 }
 
@@ -114,7 +114,7 @@ fn error_2_reason_is_first_arg_atom() {
     // Mirrors exceptions:raise_error_with_args/0 -> erlang:error(my_reason, [1,2]).
     let reason = atom_term("my_reason");
     // [1, 2] as a proper cons chain terminated by nil.
-    let args = Term::cons(int(1), Term::cons(int(2), Term(Repr::Nil)));
+    let args = Term::cons(int(1), Term::cons(int(2), Term::nil()));
     let ex = error_2(reason.clone(), args);
     assert_eq!(ex.class, Class::Error);
     assert_eq!(
@@ -135,7 +135,7 @@ fn error_2_reason_ignores_none_args() {
 #[test]
 fn error_2_has_savetrace_and_log_flags() {
     // Same flag shape as error/1: EXC_ERROR_2 carries EXF_SAVETRACE | EXF_LOG.
-    let ex = error_2(int(0), Term(Repr::Nil));
+    let ex = error_2(int(0), Term::nil());
     assert!(ex.flags.is_savetrace(), "error/2 must have SAVETRACE flag");
     assert!(ex.flags.is_log(), "error/2 must have LOG flag");
 }
@@ -398,8 +398,8 @@ fn fun_info(fun: &Term, key: &str) -> Term {
         }
     };
     // Result is `{Key, Val}`; return Val.
-    match res.into_repr() {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(elems[0], atom_term(key), "fun_info tuple tag must echo key");
             elems[1].clone()
         }
@@ -455,12 +455,12 @@ fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
         other => panic!("fun_info(new_uniq) must return a Term, got {other:?}"),
     };
     // Expect {new_uniq, undefined} tuple shape.
-    let dreamvm_term::Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         panic!("expected {{new_uniq, undefined}} tuple, got {:?}", t);
     };
     assert_eq!(elems.len(), 2);
     assert!(
-        matches!(&elems[1].0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "undefined"),
+        matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
         "expected undefined value, got {:?}",
         elems[1]
     );

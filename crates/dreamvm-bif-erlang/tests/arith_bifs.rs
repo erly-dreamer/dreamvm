@@ -92,10 +92,10 @@ fn add_atom_arg_raises_badarith() {
 fn add_i64_max_overflow_promotes_to_bigint() {
     // v0.4 P2: i64::MAX + 1 should promote to BigInt(i64::MAX + 1).
     // OTP source: erts_mixed_plus SMALL+SMALL, IS_SSMALL fails -> small_to_big.
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let result = call("+", 2, &[int(i64::MAX), int(1)]).unwrap();
     assert!(
-        matches!(result.0, Repr::BigInt(_)),
+        matches!(result.view(), ReprView::BigInt(_)),
         "i64::MAX + 1 should produce BigInt, not badarith"
     );
     // Verify the exact value.
@@ -111,10 +111,10 @@ fn add_i64_max_overflow_promotes_to_bigint() {
 #[test]
 fn add_i64_min_overflow_promotes_to_bigint() {
     // v0.4 P2: i64::MIN + (-1) should promote to BigInt(i64::MIN - 1).
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let result = call("+", 2, &[int(i64::MIN), int(-1)]).unwrap();
     assert!(
-        matches!(result.0, Repr::BigInt(_)),
+        matches!(result.view(), ReprView::BigInt(_)),
         "i64::MIN + (-1) should produce BigInt"
     );
 }
@@ -161,10 +161,10 @@ fn sub_float_args_returns_float() {
 #[test]
 fn sub_overflow_promotes_to_bigint() {
     // i64::MIN - 1 overflows; should produce BigInt.
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let result = call("-", 2, &[int(i64::MIN), int(1)]).unwrap();
     assert!(
-        matches!(result.0, Repr::BigInt(_)),
+        matches!(result.view(), ReprView::BigInt(_)),
         "i64::MIN - 1 should produce BigInt, not badarith"
     );
 }
@@ -214,10 +214,10 @@ fn mul_float_args_returns_float() {
 #[test]
 fn mul_overflow_promotes_to_bigint() {
     // i64::MAX * 2 overflows; should produce BigInt.
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let result = call("*", 2, &[int(i64::MAX), int(2)]).unwrap();
     assert!(
-        matches!(result.0, Repr::BigInt(_)),
+        matches!(result.view(), ReprView::BigInt(_)),
         "i64::MAX * 2 should produce BigInt, not badarith"
     );
 }
@@ -365,7 +365,7 @@ fn rem_cost_is_2() {
 
 #[test]
 fn div_i64_min_by_negative_one_promotes_to_bigint() {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     use num_bigint::BigInt as NumBigInt;
     use std::ops::Neg;
 
@@ -375,12 +375,8 @@ fn div_i64_min_by_negative_one_promotes_to_bigint() {
         "i64::MIN div -1 should promote to BigInt (= 2^63)"
     );
     let expected = NumBigInt::from(i64::MIN).neg();
-    if let Repr::BigInt(actual) = &result.0 {
-        assert_eq!(
-            actual.as_ref(),
-            &expected,
-            "value should be -i64::MIN = 2^63"
-        );
+    if let ReprView::BigInt(actual) = result.view() {
+        assert_eq!(actual, &expected, "value should be -i64::MIN = 2^63");
     } else {
         panic!("expected BigInt");
     }
@@ -412,13 +408,13 @@ fn trunc_small_int_passes_through() {
 
 #[test]
 fn trunc_bigint_passes_through() {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     use num_bigint::BigInt as NumBigInt;
 
     let big = Term::bigint(NumBigInt::from(i64::MAX) * NumBigInt::from(2u32));
     let result = call("trunc", 1, std::slice::from_ref(&big)).unwrap();
     assert_eq!(result, big);
-    assert!(matches!(result.0, Repr::BigInt(_)));
+    assert!(matches!(result.view(), ReprView::BigInt(_)));
 }
 
 #[test]
@@ -473,15 +469,15 @@ fn neg_small_int() {
 
 #[test]
 fn neg_i64_min_promotes_to_bigint() {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     use num_bigint::BigInt as NumBigInt;
     use std::ops::Neg;
     // -i64::MIN overflows i64 (i64 has one more negative value than
     // positive). DREAM promotes to BigInt via checked_neg fallback.
     let result = call("-", 1, &[int(i64::MIN)]).unwrap();
-    assert!(matches!(result.0, Repr::BigInt(_)));
-    if let Repr::BigInt(n) = &result.0 {
-        assert_eq!(n.as_ref(), &NumBigInt::from(i64::MIN).neg());
+    assert!(matches!(result.view(), ReprView::BigInt(_)));
+    if let ReprView::BigInt(n) = result.view() {
+        assert_eq!(n, &NumBigInt::from(i64::MIN).neg());
     }
 }
 
@@ -541,13 +537,13 @@ fn round_non_number_raises_badarg() {
 
 #[test]
 fn trunc_large_float_promotes_to_bigint() {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     // 2^60 fits i64 (i64::MAX ~ 9.22e18, 2^60 ~ 1.15e18). 2^70 doesn't,
     // so trunc must promote to BigInt rather than saturate the `as i64`
     // cast.
     let result = call("trunc", 1, &[float(2.0_f64.powi(70))]).unwrap();
     assert!(
-        matches!(result.0, Repr::BigInt(_)),
+        matches!(result.view(), ReprView::BigInt(_)),
         "trunc(2^70) must promote to BigInt; got {result:?}"
     );
 }

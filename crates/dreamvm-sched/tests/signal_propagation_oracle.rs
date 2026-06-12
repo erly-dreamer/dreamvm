@@ -48,7 +48,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::{Atom, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, At
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Atom(ok_idx))),
+            src: Operand::Literal(Term::atom_indexed(ok_idx)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -303,7 +303,7 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
     let boom_idx = sched.atom_table().intern("boom").expect("intern");
     sched.process_table_mut().exit_process(
         &pid_b,
-        ExitReason::Abnormal(Term(Repr::Atom(boom_idx.clone()))),
+        ExitReason::Abnormal(Term::atom_indexed(boom_idx.clone())),
     );
 
     // A is woken, drains the linked exit, dies (non-trapping + abnormal).
@@ -312,7 +312,7 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
         RunResult::Exception(ref p, InterpError::Exception(ref exc)) if p == &pid_a => {
             assert_eq!(
                 exc.value,
-                Term(Repr::Atom(boom_idx)),
+                Term::atom_indexed(boom_idx),
                 "exit reason must be `boom`, the linked partner's reason; got {:?}",
                 exc.value
             );
@@ -359,7 +359,7 @@ fn linked_abnormal_exit_delivers_message_when_trapping() {
     let crash_idx = sched.atom_table().intern("crash").expect("intern");
     sched
         .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(crash_idx))));
+        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(crash_idx)));
 
     // A is woken, drains EXIT -> {'EXIT', B, crash} in mailbox, then LoopRec
     // finds the message, RemoveMessage consumes it, process exits normally.
@@ -402,7 +402,7 @@ fn monitor_down_delivered_when_target_exits() {
     let oops_idx = sched.atom_table().intern("oops").expect("intern");
     sched.process_table_mut().exit_process(
         &pid_b,
-        ExitReason::Abnormal(Term(Repr::Atom(oops_idx.clone()))),
+        ExitReason::Abnormal(Term::atom_indexed(oops_idx.clone())),
     );
 
     // A is woken (exit_process wakes Waiting observers), drains Signal::Down
@@ -518,7 +518,7 @@ fn demonitor_flush_scrubs_inflight_down() {
     let gone_idx = sched.atom_table().intern("gone").expect("intern");
     sched
         .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(gone_idx))));
+        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(gone_idx)));
 
     // Verify Signal::Down is now buffered in A's signal queue.
     assert!(
@@ -608,7 +608,7 @@ fn trap_exit_flip_after_link_before_drain() {
     let bang_idx = sched.atom_table().intern("bang").expect("intern");
     sched
         .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(bang_idx))));
+        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(bang_idx)));
 
     // A is alive: exit was queued, not applied synchronously.
     assert!(
@@ -723,7 +723,7 @@ fn multiple_monitors_all_receive_down() {
     let done_idx = sched.atom_table().intern("done").expect("intern");
     sched
         .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(done_idx))));
+        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(done_idx)));
 
     // Both A and C are woken. Drive until both exit (each matches their DOWN).
     let mut a_exited = false;

@@ -38,7 +38,7 @@
 //!   % [50,40,30,20,10]
 
 use dreamvm::Vm;
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 #[test]
 fn ets_foldl_closure_receive_after_zero_parks_and_resumes() {
@@ -68,12 +68,12 @@ fn ets_foldl_closure_receive_after_zero_parks_and_resumes() {
         let mut v = Vec::new();
         let mut cur = t;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    let (head, tail) = pair.as_ref();
-                    match head.0 {
-                        Repr::Int(n) => v.push(n),
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    let (head, tail) = (pair_h, pair_t);
+                    match head.view() {
+                        ReprView::Int(n) => v.push(n),
                         _ => panic!("expected Int head, got {head:?}"),
                     }
                     cur = tail;

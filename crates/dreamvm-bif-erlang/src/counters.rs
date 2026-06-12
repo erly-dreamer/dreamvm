@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 
 // ---------------------------------------------------------------------------
 // CountersResource -- the backing array, stored as a Repr::Resource term.
@@ -116,21 +116,21 @@ fn with_counters<F, R>(ref_term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(Backend, &CountersResource) -> Result<R, Exception>,
 {
-    let Repr::Tuple(elems) = &ref_term.0 else {
+    let ReprView::Tuple(elems) = ref_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if elems.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
-    let backend = match &elems[0].0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let backend = match elems[0].view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "atomics" => Backend::Atomics,
             "write_concurrency" => Backend::WriteConcurrency,
             _ => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let Repr::Resource(res) = &elems[1].0 else {
+    let ReprView::Resource(res) = elems[1].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if res.type_name() != std::any::type_name::<CountersResource>() {
@@ -148,8 +148,8 @@ where
 /// `error:badarg` if `index` is not an integer in `1..=len`.
 /// OTP: `get_ref_cnt` does `--ix >= p->arity` -> badarg.
 fn cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n < 1 {
@@ -168,8 +168,8 @@ fn cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
 /// `term_to_Uint64`). DREAM's `Repr::Int` is `i64`; a bignum outside i64 range
 /// is rejected as `badarg` (the wrap arithmetic is defined on i64).
 fn int_arg(t: &Term) -> Result<i64, Exception> {
-    match &t.0 {
-        Repr::Int(n) => Ok(*n),
+    match t.view() {
+        ReprView::Int(n) => Ok(n),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -202,8 +202,8 @@ fn atom(name: &str) -> Term {
 /// (`cnt == 0 -> BADARG`).
 #[dreamvm_bif_macro::bif(module = "counters", name = "new", arity = 2, cost = 1)]
 pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
-    let n = match &size.0 {
-        Repr::Int(n) if *n > 0 => *n as usize,
+    let n = match size.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -212,16 +212,16 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
     //   [atomics]           -> atomics
     //   [write_concurrency] -> write_concurrency
     // Anything else -> badarg.
-    let tag = match &opts.0 {
-        Repr::Nil => "atomics",
-        Repr::Cons(cell) => {
-            let (head, tail) = &**cell;
+    let tag = match opts.view() {
+        ReprView::Nil => "atomics",
+        ReprView::Cons(cell_h, cell_t) => {
+            let (head, tail) = (cell_h, cell_t);
             // Must be a single-element proper list.
-            if !matches!(tail.0, Repr::Nil) {
+            if !matches!(tail.view(), ReprView::Nil) {
                 return Err(Exception::badarg_no_interner());
             }
-            match &head.0 {
-                Repr::Atom(a) => match a.atom().as_str() {
+            match head.view() {
+                ReprView::Atom(a) => match a.atom().as_str() {
                     "atomics" => "atomics",
                     "write_concurrency" => "write_concurrency",
                     _ => return Err(Exception::badarg_no_interner()),
@@ -253,7 +253,7 @@ pub fn bif_counters_get(ref_term: Term, index: Term) -> Result<Term, Exception> 
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
         let val = c.cells[idx].load(Ordering::SeqCst);
-        Ok(Term(Repr::Int(val)))
+        Ok(Term::int(val))
     })
 }
 
@@ -363,14 +363,14 @@ pub fn bif_counters_info(ref_term: Term) -> Result<Term, Exception> {
         let memory = size * (std::mem::size_of::<AtomicI64>() as i64);
         let pairs = match backend {
             Backend::Atomics => vec![
-                (atom("max"), Term(Repr::Int(i64::MAX))),
-                (atom("memory"), Term(Repr::Int(memory))),
-                (atom("min"), Term(Repr::Int(i64::MIN))),
-                (atom("size"), Term(Repr::Int(size))),
+                (atom("max"), Term::int(i64::MAX)),
+                (atom("memory"), Term::int(memory)),
+                (atom("min"), Term::int(i64::MIN)),
+                (atom("size"), Term::int(size)),
             ],
             Backend::WriteConcurrency => vec![
-                (atom("memory"), Term(Repr::Int(memory))),
-                (atom("size"), Term(Repr::Int(size))),
+                (atom("memory"), Term::int(memory)),
+                (atom("size"), Term::int(size)),
             ],
         };
         Ok(Term::map_from_pairs(pairs))

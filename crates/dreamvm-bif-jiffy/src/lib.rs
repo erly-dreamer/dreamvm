@@ -163,7 +163,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 #[cfg(test)]
 mod tests {
     use dreamvm_error::Exception;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprOwned, ReprView, Term};
 
     use super::{bif_decode_inner, bif_encode_inner};
 
@@ -184,33 +184,33 @@ mod tests {
         elems
             .into_iter()
             .rev()
-            .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail))
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail))
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
-        match t.into_repr() {
-            Repr::Binary(b) => *b,
+        match t.into_repr_owned() {
+            ReprOwned::Binary(b) => b,
             other => panic!("expected Binary, got {other:?}"),
         }
     }
 
     fn expect_int(t: Term) -> i64 {
-        match t.into_repr() {
-            Repr::Int(n) => n,
+        match t.into_repr_owned() {
+            ReprOwned::Int(n) => n,
             other => panic!("expected Int, got {other:?}"),
         }
     }
 
     fn expect_float(t: Term) -> f64 {
-        match t.into_repr() {
-            Repr::Float(v) => v,
+        match t.into_repr_owned() {
+            ReprOwned::Float(v) => v,
             other => panic!("expected Float, got {other:?}"),
         }
     }
 
     fn expect_atom_str(t: Term) -> String {
-        match t.into_repr() {
-            Repr::Atom(a) => a.atom().as_str().to_string(),
+        match t.into_repr_owned() {
+            ReprOwned::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected Atom, got {other:?}"),
         }
     }
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn encode_empty_list() {
-        let result = bif_encode_inner(Term(Repr::Nil)).unwrap();
+        let result = bif_encode_inner(Term::nil()).unwrap();
         assert_eq!(json_str(result), "[]");
     }
 
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn decode_empty_array() {
         let result = bif_decode_inner(binary(b"[]")).unwrap();
-        assert_eq!(result, Term(Repr::Nil));
+        assert_eq!(result, Term::nil());
     }
 
     // Error-path coverage for decode (invalid JSON, non-binary arg) lives in the
@@ -528,7 +528,7 @@ mod tests {
         let json = binary(b"9223372036854775807");
         let result = bif_decode_inner(json).unwrap();
         assert!(
-            matches!(result.0, Repr::Int(9223372036854775807)),
+            matches!(result.view(), ReprView::Int(9223372036854775807)),
             "i64::MAX should decode to Int(i64::MAX)"
         );
     }
@@ -540,7 +540,7 @@ mod tests {
         let result = bif_decode_inner(json).unwrap();
         // Should be Float, not BigInt.
         assert!(
-            matches!(result.0, Repr::Float(_)),
+            matches!(result.view(), ReprView::Float(_)),
             "fractional number should decode to Float"
         );
     }
@@ -621,11 +621,11 @@ mod tests {
         // element is the atom `invalid_json`. Position is serde_json's column
         // and is not byte-identical to jiffy, so we pin only the shape.
         let reason = error_reason(bif_decode_inner(binary(b"not json")));
-        match reason.into_repr() {
-            Repr::Tuple(elems) => {
+        match reason.into_repr_owned() {
+            ReprOwned::Tuple(elems) => {
                 assert_eq!(elems.len(), 2, "invalid_json reason is a 2-tuple");
                 assert!(
-                    matches!(elems[0].0, Repr::Int(_)),
+                    matches!(elems[0].view(), ReprView::Int(_)),
                     "position element should be an integer, got {:?}",
                     elems[0]
                 );

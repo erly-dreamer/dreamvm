@@ -142,16 +142,18 @@ impl CostExpr {
                         // its cons cells; a binary counts its bytes; any other
                         // term falls back to 1 (a non-zero base cost, so a BIF
                         // declared with `len(argN)` never charges zero).
-                        match &#prefixed.0 {
-                            ::dreamvm_term::Repr::Binary(__b) => {
+                        match #prefixed.view() {
+                            ::dreamvm_term::ReprView::Binary(__b) => {
                                 ::core::cmp::min(__b.len(), u32::MAX as usize) as u32
                             }
-                            ::dreamvm_term::Repr::Cons(_) => {
+                            ::dreamvm_term::ReprView::Cons(_, _) => {
                                 let mut __n: u32 = 0;
                                 let mut __cur: &::dreamvm_term::Term = #prefixed;
-                                while let ::dreamvm_term::Repr::Cons(__cell) = &__cur.0 {
+                                while let ::dreamvm_term::ReprView::Cons(_, __cell_t) =
+                                    __cur.view()
+                                {
                                     __n = __n.saturating_add(1);
-                                    __cur = &__cell.1;
+                                    __cur = __cell_t;
                                 }
                                 __n
                             }

@@ -147,13 +147,13 @@ pub fn bif_is_function(term: Term) -> Result<Term, Exception> {
 /// first arg, integer range check on the second.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
 pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
-    let want_arity = match &arity.0 {
-        Repr::Int(n) if (0..=255).contains(n) => *n as u32,
+    use dreamvm_term::ReprView;
+    let want_arity = match arity.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let matched = match &term.0 {
-        Repr::Fun(c) => c.arity == want_arity,
+    let matched = match term.view() {
+        ReprView::Fun(c) => c.arity == want_arity,
         _ => false,
     };
     Ok(bool_term(matched))
@@ -180,9 +180,9 @@ pub fn bif_is_float(term: Term) -> Result<Term, Exception> {
 /// name match; never raises.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
 pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
-    let matched = match &term.0 {
-        Repr::Atom(a) => matches!(a.atom().as_str(), "true" | "false"),
+    use dreamvm_term::ReprView;
+    let matched = match term.view() {
+        ReprView::Atom(a) => matches!(a.atom().as_str(), "true" | "false"),
         _ => false,
     };
     Ok(bool_term(matched))
@@ -251,11 +251,11 @@ pub fn bif_is_integer_3(term: Term, lb: Term, ub: Term) -> Result<Term, Exceptio
 /// Both `a` and `b` are guaranteed to be integers (Int or BigInt) by the
 /// caller. The Repr::BigInt path uses `num_bigint::BigInt` ordering.
 fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
-    use dreamvm_term::Repr;
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => x.cmp(y),
-        (Repr::BigInt(x), Repr::BigInt(y)) => x.cmp(y),
-        (Repr::Int(x), Repr::BigInt(y)) => {
+    use dreamvm_term::ReprView;
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => x.cmp(&y),
+        (ReprView::BigInt(x), ReprView::BigInt(y)) => x.cmp(y),
+        (ReprView::Int(x), ReprView::BigInt(y)) => {
             use num_traits::ToPrimitive;
             match y.to_i64() {
                 Some(yv) => x.cmp(&yv),
@@ -270,10 +270,10 @@ fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
                 }
             }
         }
-        (Repr::BigInt(x), Repr::Int(y)) => {
+        (ReprView::BigInt(x), ReprView::Int(y)) => {
             use num_traits::ToPrimitive;
             match x.to_i64() {
-                Some(xv) => xv.cmp(y),
+                Some(xv) => xv.cmp(&y),
                 None => {
                     use num_bigint::Sign;
                     if x.sign() == Sign::Plus {
@@ -342,12 +342,12 @@ pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
 pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     if !tag.is_atom() {
         return Err(Exception::badarg_no_interner());
     }
-    let matches = match &term.0 {
-        Repr::Tuple(elems) => elems.first().is_some_and(|first| *first == tag),
+    let matches = match term.view() {
+        ReprView::Tuple(elems) => elems.first().is_some_and(|first| *first == tag),
         _ => false,
     };
     Ok(bool_term(matches))
@@ -377,18 +377,18 @@ pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
 ///   Tag=42 (with valid size) -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
 pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     if !tag.is_atom() {
         return Err(Exception::badarg_no_interner());
     }
-    match &size_or_module.0 {
+    match size_or_module.view() {
         // Native-record arm: DREAM has no native records, so no term ever
         // matches a (Module, Name) native-record definition.
-        Repr::Atom(_) => Ok(bool_term(false)),
-        Repr::Int(size) => {
-            let matches = match &term.0 {
-                Repr::Tuple(elems) => {
-                    i64::try_from(elems.len()).is_ok_and(|len| len == *size)
+        ReprView::Atom(_) => Ok(bool_term(false)),
+        ReprView::Int(size) => {
+            let matches = match term.view() {
+                ReprView::Tuple(elems) => {
+                    i64::try_from(elems.len()).is_ok_and(|len| len == size)
                         && elems.first().is_some_and(|first| *first == tag)
                 }
                 _ => false,

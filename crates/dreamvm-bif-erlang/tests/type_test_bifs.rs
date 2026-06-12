@@ -11,7 +11,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 use mock_interner::{false_term, true_term};
 
@@ -99,7 +99,7 @@ fn is_integer_of_atom_returns_false() {
 
 #[test]
 fn is_integer_of_nil_returns_false() {
-    assert_eq!(call("is_integer", &[Term(Repr::Nil)]), false_term());
+    assert_eq!(call("is_integer", &[Term::nil()]), false_term());
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn is_atom_of_float_returns_false() {
 
 #[test]
 fn is_atom_of_nil_returns_false() {
-    assert_eq!(call("is_atom", &[Term(Repr::Nil)]), false_term());
+    assert_eq!(call("is_atom", &[Term::nil()]), false_term());
 }
 
 #[test]
@@ -361,9 +361,7 @@ fn is_record_3_float_third_arg_raises_badarg() {
 fn is_record_3_bignum_third_arg_raises_badarg() {
     use num_bigint::BigInt as NumBigInt;
     let rec = tuple(&[atom_term("foo"), int(1)]);
-    let big = Term(Repr::BigInt(Box::new(
-        "99999999999999999999999999".parse::<NumBigInt>().unwrap(),
-    )));
+    let big = Term::bigint("99999999999999999999999999".parse::<NumBigInt>().unwrap());
     let _exc = call_n_err("is_record", 3, &[rec, atom_term("foo"), big]);
 }
 

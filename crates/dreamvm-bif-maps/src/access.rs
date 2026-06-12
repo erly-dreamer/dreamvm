@@ -2,7 +2,7 @@
 //! `remove/2`, `take/2`, `without/2`, `with/2`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
     as_map, badarg, badkey, badmap, list_to_vec, make_map_sorted, map_get, map_put, map_remove,
@@ -175,8 +175,8 @@ pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
 /// O(log n), and rebuilds the `Repr::HamtMap` without a sort.
 #[dreamvm_bif_macro::bif(module = "maps", name = "take", arity = 2, cost = 2)]
 pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::Map(sm) => {
+    match map.view() {
+        ReprView::Map(sm) => {
             let pairs = sm.as_slice();
             if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
                 let value = pairs[idx].1.clone();
@@ -188,15 +188,12 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
                 Ok(atom_term("error"))
             }
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // O(log n) get then O(log n) remove -- no sort needed.
             if let Some(value) = hamt.get(&key) {
                 let value = value.clone();
                 let new_hamt = hamt.without(&key);
-                Ok(Term::tuple(vec![
-                    value,
-                    Term(Repr::HamtMap(Box::new(new_hamt))),
-                ]))
+                Ok(Term::tuple(vec![value, Term::hamt_map(new_hamt)]))
             } else {
                 Ok(atom_term("error"))
             }
@@ -301,7 +298,6 @@ pub(crate) fn atom_term(name: &'static str) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     /// Build a 50-entry map that is guaranteed to be a HamtMap (>32 entries).
     /// Entries: `(i, i*10)` for `i` in `0..50`.
@@ -323,7 +319,7 @@ mod tests {
     #[test]
     fn get_2_hamt_present_key() {
         let m = large_hamt();
-        assert!(matches!(m.0, Repr::HamtMap(_)), "must be HamtMap");
+        assert!(matches!(m.view(), ReprView::HamtMap(_)), "must be HamtMap");
         let result = maps_get_2_inner(int(7), m).expect("key 7 must be present");
         assert_eq!(result, int(70));
     }
@@ -369,7 +365,7 @@ mod tests {
         let m = large_hamt();
         let result = maps_find_inner(int(3), m).expect("find must succeed");
         // Should be {ok, 30}.
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("expected {{ok, V}} tuple, got {:?}", result);
         };
         assert_eq!(parts.len(), 2);
@@ -381,7 +377,7 @@ mod tests {
         let m = large_hamt();
         let result = maps_find_inner(int(999), m).expect("find must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "error"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
             "absent key must return the atom `error`, got {:?}",
             result
         );
@@ -394,7 +390,7 @@ mod tests {
         let m = large_hamt();
         let result = maps_take_inner(int(5), m).expect("take must succeed");
         // Should be {50, Map2} where Map2 has 49 entries.
-        let Repr::Tuple(parts) = &result.0 else {
+        let ReprView::Tuple(parts) = result.view() else {
             panic!("expected {{Value, Map}} tuple, got {:?}", result);
         };
         assert_eq!(parts.len(), 2);
@@ -402,10 +398,10 @@ mod tests {
         // Result map must not contain key 5.
         let remaining = &parts[1];
         assert!(
-            matches!(remaining.0, Repr::HamtMap(_)),
+            matches!(remaining.view(), ReprView::HamtMap(_)),
             "must remain a HamtMap"
         );
-        if let Repr::HamtMap(h) = &remaining.0 {
+        if let ReprView::HamtMap(h) = remaining.view() {
             assert_eq!(h.len(), 49);
             assert!(h.get(&int(5)).is_none(), "key 5 must be gone");
             // Other entries intact.
@@ -418,7 +414,7 @@ mod tests {
         let m = large_hamt();
         let result = maps_take_inner(int(999), m).expect("take must not raise on absent key");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "error"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
             "absent key must return the atom `error`"
         );
     }

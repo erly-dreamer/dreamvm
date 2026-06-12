@@ -41,7 +41,7 @@
 use std::sync::Arc;
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
@@ -165,7 +165,7 @@ fn stress_concurrent_writers_set() {
             let rows = term_to_list(&result).unwrap_or_default();
             assert_eq!(rows.len(), 1, "key {key} must have exactly 1 row");
             let expected_val = (t as i64) * 10_000 + i;
-            if let Repr::Tuple(elems) = &rows[0].0 {
+            if let ReprView::Tuple(elems) = rows[0].view() {
                 assert_eq!(elems[1], int(expected_val), "value for key {key} is wrong");
             } else {
                 panic!("expected tuple at key {key}");
@@ -256,7 +256,7 @@ fn stress_concurrent_readers_and_writers_set() {
                         rows.len()
                     );
                     for row in &rows {
-                        if let Repr::Tuple(elems) = &row.0 {
+                        if let ReprView::Tuple(elems) = row.view() {
                             // Key must match.
                             assert_eq!(elems[0], int(i), "corrupted key in row for lookup({i})");
                         } else {
@@ -521,9 +521,9 @@ fn stress_interleaved_read_modify_write() {
         "rmw: must still have {KEY_SPACE} rows after stress"
     );
     for row in &items {
-        if let Repr::Tuple(elems) = &row.0 {
+        if let ReprView::Tuple(elems) = row.view() {
             assert!(
-                matches!(elems[1].0, Repr::Int(_) | Repr::BigInt(_)),
+                matches!(elems[1].view(), ReprView::Int(_) | ReprView::BigInt(_)),
                 "value in rmw row must be an integer, got {:?}",
                 elems[1]
             );
@@ -588,9 +588,9 @@ fn stress_single_scheduler_interleaved_ops() {
             op_counts[p as usize] += 1;
 
             // verify monotonically increasing.
-            if let Repr::Int(n) = &new_val.0 {
+            if let ReprView::Int(n) = new_val.view() {
                 assert_eq!(
-                    *n, op_counts[p as usize],
+                    n, op_counts[p as usize],
                     "counter at key {p} after round {round} must be {}, got {n}",
                     op_counts[p as usize]
                 );
@@ -606,9 +606,9 @@ fn stress_single_scheduler_interleaved_ops() {
     let items = term_to_list(&all).unwrap_or_default();
     assert_eq!(items.len(), NUM_PROCESSES as usize);
     for row in &items {
-        if let Repr::Tuple(elems) = &row.0 {
-            let p_key = if let Repr::Int(k) = &elems[0].0 {
-                *k as usize
+        if let ReprView::Tuple(elems) = row.view() {
+            let p_key = if let ReprView::Int(k) = elems[0].view() {
+                k as usize
             } else {
                 panic!("bad key")
             };

@@ -11,7 +11,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -200,7 +200,7 @@ run(Mod) -> Mod:answer().
 
     assert_eq!(
         result,
-        Term(Repr::Int(42)),
+        Term::int(42),
         "auto-loaded on_load module must return 42"
     );
 

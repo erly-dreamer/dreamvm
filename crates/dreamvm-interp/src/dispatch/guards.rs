@@ -18,7 +18,7 @@
 //! operand, and the latter has its own multi-way branch shape.
 
 use dreamvm_ir::{DreamModule, Label, Operand};
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 use crate::{InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label};
 
@@ -159,7 +159,7 @@ pub(crate) fn is_atom<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Atom(_)))
+    branch_on(process, module, fail, matches!(v.view(), ReprView::Atom(_)))
 }
 
 /// is_pid {fail, src}
@@ -170,7 +170,7 @@ pub(crate) fn is_pid<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Pid(_)))
+    branch_on(process, module, fail, matches!(v.view(), ReprView::Pid(_)))
 }
 
 /// is_list {fail, src} -- nil or cons.
@@ -185,7 +185,7 @@ pub(crate) fn is_list<P: SchedulingPolicy>(
         process,
         module,
         fail,
-        matches!(v.0, Repr::Nil | Repr::Cons(_)),
+        matches!(v.view(), ReprView::Nil | ReprView::Cons(_, _)),
     )
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn is_nil<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Nil))
+    branch_on(process, module, fail, matches!(v.view(), ReprView::Nil))
 }
 
 /// is_nonempty_list {fail, src} -- cons only.
@@ -208,7 +208,12 @@ pub(crate) fn is_nonempty_list<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Cons(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.view(), ReprView::Cons(_, _)),
+    )
 }
 
 /// is_map {fail, src}
@@ -236,7 +241,12 @@ pub(crate) fn is_tuple<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Tuple(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.view(), ReprView::Tuple(_)),
+    )
 }
 
 /// is_float {fail, src}. OTP opcode 46.
@@ -247,7 +257,12 @@ pub(crate) fn is_float<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Float(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.view(), ReprView::Float(_)),
+    )
 }
 
 /// is_number {fail, src} -- int, bigint, or float. OTP opcode 47.
@@ -262,7 +277,10 @@ pub(crate) fn is_number<P: SchedulingPolicy>(
         process,
         module,
         fail,
-        matches!(v.0, Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)),
+        matches!(
+            v.view(),
+            ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_)
+        ),
     )
 }
 
@@ -284,7 +302,7 @@ pub(crate) fn is_reference<P: SchedulingPolicy>(
         process,
         module,
         fail,
-        matches!(v.0, Repr::Ref(_) | Repr::Resource(_)),
+        matches!(v.view(), ReprView::Ref(_) | ReprView::Resource(_)),
     )
 }
 
@@ -296,7 +314,7 @@ pub(crate) fn is_port<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Port(_)))
+    branch_on(process, module, fail, matches!(v.view(), ReprView::Port(_)))
 }
 
 /// is_binary {fail, src}. OTP opcode 53.
@@ -307,7 +325,12 @@ pub(crate) fn is_binary<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Binary(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.view(), ReprView::Binary(_)),
+    )
 }
 
 /// `is_bitstring {fail, src}` -- bitstring test (OTP opcode 122).
@@ -334,7 +357,7 @@ pub(crate) fn is_bitstring<P: SchedulingPolicy>(
         process,
         module,
         fail,
-        matches!(v.0, Repr::Binary(_) | Repr::BitBinary(_)),
+        matches!(v.view(), ReprView::Binary(_) | ReprView::BitBinary(_)),
     )
 }
 
@@ -346,7 +369,7 @@ pub(crate) fn is_function<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Fun(_)))
+    branch_on(process, module, fail, matches!(v.view(), ReprView::Fun(_)))
 }
 
 /// is_boolean {fail, src} -- branch to fail if src is not `true`/`false`.
@@ -358,8 +381,8 @@ pub(crate) fn is_boolean<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    let is_bool = match &v.0 {
-        Repr::Atom(idx) => {
+    let is_bool = match v.view() {
+        ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             name == "true" || name == "false"
         }
@@ -383,12 +406,12 @@ pub(crate) fn is_tagged_tuple<P: SchedulingPolicy>(
     tag: &dreamvm_term::AtomIndex,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    let passed = match &v.0 {
-        Repr::Tuple(elems) => {
+    let passed = match v.view() {
+        ReprView::Tuple(elems) => {
             elems.len() == arity as usize
                 && elems
                     .first()
-                    .map(|t| matches!(&t.0, Repr::Atom(a) if a == tag))
+                    .map(|t| matches!(t.view(), ReprView::Atom(a) if a == tag))
                     .unwrap_or(false)
         }
         _ => false,
@@ -405,6 +428,6 @@ pub(crate) fn test_arity<P: SchedulingPolicy>(
     arity: u32,
 ) -> Result<(), InterpError> {
     let val = eval_operand(src, process)?;
-    let passed = matches!(&val.0, Repr::Tuple(elems) if elems.len() == arity as usize);
+    let passed = matches!(val.view(), ReprView::Tuple(elems) if elems.len() == arity as usize);
     branch_on(process, module, fail, passed)
 }

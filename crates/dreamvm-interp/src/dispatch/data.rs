@@ -12,7 +12,7 @@
 //! parameter needed (none of them resolve a label).
 
 use dreamvm_ir::{Operand, Register};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, eval_register, store_register,
@@ -57,8 +57,8 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
     dst: Register,
 ) -> Result<(), InterpError> {
     let tuple_term = eval_operand(src, process)?;
-    let elem = match &tuple_term.0 {
-        Repr::Tuple(elems) => {
+    let elem = match tuple_term.view() {
+        ReprView::Tuple(elems) => {
             let idx = index as usize;
             elems
                 .get(idx)
@@ -89,9 +89,9 @@ pub(crate) fn get_hd<P: SchedulingPolicy>(
     dst: Register,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    match v.0 {
-        Repr::Cons(ref pair) => {
-            let head = pair.0.clone();
+    match v.view() {
+        ReprView::Cons(pair_h, _pair_t) => {
+            let head = pair_h.clone();
             store_register(dst, head, process)?;
             process.ip += 1;
         }
@@ -114,9 +114,9 @@ pub(crate) fn get_tl<P: SchedulingPolicy>(
     dst: Register,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    match v.0 {
-        Repr::Cons(ref pair) => {
-            let tail = pair.1.clone();
+    match v.view() {
+        ReprView::Cons(_pair_h, pair_t) => {
+            let tail = pair_t.clone();
             store_register(dst, tail, process)?;
             process.ip += 1;
         }
@@ -140,10 +140,10 @@ pub(crate) fn get_list<P: SchedulingPolicy>(
     tl: Register,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    match v.0 {
-        Repr::Cons(ref pair) => {
-            let head = pair.0.clone();
-            let tail = pair.1.clone();
+    match v.view() {
+        ReprView::Cons(pair_h, pair_t) => {
+            let head = pair_h.clone();
+            let tail = pair_t.clone();
             store_register(hd, head, process)?;
             store_register(tl, tail, process)?;
             process.ip += 1;

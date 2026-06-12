@@ -62,10 +62,10 @@ pub use dreamvm_error::BifFn;
 
 fn eafnosupport_error() -> Term {
     use crate::atoms::{atom_eafnosupport, atom_error};
-    Term(dreamvm_term::Repr::Tuple(Box::new(vec![
+    Term::tuple(vec![
         Term::atom(atom_error()),
         Term::atom(atom_eafnosupport()),
-    ])))
+    ])
 }
 
 /// `prim_inet:open/3` -- kernel on_load boot stub; returns `{error, eafnosupport}`.

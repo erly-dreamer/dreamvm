@@ -20,7 +20,7 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
 use dreamvm_resources::{async_bif, socket_delivery};
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
@@ -86,12 +86,12 @@ impl Scheduler {
         let entry_ip = match entry_ip {
             Some(ip) => ip,
             None => {
-                let undef_reason = Term(dreamvm_term::Repr::Atom(
+                let undef_reason = Term::atom_indexed(
                     self.env
                         .atom_table
                         .intern("undef")
                         .expect("atom table cap exceeded"),
-                ));
+                );
                 maybe_emit_exit_trace(&mut self.table, &erl_pid, undef_reason.clone());
                 self.table
                     .exit_process(&erl_pid, ExitReason::Abnormal(undef_reason));
@@ -1191,12 +1191,12 @@ impl Scheduler {
         // monitors and EXIT signals to linked processes, so observers receive
         // the correct reason rather than never receiving anything.
         if max_heap_killed {
-            let killed_atom = Term(dreamvm_term::Repr::Atom(
+            let killed_atom = Term::atom_indexed(
                 self.env
                     .atom_table
                     .intern("killed")
                     .expect("atom table cap"),
-            ));
+            );
             self.pool.remove_task(&erl_pid);
             self.close_owned_ports(&erl_pid);
             self.cleanup_owned_ets_tables(&erl_pid);
@@ -1223,12 +1223,12 @@ impl Scheduler {
                 self.cleanup_owned_ets_tables(&erl_pid);
                 // B1b: a master exiting `normal` only takes the node down for a
                 // `permanent` app; check before exit_process consumes the pid.
-                let normal_atom = Term(dreamvm_term::Repr::Atom(
+                let normal_atom = Term::atom_indexed(
                     self.env
                         .atom_table
                         .intern("normal")
                         .expect("atom table cap"),
-                ));
+                );
                 let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
                 maybe_emit_exit_trace(&mut self.table, &erl_pid, normal_atom.clone());
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
@@ -1379,8 +1379,8 @@ impl Scheduler {
                     tracing::Level::TRACE
                 ) {
                     let frame0 = exc.captured_stack.as_deref().and_then(|s| {
-                        if let dreamvm_term::Repr::Cons(pair) = &s.0 {
-                            Some(format!("{:?}", pair.0))
+                        if let ReprView::Cons(pair_h, _pair_t) = s.view() {
+                            Some(format!("{:?}", pair_h))
                         } else {
                             None
                         }
@@ -1412,15 +1412,12 @@ impl Scheduler {
                 // value (Throw / Exit class, or no stack captured).
                 let reason_term = match (&exc.class, exc.captured_stack.as_deref()) {
                     (ExceptionClass::Error, Some(stack)) => {
-                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-                            exc.value.clone(),
-                            stack.clone(),
-                        ])))
+                        dreamvm_term::Term::tuple(vec![exc.value.clone(), stack.clone()])
                     }
                     _ => exc.value.clone(),
                 };
                 let is_normal_exit = exc.class == ExceptionClass::Exit
-                    && matches!(&reason_term.0, dreamvm_term::Repr::Atom(a)
+                    && matches!(reason_term.view(), ReprView::Atom(a)
                         if a.atom().as_str() == "normal");
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
@@ -1937,7 +1934,7 @@ impl Scheduler {
                 // init:stop/reboot intercept: propagate immediately.
                 RunResult::HaltRequested(code) => {
                     return Err(InterpError::Exception(dreamvm_error::Exception::exit(
-                        dreamvm_term::Term(dreamvm_term::Repr::Int(code as i64)),
+                        dreamvm_term::Term::int(code as i64),
                     )));
                 }
             }

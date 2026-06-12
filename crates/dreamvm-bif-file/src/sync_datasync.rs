@@ -186,7 +186,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use dreamvm_term::{ErasedResource, Repr};
+    use dreamvm_term::{ErasedResource, ReprView};
     use tempfile::NamedTempFile;
 
     fn rt() -> &'static tokio::runtime::Runtime {
@@ -211,13 +211,13 @@ mod tests {
                 Term::atom(Atom::from_utf8(b"write").expect("atom")),
                 Term::cons(
                     Term::atom(Atom::from_utf8(b"binary").expect("atom")),
-                    Term(Repr::Nil),
+                    Term::nil(),
                 ),
             ),
         );
         let fd_result =
             crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
-        let fd_term = if let Repr::Tuple(ref elems) = fd_result.0 {
+        let fd_term = if let ReprView::Tuple(elems) = fd_result.view() {
             elems[1].clone()
         } else {
             panic!("expected outer ok-tuple from open");
@@ -226,10 +226,10 @@ mod tests {
     }
 
     fn term_tag(t: &Term) -> String {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
-            Repr::Tuple(elems) => {
-                if let Repr::Atom(a) = &elems[0].0 {
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            ReprView::Tuple(elems) => {
+                if let ReprView::Atom(a) = elems[0].view() {
                     a.atom().as_str().to_owned()
                 } else {
                     "<unknown>".to_owned()

@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
 
@@ -61,7 +61,7 @@ fn binary_term(b: &[u8]) -> Term {
 }
 
 fn list1(a: Term) -> Term {
-    Term::cons(a, Term(Repr::Nil))
+    Term::cons(a, Term::nil())
 }
 
 /// Extract the inner `Term` from a `BifReturn`, panicking on `Trap`.
@@ -75,7 +75,7 @@ fn expect_bif_term(br: BifReturn) -> Term {
 
 /// Unwrap `{ok, V}` from a reply term.
 fn expect_ok(reply: Term) -> Term {
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "expected 2-tuple, got {reply:?}");
         assert_eq!(elems[0], atom_term("ok"), "expected ok, got {reply:?}");
         elems[1].clone()
@@ -145,11 +145,11 @@ fn call_copy(src: &Term, dst: &Term, length: Term) -> BifReturn {
 /// Call `prim_file:copy` and return `{ok, N}` -> `N` or panic.
 fn copy_ok(src: &Term, dst: &Term, length: Term) -> i64 {
     let reply = expect_bif_term(call_copy(src, dst, length));
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "expected 2-tuple, got {reply:?}");
         assert_eq!(elems[0], atom_term("ok"), "expected ok, got {reply:?}");
-        if let Repr::Int(n) = &elems[1].0 {
-            return *n;
+        if let ReprView::Int(n) = elems[1].view() {
+            return n;
         }
     }
     panic!("expected {{ok, N}}, got {:?}", reply);
@@ -158,14 +158,14 @@ fn copy_ok(src: &Term, dst: &Term, length: Term) -> i64 {
 /// Call `prim_file:copy` and return the error reason atom or panic.
 fn copy_err(src: &Term, dst: &Term, length: Term) -> String {
     let reply = expect_bif_term(call_copy(src, dst, length));
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "expected 2-tuple, got {reply:?}");
         assert_eq!(
             elems[0],
             atom_term("error"),
             "expected error, got {reply:?}"
         );
-        if let Repr::Atom(a) = &elems[1].0 {
+        if let ReprView::Atom(a) = elems[1].view() {
             return a.atom().as_str().to_owned();
         }
     }

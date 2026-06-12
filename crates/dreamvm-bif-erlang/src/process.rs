@@ -143,7 +143,7 @@ use dreamvm_process::{
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{Pid, Port, Ref, Repr, Term};
+use dreamvm_term::{Pid, Port, Ref, ReprOwned, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
@@ -275,7 +275,7 @@ pub const READ_TIMER_COST: u32 = 1;
 
 /// Returns `true` if `t` is `nil` or the head of a cons cell.
 fn is_list_or_nil(t: &Term) -> bool {
-    matches!(&t.0, Repr::Nil | Repr::Cons(_))
+    matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
 }
 
 /// Walk a proper list `Term` and collect its elements into a `Vec<Term>`.
@@ -283,11 +283,11 @@ fn collect_list(t: &Term) -> Vec<Term> {
     let mut result = Vec::new();
     let mut current = t;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                result.push(cell.0.clone());
-                current = &cell.1;
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                result.push(cell_h.clone());
+                current = cell_t;
             }
             _ => break,
         }
@@ -477,8 +477,8 @@ fn bif_ref_to_list_proc(
     // (task #34). Enable with
     // `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`.
     if tracing::enabled!(target: "dreamvm_bif_erlang::ref_to_list", tracing::Level::TRACE) {
-        let (term_kind, non_ref_repr) = match &reference.0 {
-            Repr::Ref(_) => ("ref", None),
+        let (term_kind, non_ref_repr) = match reference.view() {
+            ReprView::Ref(_) => ("ref", None),
             other => ("non-ref", Some(format!("{other:?}"))),
         };
         tracing::trace!(
@@ -489,7 +489,7 @@ fn bif_ref_to_list_proc(
             "ref_to_list",
         );
     }
-    let Repr::Ref(r) = &reference.0 else {
+    let ReprView::Ref(r) = reference.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let inner = r.inner();
@@ -523,7 +523,7 @@ fn bif_pid_to_list_proc(
     pid: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Pid(p) = &pid.0 else {
+    let ReprView::Pid(p) = pid.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let inner = p.inner();
@@ -547,7 +547,7 @@ fn bif_port_to_list_proc(
     port: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Port(p) = &port.0 else {
+    let ReprView::Port(p) = port.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let inner = p.inner();
@@ -568,23 +568,23 @@ fn bif_port_to_list_proc(
 /// Parse a charlist (or string) from a term into an owned String.
 /// Returns None on non-string (non-charlist, non-binary) input or invalid UTF-8.
 fn charlist_to_string(term: &Term) -> Option<String> {
-    match &term.0 {
-        Repr::Binary(b) => String::from_utf8((**b).clone()).ok(),
-        Repr::Nil => Some(String::new()),
-        Repr::Cons(_) => {
+    match term.view() {
+        ReprView::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+        ReprView::Nil => Some(String::new()),
+        ReprView::Cons(_, _) => {
             let mut s = String::new();
             let mut cur = term;
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        match &cell.0.0 {
-                            Repr::Int(n) if *n >= 0 && *n <= 0x10FFFF => {
-                                s.push(char::from_u32(*n as u32)?);
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(cell_h, cell_t) => {
+                        match cell_h.view() {
+                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                s.push(char::from_u32(n as u32)?);
                             }
                             _ => return None,
                         }
-                        cur = &cell.1;
+                        cur = cell_t;
                     }
                     _ => return None,
                 }
@@ -862,7 +862,7 @@ fn route_send(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    if let Repr::Pid(p) = &to.0 {
+    if let ReprView::Pid(p) = to.view() {
         let target = p.inner();
         // A *local-node* pid that is not self-owned is a cross-scheduler send:
         // enqueue a `CrossSchedSignal::Send` onto the home scheduler's inbox
@@ -874,7 +874,7 @@ fn route_send(
         let is_local_node = target.node() == table.local_node();
         if is_local_node && !table.home_is_local(target) {
             let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
-                target: (**p).clone(),
+                target: (*p).clone(),
                 msg: msg.clone(),
             });
             if routed {
@@ -945,11 +945,11 @@ fn bif_send_3(
     let mut _nosuspend = false;
     let mut cur = &opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Atom(a) => {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Atom(a) => {
                         // AtomIndex equality is on the canonical erly_symbols::Atom
                         // (per ADR 0004 + dreamvm-term::atom_index::PartialEq), so
                         // we synthesise the comparison atoms directly without an
@@ -984,7 +984,7 @@ fn bif_send_3(
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -1024,12 +1024,12 @@ fn maybe_emit_spawn_trace(
     }
     let Some(tracer_pid) = tracer else { return };
 
-    let mod_name = match &module.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let mod_name = match module.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return,
     };
-    let fun_name = match &function.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let fun_name = match function.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return,
     };
     emit_spawn_event(
@@ -1102,21 +1102,21 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     // Decompose F into (module, function, env, fun_arity, original_fun_term).
     // Mirrors `bif_spawn_opt_2`'s decomposition without the link / monitor /
     // opts plumbing.
-    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match &fun_or_mf.0 {
-        Repr::Fun(closure) => (
+    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match fun_or_mf.view() {
+        ReprView::Fun(closure) => (
             closure.module.clone(),
             closure.function.clone(),
             closure.env.clone(),
             closure.arity,
             fun_or_mf.clone(),
         ),
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let m = match &elems[0].0 {
-                Repr::Atom(a) => a.clone(),
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let m = match elems[0].view() {
+                ReprView::Atom(a) => a.clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) => a.clone(),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) => a.clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
             (m, f, Vec::new(), 0, fun_or_mf.clone())
@@ -1267,8 +1267,8 @@ fn bif_spawn_link_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate: must be an arity-0 fun.
-    let (mod_idx, fun_idx, env) = match &fun_term.0 {
-        Repr::Fun(closure) if closure.arity == 0 => (
+    let (mod_idx, fun_idx, env) = match fun_term.view() {
+        ReprView::Fun(closure) if closure.arity == 0 => (
             closure.module.clone(),
             closure.function.clone(),
             closure.env.clone(),
@@ -1312,10 +1312,10 @@ fn spawn_mfa(
     link: bool,
 ) -> Result<Term, Exception> {
     // Validate M and F are atoms.
-    if !matches!(&module.0, Repr::Atom(_)) {
+    if !matches!(module.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    if !matches!(&function.0, Repr::Atom(_)) {
+    if !matches!(function.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     // Validate A is a list.
@@ -1323,12 +1323,12 @@ fn spawn_mfa(
         return Err(Exception::badarg_no_interner());
     }
 
-    let module_idx = match &module.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let module_idx = match module.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
-    let func_idx = match &function.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let func_idx = match function.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
     let spawn_args = collect_list(&args_term);
@@ -1410,22 +1410,22 @@ fn bif_erts_internal_spawn_system_process(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate M, F are atoms and A is a list -- same guards as spawn/3.
-    if !matches!(&module.0, Repr::Atom(_)) {
+    if !matches!(module.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    if !matches!(&function.0, Repr::Atom(_)) {
+    if !matches!(function.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     if !is_list_or_nil(&args) {
         return Err(Exception::badarg_no_interner());
     }
 
-    let module_idx = match &module.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let module_idx = match module.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
-    let func_idx = match &function.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let func_idx = match function.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
     let spawn_args = collect_list(&args);
@@ -1485,8 +1485,8 @@ fn bif_erts_internal_is_system_process(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Only local pids can be system processes in DREAM.
-    let erl_pid = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let erl_pid = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         // External pid: OTP returns false for external pids whose dist entry
         // matches `erts_this_dist_entry`; for foreign nodes it raises badarg.
         // DREAM has no dist entry concept here -- just return false for all
@@ -1555,10 +1555,10 @@ fn bif_spawn_opt_4(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate M, F, A.
-    if !matches!(&module.0, Repr::Atom(_)) {
+    if !matches!(module.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    if !matches!(&function.0, Repr::Atom(_)) {
+    if !matches!(function.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     if !is_list_or_nil(&args_term) {
@@ -1570,17 +1570,17 @@ fn bif_spawn_opt_4(
     let mut do_monitor = false;
     let mut cur = &opts_term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let head = &pair.0;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let head = &pair_h;
                 if is_atom_named(head, "link") {
                     do_link = true;
                 } else if is_atom_named(head, "monitor") {
                     do_monitor = true;
                 }
                 // Other options silently accepted for OTP-lib compatibility.
-                cur = &pair.1;
+                cur = pair_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -1604,12 +1604,12 @@ fn bif_spawn_opt_4(
     };
 
     // Record the spawn intent (MFA to execute).
-    let module_idx = match &module.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let module_idx = match module.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
-    let func_idx = match &function.0 {
-        Repr::Atom(idx) => idx.clone(),
+    let func_idx = match function.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
     let spawn_args = collect_list(&args_term);
@@ -1725,7 +1725,6 @@ fn bif_spawn_opt_2(
     opts_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
     // Decompose F into (module, function, env, fun_arity, original_fun_term).
     // The original Term is retained so the `fun_arity != 0` path can
     // build the `{badarity, {F, []}}` exit reason after the spawn.
@@ -1733,21 +1732,21 @@ fn bif_spawn_opt_2(
     // Accepted shapes: a fun closure (local or external) and a `{M, F}`
     // tuple of two atoms (OTP `spawn_opt(MF=...) when is_atom(M),
     // is_atom(F)`).
-    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match &fun_or_mf.0 {
-        Repr::Fun(closure) => (
+    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match fun_or_mf.view() {
+        ReprView::Fun(closure) => (
             closure.module.clone(),
             closure.function.clone(),
             closure.env.clone(),
             closure.arity,
             fun_or_mf.clone(),
         ),
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let m = match &elems[0].0 {
-                Repr::Atom(a) => a.clone(),
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let m = match elems[0].view() {
+                ReprView::Atom(a) => a.clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) => a.clone(),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) => a.clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
             // `{M, F}` form: the child will run `M:F()`. No captured env;
@@ -1765,16 +1764,16 @@ fn bif_spawn_opt_2(
     let mut do_monitor = false;
     let mut cur = &opts_term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let head = &pair.0;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let head = &pair_h;
                 if is_atom_named(head, "link") {
                     do_link = true;
                 } else if is_atom_named(head, "monitor") {
                     do_monitor = true;
                 }
-                cur = &pair.1;
+                cur = pair_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -1886,14 +1885,13 @@ fn bif_spawn_monitor_1(
     fun_arg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    use dreamvm_term::Repr;
     // Build the `[monitor]` opts list as a single-element cons. atom_or
     // helpers aren't in this file's vocabulary; use the same cached_atom
     // pattern as other BIFs.
     let monitor_atom = Term::atom(
         erly_symbols::Atom::from_utf8(b"monitor").expect("monitor is a valid ASCII atom"),
     );
-    let opts = Term::cons(monitor_atom, Term(Repr::Nil));
+    let opts = Term::cons(monitor_atom, Term::nil());
     bif_spawn_opt_2_inner(caller, fun_arg, opts, table)
 }
 
@@ -1947,8 +1945,8 @@ fn bif_is_process_alive(
     target: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let pid = match &target.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let pid = match target.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let atom_name = if table.is_alive(&pid) {
@@ -1990,8 +1988,8 @@ fn bif_is_process_alive(
     wants_process = true
 )]
 fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
-    let target_erl: ErlPid = match &target.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match target.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let caller_erl = caller.inner().clone();
@@ -2065,13 +2063,13 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         table,
         &caller_erl,
         "link",
-        Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
+        Term::pid(Pid::new(target_erl.clone())),
     );
     maybe_emit_proc_event(
         table,
         &target_erl,
         "getting_linked",
-        Term(Repr::Pid(Box::new(Pid::new(caller_erl.clone())))),
+        Term::pid(Pid::new(caller_erl.clone())),
     );
 
     // Push Signal::Link into the target's signal queue so the drain loop
@@ -2139,10 +2137,10 @@ fn bif_link_2(
     // the sentinel `(Uint32)~0` which the caller maps to `badarg | EXF_HAS_EXT_INFO`.
     let mut cur = &opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let head = &cell.0;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let head = &cell_h;
                 // Only `priority` is a valid option atom in OTP 28.
                 if !is_atom_named(head, "priority") {
                     // OTP sets `c_p->fvalue = am_badopt` before the error.
@@ -2151,7 +2149,7 @@ fn bif_link_2(
                     // path is deferred.
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -2199,8 +2197,8 @@ fn bif_link_2(
     wants_process = true
 )]
 fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
-    let target_erl: ErlPid = match &target.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match target.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let caller_erl = caller.inner().clone();
@@ -2297,13 +2295,13 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         table,
         &caller_erl,
         "unlink",
-        Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
+        Term::pid(Pid::new(target_erl.clone())),
     );
     maybe_emit_proc_event(
         table,
         &target_erl,
         "getting_unlinked",
-        Term(Repr::Pid(Box::new(Pid::new(caller_erl.clone())))),
+        Term::pid(Pid::new(caller_erl.clone())),
     );
 
     Ok(cached_atom!("true"))
@@ -2429,9 +2427,9 @@ fn term_to_exit_reason(reason: &Term) -> ExitReason {
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
 
-    match &reason.0 {
-        Repr::Atom(a) if a == kill => ExitReason::Kill,
-        Repr::Atom(a) if a == normal => ExitReason::Normal,
+    match reason.view() {
+        ReprView::Atom(a) if a == kill => ExitReason::Kill,
+        ReprView::Atom(a) if a == normal => ExitReason::Normal,
         _ => ExitReason::Abnormal(reason.clone()),
     }
 }
@@ -2508,16 +2506,16 @@ fn bif_monitor_2(
     let mref = fresh_ref();
     let term_ref = Term::reference(Ref::new(mref.clone()));
     let caller_erl = caller.inner().clone();
-    let resolved: Result<ErlPid, Term> = match &target.0 {
-        Repr::Pid(p) => Ok(p.inner().clone()),
-        Repr::Atom(name) => match table.whereis_name(name) {
+    let resolved: Result<ErlPid, Term> = match target.view() {
+        ReprView::Pid(p) => Ok(p.inner().clone()),
+        ReprView::Atom(name) => match table.whereis_name(name) {
             Some(RegName::Pid(p)) => Ok(p),
             // Unregistered name or registered to a non-process target:
             // OTP delivers immediate DOWN. Carry the atom name through
             // so the DOWN message names the right target.
             _ => Err(target.clone()),
         },
-        Repr::Tuple(elems) if elems.len() == 2 => {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             // `{Name, Node}` form.
             //
             // Local-node optimisation (OTP `bif.c` `erts_monitor` -- if the
@@ -2534,10 +2532,10 @@ fn bif_monitor_2(
             // `{Name, Node}` with `Node == node()` resolves via
             // `erts_whereis_name_to_id`; remote falls through the
             // `isDistributed` branch.
-            let Repr::Atom(name_idx) = &elems[0].0 else {
+            let ReprView::Atom(name_idx) = elems[0].view() else {
                 return Err(Exception::badarg_no_interner());
             };
-            let Repr::Atom(node_idx) = &elems[1].0 else {
+            let ReprView::Atom(node_idx) = elems[1].view() else {
                 return Err(Exception::badarg_no_interner());
             };
             // Check if Node is the local node (handles both the live
@@ -2554,7 +2552,7 @@ fn bif_monitor_2(
             // Local: resolve the name the same way as the bare-atom path.
             match table.whereis_name(name_idx) {
                 Some(RegName::Pid(p)) => Ok(p),
-                _ => Err(Term(Repr::Atom(name_idx.clone()))),
+                _ => Err(Term::atom_indexed(name_idx.clone())),
             }
         }
         _ => return Err(Exception::badarg_no_interner()),
@@ -2711,7 +2709,7 @@ fn bif_monitor_3(
         // caller's mailbox. This is how gen_server:call works in OTP 24+
         // (`do_call/4` uses `{alias, demonitor}` and sends `[alias|Mref]`
         // as the reply tag; the actual message is delivered to `Mref` alias).
-        if let Repr::Ref(r) = &result.0 {
+        if let ReprView::Ref(r) = result.view() {
             let caller_erl = caller.inner().clone();
             table.alias_table.insert(r.inner().clone(), caller_erl);
         }
@@ -2750,17 +2748,17 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     let mut result = MonitorOpts { has_alias: false };
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
                     // Bare atom options.
-                    Repr::Atom(_) if is_atom_named(&cell.0, "priority") => {
+                    ReprView::Atom(_) if is_atom_named(cell_h, "priority") => {
                         // priority: accepted, silently ignored (no priority
                         // monitor scheduling at v0.6).
                     }
                     // Tuple options: {Key, Val}.
-                    Repr::Tuple(elems) if elems.len() == 2 => {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
                         if is_atom_named(&elems[0], "alias") {
                             result.has_alias = true;
                         } else if is_atom_named(&elems[0], "tag") {
@@ -2771,7 +2769,7 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -2837,17 +2835,17 @@ fn bif_demonitor_2(
     // Parse options list.
     let mut cur = &opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                if is_atom_named(&cell.0, "flush") {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if is_atom_named(cell_h, "flush") {
                     flush = true;
-                } else if is_atom_named(&cell.0, "info") {
+                } else if is_atom_named(cell_h, "info") {
                     info = true;
                 } else {
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -2864,8 +2862,8 @@ fn demonitor_impl(
     info: bool,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let erl_ref: ErlRef = match &mref_term.0 {
-        Repr::Ref(r) => r.inner().clone(),
+    let erl_ref: ErlRef = match mref_term.view() {
+        ReprView::Ref(r) => r.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3004,13 +3002,13 @@ fn bif_monitor_node_3(
     // `allow_passive_connect` is the only defined option (OTP `dist.c:6491`).
     let mut cur = &options;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                if !is_atom_named(&pair.0, "allow_passive_connect") {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                if !is_atom_named(pair_h, "allow_passive_connect") {
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &pair.1;
+                cur = pair_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -3031,14 +3029,14 @@ fn monitor_node_impl(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Node must be an atom (OTP `dist.c:6507`).
-    let node_atom = match &node.0 {
-        Repr::Atom(a) => a.atom().clone(),
+    let node_atom = match node.view() {
+        ReprView::Atom(a) => a.atom().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Flag must be a boolean.
-    let monitor_on = match &flag.0 {
-        Repr::Atom(a) if is_atom_named_idx(a, "true") => true,
-        Repr::Atom(a) if is_atom_named_idx(a, "false") => false,
+    let monitor_on = match flag.view() {
+        ReprView::Atom(a) if is_atom_named_idx(a, "true") => true,
+        ReprView::Atom(a) if is_atom_named_idx(a, "false") => false,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3103,8 +3101,8 @@ fn bif_erts_internal_flush_monitor_messages(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate the ref argument.
-    let target_ref = match &mref_term.0 {
-        Repr::Ref(r) => r.clone(),
+    let target_ref = match mref_term.view() {
+        ReprView::Ref(r) => r.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3121,9 +3119,9 @@ fn bif_erts_internal_flush_monitor_messages(
     // Matcher: any 5-tuple whose second element is the target ref.
     // This mirrors OTP's `receive {_, Ref, _, _, _} ->` pattern.
     let is_match = |msg: &Term| -> bool {
-        if let Repr::Tuple(elems) = &msg.0
+        if let ReprView::Tuple(elems) = msg.view()
             && elems.len() == 5
-            && let Repr::Ref(r) = &elems[1].0
+            && let ReprView::Ref(r) = elems[1].view()
         {
             return r == &target_ref;
         }
@@ -3190,8 +3188,8 @@ fn bif_process_flag(
         .ok_or_else(Exception::badarg_no_interner)?;
 
     if is_atom_named(&flag, "trap_exit") {
-        let new_val = match &value.0 {
-            Repr::Atom(a) => {
+        let new_val = match value.view() {
+            ReprView::Atom(a) => {
                 if is_atom_named_idx(a, "true") {
                     true
                 } else if is_atom_named_idx(a, "false") {
@@ -3213,8 +3211,8 @@ fn bif_process_flag(
         let prev = SignalDispatch::process_flag_priority(proc, new_prio);
         Ok(priority_to_term(prev))
     } else if is_atom_named(&flag, "min_heap_size") {
-        let size = match &value.0 {
-            Repr::Int(n) if *n >= 0 => *n as usize,
+        let size = match value.view() {
+            ReprView::Int(n) if n >= 0 => n as usize,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev = SignalDispatch::process_flag_min_heap_size(proc, size);
@@ -3231,9 +3229,9 @@ fn bif_process_flag(
         // OTP source: `bif.c::process_flag_2` `am_async_dist` /
         // `am_sensitive` arms; the prior value comes from
         // `F_ASYNC_DIST` / `F_SENSITIVE` bits on the process state.
-        let new_val = match &value.0 {
-            Repr::Atom(a) if is_atom_named_idx(a, "true") => true,
-            Repr::Atom(a) if is_atom_named_idx(a, "false") => false,
+        let new_val = match value.view() {
+            ReprView::Atom(a) if is_atom_named_idx(a, "true") => true,
+            ReprView::Atom(a) if is_atom_named_idx(a, "false") => false,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let is_async = is_atom_named(&flag, "async_dist");
@@ -3267,12 +3265,12 @@ fn bif_process_flag(
         // `am_monitor_nodes` arm; the prior count comes from
         // `MONITOR_NODES(c_p)`.
         let prev_count = proc.flags.monitor_nodes_count;
-        let result = match &value.0 {
-            Repr::Atom(a) if is_atom_named_idx(a, "true") => {
+        let result = match value.view() {
+            ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
                 proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
                 Ok(Term::from(prev_count as i64))
             }
-            Repr::Atom(a) if is_atom_named_idx(a, "false") => {
+            ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
                 proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
                 Ok(Term::from(prev_count as i64))
             }
@@ -3307,8 +3305,8 @@ fn bif_process_flag(
         //
         // Only atom values are valid (a module name must be an atom).
         // OTP raises badarg for non-atoms.
-        let new_module_idx = match &value.0 {
-            Repr::Atom(a) => a.clone(),
+        let new_module_idx = match value.view() {
+            ReprView::Atom(a) => a.clone(),
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev_idx = proc.flags.error_handler.take();
@@ -3337,12 +3335,12 @@ fn bif_process_flag(
         let prev_size = proc.flags.max_heap_size.unwrap_or(0);
         let prev_kill = proc.flags.max_heap_size_kill;
         let prev_error_logger = proc.flags.max_heap_size_error_logger;
-        match &value.0 {
-            Repr::Int(n) if *n >= 0 => {
-                proc.flags.max_heap_size = if *n == 0 {
+        match value.view() {
+            ReprView::Int(n) if n >= 0 => {
+                proc.flags.max_heap_size = if n == 0 {
                     None // 0 = disable limit
                 } else {
-                    Some(*n as usize)
+                    Some(n as usize)
                 };
                 // Integer form resets kill=true, error_logger=true (OTP defaults).
                 // OTP source: `bif.c::erts_max_heap_size` integer arm sets
@@ -3350,7 +3348,7 @@ fn bif_process_flag(
                 proc.flags.max_heap_size_kill = true;
                 proc.flags.max_heap_size_error_logger = true;
             }
-            Repr::Map(map) => {
+            ReprView::Map(map) => {
                 // Parse `#{ size => N, kill => Bool, error_logger => Bool }`.
                 // OTP `bif.c::process_flag_2` parses the map with
                 // `erts_check_max_heap_size_map` / `erts_max_heap_size`.
@@ -3361,8 +3359,8 @@ fn bif_process_flag(
                 let mut error_logger = proc.flags.max_heap_size_error_logger;
                 for (k, v) in map.iter() {
                     if is_atom_named(k, "size") {
-                        if let Repr::Int(n) = &v.0 {
-                            size = if *n == 0 { None } else { Some(*n as usize) };
+                        if let ReprView::Int(n) = v.view() {
+                            size = if n == 0 { None } else { Some(n as usize) };
                         }
                     } else if is_atom_named(k, "kill") {
                         kill = is_atom_named(v, "true");
@@ -3376,7 +3374,7 @@ fn bif_process_flag(
                 proc.flags.max_heap_size_kill = kill;
                 proc.flags.max_heap_size_error_logger = error_logger;
             }
-            Repr::HamtMap(hamt) => {
+            ReprView::HamtMap(hamt) => {
                 // `max_heap_size` map has at most ~4 keys in OTP's surface;
                 // a HAMT-form input is only reachable via hand-crafted code.
                 // Materialise into pairs and parse with the same logic.
@@ -3386,8 +3384,8 @@ fn bif_process_flag(
                 let mut error_logger = proc.flags.max_heap_size_error_logger;
                 for (k, v) in hamt.iter() {
                     if is_atom_named(k, "size") {
-                        if let Repr::Int(n) = &v.0 {
-                            size = if *n == 0 { None } else { Some(*n as usize) };
+                        if let ReprView::Int(n) = v.view() {
+                            size = if n == 0 { None } else { Some(n as usize) };
                         }
                     } else if is_atom_named(k, "kill") {
                         kill = is_atom_named(v, "true");
@@ -3419,8 +3417,8 @@ fn bif_process_flag(
         // The GC crate uses `u16`; clamp to `u16::MAX` for values > 65535.
         //
         // OTP source: `erl_gc.c::MAX_GEN_GCS`; stored in `c_p->max_gen_gcs`.
-        let n = match &value.0 {
-            Repr::Int(n) if *n >= 0 => *n as u32,
+        let n = match value.view() {
+            ReprView::Int(n) if n >= 0 => n as u32,
             _ => return Err(Exception::badarg_no_interner()),
         };
         // Default (OTP): `u16::MAX` (effectively "never forced unless heap pressure").
@@ -3439,8 +3437,8 @@ fn bif_process_flag(
         // Stored for honest read-back and as a spawn hint for future vheap support.
         //
         // OTP source: `erl_process.h::min_vheap_size`.
-        let n = match &value.0 {
-            Repr::Int(n) if *n >= 0 => *n as usize,
+        let n = match value.view() {
+            ReprView::Int(n) if n >= 0 => n as usize,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev = proc.flags.min_bin_vheap_size;
@@ -3457,9 +3455,9 @@ fn bif_process_flag(
         //
         // OTP source: `bif.c::process_flag_2` `am_message_queue_data` arm;
         // `erl_process.h::F_OFF_HEAP_MSGQ`.
-        let off_heap = match &value.0 {
-            Repr::Atom(a) if is_atom_named_idx(a, "on_heap") => false,
-            Repr::Atom(a) if is_atom_named_idx(a, "off_heap") => true,
+        let off_heap = match value.view() {
+            ReprView::Atom(a) if is_atom_named_idx(a, "on_heap") => false,
+            ReprView::Atom(a) if is_atom_named_idx(a, "off_heap") => true,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev = if proc.flags.message_queue_data_off_heap {
@@ -3482,8 +3480,8 @@ fn bif_process_flag(
         // OTP source: `bif.c::process_flag_2` `am_save_calls` arm;
         // `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
         const MAX_SAVE_CALLS: usize = 10_000;
-        let n = match &value.0 {
-            Repr::Int(n) if *n >= 0 => *n as usize,
+        let n = match value.view() {
+            ReprView::Int(n) if n >= 0 => n as usize,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev_depth = proc.flags.save_calls_depth.unwrap_or(0);
@@ -3499,7 +3497,7 @@ fn bif_process_flag(
             }
         }
         Ok(Term::from(prev_depth as i64))
-    } else if let Repr::Tuple(elems) = &flag.0 {
+    } else if let ReprView::Tuple(elems) = flag.view() {
         // Tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
         //
         // `net_kernel:monitor_nodes/2` calls
@@ -3542,14 +3540,14 @@ fn bif_process_flag(
             // `[{node_type, visible}]` info list, which is enough for
             // `global` / `global_group`'s pattern-matched
             // `handle_info({nodeup, _Node, _Info}, ...)` clauses.
-            let result = match &value.0 {
-                Repr::Atom(a) if is_atom_named_idx(a, "true") => {
+            let result = match value.view() {
+                ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
                     proc.flags.monitor_nodes_with_info_count =
                         proc.flags.monitor_nodes_with_info_count.saturating_add(1);
                     Ok(Term::from(prev_count as i64))
                 }
-                Repr::Atom(a) if is_atom_named_idx(a, "false") => {
+                ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
                     proc.flags.monitor_nodes_with_info_count =
                         proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
@@ -3587,8 +3585,8 @@ fn bif_process_flag(
 
 /// Convert a Term to a `ProcessPriority`.
 fn term_to_priority(t: &Term) -> Result<ProcessPriority, Exception> {
-    match &t.0 {
-        Repr::Atom(a) => {
+    match t.view() {
+        ReprView::Atom(a) => {
             if is_atom_named_idx(a, "normal") {
                 Ok(ProcessPriority::Normal)
             } else if is_atom_named_idx(a, "high") {
@@ -3656,8 +3654,8 @@ fn bif_process_info(
     key: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let target_erl: ErlPid = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3687,7 +3685,7 @@ fn bif_process_info(
                 let name_term = Term::atom_indexed(name_idx);
                 Ok(Term::tuple(vec![key, name_term]))
             }
-            None => Ok(Term(Repr::Nil)),
+            None => Ok(Term::nil()),
         };
     }
 
@@ -3777,7 +3775,7 @@ fn bif_process_info(
         // OTP: returns `{message_queue_len, N}` -- count of messages in the
         // mailbox. Used by OTP introspection and system_monitor.
         let count = proc.mailbox.len() as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(count))]))
+        Ok(Term::tuple(vec![key, Term::int(count)]))
     } else if is_atom_named(&key, "current_stacktrace") {
         // Reached only for a *cross-process* target -- the `self()` case is
         // served by the interpreter intercept (see the module doc comment).
@@ -3791,7 +3789,7 @@ fn bif_process_info(
         // with no frames executed yet.
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_stacktrace`.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "current_function") || is_atom_named(&key, "current_location") {
         // Reached only for a *cross-process* target (self served by interp).
         //
@@ -3813,7 +3811,7 @@ fn bif_process_info(
         // (the empty proper list is a valid pdict snapshot for a
         // process whose dictionary is empty or unreachable).
         // OTP source: `erts/emulator/beam/erl_bif_info.c` ERTS_PI_IX_DICTIONARY.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "heap_size") {
         // OTP: `{heap_size, N}` -- N is the ALLOCATED size of the young heap
         // in WORDS (not the count of live terms; the capacity).  BEAM reports
@@ -3826,7 +3824,7 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_HEAP_SIZE` reads
         // `HEAP_SIZE(rp)`.
         let heap_words = proc.heap.young_limit() as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(heap_words))]))
+        Ok(Term::tuple(vec![key, Term::int(heap_words)]))
     } else if is_atom_named(&key, "total_heap_size") {
         // OTP: `{total_heap_size, N}` -- young + old generation capacity in
         // words, plus the message buffer fragments (`mbuf_sz`) and, for
@@ -3841,7 +3839,7 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_TOTAL_HEAP_SIZE`:
         // `rp->heap_sz + (old_hend - old_heap) + rp->mbuf_sz`.
         let total_words = (proc.heap.young_limit() + proc.heap.old_limit()) as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(total_words))]))
+        Ok(Term::tuple(vec![key, Term::int(total_words)]))
     } else if is_atom_named(&key, "stack_size") {
         // OTP: `{stack_size, N}` -- words used by the process stack (the
         // BEAM "E"-pointer region: call frames, Y-slots).  OTP computes
@@ -3858,7 +3856,7 @@ fn bif_process_info(
         // a hard-coded 0 for monitoring tools.
         //
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_STACK_SIZE`.
-        Ok(Term::tuple(vec![key, Term(Repr::Int(0))]))
+        Ok(Term::tuple(vec![key, Term::int(0)]))
     } else if is_atom_named(&key, "reductions") {
         // OTP: `{reductions, N}` -- total reductions consumed since spawn.
         //
@@ -3870,7 +3868,7 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_REDUCTIONS` reads
         // `rp->reds + erts_current_reductions(c_p, rp)`.
         let reds = proc.reductions as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(reds))]))
+        Ok(Term::tuple(vec![key, Term::int(reds)]))
     } else if is_atom_named(&key, "memory") {
         // OTP: `{memory, N}` -- approximate total bytes the process holds.
         // OTP's `erts_process_memory` sums: heap words * sizeof(Eterm),
@@ -3889,7 +3887,7 @@ fn bif_process_info(
         let heap_bytes = (proc.heap.young_limit() + proc.heap.old_limit()) * WORD_BYTES;
         let mailbox_bytes = proc.mailbox.len() * WORD_BYTES;
         let total_bytes = (heap_bytes + mailbox_bytes) as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(total_bytes))]))
+        Ok(Term::tuple(vec![key, Term::int(total_bytes)]))
     } else if is_atom_named(&key, "garbage_collection") {
         // OTP: `{garbage_collection, [{minor_gcs, N}, {fullsweep_after, M},
         //   {min_heap_size, X}, {min_bin_vheap_size, Y}, {max_heap_size, Z}]}`.
@@ -3917,18 +3915,18 @@ fn bif_process_info(
         };
 
         let items = vec![
-            Term::tuple(vec![cached_atom!("minor_gcs"), Term(Repr::Int(minor_gcs))]),
+            Term::tuple(vec![cached_atom!("minor_gcs"), Term::int(minor_gcs)]),
             Term::tuple(vec![
                 cached_atom!("fullsweep_after"),
-                Term(Repr::Int(fullsweep_after)),
+                Term::int(fullsweep_after),
             ]),
             Term::tuple(vec![
                 cached_atom!("min_heap_size"),
-                Term(Repr::Int(min_heap_size)),
+                Term::int(min_heap_size),
             ]),
             Term::tuple(vec![
                 cached_atom!("min_bin_vheap_size"),
-                Term(Repr::Int(min_bin_vheap)),
+                Term::int(min_bin_vheap),
             ]),
             Term::tuple(vec![cached_atom!("max_heap_size"), max_heap_val]),
         ];
@@ -3973,9 +3971,9 @@ fn bif_process_info(
         match proc.initial_call.as_ref() {
             Some((m, f, a)) => {
                 let mfa = Term::tuple(vec![
-                    Term(Repr::Atom(m.clone())),
-                    Term(Repr::Atom(f.clone())),
-                    Term(Repr::Int(*a as i64)),
+                    Term::atom_indexed(m.clone()),
+                    Term::atom_indexed(f.clone()),
+                    Term::int(*a as i64),
                 ]);
                 Ok(Term::tuple(vec![key, mfa]))
             }
@@ -4033,9 +4031,9 @@ fn bif_process_info(
             let mut list = Term::nil();
             for (m, f, a) in proc.last_calls.iter().rev() {
                 let mfa = Term::tuple(vec![
-                    Term(Repr::Atom(m.clone())),
-                    Term(Repr::Atom(f.clone())),
-                    Term(Repr::Int(*a as i64)),
+                    Term::atom_indexed(m.clone()),
+                    Term::atom_indexed(f.clone()),
+                    Term::int(*a as i64),
                 ]);
                 list = Term::cons(mfa, list);
             }
@@ -4064,7 +4062,7 @@ fn bif_process_info(
         // monitor tree. An empty list is correct when no processes are suspended.
         //
         // OTP source: `erl_bif_info.c:1903` `ERTS_PI_IX_SUSPENDING`.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     // --- Keys added in the OTP-parity audit (erl_bif_info.c ERTS_PI_IX_* 19-40) ---
     } else if is_atom_named(&key, "trace") {
         // OTP: `{trace, N}` -- integer bitmask of active trace flags for the
@@ -4073,7 +4071,7 @@ fn bif_process_info(
         // DREAM stores the raw trace-flag word on `Process::flags.trace_flags`.
         // Real-impl: returns the current trace_flags bitmask.
         let flags = proc.flags.trace_flags as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(flags))]))
+        Ok(Term::tuple(vec![key, Term::int(flags)]))
     } else if is_atom_named(&key, "binary") {
         // OTP: `{binary, [{Ptr, Size, RefCount}]}` -- list of off-heap binaries
         // referenced by this process.  OTP source: `erl_bif_info.c:2135`
@@ -4082,7 +4080,7 @@ fn bif_process_info(
         // are stored inline in `Repr::Binary`.  Return `[]`: a process with no
         // off-heap binary references is a valid state.
         // Stub: callers (observer, crashdump) treat this as opaque list metadata.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "sequential_trace_token") {
         // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`
         // -- the active sequential trace token or `[]` when none is set.
@@ -4099,7 +4097,7 @@ fn bif_process_info(
         // accessible here). Return `[]` (correct OTP absent-token sentinel); the
         // full live-token path is deferred until cross-process exec-state is
         // reachable from layer 6. See docs/crates/dreamvm-bif-erlang.md *Deferred*.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "catchlevel") {
         // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
         // process stack.  OTP source: `erl_bif_info.c:2168`
@@ -4113,14 +4111,14 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c:1998` `ERTS_PI_IX_MIN_HEAP_SIZE`.
         // Real-impl: `flags.min_heap_size` is set by `process_flag(min_heap_size, N)`.
         let n = proc.flags.min_heap_size as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(n))]))
+        Ok(Term::tuple(vec![key, Term::int(n)]))
     } else if is_atom_named(&key, "min_bin_vheap_size") {
         // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
         // OTP source: `erl_bif_info.c:2006` `ERTS_PI_IX_MIN_BIN_VHEAP_SIZE`.
         // Real-impl: `flags.min_bin_vheap_size` is tracked for process_flag
         // read-back; DREAM has no separate binary vheap at v0.6.
         let n = proc.flags.min_bin_vheap_size as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(n))]))
+        Ok(Term::tuple(vec![key, Term::int(n)]))
     } else if is_atom_named(&key, "max_heap_size") {
         // OTP: `{max_heap_size, #{size => N, kill => Bool, error_logger => Bool}}`.
         // OTP source: `erl_bif_info.c:2014` `ERTS_PI_IX_MAX_HEAP_SIZE` calls
@@ -4157,14 +4155,14 @@ fn bif_process_info(
         // `ERTS_PI_IX_MAGIC_REF` -- walks `MSO(rp)` for `ERL_MAGIC_REF_THING`.
         // DREAM does not have a NIF magic-ref layer; return `[]`.
         // Stub: same contract as `binary` -- an empty list is a valid state.
-        Ok(Term::tuple(vec![key, Term(Repr::Nil)]))
+        Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "fullsweep_after") {
         // OTP: `{fullsweep_after, N}` -- maximum minor GC count before a forced
         // full sweep.  OTP source: `erl_bif_info.c:1990`
         // `ERTS_PI_IX_FULLSWEEP_AFTER` -- reads `MAX_GEN_GCS(rp)`.
         // Real-impl: `proc.heap.max_minor_gcs()` maps to the same concept.
         let n = proc.heap.max_minor_gcs() as i64;
-        Ok(Term::tuple(vec![key, Term(Repr::Int(n))]))
+        Ok(Term::tuple(vec![key, Term::int(n)]))
     } else if is_atom_named(&key, "parent") {
         // OTP: `{parent, Pid | undefined}` -- the spawning process.
         // OTP source: `erl_bif_info.c:2256` `ERTS_PI_IX_PARENT`.
@@ -4203,7 +4201,7 @@ fn bif_process_info(
         // DREAM does not implement a priority message queue at v0.6.
         // Stub: return `false` (the default OTP state for all standard processes).
         Ok(Term::tuple(vec![key, cached_atom!("false")]))
-    } else if matches!(&key.0, Repr::Tuple(elems) if elems.len() == 2) {
+    } else if matches!(key.view(), ReprView::Tuple(elems) if elems.len() == 2) {
         // Tuple-key form: OTP `process_info/2` accepts `{dictionary, Key}` to
         // look up a single entry in the process dictionary.
         // OTP source: `erl_bif_info.c:907` `pi_arg2ix` default arm --
@@ -4223,8 +4221,8 @@ fn bif_process_info(
         // The `self()` case is served by the interpreter intercept
         // (`process_info_self_exec_state`) BEFORE this BIF body is reached,
         // so this arm is only reachable for cross-process targets.
-        let is_dict_lookup = match &key.0 {
-            Repr::Tuple(elems) => is_atom_named(&elems[0], "dictionary"),
+        let is_dict_lookup = match key.view() {
+            ReprView::Tuple(elems) => is_atom_named(&elems[0], "dictionary"),
             _ => false,
         };
         if is_dict_lookup {
@@ -4232,7 +4230,7 @@ fn bif_process_info(
         } else {
             Err(Exception::badarg_no_interner())
         }
-    } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
+    } else if let ReprView::Cons(_, _) | ReprView::Nil = key.view() {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
         // dispatch each key via a recursive call, and accumulate.
@@ -4246,10 +4244,10 @@ fn bif_process_info(
         let mut result = Vec::new();
         let mut cur = &key;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(pair) => {
-                    let inner_key = pair.0.clone();
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(pair_h, pair_t) => {
+                    let inner_key = pair_h.clone();
                     // Re-dispatch via a recursive BIF call. Reuse the same
                     // borrow chain by inlining a re-entry: the inner key
                     // MUST be a single atom OR a valid tuple-key form.
@@ -4259,9 +4257,9 @@ fn bif_process_info(
                     // badarg.  We validate the tuple-key shape here; the
                     // recursive dispatch to `bif_process_info_inner` then routes
                     // it to the KEY_TUPLE2 arm (line ~3691).
-                    let is_valid_key = match &inner_key.0 {
-                        Repr::Atom(_) => true,
-                        Repr::Tuple(elems) if elems.len() == 2 => {
+                    let is_valid_key = match inner_key.view() {
+                        ReprView::Atom(_) => true,
+                        ReprView::Tuple(elems) if elems.len() == 2 => {
                             is_atom_named(&elems[0], "dictionary")
                         }
                         _ => false,
@@ -4291,12 +4289,12 @@ fn bif_process_info(
                     // my_info_1 with badarg). OTP source:
                     // `erl_bif_info.c:1274` `process_info_bif(..., always_wrap
                     // = !is_atom(opt))`.
-                    let wrapped = match &single.0 {
-                        Repr::Tuple(_) => single,
+                    let wrapped = match single.view() {
+                        ReprView::Tuple(_) => single,
                         _ => Term::tuple(vec![inner_key_for_wrap, single]),
                     };
                     result.push(wrapped);
-                    cur = &pair.1;
+                    cur = pair_t;
                 }
                 _ => return Err(Exception::badarg_no_interner()),
             }
@@ -4348,8 +4346,8 @@ fn bif_process_info_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Dead-process short-circuit: return `undefined` for non-alive targets.
-    let target_erl: ErlPid = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     if !table.is_alive(&target_erl) {
@@ -4389,8 +4387,8 @@ fn bif_process_info_1(
         // into a `{Key, Val}` tuple so the result is a uniform list of
         // 2-tuples -- same as the list-of-keys form of process_info/2.
         // OTP source: `erl_bif_info.c:1274` -- `always_wrap = !is_atom(opt)`.
-        let wrapped = match &val.0 {
-            Repr::Tuple(_) => val,
+        let wrapped = match val.view() {
+            ReprView::Tuple(_) => val,
             _ => Term::tuple(vec![key, val]),
         };
         result.push(wrapped);
@@ -4404,7 +4402,7 @@ fn bif_process_info_1(
     Ok(list)
 }
 
-/// Build a `Term(Repr::Atom(...))` from a `&str` without a static `OnceLock`.
+/// Build a `Term::atom_indexed(...)` from a `&str` without a static `OnceLock`.
 ///
 /// Used by `bif_process_info_1` where the key names are iterated from a slice;
 /// the `cached_atom!` macro requires a literal and cannot be used in a loop.
@@ -4459,16 +4457,16 @@ fn bif_function_exported(
     _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate arg types to match OTP badarg semantics.
-    let module_name = match &module.0 {
-        Repr::Atom(a) => a.clone(),
+    let module_name = match module.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let function_name = match &function.0 {
-        Repr::Atom(a) => a.clone(),
+    let function_name = match function.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let arity: u32 = match &arity_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u32,
+    let arity: u32 = match arity_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -4619,10 +4617,10 @@ fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
         info: true,
     };
     loop {
-        match &cur.0 {
-            Repr::Nil => return Ok(o),
-            Repr::Cons(cell) => {
-                let Repr::Tuple(elems) = &cell.0.0 else {
+        match cur.view() {
+            ReprView::Nil => return Ok(o),
+            ReprView::Cons(cell_h, cell_t) => {
+                let ReprView::Tuple(elems) = cell_h.view() else {
                     return Err(Exception::badarg_no_interner());
                 };
                 if elems.len() != 2 {
@@ -4636,7 +4634,7 @@ fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
                 } else {
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -4735,7 +4733,7 @@ fn bif_cancel_timer(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Ref(r) = &timer_ref.0 else {
+    let ReprView::Ref(r) = timer_ref.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let o = parse_timer_info_opts(&opts)?;
@@ -4768,7 +4766,7 @@ fn bif_cancel_timer_1(
     timer_ref: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Ref(r) = &timer_ref.0 else {
+    let ReprView::Ref(r) = timer_ref.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let now = dreamvm_timer::now_ms();
@@ -4794,7 +4792,7 @@ fn bif_read_timer(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Ref(r) = &timer_ref.0 else {
+    let ReprView::Ref(r) = timer_ref.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let o = parse_timer_info_opts(&opts)?;
@@ -4827,7 +4825,7 @@ fn bif_read_timer_1(
     timer_ref: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Repr::Ref(r) = &timer_ref.0 else {
+    let ReprView::Ref(r) = timer_ref.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let now = dreamvm_timer::now_ms();
@@ -4883,7 +4881,7 @@ fn bif_start_timer_3(
         return Err(Exception::badarg_no_interner());
     };
     // Validate Dest is a pid or atom; otherwise OTP raises badarg.
-    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     // Register the timer relative to the shared monotonic clock. The wheel
@@ -4925,7 +4923,7 @@ fn bif_start_timer_4(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let abs_opt = is_abs_true(&opts)?;
-    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
 
@@ -4935,9 +4933,9 @@ fn bif_start_timer_4(
         // monotonic epoch (dreamvm_timer::now_ms) starts at 0, so a negative
         // absolute deadline is already in the past; clamp to 0 (fires next
         // sweep). Non-integer Time is badarg.
-        let deadline = match &time.0 {
-            Repr::Int(n) => (*n).max(0) as u64,
-            Repr::BigInt(b) => {
+        let deadline = match time.view() {
+            ReprView::Int(n) => n.max(0) as u64,
+            ReprView::BigInt(b) => {
                 if b.sign() == num_bigint::Sign::Minus {
                     0
                 } else {
@@ -4997,7 +4995,7 @@ fn bif_send_after_3(
     let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
         return Err(Exception::badarg_no_interner());
     };
-    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     let now = dreamvm_timer::now_ms();
@@ -5028,14 +5026,14 @@ fn bif_send_after_4(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let abs_opt = is_abs_true(&opts)?;
-    if !matches!(&dest.0, Repr::Pid(_) | Repr::Atom(_)) {
+    if !matches!(dest.view(), ReprView::Pid(_) | ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
     let now = dreamvm_timer::now_ms();
     let r = if abs_opt {
-        let deadline = match &time.0 {
-            Repr::Int(n) => (*n).max(0) as u64,
-            Repr::BigInt(b) => {
+        let deadline = match time.view() {
+            ReprView::Int(n) => n.max(0) as u64,
+            ReprView::BigInt(b) => {
                 if b.sign() == num_bigint::Sign::Minus {
                     0
                 } else {
@@ -5065,17 +5063,17 @@ fn bif_send_after_4(
 /// (effectively "never" on a single-node v0.4 substrate; OTP caps at
 /// `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)`).
 fn non_neg_delay_ms(time: &Term, allow_neg: bool) -> Option<u64> {
-    match &time.0 {
-        Repr::Int(n) => {
-            if *n >= 0 {
-                Some(*n as u64)
+    match time.view() {
+        ReprView::Int(n) => {
+            if n >= 0 {
+                Some(n as u64)
             } else if allow_neg {
                 Some(0)
             } else {
                 None
             }
         }
-        Repr::BigInt(b) => {
+        ReprView::BigInt(b) => {
             if b.sign() != num_bigint::Sign::Minus {
                 Some(bigint_to_u64_saturating(b))
             } else if allow_neg {
@@ -5103,10 +5101,10 @@ fn is_abs_true(opts: &Term) -> Result<bool, Exception> {
     let mut cur = opts;
     let mut abs = false;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Ok(abs),
-            Repr::Cons(cell) => {
-                if let Repr::Tuple(elems) = &cell.0.0
+        match cur.view() {
+            ReprView::Nil => return Ok(abs),
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
                     && elems.len() == 2
                     && is_atom_named(&elems[0], "abs")
                 {
@@ -5118,7 +5116,7 @@ fn is_abs_true(opts: &Term) -> Result<bool, Exception> {
                 } else {
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -5171,8 +5169,8 @@ fn bif_register(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Name must be an atom.
-    let name_idx = match &name.0 {
-        Repr::Atom(a) => a.clone(),
+    let name_idx = match name.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Name must not be the atom `undefined`.
@@ -5185,13 +5183,13 @@ fn bif_register(
     // rejects anything else).
     // Capture the registered pid (if a pid, not a port) so a successful
     // registration can emit the `register` procs event on it.
-    let registered_pid = match &pid_term.0 {
-        Repr::Pid(p) => Some(p.inner().clone()),
+    let registered_pid = match pid_term.view() {
+        ReprView::Pid(p) => Some(p.inner().clone()),
         _ => None,
     };
-    let result = match &pid_term.0 {
-        Repr::Pid(p) => table.register_name(name_idx.clone(), p.inner().clone()),
-        Repr::Port(p) => table.register_port(name_idx, p.inner().clone()),
+    let result = match pid_term.view() {
+        ReprView::Pid(p) => table.register_name(name_idx.clone(), p.inner().clone()),
+        ReprView::Port(p) => table.register_port(name_idx, p.inner().clone()),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -5235,8 +5233,8 @@ fn bif_unregister_name(
     name: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let name_idx = match &name.0 {
-        Repr::Atom(a) => a.clone(),
+    let name_idx = match name.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Resolve the registered pid BEFORE removal so a successful unregister can
@@ -5279,8 +5277,8 @@ fn bif_unregister_name(
     wants_process = true
 )]
 fn bif_whereis(_caller: &Pid, name: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
-    let name_idx = match &name.0 {
-        Repr::Atom(a) => a.clone(),
+    let name_idx = match name.view() {
+        ReprView::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // OTP `erts_whereis_name_to_id` returns either a pid (`rp->p->common.id`)
@@ -5390,8 +5388,8 @@ fn bif_erts_internal_processes_next(
 ) -> Result<Term, Exception> {
     // Validate: input must be an integer (the IterRef from processes_iterator/0
     // is `{0, []}`, so the IterRef integer is extracted by the Erlang wrapper).
-    let ref_val = match &iter_ref.0 {
-        Repr::Int(n) => *n,
+    let ref_val = match iter_ref.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -5410,7 +5408,7 @@ fn bif_erts_internal_processes_next(
     let pid_list = terms_to_list(pids);
 
     // Return {1, [pid1, pid2, ...]} -- IterRef=1 marks "batch delivered".
-    Ok(Term::tuple(vec![Term(Repr::Int(1)), pid_list]))
+    Ok(Term::tuple(vec![Term::int(1), pid_list]))
 }
 
 // ---------------------------------------------------------------------------
@@ -5426,7 +5424,7 @@ fn bif_erts_internal_processes_next(
 /// OTP source: `erts/preloaded/src/erlang.erl::processes_iterator/0`.
 #[bif(module = "erlang", name = "processes_iterator", arity = 0, cost = 1)]
 pub fn bif_processes_iterator_0() -> Result<Term, Exception> {
-    Ok(Term::tuple(vec![Term(Repr::Int(0)), Term(Repr::Nil)]))
+    Ok(Term::tuple(vec![Term::int(0), Term::nil()]))
 }
 
 /// `erlang:processes_next/1(IterRef)` -- consume the OTP-shaped iterator
@@ -5452,19 +5450,19 @@ fn bif_processes_next_1(
 ) -> Result<Term, Exception> {
     let none_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("static atom"));
     // Match `{IterRef, [Pid|Pids]}` or `{IterRef, []}`.
-    let (iter_ref_term, pids_list) = match &iter.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+    let (iter_ref_term, pids_list) = match iter.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let iter_ref_val = match &iter_ref_term.0 {
-        Repr::Int(n) => *n,
+    let iter_ref_val = match iter_ref_term.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match pids_list.into_repr() {
-        Repr::Cons(cell) => {
-            let (head, tail) = *cell;
+    match pids_list.into_repr_owned() {
+        ReprOwned::Cons(cell_h, cell_t) => {
+            let (head, tail) = (cell_h, cell_t);
             // Validate head is a pid; rest stays untouched.
-            if !matches!(head.0, Repr::Pid(_)) {
+            if !matches!(head.view(), ReprView::Pid(_)) {
                 return Err(Exception::badarg_no_interner());
             }
             Ok(Term::tuple(vec![
@@ -5472,21 +5470,18 @@ fn bif_processes_next_1(
                 Term::tuple(vec![iter_ref_term, tail]),
             ]))
         }
-        Repr::Nil => {
+        ReprOwned::Nil => {
             // Refill from erts_internal:processes_next/1.
-            let refill = bif_erts_internal_processes_next_inner(
-                caller,
-                Term(Repr::Int(iter_ref_val)),
-                table,
-            )?;
-            match refill.into_repr() {
-                Repr::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
-                Repr::Tuple(mut elems) if elems.len() == 2 => {
+            let refill =
+                bif_erts_internal_processes_next_inner(caller, Term::int(iter_ref_val), table)?;
+            match refill.into_repr_owned() {
+                ReprOwned::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
+                ReprOwned::Tuple(mut elems) if elems.len() == 2 => {
                     let pid_list = elems.pop().expect("len 2");
                     let new_iter_ref = elems.pop().expect("len 2");
-                    match pid_list.into_repr() {
-                        Repr::Cons(cell) => {
-                            let (head, tail) = *cell;
+                    match pid_list.into_repr_owned() {
+                        ReprOwned::Cons(cell_h, cell_t) => {
+                            let (head, tail) = (cell_h, cell_t);
                             Ok(Term::tuple(vec![
                                 head,
                                 Term::tuple(vec![new_iter_ref, tail]),
@@ -5495,9 +5490,9 @@ fn bif_processes_next_1(
                         // Refill returned an empty list -- recurse with new iter
                         // (matches OTP's processes_next({IterRef, []}) recursive
                         // call).
-                        Repr::Nil => bif_processes_next_1_inner(
+                        ReprOwned::Nil => bif_processes_next_1_inner(
                             caller,
-                            Term::tuple(vec![new_iter_ref, Term(Repr::Nil)]),
+                            Term::tuple(vec![new_iter_ref, Term::nil()]),
                             table,
                         ),
                         _ => Err(Exception::badarg_no_interner()),
@@ -5583,12 +5578,12 @@ fn bif_group_leader_2(
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let leader_erl = match &leader.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let leader_erl = match leader.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let proc = table
@@ -5666,8 +5661,8 @@ fn bif_garbage_collect_1(
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     if let Some(proc) = table.get_mut(&target_erl) {
@@ -5716,8 +5711,8 @@ fn bif_erts_internal_garbage_collect_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate mode: only `major` and `minor` are recognised.
-    match &mode.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match mode.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "major" | "minor" => {}
             _ => return Err(Exception::badarg_no_interner()),
         },
@@ -5770,12 +5765,12 @@ fn bif_erts_internal_group_leader_2(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Both args must be pids.
-    let leader_erl = match &gl.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let leader_erl = match gl.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Ok(cached_atom!("badarg")),
     };
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Ok(cached_atom!("badarg")),
     };
     // Look up the target; dead pid -> return badarg atom (not an exception).
@@ -5831,20 +5826,20 @@ fn bif_erts_internal_dist_spawn_request_4(
     // Validate Node is an atom. Return the atom `badarg` (not an exception) per
     // OTP `erts_internal:dist_spawn_request` which returns `badarg` atom, not a
     // throw, so the caller's catch block in erlang.erl can detect it.
-    let node_str = match &node_term.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let node_str = match node_term.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Ok(cached_atom!("badarg")),
     };
 
     // Validate {M, F, A}.
-    let (module_atom, function_atom, args_term) = match &mfa_term.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => {
-            let m = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().clone(),
+    let (module_atom, function_atom, args_term) = match mfa_term.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
+            let m = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) => a.atom().clone(),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) => a.atom().clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
             if !is_list_or_nil(&elems[2]) {
@@ -5921,8 +5916,8 @@ fn bif_suspend_process_1(
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Suspending self raises badarg (caller would block forever).
@@ -5966,8 +5961,8 @@ fn bif_resume_process_1(
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     if !table.is_alive(&target_erl) {
@@ -6048,7 +6043,7 @@ fn is_atom_named(term: &Term, name: &str) -> bool {
             erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom intern in is_atom_named");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
-    matches!(&term.0, Repr::Atom(a) if a == idx)
+    matches!(term.view(), ReprView::Atom(a) if a == idx)
 }
 
 /// Returns `true` if an `AtomIndex` refers to the atom with the given name.
@@ -6166,14 +6161,14 @@ fn parse_system_task_request(
 ) -> Result<(dreamvm_process::SystemTaskKind, Term), Exception> {
     use dreamvm_process::SystemTaskKind;
 
-    let Repr::Tuple(elems) = &request.0 else {
+    let ReprView::Tuple(elems) = request.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if elems.is_empty() {
         return Err(Exception::badarg_no_interner());
     }
     // First element must be an atom tag.
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return Err(Exception::badarg_no_interner());
     };
     // Second element is always the RequestId (by OTP convention).
@@ -6210,7 +6205,7 @@ fn bif_erts_internal_request_system_task_3(
     let (kind, request_id) = parse_system_task_request(&request)?;
 
     // Target must be a Pid term. Non-pid -> badarg.
-    let Repr::Pid(target_pid_term) = &pid_term.0 else {
+    let ReprView::Pid(target_pid_term) = pid_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let target = target_pid_term.inner().clone();
@@ -6258,13 +6253,13 @@ fn bif_erts_internal_request_system_task_4(
     let (kind, request_id) = parse_system_task_request(&request)?;
 
     // Requester must be a Pid.
-    let Repr::Pid(req_pid_term) = &requester_term.0 else {
+    let ReprView::Pid(req_pid_term) = requester_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let requester = Pid::new(req_pid_term.inner().clone());
 
     // Target must be a Pid.
-    let Repr::Pid(target_pid_term) = &pid_term.0 else {
+    let ReprView::Pid(target_pid_term) = pid_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let target = target_pid_term.inner().clone();
@@ -6342,17 +6337,17 @@ pub const ALIAS_COST: u32 = 2;
 fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let head = &cell.0;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let head = &cell_h;
                 let is_valid = is_atom_named(head, "explicit_unalias")
                     || is_atom_named(head, "reply")
                     || is_atom_named(head, "priority");
                 if !is_valid {
                     return Err(Exception::badarg_no_interner());
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -6436,8 +6431,8 @@ fn shim_unalias_1(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 1);
-    let erl_ref: ErlRef = match &args[0].0 {
-        Repr::Ref(r) => r.inner().clone(),
+    let erl_ref: ErlRef = match args[0].view() {
+        ReprView::Ref(r) => r.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Check if this ref is an active alias owned by the caller.
@@ -6465,8 +6460,8 @@ fn shim_exit_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
-    let target_erl: ErlPid = match &args[0].0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match args[0].view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
@@ -6575,8 +6570,8 @@ fn shim_exit_signal_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
-    let target_erl: ErlPid = match &args[0].0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match args[0].view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut local_wakeups = Vec::new();
@@ -6600,12 +6595,12 @@ fn shim_exit_signal_3(
     // args[2] is the options list -- accepted, not yet acted on.
     // Priority option requires priority aliases (v0.6-deferred; see backlog).
     // Validate: must be a list ([] or [priority]).
-    match &args[2].0 {
-        Repr::Nil | Repr::Cons(_) => {}
+    match args[2].view() {
+        ReprView::Nil | ReprView::Cons(_, _) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let target_erl: ErlPid = match &args[0].0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl: ErlPid = match args[0].view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut local_wakeups = Vec::new();
@@ -6679,8 +6674,8 @@ fn bif_erts_internal_process_flag_3(
 ) -> Result<Term, Exception> {
     // OTP returns `badtype` (not `badarg`) for a non-pid first argument;
     // `erlang:process_flag/3` converts `badtype` into `badarg_with_cause`.
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Ok(cached_atom!("badtype")),
     };
 
@@ -6691,8 +6686,8 @@ fn bif_erts_internal_process_flag_3(
 
     // Parse the new depth: must be a non-negative integer in [0, 10000].
     const MAX_SAVE_CALLS: usize = 10_000;
-    let new_depth = match &value.0 {
-        Repr::Int(n) if *n >= 0 => (*n as usize).min(MAX_SAVE_CALLS),
+    let new_depth = match value.view() {
+        ReprView::Int(n) if n >= 0 => (n as usize).min(MAX_SAVE_CALLS),
         _ => return Ok(cached_atom!("badarg")),
     };
 
@@ -6769,8 +6764,8 @@ fn bif_erts_internal_process_display_2(
         return Ok(cached_atom!("badopt"));
     }
 
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Ok(cached_atom!("badarg")),
     };
 
@@ -6828,15 +6823,15 @@ fn parse_suspend_process_opts(opts: &Term) -> Result<SuspendProcessOpts, &'stati
     let mut parsed = SuspendProcessOpts::default();
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let head = &cell.0;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let head = &cell_h;
                 if is_atom_named(head, "unless_suspending") {
                     parsed.unless_suspending = true;
                 } else if is_atom_named(head, "asynchronous") {
                     parsed.asynchronous = true;
-                } else if let Repr::Tuple(elems) = &head.0
+                } else if let ReprView::Tuple(elems) = head.view()
                     && elems.len() == 2
                     && is_atom_named(&elems[0], "asynchronous")
                 {
@@ -6845,7 +6840,7 @@ fn parse_suspend_process_opts(opts: &Term) -> Result<SuspendProcessOpts, &'stati
                 } else {
                     return Err("badopt");
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err("badopt"),
         }
@@ -6872,8 +6867,8 @@ fn bif_erts_internal_suspend_process_2(
     opts_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Ok(cached_atom!("badarg")),
     };
 
@@ -6970,12 +6965,12 @@ fn bif_erts_internal_is_process_alive_2(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Both arguments must be the right types (OTP raises badarg otherwise).
-    let target_erl = match &pid_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let target_erl = match pid_term.view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Verify the second argument is a reference (OTP contract).
-    if !matches!(&ref_term.0, Repr::Ref(_)) {
+    if !matches!(ref_term.view(), ReprView::Ref(_)) {
         return Err(Exception::badarg_no_interner());
     }
 
@@ -8062,7 +8057,7 @@ mod tests {
         let caller = make_pid();
         let result = bif_self_inner(&caller, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Pid(p) if p.as_ref() == &caller),
+            matches!(result.view(), ReprView::Pid(p) if p == &caller),
             "self/0 must return the caller's pid"
         );
     }
@@ -8075,15 +8070,15 @@ mod tests {
         let mut s = String::new();
         let mut cur = term;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    if let Repr::Int(n) = cell.0.0 {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    if let ReprView::Int(n) = cell_h.view() {
                         s.push(char::from_u32(n as u32).expect("valid codepoint"));
                     } else {
                         panic!("non-int element in charlist");
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => panic!("improper charlist"),
             }
@@ -8171,7 +8166,7 @@ mod tests {
         assert_eq!(charlist_to_string(&list), "#Ref<0.30.20.10>");
         // list_to_ref must recover the original ascending internal order
         let recovered = bif_list_to_ref_proc_inner(&caller, list, &mut pt).unwrap();
-        let Repr::Ref(ref rr) = recovered.0 else {
+        let ReprView::Ref(rr) = recovered.view() else {
             panic!("expected Ref")
         };
         assert_eq!(rr.inner().ids(), &[10, 20, 30]);
@@ -8241,7 +8236,7 @@ mod tests {
         let caller = make_pid();
         let input = crate::stdlib::string_to_charlist("<0.42.0>");
         let result = bif_list_to_pid_proc_inner(&caller, input, &mut pt).unwrap();
-        let Repr::Pid(ref p) = result.0 else {
+        let ReprView::Pid(p) = result.view() else {
             panic!("expected Pid, got {:?}", result.0)
         };
         assert_eq!(p.inner().id(), 42);
@@ -8264,7 +8259,7 @@ mod tests {
         let list = bif_pid_to_list_proc_inner(&caller, pid_term.clone(), &mut pt).unwrap();
         let recovered = bif_list_to_pid_proc_inner(&caller, list, &mut pt).unwrap();
 
-        let Repr::Pid(ref rp) = recovered.0 else {
+        let ReprView::Pid(rp) = recovered.view() else {
             panic!("expected Pid, got {:?}", recovered.0)
         };
         assert_eq!(rp.inner().id(), 7);
@@ -8401,8 +8396,8 @@ mod tests {
         let name_idx = at.intern("phoenix_pubsub").unwrap();
         let node_idx = at.intern("n2@host").unwrap();
         let target_term = Term::tuple(vec![
-            Term(Repr::Atom(name_idx.clone())),
-            Term(Repr::Atom(node_idx.clone())),
+            Term::atom_indexed(name_idx.clone()),
+            Term::atom_indexed(node_idx.clone()),
         ]);
         let msg = Term::from(11i64);
 
@@ -8435,7 +8430,10 @@ mod tests {
         pt.register_name(name_idx.clone(), target_erl.clone())
             .unwrap();
 
-        let target_term = Term::tuple(vec![Term(Repr::Atom(name_idx)), Term(Repr::Atom(node_idx))]);
+        let target_term = Term::tuple(vec![
+            Term::atom_indexed(name_idx),
+            Term::atom_indexed(node_idx),
+        ]);
         let msg = Term::from(13i64);
 
         let _ = bif_send_inner(&caller, target_term, msg.clone(), &mut pt).unwrap();
@@ -8463,7 +8461,7 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl.clone()));
         let msg = Term::from(7i64);
         let noconnect = atom_term(&at, "noconnect");
-        let opts = Term::cons(noconnect, Term(Repr::Nil));
+        let opts = Term::cons(noconnect, Term::nil());
 
         let result = bif_send_3_inner(&caller, target_term, msg.clone(), opts, &mut pt).unwrap();
         assert!(is_atom_named(&result, "ok"), "send/3 must return ok");
@@ -8479,7 +8477,7 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl.clone()));
         let msg = Term::from(1i64);
         let bad_opt = atom_term(&at, "bogus_option");
-        let opts = Term::cons(bad_opt, Term(Repr::Nil));
+        let opts = Term::cons(bad_opt, Term::nil());
 
         let err = bif_send_3_inner(&caller, target_term, msg, opts, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
@@ -8499,7 +8497,7 @@ mod tests {
         let args_term = Term::nil();
         let result = bif_spawn_inner(&caller, mod_term, fun_term, args_term, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Pid(_)),
+            matches!(result.view(), ReprView::Pid(_)),
             "spawn/3 must return a pid"
         );
     }
@@ -8513,8 +8511,8 @@ mod tests {
         let fun_term = atom_term(&at, "loop");
         let args_term = Term::nil();
         let result = bif_spawn_inner(&caller, mod_term, fun_term, args_term, &mut pt).unwrap();
-        let spawned_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let spawned_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             _ => panic!("expected Pid"),
         };
         assert!(pt.contains(&spawned_erl), "spawned pid must be in table");
@@ -8527,8 +8525,8 @@ mod tests {
         let err = bif_spawn_inner(
             &caller,
             Term::from(42i64),
-            Term(Repr::Nil),
-            Term(Repr::Nil),
+            Term::nil(),
+            Term::nil(),
             &mut pt,
         )
         .unwrap_err();
@@ -8559,9 +8557,9 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         let m = atom_term(&at, "ring");
         let f = atom_term(&at, "loop");
-        let result = bif_spawn_link_inner(&caller, m, f, Term(Repr::Nil), &mut pt).unwrap();
-        let child_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let result = bif_spawn_link_inner(&caller, m, f, Term::nil(), &mut pt).unwrap();
+        let child_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             _ => panic!("expected pid"),
         };
         assert!(pt.contains(&child_erl), "child must be in table");
@@ -8999,7 +8997,7 @@ mod tests {
 
         let result = bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Ref(_)),
+            matches!(result.view(), ReprView::Ref(_)),
             "monitor/2 must return a Ref"
         );
     }
@@ -9092,7 +9090,7 @@ mod tests {
         // A ref that was never a monitor.
         let r = ErlRef::new(nonode_atom().clone(), 0, &[9999, 0, 0]).unwrap();
         let mref_term = Term::reference(Ref::new(r));
-        let info_opt = Term::cons(cached_atom!("info"), Term(Repr::Nil));
+        let info_opt = Term::cons(cached_atom!("info"), Term::nil());
 
         let result = bif_demonitor_2_inner(&caller, mref_term, info_opt, &mut pt).unwrap();
         assert!(
@@ -9185,7 +9183,7 @@ mod tests {
         let prev = bif_process_flag_inner(&caller, flag, new_val, &mut pt).unwrap();
         // Previous value is non-negative integer (u16::MAX when unset).
         assert!(
-            matches!(prev.0, Repr::Int(n) if n >= 0),
+            matches!(prev.view(), ReprView::Int(n) if n >= 0),
             "process_flag(fullsweep_after, N) must return a non-negative integer"
         );
 
@@ -9267,7 +9265,7 @@ mod tests {
 
         let result = bif_process_info_inner(&caller, target_term, key.clone(), &mut pt).unwrap();
         // Should return {trap_exit, false}
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2);
             assert!(is_atom_named(&elems[1], "false"));
         } else {
@@ -9518,10 +9516,10 @@ mod tests {
         let key = cached_atom!("links");
 
         let result = bif_process_info_inner(&caller, a_term, key.clone(), &mut pt).unwrap();
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             // elems[1] must be a non-nil list
             assert!(
-                !matches!(&elems[1].0, Repr::Nil),
+                !matches!(elems[1].view(), ReprView::Nil),
                 "links list must be non-empty"
             );
         } else {
@@ -9575,10 +9573,10 @@ mod tests {
             let mut out = Vec::new();
             let mut cur = result.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
                         out.push(head);
                         cur = tail;
                     }
@@ -9600,8 +9598,8 @@ mod tests {
             // uses `lists:keyfind(Key, 1, PInfo)` which simply returns
             // `false` for `[]` entries, so both shapes round-trip
             // through the crash-report pipeline.
-            match &entry.0 {
-                Repr::Tuple(elems) => {
+            match entry.view() {
+                ReprView::Tuple(elems) => {
                     assert_eq!(elems.len(), 2, "tuple entries are {{Key, Value}}");
                     assert!(
                         is_atom_named(&elems[0], keys_atoms[i]),
@@ -9610,7 +9608,7 @@ mod tests {
                         elems[0]
                     );
                 }
-                Repr::Nil => {
+                ReprView::Nil => {
                     // Bare `[]` is the OTP absence sentinel (e.g.
                     // registered_name for an unregistered process).
                 }
@@ -9631,7 +9629,7 @@ mod tests {
         // [registered_name, 42] -- 42 is not a valid key.
         let reg_name =
             Term::atom(erly_symbols::Atom::from_utf8(b"registered_name").expect("ascii atom"));
-        let bad_keys = Term::cons(reg_name, Term::cons(Term::from(42i64), Term(Repr::Nil)));
+        let bad_keys = Term::cons(reg_name, Term::cons(Term::from(42i64), Term::nil()));
 
         let err = bif_process_info_inner(&caller, a_term, bad_keys, &mut pt)
             .expect_err("non-atom inner key must badarg");
@@ -9672,7 +9670,7 @@ mod tests {
             let result = bif_process_info_inner(&caller, target.clone(), key.clone(), &mut pt)
                 .unwrap_or_else(|e| panic!("process_info key `{key_name}` must not raise: {e:?}"));
             assert!(
-                matches!(&result.0, Repr::Tuple(elems) if elems.len() == 2
+                matches!(result.view(), ReprView::Tuple(elems) if elems.len() == 2
                     && is_atom_named(&elems[0], key_name)),
                 "process_info `{key_name}` must return {{key, value}}, got: {result:?}"
             );
@@ -9691,7 +9689,7 @@ mod tests {
         let key = cached_atom_dyn("parent");
 
         let result = bif_process_info_inner(&caller, target, key, &mut pt).unwrap();
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2);
             assert!(
                 is_atom_named(&elems[1], "undefined"),
@@ -9725,7 +9723,7 @@ mod tests {
                 .unwrap_or_else(|e| {
                     panic!("honest-error key `{key_name}` must not raise badarg: {e:?}")
                 });
-            if let Repr::Tuple(elems) = &result.0 {
+            if let ReprView::Tuple(elems) = result.view() {
                 assert_eq!(elems.len(), 2);
                 assert!(
                     is_atom_named(&elems[1], "not_implemented"),
@@ -9759,8 +9757,8 @@ mod tests {
         let result = bif_process_info_inner(&caller, target, tuple_key, &mut pt)
             .expect("{dictionary, Key} form must not raise badarg");
         assert!(
-            matches!(&result.0, Repr::Tuple(elems) if elems.len() == 2
-                && matches!(&elems[0].0, Repr::Tuple(inner) if inner.len() == 2
+            matches!(result.view(), ReprView::Tuple(elems) if elems.len() == 2
+                && matches!(elems[0].view(), ReprView::Tuple(inner) if inner.len() == 2
                     && is_atom_named(&inner[0], "dictionary"))
                 && is_atom_named(&elems[1], "undefined")),
             "{{dictionary, Key}} cross-process must return {{{{dictionary, Key}}, undefined}}, got: {result:?}"
@@ -9792,17 +9790,17 @@ mod tests {
         let dict_atom = cached_atom_dyn("dictionary");
         let mykey = cached_atom_dyn("mykey");
         let tuple_key = Term::tuple(vec![dict_atom, mykey]);
-        let key_list = Term::cons(tuple_key, Term(Repr::Nil));
+        let key_list = Term::cons(tuple_key, Term::nil());
 
         let result = bif_process_info_inner(&caller, target, key_list, &mut pt)
             .expect("[{dictionary, Key}] list form must not raise badarg");
 
         // Result must be `[{{dictionary, mykey}, undefined}]`.
-        let entry = match result.into_repr() {
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        let entry = match result.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 assert!(
-                    matches!(tail.0, Repr::Nil),
+                    matches!(tail.view(), ReprView::Nil),
                     "result list must have exactly one entry"
                 );
                 head
@@ -9811,13 +9809,13 @@ mod tests {
         };
 
         // Entry: `{{dictionary, mykey}, undefined}`.
-        let Repr::Tuple(ref outer) = entry.0 else {
+        let ReprView::Tuple(outer) = entry.view() else {
             panic!("entry must be a 2-tuple, got non-tuple");
         };
         assert_eq!(outer.len(), 2, "entry must be a 2-tuple");
 
         // Key part: `{dictionary, mykey}`.
-        let Repr::Tuple(ref key_inner) = outer[0].0 else {
+        let ReprView::Tuple(key_inner) = outer[0].view() else {
             panic!("entry key must be a tuple {{dictionary, Key}}");
         };
         assert_eq!(key_inner.len(), 2);
@@ -9855,7 +9853,7 @@ mod tests {
             cached_atom_dyn("unknown_key"),
             cached_atom_dyn("value"),
         ]);
-        let bad_list = Term::cons(bad_tuple, Term(Repr::Nil));
+        let bad_list = Term::cons(bad_tuple, Term::nil());
 
         let err = bif_process_info_inner(&caller, target, bad_list, &mut pt)
             .expect_err("non-dictionary tuple item in list form must raise badarg");
@@ -9930,7 +9928,7 @@ mod tests {
         let err = bif_function_exported_inner(
             &caller,
             Term::from(1i64),
-            Term(Repr::Nil),
+            Term::nil(),
             Term::from(0i64),
             &mut pt,
         )
@@ -9949,7 +9947,7 @@ mod tests {
         let r = fresh_ref();
         let ref_term = Term::reference(Ref::new(r));
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, Term(Repr::Nil), &mut pt).unwrap();
+        let result = bif_cancel_timer_inner(&caller, ref_term, Term::nil(), &mut pt).unwrap();
         assert!(
             is_atom_named(&result, "false"),
             "cancel_timer must return false when no timer exists"
@@ -9960,8 +9958,8 @@ mod tests {
     fn cancel_timer_non_ref_raises_badarg() {
         let mut pt = make_table();
         let caller = make_pid();
-        let err = bif_cancel_timer_inner(&caller, Term::from(42i64), Term(Repr::Nil), &mut pt)
-            .unwrap_err();
+        let err =
+            bif_cancel_timer_inner(&caller, Term::from(42i64), Term::nil(), &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
 
@@ -9983,12 +9981,12 @@ mod tests {
         let async_atom = Term::atom_indexed(at.intern("async").unwrap());
         let true_atom = Term::atom_indexed(at.intern("true").unwrap());
         let opt = Term::tuple(vec![async_atom, true_atom]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
         // Expect `ok` (async path return) -- not `false` (sync path return).
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "cancel_timer with {{async, true}} must return `ok` synchronously, got: {result:?}"
         );
     }
@@ -10004,7 +10002,7 @@ mod tests {
         let async_atom = Term::atom_indexed(at.intern("async").unwrap());
         let false_atom = Term::atom_indexed(at.intern("false").unwrap());
         let opt = Term::tuple(vec![async_atom, false_atom]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
         assert!(
@@ -10037,7 +10035,10 @@ mod tests {
             &mut pt,
         )
         .unwrap();
-        assert!(matches!(&r.0, Repr::Ref(_)), "must return a fresh ref");
+        assert!(
+            matches!(r.view(), ReprView::Ref(_)),
+            "must return a fresh ref"
+        );
         assert_eq!(
             pt.timers_mut().len(),
             before + 1,
@@ -10076,9 +10077,9 @@ mod tests {
 
         // read_timer/1: a non-negative integer remaining (close to the delay).
         let remaining = bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
-        match &remaining.0 {
-            Repr::Int(ms) => assert!(
-                *ms > 3_000_000 && *ms <= 3_600_000,
+        match remaining.view() {
+            ReprView::Int(ms) => assert!(
+                ms > 3_000_000 && ms <= 3_600_000,
                 "read_timer must report remaining ms, got {ms}"
             ),
             other => panic!("expected integer remaining, got {other:?}"),
@@ -10087,7 +10088,7 @@ mod tests {
         // cancel_timer/1: returns remaining ms and removes the timer.
         let cancelled = bif_cancel_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
         assert!(
-            matches!(&cancelled.0, Repr::Int(_)),
+            matches!(cancelled.view(), ReprView::Int(_)),
             "cancel returns remaining ms"
         );
 
@@ -10114,7 +10115,7 @@ mod tests {
         let async_atom = Term::atom_indexed(at.intern("async").unwrap());
         let true_atom = Term::atom_indexed(at.intern("true").unwrap());
         let opt = Term::tuple(vec![async_atom, true_atom]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
         assert!(
@@ -10128,10 +10129,10 @@ mod tests {
         let msg = msgs
             .first()
             .expect("async+info must deliver an info message");
-        match &msg.0 {
-            Repr::Tuple(elems) if elems.len() == 3 => {
+        match msg.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(is_atom_named(&elems[0], "cancel_timer"));
-                assert!(matches!(&elems[1].0, Repr::Ref(_)));
+                assert!(matches!(elems[1].view(), ReprView::Ref(_)));
                 assert!(
                     is_atom_named(&elems[2], "false"),
                     "no live timer -> result is false"
@@ -10153,13 +10154,13 @@ mod tests {
         let ref_term = Term::reference(Ref::new(r));
         let mk = |k: &str, v: &str| {
             Term::tuple(vec![
-                Term(Repr::Atom(at.intern(k).unwrap())),
-                Term(Repr::Atom(at.intern(v).unwrap())),
+                Term::atom_indexed(at.intern(k).unwrap()),
+                Term::atom_indexed(at.intern(v).unwrap()),
             ])
         };
         let opts = Term::cons(
             mk("async", "true"),
-            Term::cons(mk("info", "false"), Term(Repr::Nil)),
+            Term::cons(mk("info", "false"), Term::nil()),
         );
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
@@ -10180,10 +10181,10 @@ mod tests {
         let r = fresh_ref();
         let ref_term = Term::reference(Ref::new(r));
         let bogus = Term::tuple(vec![
-            Term(Repr::Atom(at.intern("bogus").unwrap())),
-            Term(Repr::Atom(at.intern("true").unwrap())),
+            Term::atom_indexed(at.intern("bogus").unwrap()),
+            Term::atom_indexed(at.intern("true").unwrap()),
         ]);
-        let opts = Term::cons(bogus, Term(Repr::Nil));
+        let opts = Term::cons(bogus, Term::nil());
         let err = bif_read_timer_inner(&caller, ref_term, opts, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
@@ -10210,7 +10211,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&r.0, Repr::Ref(_)),
+            matches!(r.view(), ReprView::Ref(_)),
             "send_after/3 must return a fresh Ref"
         );
         assert_eq!(
@@ -10257,10 +10258,10 @@ mod tests {
         let caller = make_pid();
         let at = AtomTable::default();
         let abs_opt = Term::tuple(vec![
-            Term(Repr::Atom(at.intern("abs").unwrap())),
-            Term(Repr::Atom(at.intern("true").unwrap())),
+            Term::atom_indexed(at.intern("abs").unwrap()),
+            Term::atom_indexed(at.intern("true").unwrap()),
         ]);
-        let opts = Term::cons(abs_opt, Term(Repr::Nil));
+        let opts = Term::cons(abs_opt, Term::nil());
         let before = pt.timers_mut().len();
         let r = bif_send_after_4_inner(
             &caller,
@@ -10271,7 +10272,7 @@ mod tests {
             &mut pt,
         )
         .unwrap();
-        assert!(matches!(&r.0, Repr::Ref(_)));
+        assert!(matches!(r.view(), ReprView::Ref(_)));
         assert_eq!(pt.timers_mut().len(), before + 1);
     }
 
@@ -10290,7 +10291,7 @@ mod tests {
         // cancel_timer/1 must see the timer and return remaining ms.
         let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
         assert!(
-            matches!(&cancelled.0, Repr::Int(_)),
+            matches!(cancelled.view(), ReprView::Int(_)),
             "cancel after send_after must return remaining ms"
         );
         assert!(
@@ -10356,8 +10357,8 @@ mod tests {
         )
         .unwrap();
         // Timer ref must carry nonode@nohost (the sentinel).
-        match &r.0 {
-            Repr::Ref(wrapped) => assert_eq!(
+        match r.view() {
+            ReprView::Ref(wrapped) => assert_eq!(
                 wrapped.inner().node().as_str(),
                 "nonode@nohost",
                 "pre-dist timer ref must carry nonode@nohost"
@@ -10367,7 +10368,7 @@ mod tests {
         // cancel_timer/1 must find and remove the timer.
         let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
         assert!(
-            matches!(&cancelled.0, Repr::Int(_)),
+            matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a sentinel-wheel ref must return remaining ms, got {cancelled:?}"
         );
         assert!(
@@ -10398,8 +10399,8 @@ mod tests {
         )
         .unwrap();
         // Timer ref must carry the live node atom.
-        match &r.0 {
-            Repr::Ref(wrapped) => assert_eq!(
+        match r.view() {
+            ReprView::Ref(wrapped) => assert_eq!(
                 wrapped.inner().node().as_str(),
                 "canceltest@host",
                 "live-node timer ref must carry the live node atom"
@@ -10409,7 +10410,7 @@ mod tests {
         // cancel_timer/1 must find and remove the timer (was broken before fix).
         let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
         assert!(
-            matches!(&cancelled.0, Repr::Int(_)),
+            matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a live-node-wheel ref must return remaining ms \
              (not false), got {cancelled:?}"
         );
@@ -10446,7 +10447,7 @@ mod tests {
     /// Re-mint `r` with `creation` stamped, exactly as the dist encode rewrite
     /// does on the outbound path (node atom + id words preserved).
     fn wire_round_trip_ref(r: &Term, creation: u32) -> Term {
-        let Repr::Ref(wrapped) = &r.0 else {
+        let ReprView::Ref(wrapped) = r.view() else {
             panic!("expected a Ref term, got {r:?}");
         };
         let inner = wrapped.inner();
@@ -10485,7 +10486,7 @@ mod tests {
         let bounced = wire_round_trip_ref(&r, 3);
         let cancelled = bif_cancel_timer_1_inner(&caller, bounced, &mut pt).unwrap();
         assert!(
-            matches!(&cancelled.0, Repr::Int(_)),
+            matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a wire-round-tripped ref must return remaining ms \
              (not false), got {cancelled:?}"
         );
@@ -10514,7 +10515,7 @@ mod tests {
         let bounced = wire_round_trip_ref(&r, 5);
         let read = bif_read_timer_1_inner(&caller, bounced, &mut pt).unwrap();
         assert!(
-            matches!(&read.0, Repr::Int(_)),
+            matches!(read.view(), ReprView::Int(_)),
             "read_timer on a wire-round-tripped ref must return remaining ms \
              (not false), got {read:?}"
         );
@@ -10623,7 +10624,7 @@ mod tests {
         // whereis/1 returns the pid.
         let where_result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
         assert!(
-            matches!(&where_result.0, Repr::Pid(p) if p.inner() == &target_erl),
+            matches!(where_result.view(), ReprView::Pid(p) if p.inner() == &target_erl),
             "whereis/1 must return the registered pid"
         );
     }
@@ -10651,7 +10652,7 @@ mod tests {
         // whereis/1 returns the port.
         let where_result = bif_whereis_inner(&caller, name, &mut pt).unwrap();
         assert!(
-            matches!(&where_result.0, Repr::Port(p) if p.inner() == &erl_port),
+            matches!(where_result.view(), ReprView::Port(p) if p.inner() == &erl_port),
             "whereis/1 must return the registered port"
         );
     }
@@ -10862,13 +10863,13 @@ mod tests {
         let mut names: Vec<String> = Vec::new();
         let mut cur = &result;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    if let Repr::Atom(a) = &cell.0.0 {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    if let ReprView::Atom(a) = cell_h.view() {
                         names.push(a.atom().as_str().to_owned());
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => break,
             }
@@ -10891,13 +10892,13 @@ mod tests {
         let mut pids: Vec<Pid> = Vec::new();
         let mut cur = &result;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    if let Repr::Pid(p) = &cell.0.0 {
-                        pids.push((**p).clone());
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    if let ReprView::Pid(p) = cell_h.view() {
+                        pids.push((*p).clone());
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => break,
             }
@@ -10927,7 +10928,7 @@ mod tests {
         // Verify it is registered.
         let w1 = bif_whereis_inner(&caller, name.clone(), &mut pt).unwrap();
         assert!(
-            matches!(&w1.0, Repr::Pid(_)),
+            matches!(w1.view(), ReprView::Pid(_)),
             "name must be visible before process exits"
         );
 
@@ -10957,7 +10958,7 @@ mod tests {
         // Before registration: returns `[]`.
         let before = bif_process_info_inner(&caller, target_term(), key.clone(), &mut pt).unwrap();
         assert!(
-            matches!(&before.0, Repr::Nil),
+            matches!(before.view(), ReprView::Nil),
             "registered_name must return [] when process has no name"
         );
 
@@ -10967,7 +10968,7 @@ mod tests {
 
         // After registration: returns `{registered_name, my_named_proc}`.
         let after = bif_process_info_inner(&caller, target_term(), key, &mut pt).unwrap();
-        if let Repr::Tuple(elems) = &after.0 {
+        if let ReprView::Tuple(elems) = after.view() {
             assert_eq!(elems.len(), 2);
             assert!(is_atom_named(&elems[0], "registered_name"));
             assert!(is_atom_named(&elems[1], "my_named_proc"));
@@ -11037,7 +11038,7 @@ mod tests {
             let result = bif_whereis_inner(&observer_pid, name.clone(), &mut pt)
                 .expect("whereis/1 must not raise for an atom name");
             assert!(
-                matches!(&result.0, Repr::Pid(p) if p.inner() == &registrar_erl),
+                matches!(result.view(), ReprView::Pid(p) if p.inner() == &registrar_erl),
                 "observer {i}: whereis must return the registered pid immediately after \
                  register/2 returns (OTP register.c::erts_register_name commits under \
                  reg_safe_write_lock before returning)"
@@ -11084,10 +11085,11 @@ mod tests {
         let mut wheel = dreamvm_timer::TimerWheel::new();
         let mut seen: HashSet<erly_symbols::Ref> = HashSet::new();
 
-        let mint_make_ref = || match crate::stdlib::bif_make_ref_0_inner().map(Term::into_repr) {
-            Ok(Repr::Ref(r)) => r.into_inner(),
-            other => panic!("make_ref/0 must return a Ref, got {other:?}"),
-        };
+        let mint_make_ref =
+            || match crate::stdlib::bif_make_ref_0_inner().map(Term::into_repr_owned) {
+                Ok(ReprOwned::Ref(r)) => r.into_inner(),
+                other => panic!("make_ref/0 must return a Ref, got {other:?}"),
+            };
         let mint_monitor = fresh_ref;
         let mut mint_timer = || {
             wheel
@@ -11149,9 +11151,9 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let fun_term = make_local_fun(&at, 2); // arity 2 -- non-zero
 
-        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term(Repr::Nil), &mut pt).unwrap();
+        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term::nil(), &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Pid(_)),
+            matches!(result.view(), ReprView::Pid(_)),
             "spawn_opt/2 must return a pid even for arity-mismatched fun, got {result:?}"
         );
     }
@@ -11171,9 +11173,9 @@ mod tests {
         let fun_term = make_local_fun(&at, 3);
 
         let result =
-            bif_spawn_opt_2_inner(&caller, fun_term.clone(), Term(Repr::Nil), &mut pt).unwrap();
-        let child_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+            bif_spawn_opt_2_inner(&caller, fun_term.clone(), Term::nil(), &mut pt).unwrap();
+        let child_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             _ => panic!("expected Pid"),
         };
         let child = pt.get(&child_erl).expect("child must be in table");
@@ -11204,9 +11206,9 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let fun_term = make_local_fun(&at, 0); // arity 0 -- direct path
 
-        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term(Repr::Nil), &mut pt).unwrap();
-        let child_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term::nil(), &mut pt).unwrap();
+        let child_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             _ => panic!("expected Pid"),
         };
         let child = pt.get(&child_erl).unwrap();
@@ -11283,8 +11285,8 @@ mod tests {
         );
         let result =
             bif_process_info_inner(&caller, pid_term, key_term, table).expect("must not raise");
-        match result.0 {
-            Repr::Tuple(ref elems) if elems.len() == 2 => elems[1].clone(),
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("expected {{Key, Value}} tuple for key={key}, got {result:?}"),
         }
     }
@@ -11297,8 +11299,8 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl));
 
         let val = pi_value("heap_size", target_term, &mut pt);
-        match &val.0 {
-            Repr::Int(n) => assert!(*n >= 0, "heap_size must be non-negative, got {n}"),
+        match val.view() {
+            ReprView::Int(n) => assert!(n >= 0, "heap_size must be non-negative, got {n}"),
             other => panic!("heap_size must be an integer, got {other:?}"),
         }
     }
@@ -11310,12 +11312,12 @@ mod tests {
         let target_erl = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(Pid::new(target_erl.clone()));
 
-        let hs = match &pi_value("heap_size", target_term.clone(), &mut pt).0 {
-            Repr::Int(n) => *n,
+        let hs = match pi_value("heap_size", target_term.clone(), &mut pt).view() {
+            ReprView::Int(n) => n,
             other => panic!("heap_size must be integer, got {other:?}"),
         };
-        let ths = match &pi_value("total_heap_size", target_term, &mut pt).0 {
-            Repr::Int(n) => *n,
+        let ths = match pi_value("total_heap_size", target_term, &mut pt).view() {
+            ReprView::Int(n) => n,
             other => panic!("total_heap_size must be integer, got {other:?}"),
         };
         assert!(
@@ -11332,8 +11334,8 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl));
 
         let val = pi_value("memory", target_term, &mut pt);
-        match &val.0 {
-            Repr::Int(n) => assert!(*n >= 0, "memory must be non-negative, got {n}"),
+        match val.view() {
+            ReprView::Int(n) => assert!(n >= 0, "memory must be non-negative, got {n}"),
             other => panic!("memory must be an integer, got {other:?}"),
         }
     }
@@ -11353,12 +11355,12 @@ mod tests {
         let mut keys: Vec<String> = Vec::new();
         let mut cur = &gc_list;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    match &cell.0.0 {
-                        Repr::Tuple(elems) if elems.len() == 2 => {
-                            if let Repr::Atom(a) = &elems[0].0 {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    match cell_h.view() {
+                        ReprView::Tuple(elems) if elems.len() == 2 => {
+                            if let ReprView::Atom(a) = elems[0].view() {
                                 let key_name = a.atom().as_str().to_owned();
                                 keys.push(key_name.clone());
                                 // All values are integers except max_heap_size,
@@ -11366,13 +11368,13 @@ mod tests {
                                 // error_logger=>bool}). OTP source: `erl_gc.c:3776`.
                                 if key_name == "max_heap_size" {
                                     assert!(
-                                        matches!(&elems[1].0, Repr::Map(_)),
+                                        matches!(elems[1].view(), ReprView::Map(_)),
                                         "gc_list max_heap_size value must be a map, got {:?}",
                                         &elems[1].0
                                     );
                                 } else {
                                     assert!(
-                                        matches!(&elems[1].0, Repr::Int(_)),
+                                        matches!(elems[1].view(), ReprView::Int(_)),
                                         "gc_list value for key {key_name} must be integer"
                                     );
                                 }
@@ -11380,7 +11382,7 @@ mod tests {
                         }
                         other => panic!("gc list element must be a 2-tuple, got {other:?}"),
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => panic!("gc_list is not a proper list: {gc_list:?}"),
             }
@@ -11417,8 +11419,8 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl));
 
         let val = pi_value("status", target_term, &mut pt);
-        let name = match &val.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
+        let name = match val.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
             other => panic!("status must be an atom, got {other:?}"),
         };
         assert!(
@@ -11440,8 +11442,8 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl));
 
         let val = pi_value("reductions", target_term, &mut pt);
-        match &val.0 {
-            Repr::Int(n) => assert!(*n >= 0, "reductions must be non-negative, got {n}"),
+        match val.view() {
+            ReprView::Int(n) => assert!(n >= 0, "reductions must be non-negative, got {n}"),
             other => panic!("reductions must be an integer, got {other:?}"),
         }
     }
@@ -11454,8 +11456,8 @@ mod tests {
         let target_term = Term::pid(Pid::new(target_erl));
 
         let val = pi_value("stack_size", target_term, &mut pt);
-        match &val.0 {
-            Repr::Int(n) => assert!(*n >= 0, "stack_size must be non-negative, got {n}"),
+        match val.view() {
+            ReprView::Int(n) => assert!(n >= 0, "stack_size must be non-negative, got {n}"),
             other => panic!("stack_size must be an integer, got {other:?}"),
         }
     }
@@ -11472,8 +11474,10 @@ mod tests {
         pt.get_mut(&target_erl).unwrap().reductions = 1234;
 
         let val = pi_value("reductions", target_term, &mut pt);
-        match &val.0 {
-            Repr::Int(n) => assert_eq!(*n, 1234, "reductions must match the accumulated counter"),
+        match val.view() {
+            ReprView::Int(n) => {
+                assert_eq!(n, 1234, "reductions must match the accumulated counter")
+            }
             other => panic!("reductions must be an integer, got {other:?}"),
         }
     }
@@ -11496,8 +11500,8 @@ mod tests {
         };
 
         // Must be a Ref.
-        let erl_ref = match &alias_term.0 {
-            Repr::Ref(r) => r.inner().clone(),
+        let erl_ref = match alias_term.view() {
+            ReprView::Ref(r) => r.inner().clone(),
             other => panic!("alias/0 must return a Ref, got {other:?}"),
         };
 
@@ -11520,7 +11524,7 @@ mod tests {
         // Build the options list: [explicit_unalias]
         let opt =
             Term::atom(erly_symbols::Atom::from_utf8(b"explicit_unalias").expect("valid atom"));
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
 
         let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
         let alias_term = match result {
@@ -11528,11 +11532,11 @@ mod tests {
             _ => panic!("alias/1 must return a Term"),
         };
         assert!(
-            matches!(&alias_term.0, Repr::Ref(_)),
+            matches!(alias_term.view(), ReprView::Ref(_)),
             "alias/1 must return a Ref"
         );
-        let erl_ref = match &alias_term.0 {
-            Repr::Ref(r) => r.inner().clone(),
+        let erl_ref = match alias_term.view() {
+            ReprView::Ref(r) => r.inner().clone(),
             _ => unreachable!(),
         };
         assert!(
@@ -11549,7 +11553,7 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
 
         let opt = Term::atom(erly_symbols::Atom::from_utf8(b"reply").expect("valid atom"));
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
 
         let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
         let alias_term = match result {
@@ -11557,7 +11561,7 @@ mod tests {
             _ => panic!("alias/1 must return a Term"),
         };
         assert!(
-            matches!(&alias_term.0, Repr::Ref(_)),
+            matches!(alias_term.view(), ReprView::Ref(_)),
             "alias/1 [reply] must return a Ref"
         );
     }
@@ -11570,7 +11574,7 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
 
         let bad_opt = Term::atom(erly_symbols::Atom::from_utf8(b"bogus").expect("valid atom"));
-        let opts = Term::cons(bad_opt, Term(Repr::Nil));
+        let opts = Term::cons(bad_opt, Term::nil());
 
         let err = shim_alias_1(&caller, &[opts], &mut pt).unwrap_err();
         assert!(
@@ -11802,13 +11806,13 @@ mod tests {
         let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
         let demonitor_atom = Term::atom_indexed(at.intern("demonitor").unwrap());
         let alias_tuple = Term::tuple(vec![alias_atom, demonitor_atom]);
-        let opts = Term::cons(alias_tuple, Term(Repr::Nil));
+        let opts = Term::cons(alias_tuple, Term::nil());
 
         let mref_term =
             bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
 
-        let erl_ref = match &mref_term.0 {
-            Repr::Ref(r) => r.inner().clone(),
+        let erl_ref = match mref_term.view() {
+            ReprView::Ref(r) => r.inner().clone(),
             other => panic!("monitor/3 must return a Ref, got {other:?}"),
         };
 
@@ -11841,7 +11845,7 @@ mod tests {
 
         // Build opts: [priority]
         let priority_atom = Term::atom_indexed(at.intern("priority").unwrap());
-        let opts = Term::cons(priority_atom, Term(Repr::Nil));
+        let opts = Term::cons(priority_atom, Term::nil());
 
         let result = bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt);
         assert!(
@@ -11850,8 +11854,8 @@ mod tests {
             result.err()
         );
         // Must return a Ref.
-        match &result.unwrap().0 {
-            Repr::Ref(_) => {}
+        match result.unwrap().view() {
+            ReprView::Ref(_) => {}
             other => panic!("monitor/3 [priority] must return a Ref, got {other:?}"),
         }
     }
@@ -11872,7 +11876,7 @@ mod tests {
         let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
         let demonitor_atom = Term::atom_indexed(at.intern("demonitor").unwrap());
         let alias_tuple = Term::tuple(vec![alias_atom, demonitor_atom]);
-        let opts = Term::cons(alias_tuple, Term(Repr::Nil));
+        let opts = Term::cons(alias_tuple, Term::nil());
 
         let mref_term =
             bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
@@ -11899,16 +11903,16 @@ mod tests {
 
     /// Collect the pid-list from a `{IterRef, [Pid,...]}` tuple or panic.
     fn extract_pid_list(t: &Term) -> Vec<Term> {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 let mut pids = Vec::new();
                 let mut cur = &elems[1];
                 loop {
-                    match &cur.0 {
-                        Repr::Nil => break,
-                        Repr::Cons(cell) => {
-                            pids.push(cell.0.clone());
-                            cur = &cell.1;
+                    match cur.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(cell_h, cell_t) => {
+                            pids.push(cell_h.clone());
+                            cur = cell_t;
                         }
                         _ => panic!("improper list in processes_next result"),
                     }
@@ -11925,7 +11929,7 @@ mod tests {
         let caller = make_pid();
         // IterRef = 1 (non-zero) -> already exhausted -> none
         let result =
-            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(1)), &mut pt).unwrap();
+            bif_erts_internal_processes_next_inner(&caller, Term::int(1), &mut pt).unwrap();
         assert_eq!(
             result,
             Term::atom(erly_symbols::Atom::from_utf8(b"none").unwrap()),
@@ -11939,12 +11943,12 @@ mod tests {
         let caller = make_pid();
         // IterRef = 0, table empty -> {1, []}
         let result =
-            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(0)), &mut pt).unwrap();
+            bif_erts_internal_processes_next_inner(&caller, Term::int(0), &mut pt).unwrap();
         // Must be {1, []}
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2);
-            assert_eq!(elems[0], Term(Repr::Int(1)));
-            assert!(matches!(elems[1].0, Repr::Nil));
+            assert_eq!(elems[0], Term::int(1));
+            assert!(matches!(elems[1].view(), ReprView::Nil));
         } else {
             panic!("expected tuple, got {:?}", result);
         }
@@ -11962,21 +11966,19 @@ mod tests {
         let caller = make_pid();
 
         // First call: IterRef = 0 -> should return all pids in one batch.
-        let batch =
-            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(0)), &mut pt).unwrap();
+        let batch = bif_erts_internal_processes_next_inner(&caller, Term::int(0), &mut pt).unwrap();
         let pids = extract_pid_list(&batch);
         assert_eq!(pids.len(), 2, "first batch must contain all 2 spawned pids");
         // All returned terms must be Pid variants.
         for p in &pids {
             assert!(
-                matches!(p.0, Repr::Pid(_)),
+                matches!(p.view(), ReprView::Pid(_)),
                 "each element must be a pid term"
             );
         }
 
         // Second call: IterRef = 1 (returned by first batch) -> none.
-        let done =
-            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(1)), &mut pt).unwrap();
+        let done = bif_erts_internal_processes_next_inner(&caller, Term::int(1), &mut pt).unwrap();
         assert_eq!(
             done,
             Term::atom(erly_symbols::Atom::from_utf8(b"none").unwrap()),
@@ -12093,7 +12095,7 @@ mod tests {
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, dead_term, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "group_leader/2 on a dead pid must return the atom badarg, got {result:?}"
         );
     }
@@ -12112,7 +12114,7 @@ mod tests {
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, non_pid, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "group_leader/2 with non-pid target must return the atom badarg"
         );
     }
@@ -12137,8 +12139,8 @@ mod tests {
         let result =
             bif_erts_internal_spawn_system_process_inner(&caller, m, f, a, &mut pt).unwrap();
 
-        let child_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let child_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             other => panic!("spawn_system_process must return a Pid, got {other:?}"),
         };
 
@@ -12166,8 +12168,8 @@ mod tests {
 
         let result = bif_spawn_inner(&caller, m, f, a, &mut pt).unwrap();
 
-        let child_erl = match &result.0 {
-            Repr::Pid(p) => p.inner().clone(),
+        let child_erl = match result.view() {
+            ReprView::Pid(p) => p.inner().clone(),
             other => panic!("spawn must return a Pid, got {other:?}"),
         };
 
@@ -12214,7 +12216,7 @@ mod tests {
     fn make_gc_request(req_id: i64) -> Term {
         Term::tuple(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap()),
-            Term(Repr::Int(req_id)),
+            Term::int(req_id),
         ])
     }
 
@@ -12248,7 +12250,7 @@ mod tests {
 
         // Must return `ok`.
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "request_system_task/3 must return ok, got {result:?}"
         );
 
@@ -12289,7 +12291,7 @@ mod tests {
 
         // Must return `ok` even for a dead target.
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "request_system_task/3 on a dead pid must return ok, got {result:?}"
         );
     }
@@ -12361,7 +12363,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "request_system_task/4 must return ok"
         );
         // Target has the signal.
@@ -12389,11 +12391,11 @@ mod tests {
         let mut entries: Vec<Term> = Vec::new();
         let mut cur = result;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    entries.push(cell.0);
-                    cur = cell.1;
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    entries.push(cell_h);
+                    cur = cell_t;
                 }
                 other => panic!("expected proper list, got {other:?}"),
             }
@@ -12407,8 +12409,8 @@ mod tests {
 
         // Every entry must be a 2-tuple.
         for (i, entry) in entries.iter().enumerate() {
-            match &entry.0 {
-                Repr::Tuple(elems) => {
+            match entry.view() {
+                ReprView::Tuple(elems) => {
                     assert_eq!(
                         elems.len(),
                         2,
@@ -12448,10 +12450,10 @@ mod tests {
         let mut found = false;
         let mut cur = result;
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    if let Repr::Tuple(ref elems) = cell.0.0
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    if let ReprView::Tuple(elems) = cell_h.view()
                         && is_atom_named(&elems[0], "trap_exit")
                     {
                         assert!(
@@ -12460,7 +12462,7 @@ mod tests {
                         );
                         found = true;
                     }
-                    cur = cell.1;
+                    cur = cell_t;
                 }
                 _ => break,
             }
@@ -12503,7 +12505,7 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         let target_term = Term::pid(Pid::new(target_erl.clone()));
         // opts = [priority]
-        let opts = Term::cons(cached_atom!("priority"), Term(Repr::Nil));
+        let opts = Term::cons(cached_atom!("priority"), Term::nil());
 
         let result = bif_link_2_inner(&caller, target_term, opts, &mut pt).unwrap();
         assert!(
@@ -12526,7 +12528,7 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let target_term = Term::pid(Pid::new(target_erl));
         // opts = [unknown_option]
-        let opts = Term::cons(cached_atom!("unknown_option"), Term(Repr::Nil));
+        let opts = Term::cons(cached_atom!("unknown_option"), Term::nil());
 
         let err = bif_link_2_inner(&caller, target_term, opts, &mut pt)
             .expect_err("unknown option must raise badarg");
@@ -12616,7 +12618,7 @@ mod tests {
         )
         .expect("must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badtype"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badtype"),
             "non-pid must return badtype atom, got {result:?}"
         );
     }
@@ -12640,7 +12642,7 @@ mod tests {
         )
         .expect("must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "dead pid must return badarg atom, got {result:?}"
         );
     }
@@ -12665,7 +12667,7 @@ mod tests {
         )
         .expect("must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "unsupported flag must return badarg atom, got {result:?}"
         );
     }
@@ -12689,7 +12691,7 @@ mod tests {
         let result = bif_erts_internal_suspend_process_2_inner(
             &caller,
             target_term,
-            Term(Repr::Nil), // []
+            Term::nil(), // []
             &mut pt,
         )
         .expect("must not raise");
@@ -12711,7 +12713,7 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let target_term = Term::pid(Pid::new(target_erl.clone()));
         let opt_unless = cached_atom!("unless_suspending");
-        let opts = Term::cons(opt_unless, Term(Repr::Nil));
+        let opts = Term::cons(opt_unless, Term::nil());
 
         let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
             .expect("must not raise");
@@ -12734,7 +12736,7 @@ mod tests {
         pt.get_mut(&target_erl).unwrap().status = ProcessStatus::Suspended;
         let target_term = Term::pid(Pid::new(target_erl));
         let opt_unless = cached_atom!("unless_suspending");
-        let opts = Term::cons(opt_unless, Term(Repr::Nil));
+        let opts = Term::cons(opt_unless, Term::nil());
 
         let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
             .expect("must not raise");
@@ -12756,10 +12758,10 @@ mod tests {
         let self_term = Term::pid(Pid::new(caller_erl));
 
         let result =
-            bif_erts_internal_suspend_process_2_inner(&caller, self_term, Term(Repr::Nil), &mut pt)
+            bif_erts_internal_suspend_process_2_inner(&caller, self_term, Term::nil(), &mut pt)
                 .expect("must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "self-suspend must return badarg atom, got {result:?}"
         );
     }
@@ -12793,10 +12795,10 @@ mod tests {
         let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
         assert_eq!(messages.len(), 1, "mailbox must have exactly one message");
         let msg = &messages[0];
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 2, "reply must be a 2-tuple");
             assert!(
-                matches!(&elems[0].0, Repr::Ref(rr) if rr.inner() == &r),
+                matches!(elems[0].view(), ReprView::Ref(rr) if rr.inner() == &r),
                 "first element must be the ref"
             );
             assert_eq!(
@@ -12831,7 +12833,7 @@ mod tests {
         let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
         assert_eq!(messages.len(), 1);
         let msg = &messages[0];
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(
                 elems[1],
                 cached_atom!("false"),
@@ -12887,7 +12889,7 @@ mod tests {
 
         let val = pi_value("sequential_trace_token", target_term, &mut pt);
         assert!(
-            matches!(&val.0, Repr::Nil),
+            matches!(val.view(), ReprView::Nil),
             "sequential_trace_token must be [] (empty list) when no token is set, got {:?}",
             val.0
         );
@@ -12917,13 +12919,13 @@ mod tests {
         );
 
         // Must contain `include_shared_binaries` key.
-        let has_isb = match &map_term.0 {
-            Repr::Map(sm) => sm
+        let has_isb = match map_term.view() {
+            ReprView::Map(sm) => sm
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
-            Repr::HamtMap(hamt) => hamt
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            ReprView::HamtMap(hamt) => hamt
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
             _ => false,
         };
         assert!(
@@ -12952,17 +12954,17 @@ mod tests {
         let mut found_map: Option<Term> = None;
         let mut cur = gc_list.clone();
         loop {
-            match &cur.clone().0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    if let Repr::Tuple(elems) = &cell.0.0
+            match cur.clone().view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    if let ReprView::Tuple(elems) = cell_h.view()
                         && elems.len() == 2
-                        && let Repr::Atom(a) = &elems[0].0
+                        && let ReprView::Atom(a) = elems[0].view()
                         && a.atom().as_str() == "max_heap_size"
                     {
                         found_map = Some(elems[1].clone());
                     }
-                    cur = cell.1.clone();
+                    cur = cell_t.clone();
                 }
                 _ => break,
             }
@@ -12974,13 +12976,13 @@ mod tests {
             "garbage_collection max_heap_size entry must be a map (not integer), got {:?}",
             map_term.0
         );
-        let has_isb = match &map_term.0 {
-            Repr::Map(sm) => sm
+        let has_isb = match map_term.view() {
+            ReprView::Map(sm) => sm
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
-            Repr::HamtMap(hamt) => hamt
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            ReprView::HamtMap(hamt) => hamt
                 .iter()
-                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+                .any(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
             _ => false,
         };
         assert!(

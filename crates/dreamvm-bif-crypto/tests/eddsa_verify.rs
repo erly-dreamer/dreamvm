@@ -40,7 +40,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 fn hex(s: &str) -> Vec<u8> {
@@ -56,7 +56,7 @@ fn bin(b: Vec<u8>) -> Term {
     Term::binary(b)
 }
 fn list2(a: Term, b: Term) -> Term {
-    Term::cons(a, Term::cons(b, Term(Repr::Nil)))
+    Term::cons(a, Term::cons(b, Term::nil()))
 }
 
 /// Drive the registered `crypto:sign/4` BIF; return the signature bytes, or the
@@ -66,8 +66,8 @@ fn sign4(tbl: &BifTable, args: &[Term]) -> Result<Vec<u8>, Term> {
         .lookup("crypto", "sign", 4)
         .expect("crypto:sign/4 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match &t.0 {
-            Repr::Binary(b) => Ok((**b).clone()),
+        Ok(BifReturn::Term(t)) => match t.view() {
+            ReprView::Binary(b) => Ok(b.to_vec()),
             other => panic!("crypto:sign/4 returned non-binary: {other:?}"),
         },
         Ok(_) => panic!("crypto:sign/4 must not trap"),
@@ -82,9 +82,9 @@ fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
         .lookup("crypto", "verify", 5)
         .expect("crypto:verify/5 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match &t.0 {
-            Repr::Atom(a) if a.atom().as_str() == "true" => Ok(true),
-            Repr::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+        Ok(BifReturn::Term(t)) => match t.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
+            ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
             other => panic!("crypto:verify/5 returned non-boolean: {other:?}"),
         },
         Ok(_) => panic!("crypto:verify/5 must not trap"),
@@ -216,7 +216,7 @@ fn ed25519_malformed_public_key_raises_badarg() {
     );
     match r {
         Err(v) => assert!(
-            matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "malformed ed25519 public key must raise badarg, got {v:?}"
         ),
         Ok(b) => panic!("malformed ed25519 public key must raise badarg, returned {b}"),
@@ -305,7 +305,7 @@ fn ed448_raises_notsup() {
     );
     match r {
         Err(v) => assert!(
-            matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "notsup"),
+            matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "notsup"),
             "ed448 must raise notsup, got {v:?}"
         ),
         Ok(b) => panic!("ed448 must raise notsup, returned {b}"),

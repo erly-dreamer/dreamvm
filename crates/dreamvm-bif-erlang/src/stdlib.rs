@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term, format_float_scientific};
+use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -90,8 +90,8 @@ fn bool_term(b: bool) -> Term {
 /// BIF_ERROR(BIF_P, BADARG); BIF_RET(CAR(list_val(BIF_ARG_1)));`
 #[dreamvm_bif_macro::bif(module = "erlang", name = "hd", arity = 1, cost = 1)]
 pub fn bif_hd(list: Term) -> Result<Term, Exception> {
-    match &list.0 {
-        Repr::Cons(cell) => Ok(cell.0.clone()),
+    match list.view() {
+        ReprView::Cons(cell_h, _cell_t) => Ok(cell_h.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -107,8 +107,8 @@ pub fn bif_hd(list: Term) -> Result<Term, Exception> {
 /// OTP source: `bif.c` `tl_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tl", arity = 1, cost = 1)]
 pub fn bif_tl(list: Term) -> Result<Term, Exception> {
-    match &list.0 {
-        Repr::Cons(cell) => Ok(cell.1.clone()),
+    match list.view() {
+        ReprView::Cons(_cell_h, cell_t) => Ok(cell_t.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -127,11 +127,11 @@ pub fn bif_length(list: Term) -> Result<Term, Exception> {
     let mut count: i64 = 0;
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok(Term::from(count)),
-            Repr::Cons(cell) => {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(Term::from(count)),
+            ReprOwned::Cons(_cell_h, cell_t) => {
                 count += 1;
-                cur = cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -149,15 +149,15 @@ pub fn bif_length(list: Term) -> Result<Term, Exception> {
 /// OTP source: `bif.c` `element_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
 pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n < 1 {
         return Err(Exception::badarg_no_interner());
     }
-    match &tuple.0 {
-        Repr::Tuple(elems) => {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
             let idx = (n - 1) as usize;
             elems
                 .get(idx)
@@ -179,8 +179,8 @@ pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
 /// OTP source: `bif.c` `tuple_size_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_size", arity = 1, cost = 1)]
 pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
-    match &tuple.0 {
-        Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
+    match tuple.view() {
+        ReprView::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -200,20 +200,20 @@ pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
 /// Deleting the only element returns the empty tuple `{}`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
 pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match &tuple.0 {
-        Repr::Tuple(elems) => {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
             let arity = elems.len() as i64;
             if n < 1 || n > arity {
                 return Err(Exception::badarg_no_interner());
             }
             let idx = (n - 1) as usize;
-            let mut new_elems = elems.clone();
+            let mut new_elems = elems.to_vec();
             new_elems.remove(idx);
-            Ok(Term(Repr::Tuple(new_elems)))
+            Ok(Term::tuple(new_elems))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -235,20 +235,20 @@ pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
 /// OTP source: `bif.c` `insert_element_3` (line 3100).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
 pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match &tuple.0 {
-        Repr::Tuple(elems) => {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
             let arity = elems.len() as i64;
             if n < 1 || n > arity + 1 {
                 return Err(Exception::badarg_no_interner());
             }
             let idx = (n - 1) as usize;
-            let mut new_elems = elems.clone();
+            let mut new_elems = elems.to_vec();
             new_elems.insert(idx, term);
-            Ok(Term(Repr::Tuple(new_elems)))
+            Ok(Term::tuple(new_elems))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -269,20 +269,20 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
 /// OTP source: `erts/preloaded/src/erlang.erl:8809-8814` (spec; BIF body in C).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "setelement", arity = 3, cost = 1)]
 pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exception> {
-    let n = match &index.0 {
-        Repr::Int(n) => *n,
+    let n = match index.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match &tuple.0 {
-        Repr::Tuple(elems) => {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
             let arity = elems.len() as i64;
             if n < 1 || n > arity {
                 return Err(Exception::badarg_no_interner());
             }
             let idx = (n - 1) as usize;
-            let mut new_elems = elems.clone();
+            let mut new_elems = elems.to_vec();
             new_elems[idx] = value;
-            Ok(Term(Repr::Tuple(new_elems)))
+            Ok(Term::tuple(new_elems))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -300,8 +300,8 @@ pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exc
 /// OTP source: `erts/preloaded/src/erlang.erl:7637-7641` (spec; BIF body in C).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 2, cost = 1)]
 pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Exception> {
-    let n = match &arity.0 {
-        Repr::Int(n) => *n,
+    let n = match arity.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n < 0 {
@@ -325,8 +325,8 @@ pub fn bif_make_tuple3(
     default_value: Term,
     init_list: Term,
 ) -> Result<Term, Exception> {
-    let n = match &arity.0 {
-        Repr::Int(n) => *n,
+    let n = match arity.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n < 0 {
@@ -336,15 +336,15 @@ pub fn bif_make_tuple3(
     // Walk the init list and apply position overrides.
     let mut cur = init_list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 // Each element must be a {Pos, Value} 2-tuple.
-                match &head.0 {
-                    Repr::Tuple(pair) if pair.len() == 2 => {
-                        let pos = match &pair[0].0 {
-                            Repr::Int(p) => *p,
+                match head.view() {
+                    ReprView::Tuple(pair) if pair.len() == 2 => {
+                        let pos = match pair[0].view() {
+                            ReprView::Int(p) => p,
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         if pos < 1 || pos > n {
@@ -420,24 +420,26 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
     let mut compress_level: Option<u8> = None;
     let mut cur = &opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let opt = &cell.0;
-                match &opt.0 {
-                    Repr::Atom(a) if a.atom().as_str() == "compressed" => {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let opt = &cell_h;
+                match opt.view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "compressed" => {
                         compress_level = Some(6);
                     }
-                    Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
-                        Repr::Atom(a) if a.atom().as_str() == "compressed" => match &elems[1].0 {
-                            Repr::Int(n) if (0..=9).contains(n) => {
-                                compress_level = Some(*n as u8);
+                    ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "compressed" => {
+                            match elems[1].view() {
+                                ReprView::Int(n) if (0..=9).contains(&n) => {
+                                    compress_level = Some(n as u8);
+                                }
+                                _ => return Err(Exception::badarg_no_interner()),
                             }
-                            _ => return Err(Exception::badarg_no_interner()),
-                        },
-                        Repr::Atom(a) if a.atom().as_str() == "minor_version" => {
-                            match &elems[1].0 {
-                                Repr::Int(n) if (0..=2).contains(n) => {}
+                        }
+                        ReprView::Atom(a) if a.atom().as_str() == "minor_version" => {
+                            match elems[1].view() {
+                                ReprView::Int(n) if (0..=2).contains(&n) => {}
                                 _ => return Err(Exception::badarg_no_interner()),
                             }
                         }
@@ -445,7 +447,7 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
                     },
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -483,9 +485,9 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
 /// then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
 pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::Map(sm) => Ok(Term::from(sm.len() as i64)),
-        Repr::HamtMap(h) => Ok(Term::from(h.len() as i64)),
+    match map.view() {
+        ReprView::Map(sm) => Ok(Term::from(sm.len() as i64)),
+        ReprView::HamtMap(h) => Ok(Term::from(h.len() as i64)),
         _ => Err(Exception::badmap_no_interner(map)),
     }
 }
@@ -503,12 +505,12 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
 /// sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
 pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::Map(sm) => match sm.binary_search_by(|(k, _)| k.cmp(&key)) {
+    match map.view() {
+        ReprView::Map(sm) => match sm.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(idx) => Ok(sm[idx].1.clone()),
             Err(_) => Err(Exception::badkey_no_interner(key)),
         },
-        Repr::HamtMap(hamt) => match hamt.get(&key) {
+        ReprView::HamtMap(hamt) => match hamt.get(&key) {
             Some(v) => Ok(v.clone()),
             None => Err(Exception::badkey_no_interner(key)),
         },
@@ -528,12 +530,12 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
 /// arg sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
 pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::Map(sm) => {
+    match map.view() {
+        ReprView::Map(sm) => {
             let found = sm.binary_search_by(|(k, _)| k.cmp(&key)).is_ok();
             Ok(bool_term(found))
         }
-        Repr::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
+        ReprView::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
         _ => Err(Exception::badmap_no_interner(map)),
     }
 }
@@ -632,8 +634,8 @@ pub fn bif_xor(a: Term, b: Term) -> Result<Term, Exception> {
 /// Extract a boolean from a `Term`, raising `badarg` on non-booleans.
 #[inline]
 fn bool_val(t: &Term) -> Result<bool, Exception> {
-    match &t.0 {
-        Repr::Atom(idx) => match idx.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(Exception::badarg_no_interner()),
@@ -656,34 +658,34 @@ fn bool_val(t: &Term) -> Result<bool, Exception> {
 /// violation, which the caller maps to `badarg`.
 fn stacktrace_is_valid(stacktrace: &Term) -> bool {
     fn is_location(t: &Term) -> bool {
-        matches!(t.0, Repr::Nil | Repr::Cons(_))
+        matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
     }
 
     let mut cur = stacktrace.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return true,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let Repr::Tuple(elems) = &head.0 else {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return true,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let ReprView::Tuple(elems) = head.view() else {
                     return false;
                 };
                 let ok = match elems.len() {
                     // {Fun, Args}
-                    2 => matches!(elems[0].0, Repr::Fun(_)),
+                    2 => matches!(elems[0].view(), ReprView::Fun(_)),
                     // {Fun, Args, Location} | {M, F, A}
                     3 => {
-                        if matches!(elems[0].0, Repr::Fun(_)) {
+                        if matches!(elems[0].view(), ReprView::Fun(_)) {
                             is_location(&elems[2])
                         } else {
-                            matches!(elems[0].0, Repr::Atom(_))
-                                && matches!(elems[1].0, Repr::Atom(_))
+                            matches!(elems[0].view(), ReprView::Atom(_))
+                                && matches!(elems[1].view(), ReprView::Atom(_))
                         }
                     }
                     // {M, F, A, Location}
                     4 => {
-                        matches!(elems[0].0, Repr::Atom(_))
-                            && matches!(elems[1].0, Repr::Atom(_))
+                        matches!(elems[0].view(), ReprView::Atom(_))
+                            && matches!(elems[1].view(), ReprView::Atom(_))
                             && is_location(&elems[3])
                     }
                     _ => false,
@@ -716,8 +718,8 @@ fn stacktrace_is_valid(stacktrace: &Term) -> bool {
 /// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
 pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, Exception> {
-    let exc = match &class.0 {
-        Repr::Atom(idx) => match idx.atom().as_str() {
+    let exc = match class.view() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
             "error" => Exception::error(reason),
             "exit" => Exception::exit(reason),
             "throw" => Exception::throw(reason),
@@ -749,10 +751,10 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
 /// OTP source: `bif.c` `node_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 1, cost = 1)]
 pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
-    match &term.0 {
-        Repr::Pid(p) => Ok(Term::atom(p.inner().node().clone())),
-        Repr::Port(p) => Ok(Term::atom(p.inner().node().clone())),
-        Repr::Ref(r) => Ok(Term::atom(r.inner().node().clone())),
+    match term.view() {
+        ReprView::Pid(p) => Ok(Term::atom(p.inner().node().clone())),
+        ReprView::Port(p) => Ok(Term::atom(p.inner().node().clone())),
+        ReprView::Ref(r) => Ok(Term::atom(r.inner().node().clone())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -819,21 +821,21 @@ pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
 /// unrecognised atom or for non-atom / non-proper-list inputs.
 fn parse_node_type_arg(arg: &Term) -> Result<NodeSelection, Exception> {
     let mut sel = NodeSelection::default();
-    match &arg.0 {
-        Repr::Atom(a) => apply_node_type_atom(a.atom().as_str(), &mut sel)?,
-        Repr::Nil => {}
-        Repr::Cons(_) => {
+    match arg.view() {
+        ReprView::Atom(a) => apply_node_type_atom(a.atom().as_str(), &mut sel)?,
+        ReprView::Nil => {}
+        ReprView::Cons(_, _) => {
             let mut cur = arg;
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(pair) => {
-                        let head_atom = match &pair.0.0 {
-                            Repr::Atom(a) => a.atom().as_str(),
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(pair_h, pair_t) => {
+                        let head_atom = match pair_h.view() {
+                            ReprView::Atom(a) => a.atom().as_str(),
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         apply_node_type_atom(head_atom, &mut sel)?;
-                        cur = &pair.1;
+                        cur = pair_t;
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
@@ -917,8 +919,8 @@ fn collect_nodes_list(sel: &NodeSelection) -> Result<Term, Exception> {
         // `known` in OTP can surface `nonode@nohost` from the not-connected
         // dist-entry table on a non-distributed node). OTP returns it; we do
         // too.
-        let local_name = match &local_atom.0 {
-            Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        let local_name = match local_atom.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
         if let Some(n) = local_name {
@@ -971,9 +973,9 @@ fn collect_nodes_list(sel: &NodeSelection) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
 pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     // Enforce InfoOpts is a map (the OTP-faithful badarg shape).
-    let pairs_owned: Option<std::borrow::Cow<'_, [(Term, Term)]>> = match &opts.0 {
-        Repr::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
-        Repr::HamtMap(hamt) => {
+    let pairs_owned: Option<std::borrow::Cow<'_, [(Term, Term)]>> = match opts.view() {
+        ReprView::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
+        ReprView::HamtMap(hamt) => {
             let mut v: Vec<(Term, Term)> =
                 hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -993,12 +995,12 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     let mut want_node_type = false;
     let mut consumed = 0;
     for (k, v) in pairs.iter() {
-        let key_name = match &k.0 {
-            Repr::Atom(a) => a.atom().as_str(),
+        let key_name = match k.view() {
+            ReprView::Atom(a) => a.atom().as_str(),
             _ => return Err(Exception::badarg_no_interner()),
         };
-        let value_bool = match &v.0 {
-            Repr::Atom(a) => match a.atom().as_str() {
+        let value_bool = match v.view() {
+            ReprView::Atom(a) => match a.atom().as_str() {
                 "true" => true,
                 "false" => false,
                 _ => return Err(Exception::badarg_no_interner()),
@@ -1063,7 +1065,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
                 // Real connection_id from the physical connection counter.
                 // OTP returns a Uint32; DREAM uses u64 internally but clamps
                 // to i64 for Term::Int (fits; connection counts never reach 2^63).
-                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(cid as i64))));
+                info_pairs.push((atom_named("connection_id"), Term::int(cid as i64)));
             }
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("visible")));
@@ -1082,7 +1084,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
             };
             let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
             if want_connection_id {
-                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(cid as i64))));
+                info_pairs.push((atom_named("connection_id"), Term::int(cid as i64)));
             }
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("hidden")));
@@ -1185,8 +1187,8 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
     static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
     static ERROR_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
 
-    match &flag.0 {
-        Repr::Atom(a) => {
+    match flag.view() {
+        ReprView::Atom(a) => {
             let name = a.atom().as_str();
             match name {
                 // ----------------------------------------------------------
@@ -1248,8 +1250,8 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                     // OTP semantics on a single-scheduler node: block* returns
                     // `blocked` / `blocked_normal`; unblock* returns `enabled`.
                     // Invalid value -> badarg.
-                    match &value.0 {
-                        Repr::Atom(a) => match a.atom().as_str() {
+                    match value.view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
                             "block" => Ok(atom_named("blocked")),
                             "block_normal" => Ok(atom_named("blocked_normal")),
                             "unblock" | "unblock_normal" => Ok(atom_named("enabled")),
@@ -1336,8 +1338,8 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                 "microstate_accounting" => {
                     static MICROSTATE_ACCOUNTING: OnceLock<Mutex<bool>> = OnceLock::new();
                     // Valid values: true | false | reset.
-                    let new_state = match &value.0 {
-                        Repr::Atom(a) => match a.atom().as_str() {
+                    let new_state = match value.view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
                             "true" => Some(true),
                             "false" => Some(false),
                             "reset" => None, // reset keeps the current enabled state
@@ -1363,10 +1365,10 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                     // or port.  DREAM has no kernel-level error_logger routing;
                     // track the value for honest read-back only.
                     // Validate: must be an atom or pid/port or 2-tuple.
-                    match &value.0 {
-                        Repr::Atom(_) | Repr::Pid(_) | Repr::Port(_) => {}
+                    match value.view() {
+                        ReprView::Atom(_) | ReprView::Pid(_) | ReprView::Port(_) => {}
                         // `{file, Filename}` tuple form.
-                        Repr::Tuple(v) if v.len() == 2 => {}
+                        ReprView::Tuple(v) if v.len() == 2 => {}
                         _ => return Err(Exception::badarg_no_interner()),
                     }
                     let cell = ERROR_LOGGER.get_or_init(|| Mutex::new(atom_false()));
@@ -1397,9 +1399,9 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
 /// Returns the value as `i64` on success, or `badarg` if the term is not a
 /// non-negative integer.
 fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
-    match &t.0 {
-        Repr::Int(n) if *n >= 0 => Ok(*n),
-        Repr::BigInt(b) => {
+    match t.view() {
+        ReprView::Int(n) if n >= 0 => Ok(n),
+        ReprView::BigInt(b) => {
             use num_traits::ToPrimitive;
             match b.to_i64() {
                 Some(n) if n >= 0 => Ok(n),
@@ -1649,16 +1651,16 @@ pub fn bif_get_keys_1(_value: Term) -> Result<Term, Exception> {
 /// `fun M:F/A` in Erlang source code.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_fun", arity = 3, cost = 1)]
 pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term, Exception> {
-    let mod_idx = match &module.0 {
-        dreamvm_term::Repr::Atom(idx) => idx.clone(),
+    let mod_idx = match module.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let fun_idx = match &function.0 {
-        dreamvm_term::Repr::Atom(idx) => idx.clone(),
+    let fun_idx = match function.view() {
+        ReprView::Atom(idx) => idx.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let arity_u32 = match &arity.0 {
-        dreamvm_term::Repr::Int(n) if *n >= 0 && *n <= 255 => *n as u32,
+    let arity_u32 = match arity.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Use u32::MAX as a sentinel label value meaning "external fun: dispatch
@@ -1703,8 +1705,8 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 #[dreamvm_bif_macro::bif(module = "erlang", name = "fun_to_list", arity = 1, cost = 1)]
 pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
     use dreamvm_term::FunKind;
-    let closure = match &fun_term.0 {
-        Repr::Fun(c) => c,
+    let closure = match fun_term.view() {
+        ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let s = match closure.kind {
@@ -1799,8 +1801,8 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
     // OTP time_unit type: atom unit or pos_integer() (Hz divisor).
     // OTP source: `erts/emulator/beam/erl_time_sup.c` `erts_time_unit_from_bif_arg`.
     // When unit is a pos_integer N, the result is `floor(now_ns * N / 1e9)`.
-    let result = match &unit.0 {
-        Repr::Atom(idx) => match idx.atom().as_str() {
+    let result = match unit.view() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
             "second" | "seconds" => now_ns / 1_000_000_000,
             "millisecond" | "milli_seconds" => now_ns / 1_000_000,
             "microsecond" | "micro_seconds" => now_ns / 1_000,
@@ -1809,13 +1811,13 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
         },
         // pos_integer(): N units per second -> result = floor(now_ns * N / 1_000_000_000)
         // Use 128-bit arithmetic to avoid overflow on large N values.
-        Repr::Int(n) if *n > 0 => {
-            let ticks = (now_ns as i128) * (*n as i128) / 1_000_000_000_i128;
+        ReprView::Int(n) if n > 0 => {
+            let ticks = (now_ns as i128) * (n as i128) / 1_000_000_000_i128;
             ticks as i64
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    Ok(Term(Repr::Int(result)))
+    Ok(Term::int(result))
 }
 
 /// `erlang:monotonic_time/0` -- monotonic clock in native time units.
@@ -1833,7 +1835,7 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
 /// `bif.c` dispatches to `erts_get_monotonic_time`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 0, cost = 1)]
 pub fn bif_monotonic_time_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(monotonic_time_ns())))
+    Ok(Term::int(monotonic_time_ns()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1866,8 +1868,8 @@ const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
 /// `try ... catch _:_ -> error(badarg)` (the `case` clauses fail to match and
 /// the `_ when Unit > 0` guard rejects non-positive integers).
 fn time_unit_hz(unit: &Term) -> Option<i64> {
-    match &unit.0 {
-        Repr::Atom(idx) => match idx.atom().as_str() {
+    match unit.view() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
             "native" | "perf_counter" => Some(NATIVE_TIME_UNIT),
             "second" | "seconds" => Some(1),
             "millisecond" | "milli_seconds" => Some(1_000),
@@ -1875,7 +1877,7 @@ fn time_unit_hz(unit: &Term) -> Option<i64> {
             "nanosecond" | "nano_seconds" => Some(1_000_000_000),
             _ => None,
         },
-        Repr::Int(n) if *n > 0 => Some(*n),
+        ReprView::Int(n) if n > 0 => Some(n),
         _ => None,
     }
 }
@@ -1935,7 +1937,7 @@ fn os_system_time_ns() -> i64 {
 /// == nanosecond), which is the value `system_time/0` denotes.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_system_time_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(os_system_time_ns())))
+    Ok(Term::int(os_system_time_ns()))
 }
 
 /// `erlang:system_time/1` -- OS system time in the given unit.
@@ -1949,7 +1951,7 @@ pub fn bif_system_time_0() -> Result<Term, Exception> {
 pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
     let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
     let ns = os_system_time_ns();
-    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+    Ok(Term::int(convert_time(ns, NATIVE_TIME_UNIT, hz)))
 }
 
 /// `os:system_time/0` -- OS wall-clock time in native units (nanoseconds).
@@ -1969,7 +1971,7 @@ pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::os_system_time_0`.
 #[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_os_system_time_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(os_system_time_ns())))
+    Ok(Term::int(os_system_time_ns()))
 }
 
 /// `os:system_time/1` -- OS wall-clock time in the given unit.
@@ -1984,7 +1986,7 @@ pub fn bif_os_system_time_0() -> Result<Term, Exception> {
 pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
     let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
     let ns = os_system_time_ns();
-    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+    Ok(Term::int(convert_time(ns, NATIVE_TIME_UNIT, hz)))
 }
 
 /// `erlang:posixtime_to_universaltime/1` -- convert POSIX seconds to
@@ -2010,8 +2012,8 @@ pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Exception> {
-    let secs = match &seconds.0 {
-        Repr::Int(n) => *n,
+    let secs = match seconds.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Split into days-since-epoch and seconds-within-day, with proper
@@ -2023,16 +2025,8 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     let h = sod / 3_600;
     let mi = (sod % 3_600) / 60;
     let s = sod % 60;
-    let date = Term::tuple(vec![
-        Term(Repr::Int(y)),
-        Term(Repr::Int(m as i64)),
-        Term(Repr::Int(d as i64)),
-    ]);
-    let time = Term::tuple(vec![
-        Term(Repr::Int(h)),
-        Term(Repr::Int(mi)),
-        Term(Repr::Int(s)),
-    ]);
+    let date = Term::tuple(vec![Term::int(y), Term::int(m as i64), Term::int(d as i64)]);
+    let time = Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)]);
     Ok(Term::tuple(vec![date, time]))
 }
 
@@ -2081,14 +2075,14 @@ pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Excepti
     let local_dt = utc_dt.with_timezone(&Local);
     Ok(Term::tuple(vec![
         Term::tuple(vec![
-            Term(Repr::Int(local_dt.year() as i64)),
-            Term(Repr::Int(local_dt.month() as i64)),
-            Term(Repr::Int(local_dt.day() as i64)),
+            Term::int(local_dt.year() as i64),
+            Term::int(local_dt.month() as i64),
+            Term::int(local_dt.day() as i64),
         ]),
         Term::tuple(vec![
-            Term(Repr::Int(local_dt.hour() as i64)),
-            Term(Repr::Int(local_dt.minute() as i64)),
-            Term(Repr::Int(local_dt.second() as i64)),
+            Term::int(local_dt.hour() as i64),
+            Term::int(local_dt.minute() as i64),
+            Term::int(local_dt.second() as i64),
         ]),
     ]))
 }
@@ -2144,7 +2138,7 @@ fn days_to_civil(z: i64) -> (i64, u32, u32) {
 /// `erts/emulator/beam/erl_bif_info.c::os_perf_counter_0`.
 #[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 0, cost = 1)]
 pub fn bif_os_perf_counter_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(monotonic_time_ns())))
+    Ok(Term::int(monotonic_time_ns()))
 }
 
 /// `os:perf_counter/1` -- OS performance counter in the given unit.
@@ -2157,7 +2151,7 @@ pub fn bif_os_perf_counter_0() -> Result<Term, Exception> {
 pub fn bif_os_perf_counter_1(unit: Term) -> Result<Term, Exception> {
     let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
     let ns = monotonic_time_ns();
-    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+    Ok(Term::int(convert_time(ns, NATIVE_TIME_UNIT, hz)))
 }
 
 /// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
@@ -2179,7 +2173,7 @@ pub fn bif_os_perf_counter_1(unit: Term) -> Result<Term, Exception> {
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
 pub fn bif_time_offset_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(time_epoch().offset_ns)))
+    Ok(Term::int(time_epoch().offset_ns))
 }
 
 /// `erlang:time_offset/1` -- time offset in the given unit.
@@ -2193,7 +2187,7 @@ pub fn bif_time_offset_0() -> Result<Term, Exception> {
 pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
     let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
     let offset = time_epoch().offset_ns;
-    Ok(Term(Repr::Int(convert_time(offset, NATIVE_TIME_UNIT, hz))))
+    Ok(Term::int(convert_time(offset, NATIVE_TIME_UNIT, hz)))
 }
 
 /// `erlang:convert_time_unit/3` -- convert `Time` from `FromUnit` to `ToUnit`.
@@ -2210,13 +2204,13 @@ pub fn bif_convert_time_unit_3(
     from_unit: Term,
     to_unit: Term,
 ) -> Result<Term, Exception> {
-    let t = match &time.0 {
-        Repr::Int(n) => *n,
+    let t = match time.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let from_hz = time_unit_hz(&from_unit).ok_or_else(Exception::badarg_no_interner)?;
     let to_hz = time_unit_hz(&to_unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term(Repr::Int(convert_time(t, from_hz, to_hz))))
+    Ok(Term::int(convert_time(t, from_hz, to_hz)))
 }
 
 /// Process-global, strictly-increasing source for `unique_integer`.
@@ -2250,7 +2244,7 @@ fn next_unique_integer() -> i64 {
 /// increasing positive value (a superset of the `[]` contract -- still unique).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
 pub fn bif_unique_integer_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(next_unique_integer())))
+    Ok(Term::int(next_unique_integer()))
 }
 
 /// `erlang:unique_integer/1` -- a unique integer with the requested properties.
@@ -2272,12 +2266,12 @@ pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
     // Validate the modifier list: proper list of `positive` | `monotonic`.
     let mut cur = modifiers;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) if matches!(a.atom().as_str(), "positive" | "monotonic") => {}
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                match head.view() {
+                    ReprView::Atom(a) if matches!(a.atom().as_str(), "positive" | "monotonic") => {}
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -2285,7 +2279,7 @@ pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok(Term(Repr::Int(next_unique_integer())))
+    Ok(Term::int(next_unique_integer()))
 }
 
 /// Used by `proc_lib:init_p/5` to record the initial call in the process
@@ -2294,12 +2288,12 @@ pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
 /// OTP source: `erl_bif_info.c` `fun_info_mfa_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info_mfa", arity = 1, cost = 1)]
 pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
-    match &fun_term.0 {
-        dreamvm_term::Repr::Fun(closure) => {
-            let m = Term(dreamvm_term::Repr::Atom(closure.module.clone()));
-            let f = Term(dreamvm_term::Repr::Atom(closure.function.clone()));
-            let a = Term(dreamvm_term::Repr::Int(closure.arity as i64));
-            Ok(Term(dreamvm_term::Repr::Tuple(Box::new(vec![m, f, a]))))
+    match fun_term.view() {
+        ReprView::Fun(closure) => {
+            let m = Term::atom_indexed(closure.module.clone());
+            let f = Term::atom_indexed(closure.function.clone());
+            let a = Term::int(closure.arity as i64);
+            Ok(Term::tuple(vec![m, f, a]))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -2355,12 +2349,12 @@ fn atom_term(name: &str) -> Term {
 pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
     use dreamvm_term::FunKind;
 
-    let closure = match &fun_term.0 {
-        Repr::Fun(c) => c,
+    let closure = match fun_term.view() {
+        ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let key = match &item.0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+    let key = match item.view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let is_local = matches!(closure.kind, FunKind::Local);
@@ -2381,21 +2375,21 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
         }
         "index" => {
             if is_local {
-                Term(Repr::Int(i64::from(closure.index)))
+                Term::int(i64::from(closure.index))
             } else {
                 undefined()
             }
         }
         "uniq" => {
             if is_local {
-                Term(Repr::Int(i64::from(closure.old_uniq)))
+                Term::int(i64::from(closure.old_uniq))
             } else {
                 undefined()
             }
         }
         "new_index" => {
             if is_local {
-                Term(Repr::Int(i64::from(closure.index)))
+                Term::int(i64::from(closure.index))
             } else {
                 undefined()
             }
@@ -2437,10 +2431,10 @@ pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut elems: Vec<Term> = Vec::new();
     let mut cur = list1.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (h, t) = *pair;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(pair_h, pair_t) => {
+                let (h, t) = (pair_h, pair_t);
                 elems.push(h);
                 cur = t;
             }
@@ -2465,10 +2459,10 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut left: Vec<Term> = Vec::new();
     let mut cur = list1.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (h, t) = *pair;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(pair_h, pair_t) => {
+                let (h, t) = (pair_h, pair_t);
                 left.push(h);
                 cur = t;
             }
@@ -2478,10 +2472,10 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut right: Vec<Term> = Vec::new();
     let mut cur = list2.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (h, t) = *pair;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(pair_h, pair_t) => {
+                let (h, t) = (pair_h, pair_t);
                 right.push(h);
                 cur = t;
             }
@@ -2516,8 +2510,8 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// to avoid a reverse pass; DREAM does the same by iterating in reverse.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_to_list", arity = 1, cost = 1)]
 pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
-    match &tuple.0 {
-        Repr::Tuple(elems) => {
+    match tuple.view() {
+        ReprView::Tuple(elems) => {
             // Build the list tail-first (same order as OTP's backwards CONS loop).
             let mut list = Term::nil();
             for elem in elems.iter().rev() {
@@ -2547,11 +2541,11 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
     let mut elems: Vec<Term> = Vec::new();
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok(Term::tuple(elems)),
-            Repr::Cons(cell) => {
-                elems.push(cell.0);
-                cur = cell.1;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(Term::tuple(elems)),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                elems.push(cell_h);
+                cur = cell_t;
             }
             // Improper list tail or non-list type: badarg.
             _ => return Err(Exception::badarg_no_interner()),
@@ -2582,12 +2576,12 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
 /// (`BYTE_SIZE(bitstring_size(BIF_ARG_1))` where `BYTE_SIZE(x) = x >> 3`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
 pub fn bif_size(term: Term) -> Result<Term, Exception> {
-    match &term.0 {
-        Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
-        Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+    match term.view() {
+        ReprView::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
+        ReprView::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
         // Sub-byte bitstring: floor(bit_len / 8). OTP's BYTE_SIZE macro.
         // OTP source: erl_bif_guard.c size_1 (BYTE_SIZE = x >> 3).
-        Repr::BitBinary(bb) => Ok(Term::from((bb.bit_len() / 8) as i64)),
+        ReprView::BitBinary(bb) => Ok(Term::from((bb.bit_len() / 8) as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -2608,11 +2602,11 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
 /// `byte_size(<<255:8>>) = 1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
 pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
-    match &binary.0 {
-        Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+    match binary.view() {
+        ReprView::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
         // Sub-byte bitstring: ceil(bit_len / 8). OTP's NBYTES macro.
         // OTP source: erl_bif_guard.c byte_size_1 + erl_bits.h NBYTES.
-        Repr::BitBinary(bb) => Ok(Term::from(bb.bit_len().div_ceil(8) as i64)),
+        ReprView::BitBinary(bb) => Ok(Term::from(bb.bit_len().div_ceil(8) as i64)),
         // A match context here represents a sub-binary slice produced by binary
         // pattern matching (e.g. the `T` in `<<$\n, T/binary>>`). OTP's
         // byte_size_1 accepts any bitstring (including a context-backed slice)
@@ -2620,7 +2614,7 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
         //
         // OTP source: erts/emulator/beam/erl_bif_guard.c byte_size_1 +
         // erts/emulator/beam/erl_bits.h NBYTES macro.
-        Repr::MatchContext(ctx) => {
+        ReprView::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
             Ok(Term::from(bits.div_ceil(8) as i64))
         }
@@ -2644,14 +2638,14 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
 /// `bit_size(<<255:8>>) = 8`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
 pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
-    match &binary.0 {
-        Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
+    match binary.view() {
+        ReprView::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
         // Sub-byte bitstring: the stored bit_len is the exact count.
         // OTP source: erts/emulator/beam/erl_bif_guard.c bit_size_1.
-        Repr::BitBinary(bb) => Ok(Term::from(bb.bit_len() as i64)),
+        ReprView::BitBinary(bb) => Ok(Term::from(bb.bit_len() as i64)),
         // Match context: remaining bits (same reasoning as byte_size above).
         // OTP source: erts/emulator/beam/erl_bif_guard.c bit_size_1.
-        Repr::MatchContext(ctx) => Ok(Term::from(ctx.bits_remaining() as i64)),
+        ReprView::MatchContext(ctx) => Ok(Term::from(ctx.bits_remaining() as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -2671,8 +2665,8 @@ pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
 /// `erts_utf8_to_list`, producing one integer per Unicode codepoint.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
 pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
-    let name = match &atom.0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+    let name = match atom.view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Build the list tail-first (same order as OTP's backwards CONS loop).
@@ -2713,12 +2707,12 @@ pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
     let mut name = String::new();
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 // Codepoints must be valid Unicode scalar values (0..=0x10FFFF,
@@ -2784,12 +2778,12 @@ pub fn bif_list_to_existing_atom(list: Term) -> Result<Term, Exception> {
     let mut name = String::new();
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 let ch = char::from_u32(cp as u32).ok_or_else(Exception::badarg_no_interner)?;
@@ -2820,9 +2814,9 @@ pub fn bif_list_to_existing_atom(list: Term) -> Result<Term, Exception> {
 /// `erts_big_to_list` for bignums, both in base 10.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 1, cost = 1)]
 pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
-    let s = match &integer.0 {
-        Repr::Int(n) => n.to_string(),
-        Repr::BigInt(n) => n.to_string(),
+    let s = match integer.view() {
+        ReprView::Int(n) => n.to_string(),
+        ReprView::BigInt(n) => n.to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut list = Term::nil();
@@ -2844,9 +2838,9 @@ pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
 /// `list_to_binary(integer_to_list(N))` but without the intermediate list.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 1, cost = 1)]
 pub fn bif_integer_to_binary_1(integer: Term) -> Result<Term, Exception> {
-    let s = match &integer.0 {
-        Repr::Int(n) => n.to_string(),
-        Repr::BigInt(n) => n.to_string(),
+    let s = match integer.view() {
+        ReprView::Int(n) => n.to_string(),
+        ReprView::BigInt(n) => n.to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     Ok(Term::binary(s.into_bytes()))
@@ -2857,19 +2851,19 @@ pub fn bif_integer_to_binary_1(integer: Term) -> Result<Term, Exception> {
 /// `Sint_to_buf` / `erts_big_to_string` for the radix variant.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 2, cost = 1)]
 pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Exception> {
-    let b = match &base.0 {
-        Repr::Int(n) if *n >= 2 && *n <= 36 => *n as u32,
+    let b = match base.view() {
+        ReprView::Int(n) if (2..=36).contains(&n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let s = match &integer.0 {
-        Repr::Int(n) => {
+    let s = match integer.view() {
+        ReprView::Int(n) => {
             if b == 10 {
                 n.to_string()
             } else {
-                let (sign, abs) = if *n < 0 {
+                let (sign, abs) = if n < 0 {
                     ("-", n.unsigned_abs())
                 } else {
-                    ("", *n as u64)
+                    ("", n as u64)
                 };
                 let mut body = String::new();
                 let mut v = abs;
@@ -2890,7 +2884,7 @@ pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Except
                 format!("{sign}{body}")
             }
         }
-        Repr::BigInt(n) => {
+        ReprView::BigInt(n) => {
             if b == 10 {
                 n.to_string()
             } else {
@@ -2966,23 +2960,23 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
 
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let head = &pair.0;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let head = &pair_h;
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "compact" => compact = true,
                         "short" => fmt = Fmt::Short,
                         _ => return Err(Exception::badarg_no_interner()),
                     },
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        let tag = match &elems[0].0 {
-                            Repr::Atom(a) => a.atom().as_str(),
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        let tag = match elems[0].view() {
+                            ReprView::Atom(a) => a.atom().as_str(),
                             _ => return Err(Exception::badarg_no_interner()),
                         };
-                        let n = match &elems[1].0 {
-                            Repr::Int(n) if *n >= 0 => *n as usize,
+                        let n = match elems[1].view() {
+                            ReprView::Int(n) if n >= 0 => n as usize,
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         match tag {
@@ -2993,7 +2987,7 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &pair.1;
+                cur = pair_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -3015,8 +3009,8 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
 /// (delegates to `do_float_to_binary` with `opts = NIL`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 1, cost = 1)]
 pub fn bif_float_to_binary_1(float: Term) -> Result<Term, Exception> {
-    let f = match &float.0 {
-        Repr::Float(v) => *v,
+    let f = match float.view() {
+        ReprView::Float(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let s = format_float_with_opts(f, &Term::nil())?;
@@ -3028,8 +3022,8 @@ pub fn bif_float_to_binary_1(float: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c::float_to_binary_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 2, cost = 1)]
 pub fn bif_float_to_binary_2(float: Term, opts: Term) -> Result<Term, Exception> {
-    let f = match &float.0 {
-        Repr::Float(v) => *v,
+    let f = match float.view() {
+        ReprView::Float(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let s = format_float_with_opts(f, &opts)?;
@@ -3041,8 +3035,8 @@ pub fn bif_float_to_binary_2(float: Term, opts: Term) -> Result<Term, Exception>
 /// OTP source: `erts/emulator/beam/bif.c::float_to_list_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 1, cost = 1)]
 pub fn bif_float_to_list_1(float: Term) -> Result<Term, Exception> {
-    let f = match &float.0 {
-        Repr::Float(v) => *v,
+    let f = match float.view() {
+        ReprView::Float(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let s = format_float_with_opts(f, &Term::nil())?;
@@ -3054,8 +3048,8 @@ pub fn bif_float_to_list_1(float: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c::float_to_list_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 2, cost = 1)]
 pub fn bif_float_to_list_2(float: Term, opts: Term) -> Result<Term, Exception> {
-    let f = match &float.0 {
-        Repr::Float(v) => *v,
+    let f = match float.view() {
+        ReprView::Float(v) => v,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let s = format_float_with_opts(f, &opts)?;
@@ -3092,12 +3086,12 @@ pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
     let mut buf = String::new();
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 let ch = u8::try_from(cp).map_err(|_| Exception::badarg_no_interner())? as char;
@@ -3191,8 +3185,8 @@ pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
 /// `sys_chars_to_double` requires the same grammar validated below.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_float", arity = 1, cost = 1)]
 pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
-    let bytes = match &binary.0 {
-        Repr::Binary(b) => b.as_slice(),
+    let bytes = match binary.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3267,8 +3261,8 @@ pub fn bif_binary_to_integer_1(binary: Term) -> Result<Term, Exception> {
 /// -> `erts/emulator/beam/big.c::erts_internal_binary_to_integer_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_integer", arity = 2, cost = 1)]
 pub fn bif_binary_to_integer_2(binary: Term, base: Term) -> Result<Term, Exception> {
-    let b = match &base.0 {
-        Repr::Int(n) if (2..=36).contains(n) => *n as u32,
+    let b = match base.view() {
+        ReprView::Int(n) if (2..=36).contains(&n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
     binary_to_integer_chars(&binary, b)
@@ -3284,8 +3278,8 @@ pub fn bif_binary_to_integer_2(binary: Term, base: Term) -> Result<Term, Excepti
 pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, Exception> {
     use num_bigint::BigInt;
 
-    let bytes = match &binary.0 {
-        Repr::Binary(b) => b.as_slice(),
+    let bytes = match binary.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if bytes.is_empty() {
@@ -3373,12 +3367,12 @@ fn charlist_to_string(list: &Term) -> Result<String, Exception> {
     let mut buf = String::new();
     let mut cur = list.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => return Err(Exception::badarg_no_interner()),
                 };
                 let b = u8::try_from(cp).map_err(|_| Exception::badarg_no_interner())?;
@@ -3433,8 +3427,8 @@ pub fn bif_list_to_integer_1(list: Term) -> Result<Term, Exception> {
 /// ```
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_integer", arity = 2, cost = 1)]
 pub fn bif_list_to_integer_2(list: Term, base: Term) -> Result<Term, Exception> {
-    let b = match &base.0 {
-        Repr::Int(n) if (2..=36).contains(n) => *n as u32,
+    let b = match base.view() {
+        ReprView::Int(n) if (2..=36).contains(&n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let buf = charlist_to_string(&list)?;
@@ -3583,10 +3577,10 @@ pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
     let mut buf: Vec<u8> = Vec::new();
     collect_iolist(&iolist, &mut buf)?;
     if buf.is_empty() {
-        return Ok(Term(Repr::Nil));
+        return Ok(Term::nil());
     }
     let bin = Term::binary(buf);
-    Ok(Term::cons(bin, Term(Repr::Nil)))
+    Ok(Term::cons(bin, Term::nil()))
 }
 
 // ---------------------------------------------------------------------------
@@ -3616,8 +3610,8 @@ pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
 pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
-    match &reductions.0 {
-        Repr::Int(n) if *n >= 0 => Ok(atom_true()),
+    match reductions.view() {
+        ReprView::Int(n) if n >= 0 => Ok(atom_true()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -3633,8 +3627,8 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 /// `if (!is_list(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);`
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
 pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
-    match &list.0 {
-        Repr::Nil | Repr::Cons(_) => {
+    match list.view() {
+        ReprView::Nil | ReprView::Cons(_, _) => {
             let mut buf: Vec<u8> = Vec::new();
             collect_iolist(&list, &mut buf)?;
             Ok(Term::binary(buf))
@@ -3676,23 +3670,23 @@ pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
 /// bytes and conses them into a list.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 1)]
 pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
-    let bytes: Vec<u8> = match &binary.0 {
-        Repr::Binary(b) => (**b).clone(),
+    let bytes: Vec<u8> = match binary.view() {
+        ReprView::Binary(b) => b.to_vec(),
         // Sub-binary / match-context: convert remaining bytes to list.
         // Same alignment requirement as byte_size: non-byte-aligned = badarg.
         // OTP source: erts/emulator/beam/erl_bif_binary.c binary_to_list_1 --
         // handles sub-binaries and match contexts via erts_get_binary_bytes.
-        Repr::MatchContext(ctx) => {
+        ReprView::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
             if bits % 8 != 0 {
                 return Err(Exception::badarg_no_interner());
             }
-            let mut cloned = (**ctx).clone();
+            let mut cloned = (*ctx).clone();
             let term = cloned
                 .get_tail()
                 .expect("byte-aligned context tail always succeeds");
-            match &term.0 {
-                Repr::Binary(b) => (**b).clone(),
+            match term.view() {
+                ReprView::Binary(b) => b.to_vec(),
                 _ => return Err(Exception::badarg_no_interner()),
             }
         }
@@ -3700,7 +3694,7 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
     };
     let mut acc = Term::nil();
     for &b in bytes.iter().rev() {
-        acc = Term::cons(Term(Repr::Int(b as i64)), acc);
+        acc = Term::cons(Term::int(b as i64), acc);
     }
     Ok(acc)
 }
@@ -3725,17 +3719,17 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
 /// - Stop < Start.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 3, cost = 1)]
 pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Term, Exception> {
-    let bytes = match &binary.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match binary.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let start_1based = match &start.0 {
-        Repr::Int(n) if *n >= 1 => *n as usize,
+    let start_1based = match start.view() {
+        ReprView::Int(n) if n >= 1 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let stop_1based = match &stop.0 {
-        Repr::Int(n) if *n >= 1 => *n as usize,
+    let stop_1based = match stop.view() {
+        ReprView::Int(n) if n >= 1 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -3750,7 +3744,7 @@ pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Ter
     let slice = &bytes[(start_1based - 1)..stop_1based];
     let mut acc = Term::nil();
     for &b in slice.iter().rev() {
-        acc = Term::cons(Term(Repr::Int(b as i64)), acc);
+        acc = Term::cons(Term::int(b as i64), acc);
     }
     Ok(acc)
 }
@@ -3767,18 +3761,18 @@ pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Ter
 pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Binary(bytes) => {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Binary(bytes) => {
                 buf.extend_from_slice(bytes);
                 return Ok(());
             }
-            Repr::Cons(cell) => {
-                let (head, tail) = (&cell.0, &cell.1);
-                match &head.0 {
-                    Repr::Int(n) if *n >= 0 && *n <= 255 => buf.push(*n as u8),
-                    Repr::Binary(bytes) => buf.extend_from_slice(bytes),
-                    Repr::Cons(_) | Repr::Nil => collect_iolist(head, buf)?,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (&cell_h, &cell_t);
+                match head.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => buf.push(n as u8),
+                    ReprView::Binary(bytes) => buf.extend_from_slice(bytes),
+                    ReprView::Cons(_, _) | ReprView::Nil => collect_iolist(head, buf)?,
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -3796,18 +3790,18 @@ pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Excep
 fn count_iolist(term: &Term, total: &mut u64) -> Result<(), Exception> {
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Binary(bytes) => {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Binary(bytes) => {
                 *total += bytes.len() as u64;
                 return Ok(());
             }
-            Repr::Cons(cell) => {
-                let (head, tail) = (&cell.0, &cell.1);
-                match &head.0 {
-                    Repr::Int(n) if *n >= 0 && *n <= 255 => *total += 1,
-                    Repr::Binary(bytes) => *total += bytes.len() as u64,
-                    Repr::Cons(_) | Repr::Nil => count_iolist(head, total)?,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (&cell_h, &cell_t);
+                match head.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => *total += 1,
+                    ReprView::Binary(bytes) => *total += bytes.len() as u64,
+                    ReprView::Cons(_, _) | ReprView::Nil => count_iolist(head, total)?,
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -3851,7 +3845,7 @@ pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exceptio
     let text = term_to_display_string(&string);
     // Route to stderr if Device is the atom `stderr`; everything else (including
     // `stdout`) goes to stdout to match OTP's default terminal output path.
-    let is_stderr = matches!(&device.0, Repr::Atom(a) if a.atom().as_str() == "stderr");
+    let is_stderr = matches!(device.view(), ReprView::Atom(a) if a.atom().as_str() == "stderr");
     if is_stderr {
         eprint!("{text}");
     } else {
@@ -3864,33 +3858,33 @@ pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exceptio
 /// Handles the common cases: binary (UTF-8), list of chars.
 /// Falls back to the term's `Display` impl for everything else.
 fn term_to_display_string(t: &Term) -> String {
-    match &t.0 {
-        Repr::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Repr::Cons(_) | Repr::Nil => {
+    match t.view() {
+        ReprView::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ReprView::Cons(_, _) | ReprView::Nil => {
             // Collect a character list or binary list into a string.
             // This handles the common `io_lib:format`-style iolist output.
             let mut buf = String::new();
             let mut cur = t;
             loop {
-                match &cur.0 {
-                    Repr::Cons(cell) => {
-                        match &cell.0.0 {
-                            Repr::Int(n) if *n >= 0 && *n <= 0x10FFFF => {
-                                if let Some(c) = char::from_u32(*n as u32) {
+                match cur.view() {
+                    ReprView::Cons(cell_h, cell_t) => {
+                        match cell_h.view() {
+                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                if let Some(c) = char::from_u32(n as u32) {
                                     buf.push(c);
                                 }
                             }
-                            Repr::Binary(bytes) => {
+                            ReprView::Binary(bytes) => {
                                 buf.push_str(&String::from_utf8_lossy(bytes));
                             }
                             _ => {
                                 // Nested iolist element: recurse.
-                                buf.push_str(&term_to_display_string(&cell.0));
+                                buf.push_str(&term_to_display_string(cell_h));
                             }
                         }
-                        cur = &cell.1;
+                        cur = cell_t;
                     }
-                    Repr::Nil => break,
+                    ReprView::Nil => break,
                     _ => {
                         buf.push_str(&format!("{cur}"));
                         break;
@@ -4030,11 +4024,11 @@ pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "prepare_loading", arity = 2, cost = 10)]
 pub fn bif_prepare_loading(module: Term, beam_binary: Term) -> Result<Term, Exception> {
     // Validate: first arg must be atom, second must be binary.
-    if !matches!(&module.0, Repr::Atom(_)) {
+    if !matches!(module.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
-    let bytes = match &beam_binary.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match beam_binary.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -4107,20 +4101,20 @@ pub fn bif_has_prepared_code_on_load(handle: Term) -> Result<Term, Exception> {
 /// Extract the raw BEAM bytes from a `{'$dream_prepared_code', _Mod, Binary}`
 /// handle. Returns `Err(badarg)` if the handle is not that shape.
 fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
-    let Repr::Tuple(elems) = &handle.0 else {
+    let ReprView::Tuple(elems) = handle.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if elems.len() != 3 {
         return Err(Exception::badarg_no_interner());
     }
-    let Repr::Atom(sentinel) = &elems[0].0 else {
+    let ReprView::Atom(sentinel) = elems[0].view() else {
         return Err(Exception::badarg_no_interner());
     };
     if sentinel.atom().as_str() != "$dream_prepared_code" {
         return Err(Exception::badarg_no_interner());
     }
-    match &elems[2].0 {
-        Repr::Binary(b) => Ok((**b).clone()),
+    match elems[2].view() {
+        ReprView::Binary(b) => Ok(b.to_vec()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -4219,21 +4213,21 @@ pub fn bif_os_env_0() -> Result<Term, Exception> {
 /// binary names) -- both are reduced to the same C-string at the libc
 /// boundary. DREAM mirrors that surface.
 fn term_to_env_name(name: &Term) -> Result<String, Exception> {
-    match &name.0 {
-        Repr::Binary(bytes) => std::str::from_utf8(bytes)
+    match name.view() {
+        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| Exception::badarg_no_interner()),
-        Repr::Nil => Err(Exception::badarg_no_interner()), // OTP: nonempty_string
-        Repr::Cons(_) => {
+        ReprView::Nil => Err(Exception::badarg_no_interner()), // OTP: nonempty_string
+        ReprView::Cons(_, _) => {
             let mut buf = String::new();
             let mut cur = name.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        let cp = match &head.0 {
-                            Repr::Int(n) if *n >= 0 => *n as u32,
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        let cp = match head.view() {
+                            ReprView::Int(n) if n >= 0 => n as u32,
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
@@ -4308,25 +4302,25 @@ pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception>
 /// OTP source: `lib/kernel/src/os.erl` `validate/1` + `do_cmd/2`; the
 /// emulator normalises atoms to strings before handing off to the shell.
 fn term_to_cmd_string(cmd: &Term) -> Result<String, Exception> {
-    match &cmd.0 {
+    match cmd.view() {
         // Atom: convert the atom name to its string representation.
-        Repr::Atom(a) => Ok(a.atom().as_str().to_owned()),
+        ReprView::Atom(a) => Ok(a.atom().as_str().to_owned()),
         // Binary: must be valid UTF-8.
-        Repr::Binary(bytes) => std::str::from_utf8(bytes)
+        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| Exception::badarg_no_interner()),
         // Charlist: walk codepoints (same as term_to_env_name but allows empty).
-        Repr::Nil => Ok(String::new()),
-        Repr::Cons(_) => {
+        ReprView::Nil => Ok(String::new()),
+        ReprView::Cons(_, _) => {
             let mut buf = String::new();
             let mut cur = cmd.clone();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        let cp = match &head.0 {
-                            Repr::Int(n) if *n >= 0 => *n as u32,
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        let cp = match head.view() {
+                            ReprView::Int(n) if n >= 0 => n as u32,
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
@@ -4358,9 +4352,9 @@ fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
     // os:cmd/2 opts is a map (OTP type os_command_opts/0).
     // Collect into an owned vec so we can iterate uniformly regardless of
     // whether the map is a SortedMap or a HamtMap.
-    let pairs: Vec<(Term, Term)> = match &opts_term.0 {
-        Repr::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Repr::HamtMap(hamt) => {
+    let pairs: Vec<(Term, Term)> = match opts_term.view() {
+        ReprView::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ReprView::HamtMap(hamt) => {
             let mut v: Vec<(Term, Term)> =
                 hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             v.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -4373,22 +4367,22 @@ fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
     let mut return_binary = false; // default: list
 
     for (k, v) in &pairs {
-        let key = match &k.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
+        let key = match k.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
             _ => return Err(Exception::badarg_no_interner()),
         };
         match key.as_str() {
-            "max_size" => match &v.0 {
-                Repr::Atom(a) if a.atom().as_str() == "infinity" => {
+            "max_size" => match v.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "infinity" => {
                     max_size = None;
                 }
-                Repr::Int(n) if *n >= 0 => {
-                    max_size = Some(*n as usize);
+                ReprView::Int(n) if n >= 0 => {
+                    max_size = Some(n as usize);
                 }
                 _ => return Err(Exception::badarg_no_interner()),
             },
-            "return" => match &v.0 {
-                Repr::Atom(a) => match a.atom().as_str() {
+            "return" => match v.view() {
+                ReprView::Atom(a) => match a.atom().as_str() {
                     "list" => return_binary = false,
                     "binary" => return_binary = true,
                     _ => return Err(Exception::badarg_no_interner()),
@@ -4545,9 +4539,9 @@ pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
     let us = crate::time_calendar::os_system_time_us();
     let (mega, secs, micros) = crate::time_calendar::us_to_triple(us);
     Ok(Term::tuple(vec![
-        Term(Repr::Int(mega)),
-        Term(Repr::Int(secs)),
-        Term(Repr::Int(micros)),
+        Term::int(mega),
+        Term::int(secs),
+        Term::int(micros),
     ]))
 }
 
@@ -4618,8 +4612,8 @@ pub fn bif_os_getpid_0() -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
 pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
     // Validate and extract the signal name atom.
-    let sig_name = match &signal.0 {
-        Repr::Atom(idx) => {
+    let sig_name = match signal.view() {
+        ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             // OTP validates against a fixed list; DREAM does the same.
             // OTP source: `erts/emulator/sys/unix/sys.c::signalterm_to_signum`.
@@ -4634,8 +4628,8 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
     };
 
     // Validate the handler atom.
-    let handler_name = match &handler.0 {
-        Repr::Atom(idx) => {
+    let handler_name = match handler.view() {
+        ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             match name {
                 "ignore" | "default" | "handle" => name.to_string(),
@@ -4765,8 +4759,8 @@ fn spawn_signal_watcher(sig_name: &str) {
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
 pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
     let valid_signal = matches!(
-        &signal.0,
-        Repr::Atom(idx)
+        signal.view(),
+        ReprView::Atom(idx)
             if matches!(
                 idx.atom().as_str(),
                 "sighup" | "sigquit" | "sigabrt" | "sigalrm" | "sigterm"
@@ -4775,8 +4769,8 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
             )
     );
     let valid_handler = matches!(
-        &handler.0,
-        Repr::Atom(idx) if matches!(idx.atom().as_str(), "ignore" | "default" | "handle")
+        handler.view(),
+        ReprView::Atom(idx) if matches!(idx.atom().as_str(), "ignore" | "default" | "handle")
     );
     if !valid_signal || !valid_handler {
         return Err(Exception::badarg_no_interner());
@@ -4798,16 +4792,16 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
 /// `erts/emulator/beam/erl_bif_binary.c::binary_part_3`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
 pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
-    let bytes = match &subject.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let start_i = match &start.0 {
-        Repr::Int(n) => *n,
+    let start_i = match start.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let length_i = match &length.0 {
-        Repr::Int(n) => *n,
+    let length_i = match length.view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let len = bytes.len() as i64;
@@ -4838,8 +4832,8 @@ pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Ter
 /// tuple form. Delegates to the 3-arg path.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
 pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
-    let (start, length) = match &pos_len.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+    let (start, length) = match pos_len.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
         _ => return Err(Exception::badarg_no_interner()),
     };
     bif_binary_part_3_inner(subject, start, length)
@@ -4860,13 +4854,13 @@ pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception
 /// `bif erlang:split_binary/2` in `bif.tab:143`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "split_binary", arity = 2, cost = 1)]
 pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
-    let pos_i = match &pos.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
+    let pos_i = match pos.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match &bin.0 {
+    match bin.view() {
         // Byte-aligned fast path: both halves are whole-byte binaries.
-        Repr::Binary(bytes) => {
+        ReprView::Binary(bytes) => {
             if pos_i > bytes.len() as u64 {
                 return Err(Exception::badarg_no_interner());
             }
@@ -4884,7 +4878,7 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
         // Probed (29.0.1): split_binary(<<5:4>>, 0) = {<<>>, <<5:4>>};
         // split_binary(<<5:4>>, 1) = badarg;
         // split_binary(<<255,3:4>>, 1) = {<<255>>, <<3:4>>}.
-        Repr::BitBinary(bb) => {
+        ReprView::BitBinary(bb) => {
             let bit_len = bb.bit_len();
             // Floor division: `Pos` counts whole bytes available in the value.
             if pos_i > bit_len / 8 {
@@ -4919,12 +4913,12 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c::binary_to_atom_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1)]
 pub fn bif_binary_to_atom_2(binary: Term, encoding: Term) -> Result<Term, Exception> {
-    let bytes = match &binary.0 {
-        Repr::Binary(b) => b.clone(),
+    let bytes = match binary.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let name = match &encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let name = match encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "utf8" | "unicode" => match std::str::from_utf8(&bytes) {
                 Ok(s) => s.to_owned(),
                 Err(_) => return Err(Exception::badarg_no_interner()),
@@ -4979,12 +4973,12 @@ pub fn bif_binary_to_existing_atom_1(binary: Term) -> Result<Term, Exception> {
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
 pub fn bif_atom_to_binary_2(atom: Term, encoding: Term) -> Result<Term, Exception> {
-    let name = match &atom.0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+    let name = match atom.view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match &encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "utf8" | "unicode" => Ok(Term::binary(name.into_bytes())),
             "latin1" => {
                 // Latin-1: each codepoint must fit in a single byte.
@@ -5040,16 +5034,16 @@ pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term, Exception> {
-    let base_int = match &base.0 {
-        Repr::Int(b) if (2..=36).contains(b) => *b as u32,
+    let base_int = match base.view() {
+        ReprView::Int(b) if (2..=36).contains(&b) => b as u32,
         _ => return Ok(atom_named("badarg")),
     };
 
     // Validate that `list` is a proper / improper list (or nil). A non-list
     // input returns the atom `not_a_list`.
-    match &list.0 {
-        Repr::Nil => return Ok(atom_named("no_integer")),
-        Repr::Cons(_) => {}
+    match list.view() {
+        ReprView::Nil => return Ok(atom_named("no_integer")),
+        ReprView::Cons(_, _) => {}
         _ => return Ok(atom_named("not_a_list")),
     }
 
@@ -5061,15 +5055,15 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
     let rest: Term;
 
     loop {
-        match cur.into_repr() {
-            Repr::Nil => {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => {
                 rest = Term::nil();
                 break;
             }
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => return Ok(atom_named("badarg")),
                 };
                 // Leading sign (consumed once before any digit).
@@ -5193,14 +5187,14 @@ fn atom_named(s: &str) -> Term {
 #[dreamvm_bif_macro::bif(module = "string", name = "list_to_float", arity = 1, cost = 1)]
 pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
     // Non-list argument -> {error, not_a_list}.
-    match &list.0 {
-        Repr::Nil => {
+    match list.view() {
+        ReprView::Nil => {
             return Ok(Term::tuple(vec![
                 atom_named("error"),
                 atom_named("no_float"),
             ]));
         }
-        Repr::Cons(_) => {}
+        ReprView::Cons(_, _) => {}
         _ => {
             return Ok(Term::tuple(vec![
                 atom_named("error"),
@@ -5243,8 +5237,8 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
     let mut rest: Term = Term::nil();
 
     'outer: loop {
-        let (head_cp, tail) = match cur.into_repr() {
-            Repr::Nil => {
+        let (head_cp, tail) = match cur.into_repr_owned() {
+            ReprOwned::Nil => {
                 // End of list: roll back ambiguous exponent if needed.
                 if matches!(state, State::ExpSign | State::Exp0) {
                     rollback_exp(&mut buf, &mut rest, &mut saved_e);
@@ -5252,10 +5246,10 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
                 }
                 break 'outer;
             }
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                let cp = match &head.0 {
-                    Repr::Int(n) => *n,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let cp = match head.view() {
+                    ReprView::Int(n) => n,
                     _ => {
                         if matches!(state, State::ExpSign | State::Exp0) {
                             rollback_exp(&mut buf, &mut rest, &mut saved_e);
@@ -5515,7 +5509,7 @@ pub fn bif_code_get_coverage_mode_1(_module: Term) -> Result<Term, Exception> {
 /// `lib/kernel/src/code.erl:2220-2232`.
 #[dreamvm_bif_macro::bif(module = "code", name = "get_coverage", arity = 2, cost = 1)]
 pub fn bif_code_get_coverage_2(_level: Term, _module: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Nil))
+    Ok(Term::nil())
 }
 
 /// `code:reset_coverage/1` -> `ok`.
@@ -5630,10 +5624,10 @@ mod phase4_iter_tests {
         )
         .unwrap();
         // {123, []}
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Int(123)));
-                assert!(matches!(&elems[1].0, Repr::Nil));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Int(123)));
+                assert!(matches!(elems[1].view(), ReprView::Nil));
             }
             _ => panic!("expected {{123, []}}, got {:?}", r),
         }
@@ -5646,9 +5640,9 @@ mod phase4_iter_tests {
             Term::int(10),
         )
         .unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Int(-42)));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Int(-42)));
             }
             _ => panic!(),
         }
@@ -5662,11 +5656,11 @@ mod phase4_iter_tests {
         )
         .unwrap();
         // Result is {12, "ab"} where Rest is the remaining list.
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Int(12)));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Int(12)));
                 // Tail is non-empty list starting with 'a'
-                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
             }
             _ => panic!(),
         }
@@ -5699,9 +5693,9 @@ mod phase4_iter_tests {
             Term::int(16),
         )
         .unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) => {
-                assert!(matches!(&elems[0].0, Repr::Int(255)));
+        match r.view() {
+            ReprView::Tuple(elems) => {
+                assert!(matches!(elems[0].view(), ReprView::Int(255)));
             }
             _ => panic!(),
         }
@@ -5864,8 +5858,8 @@ mod phase4_iter_tests {
         let bytes: Vec<i64> = (0..10_000).map(|_| 65i64).collect();
         let list = list_of_ints(&bytes);
         let r = bif_list_to_binary_inner(list).unwrap();
-        match r.into_repr() {
-            Repr::Binary(b) => {
+        match r.into_repr_owned() {
+            ReprOwned::Binary(b) => {
                 assert_eq!(b.len(), 10_000);
                 assert!(b.iter().all(|&c| c == b'A'));
             }
@@ -5893,7 +5887,7 @@ mod phase4_iter_tests {
         with_pool(vec![], vec![], || {
             let opts = map_of(&[(atom("connection_id"), atom("true"))]);
             let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
-            assert!(matches!(r.0, Repr::Nil));
+            assert!(matches!(r.view(), ReprView::Nil));
         });
     }
 
@@ -5905,25 +5899,25 @@ mod phase4_iter_tests {
         ]);
         let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
         let r_dbg = format!("{r:?}");
-        let cell = match r.into_repr() {
-            Repr::Cons(c) => *c,
+        let cell = match r.into_repr_owned() {
+            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
             _ => panic!("expected non-empty list, got {r_dbg}"),
         };
         let (head, tail) = cell;
-        assert!(matches!(tail.0, Repr::Nil));
-        let tup = match head.into_repr() {
-            Repr::Tuple(t) => t,
+        assert!(matches!(tail.view(), ReprView::Nil));
+        let tup = match head.into_repr_owned() {
+            ReprOwned::Tuple(t) => t,
             _ => panic!("expected tuple entry"),
         };
         assert_eq!(tup.len(), 2);
         assert_eq!(tup[0], atom("nonode@nohost"));
-        let info = match &tup[1].0 {
-            Repr::Map(pairs) => pairs.clone(),
+        let info = match tup[1].view() {
+            ReprView::Map(pairs) => pairs.clone(),
             _ => panic!("expected info map"),
         };
         let lookup = |key: &str| {
             info.iter()
-                .find(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == key))
+                .find(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == key))
                 .map(|(_, v)| v.clone())
         };
         assert_eq!(lookup("connection_id"), Some(atom("undefined")));
@@ -5934,16 +5928,16 @@ mod phase4_iter_tests {
     fn nodes_2_this_with_node_type_only_omits_connection_id() {
         let opts = map_of(&[(atom("node_type"), atom("true"))]);
         let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
-        let cell = match r.into_repr() {
-            Repr::Cons(c) => *c,
+        let cell = match r.into_repr_owned() {
+            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
             _ => panic!(),
         };
-        let tup = match cell.0.into_repr() {
-            Repr::Tuple(t) => t,
+        let tup = match cell.0.into_repr_owned() {
+            ReprOwned::Tuple(t) => t,
             _ => panic!(),
         };
-        let info = match &tup[1].0 {
-            Repr::Map(pairs) => pairs.clone(),
+        let info = match tup[1].view() {
+            ReprView::Map(pairs) => pairs.clone(),
             _ => panic!(),
         };
         assert_eq!(info.len(), 1);
@@ -5957,16 +5951,16 @@ mod phase4_iter_tests {
             (atom("node_type"), atom("false")),
         ]);
         let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
-        let cell = match r.into_repr() {
-            Repr::Cons(c) => *c,
+        let cell = match r.into_repr_owned() {
+            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
             _ => panic!(),
         };
-        let tup = match cell.0.into_repr() {
-            Repr::Tuple(t) => t,
+        let tup = match cell.0.into_repr_owned() {
+            ReprOwned::Tuple(t) => t,
             _ => panic!(),
         };
-        match &tup[1].0 {
-            Repr::Map(pairs) => assert!(pairs.is_empty()),
+        match tup[1].view() {
+            ReprView::Map(pairs) => assert!(pairs.is_empty()),
             _ => panic!(),
         }
     }
@@ -6118,15 +6112,16 @@ mod phase4_iter_tests {
                 let mut node_types: Vec<String> = Vec::new();
                 let mut cur = r;
                 loop {
-                    match cur.into_repr() {
-                        Repr::Nil => break,
-                        Repr::Cons(cell) => {
-                            let (head, tail) = *cell;
-                            if let Repr::Tuple(t) = head.into_repr()
-                                && let Repr::Map(m) = &t[1].0
+                    match cur.into_repr_owned() {
+                        ReprOwned::Nil => break,
+                        ReprOwned::Cons(cell_h, cell_t) => {
+                            let (head, tail) = (cell_h, cell_t);
+                            if let ReprOwned::Tuple(t) = head.into_repr_owned()
+                                && let ReprView::Map(m) = t[1].view()
                             {
                                 for (k, v) in m.iter() {
-                                    if let (Repr::Atom(ka), Repr::Atom(va)) = (&k.0, &v.0)
+                                    if let (ReprView::Atom(ka), ReprView::Atom(va)) =
+                                        (k.view(), v.view())
                                         && ka.atom().as_str() == "node_type"
                                     {
                                         node_types.push(va.atom().as_str().to_owned());
@@ -6154,18 +6149,19 @@ mod phase4_iter_tests {
             let mut cur = r;
             let mut found_cid: Option<i64> = None;
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        if let Repr::Tuple(t) = head.into_repr()
-                            && let Repr::Map(m) = &t[1].0
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        if let ReprOwned::Tuple(t) = head.into_repr_owned()
+                            && let ReprView::Map(m) = t[1].view()
                         {
                             for (k, v) in m.iter() {
-                                if let (Repr::Atom(ka), Repr::Int(cid)) = (&k.0, &v.0)
+                                if let (ReprView::Atom(ka), ReprView::Int(cid)) =
+                                    (k.view(), v.view())
                                     && ka.atom().as_str() == "connection_id"
                                 {
-                                    found_cid = Some(*cid);
+                                    found_cid = Some(cid);
                                 }
                             }
                         }
@@ -6187,11 +6183,11 @@ mod phase4_iter_tests {
         let mut names = Vec::new();
         let mut cur = list.clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (head, tail) = *cell;
-                    if let Repr::Atom(a) = &head.0 {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (head, tail) = (cell_h, cell_t);
+                    if let ReprView::Atom(a) = head.view() {
                         names.push(a.atom().as_str().to_owned());
                     }
                     cur = tail;
@@ -6208,8 +6204,8 @@ mod phase4_iter_tests {
         Term::from(v)
     }
     fn bin_str(t: &Term) -> String {
-        match &t.0 {
-            Repr::Binary(b) => String::from_utf8((**b).clone()).unwrap(),
+        match t.view() {
+            ReprView::Binary(b) => String::from_utf8(b.to_vec()).unwrap(),
             _ => panic!("not a binary: {t:?}"),
         }
     }
@@ -6217,12 +6213,12 @@ mod phase4_iter_tests {
         let mut s = String::new();
         let mut cur = t.clone();
         loop {
-            match cur.into_repr() {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    let (h, tl) = *cell;
-                    match h.0 {
-                        Repr::Int(n) => s.push(n as u8 as char),
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    let (h, tl) = (cell_h, cell_t);
+                    match h.view() {
+                        ReprView::Int(n) => s.push(n as u8 as char),
                         _ => panic!(),
                     }
                     cur = tl;
@@ -6327,8 +6323,8 @@ mod phase4_iter_tests {
     #[test]
     fn list_to_float_1_decimal() {
         let r = bif_list_to_float_1_inner(charlist("2.71")).unwrap();
-        match r.into_repr() {
-            Repr::Float(v) => assert!((v - 2.71).abs() < f64::EPSILON),
+        match r.into_repr_owned() {
+            ReprOwned::Float(v) => assert!((v - 2.71).abs() < f64::EPSILON),
             _ => panic!(),
         }
     }
@@ -6336,8 +6332,8 @@ mod phase4_iter_tests {
     #[test]
     fn list_to_float_1_scientific_round_trips() {
         let r = bif_list_to_float_1_inner(charlist("2.2017764e+0")).unwrap();
-        match r.into_repr() {
-            Repr::Float(v) => assert!((v - 2.2017764).abs() < 1e-9),
+        match r.into_repr_owned() {
+            ReprOwned::Float(v) => assert!((v - 2.2017764).abs() < 1e-9),
             _ => panic!(),
         }
     }
@@ -6345,8 +6341,8 @@ mod phase4_iter_tests {
     #[test]
     fn list_to_float_1_negative_with_exponent() {
         let r = bif_list_to_float_1_inner(charlist("-1.5e-5")).unwrap();
-        match r.into_repr() {
-            Repr::Float(v) => assert!((v - (-1.5e-5)).abs() < 1e-20),
+        match r.into_repr_owned() {
+            ReprOwned::Float(v) => assert!((v - (-1.5e-5)).abs() < 1e-20),
             _ => panic!(),
         }
     }
@@ -6380,8 +6376,8 @@ mod phase4_iter_tests {
         let opts = list_of(&[atom("short")]);
         let formatted = bif_float_to_list_2_inner(flt(123456.789), opts).unwrap();
         let r = bif_list_to_float_1_inner(formatted).unwrap();
-        match r.into_repr() {
-            Repr::Float(v) => assert!((v - 123456.789).abs() < 1e-9),
+        match r.into_repr_owned() {
+            ReprOwned::Float(v) => assert!((v - 123456.789).abs() < 1e-9),
             _ => panic!(),
         }
     }
@@ -6391,19 +6387,19 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_integer_1_decimal() {
         let r = bif_binary_to_integer_1_inner(bin("123")).unwrap();
-        assert!(matches!(r.0, Repr::Int(123)));
+        assert!(matches!(r.view(), ReprView::Int(123)));
     }
 
     #[test]
     fn binary_to_integer_1_negative() {
         let r = bif_binary_to_integer_1_inner(bin("-99")).unwrap();
-        assert!(matches!(r.0, Repr::Int(-99)));
+        assert!(matches!(r.view(), ReprView::Int(-99)));
     }
 
     #[test]
     fn binary_to_integer_1_positive_sign() {
         let r = bif_binary_to_integer_1_inner(bin("+42")).unwrap();
-        assert!(matches!(r.0, Repr::Int(42)));
+        assert!(matches!(r.view(), ReprView::Int(42)));
     }
 
     #[test]
@@ -6433,19 +6429,19 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_integer_2_base_16_uppercase() {
         let r = bif_binary_to_integer_2_inner(bin("3FF"), Term::int(16)).unwrap();
-        assert!(matches!(r.0, Repr::Int(1023)));
+        assert!(matches!(r.view(), ReprView::Int(1023)));
     }
 
     #[test]
     fn binary_to_integer_2_base_16_lowercase() {
         let r = bif_binary_to_integer_2_inner(bin("3ff"), Term::int(16)).unwrap();
-        assert!(matches!(r.0, Repr::Int(1023)));
+        assert!(matches!(r.view(), ReprView::Int(1023)));
     }
 
     #[test]
     fn binary_to_integer_2_base_2() {
         let r = bif_binary_to_integer_2_inner(bin("101"), Term::int(2)).unwrap();
-        assert!(matches!(r.0, Repr::Int(5)));
+        assert!(matches!(r.view(), ReprView::Int(5)));
     }
 
     #[test]
@@ -6463,8 +6459,8 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_integer_1_overflows_to_bigint() {
         let r = bif_binary_to_integer_1_inner(bin("1180591620717411303424")).unwrap();
-        match r.into_repr() {
-            Repr::BigInt(_) => {}
+        match r.into_repr_owned() {
+            ReprOwned::BigInt(_) => {}
             other => panic!("expected BigInt, got {other:?}"),
         }
     }
@@ -6472,9 +6468,9 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_integer_1_i64_min_round_trip() {
         let r = bif_binary_to_integer_1_inner(bin("-9223372036854775808")).unwrap();
-        match r.into_repr() {
-            Repr::Int(n) => assert_eq!(n, i64::MIN),
-            Repr::BigInt(b) => {
+        match r.into_repr_owned() {
+            ReprOwned::Int(n) => assert_eq!(n, i64::MIN),
+            ReprOwned::BigInt(b) => {
                 use num_traits::cast::ToPrimitive;
                 assert_eq!(b.to_i64(), Some(i64::MIN));
             }
@@ -6506,8 +6502,8 @@ mod phase4_iter_tests {
     #[test]
     fn coverage_support_0_returns_false_atom() {
         let result = bif_code_coverage_support_0_inner().unwrap();
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "false",
                 "code:coverage_support/0 must return the atom `false` to route \
@@ -6523,8 +6519,8 @@ mod phase4_iter_tests {
     #[test]
     fn get_coverage_mode_0_returns_none() {
         let result = bif_code_get_coverage_mode_0_inner().unwrap();
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
             other => panic!("expected atom `none`, got {other:?}"),
         }
     }
@@ -6536,8 +6532,8 @@ mod phase4_iter_tests {
     fn get_coverage_mode_1_returns_none() {
         let module_arg = atom("kernel");
         let result = bif_code_get_coverage_mode_1_inner(module_arg).unwrap();
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
             other => panic!("expected atom `none`, got {other:?}"),
         }
     }
@@ -6552,7 +6548,7 @@ mod phase4_iter_tests {
         let module_arg = atom("kernel");
         let result = bif_code_get_coverage_2_inner(level, module_arg).unwrap();
         assert!(
-            matches!(result.0, Repr::Nil),
+            matches!(result.view(), ReprView::Nil),
             "code:get_coverage/2 must return [] (empty list), got {:?}",
             result
         );
@@ -6566,8 +6562,8 @@ mod phase4_iter_tests {
     fn reset_coverage_1_returns_ok() {
         let module_arg = atom("kernel");
         let result = bif_code_reset_coverage_1_inner(module_arg).unwrap();
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             other => panic!("expected atom `ok`, got {other:?}"),
         }
     }
@@ -6580,8 +6576,8 @@ mod phase4_iter_tests {
     fn set_coverage_mode_1_returns_none_previous_mode() {
         let mode = atom("function");
         let result = bif_code_set_coverage_mode_1_inner(mode).unwrap();
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
             other => panic!("expected atom `none` (previous mode), got {other:?}"),
         }
     }
@@ -6732,8 +6728,8 @@ mod phase4_iter_tests {
         // We set 1 (the only valid value for a single-scheduler VM),
         // which returns the previous stored value.
         let prior = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(1)).unwrap();
-        match prior.0 {
-            Repr::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
+        match prior.view() {
+            ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
             _ => panic!("prior must be an integer, got {:?}", prior),
         }
     }
@@ -6783,7 +6779,7 @@ mod phase4_iter_tests {
         // We can't know the exact prior if tests run in any order, but it must
         // be an atom (either `undefined` or whatever a prior test left).
         assert!(
-            matches!(prior.0, Repr::Atom(_)),
+            matches!(prior.view(), ReprView::Atom(_)),
             "cpu_topology prior must be an atom, got {:?}",
             prior,
         );
@@ -6804,7 +6800,7 @@ mod phase4_iter_tests {
         // Disable (or no-op if already false) and read prior.
         let prior = bif_system_flag_2_inner(atom("microstate_accounting"), atom("false")).unwrap();
         assert!(
-            matches!(prior.0, Repr::Atom(_)),
+            matches!(prior.view(), ReprView::Atom(_)),
             "microstate_accounting prior must be a boolean atom, got {:?}",
             prior,
         );
@@ -7003,8 +6999,8 @@ mod phase4_iter_tests {
     fn binary_to_float_basic_decimal() {
         // 3.25 -- avoids clippy::approx_constant (3.14 ~= PI).
         let r = bif_binary_to_float_inner(bin("3.25")).unwrap();
-        match r.into_repr() {
-            Repr::Float(f) => assert!((f - 3.25f64).abs() < 1e-10),
+        match r.into_repr_owned() {
+            ReprOwned::Float(f) => assert!((f - 3.25f64).abs() < 1e-10),
             other => panic!("expected Float, got {other:?}"),
         }
     }
@@ -7012,8 +7008,8 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_float_negative() {
         let r = bif_binary_to_float_inner(bin("-2.5")).unwrap();
-        match r.into_repr() {
-            Repr::Float(f) => assert!((f - (-2.5f64)).abs() < 1e-10),
+        match r.into_repr_owned() {
+            ReprOwned::Float(f) => assert!((f - (-2.5f64)).abs() < 1e-10),
             other => panic!("expected Float, got {other:?}"),
         }
     }
@@ -7021,8 +7017,8 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_float_with_exponent() {
         let r = bif_binary_to_float_inner(bin("1.0e2")).unwrap();
-        match r.into_repr() {
-            Repr::Float(f) => assert!((f - 100.0f64).abs() < 1e-10),
+        match r.into_repr_owned() {
+            ReprOwned::Float(f) => assert!((f - 100.0f64).abs() < 1e-10),
             other => panic!("expected Float, got {other:?}"),
         }
     }
@@ -7030,8 +7026,8 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_float_negative_exponent() {
         let r = bif_binary_to_float_inner(bin("1.5E-3")).unwrap();
-        match r.into_repr() {
-            Repr::Float(f) => assert!((f - 0.0015f64).abs() < 1e-12),
+        match r.into_repr_owned() {
+            ReprOwned::Float(f) => assert!((f - 0.0015f64).abs() < 1e-12),
             other => panic!("expected Float, got {other:?}"),
         }
     }
@@ -7199,13 +7195,13 @@ mod phase4_iter_tests {
         // 3-tuple shape as erlang:timestamp/0.
         // OTP source: lib/kernel/src/os.erl:281-284 (NIF stub spec).
         let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 must not fail");
-        let Repr::Tuple(elems) = &t.0 else {
+        let ReprView::Tuple(elems) = t.view() else {
             panic!("os:timestamp/0 must return a tuple, got {:?}", t);
         };
         assert_eq!(elems.len(), 3, "os:timestamp/0 must be a 3-tuple");
         for e in elems.iter() {
             assert!(
-                matches!(e.0, Repr::Int(_)),
+                matches!(e.view(), ReprView::Int(_)),
                 "each element of os:timestamp/0 must be an integer, got {:?}",
                 e
             );
@@ -7216,11 +7212,13 @@ mod phase4_iter_tests {
     fn os_timestamp_0_megasecs_positive() {
         // We are well past year 2000; MegaSecs >= 1.
         let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 ok");
-        let Repr::Tuple(elems) = &t.0 else { panic!() };
-        let Repr::Int(mega) = &elems[0].0 else {
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!()
+        };
+        let ReprView::Int(mega) = elems[0].view() else {
             panic!("MegaSecs not Int")
         };
-        assert!(*mega >= 1, "os:timestamp/0 MegaSecs must be >= 1 post-2000");
+        assert!(mega >= 1, "os:timestamp/0 MegaSecs must be >= 1 post-2000");
     }
 
     // -----------------------------------------------------------------------
@@ -7231,7 +7229,7 @@ mod phase4_iter_tests {
     /// Build an options term [{compressed, Level}].
     fn compressed_opts(level: i64) -> Term {
         let opt = Term::tuple(vec![atom("compressed"), Term::int(level)]);
-        Term::cons(opt, Term(Repr::Nil))
+        Term::cons(opt, Term::nil())
     }
 
     /// Build a large, highly-redundant binary for which zlib compression
@@ -7249,10 +7247,10 @@ mod phase4_iter_tests {
         let uncompressed = bif_external_size_1_inner(t.clone()).expect("external_size/1 ok");
         let compressed =
             bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
-        let Repr::Int(u) = uncompressed.0 else {
+        let ReprView::Int(u) = uncompressed.view() else {
             panic!("uncompressed not Int")
         };
-        let Repr::Int(c) = compressed.0 else {
+        let ReprView::Int(c) = compressed.view() else {
             panic!("compressed not Int")
         };
         assert!(
@@ -7274,7 +7272,7 @@ mod phase4_iter_tests {
         let expected_len = encoded.len() as i64;
 
         let result = bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
-        let Repr::Int(got) = result.0 else {
+        let ReprView::Int(got) = result.view() else {
             panic!("external_size/2 not Int")
         };
         assert_eq!(
@@ -7305,7 +7303,7 @@ mod phase4_iter_tests {
     // tested via the dream_erl_smoke acceptance test).
 
     fn is_ok_atom(t: &Term) -> bool {
-        matches!(&t.0, Repr::Atom(idx) if idx.atom().as_str() == "ok")
+        matches!(t.view(), ReprView::Atom(idx) if idx.atom().as_str() == "ok")
     }
 
     #[tokio::test]
@@ -7414,8 +7412,8 @@ mod phase4_iter_tests {
                 dreamvm_error::Class::Error,
                 "pdict stub #{i} must raise class error"
             );
-            match &exc.value.0 {
-                Repr::Atom(a) => assert_eq!(
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "dream_pdict_misroute",
                     "pdict stub #{i} must raise error:dream_pdict_misroute"
@@ -7447,11 +7445,11 @@ mod phase4_iter_tests {
         // Use 1.25 (not close to any named math constant).
         let input = list_of_ints(&"1.25 rest".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.25).abs() < 1e-10));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.25).abs() < 1e-10));
                 // rest is " rest"
-                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
             }
             _ => panic!("expected {{1.25, rest}}, got {:?}", r),
         }
@@ -7475,10 +7473,10 @@ mod phase4_iter_tests {
         // Use 1.25 (not close to any named math constant).
         let input = list_of_ints(&"1.25".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.25).abs() < 1e-10));
-                assert!(matches!(&elems[1].0, Repr::Nil));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.25).abs() < 1e-10));
+                assert!(matches!(elems[1].view(), ReprView::Nil));
             }
             _ => panic!("expected {{1.25,[]}}, got {:?}", r),
         }
@@ -7488,10 +7486,12 @@ mod phase4_iter_tests {
     fn string_list_to_float_negative_exponent() {
         let input = list_of_ints(&"-1.5e2 tail".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - (-150.0)).abs() < 1e-10));
-                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Float(f) if (f - (-150.0)).abs() < 1e-10)
+                );
+                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
             }
             _ => panic!("expected {{-150.0, \" tail\"}}, got {:?}", r),
         }
@@ -7501,10 +7501,10 @@ mod phase4_iter_tests {
     fn string_list_to_float_positive_sign() {
         let input = list_of_ints(&"+0.0".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if f.abs() < 1e-15));
-                assert!(matches!(&elems[1].0, Repr::Nil));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Float(f) if f.abs() < 1e-15));
+                assert!(matches!(elems[1].view(), ReprView::Nil));
             }
             _ => panic!("expected {{0.0,[]}}, got {:?}", r),
         }
@@ -7528,10 +7528,10 @@ mod phase4_iter_tests {
     fn string_list_to_float_exponent_form() {
         let input = list_of_ints(&"1.2e10".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.2e10).abs() < 1e5));
-                assert!(matches!(&elems[1].0, Repr::Nil));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.2e10).abs() < 1e5));
+                assert!(matches!(elems[1].view(), ReprView::Nil));
             }
             _ => panic!("expected {{1.2e10,[]}}, got {:?}", r),
         }
@@ -7548,11 +7548,11 @@ mod phase4_iter_tests {
         // OTP: "1.0e foo" -> {1.0, "e foo"} -- the e is rolled back
         let input = list_of_ints(&"1.0e foo".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.0).abs() < 1e-10));
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.0).abs() < 1e-10));
                 // rest starts with 'e' (104 in ascii)
-                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
             }
             _ => panic!("expected {{1.0, \"e foo\"}}, got {:?}", r),
         }
@@ -7685,11 +7685,11 @@ mod bitstring_size_bif_tests {
     // OTP source: `erts/emulator/beam/binary.c::split_binary_2` (line 488).
     // ---------------------------------------------------------------------------
 
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     fn tuple_parts(t: Term) -> (Term, Term) {
-        match &t.0 {
-            Repr::Tuple(v) if v.len() == 2 => (v[0].clone(), v[1].clone()),
+        match t.view() {
+            ReprView::Tuple(v) if v.len() == 2 => (v[0].clone(), v[1].clone()),
             other => panic!("expected a 2-tuple, got {other:?}"),
         }
     }

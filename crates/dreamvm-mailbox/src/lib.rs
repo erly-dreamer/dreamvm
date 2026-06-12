@@ -97,16 +97,16 @@ pub enum RecvResult {
 ///
 /// ```rust
 /// use dreamvm_mailbox::{Mailbox, RecvResult};
-/// use dreamvm_term::{Repr, Term};
+/// use dreamvm_term::{ReprView, Term};
 ///
 /// let mut mb = Mailbox::new();
-/// mb.push(Term(Repr::Int(1)));
-/// mb.push(Term(Repr::Int(2)));
-/// mb.push(Term(Repr::Int(3)));
+/// mb.push(Term::int(1));
+/// mb.push(Term::int(2));
+/// mb.push(Term::int(3));
 ///
 /// // Selective receive: only integers >= 2.
-/// let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n >= 2));
-/// assert_eq!(result, RecvResult::Consumed(Term(Repr::Int(2))));
+/// let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n >= 2));
+/// assert_eq!(result, RecvResult::Consumed(Term::int(2)));
 /// assert_eq!(mb.len(), 2); // 1 and 3 remain
 /// ```
 pub struct Mailbox {
@@ -193,14 +193,14 @@ impl Mailbox {
     ///
     /// ```rust
     /// use dreamvm_mailbox::{Mailbox, RecvResult};
-    /// use dreamvm_term::{Repr, Term};
+    /// use dreamvm_term::{ReprView, Term};
     ///
     /// let mut mb = Mailbox::new();
-    /// mb.push(Term(Repr::Int(1)));
-    /// mb.push(Term(Repr::Int(2)));
+    /// mb.push(Term::int(1));
+    /// mb.push(Term::int(2));
     ///
-    /// let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 2));
-    /// assert_eq!(result, RecvResult::Consumed(Term(Repr::Int(2))));
+    /// let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 2));
+    /// assert_eq!(result, RecvResult::Consumed(Term::int(2)));
     /// assert_eq!(mb.len(), 1); // only 1 remains
     /// ```
     pub fn try_receive<F>(&mut self, matcher: F) -> RecvResult
@@ -331,12 +331,13 @@ impl Default for Mailbox {
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_term::ReprView;
+
     use super::*;
-    use dreamvm_term::Repr;
 
     /// Convenience: construct an integer Term.
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     /// Convenience: always-true matcher.
@@ -389,7 +390,7 @@ mod tests {
         let mut mb = Mailbox::new();
         mb.push(int(1));
 
-        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 999));
+        let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 999));
         assert_eq!(result, RecvResult::Suspend);
         assert_eq!(mb.len(), 1, "non-matching message must remain");
     }
@@ -434,7 +435,7 @@ mod tests {
         mb.push(int(2));
         mb.push(int(3));
 
-        let is_even = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0);
+        let is_even = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 == 0);
 
         let result = mb.try_receive(is_even);
         assert_eq!(result, RecvResult::Consumed(int(2)));
@@ -463,7 +464,7 @@ mod tests {
         mb.push(int(3));
         mb.push(int(4));
 
-        let ge3 = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 3);
+        let ge3 = |t: &Term| matches!(t.view(), ReprView::Int(n) if n >= 3);
 
         let result = mb.try_receive(ge3);
         assert_eq!(result, RecvResult::Consumed(int(3)));
@@ -472,8 +473,8 @@ mod tests {
         // Verify order: drain remaining and check.
         let remaining: Vec<i64> = mb
             .drain()
-            .map(|t| match t.0 {
-                Repr::Int(n) => n,
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
                 _ => panic!("unexpected variant"),
             })
             .collect();
@@ -518,7 +519,7 @@ mod tests {
         mb.push(int(3));
 
         // Successful receive of 3 (the only one the scan sees from save_ptr=2).
-        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 3));
+        let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 3));
         assert_eq!(result, RecvResult::Consumed(int(3)));
         assert_eq!(
             mb.save_ptr(),
@@ -542,7 +543,7 @@ mod tests {
         mb.push(int(3));
 
         // Scan from save_ptr=2. Message at index 2 is int(3) which matches.
-        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 3));
+        let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 3));
         assert_eq!(result, RecvResult::Consumed(int(3)));
         assert_eq!(mb.len(), 2);
         assert_eq!(mb.save_ptr(), 0);
@@ -550,8 +551,8 @@ mod tests {
         // Remaining: [1, 2] in arrival order.
         let remaining: Vec<i64> = mb
             .drain()
-            .map(|t| match t.0 {
-                Repr::Int(n) => n,
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
                 _ => panic!("unexpected variant"),
             })
             .collect();
@@ -594,7 +595,7 @@ mod tests {
         );
 
         // The next receive now sees the pre-timeout messages again.
-        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 1));
+        let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 1));
         assert_eq!(
             result,
             RecvResult::Consumed(int(1)),
@@ -617,7 +618,7 @@ mod tests {
         mb.push(int(5));
         mb.push(int(7));
 
-        let is_odd = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 != 0);
+        let is_odd = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 != 0);
 
         // Drain all four odd numbers in FIFO order.
         for expected in [1i64, 3, 5, 7] {
@@ -632,7 +633,7 @@ mod tests {
 
         // Push an even number and receive it.
         mb.push(int(2));
-        let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if n % 2 == 0));
+        let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n % 2 == 0));
         assert_eq!(result, RecvResult::Consumed(int(2)));
         assert!(mb.is_empty());
     }
@@ -646,7 +647,7 @@ mod tests {
         mb.push(int(2));
         mb.push(int(3));
 
-        let is_even = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0);
+        let is_even = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 == 0);
 
         mb.try_receive(is_even); // consumes 2
         let second = mb.try_receive(is_even);

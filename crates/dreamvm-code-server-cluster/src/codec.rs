@@ -40,7 +40,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::machine::UpdateId;
 
@@ -244,12 +244,12 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
 /// a wrong shape is [`MsgDecodeError::Malformed`] (a protocol bug or a version
 /// skew, surfaced for diagnostics).
 pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
-    let elems = match &term.0 {
-        Repr::Tuple(elems) => elems,
+    let elems = match term.view() {
+        ReprView::Tuple(elems) => elems,
         _ => return Err(MsgDecodeError::NotAClusterReloadMessage),
     };
-    let tag = match elems.first() {
-        Some(Term(Repr::Atom(idx))) => idx.atom().as_str().to_string(),
+    let tag = match elems.first().map(|t| t.view()) {
+        Some(ReprView::Atom(idx)) => idx.atom().as_str().to_string(),
         _ => return Err(MsgDecodeError::NotAClusterReloadMessage),
     };
 
@@ -263,8 +263,8 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_PREPARE)?;
             let module = decode_atom_str(&elems[2], TAG_PREPARE, "module")?;
-            let bytecode = match &elems[3].0 {
-                Repr::Binary(bytes) => (**bytes).clone(),
+            let bytecode = match elems[3].view() {
+                ReprView::Binary(bytes) => bytes.to_vec(),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_PREPARE,
@@ -272,9 +272,9 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
                     });
                 }
             };
-            let migration_fn = match &elems[4].0 {
-                Repr::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
-                Repr::Atom(idx) => Some(idx.atom().as_str().to_string()),
+            let migration_fn = match elems[4].view() {
+                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
+                ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_PREPARE,
@@ -298,19 +298,19 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_PREPARED)?;
             let from_node = decode_atom_str(&elems[2], TAG_PREPARED, "from_node")?;
-            let result = match &elems[3].0 {
-                Repr::Atom(idx) if idx.atom().as_str() == ATOM_OK => PrepareResult::Prepared,
-                Repr::Tuple(t) if t.len() == 2 => {
+            let result = match elems[3].view() {
+                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_OK => PrepareResult::Prepared,
+                ReprView::Tuple(t) if t.len() == 2 => {
                     let is_error =
-                        matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == ATOM_ERROR);
+                        matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == ATOM_ERROR);
                     if !is_error {
                         return Err(MsgDecodeError::Malformed {
                             tag: TAG_PREPARED,
                             detail: "result tuple must be tagged `error`",
                         });
                     }
-                    let reason = match &t[1].0 {
-                        Repr::Atom(a) => a.atom().as_str().to_string(),
+                    let reason = match t[1].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
                         // A non-atom Reason is a wrong-shaped recognised frame
                         // (the encoder always emits an atom Reason). Surface it
                         // as Malformed rather than flattening it into a bogus
@@ -354,9 +354,9 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_ROLLBACK_PREPARE)?;
             let module = decode_atom_str(&elems[2], TAG_ROLLBACK_PREPARE, "module")?;
-            let migration_fn = match &elems[3].0 {
-                Repr::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
-                Repr::Atom(idx) => Some(idx.atom().as_str().to_string()),
+            let migration_fn = match elems[3].view() {
+                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
+                ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_ROLLBACK_PREPARE,
@@ -390,12 +390,12 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
 /// counter (see [`UpdateId`]'s driver contract) that stays well under
 /// `i64::MAX`.
 fn update_id_term(id: UpdateId) -> Term {
-    Term(Repr::Int(id as i64))
+    Term::int(id as i64)
 }
 
 fn decode_update_id(term: &Term, tag: &'static str) -> Result<UpdateId, MsgDecodeError> {
-    match &term.0 {
-        Repr::Int(n) if *n >= 0 => Ok(*n as UpdateId),
+    match term.view() {
+        ReprView::Int(n) if n >= 0 => Ok(n as UpdateId),
         _ => Err(MsgDecodeError::Malformed {
             tag,
             detail: "update id must be a non-negative integer",
@@ -408,8 +408,8 @@ fn decode_atom_str(
     tag: &'static str,
     detail: &'static str,
 ) -> Result<String, MsgDecodeError> {
-    match &term.0 {
-        Repr::Atom(idx) => Ok(idx.atom().as_str().to_string()),
+    match term.view() {
+        ReprView::Atom(idx) => Ok(idx.atom().as_str().to_string()),
         _ => Err(MsgDecodeError::Malformed { tag, detail }),
     }
 }
@@ -518,8 +518,8 @@ mod tests {
     fn unrelated_tuple_is_not_a_cluster_message() {
         let table = at();
         let term = Term::tuple(vec![
-            Term(Repr::Atom(table.intern("some_other_msg").unwrap())),
-            Term(Repr::Int(1)),
+            Term::atom_indexed(table.intern("some_other_msg").unwrap()),
+            Term::int(1),
         ]);
         assert_eq!(
             decode_message(&term),
@@ -539,8 +539,8 @@ mod tests {
     fn prepare_wrong_arity_is_malformed() {
         let table = at();
         let term = Term::tuple(vec![
-            Term(Repr::Atom(table.intern(TAG_PREPARE).unwrap())),
-            Term(Repr::Int(1)),
+            Term::atom_indexed(table.intern(TAG_PREPARE).unwrap()),
+            Term::int(1),
         ]);
         assert!(matches!(
             decode_message(&term),
@@ -557,13 +557,13 @@ mod tests {
         // error vote -- a malformed peer frame is protocol skew, not a vote.
         let table = at();
         let term = Term::tuple(vec![
-            Term(Repr::Atom(table.intern(TAG_PREPARED).unwrap())),
-            Term(Repr::Int(1)),
-            Term(Repr::Atom(table.intern("dream@host").unwrap())),
+            Term::atom_indexed(table.intern(TAG_PREPARED).unwrap()),
+            Term::int(1),
+            Term::atom_indexed(table.intern("dream@host").unwrap()),
             Term::tuple(vec![
-                Term(Repr::Atom(table.intern(ATOM_ERROR).unwrap())),
+                Term::atom_indexed(table.intern(ATOM_ERROR).unwrap()),
                 // A non-atom Reason (an integer): the wrong shape.
-                Term(Repr::Int(42)),
+                Term::int(42),
             ]),
         ]);
         assert!(

@@ -24,7 +24,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register}
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -130,14 +130,14 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
         .into_iter()
         .next()
         .expect("owner must receive {tcp, Socket, Data}");
-    match &msg.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => {
+    match msg.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
             assert!(
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp"),
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp"),
                 "element 0 must be the atom `tcp`"
             );
             assert!(
-                matches!(&elems[2].0, Repr::Binary(b) if b.as_slice() == b"ping"),
+                matches!(elems[2].view(), ReprView::Binary(b) if b == b"ping"),
                 "element 2 must be the payload binary"
             );
         }
@@ -234,8 +234,8 @@ fn active_multi_emits_passive_after_n_messages() {
         "active:2 delivers 2 data + 1 passive notice, got {msgs:?}"
     );
     assert!(
-        matches!(&msgs[2].0, Repr::Tuple(e) if e.len() == 2
-            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp_passive")),
+        matches!(msgs[2].view(), ReprView::Tuple(e) if e.len() == 2
+            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_passive")),
         "third message must be {{tcp_passive, Socket}}, got {:?}",
         msgs[2]
     );
@@ -281,8 +281,8 @@ fn closed_delivered_as_tcp_closed_tuple() {
         .next()
         .expect("owner must receive {tcp_closed, Socket}");
     assert!(
-        matches!(&msg.0, Repr::Tuple(e) if e.len() == 2
-            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "tcp_closed")),
+        matches!(msg.view(), ReprView::Tuple(e) if e.len() == 2
+            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_closed")),
         "expected {{tcp_closed, Socket}}, got {msg:?}"
     );
 
@@ -327,9 +327,9 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
         .next()
         .expect("owner must receive {ssl, Socket, Data}");
     assert!(
-        matches!(&msg.0, Repr::Tuple(e) if e.len() == 3
-            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "ssl")
-            && matches!(&e[2].0, Repr::Binary(b) if b.as_slice() == b"tls")),
+        matches!(msg.view(), ReprView::Tuple(e) if e.len() == 3
+            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ssl")
+            && matches!(e[2].view(), ReprView::Binary(b) if b == b"tls")),
         "expected {{ssl, Socket, <<\"tls\">>}}, got {msg:?}"
     );
 
@@ -394,19 +394,19 @@ fn port_stdout_delivered_to_owner_mailbox() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
-        matches!(&m.0, Repr::Tuple(e) if e.len() == 2
-            && matches!(&e[1].0, Repr::Tuple(inner) if inner.len() == 2
-                && matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "data")))
+        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
     });
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
-    if let Repr::Tuple(e) = &data_msg.0 {
+    if let ReprView::Tuple(e) = data_msg.view() {
         assert!(
-            matches!(&e[0].0, Repr::Port(_)),
+            matches!(e[0].view(), ReprView::Port(_)),
             "element 0 must be the Port"
         );
-        if let Repr::Tuple(inner) = &e[1].0 {
+        if let ReprView::Tuple(inner) = e[1].view() {
             assert!(
-                matches!(&inner[1].0, Repr::Binary(b) if b.as_slice() == b"pong\n"),
+                matches!(inner[1].view(), ReprView::Binary(b) if b == b"pong\n"),
                 "data payload must be `pong\\n`"
             );
         }
@@ -486,18 +486,18 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let exit_msg = proc.mailbox.peek_all().into_iter().find(|m| {
-        matches!(&m.0, Repr::Tuple(e) if e.len() == 3
-            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "EXIT"))
+        matches!(m.view(), ReprView::Tuple(e) if e.len() == 3
+            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"))
     });
     let exit_msg = exit_msg.expect("trapping owner must receive {'EXIT', Port, normal}");
-    if let Repr::Tuple(e) = &exit_msg.0 {
+    if let ReprView::Tuple(e) = exit_msg.view() {
         assert!(
-            matches!(&e[1].0, Repr::Port(p) if *p.inner() == port),
+            matches!(e[1].view(), ReprView::Port(p) if *p.inner() == port),
             "element 1 must be the dying Port, got {:?}",
             e[1]
         );
         assert!(
-            matches!(&e[2].0, Repr::Atom(a) if a.atom().as_str() == "normal"),
+            matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "normal"),
             "natural EOF exit reason must be `normal`, got {:?}",
             e[2]
         );

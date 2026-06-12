@@ -74,10 +74,9 @@ pub fn bif_dist_ctrl_set_opt_3(_dhandle: Term, _opt: Term, _val: Term) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     fn make_term() -> Term {
-        Term(Repr::Int(0))
+        Term::int(0)
     }
 
     #[test]

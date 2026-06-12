@@ -6,7 +6,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessTable};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 // ---------------------------------------------------------------------------
@@ -94,12 +94,12 @@ pub(super) fn sched_trace_hook(
     let tracer = tracer?;
     // The MFA the process is currently at, or `0` when unknown.
     let mfa = match module.function_at_ip(ip) {
-        Some(fi) => Term(Repr::Tuple(Box::new(vec![
+        Some(fi) => Term::tuple(vec![
             Term::atom(module.name.atom().clone()),
             Term::atom(fi.name.atom().clone()),
-            Term(Repr::Int(fi.arity as i64)),
-        ]))),
-        None => Term(Repr::Int(0)),
+            Term::int(fi.arity as i64),
+        ]),
+        None => Term::int(0),
     };
     // `running` wins over `exiting` when both are set.
     Some((tracer, exiting && !running, mfa))
@@ -152,8 +152,8 @@ pub(super) fn max_heap_size_do_kill(
 /// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
 /// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
 pub(super) fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
-    match &reason.0 {
-        Repr::Atom(idx) => {
+    match reason.view() {
+        ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             if name == "kill" {
                 return ExitReason::Kill;
@@ -175,9 +175,7 @@ pub(super) fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
 /// Return the `undefined` atom term via the atom table.
 #[inline]
 pub(super) fn atom_undefined_from_table(atom_table: &AtomTable) -> Term {
-    Term(Repr::Atom(
-        atom_table.intern("undefined").expect("atom table cap"),
-    ))
+    Term::atom_indexed(atom_table.intern("undefined").expect("atom table cap"))
 }
 
 /// Build a `{M, F, A}` tuple from the function at `ip` in `module`, or
@@ -191,8 +189,8 @@ pub(super) fn mfa_term_at_ip(module: &DreamModule, ip: usize, atom_table: &AtomT
     };
     let arity_term = Term::int(func_ir.arity as i64);
     Term::tuple(vec![
-        Term(Repr::Atom(module.name.clone())),
-        Term(Repr::Atom(func_ir.name.clone())),
+        Term::atom_indexed(module.name.clone()),
+        Term::atom_indexed(func_ir.name.clone()),
         arity_term,
     ])
 }
@@ -200,13 +198,13 @@ pub(super) fn mfa_term_at_ip(module: &DreamModule, ip: usize, atom_table: &AtomT
 /// Build a `{timeout, T}` 2-tuple.
 pub(super) fn timeout_pair(ms: u64, atom_table: &AtomTable) -> Term {
     let tmo_atom = atom_table.intern("timeout").expect("atom table cap");
-    Term::tuple(vec![Term(Repr::Atom(tmo_atom)), Term(Repr::Int(ms as i64))])
+    Term::tuple(vec![Term::atom_indexed(tmo_atom), Term::int(ms as i64)])
 }
 
 /// Build a `{Key, Value}` 2-tuple with an atom key from the atom table.
 pub(super) fn kv_pair(key: &str, value: Term, atom_table: &AtomTable) -> Term {
     let key_atom = atom_table.intern(key).expect("atom table cap");
-    Term::tuple(vec![Term(Repr::Atom(key_atom)), value])
+    Term::tuple(vec![Term::atom_indexed(key_atom), value])
 }
 
 /// Build a proplist term from a slice of `(key, value)` pairs.
@@ -270,12 +268,12 @@ pub(super) fn emit_gc_monitor_messages(
     //     correctly; only the reported payload field is approximate.
     // Documented as a BEAM-compat deviation in docs/crates/dreamvm-sched.md.
     let heap_stat_pairs: &[(&str, Term)] = &[
-        ("old_heap_block_size", Term(Repr::Int(old_words as i64))),
-        ("heap_block_size", Term(Repr::Int(young_words as i64))),
-        ("mbuf_size", Term(Repr::Int(0))),
-        ("stack_size", Term(Repr::Int(0))),
-        ("old_heap_size", Term(Repr::Int(old_words as i64))),
-        ("heap_size", Term(Repr::Int(young_words as i64))),
+        ("old_heap_block_size", Term::int(old_words as i64)),
+        ("heap_block_size", Term::int(young_words as i64)),
+        ("mbuf_size", Term::int(0)),
+        ("stack_size", Term::int(0)),
+        ("old_heap_size", Term::int(old_words as i64)),
+        ("heap_size", Term::int(young_words as i64)),
     ];
 
     // large_heap check.
@@ -289,9 +287,9 @@ pub(super) fn emit_gc_monitor_messages(
             let lh_atom = atom_table.intern("large_heap").expect("atom table cap");
             let mon_atom = atom_table.intern("monitor").expect("atom table cap");
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(mon_atom)),
+                Term::atom_indexed(mon_atom),
                 pid_term.clone(),
-                Term(Repr::Atom(lh_atom)),
+                Term::atom_indexed(lh_atom),
                 props,
             ]);
             deliver_monitor_msg(table, mon_pid, msg);
@@ -315,9 +313,9 @@ pub(super) fn emit_gc_monitor_messages(
         let lg_atom = atom_table.intern("long_gc").expect("atom table cap");
         let mon_atom = atom_table.intern("monitor").expect("atom table cap");
         let msg = Term::tuple(vec![
-            Term(Repr::Atom(mon_atom)),
+            Term::atom_indexed(mon_atom),
             pid_term,
-            Term(Repr::Atom(lg_atom)),
+            Term::atom_indexed(lg_atom),
             props,
         ]);
         deliver_monitor_msg(table, mon_pid, msg);
@@ -339,11 +337,11 @@ pub(super) fn build_long_schedule_msg(
     let out_atom = atom_table.intern("out").expect("atom table cap");
 
     let tmo_pair = Term::tuple(vec![
-        Term(Repr::Atom(tmo_atom)),
-        Term(Repr::Int(elapsed_ms as i64)),
+        Term::atom_indexed(tmo_atom),
+        Term::int(elapsed_ms as i64),
     ]);
-    let in_pair = Term::tuple(vec![Term(Repr::Atom(in_atom)), in_mfa.clone()]);
-    let out_pair = Term::tuple(vec![Term(Repr::Atom(out_atom)), out_mfa.clone()]);
+    let in_pair = Term::tuple(vec![Term::atom_indexed(in_atom), in_mfa.clone()]);
+    let out_pair = Term::tuple(vec![Term::atom_indexed(out_atom), out_mfa.clone()]);
 
     // Build list: [{timeout,T},{in,InMfa},{out,OutMfa}]
     let nil = Term::nil();
@@ -354,9 +352,9 @@ pub(super) fn build_long_schedule_msg(
     let ls_atom = atom_table.intern("long_schedule").expect("atom table cap");
     let mon_atom = atom_table.intern("monitor").expect("atom table cap");
     Term::tuple(vec![
-        Term(Repr::Atom(mon_atom)),
+        Term::atom_indexed(mon_atom),
         pid_term.clone(),
-        Term(Repr::Atom(ls_atom)),
+        Term::atom_indexed(ls_atom),
         l1,
     ])
 }
@@ -424,10 +422,10 @@ pub(super) fn check_long_msgq(
     let mon_atom = atom_table.intern("monitor").expect("atom table cap");
     let bool_atom = atom_table.intern(bool_atom_name).expect("atom table cap");
     let msg = Term::tuple(vec![
-        Term(Repr::Atom(mon_atom)),
+        Term::atom_indexed(mon_atom),
         pid_term,
-        Term(Repr::Atom(lmq_atom)),
-        Term(Repr::Atom(bool_atom)),
+        Term::atom_indexed(lmq_atom),
+        Term::atom_indexed(bool_atom),
     ]);
     Some((pid.clone(), msg))
 }
@@ -466,9 +464,9 @@ pub fn build_busy_port_monitor_msg(
     let mon_atom = atom_table.intern("monitor").expect("atom table cap");
     let pid_term = Term::pid(dreamvm_term::Pid::new(sus_pid.clone()));
     Term::tuple(vec![
-        Term(Repr::Atom(mon_atom)),
+        Term::atom_indexed(mon_atom),
         pid_term,
-        Term(Repr::Atom(tag_atom)),
+        Term::atom_indexed(tag_atom),
         port,
     ])
 }
@@ -508,11 +506,11 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                out.push(pair.0.clone());
-                cur = &pair.1;
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                out.push(pair_h.clone());
+                cur = pair_t;
             }
             _ => break,
         }
@@ -572,22 +570,22 @@ pub(super) fn apply_nodeup_to_subscribers(
         for _ in 0..with_info {
             let info_list = Term::cons(
                 Term::tuple(vec![
-                    Term(Repr::Atom(node_type_atom_idx.clone())),
-                    Term(Repr::Atom(visible_atom_idx.clone())),
+                    Term::atom_indexed(node_type_atom_idx.clone()),
+                    Term::atom_indexed(visible_atom_idx.clone()),
                 ]),
-                Term(Repr::Nil),
+                Term::nil(),
             );
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodeup_atom_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodeup_atom_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
                 info_list,
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodeup_atom_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodeup_atom_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
             ]);
             table.deliver_external(&pid, msg);
         }
@@ -757,30 +755,30 @@ pub(super) fn apply_nodedown_subscriber_messages(
         for _ in 0..with_reason {
             let info_list = Term::cons(
                 Term::tuple(vec![
-                    Term(Repr::Atom(nodedown_reason_atom_idx.clone())),
-                    Term(Repr::Atom(reason_atom_idx.clone())),
+                    Term::atom_indexed(nodedown_reason_atom_idx.clone()),
+                    Term::atom_indexed(reason_atom_idx.clone()),
                 ]),
-                Term(Repr::Nil),
+                Term::nil(),
             );
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_atom_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodedown_atom_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
                 info_list,
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..info_no_reason_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_atom_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
-                Term(Repr::Nil),
+                Term::atom_indexed(nodedown_atom_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
+                Term::nil(),
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_atom_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodedown_atom_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
             ]);
             table.deliver_external(&pid, msg);
         }

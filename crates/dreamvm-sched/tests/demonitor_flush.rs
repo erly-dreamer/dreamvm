@@ -23,7 +23,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -138,8 +138,8 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
     }
 
     let value = value.expect("entry did not exit in 4000 slots");
-    match &value.0 {
-        Repr::Atom(a) => assert_eq!(
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "flushed_ok",
             "demonitor(Ref, [flush]) must scrub an already-fired monitor's \

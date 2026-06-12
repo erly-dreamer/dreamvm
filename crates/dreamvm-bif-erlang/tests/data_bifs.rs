@@ -12,7 +12,7 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -33,7 +33,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -413,10 +413,10 @@ fn map_term(pairs: Vec<(Term, Term)>) -> Term {
 /// Assert an exception is `error:{badmap, Expected}`.
 fn assert_badmap(ex: &dreamvm_error::Exception, expected: &Term) {
     assert_eq!(ex.class, Class::Error, "badmap is the error class");
-    match &ex.value.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            match &elems[0].0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "badmap", "tag must be badmap"),
+    match ex.value.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badmap", "tag must be badmap"),
                 other => panic!("expected badmap tag atom, got {other:?}"),
             }
             assert_eq!(&elems[1], expected, "badmap must carry the offending term");

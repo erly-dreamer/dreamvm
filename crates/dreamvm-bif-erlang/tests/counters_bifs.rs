@@ -19,7 +19,7 @@
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::Class;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -35,7 +35,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(elems: Vec<Term>) -> Term {
@@ -72,9 +72,9 @@ fn new_counter(table: &BifTable, size: i64, opts: Term) -> Term {
 fn get(table: &BifTable, r: &Term, ix: i64) -> i64 {
     match call(table, "get", &[r.clone(), int(ix)])
         .expect("get")
-        .into_repr()
+        .into_repr_owned()
     {
-        Repr::Int(n) => n,
+        ReprOwned::Int(n) => n,
         other => panic!("get returned non-int: {other:?}"),
     }
 }
@@ -91,13 +91,13 @@ fn ok_atom() -> Term {
 fn new_default_opts_returns_atomics_tagged_resource() {
     let t = BifTable::new();
     let r = new_counter(&t, 3, nil());
-    let Repr::Tuple(elems) = &r.0 else {
+    let ReprView::Tuple(elems) = r.view() else {
         panic!("new/2 must return a 2-tuple, got {r:?}");
     };
     assert_eq!(elems.len(), 2, "ref must be a 2-tuple");
     assert_eq!(elems[0], atom_term("atomics"), "[] defaults to atomics tag");
     assert!(
-        matches!(elems[1].0, Repr::Resource(_)),
+        matches!(elems[1].view(), ReprView::Resource(_)),
         "second element must be a resource"
     );
 }
@@ -107,8 +107,12 @@ fn new_atomics_and_write_concurrency_tags_echo_backend() {
     let t = BifTable::new();
     let a = new_counter(&t, 1, list(vec![atom_term("atomics")]));
     let w = new_counter(&t, 1, list(vec![atom_term("write_concurrency")]));
-    let Repr::Tuple(ae) = &a.0 else { panic!() };
-    let Repr::Tuple(we) = &w.0 else { panic!() };
+    let ReprView::Tuple(ae) = a.view() else {
+        panic!()
+    };
+    let ReprView::Tuple(we) = w.view() else {
+        panic!()
+    };
     assert_eq!(ae[0], atom_term("atomics"));
     assert_eq!(we[0], atom_term("write_concurrency"));
 }
@@ -265,7 +269,7 @@ fn non_integer_value_is_badarg() {
 
 /// Look up a key in a `Repr::Map` term.
 fn map_get<'a>(m: &'a Term, key: &str) -> Option<&'a Term> {
-    let Repr::Map(pairs) = &m.0 else {
+    let ReprView::Map(pairs) = m.view() else {
         return None;
     };
     let k = atom_term(key);
@@ -277,7 +281,10 @@ fn info_atomics_exposes_min_max_size_memory() {
     let t = BifTable::new();
     let r = new_counter(&t, 5, list(vec![atom_term("atomics")]));
     let info = call(&t, "info", &[r]).expect("info");
-    assert!(matches!(info.0, Repr::Map(_)), "info returns a map");
+    assert!(
+        matches!(info.view(), ReprView::Map(_)),
+        "info returns a map"
+    );
     assert_eq!(map_get(&info, "size"), Some(&int(5)), "size must match");
     assert_eq!(
         map_get(&info, "max"),
@@ -290,8 +297,8 @@ fn info_atomics_exposes_min_max_size_memory() {
         "atomics min = -2^63 (OTP-pinned)"
     );
     // memory is representation-dependent; assert only it is a non-negative int.
-    match map_get(&info, "memory") {
-        Some(Term(Repr::Int(m))) => assert!(*m >= 0, "memory must be non-negative"),
+    match map_get(&info, "memory").map(|t| t.view()) {
+        Some(ReprView::Int(m)) => assert!(m >= 0, "memory must be non-negative"),
         other => panic!("memory key missing or non-int: {other:?}"),
     }
 }
@@ -301,7 +308,7 @@ fn info_write_concurrency_has_only_size_memory() {
     let t = BifTable::new();
     let r = new_counter(&t, 5, list(vec![atom_term("write_concurrency")]));
     let info = call(&t, "info", &[r]).expect("info");
-    let Repr::Map(pairs) = &info.0 else {
+    let ReprView::Map(pairs) = info.view() else {
         panic!("info returns a map");
     };
     assert_eq!(
@@ -323,7 +330,9 @@ fn info_map_keys_are_term_sorted() {
     let t = BifTable::new();
     let r = new_counter(&t, 1, list(vec![atom_term("atomics")]));
     let info = call(&t, "info", &[r]).expect("info");
-    let Repr::Map(pairs) = &info.0 else { panic!() };
+    let ReprView::Map(pairs) = info.view() else {
+        panic!()
+    };
     for w in pairs.windows(2) {
         assert!(w[0].0 <= w[1].0, "map keys must be sorted by term order");
     }

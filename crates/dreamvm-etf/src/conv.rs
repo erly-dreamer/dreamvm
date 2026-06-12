@@ -33,7 +33,8 @@
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{
-    AtomIndex, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term,
+    AtomIndex, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, ReprView,
+    Term,
 };
 use erly_etf::{
     BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
@@ -101,15 +102,15 @@ fn etf_to_dream_with(
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
 ) -> Result<Term, EtfError> {
     match etf {
-        EtfTerm::Nil => Ok(Term(Repr::Nil)),
+        EtfTerm::Nil => Ok(Term::nil()),
 
-        EtfTerm::SmallInteger(v) => Ok(Term(Repr::Int(*v as i64))),
+        EtfTerm::SmallInteger(v) => Ok(Term::int(*v as i64)),
 
-        EtfTerm::Integer(v) => Ok(Term(Repr::Int(*v as i64))),
+        EtfTerm::Integer(v) => Ok(Term::int(*v as i64)),
 
-        EtfTerm::Float(f) => Ok(Term(Repr::Float(f.value()))),
+        EtfTerm::Float(f) => Ok(Term::float(f.value())),
 
-        EtfTerm::Atom(a) => Ok(Term(Repr::Atom(mk_atom(a)?))),
+        EtfTerm::Atom(a) => Ok(Term::atom_indexed(mk_atom(a)?)),
 
         EtfTerm::Pid(p) => {
             let dream_pid = DreamPid::new(p.clone());
@@ -299,31 +300,31 @@ pub fn dream_to_etf_unindexed(term: &Term) -> Result<EtfTerm, EtfError> {
 }
 
 fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
-    match &term.0 {
-        Repr::Nil => Ok(EtfTerm::Nil),
+    match term.view() {
+        ReprView::Nil => Ok(EtfTerm::Nil),
 
-        Repr::Int(v) => {
-            if (0..=255).contains(v) {
+        ReprView::Int(v) => {
+            if (0..=255).contains(&v) {
                 // DRIFT 1 fix: OTP emits SMALL_INTEGER_EXT (tag 97) for unsigned
                 // bytes 0..=255; INTEGER_EXT (tag 98) only for the rest of
                 // sint32. Emitting Integer here would diverge from OTP's
                 // canonical wire shape.
                 // OTP source: `external.c` SMALL_DEF -- `if ((Uint)val < 256)`.
-                Ok(EtfTerm::SmallInteger(*v as u8))
-            } else if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
-                Ok(EtfTerm::Integer(*v as i32))
+                Ok(EtfTerm::SmallInteger(v as u8))
+            } else if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+                Ok(EtfTerm::Integer(v as i32))
             } else {
                 // i64 value outside i32 range: encode as SMALL_BIG_EXT.
                 // OTP encodes out-of-range integers as bignums on the wire.
                 // OTP source: `external.c` `enc_term` INTEGER_EXT path falls
                 // through to bignum encoding for values outside sint32 range.
-                let n = NumBigInt::from(*v);
+                let n = NumBigInt::from(v);
                 Ok(bigint_to_etf(&n))
             }
         }
 
-        Repr::Float(f) => {
-            EtfFloat::try_from(*f)
+        ReprView::Float(f) => {
+            EtfFloat::try_from(f)
                 .map(EtfTerm::Float)
                 .map_err(|_| EtfError::UnsupportedTermShape {
                     reason: "non-finite float cannot be encoded in ETF",
@@ -332,47 +333,47 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
 
         // The canonical atom carries the name directly (ADR 0004), so no
         // atom-table lookup is needed; `idx.atom()` is the authority.
-        Repr::Atom(idx) => Ok(EtfTerm::Atom(idx.atom().clone())),
+        ReprView::Atom(idx) => Ok(EtfTerm::Atom(idx.atom().clone())),
 
-        Repr::Pid(p) => {
+        ReprView::Pid(p) => {
             let erl_pid = p.inner().clone();
             Ok(EtfTerm::Pid(erl_pid))
         }
 
-        Repr::Ref(r) => {
+        ReprView::Ref(r) => {
             let erl_ref: ErlRef = r.inner().clone();
             Ok(EtfTerm::Reference(erl_ref))
         }
 
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             let converted: Result<Vec<EtfTerm>, EtfError> =
                 elems.iter().map(dream_to_etf_inner).collect();
             Ok(EtfTerm::Tuple(converted?))
         }
 
-        Repr::Cons(cell) => {
+        ReprView::Cons(cell_h, cell_t) => {
             // Flatten the cons chain.
-            let (head_terms, tail_term) = flatten_cons(&cell.0, &cell.1)?;
+            let (head_terms, tail_term) = flatten_cons(cell_h, cell_t)?;
             Ok(EtfTerm::List {
                 elements: head_terms,
                 tail: Box::new(tail_term),
             })
         }
 
-        Repr::Binary(bytes) => Ok(EtfTerm::Binary((**bytes).clone())),
+        ReprView::Binary(bytes) => Ok(EtfTerm::Binary(bytes.to_vec())),
 
         // A sub-byte bitstring encodes to BIT_BINARY_EXT (tag 77;
         // `EtfTerm::BitBinary`). `to_canonical_bytes` normalises the view to an
         // offset-0 buffer (`ceil(bit_len/8)` bytes, significant bits packed
         // MSB-first, trailing low bits zeroed) plus `tail_bits = bit_len % 8`.
         // That is exactly OTP's wire layout: e.g. `<<5:3>>` -> `([160], 3)`.
-        // The canonical-repr invariant guarantees a `Repr::BitBinary` is never
+        // The canonical-repr invariant guarantees a `ReprView::BitBinary` is never
         // byte-aligned, so `tail_bits` is always in `1..=7` here and satisfies
         // erly-etf's `BitBinary::new` rule (`bits_in_last_byte` in `1..=8` for a
         // non-empty buffer). `BitBinary::new` is total over that range; the
         // `expect` documents the invariant rather than guarding a runtime case.
         // OTP source: `erts/emulator/beam/external.c` `enc_term` BIT_BINARY_EXT.
-        Repr::BitBinary(bb) => {
+        ReprView::BitBinary(bb) => {
             let (bytes, tail_bits) = bb.to_canonical_bytes();
             let bit_bin = EtfBitBinary::new(bytes, tail_bits)
                 .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer");
@@ -384,14 +385,14 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         // particular order, so the pair order DREAM emits is a documented
         // BEAM-safe choice.
         // OTP source: `erts/emulator/beam/external.c` `enc_term` MAP_EXT arm.
-        Repr::Map(sm) => {
+        ReprView::Map(sm) => {
             let converted: Result<Vec<(EtfTerm, EtfTerm)>, EtfError> = sm
                 .iter()
                 .map(|(k, v)| Ok((dream_to_etf_inner(k)?, dream_to_etf_inner(v)?)))
                 .collect();
             Ok(EtfTerm::Map(converted?))
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Encode large map in sorted-key order for deterministic ETF output.
             let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -406,12 +407,12 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         // else LARGE_BIG_EXT (tag 111). erly-etf's encode selects tag based
         // on the digit count (n <= 255 -> SMALL_BIG_EXT, else LARGE_BIG_EXT).
         // OTP source: `external.c` `enc_term` bignum path (enc_big / tag 110/111).
-        Repr::BigInt(n) => Ok(bigint_to_etf(n)),
+        ReprView::BigInt(n) => Ok(bigint_to_etf(n)),
 
         // Encode as V4_PORT_EXT (tag 120). erly-etf's encoder emits
         // TAG_V4_PORT_EXT with node atom + u64 id + u32 creation.
         // OTP source: `erts/emulator/beam/external.c` `enc_term` port path.
-        Repr::Port(p) => {
+        ReprView::Port(p) => {
             let erl_port: ErlPort = p.inner().clone();
             Ok(EtfTerm::Port(erl_port))
         }
@@ -420,17 +421,17 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         // and local closures as NEW_FUN_EXT (tag 112).
         // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT /
         // EXPORT_EXT paths.
-        Repr::Fun(closure) => fun_to_etf(closure),
+        ReprView::Fun(closure) => fun_to_etf(closure),
 
         // Resources are not ETF-serialisable. OTP raises an error if Erlang
         // code attempts to pass a resource through the external term format.
         // OTP source: erts_encode_ext in erts/emulator/beam/external.c returns
         // EXP_FAIL for the resource type.
-        Repr::Resource(_) => Err(EtfError::UnsupportedTermShape {
+        ReprView::Resource(_) => Err(EtfError::UnsupportedTermShape {
             reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
         }),
 
-        Repr::NonValue => Err(EtfError::UnsupportedTermShape {
+        ReprView::NonValue => Err(EtfError::UnsupportedTermShape {
             reason: "NonValue sentinel must never be serialised",
         }),
 
@@ -439,7 +440,7 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         // over the distribution protocol. OTP's match context (ErlSubBits
         // flagged ERL_SUB_BITS_FLAGS_MATCH_CONTEXT) is likewise not a term that
         // can be ETF-encoded.
-        Repr::MatchContext(_) => Err(EtfError::UnsupportedTermShape {
+        ReprView::MatchContext(_) => Err(EtfError::UnsupportedTermShape {
             reason: "binary match context must never be serialised",
         }),
     }
@@ -551,12 +552,12 @@ fn flatten_cons(head: &Term, tail: &Term) -> Result<(Vec<EtfTerm>, EtfTerm), Etf
     let mut current_tail = tail;
 
     loop {
-        match &current_tail.0 {
-            Repr::Cons(cell) => {
-                heads.push(dream_to_etf_inner(&cell.0)?);
-                current_tail = &cell.1;
+        match current_tail.view() {
+            ReprView::Cons(cell_h, cell_t) => {
+                heads.push(dream_to_etf_inner(cell_h)?);
+                current_tail = cell_t;
             }
-            Repr::Nil => {
+            ReprView::Nil => {
                 return Ok((heads, EtfTerm::Nil));
             }
             _ => {
@@ -576,7 +577,7 @@ fn flatten_cons(head: &Term, tail: &Term) -> Result<(Vec<EtfTerm>, EtfTerm), Etf
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
@@ -587,7 +588,7 @@ mod tests {
         let at = atom_table();
         let etf = EtfTerm::Nil;
         let dream = etf_to_dream(&etf, &at).unwrap();
-        assert!(matches!(dream.0, Repr::Nil));
+        assert!(matches!(dream.view(), ReprView::Nil));
         let back = dream_to_etf(&dream, &at).unwrap();
         assert!(matches!(back, EtfTerm::Nil));
     }
@@ -599,7 +600,7 @@ mod tests {
         let at = atom_table();
         let etf = EtfTerm::Integer(4242);
         let dream = etf_to_dream(&etf, &at).unwrap();
-        assert!(matches!(dream.0, Repr::Int(4242)));
+        assert!(matches!(dream.view(), ReprView::Int(4242)));
         let back = dream_to_etf(&dream, &at).unwrap();
         assert!(matches!(back, EtfTerm::Integer(4242)));
     }
@@ -609,7 +610,7 @@ mod tests {
         let at = atom_table();
         let etf = EtfTerm::SmallInteger(7);
         let dream = etf_to_dream(&etf, &at).unwrap();
-        assert!(matches!(dream.0, Repr::Int(7)));
+        assert!(matches!(dream.view(), ReprView::Int(7)));
     }
 
     #[test]
@@ -637,7 +638,7 @@ mod tests {
         let erl_atom = erly_symbols::Atom::from_utf8(b"hello").unwrap();
         let etf = EtfTerm::Atom(erl_atom);
         let dream = etf_to_dream(&etf, &at).unwrap();
-        let Repr::Atom(ref idx) = dream.0 else {
+        let ReprView::Atom(idx) = dream.view() else {
             panic!("expected Atom repr");
         };
         let name = at.by_index(idx.clone()).unwrap();
@@ -655,7 +656,7 @@ mod tests {
         // rejected maps. Phoenix needs it for term_to_binary of stored state.
         let at = atom_table();
         let k = at.intern("key").unwrap();
-        let dream_in = make_map(vec![(Term(Repr::Atom(k)), Term::from(42i64))]);
+        let dream_in = make_map(vec![(Term::atom_indexed(k), Term::from(42i64))]);
         let etf = dream_to_etf(&dream_in, &at).unwrap();
         assert!(matches!(etf, EtfTerm::Map(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
@@ -783,7 +784,7 @@ mod tests {
 
         // ETF -> DREAM
         let dream = etf_to_dream(&etf_in, &at).unwrap();
-        let Repr::Port(ref dp) = dream.0 else {
+        let ReprView::Port(dp) = dream.view() else {
             panic!("expected Repr::Port, got {:?}", dream);
         };
         assert_eq!(dp.inner(), &erl_port);
@@ -825,7 +826,7 @@ mod tests {
         let etf = dream_to_etf(&dream_in, &at).unwrap();
         assert!(matches!(etf, EtfTerm::Export(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
-        let Repr::Fun(ref c) = dream_out.0 else {
+        let ReprView::Fun(c) = dream_out.view() else {
             panic!("expected Repr::Fun, got {dream_out:?}");
         };
         assert_eq!(c.module.atom().as_str(), "erlang");
@@ -865,7 +866,7 @@ mod tests {
         let etf = dream_to_etf(&dream_in, &at).unwrap();
         assert!(matches!(etf, EtfTerm::NewFun(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
-        let Repr::Fun(ref c) = dream_out.0 else {
+        let ReprView::Fun(c) = dream_out.view() else {
             panic!("expected Repr::Fun, got {dream_out:?}");
         };
         assert_eq!(c.module.atom().as_str(), "mymod");

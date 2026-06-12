@@ -23,7 +23,7 @@
 //!                 unicode_binary() | [])`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// Walk `data` as chardata, append each decoded codepoint to `out`. The
 /// chardata grammar:
@@ -44,18 +44,18 @@ use dreamvm_term::{Repr, Term};
 /// does not branch on it -- `characters_to_list(Data)` and
 /// `characters_to_list(Data, utf8)` both pin to UTF-8 decoding here.
 fn flatten_chardata_utf8(data: &Term, out: &mut Vec<i64>) -> Result<(), Exception> {
-    match &data.0 {
-        Repr::Nil => Ok(()),
-        Repr::Cons(cell) => {
-            flatten_chardata_utf8(&cell.0, out)?;
-            flatten_chardata_utf8(&cell.1, out)
+    match data.view() {
+        ReprView::Nil => Ok(()),
+        ReprView::Cons(cell_h, cell_t) => {
+            flatten_chardata_utf8(cell_h, out)?;
+            flatten_chardata_utf8(cell_t, out)
         }
-        Repr::Int(cp) => {
-            validate_codepoint(*cp)?;
-            out.push(*cp);
+        ReprView::Int(cp) => {
+            validate_codepoint(cp)?;
+            out.push(cp);
             Ok(())
         }
-        Repr::Binary(bytes) => {
+        ReprView::Binary(bytes) => {
             decode_utf8_to_codepoints(bytes, out)?;
             Ok(())
         }
@@ -122,8 +122,8 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
     // binary. OTP rejects a bare integer / atom / tuple at the entry point
     // even though those types are allowed inside a charlist's structure
     // (an Int at top level is just a codepoint, not chardata).
-    match &data.0 {
-        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let mut out = Vec::new();
@@ -150,13 +150,13 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
 /// implementation when the probe names a real consumer.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
 pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exception> {
-    match &data.0 {
-        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let mut out = Vec::new();
-    match &encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut out)?,
             "latin1" => flatten_chardata_latin1(&data, &mut out)?,
             _ => return Err(Exception::badarg_no_interner()),
@@ -176,8 +176,8 @@ pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exce
 /// UTF-8 as a binary.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 1, cost = 1)]
 pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
-    match &data.0 {
-        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let mut out = Vec::new();
@@ -188,13 +188,13 @@ pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
 /// `unicode:characters_to_binary/2` -- encoding-aware flatten to binary.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
 pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term, Exception> {
-    match &data.0 {
-        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let mut out = Vec::new();
-    match &in_encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match in_encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut out)?,
             "latin1" => flatten_chardata_latin1(&data, &mut out)?,
             _ => return Err(Exception::badarg_no_interner()),
@@ -229,8 +229,8 @@ pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term,
 /// `erts/emulator/beam/bif.tab` line 510.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
 pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
-    let is_7bit = match &data.0 {
-        Repr::Binary(bytes) => bytes.iter().all(|&b| b < 128),
+    let is_7bit = match data.view() {
+        ReprView::Binary(bytes) => bytes.iter().all(|&b| b < 128),
         // Non-binary: match OTP NIF behaviour (returns false, not badarg).
         _ => false,
     };
@@ -256,21 +256,21 @@ pub fn bif_characters_to_binary_3(
     in_encoding: Term,
     out_encoding: Term,
 ) -> Result<Term, Exception> {
-    match &data.0 {
-        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let mut codepoints = Vec::new();
-    match &in_encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match in_encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut codepoints)?,
             "latin1" => flatten_chardata_latin1(&data, &mut codepoints)?,
             _ => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
     }
-    match &out_encoding.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match out_encoding.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "unicode" | "utf8" => Ok(codepoints_to_binary(&codepoints)),
             "latin1" => {
                 let mut bytes = Vec::with_capacity(codepoints.len());
@@ -305,18 +305,18 @@ fn codepoints_to_binary(codepoints: &[i64]) -> Term {
 /// byte-for-byte instead of as UTF-8 sequences (each byte's value IS the
 /// codepoint, since Latin-1 occupies U+0000..U+00FF).
 fn flatten_chardata_latin1(data: &Term, out: &mut Vec<i64>) -> Result<(), Exception> {
-    match &data.0 {
-        Repr::Nil => Ok(()),
-        Repr::Cons(cell) => {
-            flatten_chardata_latin1(&cell.0, out)?;
-            flatten_chardata_latin1(&cell.1, out)
+    match data.view() {
+        ReprView::Nil => Ok(()),
+        ReprView::Cons(cell_h, cell_t) => {
+            flatten_chardata_latin1(cell_h, out)?;
+            flatten_chardata_latin1(cell_t, out)
         }
-        Repr::Int(cp) => {
-            validate_codepoint(*cp)?;
-            out.push(*cp);
+        ReprView::Int(cp) => {
+            validate_codepoint(cp)?;
+            out.push(cp);
             Ok(())
         }
-        Repr::Binary(bytes) => {
+        ReprView::Binary(bytes) => {
             for &b in bytes.iter() {
                 out.push(b as i64);
             }
@@ -413,7 +413,7 @@ mod tests {
         let bin = Term::binary(vec![1u8, 2, 127]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true, got {:?}",
             r
         );
@@ -427,7 +427,7 @@ mod tests {
         let bin = Term::binary(vec![1u8, 2, 128]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false, got {:?}",
             r
         );
@@ -441,7 +441,7 @@ mod tests {
         let bin = Term::binary(Vec::new());
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true for empty binary, got {:?}",
             r
         );
@@ -457,7 +457,7 @@ mod tests {
         let not_bin = Term::atom(erly_symbols::Atom::from_utf8(b"hello").unwrap());
         let r = bif_bin_is_7bit_1_inner(not_bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false for non-binary, got {:?}",
             r
         );
@@ -469,7 +469,7 @@ mod tests {
         let bin = Term::binary(vec![128u8]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false for byte 128, got {:?}",
             r
         );
@@ -481,7 +481,7 @@ mod tests {
         let bin = Term::binary(vec![127u8]);
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
-            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true for byte 127, got {:?}",
             r
         );

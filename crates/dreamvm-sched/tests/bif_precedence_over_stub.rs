@@ -62,7 +62,7 @@ use dreamvm_error::{BifReturn, Exception};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// The mise-pinned OTP 29.0.1 `erlc` -- skip if absent.
 fn erlc_path() -> Option<PathBuf> {
@@ -142,7 +142,7 @@ fn stub_module_atom() -> Term {
 
 /// `[N]` as a spawn argument -- the runtime args list for `erlang:apply/3`.
 fn int_list(n: i64) -> Term {
-    Term::cons(Term::from(n), Term(Repr::Nil))
+    Term::cons(Term::from(n), Term::nil())
 }
 
 /// Build a scheduler with the BIF stub registered, register the caller
@@ -216,8 +216,8 @@ const D1C_STUB_SRC: &str = "-module(d1c_stub).\n\
 
 fn expect_native_wins(outcome: Outcome, site: &str) {
     match outcome {
-        Outcome::Exited(v) => match &v.0 {
-            Repr::Atom(a) => {
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Atom(a) => {
                 assert_eq!(
                     a.atom().as_str(),
                     "native_wins",

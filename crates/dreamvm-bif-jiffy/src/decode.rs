@@ -26,7 +26,7 @@
 use std::str::FromStr;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, Term};
 use num_bigint::BigInt as NumBigInt;
 
 use crate::jiffy_error;
@@ -51,8 +51,8 @@ pub const DECODE_COST: u32 = 10;
 /// - Input bytes that are not valid UTF-8: `error:{0, invalid_json}`.
 /// - Malformed JSON: `error:{Position, invalid_json}`.
 pub fn decode_term(term: Term) -> Result<Term, Exception> {
-    let bytes = match term.into_repr() {
-        Repr::Binary(b) => b,
+    let bytes = match term.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
         // jiffy's decode requires iodata; a non-binary argument fails the
         // NIF input check rather than producing a parse error.
         _ => return Err(jiffy_error::invalid_argument()),
@@ -154,7 +154,7 @@ fn json_array_to_term(items: Vec<serde_json::Value>) -> Result<Term, Exception> 
     Ok(terms
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail)))
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail)))
 }
 
 /// Convert a JSON object to a `Repr::Map`.

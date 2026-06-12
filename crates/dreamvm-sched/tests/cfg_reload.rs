@@ -45,7 +45,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -230,7 +230,7 @@ fn cfg_reload_driver_returns_pass() {
     let result = run_cfg_reload_driver(&otp_root);
 
     assert!(
-        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "pass"),
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "pass"),
         "cfg_reload_driver:run/0 must return `pass`, got: {result:?}"
     );
 }
@@ -369,7 +369,7 @@ fn cfg_reload_callback_invoked_with_correct_diff() {
     let result = run_cfg_reload_driver_v2(&otp_root);
 
     assert!(
-        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "pass"),
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "pass"),
         "cfg_reload_driver_v2:run/0 must return `pass`, got: {result:?}"
     );
 }

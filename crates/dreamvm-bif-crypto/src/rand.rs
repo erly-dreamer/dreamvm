@@ -23,7 +23,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -70,8 +70,8 @@ fn system_random() -> &'static SystemRandom {
 /// Raises `error:badarg` if N is not a non-negative integer or is negative.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_bytes", arity = 1, cost = 10)]
 pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
-    let len = match n.0 {
-        Repr::Int(i) if i >= 0 => i as usize,
+    let len = match n.view() {
+        ReprView::Int(i) if i >= 0 => i as usize,
         _ => {
             let atom = atom_badarg().clone();
             return Err(Exception::error(Term::atom(atom)));

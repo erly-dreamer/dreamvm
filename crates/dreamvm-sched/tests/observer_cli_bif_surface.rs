@@ -54,7 +54,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -156,8 +156,8 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
 
 /// Assert the return value is the atom `ok`.
 fn assert_ok(v: Term, label: &str) {
-    match &v.0 {
-        Repr::Atom(a) if a.atom().as_str() == "ok" => {}
+    match v.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
         other => panic!("{label}: expected atom `ok`, got {other:?}"),
     }
 }

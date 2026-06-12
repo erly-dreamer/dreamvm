@@ -9,7 +9,7 @@
 //! - `erts/emulator/nifs/common/prim_buffer_nif.c`
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -29,7 +29,7 @@ fn binary(bytes: &[u8]) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn list(elems: Vec<Term>) -> Term {
@@ -65,9 +65,9 @@ fn new_buf(t: &BifTable) -> Term {
 fn buf_size(t: &BifTable, buf: &Term) -> usize {
     match call(t, "size", std::slice::from_ref(buf))
         .expect("size")
-        .into_repr()
+        .into_repr_owned()
     {
-        Repr::Int(n) => n as usize,
+        ReprOwned::Int(n) => n as usize,
         other => panic!("size returned non-int: {other:?}"),
     }
 }
@@ -81,7 +81,7 @@ fn new_returns_a_resource_term() {
     let t = BifTable::new();
     let buf = new_buf(&t);
     assert!(
-        matches!(buf.0, Repr::Resource(_)),
+        matches!(buf.view(), ReprView::Resource(_)),
         "new/0 must return a Repr::Resource term"
     );
 }
@@ -406,7 +406,7 @@ fn peek_head_returns_binary_without_consuming() {
     let head = call(&t, "peek_head", std::slice::from_ref(&buf)).expect("peek_head");
     // Returns a binary (the whole flat buffer as a single segment).
     assert!(
-        matches!(head.0, Repr::Binary(_)),
+        matches!(head.view(), ReprView::Binary(_)),
         "peek_head must return a binary"
     );
     // Non-destructive: size unchanged.
@@ -450,8 +450,8 @@ fn peek_head_followed_by_skip_matches_read_iovec_pattern() {
     call(&t, "write", &[buf.clone(), binary(b"hello\nworld")]).expect("write");
     let head = call(&t, "peek_head", std::slice::from_ref(&buf)).expect("peek_head");
     // Simulate read_iovec taking exactly HeadSize bytes via skip.
-    let head_size = match &head.0 {
-        Repr::Binary(v) => v.len() as i64,
+    let head_size = match head.view() {
+        ReprView::Binary(v) => v.len() as i64,
         other => panic!("expected binary, got {other:?}"),
     };
     call(&t, "skip", &[buf.clone(), int(head_size)]).expect("skip");

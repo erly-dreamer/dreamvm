@@ -35,7 +35,7 @@ use dreamvm_config::BootMode;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -205,8 +205,8 @@ fn embedded_missing_module_raises_undef() {
     );
 
     match outcome {
-        Outcome::Exited(v) => match &v.0 {
-            dreamvm_term::Repr::Atom(a) => assert_eq!(
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "caught",
                 "embedded mode: undef must be catchable; caller must return `caught`"
@@ -268,9 +268,9 @@ fn interactive_missing_module_lazy_loads() {
     );
 
     match outcome {
-        Outcome::Exited(v) => match &v.0 {
-            dreamvm_term::Repr::Int(n) => assert_eq!(
-                *n, 42,
+        Outcome::Exited(v) => match v.view() {
+            ReprView::Int(n) => assert_eq!(
+                n, 42,
                 "interactive mode: callee must have loaded and returned 42"
             ),
             other => panic!("expected integer 42, got {other:?}"),

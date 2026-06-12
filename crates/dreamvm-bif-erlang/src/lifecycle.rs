@@ -93,7 +93,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
 
@@ -365,9 +365,9 @@ pub enum HaltAction {
 /// `pub` so the layer-7 `erlang:halt` intercept can validate the status
 /// before routing the flush=true path through the scheduler's halt-drain.
 pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
-    match &status.0 {
-        Repr::Int(code) => {
-            let c = *code;
+    match status.view() {
+        ReprView::Int(code) => {
+            let c = code;
             if c < 0 {
                 return Err(Exception::badarg_no_interner());
             }
@@ -375,7 +375,7 @@ pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
             let exit_code = (c & i32::MAX as i64) as i32;
             Ok(HaltAction::ExitCode(exit_code))
         }
-        Repr::BigInt(big) => {
+        ReprView::BigInt(big) => {
             // Positive bignum: take the value modulo 2^64 then mask to i32::MAX,
             // matching OTP's `term_to_Uint_mask` (picks first digit) followed by
             // `(int)(code & INT_MAX)`. Negative bignums raise badarg.
@@ -394,8 +394,8 @@ pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
             let exit_code = (low_word & i32::MAX as u64) as i32;
             Ok(HaltAction::ExitCode(exit_code))
         }
-        Repr::Atom(a) if a.atom().as_str() == "abort" => Ok(HaltAction::Abort),
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Atom(a) if a.atom().as_str() == "abort" => Ok(HaltAction::Abort),
+        ReprView::Cons(_, _) | ReprView::Nil => {
             // Charlist slogan. OTP uses erts_unicode_list_to_buf which accepts
             // any valid Unicode scalar value (0..=0x10FFFF excluding surrogates).
             // Non-integer elements or invalid codepoints -> badarg.
@@ -430,34 +430,38 @@ pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
     let mut flush = true;
     let mut cur = options;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let opt = &cell.0;
-                match &opt.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        match &elems[0].0 {
-                            Repr::Atom(a) if a.atom().as_str() == "flush" => {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let opt = &cell_h;
+                match opt.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        match elems[0].view() {
+                            ReprView::Atom(a) if a.atom().as_str() == "flush" => {
                                 // Value must be exactly `true` or `false`.
-                                match &elems[1].0 {
-                                    Repr::Atom(b) if b.atom().as_str() == "true" => flush = true,
-                                    Repr::Atom(b) if b.atom().as_str() == "false" => flush = false,
+                                match elems[1].view() {
+                                    ReprView::Atom(b) if b.atom().as_str() == "true" => {
+                                        flush = true
+                                    }
+                                    ReprView::Atom(b) if b.atom().as_str() == "false" => {
+                                        flush = false
+                                    }
                                     _ => return Err(Exception::badarg_no_interner()),
                                 }
                             }
-                            Repr::Atom(a) if a.atom().as_str() == "flush_timeout" => {
+                            ReprView::Atom(a) if a.atom().as_str() == "flush_timeout" => {
                                 // Value must be 0..=2_147_483_647 or `infinity`.
                                 // OTP: term_to_Uint32 (0..=4294967295). Erlang spec
                                 // says 0..2147483647; DREAM follows the spec.
-                                match &elems[1].0 {
-                                    Repr::Int(n) if *n >= 0 && *n <= 2_147_483_647 => {}
-                                    Repr::Atom(a) if a.atom().as_str() == "infinity" => {}
+                                match elems[1].view() {
+                                    ReprView::Int(n) if (0..=2_147_483_647).contains(&n) => {}
+                                    ReprView::Atom(a) if a.atom().as_str() == "infinity" => {}
                                     _ => return Err(Exception::badarg_no_interner()),
                                 }
                             }
                             _ => return Err(Exception::badarg_no_interner()),
                         }
-                        cur = &cell.1;
+                        cur = cell_t;
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
@@ -893,8 +897,8 @@ fn local_node_name_str() -> String {
 /// `lib/kernel/src/net_kernel.erl` `handle_call({disconnect, Node}, ...)`.
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
-    match &node.0 {
-        Repr::Atom(a) => {
+    match node.view() {
+        ReprView::Atom(a) => {
             let name = a.atom().as_str();
             // Distribution not started: ignored for all nodes including self.
             // OTP: net_kernel:request/1 returns `ignored` when net_kernel is
@@ -955,12 +959,12 @@ pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
 /// Raises `badarg` for an unrecognised flag or a non-boolean value.
 #[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
 pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
-    let flag_name = match &flag.0 {
-        Repr::Atom(a) => a.atom().as_str(),
+    let flag_name = match flag.view() {
+        ReprView::Atom(a) => a.atom().as_str(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let bool_val = match &value.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let bool_val = match value.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => true,
             "false" => false,
             _ => return Err(Exception::badarg_no_interner()),
@@ -1026,8 +1030,8 @@ pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
 /// Raises `badarg` for an unrecognised flag.
 #[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
 pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
-    let flag_name = match &flag.0 {
-        Repr::Atom(a) => a.atom().as_str(),
+    let flag_name = match flag.view() {
+        ReprView::Atom(a) => a.atom().as_str(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     match flag_name {
@@ -1058,8 +1062,8 @@ pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1`.
 #[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
 pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
-    match &cookie.0 {
-        Repr::Atom(a) => {
+    match cookie.view() {
+        ReprView::Atom(a) => {
             let s = a.atom().as_str().to_owned();
             if s.is_empty() {
                 tracing::warn!(
@@ -1093,8 +1097,8 @@ pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/2`.
 #[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
 pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
-    let node_str = match &node.0 {
-        Repr::Atom(a) => {
+    let node_str = match node.view() {
+        ReprView::Atom(a) => {
             if a.atom().as_str() == "nonode@nohost" {
                 return Err(Exception::badarg_no_interner());
             }
@@ -1102,8 +1106,8 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let cookie_str = match &cookie.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let cookie_str = match cookie.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let vm = current_or_fallback();
@@ -1148,8 +1152,8 @@ pub fn bif_get_cookie_0() -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1`.
 #[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
 pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
-    let node_str = match &node.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    let node_str = match node.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let vm = current_or_fallback();
@@ -1193,17 +1197,17 @@ fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
     let mut buf = String::new();
     let mut cur = term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Int(cp) if *cp >= 0 => match char::from_u32(*cp as u32) {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Int(cp) if cp >= 0 => match char::from_u32(cp as u32) {
                         Some(ch) => buf.push(ch),
                         None => return Err(Exception::badarg_no_interner()),
                     },
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             // Improper list tail.
             _ => return Err(Exception::badarg_no_interner()),
@@ -1243,8 +1247,8 @@ mod tests {
         assert!(got.is_ok());
         // The returned term is an atom matching the cookie.
         let got_term = got.unwrap();
-        match &got_term.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "test_secret_abc"),
+        match got_term.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "test_secret_abc"),
             other => panic!("expected atom, got {other:?}"),
         }
     }
@@ -1257,8 +1261,8 @@ mod tests {
         assert!(result.is_ok());
         let got = bif_get_cookie_1_inner(node);
         assert!(got.is_ok());
-        match &got.unwrap().0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "peer_secret_xyz"),
+        match got.unwrap().view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "peer_secret_xyz"),
             other => panic!("expected atom, got {other:?}"),
         }
     }
@@ -1271,8 +1275,8 @@ mod tests {
         seed_default_cookie(&vm, "");
         let got = bif_get_cookie_0_inner();
         assert!(got.is_ok());
-        match &got.unwrap().0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
+        match got.unwrap().view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
             other => panic!("expected nocookie atom, got {other:?}"),
         }
     }
@@ -1300,8 +1304,8 @@ mod tests {
             let node = atom_term("some_node@host");
             let result = bif_disconnect_node_inner(node);
             assert!(result.is_ok());
-            match &result.unwrap().0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
+            match result.unwrap().view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
                 other => panic!("expected ignored atom, got {other:?}"),
             }
         });
@@ -1321,8 +1325,8 @@ mod tests {
             let node = atom_term("peer@host");
             let result = bif_disconnect_node_inner(node);
             assert!(result.is_ok());
-            match &result.unwrap().0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+            match result.unwrap().view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
                 other => panic!("expected true atom, got {other:?}"),
             }
             // Verify the request was queued.
@@ -1349,8 +1353,8 @@ mod tests {
 
             let node = atom_term("ghost@host");
             let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match &result.0 {
-                Repr::Atom(a) => assert_eq!(
+            match result.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "false",
                     "not-connected node must return false"
@@ -1379,8 +1383,8 @@ mod tests {
             // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
             let self_node = atom_term("nonode@nohost");
             let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
-            match &result.0 {
-                Repr::Atom(a) => assert_eq!(
+            match result.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "ignored",
                     "self-disconnect when not alive must return ignored"
@@ -1402,8 +1406,8 @@ mod tests {
             // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
             let self_node = atom_term("nonode@nohost");
             let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
-            match &result.0 {
-                Repr::Atom(a) => assert_eq!(
+            match result.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "false",
                     "self-disconnect when alive must return false per OTP net_kernel"
@@ -1424,8 +1428,8 @@ mod tests {
 
             let node = atom_term("other@host");
             let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match &result.0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
+            match result.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
                 other => panic!("expected false atom, got {other:?}"),
             }
 
@@ -1446,8 +1450,8 @@ mod tests {
 
             let node = atom_term("hidden@host");
             let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match &result.0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+            match result.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
                 other => panic!("expected true atom, got {other:?}"),
             }
             let drained = drain_disconnect_requests();
@@ -1556,7 +1560,7 @@ mod tests {
     fn parse_halt_status_rejects_surrogate_codepoint() {
         // Surrogates (0xD800..=0xDFFF) are not valid Unicode scalar values.
         // OTP's erts_unicode_list_to_buf rejects them; DREAM must too.
-        let surrogate = Term::cons(Term::from(0xD800_i64), Term(Repr::Nil));
+        let surrogate = Term::cons(Term::from(0xD800_i64), Term::nil());
         let result = parse_halt_status(&surrogate);
         assert!(result.is_err(), "surrogate codepoint must be badarg");
     }
@@ -1564,7 +1568,7 @@ mod tests {
     #[test]
     fn parse_halt_status_rejects_non_integer_in_charlist() {
         // A non-integer element in the charlist -> badarg.
-        let list = Term::cons(atom_term("not_an_int"), Term(Repr::Nil));
+        let list = Term::cons(atom_term("not_an_int"), Term::nil());
         let result = parse_halt_status(&list);
         assert!(
             result.is_err(),
@@ -1600,14 +1604,14 @@ mod tests {
     #[test]
     fn parse_halt_options_flush_true_returns_true() {
         let opt = Term::tuple(vec![atom_term("flush"), atom_term("true")]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         assert!(parse_halt_options(&opts).unwrap());
     }
 
     #[test]
     fn parse_halt_options_flush_false_returns_false() {
         let opt = Term::tuple(vec![atom_term("flush"), atom_term("false")]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         assert!(
             !parse_halt_options(&opts).unwrap(),
             "{{flush, false}} must report flush=false so halt exits immediately"
@@ -1617,7 +1621,7 @@ mod tests {
     #[test]
     fn parse_halt_options_flush_timeout_integer_keeps_flush_default() {
         let opt = Term::tuple(vec![atom_term("flush_timeout"), Term::from(5000i64)]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         // flush_timeout alone does not change the flush flag.
         assert!(parse_halt_options(&opts).unwrap());
     }
@@ -1625,7 +1629,7 @@ mod tests {
     #[test]
     fn parse_halt_options_flush_timeout_infinity_is_ok() {
         let opt = Term::tuple(vec![atom_term("flush_timeout"), atom_term("infinity")]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         assert!(parse_halt_options(&opts).is_ok());
     }
 
@@ -1633,14 +1637,14 @@ mod tests {
     fn parse_halt_options_rejects_flush_with_non_bool_value() {
         // {flush, 42} -- value must be true or false.
         let opt = Term::tuple(vec![atom_term("flush"), Term::from(42i64)]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         assert!(parse_halt_options(&opts).is_err());
     }
 
     #[test]
     fn parse_halt_options_rejects_unknown_key() {
         let opt = Term::tuple(vec![atom_term("unknown_opt"), atom_term("true")]);
-        let opts = Term::cons(opt, Term(Repr::Nil));
+        let opts = Term::cons(opt, Term::nil());
         assert!(
             parse_halt_options(&opts).is_err(),
             "unknown option key must be badarg"
@@ -1649,7 +1653,7 @@ mod tests {
 
     #[test]
     fn parse_halt_options_rejects_non_tuple_element() {
-        let opts = Term::cons(atom_term("not_a_tuple"), Term(Repr::Nil));
+        let opts = Term::cons(atom_term("not_a_tuple"), Term::nil());
         assert!(parse_halt_options(&opts).is_err());
     }
 
@@ -1669,15 +1673,15 @@ mod tests {
 
             // Set hidden = true; previous value should be false.
             let prev = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("true")).unwrap();
-            match &prev.0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
+            match prev.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
                 other => panic!("expected false atom, got {other:?}"),
             }
 
             // Read back via get_node_flag.
             let got = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
-            match &got.0 {
-                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+            match got.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
                 other => panic!("expected true atom, got {other:?}"),
             }
 
@@ -1709,8 +1713,8 @@ mod tests {
 
             // hidden should now be true.
             let hidden = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
-            match &hidden.0 {
-                Repr::Atom(a) => assert_eq!(
+            match hidden.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "true",
                     "listen=false should imply hidden=true"

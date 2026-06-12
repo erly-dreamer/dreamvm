@@ -419,7 +419,7 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{Pid, Repr};
+    use dreamvm_term::{Pid, ReprView};
     use erly_symbols::Pid as ErlPid;
 
     /// A pid destination `Term` for tests.
@@ -428,7 +428,7 @@ mod tests {
     }
 
     fn int_msg(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     /// Convenience: start a wrapped (start_timer-style) timer.
@@ -455,8 +455,8 @@ mod tests {
         let fired = w.expire(1_500);
         assert_eq!(fired.len(), 1);
         let (dest, msg, fired_ref, kind) = &fired[0];
-        assert!(matches!(&dest.0, Repr::Pid(_)));
-        assert!(matches!(&msg.0, Repr::Int(42)));
+        assert!(matches!(dest.view(), ReprView::Pid(_)));
+        assert!(matches!(msg.view(), ReprView::Int(42)));
         assert_eq!(*fired_ref, r);
         assert_eq!(*kind, DeliveryKind::Wrapped);
         assert!(w.is_empty(), "fired timer must leave the wheel");
@@ -475,8 +475,8 @@ mod tests {
         assert_eq!(fired.len(), 2);
         let payloads: Vec<i64> = fired
             .iter()
-            .map(|(_, m, _, _)| match &m.0 {
-                Repr::Int(n) => *n,
+            .map(|(_, m, _, _)| match m.view() {
+                ReprView::Int(n) => n,
                 _ => panic!("expected int"),
             })
             .collect();
@@ -559,7 +559,7 @@ mod tests {
         // resume (rather than deliver) the target. The payload is unused for
         // this kind; `Repr::Nil` is the placeholder the table ignores.
         let mut w = TimerWheel::new();
-        let r = w.start_abs(100, pid(1), Term(Repr::Nil), DeliveryKind::ReceiveTimeout);
+        let r = w.start_abs(100, pid(1), Term::nil(), DeliveryKind::ReceiveTimeout);
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1, "receive-after timer must fire at deadline");
         let (_dest, _msg, fired_ref, kind) = &fired[0];
@@ -605,8 +605,8 @@ mod tests {
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1);
         let (dest, msg, fired_ref, kind) = &fired[0];
-        assert!(matches!(&dest.0, Repr::Pid(_)));
-        assert!(matches!(&msg.0, Repr::Int(99)));
+        assert!(matches!(dest.view(), ReprView::Pid(_)));
+        assert!(matches!(msg.view(), ReprView::Int(99)));
         assert_eq!(*fired_ref, r);
         assert_eq!(*kind, DeliveryKind::Bare, "send_after must yield Bare kind");
     }

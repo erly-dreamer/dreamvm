@@ -15,7 +15,7 @@
 //! tuple, etc.) cannot be flattened; OTP returns `badarg` in that case, which
 //! the caller surfaces.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// Flatten an `iolist()`/`binary()` term into a contiguous byte vector.
 ///
@@ -24,12 +24,12 @@ use dreamvm_term::{Repr, Term};
 /// `badarg`).
 pub(crate) fn flatten_iolist(term: &Term) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    match &term.0 {
-        Repr::Binary(v) => {
+    match term.view() {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Some(out)
         }
-        Repr::Nil | Repr::Cons(_) => {
+        ReprView::Nil | ReprView::Cons(_, _) => {
             append_iolist(term, &mut out)?;
             Some(out)
         }
@@ -42,15 +42,15 @@ pub(crate) fn flatten_iolist(term: &Term) -> Option<Vec<u8>> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Option<()> {
     let mut cursor = list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Some(()),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => return Some(()),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 append_elem(head, out)?;
                 cursor = tail;
             }
             // Improper tail: a binary terminates the list.
-            Repr::Binary(v) => {
+            ReprView::Binary(v) => {
                 out.extend_from_slice(v);
                 return Some(());
             }
@@ -62,16 +62,16 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Option<()> {
 /// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
 /// `iolist()`.
 fn append_elem(elem: &Term, out: &mut Vec<u8>) -> Option<()> {
-    match &elem.0 {
-        Repr::Int(n) if (0..=255).contains(n) => {
-            out.push(*n as u8);
+    match elem.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => {
+            out.push(n as u8);
             Some(())
         }
-        Repr::Binary(v) => {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Some(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
         _ => None,
     }
 }
@@ -89,10 +89,10 @@ mod tests {
     #[test]
     fn nested_list_of_bytes_and_binaries() {
         // [1, 1, [1, 1], <<1,1,1,1>>]
-        let inner = list(vec![Term(Repr::Int(1)), Term(Repr::Int(1))]);
+        let inner = list(vec![Term::int(1), Term::int(1)]);
         let t = list(vec![
-            Term(Repr::Int(1)),
-            Term(Repr::Int(1)),
+            Term::int(1),
+            Term::int(1),
             inner,
             Term::binary(vec![1, 1, 1, 1]),
         ]);
@@ -102,20 +102,20 @@ mod tests {
     #[test]
     fn improper_tail_binary_allowed() {
         // [1 | <<2>>] -> [1, 2]
-        let t = Term::cons(Term(Repr::Int(1)), Term::binary(vec![2]));
+        let t = Term::cons(Term::int(1), Term::binary(vec![2]));
         assert_eq!(flatten_iolist(&t), Some(vec![1, 2]));
     }
 
     #[test]
     fn out_of_range_int_rejected() {
-        let t = list(vec![Term(Repr::Int(1)), Term(Repr::Int(256))]);
+        let t = list(vec![Term::int(1), Term::int(256)]);
         assert_eq!(flatten_iolist(&t), None);
     }
 
     #[test]
     fn improper_tail_int_rejected() {
         // [1 | 2] is not flattenable.
-        let t = Term::cons(Term(Repr::Int(1)), Term(Repr::Int(2)));
+        let t = Term::cons(Term::int(1), Term::int(2));
         assert_eq!(flatten_iolist(&t), None);
     }
 

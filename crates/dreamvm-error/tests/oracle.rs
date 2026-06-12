@@ -32,7 +32,7 @@
 #![allow(missing_docs)]
 
 use dreamvm_error::{Class, Exception};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle TOML schema
@@ -82,8 +82,8 @@ fn load_oracle() -> OracleFile {
 // ---------------------------------------------------------------------------
 
 fn atom_name(t: &Term) -> Option<&str> {
-    match t {
-        Term(Repr::Atom(a)) => Some(a.atom().as_str()),
+    match t.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str()),
         _ => None,
     }
 }
@@ -98,8 +98,8 @@ fn assert_atom_reason(name: &str, reason: &Term, expected: &str) {
 
 /// Assert `reason` is the 2-tuple `{tag, value}` and return the value element.
 fn assert_tagged_tuple<'a>(name: &str, reason: &'a Term, tag: &str) -> &'a Term {
-    match reason {
-        Term(Repr::Tuple(elems)) if elems.len() == 2 => {
+    match reason.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             let got_tag = atom_name(&elems[0]).unwrap_or_else(|| {
                 panic!(
                     "oracle entry {name:?}: tuple tag is not an atom: {:?}",
@@ -190,14 +190,11 @@ fn build_and_check_reason(entry: &OracleEntry) -> Exception {
             // so the test stands in an opaque marker for Fun and pins the
             // outer tag plus the inner {_, [1, 2]} shape.
             let fun = Term::from(0i64); // opaque stand-in for the fun term.
-            let args = Term::cons(
-                Term::from(1i64),
-                Term::cons(Term::from(2i64), Term(Repr::Nil)),
-            );
+            let args = Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil()));
             let ex = Exception::badarity_no_interner(fun, args.clone());
             let inner = assert_tagged_tuple("badarity_args", &ex.value, "badarity");
-            match inner {
-                Term(Repr::Tuple(pair)) if pair.len() == 2 => {
+            match inner.view() {
+                ReprView::Tuple(pair) if pair.len() == 2 => {
                     assert_eq!(pair[1], args, "badarity inner args list");
                 }
                 other => panic!("badarity_args: expected {{Fun, Args}} inner tuple, got {other:?}"),

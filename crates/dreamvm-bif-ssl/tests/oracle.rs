@@ -31,7 +31,7 @@
 
 use dreamvm_bif_ssl::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -84,12 +84,12 @@ fn atom_term(s: &str) -> Term {
 /// Build a term from the arg DSL.
 fn dsl_term(spec: &str) -> Term {
     if spec == "nil" {
-        Term(Repr::Nil)
+        Term::nil()
     } else if let Some(rest) = spec.strip_prefix("atom:") {
         atom_term(rest)
     } else if let Some(rest) = spec.strip_prefix("cons_atom:") {
         // Single-element proper list [atom].
-        Term::cons(atom_term(rest), Term(Repr::Nil))
+        Term::cons(atom_term(rest), Term::nil())
     } else {
         panic!("unknown arg DSL spec: {spec:?}");
     }
@@ -197,8 +197,8 @@ fn ssl_oracle_passes() {
                         )
                     }
                 };
-                match &exc.value.0 {
-                    Repr::Atom(a) => assert_eq!(
+                match exc.value.view() {
+                    ReprView::Atom(a) => assert_eq!(
                         a.atom().as_str(),
                         reason,
                         "entry {:?}: exception reason mismatch",

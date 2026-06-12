@@ -15,7 +15,7 @@
 //! against OTP 28.3: `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::construction::{false_term, term_to_vec, true_term, value_atom_term};
 
@@ -35,14 +35,14 @@ use crate::construction::{false_term, term_to_vec, true_term, value_atom_term};
 pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok(false_term()),
-            Repr::Cons(cell) => {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(false_term()),
+            ReprOwned::Cons(cell_h, cell_t) => {
                 // BEAM `=:=` (exact): Rust `PartialEq` on `Term` is `=:=`.
-                if cell.0 == elem {
+                if cell_h == elem {
                     return Ok(true_term());
                 }
-                cur = cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
@@ -76,8 +76,8 @@ pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
     let n_int = extract_key_pos(&n)?;
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        match &elem.0 {
-            Repr::Tuple(v) if v.len() >= n_int => {
+        match elem.view() {
+            ReprView::Tuple(v) if v.len() >= n_int => {
                 if v[n_int - 1].cmp_equiv_eq(&key) {
                     return Ok(elem);
                 }
@@ -108,8 +108,8 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
     let n_int = extract_key_pos(&n)?;
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        match &elem.0 {
-            Repr::Tuple(v) if v.len() >= n_int => {
+        match elem.view() {
+            ReprView::Tuple(v) if v.len() >= n_int => {
                 if v[n_int - 1].cmp_equiv_eq(&key) {
                     let result = Term::tuple(vec![value_atom_term(), elem]);
                     return Ok(result);
@@ -138,8 +138,8 @@ pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
     let n_int = extract_key_pos(&n)?;
     let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
     for elem in elems {
-        match &elem.0 {
-            Repr::Tuple(v) if v.len() >= n_int => {
+        match elem.view() {
+            ReprView::Tuple(v) if v.len() >= n_int => {
                 if v[n_int - 1].cmp_equiv_eq(&key) {
                     return Ok(true_term());
                 }
@@ -159,8 +159,8 @@ pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
 ///
 /// Validates that `n` is a positive integer. Returns `Err(badarg)` otherwise.
 fn extract_key_pos(n: &Term) -> Result<usize, Exception> {
-    match n.0 {
-        Repr::Int(v) if v >= 1 => Ok(v as usize),
+    match n.view() {
+        ReprView::Int(v) if v >= 1 => Ok(v as usize),
         _ => Err(Exception::badarg_no_interner()),
     }
 }

@@ -36,8 +36,8 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register,
 };
 use dreamvm_term::{
-    BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags, Repr,
-    Term,
+    BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
+    ReprOwned, ReprView, Term,
 };
 
 use crate::{
@@ -1209,12 +1209,12 @@ fn apply_segment<P: SchedulingPolicy>(
             // clone path returns Badarg in that edge case.
             if *private && let Operand::Register(reg) = value {
                 let taken = take_register(*reg, process)?;
-                match taken.into_repr() {
-                    Repr::Binary(bytes) => {
-                        *builder = BinaryBuilder::from_vec(*bytes);
+                match taken.into_repr_owned() {
+                    ReprOwned::Binary(bytes) => {
+                        *builder = BinaryBuilder::from_vec(bytes);
                         return Ok(None);
                     }
-                    Repr::BitBinary(bb) => {
+                    ReprOwned::BitBinary(bb) => {
                         *builder = BinaryBuilder::from_bitstring(&bb);
                         return Ok(None);
                     }
@@ -1222,12 +1222,12 @@ fn apply_segment<P: SchedulingPolicy>(
                 }
             }
             let value = eval_operand(value, process)?;
-            match &value.0 {
-                Repr::Binary(bytes) => {
+            match value.view() {
+                ReprView::Binary(bytes) => {
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(())
                 }
-                Repr::BitBinary(bb) => {
+                ReprView::BitBinary(bb) => {
                     *builder = BinaryBuilder::from_bitstring(bb);
                     Ok(())
                 }

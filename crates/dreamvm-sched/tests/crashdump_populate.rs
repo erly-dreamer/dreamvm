@@ -40,7 +40,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -69,7 +69,7 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
         module,
         EntryPoint {
             function: fact_fn,
-            args: vec![Term(Repr::Int(10))],
+            args: vec![Term::int(10)],
         },
         SpawnOpts::default(),
     );

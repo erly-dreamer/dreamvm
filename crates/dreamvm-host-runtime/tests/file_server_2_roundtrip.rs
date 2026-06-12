@@ -38,7 +38,7 @@ use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Repr, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -50,7 +50,7 @@ fn atom(s: &str) -> Atom {
 }
 
 fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm(Repr::Atom(AtomIndex::pack(atom(s), 0, 0)))
+    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
 }
 
 /// A charlist `DreamTerm` for a path string (cons of small ints, nil tail) --
@@ -58,7 +58,7 @@ fn atom_term(s: &str) -> DreamTerm {
 fn charlist(s: &str) -> DreamTerm {
     let mut term = DreamTerm::nil();
     for &b in s.as_bytes().iter().rev() {
-        term = DreamTerm::cons(DreamTerm(Repr::Int(i64::from(b))), term);
+        term = DreamTerm::cons(DreamTerm::int(i64::from(b)), term);
     }
     term
 }
@@ -164,12 +164,12 @@ fn local_gen_call_to_file_server_2_round_trips() {
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {Mref, {ok, <<"BEAM lives">>}} -- the bare-Mref tag form.
-    let DreamTerm(Repr::Tuple(pair)) = &reply_term else {
+    let ReprView::Tuple(pair) = reply_term.view() else {
         panic!("reply must be a 2-tuple {{Tag, Reply}}, got {reply_term:?}");
     };
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
-    match &pair[0].0 {
-        Repr::Ref(r) => assert_eq!(
+    match pair[0].view() {
+        ReprView::Ref(r) => assert_eq!(
             r.inner(),
             &mref,
             "reply tag must be the caller's Mref (bare-ref local path)"
@@ -177,19 +177,17 @@ fn local_gen_call_to_file_server_2_round_trips() {
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
     }
     // {ok, Binary("BEAM lives")}
-    match &pair[1].0 {
-        Repr::Tuple(ok_pair) if ok_pair.len() == 2 => {
+    match pair[1].view() {
+        ReprView::Tuple(ok_pair) if ok_pair.len() == 2 => {
             assert!(
-                matches!(&ok_pair[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(ok_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "expected ok tag, got {:?}",
                 ok_pair[0]
             );
-            match &ok_pair[1].0 {
-                Repr::Binary(bytes) => assert_eq!(
-                    bytes.as_slice(),
-                    b"BEAM lives",
-                    "round-tripped file bytes mismatch"
-                ),
+            match ok_pair[1].view() {
+                ReprView::Binary(bytes) => {
+                    assert_eq!(bytes, b"BEAM lives", "round-tripped file bytes mismatch")
+                }
                 other => panic!("expected the file bytes as a binary, got {other:?}"),
             }
         }

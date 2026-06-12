@@ -39,7 +39,7 @@
 //! `lib/kernel/src/logger_backend.erl` (the `Module:log/2` callback shape).
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::backend;
@@ -55,8 +55,8 @@ fn atom_ok() -> Term {
 }
 
 fn as_atom_str(t: &Term) -> Option<&str> {
-    match &t.0 {
-        Repr::Atom(a) => Some(a.atom().as_str()),
+    match t.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str()),
         _ => None,
     }
 }
@@ -92,9 +92,9 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exception> {
     // Extract map pairs from either representation (small SortedMap or large HamtMap).
     let pairs_owned: Option<std::borrow::Cow<'_, [(dreamvm_term::Term, dreamvm_term::Term)]>> =
-        match &log_event.0 {
-            Repr::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
-            Repr::HamtMap(hamt) => {
+        match log_event.view() {
+            ReprView::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
+            ReprView::HamtMap(hamt) => {
                 let mut v: Vec<(dreamvm_term::Term, dreamvm_term::Term)> =
                     hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
@@ -218,7 +218,7 @@ pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     /// `error_logger:get_format_depth/0` returns the atom `unlimited`.
     ///
@@ -232,8 +232,8 @@ mod tests {
     #[test]
     fn get_format_depth_returns_unlimited_atom() {
         let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
-        match &got.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),
+        match got.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),
             other => panic!("expected atom `unlimited`, got {other:?}"),
         }
     }
@@ -276,8 +276,8 @@ mod tests {
     #[test]
     fn warning_map_returns_warning_atom() {
         let got = bif_error_logger_warning_map_0_inner().expect("infallible accessor");
-        match &got.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "warning"),
+        match got.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "warning"),
             other => panic!("expected atom `warning`, got {other:?}"),
         }
     }

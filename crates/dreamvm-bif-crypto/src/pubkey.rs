@@ -41,7 +41,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use num_bigint::{BigUint, Sign};
 use num_traits::Zero;
 
@@ -52,10 +52,10 @@ use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 // ---------------------------------------------------------------------------
 
 pub(crate) fn key_integer_to_biguint(t: &Term) -> Result<BigUint, Exception> {
-    match &t.0 {
-        Repr::Binary(b) => Ok(BigUint::from_bytes_be(b)),
-        Repr::Int(n) if *n >= 0 => Ok(BigUint::from(*n as u64)),
-        Repr::BigInt(b) => {
+    match t.view() {
+        ReprView::Binary(b) => Ok(BigUint::from_bytes_be(b)),
+        ReprView::Int(n) if n >= 0 => Ok(BigUint::from(n as u64)),
+        ReprView::BigInt(b) => {
             let (sign, digits) = b.to_u32_digits();
             if sign == Sign::Minus {
                 return Err(Exception::error(Term::atom(atom_badarg().clone())));
@@ -83,10 +83,10 @@ fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
     let mut out = Vec::new();
     let mut cursor = t;
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 out.push(head.clone());
                 cursor = tail;
             }
@@ -258,9 +258,9 @@ pub fn bif_private_decrypt_4(
 // ---------------------------------------------------------------------------
 
 fn require_rsa_alg(alg: &Term) -> Result<(), Exception> {
-    match &alg.0 {
-        Repr::Atom(a) if a.atom().as_str() == "rsa" => Ok(()),
-        Repr::Atom(_) => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    match alg.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "rsa" => Ok(()),
+        ReprView::Atom(_) => Err(Exception::error(Term::atom(atom_notsup().clone()))),
         _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
     }
 }
@@ -283,13 +283,13 @@ fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
     let mut padding = RsaPadding::Pkcs1;
     let mut cursor = options;
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
-                if let Repr::Tuple(pair) = &head.0
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                if let ReprView::Tuple(pair) = head.view()
                     && pair.len() == 2
-                    && let (Repr::Atom(k), Repr::Atom(v)) = (&pair[0].0, &pair[1].0)
+                    && let (ReprView::Atom(k), ReprView::Atom(v)) = (pair[0].view(), pair[1].view())
                 {
                     match k.atom().as_str() {
                         "rsa_padding" | "rsa_pad" => {
@@ -345,8 +345,8 @@ pub fn bif_sign_4(
     data: Term,
     key: Term,
 ) -> Result<Term, Exception> {
-    let algo = match &algorithm.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let algo = match algorithm.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     match algo.as_str() {
@@ -378,8 +378,8 @@ pub fn bif_verify_5(
     signature: Term,
     key: Term,
 ) -> Result<Term, Exception> {
-    let algo = match &algorithm.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let algo = match algorithm.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let verified = match algo.as_str() {
@@ -413,8 +413,8 @@ pub fn bif_sign_5(
     key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    let algo = match &algorithm.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let algo = match algorithm.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     match algo.as_str() {
@@ -448,8 +448,8 @@ pub fn bif_verify_6(
     key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    let algo = match &algorithm.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let algo = match algorithm.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let verified = match algo.as_str() {
@@ -471,9 +471,9 @@ pub fn bif_verify_6(
 /// (`get_pkey_sign_options`: "Only RSA supports Options"). An empty list is the
 /// no-op case that makes `sign/5`/`verify/6` behave like `sign/4`/`verify/5`.
 fn require_empty_options(options: &Term) -> Result<(), Exception> {
-    match &options.0 {
-        Repr::Nil => Ok(()),
-        Repr::Cons(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    match options.view() {
+        ReprView::Nil => Ok(()),
+        ReprView::Cons(_, _) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
     }
 }
@@ -510,9 +510,9 @@ enum SignInput {
 /// Extract the signing input: `iodata()` (plaintext) or `{digest, Binary}`
 /// (pre-hashed). OTP source: `lib/crypto/c_src/pkey.c:get_pkey_sign_digest`.
 fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
-    if let Repr::Tuple(parts) = &data.0
+    if let ReprView::Tuple(parts) = data.view()
         && parts.len() == 2
-        && let Repr::Atom(a) = &parts[0].0
+        && let ReprView::Atom(a) = parts[0].view()
         && a.atom().as_str() == "digest"
     {
         return Ok(SignInput::Prehashed(flatten_iodata(&parts[1])?));
@@ -617,22 +617,22 @@ fn parse_rsa_sig_options(
 
     let mut cursor = options;
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
-                let Repr::Tuple(pair) = &head.0 else {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                let ReprView::Tuple(pair) = head.view() else {
                     return Err(Exception::error(Term::atom(atom_badarg().clone())));
                 };
                 if pair.len() != 2 {
                     return Err(Exception::error(Term::atom(atom_badarg().clone())));
                 }
-                let Repr::Atom(k) = &pair[0].0 else {
+                let ReprView::Atom(k) = pair[0].view() else {
                     return Err(Exception::error(Term::atom(atom_badarg().clone())));
                 };
                 match k.atom().as_str() {
-                    "rsa_padding" | "rsa_pad" => match &pair[1].0 {
-                        Repr::Atom(v) => match v.atom().as_str() {
+                    "rsa_padding" | "rsa_pad" => match pair[1].view() {
+                        ReprView::Atom(v) => match v.atom().as_str() {
                             "rsa_pkcs1_padding" => is_pss = false,
                             "rsa_pkcs1_pss_padding" => is_pss = true,
                             // x931 / no_padding etc. are not wired for signing.
@@ -642,12 +642,12 @@ fn parse_rsa_sig_options(
                         },
                         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                     },
-                    "rsa_pss_saltlen" => match &pair[1].0 {
-                        Repr::Int(n) => {
-                            if *n < -2 {
+                    "rsa_pss_saltlen" => match pair[1].view() {
+                        ReprView::Int(n) => {
+                            if n < -2 {
                                 return Err(Exception::error(Term::atom(atom_badarg().clone())));
                             }
-                            explicit_saltlen = Some(*n);
+                            explicit_saltlen = Some(n);
                         }
                         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                     },
@@ -657,9 +657,9 @@ fn parse_rsa_sig_options(
                         // divergence (notsup), not a silent wrong answer.
                         // Note: OTP 29.0.1 probe confirmed OTP DOES support distinct
                         // MGF1 md. DREAM cannot with the current backend.
-                        match &pair[1].0 {
-                            Repr::Atom(v) if v.atom().as_str() == digest_type => {}
-                            Repr::Atom(_) => {
+                        match pair[1].view() {
+                            ReprView::Atom(v) if v.atom().as_str() == digest_type => {}
+                            ReprView::Atom(_) => {
                                 return Err(Exception::error(Term::atom(atom_notsup().clone())));
                             }
                             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -700,8 +700,8 @@ fn parse_rsa_sig_options(
 // ---------------------------------------------------------------------------
 
 fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
@@ -749,8 +749,8 @@ fn rsa_verify(
     signature: &Term,
     key: &Term,
 ) -> Result<bool, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
@@ -1023,8 +1023,8 @@ fn rsa_sign_with_options(
     key: &Term,
     options: &Term,
 ) -> Result<Term, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     match parse_rsa_sig_options(options, &dt, false)? {
@@ -1050,8 +1050,8 @@ fn rsa_verify_with_options(
     key: &Term,
     options: &Term,
 ) -> Result<bool, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     match parse_rsa_sig_options(options, &dt, true)? {
@@ -1144,8 +1144,8 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
 /// digest with any curve (e.g. a P-256 key signing under SHA-384, as web-PKI
 /// certificates routinely do).
 fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
@@ -1156,8 +1156,8 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
     let priv_bytes_raw = key_integer_to_biguint(&items[0])?.to_bytes_be();
-    let curve = match &items[1].0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let curve = match items[1].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -1207,8 +1207,8 @@ fn ecdsa_verify(
     signature: &Term,
     key: &Term,
 ) -> Result<bool, Exception> {
-    let dt = match &digest_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let input = get_sign_input(data)?;
@@ -1219,12 +1219,12 @@ fn ecdsa_verify(
     if items.len() < 2 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let point_bytes = match &items[0].0 {
-        Repr::Binary(b) => b.clone(),
-        _ => Box::new(key_integer_to_biguint(&items[0])?.to_bytes_be()),
+    let point_bytes = match items[0].view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(&items[0])?.to_bytes_be(),
     };
-    let curve = match &items[1].0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let curve = match items[1].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -1281,12 +1281,12 @@ fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
     if items.len() < 2 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let priv_bytes = match &items[0].0 {
-        Repr::Binary(b) => b.clone(),
+    let priv_bytes = match items[0].view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let curve = match &items[1].0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let curve = match items[1].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -1346,14 +1346,14 @@ fn eddsa_verify(data: &Term, signature: &Term, key: &Term) -> Result<bool, Excep
     if items.len() < 2 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let pub_bytes = match &items[0].0 {
-        Repr::Binary(b) => b.clone(),
+    let pub_bytes = match items[0].view() {
+        ReprView::Binary(b) => b.to_vec(),
         // A non-binary public key is a bad argument, like OTP's "Couldn't get
         // EDDSA public key".
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    let curve = match &items[1].0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let curve = match items[1].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 

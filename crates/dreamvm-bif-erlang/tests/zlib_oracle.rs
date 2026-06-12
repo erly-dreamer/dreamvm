@@ -30,7 +30,7 @@
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle TOML types
@@ -165,9 +165,9 @@ fn zlib_oracle_compress_roundtrip_and_cross_compat() {
             bif_table.dispatch(compress_ref, &[binary_term(input_bytes.clone())]),
         );
         let roundtripped = unwrap_bif_return(bif_table.dispatch(uncompress_ref, &[compressed]));
-        match &roundtripped.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b,
+        match roundtripped.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b,
                 input_bytes,
                 "entry {:?}: compress round-trip failed: \
                  expected input {}, got {}",
@@ -186,9 +186,9 @@ fn zlib_oracle_compress_roundtrip_and_cross_compat() {
         let cross_compat = unwrap_bif_return(
             bif_table.dispatch(uncompress_ref, &[binary_term(otp_compressed_bytes.clone())]),
         );
-        match &cross_compat.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b,
+        match cross_compat.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b,
                 input_bytes,
                 "entry {:?}: cross-compat check failed: DREAM uncompress of \
                  OTP-compressed bytes yielded {}; expected {}",
@@ -237,9 +237,9 @@ fn zlib_oracle_uncompress_passes() {
 
         let result =
             unwrap_bif_return(bif_table.dispatch(uncompress_ref, &[binary_term(compressed_bytes)]));
-        match &result.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match result.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: uncompress(OTP-compressed) != expected input",
                 entry.name
             ),
@@ -283,9 +283,9 @@ fn zlib_oracle_gzip_roundtrip_and_cross_compat() {
         let compressed =
             unwrap_bif_return(bif_table.dispatch(gzip_ref, &[binary_term(input_bytes.clone())]));
         let roundtripped = unwrap_bif_return(bif_table.dispatch(gunzip_ref, &[compressed]));
-        match &roundtripped.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match roundtripped.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: gzip round-trip failed",
                 entry.name
             ),
@@ -299,9 +299,9 @@ fn zlib_oracle_gzip_roundtrip_and_cross_compat() {
         let otp_bytes = from_hex(&entry.compressed_hex);
         let cross_compat =
             unwrap_bif_return(bif_table.dispatch(gunzip_ref, &[binary_term(otp_bytes)]));
-        match &cross_compat.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match cross_compat.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: gunzip(OTP-gzip-bytes) != expected input",
                 entry.name
             ),
@@ -340,9 +340,9 @@ fn zlib_oracle_gunzip_passes() {
         let compressed_bytes = from_hex(&entry.compressed_hex);
         let result =
             unwrap_bif_return(bif_table.dispatch(gunzip_ref, &[binary_term(compressed_bytes)]));
-        match &result.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match result.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: gunzip(OTP-gzip-bytes) != expected input",
                 entry.name
             ),
@@ -382,9 +382,9 @@ fn zlib_oracle_zip_roundtrip_and_cross_compat() {
         let compressed =
             unwrap_bif_return(bif_table.dispatch(zip_ref, &[binary_term(input_bytes.clone())]));
         let roundtripped = unwrap_bif_return(bif_table.dispatch(unzip_ref, &[compressed]));
-        match &roundtripped.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match roundtripped.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: zip round-trip failed",
                 entry.name
             ),
@@ -398,9 +398,9 @@ fn zlib_oracle_zip_roundtrip_and_cross_compat() {
         let otp_bytes = from_hex(&entry.compressed_hex);
         let cross_compat =
             unwrap_bif_return(bif_table.dispatch(unzip_ref, &[binary_term(otp_bytes)]));
-        match &cross_compat.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match cross_compat.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: unzip(OTP-zip-bytes) != expected input",
                 entry.name
             ),
@@ -438,9 +438,9 @@ fn zlib_oracle_unzip_passes() {
         let compressed_bytes = from_hex(&entry.compressed_hex);
         let result =
             unwrap_bif_return(bif_table.dispatch(unzip_ref, &[binary_term(compressed_bytes)]));
-        match &result.0 {
-            Repr::Binary(b) => assert_eq!(
-                **b, input_bytes,
+        match result.view() {
+            ReprView::Binary(b) => assert_eq!(
+                *b, input_bytes,
                 "entry {:?}: unzip(OTP-zip-bytes) != expected input",
                 entry.name
             ),
@@ -512,9 +512,9 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
 
     let decompressed = unwrap_bif_return(bif_table.dispatch(inflate_ref, &[z.clone(), compressed]));
 
-    match &decompressed.0 {
-        Repr::Binary(b) => assert_eq!(
-            b.as_slice(),
+    match decompressed.view() {
+        ReprView::Binary(b) => assert_eq!(
+            b,
             input_data.as_slice(),
             "streaming round-trip must recover original bytes"
         ),
@@ -566,8 +566,8 @@ fn zlib_streaming_gzip_roundtrip() {
             z.clone(),
             atom_term("default"),  // level
             atom_term("deflated"), // method
-            Term(Repr::Int(31)),   // window_bits: gzip
-            Term(Repr::Int(8)),    // mem_level (ignored by flate2)
+            Term::int(31),         // window_bits: gzip
+            Term::int(8),          // mem_level (ignored by flate2)
             atom_term("default"),  // strategy (ignored by flate2)
         ],
     ));
@@ -584,13 +584,13 @@ fn zlib_streaming_gzip_roundtrip() {
     unwrap_bif_return(bif_table.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
 
     // inflateInit(Z, 31) -- auto-detect gzip.
-    unwrap_bif_return(bif_table.dispatch(inflate_init_2_ref, &[z.clone(), Term(Repr::Int(31))]));
+    unwrap_bif_return(bif_table.dispatch(inflate_init_2_ref, &[z.clone(), Term::int(31)]));
 
     let decompressed = unwrap_bif_return(bif_table.dispatch(inflate_ref, &[z.clone(), compressed]));
 
-    match &decompressed.0 {
-        Repr::Binary(b) => assert_eq!(
-            b.as_slice(),
+    match decompressed.view() {
+        ReprView::Binary(b) => assert_eq!(
+            b,
             input_data.as_slice(),
             "gzip streaming round-trip must recover original bytes"
         ),
@@ -638,8 +638,8 @@ fn assert_err_matches(
                 exc.class.as_str(),
                 expected_class,
             );
-            match &exc.value.0 {
-                Repr::Atom(a) => assert_eq!(
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     expected_reason,
                     "entry {entry_name:?}: {bif_name} raised reason {:?}, expected {:?}",

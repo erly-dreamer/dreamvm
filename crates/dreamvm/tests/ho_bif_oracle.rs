@@ -26,7 +26,7 @@
 //! ADR 0008: real `.beam` fixtures; no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -64,12 +64,12 @@ fn list_to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
     let mut v = Vec::new();
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (head, tail) = pair.as_ref();
-                match head.0 {
-                    Repr::Int(n) => v.push(n),
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let (head, tail) = (pair_h, pair_t);
+                match head.view() {
+                    ReprView::Int(n) => v.push(n),
                     _ => panic!("expected Int list element, got {head:?}"),
                 }
                 cur = tail;
@@ -82,16 +82,16 @@ fn list_to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
 
 /// Extract an integer from a DREAM term.
 fn as_int(t: &dreamvm_term::Term) -> i64 {
-    match t.0 {
-        Repr::Int(n) => n,
+    match t.view() {
+        ReprView::Int(n) => n,
         _ => panic!("expected integer term, got {t:?}"),
     }
 }
 
 /// Extract an atom name from a DREAM term.
 fn as_atom(t: &dreamvm_term::Term) -> String {
-    match &t.0 {
-        Repr::Atom(a) => a.atom().as_str().to_owned(),
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => panic!("expected atom term, got {t:?}"),
     }
 }
@@ -338,7 +338,7 @@ fn lists_any_false() {
 fn maps_map_double_values() {
     let mut vm = build_vm();
     let result = run(&mut vm, "maps_map_double_values");
-    let Repr::Tuple(elems) = &result.0 else {
+    let ReprView::Tuple(elems) = result.view() else {
         panic!("expected 2-tuple {{20, 40}}, got {result:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {result:?}");

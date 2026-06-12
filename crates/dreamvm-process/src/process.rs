@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
 use dreamvm_mailbox::Mailbox;
-use dreamvm_term::{AtomIndex, Pid, Term};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
@@ -716,13 +716,13 @@ impl SeqTraceToken {
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
             | ts_bits;
-        dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
-            dreamvm_term::Term(dreamvm_term::Repr::Int(flags)),
-            dreamvm_term::Term(dreamvm_term::Repr::Int(self.label)),
-            dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_curr)),
-            dreamvm_term::Term(dreamvm_term::Repr::Pid(Box::new(sender_pid.clone()))),
-            dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_prev)),
-        ])))
+        dreamvm_term::Term::tuple(vec![
+            dreamvm_term::Term::int(flags),
+            dreamvm_term::Term::int(self.label),
+            dreamvm_term::Term::int(self.serial_curr),
+            dreamvm_term::Term::pid(sender_pid.clone()),
+            dreamvm_term::Term::int(self.serial_prev),
+        ])
     }
 
     /// Decode from the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
@@ -745,27 +745,27 @@ impl SeqTraceToken {
     /// OTP reference: `erl_process.h:1443-1447` `SEQ_TRACE_T_*` macros;
     /// `erl_process.h:1811-1820` flag bits.
     pub fn try_from_dist_term(term: &dreamvm_term::Term) -> Option<SeqTraceToken> {
-        let dreamvm_term::Repr::Tuple(fields) = &term.0 else {
+        let ReprView::Tuple(fields) = term.view() else {
             return None;
         };
         if fields.len() != 5 {
             return None;
         }
-        let flags = match &fields[0].0 {
-            dreamvm_term::Repr::Int(v) => *v,
+        let flags = match fields[0].view() {
+            ReprView::Int(v) => v,
             _ => return None,
         };
-        let label = match &fields[1].0 {
-            dreamvm_term::Repr::Int(v) => *v,
+        let label = match fields[1].view() {
+            ReprView::Int(v) => v,
             _ => return None,
         };
-        let serial_curr = match &fields[2].0 {
-            dreamvm_term::Repr::Int(v) => *v,
+        let serial_curr = match fields[2].view() {
+            ReprView::Int(v) => v,
             _ => return None,
         };
         // fields[3] is the sender pid -- ignored (see doc).
-        let serial_prev = match &fields[4].0 {
-            dreamvm_term::Repr::Int(v) => *v,
+        let serial_prev = match fields[4].view() {
+            ReprView::Int(v) => v,
             _ => return None,
         };
         // Timestamp-type field occupies bits 3-5 as a 3-bit value:

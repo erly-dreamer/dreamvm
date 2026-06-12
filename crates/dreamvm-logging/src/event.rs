@@ -13,7 +13,7 @@
 //! `tracing` bridge and the ring buffer both want text), preserving the
 //! original OTP `level` atom name and a flattened view of the metadata map.
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::level::Level;
 
@@ -55,10 +55,10 @@ impl LogEvent {
 ///
 /// OTP source: `logger.erl` `t:msg/0`.
 pub fn render_msg(msg: &Term) -> String {
-    match &msg.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match msg.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             // {report, Report} | {string, Chardata} | {Format, Args}
-            if let Repr::Atom(tag) = &elems[0].0 {
+            if let ReprView::Atom(tag) = elems[0].view() {
                 match tag.atom().as_str() {
                     "report" => return render_report(&elems[1]),
                     "string" => return render_chardata(&elems[1]),
@@ -68,14 +68,14 @@ pub fn render_msg(msg: &Term) -> String {
             // {Format, Args}: render format string + args.
             let fmt = render_chardata(&elems[0]);
             let args = &elems[1];
-            if matches!(args.0, Repr::Nil) {
+            if matches!(args.view(), ReprView::Nil) {
                 fmt
             } else {
                 format!("{fmt} {args}")
             }
         }
         // A bare report map (some call sites pass the report directly).
-        Repr::Map(_) | Repr::HamtMap(_) => render_report(msg),
+        ReprView::Map(_) | ReprView::HamtMap(_) => render_report(msg),
         // Anything else: render the term as-is.
         _ => render_chardata(msg),
     }
@@ -92,13 +92,13 @@ pub fn render_msg(msg: &Term) -> String {
 /// `tracing` event, not byte-for-byte OTP `=ERROR REPORT=` framing (that lives
 /// in the SASL formatter, `report.rs`).
 pub fn render_report(report: &Term) -> String {
-    match &report.0 {
-        Repr::Map(sm) => sm
+    match report.view() {
+        ReprView::Map(sm) => sm
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
             .collect::<Vec<_>>()
             .join(", "),
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<_> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
             pairs
@@ -107,11 +107,11 @@ pub fn render_report(report: &Term) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         }
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let mut out = Vec::new();
             for item in iter_list(report) {
-                match &item.0 {
-                    Repr::Tuple(kv) if kv.len() == 2 => {
+                match item.view() {
+                    ReprView::Tuple(kv) if kv.len() == 2 => {
                         out.push(format!("{}: {}", kv[0], kv[1]));
                     }
                     _ => out.push(format!("{item}")),
@@ -125,13 +125,13 @@ pub fn render_report(report: &Term) -> String {
 
 /// Render chardata (binary, char-code list, atom, or any term) to text.
 fn render_chardata(t: &Term) -> String {
-    match &t.0 {
-        Repr::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Repr::Atom(a) => a.atom().as_str().to_string(),
-        Repr::Nil => String::new(),
+    match t.view() {
+        ReprView::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Nil => String::new(),
         // A char-code list renders as its code points; fall back to the
         // term Display if it is not a printable list.
-        Repr::Cons(_) => char_code_list(t).unwrap_or_else(|| format!("{t}")),
+        ReprView::Cons(_, _) => char_code_list(t).unwrap_or_else(|| format!("{t}")),
         _ => format!("{t}"),
     }
 }
@@ -142,9 +142,9 @@ fn render_chardata(t: &Term) -> String {
 fn char_code_list(t: &Term) -> Option<String> {
     let mut s = String::new();
     for item in iter_list(t) {
-        match &item.0 {
-            Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                s.push(char::from_u32(*n as u32)?);
+        match item.view() {
+            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                s.push(char::from_u32(n as u32)?);
             }
             _ => return None,
         }
@@ -166,10 +166,10 @@ impl<'a> Iterator for ListIter<'a> {
     type Item = &'a Term;
 
     fn next(&mut self) -> Option<&'a Term> {
-        match &self.cur.0 {
-            Repr::Cons(cell) => {
-                self.cur = &cell.1;
-                Some(&cell.0)
+        match self.cur.view() {
+            ReprView::Cons(cell_h, cell_t) => {
+                self.cur = cell_t;
+                Some(cell_h)
             }
             _ => None,
         }
@@ -183,12 +183,12 @@ impl<'a> Iterator for ListIter<'a> {
 /// empty vector here -- the BIF entry validates the shape before this is
 /// reached.
 pub fn flatten_meta(meta: &Term) -> Vec<(String, String)> {
-    match &meta.0 {
-        Repr::Map(sm) => sm
+    match meta.view() {
+        ReprView::Map(sm) => sm
             .iter()
             .map(|(k, v)| (render_chardata(k), format!("{v}")))
             .collect(),
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<_> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
             pairs

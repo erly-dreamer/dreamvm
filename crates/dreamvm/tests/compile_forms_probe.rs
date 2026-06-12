@@ -74,7 +74,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -326,10 +326,10 @@ fn compile_forms_produces_loadable_beam_binary() {
     let result = drive(&mut sched, &entry);
 
     // Expected: {compile_ok, 42}
-    match &result.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            match &elems[0].0 {
-                Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "compile_ok",
                     "compile:forms/2 + code:load_binary/3 + foo:bar/0 \
@@ -340,8 +340,8 @@ fn compile_forms_produces_loadable_beam_binary() {
                      full result: {result:?}"
                 ),
             }
-            match &elems[1].0 {
-                Repr::Int(42) => {} // green
+            match elems[1].view() {
+                ReprView::Int(42) => {} // green
                 other => panic!(
                     "foo:bar/0 must return 42 but returned {other:?}; \
                      full result: {result:?}"
@@ -526,20 +526,20 @@ fn compile_file_produces_beam_file() {
     eprintln!("compile_file probe result: {result:?}");
 
     // Assert green state: {compile_file_result, {ok, hello_world}}.
-    match &result.0 {
-        Repr::Tuple(elems)
+    match result.view() {
+        ReprView::Tuple(elems)
             if elems.len() == 2
-                && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "compile_file_result") =>
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "compile_file_result") =>
         {
-            match &elems[1].0 {
-                Repr::Tuple(inner) if inner.len() == 2 => {
+            match elems[1].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
                     assert!(
-                        matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                        matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                         "compile:file/2 must return {{ok, hello_world}}; got {:?}",
                         elems[1]
                     );
                     assert!(
-                        matches!(&inner[1].0, Repr::Atom(a) if a.atom().as_str() == "hello_world"),
+                        matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "hello_world"),
                         "compile:file/2 must return {{ok, hello_world}}; got {:?}",
                         elems[1]
                     );

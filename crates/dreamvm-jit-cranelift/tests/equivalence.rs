@@ -50,7 +50,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -172,7 +172,7 @@ fn branch_module(
 }
 
 fn atom_term(table: &AtomTable, name: &str) -> Term {
-    Term(Repr::Atom(table.intern(name).expect("intern atom term")))
+    Term::atom_indexed(table.intern(name).expect("intern atom term"))
 }
 
 // ---------------------------------------------------------------------------
@@ -189,8 +189,8 @@ fn is_eq_exact_equivalence() {
         "eq_mod",
         "eq_fn",
         2,
-        Term(Repr::Int(1)), // pass: equal
-        Term(Repr::Int(0)), // fail: not equal
+        Term::int(1), // pass: equal
+        Term::int(0), // fail: not equal
         |fail| Instruction::IsEqExact {
             fail,
             a: Operand::Register(Register::X(0)),
@@ -203,30 +203,24 @@ fn is_eq_exact_equivalence() {
         &module,
         func.clone(),
         2,
-        &[Term(Repr::Int(7)), Term(Repr::Int(7))],
+        &[Term::int(7), Term::int(7)],
         &bif,
     );
-    assert_eq!(r, Term(Repr::Int(1)), "7 =:= 7 must take pass path");
+    assert_eq!(r, Term::int(1), "7 =:= 7 must take pass path");
 
     // Unequal -> fail path -> 0.
     let r = assert_jit_matches_interp(
         &module,
         func.clone(),
         2,
-        &[Term(Repr::Int(7)), Term(Repr::Int(8))],
+        &[Term::int(7), Term::int(8)],
         &bif,
     );
-    assert_eq!(r, Term(Repr::Int(0)), "7 =:= 8 must take fail path");
+    assert_eq!(r, Term::int(0), "7 =:= 8 must take fail path");
 
     // =:= is type-exact: Int(1) /= Float(1.0) -> fail path.
-    let r = assert_jit_matches_interp(
-        &module,
-        func,
-        2,
-        &[Term(Repr::Int(1)), Term(Repr::Float(1.0))],
-        &bif,
-    );
-    assert_eq!(r, Term(Repr::Int(0)), "1 =:= 1.0 must take fail path (=:=)");
+    let r = assert_jit_matches_interp(&module, func, 2, &[Term::int(1), Term::float(1.0)], &bif);
+    assert_eq!(r, Term::int(0), "1 =:= 1.0 must take fail path (=:=)");
 }
 
 // ---------------------------------------------------------------------------
@@ -243,8 +237,8 @@ fn is_ge_equivalence() {
         "ge_mod",
         "ge_fn",
         2,
-        Term(Repr::Int(1)),
-        Term(Repr::Int(0)),
+        Term::int(1),
+        Term::int(0),
         |fail| Instruction::IsGe {
             fail,
             a: Operand::Register(Register::X(0)),
@@ -257,10 +251,10 @@ fn is_ge_equivalence() {
             &module,
             func.clone(),
             2,
-            &[Term(Repr::Int(a)), Term(Repr::Int(b))],
+            &[Term::int(a), Term::int(b)],
             &bif,
         );
-        assert_eq!(r, Term(Repr::Int(expect)), "{a} >= {b}");
+        assert_eq!(r, Term::int(expect), "{a} >= {b}");
     }
 }
 
@@ -278,8 +272,8 @@ fn is_lt_equivalence() {
         "lt_mod",
         "lt_fn",
         2,
-        Term(Repr::Int(1)),
-        Term(Repr::Int(0)),
+        Term::int(1),
+        Term::int(0),
         |fail| Instruction::IsLt {
             fail,
             a: Operand::Register(Register::X(0)),
@@ -292,10 +286,10 @@ fn is_lt_equivalence() {
             &module,
             func.clone(),
             2,
-            &[Term(Repr::Int(a)), Term(Repr::Int(b))],
+            &[Term::int(a), Term::int(b)],
             &bif,
         );
-        assert_eq!(r, Term(Repr::Int(expect)), "{a} < {b}");
+        assert_eq!(r, Term::int(expect), "{a} < {b}");
     }
 }
 
@@ -313,8 +307,8 @@ fn is_integer_equivalence() {
         "isint_mod",
         "isint_fn",
         1,
-        Term(Repr::Int(1)),
-        Term(Repr::Int(0)),
+        Term::int(1),
+        Term::int(0),
         |fail| Instruction::IsInteger {
             fail,
             src: Operand::Register(Register::X(0)),
@@ -326,13 +320,13 @@ fn is_integer_equivalence() {
     let atom_arg = atom_term(&table, "not_an_int");
 
     let r = assert_jit_matches_interp(&module, func.clone(), 1, &[int_arg], &bif);
-    assert_eq!(r, Term(Repr::Int(1)), "integer must take pass path");
+    assert_eq!(r, Term::int(1), "integer must take pass path");
 
     let r = assert_jit_matches_interp(&module, func.clone(), 1, &[float_arg], &bif);
-    assert_eq!(r, Term(Repr::Int(0)), "float must take fail path");
+    assert_eq!(r, Term::int(0), "float must take fail path");
 
     let r = assert_jit_matches_interp(&module, func, 1, &[atom_arg], &bif);
-    assert_eq!(r, Term(Repr::Int(0)), "atom must take fail path");
+    assert_eq!(r, Term::int(0), "atom must take fail path");
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +343,8 @@ fn is_atom_equivalence() {
         "isatom_mod",
         "isatom_fn",
         1,
-        Term(Repr::Int(1)),
-        Term(Repr::Int(0)),
+        Term::int(1),
+        Term::int(0),
         |fail| Instruction::IsAtom {
             fail,
             src: Operand::Register(Register::X(0)),
@@ -361,10 +355,10 @@ fn is_atom_equivalence() {
     let int_arg = Term::int(7);
 
     let r = assert_jit_matches_interp(&module, func.clone(), 1, &[atom_arg], &bif);
-    assert_eq!(r, Term(Repr::Int(1)), "atom must take pass path");
+    assert_eq!(r, Term::int(1), "atom must take pass path");
 
     let r = assert_jit_matches_interp(&module, func, 1, &[int_arg], &bif);
-    assert_eq!(r, Term(Repr::Int(0)), "integer must take fail path");
+    assert_eq!(r, Term::int(0), "integer must take fail path");
 }
 
 // ---------------------------------------------------------------------------
@@ -413,16 +407,10 @@ fn swap_equivalence() {
     );
 
     // X0=11, X1=22 -> after swap X0=22 -> return 22.
-    let r = assert_jit_matches_interp(
-        &module,
-        func_atom,
-        2,
-        &[Term(Repr::Int(11)), Term(Repr::Int(22))],
-        &bif,
-    );
+    let r = assert_jit_matches_interp(&module, func_atom, 2, &[Term::int(11), Term::int(22)], &bif);
     assert_eq!(
         r,
-        Term(Repr::Int(22)),
+        Term::int(22),
         "Swap then Return X0 must return the pre-swap X1 (22)"
     );
 }
@@ -462,16 +450,16 @@ fn chained_is_integer_then_is_ge_equivalence() {
         Instruction::IsGe {
             fail: Label(4),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term(Repr::Int(10))),
+            b: Operand::Literal(Term::int(10)),
         },
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Int(1))),
+            src: Operand::Literal(Term::int(1)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Int(0))),
+            src: Operand::Literal(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -492,14 +480,14 @@ fn chained_is_integer_then_is_ge_equivalence() {
     );
 
     // 15 is an integer >= 10 -> 1.
-    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term(Repr::Int(15))], &bif);
-    assert_eq!(r, Term(Repr::Int(1)), "15 is int and >= 10");
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::int(15)], &bif);
+    assert_eq!(r, Term::int(1), "15 is int and >= 10");
 
     // 5 is an integer but < 10 -> 0 (second test fails).
-    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term(Repr::Int(5))], &bif);
-    assert_eq!(r, Term(Repr::Int(0)), "5 is int but < 10");
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::int(5)], &bif);
+    assert_eq!(r, Term::int(0), "5 is int but < 10");
 
     // A float fails the first test -> 0.
-    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term(Repr::Float(15.0))], &bif);
-    assert_eq!(r, Term(Repr::Int(0)), "float fails IsInteger");
+    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::float(15.0)], &bif);
+    assert_eq!(r, Term::int(0), "float fails IsInteger");
 }

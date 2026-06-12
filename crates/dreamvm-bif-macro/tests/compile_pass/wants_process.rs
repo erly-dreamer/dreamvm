@@ -17,7 +17,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
 use dreamvm_error::Exception;
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -63,7 +63,7 @@ impl BifProcess for TestProcess {
         _ctx: Option<&mut ()>,
     ) -> Result<Term, Exception> {
         // Stub: satisfies the trait bound for compile-pass testing.
-        Err(Exception::error(Term(Repr::Int(0))))
+        Err(Exception::error(Term::int(0)))
     }
 }
 
@@ -96,7 +96,7 @@ fn bif_test_spawn(
     _args: Term,
     _table: &mut FakeTable,
 ) -> Result<Term, Exception> {
-    Err(Exception::error(Term(Repr::Int(42))))
+    Err(Exception::error(Term::int(42)))
 }
 
 // ---------------------------------------------------------------------------

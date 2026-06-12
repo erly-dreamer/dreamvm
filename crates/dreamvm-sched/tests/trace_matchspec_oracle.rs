@@ -48,7 +48,7 @@ use dreamvm_bif_erlang::trace::{MatchSpecValue, MfaKey};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -67,7 +67,7 @@ fn atom(s: &str) -> Term {
 }
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
@@ -239,12 +239,15 @@ fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
 
 /// Assert `t` is a pid (structural pin: the exact pid number is not asserted).
 fn assert_is_pid(t: &Term) {
-    assert!(matches!(&t.0, Repr::Pid(_)), "expected a pid, got {t:?}");
+    assert!(
+        matches!(t.view(), ReprView::Pid(_)),
+        "expected a pid, got {t:?}"
+    );
 }
 
 fn assert_atom(t: &Term, expected: &str) {
-    match &t.0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match t.view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
@@ -252,7 +255,7 @@ fn assert_atom(t: &Term, expected: &str) {
 /// Assert a `{trace, Pid, call, {trace_matchspec, classify, [Arg]}}` tuple,
 /// returning nothing -- just validates the shape + the single integer arg.
 fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
-    let Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         panic!("expected trace tuple, got {t:?}");
     };
     let want_len = if expected_appended.is_some() { 5 } else { 4 };
@@ -261,42 +264,45 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "call");
     // mfa_tuple: {trace_matchspec, classify, [Arg]}
-    let Repr::Tuple(mfa) = &elems[3].0 else {
+    let ReprView::Tuple(mfa) = elems[3].view() else {
         panic!("expected mfa tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
     // args list [Arg]
-    let Repr::Cons(cell) = &mfa[2].0 else {
+    let ReprView::Cons(cell_h, cell_t) = mfa[2].view() else {
         panic!("expected args list, got {:?}", mfa[2]);
     };
     assert!(
-        matches!(&cell.0.0, Repr::Int(n) if *n == expected_arg),
+        matches!(cell_h.view(), ReprView::Int(n) if n == expected_arg),
         "arg: {:?}",
-        cell.0
+        cell_h
     );
-    assert!(matches!(cell.1.0, Repr::Nil), "args must be single-element");
+    assert!(
+        matches!(cell_t.view(), ReprView::Nil),
+        "args must be single-element"
+    );
     if let Some(app) = expected_appended {
         assert_atom(&elems[4], app);
     }
 }
 
 fn assert_return_from(t: &Term, expected_ret: &str) {
-    let Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         panic!("expected return_from tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 5, "return_from tuple arity: {t:?}");
     assert_atom(&elems[0], "trace");
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "return_from");
-    let Repr::Tuple(mfa) = &elems[3].0 else {
+    let ReprView::Tuple(mfa) = elems[3].view() else {
         panic!("expected mfa tuple");
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
-    assert!(matches!(&mfa[2].0, Repr::Int(1)), "arity must be 1");
+    assert!(matches!(mfa[2].view(), ReprView::Int(1)), "arity must be 1");
     assert_atom(&elems[4], expected_ret);
 }
 

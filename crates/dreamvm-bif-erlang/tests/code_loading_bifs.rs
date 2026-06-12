@@ -19,7 +19,7 @@ use std::process::Command;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -162,9 +162,9 @@ fn prepare_loading_returns_error_badfile_on_garbage_binary() {
     let result = (entry.func)(&[atom_term("foo"), binary(vec![0xDE, 0xAD, 0xBE, 0xEF])]);
     let term =
         expect_term(result.expect("prepare_loading on garbage must return a term, not raise"));
-    match &term.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-            (Repr::Atom(e), Repr::Atom(r)) => {
+    match term.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
+            (ReprView::Atom(e), ReprView::Atom(r)) => {
                 assert_eq!(e.atom().as_str(), "error");
                 assert_eq!(r.atom().as_str(), "badfile");
             }
@@ -238,24 +238,24 @@ fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
     let handle = expect_term(result.expect("prepare_loading on valid .beam must succeed"));
 
     // Shape: {'$dream_prepared_code', pl_test_mod, <<...>>}
-    let Repr::Tuple(elems) = &handle.0 else {
+    let ReprView::Tuple(elems) = handle.view() else {
         panic!("prepare_loading must return a 3-tuple, got {handle:?}");
     };
     assert_eq!(elems.len(), 3, "handle tuple must have 3 elements");
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "$dream_prepared_code",
             "slot 0 must be the sentinel atom"
         ),
         _ => panic!("slot 0 must be an atom, got {:?}", elems[0]),
     }
-    match &elems[1].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "pl_test_mod"),
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "pl_test_mod"),
         _ => panic!("slot 1 must be the module atom"),
     }
-    match &elems[2].0 {
-        Repr::Binary(_) => {} // the BEAM bytes
+    match elems[2].view() {
+        ReprView::Binary(_) => {} // the BEAM bytes
         _ => panic!("slot 2 must be a binary"),
     }
 
@@ -285,8 +285,8 @@ fn has_prepared_code_on_load_false_for_plain_module() {
     let check = find_bif("has_prepared_code_on_load", 1);
     let result =
         expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "false",
             "module without on_load must return false"
@@ -326,8 +326,8 @@ fn has_prepared_code_on_load_true_for_on_load_module() {
     let check = find_bif("has_prepared_code_on_load", 1);
     let result =
         expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
-    match &result.0 {
-        Repr::Atom(a) => assert_eq!(
+    match result.view() {
+        ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
             "true",
             "module with on_load must return true"

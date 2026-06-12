@@ -41,7 +41,7 @@ use std::fs::File;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
 use erly_symbols::Atom;
 
@@ -64,9 +64,9 @@ pub(crate) fn copy(
     // Length: non-negative integer or atom (infinity). Matches OTP's guard:
     //   when is_integer(Length), Length >= 0; is_atom(Length)
     // `u64::MAX` is used internally as the "copy to EOF" sentinel.
-    let limit: u64 = match &length_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as u64,
-        Repr::Atom(_) => u64::MAX, // infinity (atom > integer in OTP term order)
+    let limit: u64 = match length_term.view() {
+        ReprView::Int(n) if n >= 0 => n as u64,
+        ReprView::Atom(_) => u64::MAX, // infinity (atom > integer in OTP term order)
         _ => return Err(Exception::badarg_no_interner()),
     };
 

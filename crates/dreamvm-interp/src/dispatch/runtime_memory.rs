@@ -6,7 +6,7 @@
 //! module path.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::ProcessBifCtx;
 
@@ -142,8 +142,8 @@ pub(crate) fn dispatch_memory_1(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
 ) -> Option<Result<Term, Exception>> {
-    match &args[0].0 {
-        Repr::Atom(a) => {
+    match args[0].view() {
+        ReprView::Atom(a) => {
             let cat = a.atom().as_str().to_string();
             match MEMORY_CATEGORIES.iter().find(|&&c| c == cat.as_str()) {
                 Some(_) => {
@@ -153,18 +153,18 @@ pub(crate) fn dispatch_memory_1(
                 None => Some(Err(Exception::badarg_no_interner())),
             }
         }
-        Repr::Nil => Some(Ok(Term(Repr::Nil))),
-        Repr::Cons(_) => {
+        ReprView::Nil => Some(Ok(Term::nil())),
+        ReprView::Cons(_, _) => {
             // List of category atoms -> [{Category, Bytes}]
             let mut cur = args[0].clone();
             let mut pairs: Vec<Term> = Vec::new();
             loop {
-                match cur.into_repr() {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        let cat = match &head.0 {
-                            Repr::Atom(a) => a.atom().as_str().to_string(),
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(cell_h, cell_t) => {
+                        let (head, tail) = (cell_h, cell_t);
+                        let cat = match head.view() {
+                            ReprView::Atom(a) => a.atom().as_str().to_string(),
                             _ => return Some(Err(Exception::badarg_no_interner())),
                         };
                         if !MEMORY_CATEGORIES.contains(&cat.as_str()) {

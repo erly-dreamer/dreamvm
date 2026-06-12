@@ -19,7 +19,7 @@
 //! accepts `None` for paths that cannot hold resource terms (and for the
 //! crate's own unit tests).
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // ResourceDropHook
@@ -153,7 +153,7 @@ impl ResourceDropHook for ForceCloseResourceDropHook {
     /// resource term variants are silently ignored; their `Drop` impls run
     /// normally when the GC drops the `Term` value.
     fn on_term_dropped(&self, term: &Term) {
-        if let Repr::Resource(ref resource_ref) = term.0 {
+        if let ReprView::Resource(resource_ref) = term.view() {
             // Last-reference gate: only the final holder runs the destructor.
             // `strong_count() == 1` means the only remaining `Arc` is the one
             // held by this term -- which the GC drops immediately after this
@@ -242,7 +242,7 @@ mod tests {
             "destructor must not run while another holder is live"
         );
         // The surviving copy still sees the resource open.
-        if let Repr::Resource(ref r) = term.0 {
+        if let ReprView::Resource(r) = term.view() {
             assert!(!r.is_closed(), "surviving copy must remain usable");
         } else {
             panic!("term should be a resource term");
@@ -330,7 +330,7 @@ mod tests {
             "a socket still held by another process must stay open"
         );
         // The live holder still observes the resource open.
-        if let Repr::Resource(ref r) = live_copy.0 {
+        if let ReprView::Resource(r) = live_copy.view() {
             assert!(!r.is_closed(), "live socket copy must remain usable");
         } else {
             panic!("live_copy should be a resource term");

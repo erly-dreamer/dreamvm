@@ -28,7 +28,7 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_mailbox::{Mailbox, RecvResult};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Bench constants
@@ -41,7 +41,7 @@ const QUEUE_SIZES: &[usize] = &[10, 100, 1000];
 // ---------------------------------------------------------------------------
 
 fn int_term(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +90,7 @@ fn bench_front_match(c: &mut Criterion) {
         b.iter_batched(
             build_mailbox_front_match,
             |mut mb| {
-                let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 1));
+                let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 1));
                 black_box(result);
             },
             BatchSize::SmallInput,
@@ -120,7 +120,8 @@ fn bench_back_match(c: &mut Criterion) {
             b.iter_batched(
                 || build_mailbox_back_match(size),
                 |mut mb| {
-                    let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == -1));
+                    let result =
+                        mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == -1));
                     black_box(result);
                 },
                 batch_size,
@@ -147,7 +148,7 @@ fn bench_interleaved(c: &mut Criterion) {
             |mut mb| {
                 let mut received = 0usize;
                 for _ in 0..10 {
-                    let result = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n < 0));
+                    let result = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n < 0));
                     if matches!(result, RecvResult::Consumed(_)) {
                         received += 1;
                     }

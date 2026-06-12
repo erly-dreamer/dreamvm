@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -150,7 +150,7 @@ impl ErasedResource for PrimBufferResource {
 /// Downcast a term to a `&PrimBufferResource`, returning `badarg` on any
 /// mismatch.
 fn as_prim_buffer(term: &Term) -> Result<&PrimBufferResource, Exception> {
-    let Repr::Resource(r) = &term.0 else {
+    let ReprView::Resource(r) = term.view() else {
         return Err(badarg());
     };
     if r.type_name() != std::any::type_name::<PrimBufferResource>() {
@@ -185,12 +185,12 @@ fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Binary(v) => {
+    match term.view() {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
         _ => Err(badarg()),
     }
 }
@@ -198,14 +198,14 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
-        match &cursor.0 {
-            Repr::Nil => return Ok(()),
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 append_iolist_elem(head, out)?;
                 cursor = tail;
             }
-            Repr::Binary(v) => {
+            ReprView::Binary(v) => {
                 out.extend_from_slice(v);
                 return Ok(());
             }
@@ -215,16 +215,16 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 }
 
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match &elem.0 {
-        Repr::Int(n) if (0..=255).contains(n) => {
-            out.push(*n as u8);
+    match elem.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => {
+            out.push(n as u8);
             Ok(())
         }
-        Repr::Binary(v) => {
+        ReprView::Binary(v) => {
             out.extend_from_slice(v);
             Ok(())
         }
-        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
         _ => Err(badarg()),
     }
 }
@@ -259,7 +259,7 @@ pub fn bif_prim_buffer_new() -> Result<Term, Exception> {
 /// `total_size = enif_ioq_size(queue) + accumulated_bytes`.
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_size(buf: Term) -> Result<Term, Exception> {
-    with_buf(&buf, |v| Ok(Term(Repr::Int(v.len() as i64))))
+    with_buf(&buf, |v| Ok(Term::int(v.len() as i64)))
 }
 
 // ---------------------------------------------------------------------------
@@ -276,8 +276,8 @@ pub fn bif_prim_buffer_size(buf: Term) -> Result<Term, Exception> {
 /// `copy_from_queue` then `enif_ioq_deq`.
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "copying_read", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Exception> {
-    let n = match &size.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let n = match size.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
     };
     with_buf(&buf, |v| {
@@ -320,8 +320,8 @@ pub fn bif_prim_buffer_write(buf: Term, iodata: Term) -> Result<Term, Exception>
 /// OTP source: `prim_buffer_nif.c` `skip_nif` -- `enif_ioq_deq`.
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
-    let n = match &size.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let n = match size.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
     };
     with_buf(&buf, |v| {
@@ -366,8 +366,8 @@ pub fn bif_prim_buffer_wipe(buf: Term) -> Result<Term, Exception> {
 /// `memchr` across the iovec segments.
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, Exception> {
-    let byte = match &needle.0 {
-        Repr::Int(n) if (0..=255).contains(n) => *n as u8,
+    let byte = match needle.view() {
+        ReprView::Int(n) if (0..=255).contains(&n) => n as u8,
         _ => return Err(badarg()),
     };
     with_buf(&buf, |v| match v.iter().position(|&b| b == byte) {
@@ -379,7 +379,7 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
                     .clone();
                 Term::atom(a)
             },
-            Term(Repr::Int(idx as i64)),
+            Term::int(idx as i64),
         ])),
         None => Ok(atom_not_found()),
     })

@@ -52,7 +52,7 @@ pub(crate) fn badarg() -> Exception {
 fn badarg_with_key(key: Term) -> Exception {
     static BADARG: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let tag = Term::atom(cached_atom("badarg", &BADARG));
-    let value = dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![tag, key])));
+    let value = dreamvm_term::Term::tuple(vec![tag, key]);
     Exception::error(value)
 }
 

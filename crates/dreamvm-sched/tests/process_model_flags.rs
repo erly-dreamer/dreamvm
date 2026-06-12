@@ -35,7 +35,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -101,8 +101,8 @@ fn run_fixture(fixture_name: &str) -> Term {
 
 /// Assert the return value is the atom `pass`.
 fn assert_pass(result: &Term, fixture_name: &str) {
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "pass" => {}
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!("{fixture_name}: expected `pass`, got {other:?}"),
     }
 }

@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::registry::{EtsRegistry, TableId, parse_table_options};
@@ -69,9 +69,9 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
     if !tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
         return;
     }
-    let table_name = match &table_arg.0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_string(),
-        Repr::Int(n) => format!("tid:{n}"),
+    let table_name = match table_arg.view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_string(),
+        ReprView::Int(n) => format!("tid:{n}"),
         _ => return, // non-atom, non-tid table id: skip
     };
     // Only trace tables relevant to pg / Phoenix.PubSub.
@@ -174,8 +174,8 @@ fn shim_insert_2(
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     // Extract key from the tuple being inserted for the trace (first element of the tuple).
-    let key_for_trace: Term = match &args[1].0 {
-        Repr::Tuple(elems) if !elems.is_empty() => elems[0].clone(),
+    let key_for_trace: Term = match args[1].view() {
+        ReprView::Tuple(elems) if !elems.is_empty() => elems[0].clone(),
         _ => args[1].clone(),
     };
     trace_ets_pg("insert", &args[0], &key_for_trace, None);
@@ -233,15 +233,15 @@ fn shim_lookup_2(
         .map_err(|e| e.into_exception())?;
     // Log result summary: found vs not-found.
     if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
-        let table_name = match &args[0].0 {
-            Repr::Atom(idx) => idx.atom().as_str().to_string(),
+        let table_name = match args[0].view() {
+            ReprView::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
         };
         if table_name.contains("PubSub")
             || table_name.contains("pg")
             || table_name.starts_with("Elixir.")
         {
-            let is_empty = matches!(&result.0, Repr::Nil);
+            let is_empty = matches!(result.view(), ReprView::Nil);
             tracing::trace!(
                 target: "dreamvm_ets::pg_shim",
                 op = "lookup-result",
@@ -277,8 +277,8 @@ fn shim_whereis_1(
     // OTP `ets_whereis_1` (`erl_db.c::ets_whereis_1`): non-atom arg ->
     // badarg; atom with no named table -> `undefined`; atom with a named
     // table -> the tid.
-    let name = match &args[0].0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_string(),
+    let name = match args[0].view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     match ets
@@ -477,8 +477,8 @@ fn shim_info_2(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    let key_str = match &args[1].0 {
-        Repr::Atom(idx) => idx.atom().as_str().to_string(),
+    let key_str = match args[1].view() {
+        ReprView::Atom(idx) => idx.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // OTP `erl_db.c::ets_info_2`: when the table does not exist, return the
@@ -515,8 +515,8 @@ fn shim_select_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match &args[2].0 {
-        Repr::Int(n) => *n,
+    let limit = match args[2].view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     ets.read()
@@ -555,8 +555,8 @@ fn shim_select_reverse_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match &args[2].0 {
-        Repr::Int(n) => *n,
+    let limit = match args[2].view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     ets.read()
@@ -643,8 +643,8 @@ fn shim_match_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match &args[2].0 {
-        Repr::Int(n) => *n,
+    let limit = match args[2].view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     ets.read()
@@ -671,8 +671,8 @@ fn shim_match_object_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let limit = match &args[2].0 {
-        Repr::Int(n) => *n,
+    let limit = match args[2].view() {
+        ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
     ets.read()
@@ -711,8 +711,8 @@ fn shim_lookup_element_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let pos = match &args[2].0 {
-        Repr::Int(n) if *n >= 1 => *n as usize,
+    let pos = match args[2].view() {
+        ReprView::Int(n) if n >= 1 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     trace_ets_pg("lookup_element", &args[0], &args[1], None);
@@ -722,8 +722,8 @@ fn shim_lookup_element_3(
         .lookup_element(&args[0], caller, args[1].clone(), pos)
         .map_err(|e| e.into_exception());
     if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
-        let table_name = match &args[0].0 {
-            Repr::Atom(idx) => idx.atom().as_str().to_string(),
+        let table_name = match args[0].view() {
+            ReprView::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
         };
         if table_name.contains("PubSub")
@@ -759,8 +759,8 @@ fn shim_lookup_element_default_4(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 4);
-    let pos = match &args[2].0 {
-        Repr::Int(n) if *n >= 1 => *n as usize,
+    let pos = match args[2].view() {
+        ReprView::Int(n) if n >= 1 => n as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     trace_ets_pg("lookup_element_default", &args[0], &args[1], None);
@@ -770,8 +770,8 @@ fn shim_lookup_element_default_4(
         .lookup_element_default(&args[0], caller, args[1].clone(), pos, args[3].clone())
         .map_err(|e| e.into_exception());
     if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
-        let table_name = match &args[0].0 {
-            Repr::Atom(idx) => idx.atom().as_str().to_string(),
+        let table_name = match args[0].view() {
+            ReprView::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
         };
         if table_name.contains("PubSub")
@@ -809,8 +809,8 @@ fn shim_give_away_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let new_owner = match &args[1].0 {
-        Repr::Pid(p) => p.inner().clone(),
+    let new_owner = match args[1].view() {
+        ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // give_away is &self (only mutates per-table owner field): read lock.
@@ -977,19 +977,19 @@ fn file_bytes_to_term(bytes: &[u8]) -> Result<Term, Exception> {
 }
 
 fn flatten_charlist_or_binary(t: &Term) -> Option<String> {
-    match &t.0 {
-        Repr::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-        Repr::Nil | Repr::Cons(_) => {
+    match t.view() {
+        ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        ReprView::Nil | ReprView::Cons(_, _) => {
             // Charlist: collect integer chars.
             let mut chars = Vec::new();
             let mut cur = t;
             loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(cell) => {
-                        let (h, tail) = cell.as_ref();
-                        match &h.0 {
-                            Repr::Int(n) if (0..=127).contains(n) => chars.push(*n as u8),
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(cell_h, cell_t) => {
+                        let (h, tail) = (cell_h, cell_t);
+                        match h.view() {
+                            ReprView::Int(n) if (0..=127).contains(&n) => chars.push(n as u8),
                             _ => return None,
                         }
                         cur = tail;
@@ -1109,9 +1109,9 @@ fn shim_file2tab_1(
     })?;
 
     // Decode {tab2file_v1, Info, Objects}.
-    let (info_term, objects_term) = match &payload.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => match &elems[0].0 {
-            Repr::Atom(a) if a.atom().as_str() == "tab2file_v1" => {
+    let (info_term, objects_term) = match payload.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
+            ReprView::Atom(a) if a.atom().as_str() == "tab2file_v1" => {
                 (elems[1].clone(), elems[2].clone())
             }
             _ => {
@@ -1145,10 +1145,10 @@ fn shim_file2tab_1(
     let reg = ets.read().expect("ets registry lock poisoned");
     let mut cur = &objects_term;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (obj, tail) = cell.as_ref();
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (obj, tail) = (cell_h, cell_t);
                 reg.insert(&tid_term, caller, obj.clone())
                     .map_err(|e| e.into_exception())?;
                 cur = tail;
@@ -1168,12 +1168,12 @@ fn shim_file2tab_1(
 fn info_lookup<'a>(info: &'a Term, key: &str) -> Option<&'a Term> {
     let mut cur = info;
     loop {
-        match &cur.0 {
-            Repr::Cons(cell) => {
-                let (item, tail) = cell.as_ref();
-                if let Repr::Tuple(pair) = &item.0
+        match cur.view() {
+            ReprView::Cons(cell_h, cell_t) => {
+                let (item, tail) = (cell_h, cell_t);
+                if let ReprView::Tuple(pair) = item.view()
                     && pair.len() == 2
-                    && let Repr::Atom(k) = &pair[0].0
+                    && let ReprView::Atom(k) = pair[0].view()
                     && k.atom().as_str() == key
                 {
                     return Some(&pair[1]);
@@ -1187,8 +1187,8 @@ fn info_lookup<'a>(info: &'a Term, key: &str) -> Option<&'a Term> {
 
 /// Returns `true` if the info value at `key` is the atom `true`.
 fn info_flag(info: &Term, key: &str) -> bool {
-    matches!(info_lookup(info, key).map(|v| &v.0),
-        Some(Repr::Atom(a)) if a.atom().as_str() == "true")
+    matches!(info_lookup(info, key).map(|v| v.view()),
+        Some(ReprView::Atom(a)) if a.atom().as_str() == "true")
 }
 
 /// Reconstruct the table name and a full `ets:new/2` options term from a
@@ -1205,8 +1205,8 @@ fn build_opts_from_info(info: &Term) -> (Term, Term) {
         .cloned()
         .unwrap_or_else(|| atom_term("ets_table"));
 
-    let type_atom = match info_lookup(info, "type").map(|v| &v.0) {
-        Some(Repr::Atom(t)) => match t.atom().as_str() {
+    let type_atom = match info_lookup(info, "type").map(|v| v.view()) {
+        Some(ReprView::Atom(t)) => match t.atom().as_str() {
             "ordered_set" => atom_term("ordered_set"),
             "bag" => atom_term("bag"),
             "duplicate_bag" => atom_term("duplicate_bag"),
@@ -1215,8 +1215,8 @@ fn build_opts_from_info(info: &Term) -> (Term, Term) {
         _ => atom_term("set"),
     };
 
-    let protection = match info_lookup(info, "protection").map(|v| &v.0) {
-        Some(Repr::Atom(p)) => match p.atom().as_str() {
+    let protection = match info_lookup(info, "protection").map(|v| v.view()) {
+        Some(ReprView::Atom(p)) => match p.atom().as_str() {
             "private" => atom_term("private"),
             "public" => atom_term("public"),
             _ => atom_term("protected"),
@@ -1248,8 +1248,8 @@ fn build_opts_from_info(info: &Term) -> (Term, Term) {
             atom_term("true"),
         ]));
     }
-    if let Some(Repr::Int(n)) = info_lookup(info, "keypos").map(|v| &v.0) {
-        opts.push(Term::tuple(vec![atom_term("keypos"), Term(Repr::Int(*n))]));
+    if let Some(ReprView::Int(n)) = info_lookup(info, "keypos").map(|v| v.view()) {
+        opts.push(Term::tuple(vec![atom_term("keypos"), Term::int(n)]));
     }
 
     (name, list_from_vec(opts))
@@ -1937,6 +1937,7 @@ impl Default for EtsHoBifTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprOwned;
 
     // -----------------------------------------------------------------------
     // ETS_BIF_REGISTRY coverage
@@ -2143,8 +2144,8 @@ mod tests {
     fn whereis_returns_undefined_for_unknown_name() {
         let ets = make_ets();
         let res = shim_whereis_1(&caller_pid(), &[atom_arg("no_such_table")], &ets).unwrap();
-        match res.into_repr() {
-            Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "undefined"),
+        match res.into_repr_owned() {
+            ReprOwned::Atom(idx) => assert_eq!(idx.atom().as_str(), "undefined"),
             other => panic!("expected `undefined` atom, got {other:?}"),
         }
     }
@@ -2179,7 +2180,7 @@ mod tests {
     #[test]
     fn whereis_raises_badarg_for_non_atom() {
         let ets = make_ets();
-        let err = shim_whereis_1(&caller_pid(), &[Term(Repr::Int(42))], &ets).expect_err("badarg");
+        let err = shim_whereis_1(&caller_pid(), &[Term::int(42)], &ets).expect_err("badarg");
         assert!(
             format!("{err:?}").contains("badarg"),
             "non-atom whereis arg must raise badarg (got {err:?})",
@@ -2212,8 +2213,8 @@ mod tests {
             &ets,
         )
         .expect("ets:info/2 on missing table must not raise");
-        match res.into_repr() {
-            Repr::Atom(idx) => assert_eq!(
+        match res.into_repr_owned() {
+            ReprOwned::Atom(idx) => assert_eq!(
                 idx.atom().as_str(),
                 "undefined",
                 "ets:info(missing, key) must return `undefined`",
@@ -2229,8 +2230,8 @@ mod tests {
         let ets = make_ets();
         let res = shim_info_1(&caller_pid(), &[atom_arg("schema")], &ets)
             .expect("ets:info/1 on missing table must not raise");
-        match res.into_repr() {
-            Repr::Atom(idx) => assert_eq!(
+        match res.into_repr_owned() {
+            ReprOwned::Atom(idx) => assert_eq!(
                 idx.atom().as_str(),
                 "undefined",
                 "ets:info(missing) must return `undefined`",
@@ -2258,8 +2259,8 @@ mod tests {
         )
         .expect("ets:info/2 on existing table must not raise");
         // type is 'set' (the default)
-        match res.into_repr() {
-            Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "set"),
+        match res.into_repr_owned() {
+            ReprOwned::Atom(idx) => assert_eq!(idx.atom().as_str(), "set"),
             other => panic!("expected `set` atom for type info, got {other:?}"),
         }
     }
@@ -2281,12 +2282,12 @@ mod tests {
             tuple_arg(vec![atom_arg("type"), atom_arg("ordered_set")]),
             tuple_arg(vec![atom_arg("protection"), atom_arg("public")]),
             tuple_arg(vec![atom_arg("named_table"), atom_arg("true")]),
-            tuple_arg(vec![atom_arg("keypos"), Term(Repr::Int(2))]),
+            tuple_arg(vec![atom_arg("keypos"), Term::int(2)]),
             tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
             tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
         ]);
         let (name, opts_term) = build_opts_from_info(&info);
-        assert!(matches!(&name.0, Repr::Atom(a) if a.atom().as_str() == "saved"));
+        assert!(matches!(name.view(), ReprView::Atom(a) if a.atom().as_str() == "saved"));
         let opts = parse_table_options(&opts_term).expect("rebuilt opts must parse");
         assert_eq!(opts.table_type, crate::TableType::OrderedSet);
         assert_eq!(opts.access, crate::AccessMode::Public);
@@ -2313,7 +2314,7 @@ mod tests {
         let opts_term = list_arg(vec![
             atom_arg("ordered_set"),
             atom_arg("public"),
-            tuple_arg(vec![atom_arg("keypos"), Term(Repr::Int(2))]),
+            tuple_arg(vec![atom_arg("keypos"), Term::int(2)]),
             tuple_arg(vec![atom_arg("read_concurrency"), atom_arg("true")]),
             tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
         ]);
@@ -2329,7 +2330,7 @@ mod tests {
             .insert(
                 &tid,
                 &caller_pid(),
-                tuple_arg(vec![atom_arg("a"), Term(Repr::Int(1))]),
+                tuple_arg(vec![atom_arg("a"), Term::int(1)]),
             )
             .unwrap();
 
@@ -2337,22 +2338,26 @@ mod tests {
             .expect("tab2file must succeed");
         let restored =
             shim_file2tab_1(&caller_pid(), &[filename], &ets).expect("file2tab must succeed");
-        let new_tid = match &restored.0 {
-            Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        let new_tid = match restored.view() {
+            ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
             other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
         };
 
         let info_of = |key: &str| -> Term {
             shim_info_2(&caller_pid(), &[new_tid.clone(), atom_arg(key)], &ets).unwrap()
         };
-        let is_atom = |t: &Term, s: &str| matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == s);
+        let is_atom =
+            |t: &Term, s: &str| matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == s);
 
         assert!(is_atom(&info_of("type"), "ordered_set"));
         assert!(is_atom(&info_of("protection"), "public"));
         assert!(is_atom(&info_of("read_concurrency"), "true"));
         assert!(is_atom(&info_of("write_concurrency"), "true"));
         let keypos = info_of("keypos");
-        assert!(matches!(&keypos.0, Repr::Int(2)), "keypos must round-trip");
+        assert!(
+            matches!(keypos.view(), ReprView::Int(2)),
+            "keypos must round-trip"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

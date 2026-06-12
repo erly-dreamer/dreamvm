@@ -421,15 +421,14 @@ pub fn down_message(
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Term {
-    use dreamvm_term::Repr;
     let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
     let process_idx = atom_table
         .intern("process")
         .expect("atom table cap exceeded");
     Term::tuple(vec![
-        Term(Repr::Atom(down_idx)),
+        Term::atom_indexed(down_idx),
         Term::reference(Ref::new(ref_id.clone())),
-        Term(Repr::Atom(process_idx)),
+        Term::atom_indexed(process_idx),
         Term::pid(pid.clone()),
         reason,
     ])
@@ -443,7 +442,7 @@ pub fn down_message(
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprOwned, ReprView, Term};
     use erly_symbols::Atom;
 
     fn make_ref(n: u32) -> ErlRef {
@@ -616,26 +615,26 @@ mod tests {
         let msg = down_message(&r, &pid, reason.clone(), &at);
 
         // Expect a 5-tuple {'DOWN', Ref, process, Pid, Reason}.
-        let Repr::Tuple(elems) = msg.into_repr() else {
+        let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("down_message must return a tuple");
         };
         assert_eq!(elems.len(), 5);
         let down_idx = at.intern("DOWN").expect("intern");
         assert!(
-            matches!(&elems[0].0, Repr::Atom(a) if a == &down_idx),
+            matches!(elems[0].view(), ReprView::Atom(a) if a == &down_idx),
             "first element must be 'DOWN'"
         );
         assert!(
-            matches!(&elems[1].0, Repr::Ref(_)),
+            matches!(elems[1].view(), ReprView::Ref(_)),
             "second element must be a ref"
         );
         let process_idx = at.intern("process").expect("intern");
         assert!(
-            matches!(&elems[2].0, Repr::Atom(a) if a == &process_idx),
+            matches!(elems[2].view(), ReprView::Atom(a) if a == &process_idx),
             "third element must be 'process'"
         );
         assert!(
-            matches!(&elems[3].0, Repr::Pid(_)),
+            matches!(elems[3].view(), ReprView::Pid(_)),
             "fourth element must be a pid"
         );
     }
@@ -659,7 +658,7 @@ mod tests {
             Signal::Down {
                 ref_id: r.clone(),
                 pid: pid.clone(),
-                reason: Term(Repr::Nil),
+                reason: Term::nil(),
             },
             Signal::Monitor {
                 ref_id: r.clone(),
@@ -675,7 +674,7 @@ mod tests {
                 id: 1,
             },
             Signal::SystemTask {
-                request_id: Term(Repr::Int(1)),
+                request_id: Term::int(1),
                 requester: pid.clone(),
                 kind: SystemTaskKind::GarbageCollect,
             },

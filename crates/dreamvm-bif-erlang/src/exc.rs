@@ -133,25 +133,25 @@ pub fn bif_error_3(reason: Term, call_args: Term, options: Term) -> Result<Term,
 ///
 /// OTP reference: `bif.c:1457-1478` (`error_3`).
 fn extract_error_info(options: &Term) -> Option<Term> {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let mut cursor = options;
     let mut result: Option<Term> = None;
 
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let head = &pair.0;
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                let head = &pair_h;
                 // Each element must be a 2-tuple `{error_info, Map}`.
-                if let Repr::Tuple(elems) = &head.0
+                if let ReprView::Tuple(elems) = head.view()
                     && elems.len() == 2
-                    && let Repr::Atom(tag) = &elems[0].0
+                    && let ReprView::Atom(tag) = elems[0].view()
                     && tag.atom().as_str() == "error_info"
                     && elems[1].is_map()
                 {
                     result = Some(elems[1].clone());
                 }
-                cursor = &pair.1;
+                cursor = pair_t;
             }
             // Improper list: invalidate any candidate found so far, per OTP.
             _ => {
@@ -200,7 +200,7 @@ pub fn bif_exit(reason: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{Repr, SortedMap, Term};
+    use dreamvm_term::{SortedMap, Term};
 
     // -----------------------------------------------------------------------
     // extract_error_info
@@ -218,11 +218,11 @@ mod tests {
     /// `error_info` is invalidated.
     #[test]
     fn extract_error_info_improper_list_returns_none() {
-        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
+        let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
         let good_entry = Term::tuple(vec![ei_atom, map]);
         // [{error_info, #{}} | not_a_list]  -- improper tail
-        let improper = Term::cons(good_entry, Term(Repr::Int(99)));
+        let improper = Term::cons(good_entry, Term::int(99));
         assert_eq!(extract_error_info(&improper), None);
     }
 
@@ -243,7 +243,7 @@ mod tests {
     /// OTP: `bif.c:1480` -- `if (is_value(error_info))` branches to EXC_ERROR_3.
     #[test]
     fn extract_error_info_valid_entry_returns_map() {
-        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
+        let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
         let entry = Term::tuple(vec![ei_atom, map.clone()]);
         let list = Term::cons(entry, Term::nil());
@@ -273,7 +273,7 @@ mod tests {
     fn error_3_with_error_info_map_captured_in_exception() {
         let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
         let args = Term::nil();
-        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
+        let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
         let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
         let entry = Term::tuple(vec![ei_atom, map.clone()]);
         let options = Term::cons(entry, Term::nil());

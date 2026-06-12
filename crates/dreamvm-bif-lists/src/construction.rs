@@ -4,7 +4,7 @@
 //! `subtract/2`, `delete/2`, `droplast/1`, `duplicate/2`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term, format_float_scientific};
+use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
@@ -17,10 +17,10 @@ pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
     let mut acc = Vec::new();
     let mut cur: Term = list.clone();
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Some(acc),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Some(acc),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 acc.push(head);
                 cur = tail;
             }
@@ -49,22 +49,20 @@ pub(crate) fn vec_to_list(elems: Vec<Term>) -> Term {
 ///
 /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus`.
 fn add_terms(acc: &Term, elem: &Term) -> Result<Term, Exception> {
-    match (&acc.0, &elem.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            if let Some(sum) = x.checked_add(*y) {
+    match (acc.view(), elem.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            if let Some(sum) = x.checked_add(y) {
                 Ok(Term::from(sum))
             } else {
-                Ok(Term::bigint_or_int(
-                    NumBigInt::from(*x) + NumBigInt::from(*y),
-                ))
+                Ok(Term::bigint_or_int(NumBigInt::from(x) + NumBigInt::from(y)))
             }
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa + fb)),
-        (Repr::Float(fa), _) => match as_bigint(elem) {
+        (ReprView::Float(fa), ReprView::Float(fb)) => Ok(Term::from(fa + fb)),
+        (ReprView::Float(fa), _) => match as_bigint(elem) {
             Some(bi) => Ok(Term::from(fa + bigint_to_f64(&bi))),
             None => Err(Exception::badarith_no_interner()),
         },
-        (_, Repr::Float(fb)) => match as_bigint(acc) {
+        (_, ReprView::Float(fb)) => match as_bigint(acc) {
             Some(ai) => Ok(Term::from(bigint_to_f64(&ai) + fb)),
             None => Err(Exception::badarith_no_interner()),
         },
@@ -78,9 +76,9 @@ fn add_terms(acc: &Term, elem: &Term) -> Result<Term, Exception> {
 /// Coerce an integer `Term` (`Int` or `BigInt`) to a `NumBigInt`; `None` for
 /// any non-integer variant.
 fn as_bigint(t: &Term) -> Option<NumBigInt> {
-    match &t.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(b) => Some((**b).clone()),
+    match t.view() {
+        ReprView::Int(n) => Some(NumBigInt::from(n)),
+        ReprView::BigInt(b) => Some((*b).clone()),
         _ => None,
     }
 }
@@ -176,10 +174,10 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
     let mut acc = tail;
     let mut cur = list;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => return Ok(acc),
-            Repr::Cons(cell) => {
-                let (head, rest) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(acc),
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, rest) = (cell_h, cell_t);
                 acc = Term::cons(head, acc);
                 cur = rest;
             }
@@ -216,22 +214,22 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 3)]
 pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
     // Clause 1: reverse([]) -> [].
-    let (first, rest) = match list.into_repr() {
-        Repr::Nil => return Ok(Term(Repr::Nil)),
-        Repr::Cons(cell) => *cell,
+    let (first, rest) = match list.into_repr_owned() {
+        ReprOwned::Nil => return Ok(Term::nil()),
+        ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
         // Non-list argument matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
     };
     // Clause 2: reverse([_]) -> [_] (single element, proper tail).
-    let (second, tail) = match rest.into_repr() {
-        Repr::Nil => return Ok(Term::cons(first, Term(Repr::Nil))),
-        Repr::Cons(cell) => *cell,
+    let (second, tail) = match rest.into_repr_owned() {
+        ReprOwned::Nil => return Ok(Term::cons(first, Term::nil())),
+        ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
         // Single-element improper list `[X | Y]` matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
     };
     // Clauses 3 + 4: 2+ elements. `[A, B]` -> `[B, A]`; `[A, B | L]` ->
     // reverse(L, [B, A]). reverse/2 raises `badarg` on an improper `L`.
-    let acc = Term::cons(second, Term::cons(first, Term(Repr::Nil)));
+    let acc = Term::cons(second, Term::cons(first, Term::nil()));
     bif_reverse_2_inner(tail, acc)
 }
 
@@ -286,14 +284,14 @@ pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
 
 /// Recursive core of `append/1`, mirroring the OTP clauses exactly.
 fn append_1_inner(term: Term) -> Result<Term, Exception> {
-    match term.into_repr() {
+    match term.into_repr_owned() {
         // append([]) -> []
-        Repr::Nil => Ok(Term(Repr::Nil)),
-        Repr::Cons(cell) => {
-            let (head, tail) = *cell;
-            match tail.0 {
+        ReprOwned::Nil => Ok(Term::nil()),
+        ReprOwned::Cons(cell_h, cell_t) => {
+            let (head, tail) = (cell_h, cell_t);
+            match tail.view() {
                 // append([E]) -> E  (last element returned as-is, any term).
-                Repr::Nil => Ok(head),
+                ReprView::Nil => Ok(head),
                 // append([H|T]) -> H ++ append(T).
                 _ => {
                     let rest = append_1_inner(tail)?;
@@ -346,14 +344,14 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
 /// list X    -> the list elements appended as-is (string passthrough)
 /// Raises badarg on any other type (matching OTP's guard failure).
 fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
-    match elem.into_repr() {
-        Repr::Atom(a) => {
+    match elem.into_repr_owned() {
+        ReprOwned::Atom(a) => {
             for byte in a.atom().as_str().bytes() {
                 out.push(Term::from(byte as i64));
             }
             Ok(())
         }
-        Repr::Int(n) => {
+        ReprOwned::Int(n) => {
             // integer_to_list semantics: decimal representation.
             let s = format!("{n}");
             for byte in s.bytes() {
@@ -361,7 +359,7 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             }
             Ok(())
         }
-        Repr::Float(f) => {
+        ReprOwned::Float(f) => {
             // float_to_list/1 semantics: C `%.20e` scientific form.
             // OTP source: `lib/stdlib/src/lists.erl:1285`
             // `thing_to_list(X) when is_float(X) -> float_to_list(X)`.
@@ -371,14 +369,14 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             }
             Ok(())
         }
-        Repr::Nil => {
+        ReprOwned::Nil => {
             // Empty list: nothing to append.
             Ok(())
         }
-        Repr::Cons(cell) => {
+        ReprOwned::Cons(cell_h, cell_t) => {
             // List element: append as-is (assumed to be a charlist/string).
             // Reconstruct the Cons term and walk it with term_to_vec.
-            let list_term = Term(Repr::Cons(cell));
+            let list_term = Term::cons(cell_h, cell_t);
             let inner = term_to_vec(&list_term).ok_or_else(Exception::badarg_no_interner)?;
             out.extend(inner);
             Ok(())
@@ -414,23 +412,23 @@ pub fn bif_flatten_1(list: Term) -> Result<Term, Exception> {
 /// push its tail first and its head second (so head is processed next).
 fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     // Validate that the top-level input is a list (Nil or Cons).
-    match &list.0 {
-        Repr::Nil | Repr::Cons(_) => {}
+    match list.view() {
+        ReprView::Nil | ReprView::Cons(_, _) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     // Work stack: each item is a Term awaiting processing.
     let mut stack: Vec<Term> = vec![list];
     while let Some(item) = stack.pop() {
-        match item.into_repr() {
-            Repr::Nil => {
+        match item.into_repr_owned() {
+            ReprOwned::Nil => {
                 // End of a (sub)list: nothing to emit.
             }
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 // Push tail first so head is processed next.
                 stack.push(tail);
-                match head.0 {
-                    Repr::Cons(_) | Repr::Nil => {
+                match head.view() {
+                    ReprView::Cons(_, _) | ReprView::Nil => {
                         // Head is itself a list: push it to be flattened.
                         stack.push(head);
                     }
@@ -460,7 +458,7 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 /// Raises `badarg` if either argument is not a list.
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 2, cost = 3)]
 pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
-    if !matches!(tail.0, Repr::Nil | Repr::Cons(_)) {
+    if !matches!(tail.view(), ReprView::Nil | ReprView::Cons(_, _)) {
         return Err(Exception::badarg_no_interner());
     }
     let mut result = Vec::new();
@@ -489,12 +487,12 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     let mut last: Option<Term> = None;
     loop {
-        match cur.into_repr() {
-            Repr::Cons(cell) => {
-                last = Some(cell.0);
-                cur = cell.1;
+        match cur.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => {
+                last = Some(cell_h);
+                cur = cell_t;
             }
-            Repr::Nil => {
+            ReprOwned::Nil => {
                 return last.ok_or_else(Exception::function_clause_no_interner);
             }
             _ => return Err(Exception::function_clause_no_interner()),
@@ -517,20 +515,20 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
 /// and `lists:nth(5, [a])` all raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "nth", arity = 2, cost = 3)]
 pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
-    let n_int = match n.0 {
-        Repr::Int(v) if v >= 1 => v as usize,
+    let n_int = match n.view() {
+        ReprView::Int(v) if v >= 1 => v as usize,
         _ => return Err(Exception::function_clause_no_interner()),
     };
     let mut cur = list;
     let mut remaining = n_int;
     loop {
-        match cur.into_repr() {
-            Repr::Cons(cell) => {
+        match cur.into_repr_owned() {
+            ReprOwned::Cons(cell_h, cell_t) => {
                 remaining -= 1;
                 if remaining == 0 {
-                    return Ok(cell.0);
+                    return Ok(cell_h);
                 }
-                cur = cell.1;
+                cur = cell_t;
             }
             _ => return Err(Exception::function_clause_no_interner()),
         }
@@ -548,29 +546,29 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
 /// N < 0, N > length, or non-list / non-integer arguments.
 #[dreamvm_bif_macro::bif(module = "lists", name = "nthtail", arity = 2, cost = 3)]
 pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
-    let n_int = match n.0 {
-        Repr::Int(v) if v >= 0 => v as usize,
+    let n_int = match n.view() {
+        ReprView::Int(v) if v >= 0 => v as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if n_int == 0 {
         // Validate it's a list (including empty).
-        match &list.0 {
-            Repr::Nil | Repr::Cons(_) => return Ok(list),
+        match list.view() {
+            ReprView::Nil | ReprView::Cons(_, _) => return Ok(list),
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
     let mut cur = list;
     let mut remaining = n_int;
     loop {
-        match cur.into_repr() {
-            Repr::Cons(cell) => {
+        match cur.into_repr_owned() {
+            ReprOwned::Cons(_cell_h, cell_t) => {
                 remaining -= 1;
                 if remaining == 0 {
-                    return Ok(cell.1);
+                    return Ok(cell_t);
                 }
-                cur = cell.1;
+                cur = cell_t;
             }
-            Repr::Nil => return Err(Exception::badarg_no_interner()),
+            ReprOwned::Nil => return Err(Exception::badarg_no_interner()),
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
@@ -590,16 +588,18 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
     let mut p = prefix;
     let mut l = list;
     loop {
-        match (p.into_repr(), l.into_repr()) {
-            (Repr::Nil, Repr::Nil) | (Repr::Nil, Repr::Cons(_)) => return Ok(true_term()),
-            (Repr::Cons(pc), Repr::Cons(lc)) => {
-                if pc.0 != lc.0 {
+        match (p.into_repr_owned(), l.into_repr_owned()) {
+            (ReprOwned::Nil, ReprOwned::Nil) | (ReprOwned::Nil, ReprOwned::Cons(_, _)) => {
+                return Ok(true_term());
+            }
+            (ReprOwned::Cons(pc_h, pc_t), ReprOwned::Cons(lc_h, lc_t)) => {
+                if pc_h != lc_h {
                     return Ok(false_term());
                 }
-                p = pc.1;
-                l = lc.1;
+                p = pc_t;
+                l = lc_t;
             }
-            (Repr::Cons(_), Repr::Nil) => return Ok(false_term()),
+            (ReprOwned::Cons(_, _), ReprOwned::Nil) => return Ok(false_term()),
             // Non-list prefix: badarg. Non-list list with empty prefix: false
             // (OTP: `prefix([_|_], List) when is_list(List) -> false` only
             // fires when List is a list -- so non-list List is function_clause).
@@ -706,8 +706,8 @@ pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
 /// Raises `badarg` on N < 0 or non-integer N.
 #[dreamvm_bif_macro::bif(module = "lists", name = "duplicate", arity = 2, cost = 3)]
 pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
-    let count = match n.0 {
-        Repr::Int(v) if v >= 0 => v as usize,
+    let count = match n.view() {
+        ReprView::Int(v) if v >= 0 => v as usize,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let elems: Vec<Term> = (0..count).map(|_| elem.clone()).collect();
@@ -795,12 +795,12 @@ pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
     let mut acc = Term::from(0i64);
     let mut cur = list;
     loop {
-        match cur.into_repr() {
+        match cur.into_repr_owned() {
             // sum([], Sum) -> Sum.
-            Repr::Nil => return Ok(acc),
+            ReprOwned::Nil => return Ok(acc),
             // sum([H|T], Sum) -> sum(T, Sum + H).
-            Repr::Cons(cell) => {
-                let (head, rest) = *cell;
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, rest) = (cell_h, cell_t);
                 acc = add_terms(&acc, &head)?;
                 cur = rest;
             }
@@ -849,8 +849,8 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     let mut xs = Vec::with_capacity(elems.len());
     let mut ys = Vec::with_capacity(elems.len());
     for elem in elems {
-        match elem.into_repr() {
-            Repr::Tuple(v) if v.len() == 2 => {
+        match elem.into_repr_owned() {
+            ReprOwned::Tuple(v) if v.len() == 2 => {
                 let mut it = v.into_iter();
                 xs.push(it.next().unwrap());
                 ys.push(it.next().unwrap());
@@ -904,8 +904,8 @@ pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {
     let mut ys = Vec::with_capacity(elems.len());
     let mut zs = Vec::with_capacity(elems.len());
     for elem in elems {
-        match elem.into_repr() {
-            Repr::Tuple(v) if v.len() == 3 => {
+        match elem.into_repr_owned() {
+            ReprOwned::Tuple(v) if v.len() == 3 => {
                 let mut it = v.into_iter();
                 xs.push(it.next().unwrap());
                 ys.push(it.next().unwrap());

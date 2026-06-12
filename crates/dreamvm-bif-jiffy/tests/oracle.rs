@@ -38,7 +38,7 @@
 use std::str::FromStr;
 
 use dreamvm_bif_jiffy::{bif_decode_inner, bif_encode_inner};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads the `function` extra field.
@@ -143,7 +143,7 @@ fn parse_encode_arg(s: &str) -> Term {
         return terms
             .into_iter()
             .rev()
-            .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail));
     }
     if let Some(rest) = s.strip_prefix("binary_bytes:") {
         // Non-UTF-8 binary: decimal byte values separated by '.'.
@@ -329,10 +329,10 @@ fn assert_reason(name: &str, reason: &Term, expected: &ExpectedReason) {
                 "oracle entry {name:?}: expected exception reason {want:?}, got {reason:?}"
             );
         }
-        ExpectedReason::InvalidJsonShape => match &reason.0 {
-            Repr::Tuple(elems)
+        ExpectedReason::InvalidJsonShape => match reason.view() {
+            ReprView::Tuple(elems)
                 if elems.len() == 2
-                    && matches!(elems[0].0, Repr::Int(_))
+                    && matches!(elems[0].view(), ReprView::Int(_))
                     && elems[1] == make_atom("invalid_json") => {}
             other => panic!(
                 "oracle entry {name:?}: expected {{Position, invalid_json}} reason, got {other:?}"
@@ -403,7 +403,7 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                 "true" => ExpectedOutcome::Term(make_atom("true")),
                 "false" => ExpectedOutcome::Term(make_atom("false")),
                 "null" => ExpectedOutcome::Term(make_atom("null")),
-                "[]" => ExpectedOutcome::Term(Term(Repr::Nil)),
+                "[]" => ExpectedOutcome::Term(Term::nil()),
                 other => {
                     if let Ok(n) = other.parse::<i64>() {
                         ExpectedOutcome::Term(Term::from(n))
@@ -473,8 +473,8 @@ fn jiffy_oracle_passes() {
                 let outcome = parse_expected_for_function(&entry.function, expected_str);
                 match outcome {
                     ExpectedOutcome::JsonBytes(expected_bytes) => {
-                        let got_bytes = match &got.0 {
-                            Repr::Binary(b) => (**b).clone(),
+                        let got_bytes = match got.view() {
+                            ReprView::Binary(b) => b.to_vec(),
                             other => panic!(
                                 "oracle entry {:?}: expected Binary output, got {:?}",
                                 entry.name, other

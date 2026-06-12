@@ -53,7 +53,7 @@ use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex as TokioMutex;
 
@@ -253,8 +253,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
         4 => {
             let mut octets = [0u8; 4];
             for (slot, e) in octets.iter_mut().zip(elems) {
-                match &e.0 {
-                    Repr::Int(n) if (0..=255).contains(n) => *slot = *n as u8,
+                match e.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => *slot = n as u8,
                     _ => return Err(badarg()),
                 }
             }
@@ -265,8 +265,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
         8 => {
             let mut segs = [0u16; 8];
             for (slot, e) in segs.iter_mut().zip(elems) {
-                match &e.0 {
-                    Repr::Int(n) if (0..=65535).contains(n) => *slot = *n as u16,
+                match e.view() {
+                    ReprView::Int(n) if (0..=65535).contains(&n) => *slot = n as u16,
                     _ => return Err(badarg()),
                 }
             }
@@ -287,30 +287,30 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// hostname. (Destination hostnames in `gen_udp:send/3,4` are resolved
 /// separately via `crate::tcp::parse_connect_host` + `lookup_host`.)
 fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "any" => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             "loopback" => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             s => s.parse::<IpAddr>().map_err(|_| badarg()),
         },
-        Repr::Binary(b) => {
+        ReprView::Binary(b) => {
             let s = std::str::from_utf8(b).map_err(|_| badarg())?;
             s.parse::<IpAddr>().map_err(|_| badarg())
         }
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let bytes = crate::tcp::collect_list_bytes_pub(t)?;
             let s = String::from_utf8(bytes).map_err(|_| badarg())?;
             s.parse::<IpAddr>().map_err(|_| badarg())
         }
-        Repr::Tuple(elems) => parse_ip_tuple(elems),
+        ReprView::Tuple(elems) => parse_ip_tuple(elems),
         _ => Err(badarg()),
     }
 }
 
 /// Parse a port number term (integer 0..=65535).
 fn parse_port(t: &Term) -> Result<u16, Exception> {
-    match &t.0 {
-        Repr::Int(n) if (0..=65535).contains(n) => Ok(*n as u16),
+    match t.view() {
+        ReprView::Int(n) if (0..=65535).contains(&n) => Ok(n as u16),
         _ => Err(badarg()),
     }
 }
@@ -345,11 +345,11 @@ fn parse_open_opts(opts: &Term) -> Result<OpenOpts, Exception> {
     let mut o = OpenOpts::default();
     let mut current = opts;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                apply_open_opt(&cell.0, &mut o)?;
-                current = &cell.1;
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                apply_open_opt(cell_h, &mut o)?;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -358,15 +358,15 @@ fn parse_open_opts(opts: &Term) -> Result<OpenOpts, Exception> {
 }
 
 fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
-    match &opt.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match opt.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "inet6" => o.inet6 = true,
             "inet" => {} // default; explicit is fine
             _ => {}      // unknown bare-atom options: accept-and-ignore
         },
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let key = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let key = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Err(badarg()),
             };
             match key.as_str() {
@@ -378,20 +378,20 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                     // it appears in the opts list too, ignore it (OTP does).
                 }
                 "recbuf" => {
-                    o.recbuf = Some(match &elems[1].0 {
-                        Repr::Int(n) if *n > 0 => *n as usize,
+                    o.recbuf = Some(match elems[1].view() {
+                        ReprView::Int(n) if n > 0 => n as usize,
                         _ => return Err(badarg()),
                     });
                 }
                 "sndbuf" => {
-                    o.sndbuf = Some(match &elems[1].0 {
-                        Repr::Int(n) if *n > 0 => *n as usize,
+                    o.sndbuf = Some(match elems[1].view() {
+                        ReprView::Int(n) if n > 0 => n as usize,
                         _ => return Err(badarg()),
                     });
                 }
                 "broadcast" => {
-                    o.broadcast = match &elems[1].0 {
-                        Repr::Atom(a) => match a.atom().as_str() {
+                    o.broadcast = match elems[1].view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
                             "true" => true,
                             "false" => false,
                             _ => return Err(badarg()),
@@ -430,18 +430,18 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
 /// so non-positive `N` maps to `Passive` (the equivalent end state for a fresh
 /// socket) and positive `N` to `Multi(N)`.
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
-    match &val.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match val.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "false" => Some(ActiveMode::Passive),
             "true" => Some(ActiveMode::True),
             "once" => Some(ActiveMode::Once),
             _ => None,
         },
-        Repr::Int(n) if (-32768..=32767).contains(n) => {
-            if *n <= 0 {
+        ReprView::Int(n) if (-32768..=32767).contains(&n) => {
+            if n <= 0 {
                 Some(ActiveMode::Passive)
             } else {
-                Some(ActiveMode::Multi(*n as u32))
+                Some(ActiveMode::Multi(n as u32))
             }
         }
         _ => None,
@@ -509,7 +509,7 @@ fn spawn_udp_reader(
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 1, cost = 15)]
 pub fn bif_udp_open_1(port_term: Term) -> Result<Term, Exception> {
     let port = parse_port(&port_term)?;
-    bif_udp_open_impl(port, Term(Repr::Nil))
+    bif_udp_open_impl(port, Term::nil())
 }
 
 // ---------------------------------------------------------------------------
@@ -611,8 +611,8 @@ fn bind_and_register_udp_socket(
 /// OTP: `lib/kernel/src/gen_udp.erl:close/1`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "close", arity = 1, cost = 5)]
 pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -655,8 +655,8 @@ fn udp_socket_close(inner: &UdpInner) {
 /// OTP: `lib/kernel/src/inet.erl:close/1` delegates to `prim_inet:close`,
 /// which routes by socket type internally.
 pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return None,
     };
 
@@ -736,8 +736,8 @@ pub fn bif_udp_send_3(
     dest_term: Term,
     data_term: Term,
 ) -> Result<BifReturn, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -777,8 +777,8 @@ pub fn bif_udp_send_4(
     port_term: Term,
     data_term: Term,
 ) -> Result<BifReturn, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -870,8 +870,8 @@ async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(
 /// OTP's `gen_udp:send/3`, which forwards to `send/4`'s `getaddr`/`getserv`
 /// resolution.
 fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exception> {
-    match &t.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             let host = crate::tcp::parse_connect_host(&elems[0])?;
             let port = crate::tcp::resolve_port(&elems[1])?;
             Ok((host, port))
@@ -894,13 +894,13 @@ fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exceptio
 pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
     // Validate length argument shape (must be non-negative integer), then
     // discard it (UDP recv always returns a full datagram regardless).
-    match &length_term.0 {
-        Repr::Int(n) if *n >= 0 => {}
+    match length_term.view() {
+        ReprView::Int(n) if n >= 0 => {}
         _ => return Err(badarg()),
     }
 
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -935,19 +935,19 @@ pub fn bif_udp_recv_3(
     length_term: Term,
     timeout_term: Term,
 ) -> Result<BifReturn, Exception> {
-    match &length_term.0 {
-        Repr::Int(n) if *n >= 0 => {}
+    match length_term.view() {
+        ReprView::Int(n) if n >= 0 => {}
         _ => return Err(badarg()),
     }
 
-    let timeout_ms: Option<u64> = match &timeout_term.0 {
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
         _ => return Err(badarg()),
     };
 
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -1039,8 +1039,8 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
 /// `lib/kernel/src/inet.erl:4623` (`udp_controlling_process/2`)
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
-    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
-        (Repr::Resource(r), Repr::Pid(p)) => ((**r).clone(), (**p).clone()),
+    let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
+        (ReprView::Resource(r), ReprView::Pid(p)) => ((*r).clone(), (*p).clone()),
         _ => return Err(badarg()),
     };
 
@@ -1086,8 +1086,8 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
 /// not UDP (caller should continue with TCP path). Returns `Err(Some(term))` if
 /// an option application failed.
 pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<Term>, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Ok(None), // not a resource at all
     };
 
@@ -1102,14 +1102,14 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
     let mut active: Option<ActiveMode> = None;
     let mut current = opts;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                if let Some(err_term) = apply_udp_setopts_opt(&cell.0, &inner)? {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
                     return Ok(Some(err_term));
                 }
                 // Check for active option.
-                match parse_active_entry_opt(&cell.0) {
+                match parse_active_entry_opt(cell_h) {
                     Ok(Some(BadOrMode::Bad)) => {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                     }
@@ -1117,7 +1117,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                     Ok(None) => {}
                     Err(e) => return Err(e),
                 }
-                current = &cell.1;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -1151,10 +1151,10 @@ enum BadOrMode {
 }
 
 fn parse_active_entry_opt(opt: &Term) -> Result<Option<BadOrMode>, Exception> {
-    match &opt.0 {
-        Repr::Atom(_) => Ok(None),
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            if let Repr::Atom(key) = &elems[0].0
+    match opt.view() {
+        ReprView::Atom(_) => Ok(None),
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            if let ReprView::Atom(key) = elems[0].view()
                 && key.atom().as_str() == "active"
             {
                 return Ok(Some(match parse_active_value(&elems[1]) {
@@ -1186,10 +1186,10 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
     // socket is newly opened or being configured (not concurrently with active
     // recv). Worst case: return `{error, einval}`.
 
-    match &opt.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let key_str = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+    match opt.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let key_str = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Ok(None),
             };
             match key_str.as_str() {
@@ -1229,8 +1229,8 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     Ok(None)
                 }
                 "multicast_ttl" => {
-                    let ttl = match &elems[1].0 {
-                        Repr::Int(n) if (0..=255).contains(n) => *n as u32,
+                    let ttl = match elems[1].view() {
+                        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
                     let guard = match inner.socket.try_lock() {
@@ -1245,8 +1245,8 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     Ok(None)
                 }
                 "multicast_loop" => {
-                    let on = match &elems[1].0 {
-                        Repr::Atom(a) => match a.atom().as_str() {
+                    let on = match elems[1].view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
                             "true" => true,
                             "false" => false,
                             _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
@@ -1300,7 +1300,7 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                 _ => Ok(None), // other options: accept-and-ignore
             }
         }
-        Repr::Atom(_) => Ok(None), // bare-atom option: accept-and-ignore
+        ReprView::Atom(_) => Ok(None), // bare-atom option: accept-and-ignore
         _ => Err(badarg()),
     }
 }
@@ -1311,8 +1311,8 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
 /// OTP membership tuple: `{MultiAddress, Interface}` where both are
 /// IP address tuples. IPv4: `{Ipv4Addr, Ipv4Addr}`.
 fn parse_membership(t: &Term) -> Result<(IpAddr, IpAddr), Exception> {
-    match &t.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             let group = parse_ip_addr(&elems[0])?;
             let iface = parse_ip_addr(&elems[1])?;
             Ok((group, iface))
@@ -1330,8 +1330,8 @@ fn apply_udp_active_mode_inner(
     mode: ActiveMode,
     owner: Pid,
 ) -> Result<(), Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Ok(()),
     };
     let Some(res) = lookup_udp(&rref) else {
@@ -1379,8 +1379,8 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<BifReturn, Exception> {
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
 pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Exception> {
-    let want_v6 = match &family.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let want_v6 = match family.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "inet" => false,
             "inet6" => true,
             _ => return Err(badarg()),
@@ -1391,10 +1391,10 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Ex
 }
 
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Exception> {
-    let name: String = match &hostname.0 {
-        Repr::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
-        Repr::Atom(a) => a.atom().as_str().to_string(),
-        Repr::Cons(_) | Repr::Nil => {
+    let name: String = match hostname.view() {
+        ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let bytes = crate::tcp::collect_list_bytes_pub(&hostname)?;
             String::from_utf8(bytes).map_err(|_| badarg())?
         }
@@ -1465,12 +1465,12 @@ fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
     // `unknown`, which would silently lose the original name.
     //
     // OTP: lib/kernel/src/inet.erl:3855-3881.
-    let name_term: Term = name.chars().rev().fold(Term(Repr::Nil), |tail, ch| {
+    let name_term: Term = name.chars().rev().fold(Term::nil(), |tail, ch| {
         Term::cons(Term::from(ch as i64), tail)
     });
 
     // AddrList: list of IP tuples.
-    let addr_list: Term = addrs.iter().rev().fold(Term(Repr::Nil), |tail, ip| {
+    let addr_list: Term = addrs.iter().rev().fold(Term::nil(), |tail, ip| {
         let ip_tuple = ip_addr_to_tuple(*ip);
         Term::cons(ip_tuple, tail)
     });
@@ -1478,7 +1478,7 @@ fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
     Term::tuple(vec![
         Term::atom(hostent_atom),
         name_term,
-        Term(Repr::Nil), // Aliases = []
+        Term::nil(), // Aliases = []
         Term::atom(inet_atom),
         Term::from(addr_len),
         addr_list,
@@ -1512,7 +1512,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use dreamvm_error::BifReturn;
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     use super::*;
 
@@ -1535,7 +1535,7 @@ mod tests {
     }
 
     fn nil() -> Term {
-        Term(Repr::Nil)
+        Term::nil()
     }
 
     fn list(items: Vec<Term>) -> Term {
@@ -1555,17 +1555,17 @@ mod tests {
     }
 
     fn rref_of(t: &Term) -> Term {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("expected 2-tuple, got {t:?}"),
         }
     }
 
     fn is_ok(t: &Term) -> bool {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str() == "ok",
-            Repr::Tuple(elems) if !elems.is_empty() => {
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str() == "ok",
+            ReprView::Tuple(elems) if !elems.is_empty() => {
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
             }
             _ => false,
         }
@@ -1642,8 +1642,8 @@ mod tests {
 
         // Get port of b so we can send to it.
         let b_port: u16 = {
-            let rref = match &b_term.0 {
-                Repr::Resource(r) => r.clone(),
+            let rref = match b_term.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => panic!("b_term not a resource"),
             };
             let res = lookup_udp(&rref).expect("b must be in table");
@@ -1666,18 +1666,18 @@ mod tests {
         let recv_result =
             term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv must not raise"));
         // {ok, {{127,0,0,1}, Port, <<"hello">>}}
-        match &recv_result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
+        match recv_result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
                 assert!(
-                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "recv must return ok tuple: {recv_result:?}"
                 );
-                match &outer[1].0 {
-                    Repr::Tuple(inner) if inner.len() == 3 => {
+                match outer[1].view() {
+                    ReprView::Tuple(inner) if inner.len() == 3 => {
                         // inner[2] = Data
-                        match &inner[2].0 {
-                            Repr::Binary(data) => {
-                                assert_eq!(data.as_slice(), b"hello", "recv data must be hello")
+                        match inner[2].view() {
+                            ReprView::Binary(data) => {
+                                assert_eq!(data, b"hello", "recv data must be hello")
                             }
                             _ => panic!("inner[2] must be a binary, got {:?}", inner[2]),
                         }
@@ -1705,8 +1705,8 @@ mod tests {
         let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
 
         let b_port: u16 = {
-            let rref = match &b_term.0 {
-                Repr::Resource(r) => r.clone(),
+            let rref = match b_term.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => panic!(),
             };
             lookup_udp(&rref)
@@ -1723,11 +1723,11 @@ mod tests {
         assert!(is_ok(&send_result), "{send_result:?}");
 
         let recv_result = term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv"));
-        if let Repr::Tuple(outer) = &recv_result.0
-            && let Repr::Tuple(inner) = &outer[1].0
+        if let ReprView::Tuple(outer) = recv_result.view()
+            && let ReprView::Tuple(inner) = outer[1].view()
         {
-            match &inner[2].0 {
-                Repr::Binary(data) => assert_eq!(data.as_slice(), b"world"),
+            match inner[2].view() {
+                ReprView::Binary(data) => assert_eq!(data, b"world"),
                 _ => panic!("expected binary data, got {:?}", inner[2]),
             }
         }
@@ -1750,8 +1750,8 @@ mod tests {
         let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
 
         let b_port: u16 = {
-            let rref = match &b_term.0 {
-                Repr::Resource(r) => r.clone(),
+            let rref = match b_term.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => panic!(),
             };
             lookup_udp(&rref)
@@ -1772,11 +1772,11 @@ mod tests {
         );
 
         let recv_result = term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv"));
-        if let Repr::Tuple(outer) = &recv_result.0
-            && let Repr::Tuple(inner) = &outer[1].0
+        if let ReprView::Tuple(outer) = recv_result.view()
+            && let ReprView::Tuple(inner) = outer[1].view()
         {
-            match &inner[2].0 {
-                Repr::Binary(data) => assert_eq!(data.as_slice(), b"vianame"),
+            match inner[2].view() {
+                ReprView::Binary(data) => assert_eq!(data, b"vianame"),
                 _ => panic!("expected binary data, got {:?}", inner[2]),
             }
         }
@@ -1823,14 +1823,14 @@ mod tests {
                 .expect("recv3 must not raise"),
         );
         // With 1ms timeout and no sender, should get {error, timeout}.
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "expected error tuple: {result:?}"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "timeout"),
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "timeout"),
                     "expected timeout reason: {result:?}"
                 );
             }
@@ -1881,8 +1881,8 @@ mod tests {
 
         // Record pid A as the current owner.
         let owner_a = pid_at(5001);
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!(),
         };
         lookup_udp(&rref)
@@ -1897,14 +1897,16 @@ mod tests {
         async_bif::clear_current_pid();
 
         let term = result.expect("must not raise");
-        match &term.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(r)) => {
-                    assert_eq!(e.atom().as_str(), "error");
-                    assert_eq!(r.atom().as_str(), "not_owner");
+        match term.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(r)) => {
+                        assert_eq!(e.atom().as_str(), "error");
+                        assert_eq!(r.atom().as_str(), "not_owner");
+                    }
+                    _ => panic!("expected {{error, not_owner}}: {term:?}"),
                 }
-                _ => panic!("expected {{error, not_owner}}: {term:?}"),
-            },
+            }
             _ => panic!("expected {{error, not_owner}}: {term:?}"),
         }
 
@@ -1923,12 +1925,12 @@ mod tests {
         let result = term_of(
             bif_gethostbyname_1_inner(Term::binary(b"localhost".to_vec())).expect("must not raise"),
         );
-        match &result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
                 // May succeed or return nxdomain depending on /etc/hosts.
                 // Either is valid -- we just verify it does not raise.
-                let tag = match &outer[0].0 {
-                    Repr::Atom(a) => a.atom().as_str().to_string(),
+                let tag = match outer[0].view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_string(),
                     _ => panic!("expected ok or error atom"),
                 };
                 assert!(
@@ -1949,10 +1951,10 @@ mod tests {
             bif_gethostbyname_1_inner(Term::binary(b"no-such-host.invalid".to_vec()))
                 .expect("must not raise"),
         );
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "nxdomain must return error: {result:?}"
                 );
             }
@@ -1978,12 +1980,12 @@ mod tests {
         let result = term_of(
             bif_gethostbyname_1_inner(Term::binary(b"127.0.0.1".to_vec())).expect("must not raise"),
         );
-        let hostent = match &result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => outer[1].clone(),
+        let hostent = match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => outer[1].clone(),
             _ => panic!("expected {{ok, Hostent}}: {result:?}"),
         };
-        let h_name = match &hostent.0 {
-            Repr::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
+        let h_name = match hostent.view() {
+            ReprView::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
             _ => panic!("expected 6-field hostent: {hostent:?}"),
         };
         // OTP: h_name is "127.0.0.1" (a char list), not the atom '127.0.0.1'.
@@ -2001,16 +2003,16 @@ mod tests {
         let mut out = Vec::new();
         let mut cur = t;
         loop {
-            match &cur.0 {
-                Repr::Nil => break,
-                Repr::Cons(cell) => {
-                    match &cell.0.0 {
-                        Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                            out.push(char::from_u32(*n as u32)?);
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(cell_h, cell_t) => {
+                    match cell_h.view() {
+                        ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                            out.push(char::from_u32(n as u32)?);
                         }
                         _ => return None,
                     }
-                    cur = &cell.1;
+                    cur = cell_t;
                 }
                 _ => return None,
             }
@@ -2032,8 +2034,8 @@ mod tests {
         let socket_term = rref_of(&open_result);
 
         // inet:port/1 dispatches via tcp.rs; get the rref and call directly.
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!("expected resource"),
         };
 
@@ -2070,8 +2072,8 @@ mod tests {
 
         let open_result = bif_udp_open_1_inner(int(0)).expect("open");
         let socket_term = rref_of(&open_result);
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!("expected resource"),
         };
 
@@ -2110,9 +2112,9 @@ mod tests {
             .expect("must return Some (UDP socket)");
 
         // Accept both ok and {error, _} -- kernel-specific behaviour.
-        match &result.0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "unexpected atom: {result:?}"),
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "unexpected atom: {result:?}"),
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 // {error, _} is fine -- kernel may reject setting multicast_if on loopback
             }
             _ => panic!("expected ok or {{error, _}}: {result:?}"),
@@ -2148,10 +2150,10 @@ mod tests {
             .expect("try_udp_setopts must not raise")
             .expect("must return Some");
 
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "IPv6 multicast_if must return error: {result:?}"
                 );
             }
@@ -2185,8 +2187,8 @@ mod tests {
             .expect("controlling_process must not raise");
 
         // Verify the socket is in the table.
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!("expected resource"),
         };
         assert!(
@@ -2230,8 +2232,8 @@ mod tests {
         let closed = close_owned_udp_for_owner(&owner_a, &handle);
         assert_eq!(closed, 1, "only owner_a's socket must be closed");
 
-        let rref_b = match &open_b.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref_b = match open_b.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!(),
         };
         assert!(
@@ -2253,14 +2255,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn assert_is_einval(t: &Term, context: &str) {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "{context}: first element must be 'error', got {t:?}"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
                     "{context}: second element must be 'einval', got {t:?}"
                 );
             }

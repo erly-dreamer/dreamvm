@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{BifRef, BifResolver, Repr, Term};
+use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::bifs::{
@@ -57,7 +57,7 @@ use crate::store::PersistentTermTable;
 
 fn fallback_get_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     // Empty table -> empty list.
-    Ok(dreamvm_error::BifReturn::Term(Term(Repr::Nil)))
+    Ok(dreamvm_error::BifReturn::Term(Term::nil()))
 }
 
 fn fallback_get_1(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {

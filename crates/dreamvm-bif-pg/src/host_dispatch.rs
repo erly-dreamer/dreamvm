@@ -47,7 +47,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::Exception;
 use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
 
 use crate::error::PgBifError;
@@ -409,7 +409,7 @@ impl PgHostBifDispatch {
     fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         let Some(group) = self.optional_group(args)? else {
-            return Ok(Term(Repr::Nil));
+            return Ok(Term::nil());
         };
         let pids = self
             .handle
@@ -424,7 +424,7 @@ impl PgHostBifDispatch {
     fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         let Some(group) = self.optional_group(args)? else {
-            return Ok(Term(Repr::Nil));
+            return Ok(Term::nil());
         };
         let pids = self
             .handle
@@ -460,7 +460,7 @@ impl PgHostBifDispatch {
     /// Scope yields `Ok(None)` (the caller returns `[]`), an atom Scope decodes
     /// the group into ETF. Mirrors OTP's guard-free `try`/`catch` behaviour.
     fn optional_group(&self, args: &[Term]) -> Result<Option<erly_etf::Term>, Exception> {
-        if !matches!(&args[0].0, Repr::Atom(_)) {
+        if !matches!(args[0].view(), ReprView::Atom(_)) {
             return Ok(None);
         }
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
@@ -475,11 +475,11 @@ fn ok_atom() -> Term {
 
 /// Build an interner-free atom result term (`ok`, `false`, `not_joined`).
 fn atom(name: &str) -> Term {
-    Term(Repr::Atom(dreamvm_term::AtomIndex::pack(
+    Term::atom_indexed(dreamvm_term::AtomIndex::pack(
         erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static result atom"),
         0,
         0,
-    )))
+    ))
 }
 
 /// Convert a single `erly_etf::Term` group key to a DREAM `Term`, interning
@@ -488,8 +488,8 @@ fn atom(name: &str) -> Term {
 fn single_etf_to_dream(etf: &erly_etf::Term, atom_table: &AtomTable) -> Result<Term, Exception> {
     let list = etf_groups_to_dream_list(vec![etf.clone()], atom_table)
         .map_err(PgBifError::into_exception)?;
-    match list.into_repr() {
-        Repr::Cons(cell) => Ok(cell.0),
-        _ => Ok(Term(Repr::Nil)),
+    match list.into_repr_owned() {
+        ReprOwned::Cons(cell_h, _cell_t) => Ok(cell_h),
+        _ => Ok(Term::nil()),
     }
 }

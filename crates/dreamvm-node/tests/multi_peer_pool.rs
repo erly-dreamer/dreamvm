@@ -234,14 +234,9 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // Routing only keys on the target's node name; the creation word is
     // irrelevant to which pool connection the SEND flushes over.
     let out_target = erly_symbols::Pid::new("peer_out@127.0.0.1".parse().unwrap(), 99, 0, 1);
-    node.send(
-        &out_target,
-        &dreamvm_term::Term(dreamvm_term::Repr::Int(42)),
-        None,
-        None,
-    )
-    .await
-    .expect("DREAM must send to the outbound peer");
+    node.send(&out_target, &dreamvm_term::Term::int(42), None, None)
+        .await
+        .expect("DREAM must send to the outbound peer");
 
     let mut got_outbound = false;
     for _ in 0..50 {

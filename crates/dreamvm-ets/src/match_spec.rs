@@ -166,7 +166,7 @@
 use num_bigint::BigInt as NumBigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Pattern IR
@@ -684,9 +684,9 @@ impl TraceMatchResult {
     /// OTP: `pam_result != am_false` (`erl_trace.c:1295`). A head mismatch
     /// (`message == None`) and an explicit `false` body both suppress.
     pub fn should_emit(&self) -> bool {
-        match &self.message {
+        match self.message.as_ref().map(|t| t.view()) {
             None => false,
-            Some(Term(Repr::Atom(a))) => a.atom().as_str() != "false",
+            Some(ReprView::Atom(a)) => a.atom().as_str() != "false",
             Some(_) => true,
         }
     }
@@ -698,7 +698,7 @@ impl TraceMatchResult {
     /// cases (suppress never reaches the append path).
     pub fn appended_message(&self) -> Option<Term> {
         match &self.message {
-            Some(Term(Repr::Atom(a))) if a.atom().as_str() == "true" => None,
+            Some(t) if matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true") => None,
             Some(t) if self.should_emit() => Some(t.clone()),
             _ => None,
         }
@@ -790,8 +790,8 @@ impl MatchEnv {
 
     /// The local node atom term, derived from the caller pid (`node/0`).
     fn local_node(&self) -> Option<Term> {
-        match &self.caller_pid {
-            Some(Term(Repr::Pid(p))) => Some(Term::atom(p.inner().node().clone())),
+        match self.caller_pid.as_ref().map(|t| t.view()) {
+            Some(ReprView::Pid(p)) => Some(Term::atom(p.inner().node().clone())),
             _ => None,
         }
     }
@@ -958,7 +958,7 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
     let clauses_raw = term_to_list(spec).ok_or("match spec must be a list")?;
     let mut clauses = Vec::with_capacity(clauses_raw.len());
     for (i, clause) in clauses_raw.into_iter().enumerate() {
-        let Repr::Tuple(elems) = &clause.0 else {
+        let ReprView::Tuple(elems) = clause.view() else {
             return Err(format!(
                 "clause {i}: must be a 3-tuple {{Head, Guards, Body}}"
             ));
@@ -1016,8 +1016,8 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
 // ---------------------------------------------------------------------------
 
 fn compile_pattern(t: &Term) -> Result<Pattern, String> {
-    match &t.0 {
-        Repr::Atom(a) => {
+    match t.view() {
+        ReprView::Atom(a) => {
             let name = a.atom().as_str().to_owned();
             if name == "_" {
                 Ok(Pattern::Wildcard)
@@ -1027,7 +1027,7 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
                 Ok(Pattern::Literal(t.clone()))
             }
         }
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             let pats: Result<Vec<_>, _> = elems.iter().map(compile_pattern).collect();
             Ok(Pattern::Tuple(pats?))
         }
@@ -1035,9 +1035,9 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
         // are compiled recursively so `'$N'` elements bind. The empty list
         // `[]` (Repr::Nil) falls through to the literal arm below (matches
         // exactly the empty list).
-        Repr::Cons(cell) => {
-            let head = compile_pattern(&cell.0)?;
-            let tail = compile_pattern(&cell.1)?;
+        ReprView::Cons(cell_h, cell_t) => {
+            let head = compile_pattern(cell_h)?;
+            let tail = compile_pattern(cell_t)?;
             Ok(Pattern::Cons(Box::new(head), Box::new(tail)))
         }
         _ => Ok(Pattern::Literal(t.clone())),
@@ -1049,7 +1049,7 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
 // ---------------------------------------------------------------------------
 
 fn compile_guard(t: &Term) -> Result<Guard, String> {
-    let Repr::Tuple(elems) = &t.0 else {
+    let ReprView::Tuple(elems) = t.view() else {
         return Err(format!("guard must be a tuple, got {:?}", t));
     };
     if elems.is_empty() {
@@ -1167,14 +1167,14 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                     // N must be a non-negative integer literal at compile time.
                     // OTP: `erl_is_function` validates N is non-negative small
                     // or positive bignum; a negative N is badarg.
-                    let n = match &elems[2].0 {
-                        Repr::Int(n) if *n >= 0 => *n as u32,
-                        Repr::Int(n) => {
+                    let n = match elems[2].view() {
+                        ReprView::Int(n) if n >= 0 => n as u32,
+                        ReprView::Int(n) => {
                             return Err(format!(
                                 "is_function/2: arity argument must be non-negative, got {n}"
                             ));
                         }
-                        Repr::BigInt(n) => {
+                        ReprView::BigInt(n) => {
                             // Positive bignum: too large to match any fun arity,
                             // but OTP treats it as a valid literal (returns false).
                             if n.sign() == num_bigint::Sign::Minus {
@@ -1284,8 +1284,8 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
 // ---------------------------------------------------------------------------
 
 fn compile_expr(t: &Term) -> Result<Expr, String> {
-    match &t.0 {
-        Repr::Atom(a) => {
+    match t.view() {
+        ReprView::Atom(a) => {
             let name = a.atom().as_str().to_owned();
             if name == "$_" {
                 Ok(Expr::MatchedObject)
@@ -1297,7 +1297,7 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 Ok(Expr::Literal(t.clone()))
             }
         }
-        Repr::Tuple(elems) => {
+        ReprView::Tuple(elems) => {
             // Match-spec EXPR position is strict, mirroring OTP's `dmc_expr`
             // tuple branching (`erts/emulator/beam/erl_db_util.c`, the
             // `TAG_PRIMARY_BOXED` / `is_tuple` arm). Exactly three shapes are
@@ -1324,7 +1324,7 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             //      OTP for a spec missing its double brace -- the
             //      "passes while reality is broken" anti-pattern.
             if elems.len() == 1
-                && let Repr::Tuple(inner) = &elems[0].0
+                && let ReprView::Tuple(inner) = elems[0].view()
             {
                 let sub: Result<Vec<_>, _> = inner.iter().map(compile_expr).collect();
                 return Ok(Expr::Tuple(sub?));
@@ -1352,9 +1352,9 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
         // and an OTP-illegal element fails to compile (-> badarg). Proper
         // lists nest cons cells down to a `Repr::Nil` literal; improper lists
         // end in any other tail expression.
-        Repr::Cons(cell) => {
-            let head = compile_expr(&cell.0)?;
-            let tail = compile_expr(&cell.1)?;
+        ReprView::Cons(cell_h, cell_t) => {
+            let head = compile_expr(cell_h)?;
+            let tail = compile_expr(cell_t)?;
             Ok(Expr::List(Box::new(head), Box::new(tail)))
         }
         _ => Ok(Expr::Literal(t.clone())),
@@ -1458,13 +1458,13 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // eval time (we catch it then, matching OTP's runtime-not-compile-time
         // check).
         ("element", 2) => {
-            let Repr::Int(n) = &args[0].0 else {
+            let ReprView::Int(n) = args[0].view() else {
                 return Err(format!(
                     "element/2: first argument must be an integer literal, got {:?}",
                     args[0]
                 ));
             };
-            let n = *n as usize;
+            let n = n as usize;
             Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
         }
         // --- value-producing guard_tab[] BIFs (this chunk) ---
@@ -1593,9 +1593,9 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
 /// list, emitting `matchWaste` for intermediate elements and `matchReturn`
 /// for the last.
 fn compile_body(t: &Term) -> Result<Expr, String> {
-    match &t.0 {
+    match t.view() {
         // List form: [Expr1, Expr2, ..., ExprN] -- return value of ExprN.
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let exprs_raw =
                 term_to_list(t).ok_or("match-spec body must be a proper list of expressions")?;
             if exprs_raw.is_empty() {
@@ -1663,7 +1663,7 @@ fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -
         }
         Pattern::Literal(lit) => lit == term,
         Pattern::Tuple(pats) => {
-            let Repr::Tuple(elems) = &term.0 else {
+            let ReprView::Tuple(elems) = term.view() else {
                 return false;
             };
             if pats.len() != elems.len() {
@@ -1674,10 +1674,10 @@ fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -
                 .all(|(p, e)| match_pattern(p, e, bindings))
         }
         Pattern::Cons(head_pat, tail_pat) => {
-            let Repr::Cons(cell) = &term.0 else {
+            let ReprView::Cons(cell_h, cell_t) = term.view() else {
                 return false;
             };
-            match_pattern(head_pat, &cell.0, bindings) && match_pattern(tail_pat, &cell.1, bindings)
+            match_pattern(head_pat, cell_h, bindings) && match_pattern(tail_pat, cell_t, bindings)
         }
     }
 }
@@ -2021,8 +2021,8 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             // A non-fun E returns `false` (not guard-fail): type mismatch is a
             // valid `false` answer here, not an exception.
             let v = eval_expr(e, obj, bindings, env)?;
-            Some(match &v.0 {
-                Repr::Fun(closure) => closure.arity == *expected_arity,
+            Some(match v.view() {
+                ReprView::Fun(closure) => closure.arity == *expected_arity,
                 _ => false,
             })
         }
@@ -2039,7 +2039,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             let tag = eval_expr(tag_expr, obj, bindings, env)?;
             let size = eval_expr(size_expr, obj, bindings, env)?;
             match dreamvm_bif_erlang::bif_is_record_3(term, tag, size) {
-                Ok(v) => Some(matches!(&v.0, Repr::Atom(a) if a.atom().as_str() == "true")),
+                Ok(v) => Some(matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "true")),
                 Err(_) => None, // badarg -> guard-fail
             }
         }
@@ -2051,9 +2051,9 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             // OTP: `erl_map.c::maps_is_key_2`.
             let key = eval_expr(key_expr, obj, bindings, env)?;
             let map = eval_expr(map_expr, obj, bindings, env)?;
-            match &map.0 {
-                Repr::Map(sm) => Some(sm.iter().any(|(k, _)| k == &key)),
-                Repr::HamtMap(hamt) => Some(hamt.contains_key(&key)),
+            match map.view() {
+                ReprView::Map(sm) => Some(sm.iter().any(|(k, _)| k == &key)),
+                ReprView::HamtMap(hamt) => Some(hamt.contains_key(&key)),
                 _ => None, // not a map -> guard-fail (badmap in OTP)
             }
         }
@@ -2168,7 +2168,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // OTP: `element_2` raises badarg; match-spec guard catches it.
         Expr::Element(n, inner) => {
             let v = eval_expr(inner, obj, bindings, env)?;
-            if let Repr::Tuple(elems) = &v.0 {
+            if let ReprView::Tuple(elems) = v.view() {
                 elems.get(n.wrapping_sub(1)).cloned()
             } else {
                 None
@@ -2208,8 +2208,8 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         }
         Expr::UnaryPlus(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => Some(av),
+            match av.view() {
+                ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => Some(av),
                 _ => None,
             }
         }
@@ -2276,15 +2276,15 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         }
         Expr::Hd(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Cons(cell) => Some(cell.0.clone()),
+            match av.view() {
+                ReprView::Cons(cell_h, _cell_t) => Some(cell_h.clone()),
                 _ => None,
             }
         }
         Expr::Tl(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Cons(cell) => Some(cell.1.clone()),
+            match av.view() {
+                ReprView::Cons(_cell_h, cell_t) => Some(cell_t.clone()),
                 _ => None,
             }
         }
@@ -2293,11 +2293,11 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
             let mut count: i64 = 0;
             let mut cur = av;
             loop {
-                match &cur.clone().0 {
-                    Repr::Nil => return Some(Term(Repr::Int(count))),
-                    Repr::Cons(cell) => {
+                match cur.clone().view() {
+                    ReprView::Nil => return Some(Term::int(count)),
+                    ReprView::Cons(_cell_h, cell_t) => {
                         count += 1;
-                        cur = cell.1.clone();
+                        cur = cell_t.clone();
                     }
                     _ => return None, // improper list or non-list
                 }
@@ -2307,38 +2307,38 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
             // Legacy `size/1`: tuple_size for tuples, byte_size for binaries.
             // OTP: erl_bif_guard.c::size_1.
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
-                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
+            match av.view() {
+                ReprView::Tuple(elems) => Some(Term::int(elems.len() as i64)),
+                ReprView::Binary(bytes) => Some(Term::int(bytes.len() as i64)),
                 _ => None,
             }
         }
         Expr::TupleSize(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
+            match av.view() {
+                ReprView::Tuple(elems) => Some(Term::int(elems.len() as i64)),
                 _ => None,
             }
         }
         Expr::ByteSize(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
+            match av.view() {
+                ReprView::Binary(bytes) => Some(Term::int(bytes.len() as i64)),
                 _ => None,
             }
         }
         Expr::BitSize(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64 * 8))),
+            match av.view() {
+                ReprView::Binary(bytes) => Some(Term::int(bytes.len() as i64 * 8)),
                 _ => None,
             }
         }
         Expr::MapSize(a) => {
             let av = eval_expr(a, obj, bindings, env)?;
-            match &av.0 {
-                Repr::Map(m) => Some(Term(Repr::Int(m.len() as i64))),
-                Repr::HamtMap(h) => Some(Term(Repr::Int(h.len() as i64))),
+            match av.view() {
+                ReprView::Map(m) => Some(Term::int(m.len() as i64)),
+                ReprView::HamtMap(h) => Some(Term::int(h.len() as i64)),
                 _ => None,
             }
         }
@@ -2349,9 +2349,9 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::MapGet(key, map) => {
             let key = eval_expr(key, obj, bindings, env)?;
             let map = eval_expr(map, obj, bindings, env)?;
-            match &map.0 {
-                Repr::Map(sm) => sm.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()),
-                Repr::HamtMap(hamt) => hamt.get(&key).cloned(),
+            match map.view() {
+                ReprView::Map(sm) => sm.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()),
+                ReprView::HamtMap(hamt) => hamt.get(&key).cloned(),
                 _ => None, // not a map -> guard-fail (badmap in OTP)
             }
         }
@@ -2364,10 +2364,10 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // term, so no env is needed. OTP: node_1 (dist.c:6218).
         Expr::Node(e) => {
             let v = eval_expr(e, obj, bindings, env)?;
-            match &v.0 {
-                Repr::Pid(p) => Some(Term::atom(p.inner().node().clone())),
-                Repr::Port(p) => Some(Term::atom(p.inner().node().clone())),
-                Repr::Ref(r) => Some(Term::atom(r.inner().node().clone())),
+            match v.view() {
+                ReprView::Pid(p) => Some(Term::atom(p.inner().node().clone())),
+                ReprView::Port(p) => Some(Term::atom(p.inner().node().clone())),
+                ReprView::Ref(r) => Some(Term::atom(r.inner().node().clone())),
                 _ => None, // not a node container -> guard-fail (badarg in OTP)
             }
         }
@@ -2408,7 +2408,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::BinaryPart2(bin, poslen) => {
             let binv = eval_expr(bin, obj, bindings, env)?;
             let plv = eval_expr(poslen, obj, bindings, env)?;
-            let Repr::Tuple(elems) = &plv.0 else {
+            let ReprView::Tuple(elems) = plv.view() else {
                 return None; // not a tuple -> badarg
             };
             if elems.len() != 2 {
@@ -2642,9 +2642,9 @@ fn eval_trace_body(
 /// `dreamvm-bif-erlang/src/numeric.rs`.
 #[inline]
 fn as_bigint_opt(t: &Term) -> Option<NumBigInt> {
-    match &t.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some((**n).clone()),
+    match t.view() {
+        ReprView::Int(n) => Some(NumBigInt::from(n)),
+        ReprView::BigInt(n) => Some((*n).clone()),
         _ => None,
     }
 }
@@ -2664,24 +2664,22 @@ fn bigint_to_f64(n: &NumBigInt) -> f64 {
 
 /// `+/2` -- OTP `erts_mixed_plus` (`erl_arith.c` line 314).
 fn arith_add(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            if let Some(r) = x.checked_add(*y) {
-                Some(Term(Repr::Int(r)))
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            if let Some(r) = x.checked_add(y) {
+                Some(Term::int(r))
             } else {
-                Some(Term::bigint_or_int(
-                    NumBigInt::from(*x) + NumBigInt::from(*y),
-                ))
+                Some(Term::bigint_or_int(NumBigInt::from(x) + NumBigInt::from(y)))
             }
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa + fb))),
-        (Repr::Float(fa), _) => {
+        (ReprView::Float(fa), ReprView::Float(fb)) => Some(Term::float(fa + fb)),
+        (ReprView::Float(fa), _) => {
             let bi = as_bigint_opt(&b)?;
-            Some(Term(Repr::Float(fa + bigint_to_f64(&bi))))
+            Some(Term::float(fa + bigint_to_f64(&bi)))
         }
-        (_, Repr::Float(fb)) => {
+        (_, ReprView::Float(fb)) => {
             let ai = as_bigint_opt(&a)?;
-            Some(Term(Repr::Float(bigint_to_f64(&ai) + fb)))
+            Some(Term::float(bigint_to_f64(&ai) + fb))
         }
         _ => {
             let ai = as_bigint_opt(&a)?;
@@ -2693,24 +2691,22 @@ fn arith_add(a: Term, b: Term) -> Option<Term> {
 
 /// `-/2` -- OTP `erts_mixed_minus` (`erl_arith.c` line 80).
 fn arith_sub(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            if let Some(r) = x.checked_sub(*y) {
-                Some(Term(Repr::Int(r)))
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            if let Some(r) = x.checked_sub(y) {
+                Some(Term::int(r))
             } else {
-                Some(Term::bigint_or_int(
-                    NumBigInt::from(*x) - NumBigInt::from(*y),
-                ))
+                Some(Term::bigint_or_int(NumBigInt::from(x) - NumBigInt::from(y)))
             }
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa - fb))),
-        (Repr::Float(fa), _) => {
+        (ReprView::Float(fa), ReprView::Float(fb)) => Some(Term::float(fa - fb)),
+        (ReprView::Float(fa), _) => {
             let bi = as_bigint_opt(&b)?;
-            Some(Term(Repr::Float(fa - bigint_to_f64(&bi))))
+            Some(Term::float(fa - bigint_to_f64(&bi)))
         }
-        (_, Repr::Float(fb)) => {
+        (_, ReprView::Float(fb)) => {
             let ai = as_bigint_opt(&a)?;
-            Some(Term(Repr::Float(bigint_to_f64(&ai) - fb)))
+            Some(Term::float(bigint_to_f64(&ai) - fb))
         }
         _ => {
             let ai = as_bigint_opt(&a)?;
@@ -2722,24 +2718,22 @@ fn arith_sub(a: Term, b: Term) -> Option<Term> {
 
 /// `*/2` -- OTP `erts_mixed_times` (`erl_arith.c` line 85).
 fn arith_mul(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            if let Some(r) = x.checked_mul(*y) {
-                Some(Term(Repr::Int(r)))
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            if let Some(r) = x.checked_mul(y) {
+                Some(Term::int(r))
             } else {
-                Some(Term::bigint_or_int(
-                    NumBigInt::from(*x) * NumBigInt::from(*y),
-                ))
+                Some(Term::bigint_or_int(NumBigInt::from(x) * NumBigInt::from(y)))
             }
         }
-        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa * fb))),
-        (Repr::Float(fa), _) => {
+        (ReprView::Float(fa), ReprView::Float(fb)) => Some(Term::float(fa * fb)),
+        (ReprView::Float(fa), _) => {
             let bi = as_bigint_opt(&b)?;
-            Some(Term(Repr::Float(fa * bigint_to_f64(&bi))))
+            Some(Term::float(fa * bigint_to_f64(&bi)))
         }
-        (_, Repr::Float(fb)) => {
+        (_, ReprView::Float(fb)) => {
             let ai = as_bigint_opt(&a)?;
-            Some(Term(Repr::Float(bigint_to_f64(&ai) * fb)))
+            Some(Term::float(bigint_to_f64(&ai) * fb))
         }
         _ => {
             let ai = as_bigint_opt(&a)?;
@@ -2759,7 +2753,7 @@ fn arith_fdiv(a: Term, b: Term) -> Option<Term> {
     if bf == 0.0 {
         return None; // badarith on division-by-zero
     }
-    Some(Term(Repr::Float(af / bf)))
+    Some(Term::float(af / bf))
 }
 
 /// `div/2` -- integer division, truncates toward zero.
@@ -2768,19 +2762,19 @@ fn arith_idiv(a: Term, b: Term) -> Option<Term> {
     if !a.is_integer() || !b.is_integer() {
         return None;
     }
-    let b_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
+    let b_zero = matches!(b.view(), ReprView::Int(0))
+        || matches!(b.view(), ReprView::BigInt(n) if *n == NumBigInt::ZERO);
     if b_zero {
         return None;
     }
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            Some(Term(Repr::Int(x.checked_div(*y).unwrap_or_else(|| {
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            Some(Term::int(x.checked_div(y).unwrap_or_else(|| {
                 // i64::MIN / -1 overflows; BigInt handles it correctly.
-                (NumBigInt::from(*x) / NumBigInt::from(*y))
+                (NumBigInt::from(x) / NumBigInt::from(y))
                     .to_i64()
                     .unwrap_or(i64::MIN)
-            }))))
+            })))
         }
         _ => {
             let ai = as_bigint_opt(&a)?;
@@ -2796,19 +2790,19 @@ fn arith_rem(a: Term, b: Term) -> Option<Term> {
     if !a.is_integer() || !b.is_integer() {
         return None;
     }
-    let b_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
+    let b_zero = matches!(b.view(), ReprView::Int(0))
+        || matches!(b.view(), ReprView::BigInt(n) if *n == NumBigInt::ZERO);
     if b_zero {
         return None;
     }
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => {
-            Some(Term(Repr::Int(x.checked_rem(*y).unwrap_or_else(|| {
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => {
+            Some(Term::int(x.checked_rem(y).unwrap_or_else(|| {
                 // i64::MIN % -1 is defined as 0.
-                (NumBigInt::from(*x) % NumBigInt::from(*y))
+                (NumBigInt::from(x) % NumBigInt::from(y))
                     .to_i64()
                     .unwrap_or(0)
-            }))))
+            })))
         }
         _ => {
             let ai = as_bigint_opt(&a)?;
@@ -2820,26 +2814,26 @@ fn arith_rem(a: Term, b: Term) -> Option<Term> {
 
 /// `-/1` -- unary negation. OTP: `bif.c::minus_1`.
 fn arith_neg(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(x) => {
+    match a.view() {
+        ReprView::Int(x) => {
             if let Some(r) = x.checked_neg() {
-                Some(Term(Repr::Int(r)))
+                Some(Term::int(r))
             } else {
-                Some(Term::bigint_or_int(-NumBigInt::from(*x)))
+                Some(Term::bigint_or_int(-NumBigInt::from(x)))
             }
         }
-        Repr::BigInt(n) => Some(Term::bigint_or_int(-(**n).clone())),
-        Repr::Float(f) => Some(Term(Repr::Float(-f))),
+        ReprView::BigInt(n) => Some(Term::bigint_or_int(-(*n).clone())),
+        ReprView::Float(f) => Some(Term::float(-f)),
         _ => None,
     }
 }
 
 /// Convert a number term to `f64` for float-division. Non-numbers -> `None`.
 fn term_to_f64(t: &Term) -> Option<f64> {
-    match &t.0 {
-        Repr::Int(n) => Some(*n as f64),
-        Repr::BigInt(n) => Some(bigint_to_f64(n)),
-        Repr::Float(f) => Some(*f),
+    match t.view() {
+        ReprView::Int(n) => Some(n as f64),
+        ReprView::BigInt(n) => Some(bigint_to_f64(n)),
+        ReprView::Float(f) => Some(f),
         _ => None,
     }
 }
@@ -2857,8 +2851,8 @@ fn term_to_f64(t: &Term) -> Option<f64> {
 const MAX_SHIFT_BITS: i64 = 1 << 24;
 
 fn bitwise_band(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x & y))),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Some(Term::int(x & y)),
         _ => {
             let ai = as_bigint_opt(&a)?;
             let bi = as_bigint_opt(&b)?;
@@ -2868,8 +2862,8 @@ fn bitwise_band(a: Term, b: Term) -> Option<Term> {
 }
 
 fn bitwise_bor(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x | y))),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Some(Term::int(x | y)),
         _ => {
             let ai = as_bigint_opt(&a)?;
             let bi = as_bigint_opt(&b)?;
@@ -2879,8 +2873,8 @@ fn bitwise_bor(a: Term, b: Term) -> Option<Term> {
 }
 
 fn bitwise_bxor(a: Term, b: Term) -> Option<Term> {
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x ^ y))),
+    match (a.view(), b.view()) {
+        (ReprView::Int(x), ReprView::Int(y)) => Some(Term::int(x ^ y)),
         _ => {
             let ai = as_bigint_opt(&a)?;
             let bi = as_bigint_opt(&b)?;
@@ -2890,9 +2884,9 @@ fn bitwise_bxor(a: Term, b: Term) -> Option<Term> {
 }
 
 fn bitwise_bnot(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(x) => Some(Term(Repr::Int(!x))),
-        Repr::BigInt(n) => Some(Term::bigint_or_int(!(**n).clone())),
+    match a.view() {
+        ReprView::Int(x) => Some(Term::int(!x)),
+        ReprView::BigInt(n) => Some(Term::bigint_or_int(!(*n).clone())),
         _ => None,
     }
 }
@@ -2909,14 +2903,14 @@ fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
         None => {
             // Bignum count: approximate OTP collapse.
             if value.bits() == 0 {
-                return Some(Term(Repr::Int(0)));
+                return Some(Term::int(0));
             }
             if count_big.sign() == num_bigint::Sign::Plus {
                 if right_shift {
                     return Some(if value.sign() == num_bigint::Sign::Minus {
-                        Term(Repr::Int(-1))
+                        Term::int(-1)
                     } else {
-                        Term(Repr::Int(0))
+                        Term::int(0)
                     });
                 }
                 return None; // system_limit -> guard-fail
@@ -2925,9 +2919,9 @@ fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
                 return None; // system_limit -> guard-fail
             }
             return Some(if value.sign() == num_bigint::Sign::Minus {
-                Term(Repr::Int(-1))
+                Term::int(-1)
             } else {
-                Term(Repr::Int(0))
+                Term::int(0)
             });
         }
     };
@@ -2943,7 +2937,7 @@ fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
     }
     if effective_left > 0 {
         if value.bits() == 0 {
-            return Some(Term(Repr::Int(0)));
+            return Some(Term::int(0));
         }
         if effective_left > MAX_SHIFT_BITS {
             return None; // system_limit -> guard-fail
@@ -2975,7 +2969,7 @@ fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
 /// collapses to byte indexing. A `pos`/`len` that exceeds `usize` (only via a
 /// bignum) cannot index a real binary -> out of bounds -> `None`.
 fn binary_part(bin: &Term, pos: &Term, len: &Term) -> Option<Term> {
-    let Repr::Binary(bytes) = &bin.0 else {
+    let ReprView::Binary(bytes) = bin.view() else {
         return None; // not a binary -> badarg
     };
     // pos: term_to_Uint -- non-negative integer only (negative -> badarg).
@@ -3006,9 +3000,9 @@ fn binary_part(bin: &Term, pos: &Term, len: &Term) -> Option<Term> {
 /// Extract a non-negative `usize` from an integer term (OTP `term_to_Uint`):
 /// `None` for non-integers, negatives, or values exceeding `usize`.
 fn term_to_usize_nonneg(t: &Term) -> Option<usize> {
-    match &t.0 {
-        Repr::Int(n) if *n >= 0 => usize::try_from(*n).ok(),
-        Repr::BigInt(n) if !n.is_negative() => n.to_usize(),
+    match t.view() {
+        ReprView::Int(n) if n >= 0 => usize::try_from(n).ok(),
+        ReprView::BigInt(n) if !n.is_negative() => n.to_usize(),
         _ => None,
     }
 }
@@ -3016,36 +3010,36 @@ fn term_to_usize_nonneg(t: &Term) -> Option<usize> {
 /// Extract a signed `isize` from an integer term (OTP `term_to_Sint`):
 /// `None` for non-integers or values exceeding `isize`.
 fn term_to_isize(t: &Term) -> Option<isize> {
-    match &t.0 {
-        Repr::Int(n) => isize::try_from(*n).ok(),
-        Repr::BigInt(n) => n.to_isize(),
+    match t.view() {
+        ReprView::Int(n) => isize::try_from(n).ok(),
+        ReprView::BigInt(n) => n.to_isize(),
         _ => None,
     }
 }
 
 fn bif_abs(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(n) => {
-            if *n == i64::MIN {
-                Some(Term::bigint_or_int(-NumBigInt::from(*n)))
+    match a.view() {
+        ReprView::Int(n) => {
+            if n == i64::MIN {
+                Some(Term::bigint_or_int(-NumBigInt::from(n)))
             } else {
-                Some(Term(Repr::Int(n.abs())))
+                Some(Term::int(n.abs()))
             }
         }
-        Repr::BigInt(n) => Some(Term::bigint_or_int(n.abs())),
-        Repr::Float(f) => Some(Term(Repr::Float(f.abs()))),
+        ReprView::BigInt(n) => Some(Term::bigint_or_int(n.abs())),
+        ReprView::Float(f) => Some(Term::float(f.abs())),
         _ => None,
     }
 }
 
 /// `float/1` -- OTP `erl_bif_guard.c::erlang_float_1`.
 fn bif_float(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Float(_) => Some(a),
-        Repr::Int(n) => Some(Term(Repr::Float(*n as f64))),
-        Repr::BigInt(n) => {
+    match a.view() {
+        ReprView::Float(_) => Some(a),
+        ReprView::Int(n) => Some(Term::float(n as f64)),
+        ReprView::BigInt(n) => {
             let f = n.to_f64()?;
-            Some(Term(Repr::Float(f)))
+            Some(Term::float(f))
         }
         _ => None,
     }
@@ -3053,15 +3047,15 @@ fn bif_float(a: Term) -> Option<Term> {
 
 /// `round/1` -- OTP `erl_bif_misc.c::round_1`.
 fn bif_round(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(_) | Repr::BigInt(_) => Some(a),
-        Repr::Float(f) => {
+    match a.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => Some(a),
+        ReprView::Float(f) => {
             if !f.is_finite() {
                 return None;
             }
             let rounded = f.round();
             if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
-                Some(Term(Repr::Int(rounded as i64)))
+                Some(Term::int(rounded as i64))
             } else {
                 let big = NumBigInt::from_f64(rounded)?;
                 Some(Term::bigint_or_int(big))
@@ -3073,15 +3067,15 @@ fn bif_round(a: Term) -> Option<Term> {
 
 /// `trunc/1` -- OTP `erl_bif_misc.c::trunc_1`.
 fn bif_trunc(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(_) | Repr::BigInt(_) => Some(a),
-        Repr::Float(f) => {
+    match a.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => Some(a),
+        ReprView::Float(f) => {
             if !f.is_finite() {
                 return None;
             }
             let truncated = f.trunc();
             if truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64 {
-                Some(Term(Repr::Int(truncated as i64)))
+                Some(Term::int(truncated as i64))
             } else {
                 let big = NumBigInt::from_f64(truncated)?;
                 Some(Term::bigint_or_int(big))
@@ -3093,15 +3087,15 @@ fn bif_trunc(a: Term) -> Option<Term> {
 
 /// `ceil/1` -- OTP `erl_bif_misc.c::ceil_1`.
 fn bif_ceil(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(_) | Repr::BigInt(_) => Some(a),
-        Repr::Float(f) => {
+    match a.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => Some(a),
+        ReprView::Float(f) => {
             if !f.is_finite() {
                 return None;
             }
             let v = f.ceil();
             if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Some(Term(Repr::Int(v as i64)))
+                Some(Term::int(v as i64))
             } else {
                 let big = NumBigInt::from_f64(v)?;
                 Some(Term::bigint_or_int(big))
@@ -3113,15 +3107,15 @@ fn bif_ceil(a: Term) -> Option<Term> {
 
 /// `floor/1` -- OTP `erl_bif_misc.c::floor_1`.
 fn bif_floor(a: Term) -> Option<Term> {
-    match &a.0 {
-        Repr::Int(_) | Repr::BigInt(_) => Some(a),
-        Repr::Float(f) => {
+    match a.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => Some(a),
+        ReprView::Float(f) => {
             if !f.is_finite() {
                 return None;
             }
             let v = f.floor();
             if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Some(Term(Repr::Int(v as i64)))
+                Some(Term::int(v as i64))
             } else {
                 let big = NumBigInt::from_f64(v)?;
                 Some(Term::bigint_or_int(big))
@@ -3155,8 +3149,8 @@ fn bif_floor(a: Term) -> Option<Term> {
 /// evaluation.
 #[inline]
 fn term_as_bool(t: &Term) -> Option<bool> {
-    match &t.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,
@@ -3169,7 +3163,7 @@ fn term_as_bool(t: &Term) -> Option<bool> {
 /// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
 #[inline]
 fn is_boolean_term(t: &Term) -> bool {
-    if let Repr::Atom(a) = &t.0 {
+    if let ReprView::Atom(a) = t.view() {
         let s = a.atom().as_str();
         s == "true" || s == "false"
     } else {
@@ -3189,7 +3183,7 @@ fn parse_dollar_var(name: &str) -> Option<u32> {
 
 /// Extract the atom name from a `Term::Atom`, or `None`.
 fn atom_name(t: &Term) -> Option<String> {
-    if let Repr::Atom(a) = &t.0 {
+    if let ReprView::Atom(a) = t.view() {
         Some(a.atom().as_str().to_owned())
     } else {
         None
@@ -3214,11 +3208,11 @@ pub fn term_to_list(t: &Term) -> Option<Vec<Term>> {
     let mut result = Vec::new();
     let mut current = t;
     loop {
-        match &current.0 {
-            Repr::Nil => return Some(result),
-            Repr::Cons(cell) => {
-                result.push(cell.0.clone());
-                current = &cell.1;
+        match current.view() {
+            ReprView::Nil => return Some(result),
+            ReprView::Cons(cell_h, cell_t) => {
+                result.push(cell_h.clone());
+                current = cell_t;
             }
             _ => return None,
         }
@@ -3241,22 +3235,21 @@ pub fn vec_to_list(v: Vec<Term>) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Repr;
 
     fn int(n: i64) -> Term {
-        Term(Repr::Int(n))
+        Term::int(n)
     }
 
     fn float(f: f64) -> Term {
-        Term(Repr::Float(f))
+        Term::float(f)
     }
 
     fn atom(s: &str) -> Term {
-        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(
+        Term::atom_indexed(dreamvm_term::AtomIndex::pack(
             s.parse::<erly_symbols::Atom>().unwrap(),
             0,
             0,
-        )))
+        ))
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
@@ -3264,7 +3257,7 @@ mod tests {
     }
 
     fn nil() -> Term {
-        Term(Repr::Nil)
+        Term::nil()
     }
 
     fn list(v: Vec<Term>) -> Term {
@@ -3792,7 +3785,7 @@ mod tests {
     fn arithmetic_eq_coerces_int_and_float() {
         // `{'==', '$1', 1.0}` matches int 1 (arithmetic: 1 == 1.0 is true).
         let head = tuple(vec![atom("$1")]);
-        let guard = tuple(vec![atom("=="), atom("$1"), Term(Repr::Float(1.0))]);
+        let guard = tuple(vec![atom("=="), atom("$1"), Term::float(1.0)]);
         let spec = compile_match_spec(&build_spec(head, vec![guard], atom("$1"))).unwrap();
         assert!(spec.run(&tuple(vec![int(1)])).is_some());
         assert!(spec.run(&tuple(vec![int(2)])).is_none());
@@ -3802,11 +3795,11 @@ mod tests {
     fn exact_eq_does_not_coerce_int_and_float() {
         // `{'=:=', '$1', 1.0}` does NOT match int 1 (exact: 1 =:= 1.0 is false).
         let head = tuple(vec![atom("$1")]);
-        let guard = tuple(vec![atom("=:="), atom("$1"), Term(Repr::Float(1.0))]);
+        let guard = tuple(vec![atom("=:="), atom("$1"), Term::float(1.0)]);
         let spec = compile_match_spec(&build_spec(head, vec![guard], atom("$1"))).unwrap();
         assert!(spec.run(&tuple(vec![int(1)])).is_none());
         // But it does match an exact float 1.0.
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(1.0)])).is_some());
     }
 
     // -----------------------------------------------------------------------
@@ -3825,7 +3818,7 @@ mod tests {
         assert!(spec.run(&tuple(vec![int(1)])).is_some());
         assert!(spec.run(&tuple(vec![atom("x")])).is_some());
         // float: neither int nor atom
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(1.0)])).is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -4039,7 +4032,7 @@ mod tests {
             // BigInt: must be true per OTP is_integer/1
             (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), true),
             (atom("foo"), false),
-            (Term(Repr::Float(1.0)), false),
+            (Term::float(1.0), false),
             (nil(), false),
             (tuple(vec![int(1)]), false),
         ];
@@ -4074,7 +4067,7 @@ mod tests {
             (int(0), true),
             (int(i64::MAX), true),
             (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), true),
-            (Term(Repr::Float(1.0)), true),
+            (Term::float(1.0), true),
             (atom("foo"), false),
             (nil(), false),
             (tuple(vec![int(1)]), false),
@@ -4127,8 +4120,8 @@ mod tests {
     #[test]
     fn ets_guard_is_float_agrees_with_term_is_float_on_all_shapes() {
         let cases: &[(Term, bool)] = &[
-            (Term(Repr::Float(1.0)), true),
-            (Term(Repr::Float(0.0)), true),
+            (Term::float(1.0), true),
+            (Term::float(0.0), true),
             (int(1), false),
             (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), false),
             (atom("foo"), false),
@@ -4230,7 +4223,7 @@ mod tests {
         // other atoms, integers, floats are not booleans.
         assert!(spec.run(&tuple(vec![atom("maybe")])).is_none());
         assert!(spec.run(&tuple(vec![int(1)])).is_none());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(1.0)])).is_none());
     }
 
     #[test]
@@ -4283,7 +4276,7 @@ mod tests {
         // Atom: left false, right true.
         assert!(spec.run(&tuple(vec![atom("x")])).is_some());
         // Float: both false.
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(1.0)])).is_none());
     }
 
     #[test]
@@ -4432,7 +4425,7 @@ mod tests {
         let spec = compile_match_spec(&spec_term).unwrap();
 
         assert!(spec.run(&tuple(vec![int(42)])).is_some());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.5))])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(1.5)])).is_some());
     }
 
     #[test]
@@ -4575,7 +4568,7 @@ mod tests {
         // {'float', '$1'} == 3.0 -- matches int(3) (coerced).
         let head = tuple(vec![atom("$1")]);
         let f = tuple(vec![atom("float"), atom("$1")]);
-        let guard = tuple(vec![atom("=="), f, Term(Repr::Float(3.0))]);
+        let guard = tuple(vec![atom("=="), f, Term::float(3.0)]);
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
@@ -4594,12 +4587,12 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.0))])).is_some());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.4))])).is_some());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.6))])).is_some()); // rounds to 2
+        assert!(spec.run(&tuple(vec![Term::float(2.0)])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(2.4)])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(1.6)])).is_some()); // rounds to 2
         // 2.5 rounds away from zero to 3 (not 2).
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.5))])).is_none());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.4))])).is_none()); // rounds to 1
+        assert!(spec.run(&tuple(vec![Term::float(2.5)])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(1.4)])).is_none()); // rounds to 1
     }
 
     #[test]
@@ -4611,10 +4604,10 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(3.9))])).is_some());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(3.0))])).is_some());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.9))])).is_none());
-        assert!(spec.run(&tuple(vec![Term(Repr::Float(4.0))])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(3.9)])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(3.0)])).is_some());
+        assert!(spec.run(&tuple(vec![Term::float(2.9)])).is_none());
+        assert!(spec.run(&tuple(vec![Term::float(4.0)])).is_none());
     }
 
     #[test]
@@ -5000,7 +4993,7 @@ mod tests {
     fn guard_is_record_3_float_size_guard_fails() {
         // 3.0 is neither a small int nor an atom: is_record_3 raises badarg
         // at runtime -> guard-fail. Verified on OTP 29.0.1: select returns [].
-        let spec = is_record_spec(atom("foo"), Term(Repr::Float(3.0)));
+        let spec = is_record_spec(atom("foo"), Term::float(3.0));
         assert!(
             spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
                 .is_none(),
@@ -5286,7 +5279,7 @@ mod tests {
         assert_eq!(
             run_body(
                 atom("$1"),
-                tuple(vec![atom("=:="), int(1), Term(Repr::Float(1.0))])
+                tuple(vec![atom("=:="), int(1), Term::float(1.0)])
             ),
             Some(atom("false"))
         );
@@ -5750,7 +5743,7 @@ mod tests {
         // OTP: a float X yields `false` (NOT badarg) -> row excluded, but the
         // result is a real `false`, observable in body position.
         let g = vec![tuple(vec![atom("is_integer"), atom("$1"), int(1), int(10)])];
-        assert!(run_kv_present(g, Term(Repr::Float(5.0))).is_none());
+        assert!(run_kv_present(g, Term::float(5.0)).is_none());
         // In body position {is_integer,'$1',1,10} over 5.0 returns the atom
         // false (not guard-fail).
         let body = tuple(vec![atom("is_integer"), atom("$1"), int(1), int(10)]);
@@ -5758,7 +5751,7 @@ mod tests {
         let spec_term = build_spec(head, vec![], list(vec![body]));
         let spec = compile_match_spec(&spec_term).unwrap();
         assert_eq!(
-            spec.run(&tuple(vec![Term(Repr::Float(5.0))])),
+            spec.run(&tuple(vec![Term::float(5.0)])),
             Some(atom("false"))
         );
     }
@@ -5951,12 +5944,12 @@ mod tests {
         assert_eq!(run2("max", int(5), int(3)), Some(int(5)));
         assert_eq!(run2("max", atom("a"), int(1)), Some(atom("a")));
         // Tie under == (1 vs 1.0): min/max return the FIRST argument.
-        assert_eq!(run2("min", int(1), Term(Repr::Float(1.0))), Some(int(1)));
+        assert_eq!(run2("min", int(1), Term::float(1.0)), Some(int(1)));
         assert_eq!(
-            run2("min", Term(Repr::Float(1.0)), int(1)),
-            Some(Term(Repr::Float(1.0)))
+            run2("min", Term::float(1.0), int(1)),
+            Some(Term::float(1.0))
         );
-        assert_eq!(run2("max", int(1), Term(Repr::Float(1.0))), Some(int(1)));
+        assert_eq!(run2("max", int(1), Term::float(1.0)), Some(int(1)));
     }
 
     // --- binary_part/2,3 ----------------------------------------------------

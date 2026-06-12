@@ -75,7 +75,7 @@ use dreamvm_process::{
     ProcessTable,
     trace_flags::{self, TRACE_CALLS},
 };
-use dreamvm_term::{ErasedResource, Pid as DreamPid, Repr, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 // ---------------------------------------------------------------------------
@@ -329,7 +329,7 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// Allocate a new session entry in the current VM's `SessionMap`.
 ///
 /// Inserts an empty `TraceRegistry` under the new ID, returns a
-/// `Term(Repr::Resource(Box::new(...)))` carrying the `TraceSessionHandle` that
+/// `Term::resource(...)` carrying the `TraceSessionHandle` that
 /// Erlang callers receive as the opaque session term.
 ///
 /// Called by `erts_internal:trace_session_create/3`.
@@ -344,7 +344,7 @@ pub fn trace_session_allocate() -> Term {
     let handle = Arc::new(TraceSessionHandle { id });
     let erased: Arc<dyn ErasedResource> = handle;
     let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
-    Term(Repr::Resource(Box::new(res)))
+    Term::resource(res)
 }
 
 /// Destroy a session by removing its entry from the current VM's `SessionMap`.
@@ -372,7 +372,7 @@ pub fn trace_session_free(session_term: &Term) -> bool {
 /// `TraceSessionHandle`.  Returns `None` for any other term (including
 /// a `nil()` placeholder used by the legacy path stubs).
 pub fn session_id_from_term(term: &Term) -> Option<u64> {
-    if let Repr::Resource(ref r) = term.0
+    if let ReprView::Resource(r) = term.view()
         && let Some(h) = r.as_erased_any().downcast_ref::<TraceSessionHandle>()
     {
         return Some(h.id);
@@ -439,19 +439,19 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
 
     let mut cur = flag_list.clone();
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let head = &cell.0;
-                let tail = cell.1.clone();
-                match &head.0 {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let head = &cell_h;
+                let tail = cell_t.clone();
+                match head.view() {
                     // `{tracer, Pid}` option
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        if let Repr::Atom(a) = &elems[0].0
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        if let ReprView::Atom(a) = elems[0].view()
                             && a.atom().as_str() == "tracer"
                         {
-                            match &elems[1].0 {
-                                Repr::Pid(p) => {
+                            match elems[1].view() {
+                                ReprView::Pid(p) => {
                                     tracer = Some(p.inner().clone());
                                 }
                                 _ => return Err(Exception::badarg_no_interner()),
@@ -461,7 +461,7 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
                     }
                     // Atom flag (includes the timestamp-type atoms, which
                     // `flag_from_atom` maps to the TRACE_TS_* bits).
-                    Repr::Atom(a) => {
+                    ReprView::Atom(a) => {
                         if let Some(f) = trace_flags::flag_from_atom(a.atom().as_str()) {
                             flags |= f;
                         }
@@ -539,8 +539,8 @@ fn apply_trace_spec(
     how: bool,
     session_id: u64,
 ) -> Result<u32, Exception> {
-    let spec_name = match &spec.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let spec_name = match spec.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => String::new(),
     };
 
@@ -580,7 +580,7 @@ fn apply_trace_spec(
 
         _ => {
             // Concrete pid or port (ports not yet wired).
-            if let Repr::Pid(p) = &spec.0 {
+            if let ReprView::Pid(p) = spec.view() {
                 let target = p.inner().clone();
                 if let Some((eff_flags, eff_tracer)) =
                     apply_trace_to_pid(table, &target, flags, tracer.clone(), caller, how)
@@ -685,9 +685,9 @@ pub fn bif_erts_internal_trace_3(
     flag_list: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let how_bool = match &how.0 {
-        Repr::Atom(a) if a.atom().as_str() == "true" => true,
-        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+    let how_bool = match how.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -703,7 +703,7 @@ pub fn bif_erts_internal_trace_3(
         how_bool,
         SESSION_DEFAULT,
     )?;
-    Ok(Term(Repr::Int(count as i64)))
+    Ok(Term::int(count as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -733,9 +733,9 @@ pub fn bif_erts_internal_trace_4(
     flag_list: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let how_bool = match &how.0 {
-        Repr::Atom(a) if a.atom().as_str() == "true" => true,
-        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+    let how_bool = match how.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -752,7 +752,7 @@ pub fn bif_erts_internal_trace_4(
         how_bool,
         session_id,
     )?;
-    Ok(Term(Repr::Int(count as i64)))
+    Ok(Term::int(count as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -764,26 +764,26 @@ pub fn bif_erts_internal_trace_4(
 type MfaParts = (Option<String>, Option<String>, Option<u32>);
 
 fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
-    match &mfa.0 {
-        Repr::Tuple(elems) if elems.len() == 3 => {
-            let m = match &elems[0].0 {
-                Repr::Atom(a) if a.atom().as_str() == "_" => None,
-                Repr::Atom(a) => Some(a.atom().as_str().to_string()),
+    match mfa.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
+            let m = match elems[0].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) if a.atom().as_str() == "_" => None,
-                Repr::Atom(a) => Some(a.atom().as_str().to_string()),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            let a = match &elems[2].0 {
-                Repr::Atom(a) if a.atom().as_str() == "_" => None,
-                Repr::Int(n) if *n >= 0 && *n <= 255 => Some(*n as u32),
+            let a = match elems[2].view() {
+                ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                ReprView::Int(n) if (0..=255).contains(&n) => Some(n as u32),
                 _ => return Err(Exception::badarg_no_interner()),
             };
             Ok((m, f, a))
         }
-        Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
+        ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
             // Event pattern sentinel.
             Ok((
                 Some("$event$".to_string()),
@@ -791,7 +791,7 @@ fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
                 Some(0),
             ))
         }
-        Repr::Atom(a) if a.atom().as_str() == "on_load" => {
+        ReprView::Atom(a) if a.atom().as_str() == "on_load" => {
             // `on_load` is a valid MFA-spec atom per OTP's `trace_pattern/3`
             // (documented in `erts/preloaded/src/erlang.erl` and handled in
             // `erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`,
@@ -812,12 +812,12 @@ fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
 }
 
 fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
-    match &ms.0 {
-        Repr::Atom(a) if a.atom().as_str() == "true" => Ok(MatchSpecValue::Enable),
-        Repr::Atom(a) if a.atom().as_str() == "false" => Ok(MatchSpecValue::Disable),
-        Repr::Atom(a) if a.atom().as_str() == "restart" => Ok(MatchSpecValue::Enable),
-        Repr::Atom(a) if a.atom().as_str() == "pause" => Ok(MatchSpecValue::Disable),
-        Repr::Nil | Repr::Cons(_) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
+    match ms.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(MatchSpecValue::Enable),
+        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(MatchSpecValue::Disable),
+        ReprView::Atom(a) if a.atom().as_str() == "restart" => Ok(MatchSpecValue::Enable),
+        ReprView::Atom(a) if a.atom().as_str() == "pause" => Ok(MatchSpecValue::Disable),
+        ReprView::Nil | ReprView::Cons(_, _) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -834,11 +834,11 @@ fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
     let mut reset = false;
     let mut cur = flag_list;
     loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
-                if let Repr::Atom(a) = &head.0 {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                if let ReprView::Atom(a) = head.view() {
                     match a.atom().as_str() {
                         "call_count" => call_count = true,
                         "reset" => reset = true,
@@ -866,7 +866,7 @@ fn apply_trace_pattern_body(
     let msv = parse_match_spec(match_spec)?;
 
     if m_opt.as_deref() == Some("$event$") {
-        return Ok(Term(Repr::Int(0)));
+        return Ok(Term::int(0));
     }
 
     // `on_load` sentinel: accepted without error so that callers such as
@@ -875,7 +875,7 @@ fn apply_trace_pattern_body(
     // (no functions matched), which is the OTP convention when the on_load
     // pattern is set to false / no matching functions exist.
     if m_opt.as_deref() == Some("$on_load$") {
-        return Ok(Term(Repr::Int(0)));
+        return Ok(Term::int(0));
     }
 
     let (call_count_flag, reset_flag) = parse_pattern_flag_list(flag_list);
@@ -978,7 +978,7 @@ fn apply_trace_pattern_body(
         reg.call_counts.insert(key, 0);
     }
 
-    Ok(Term(Repr::Int(1)))
+    Ok(Term::int(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,13 +1035,13 @@ pub(crate) fn trace_info_body(
     item: &Term,
     session_id: u64,
 ) -> Result<Term, Exception> {
-    let item_name = match &item.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let item_name = match item.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    match &target.0 {
-        Repr::Pid(p) => {
+    match target.view() {
+        ReprView::Pid(p) => {
             let pid = p.inner().clone();
 
             if session_id != SESSION_DEFAULT {
@@ -1058,10 +1058,7 @@ pub(crate) fn trace_info_body(
                         // Destroyed session -- OTP raises badarg; DREAM returns
                         // undefined per the task spec (single-tenant; no
                         // badarg-with-session-info infrastructure yet).
-                        Ok(Term(Repr::Tuple(Box::new(vec![
-                            item.clone(),
-                            atom_undefined(),
-                        ]))))
+                        Ok(Term::tuple(vec![item.clone(), atom_undefined()]))
                     }
                     Some(reg) => {
                         let (flags, tracer) = match reg.tracees.get(&pid) {
@@ -1081,25 +1078,22 @@ pub(crate) fn trace_info_body(
                 let tracer = proc.flags.tracer.clone();
                 return trace_info_pid_item(&item_name, flags, tracer);
             }
-            Ok(Term(Repr::Tuple(Box::new(vec![
-                item.clone(),
-                atom_undefined(),
-            ]))))
+            Ok(Term::tuple(vec![item.clone(), atom_undefined()]))
         }
 
-        Repr::Tuple(elems) if elems.len() == 3 => {
+        ReprView::Tuple(elems) if elems.len() == 3 => {
             // Extract the MFA key so call_count lookups are accurate.
-            let m = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let m = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => "$unknown$".to_string(),
             };
-            let f = match &elems[1].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let f = match elems[1].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => "$unknown$".to_string(),
             };
-            let a = match &elems[2].0 {
-                Repr::Int(n) if *n >= 0 => *n as u32,
-                Repr::Atom(a) if a.atom().as_str() == "_" => u32::MAX,
+            let a = match elems[2].view() {
+                ReprView::Int(n) if n >= 0 => n as u32,
+                ReprView::Atom(a) if a.atom().as_str() == "_" => u32::MAX,
                 _ => 0,
             };
             let key = MfaKey {
@@ -1110,24 +1104,18 @@ pub(crate) fn trace_info_body(
             trace_info_mfa_item_with_key(&item_name, &key, session_id)
         }
 
-        Repr::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
+        ReprView::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             let (flags, tracer) = map.new_process_trace(session_id);
             trace_info_pid_item(&item_name, flags, tracer)
         }
 
-        Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
-            Ok(Term(Repr::Tuple(Box::new(vec![
-                item.clone(),
-                atom_named("false"),
-            ]))))
+        ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
+            Ok(Term::tuple(vec![item.clone(), atom_named("false")]))
         }
 
-        Repr::Atom(_) => Ok(Term(Repr::Tuple(Box::new(vec![
-            item.clone(),
-            atom_undefined(),
-        ])))),
+        ReprView::Atom(_) => Ok(Term::tuple(vec![item.clone(), atom_undefined()])),
 
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -1139,17 +1127,17 @@ fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result
             let names = trace_flags::flags_to_atoms(flags);
             let mut list = term_nil();
             for name in names.iter().rev() {
-                list = Term(Repr::Cons(Box::new((atom_named(name), list))));
+                list = Term::cons(atom_named(name), list);
             }
             list
         }
         "tracer" => match tracer {
-            Some(pid) => Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
+            Some(pid) => Term::pid(DreamPid::new(pid.clone())),
             None => term_nil(),
         },
         _ => atom_undefined(),
     };
-    Ok(Term(Repr::Tuple(Box::new(vec![atom_named(item), value]))))
+    Ok(Term::tuple(vec![atom_named(item), value]))
 }
 
 fn trace_info_mfa_item_with_key(
@@ -1174,7 +1162,7 @@ fn trace_info_mfa_item_with_key(
             match map.get(session_id) {
                 Some(reg) if reg.call_count_enabled.contains(key) => {
                     let count = reg.call_counts.get(key).copied().unwrap_or(0);
-                    Term(Repr::Int(count as i64))
+                    Term::int(count as i64)
                 }
                 _ => atom_named("false"),
             }
@@ -1183,7 +1171,7 @@ fn trace_info_mfa_item_with_key(
         "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
         _ => atom_undefined(),
     };
-    Ok(Term(Repr::Tuple(Box::new(vec![atom_named(item), value]))))
+    Ok(Term::tuple(vec![atom_named(item), value]))
 }
 
 /// `erts_internal:trace_info(Target, Item) -> {Item, Value}`.
@@ -1268,13 +1256,13 @@ pub fn bif_trace_delivered(
     });
     let ids = [lo, hi, 0u32];
     let er = ErlRef::new(node, 0, &ids).expect("valid ref");
-    let ref_term = Term(Repr::Ref(Box::new(Ref::new(er))));
+    let ref_term = Term::reference(Ref::new(er));
 
-    let msg = Term(Repr::Tuple(Box::new(vec![
+    let msg = Term::tuple(vec![
         atom_named("trace_delivered"),
         tracee,
         ref_term.clone(),
-    ])));
+    ]);
 
     let caller_pid = caller.inner().clone();
     table.send(&caller_pid, msg);
@@ -1300,10 +1288,10 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
     let guard = profile_store().read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
-        Some((pid, opts)) => Ok(Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
+        Some((pid, opts)) => Ok(Term::tuple(vec![
+            Term::pid(DreamPid::new(pid.clone())),
             opts.clone(),
-        ])))),
+        ])),
     }
 }
 
@@ -1315,16 +1303,13 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     let mut guard = profile_store().write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((pid, opts)) => Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
-            opts.clone(),
-        ]))),
+        Some((pid, opts)) => Term::tuple(vec![Term::pid(DreamPid::new(pid.clone())), opts.clone()]),
     };
-    match &profiler_pid.0 {
-        Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+    match profiler_pid.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             *guard = None;
         }
-        Repr::Pid(p) => {
+        ReprView::Pid(p) => {
             *guard = Some((p.inner().clone(), options));
         }
         _ => return Err(Exception::badarg_no_interner()),
@@ -1349,10 +1334,7 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
     let mut guard = monitor_store().write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((p, o)) => Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Pid(Box::new(DreamPid::new(p.clone())))),
-            o.clone(),
-        ]))),
+        Some((p, o)) => Term::tuple(vec![Term::pid(DreamPid::new(p.clone())), o.clone()]),
     };
     match pid {
         None => *guard = None,
@@ -1368,10 +1350,10 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
     let guard = monitor_store().read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
-        Some((pid, opts)) => Ok(Term(Repr::Tuple(Box::new(vec![
-            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
+        Some((pid, opts)) => Ok(Term::tuple(vec![
+            Term::pid(DreamPid::new(pid.clone())),
             opts.clone(),
-        ])))),
+        ])),
     }
 }
 
@@ -1470,21 +1452,21 @@ pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
     //   - `{long_message_queue, {Off, On}}`: the watermark pair;
     //   - bare atoms `busy_port` / `busy_dist_port`: boolean flags.
     let mut cur = opts;
-    while let Repr::Cons(boxed) = &cur.0 {
-        let (head, tail) = boxed.as_ref();
-        match &head.0 {
+    while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
+        let (head, tail) = (boxed_h, boxed_t);
+        match head.view() {
             // Bare-atom flags (busy_port / busy_dist_port).
-            Repr::Atom(a) => match a.atom().as_str() {
+            ReprView::Atom(a) => match a.atom().as_str() {
                 "busy_port" => snap.busy_port = true,
                 "busy_dist_port" => snap.busy_dist_port = true,
                 _ => {}
             },
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                if let Repr::Atom(tag) = &elems[0].0 {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                if let ReprView::Atom(tag) = elems[0].view() {
                     let tag_str = tag.atom().as_str();
                     if tag_str == "long_message_queue" {
                         // `{long_message_queue, {Off, On}}` -- the watermark pair.
-                        if let Repr::Tuple(pair) = &elems[1].0
+                        if let ReprView::Tuple(pair) = elems[1].view()
                             && pair.len() == 2
                             && let (Some(off), Some(on)) =
                                 (term_as_u64(&pair[0]), term_as_u64(&pair[1]))
@@ -1518,9 +1500,9 @@ pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
 /// Thresholds and watermarks are always human-scale (ms / words / message
 /// counts), so saturation is a safe upper bound for the comparison sites.
 fn term_as_u64(t: &Term) -> Option<u64> {
-    match &t.0 {
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-        Repr::BigInt(b) => {
+    match t.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::BigInt(b) => {
             use num_traits::ToPrimitive;
             Some(b.to_u64().unwrap_or(u64::MAX))
         }
@@ -1543,18 +1525,18 @@ fn term_as_u64(t: &Term) -> Option<u64> {
 /// >= want.limits[...]) goto error;`.
 pub fn validate_system_monitor_opts(opts: &Term) -> Result<(), Exception> {
     let mut cur = opts.clone();
-    while let Repr::Cons(boxed) = &cur.0 {
-        let (head, tail) = boxed.as_ref();
-        if let Repr::Tuple(elems) = &head.0
+    while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
+        let (head, tail) = (boxed_h, boxed_t);
+        if let ReprView::Tuple(elems) = head.view()
             && elems.len() == 2
-            && let Repr::Atom(tag) = &elems[0].0
+            && let ReprView::Atom(tag) = elems[0].view()
             && tag.atom().as_str() == "long_message_queue"
         {
-            match &elems[1].0 {
+            match elems[1].view() {
                 // `false` disables -- always valid.
-                Repr::Atom(a) if a.atom().as_str() == "false" => {}
+                ReprView::Atom(a) if a.atom().as_str() == "false" => {}
                 // `{Off, On}` must satisfy 0 <= Off < On and On > 0.
-                Repr::Tuple(pair) if pair.len() == 2 => {
+                ReprView::Tuple(pair) if pair.len() == 2 => {
                     match (term_as_u64(&pair[0]), term_as_u64(&pair[1])) {
                         (Some(off), Some(on)) if on > 0 && off < on => {}
                         _ => return Err(Exception::badarg_no_interner()),
@@ -1581,12 +1563,12 @@ pub fn bif_system_monitor_0() -> Result<Term, Exception> {
 /// OTP source: `erlang.erl::system_monitor/1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 1, cost = 1)]
 pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
-    match &arg.0 {
-        Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+    match arg.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(set_system_monitor(None, term_nil()))
         }
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            if let Repr::Pid(p) = &elems[0].0 {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            if let ReprView::Pid(p) = elems[0].view() {
                 validate_system_monitor_opts(&elems[1])?;
                 Ok(set_system_monitor(
                     Some(p.inner().clone()),
@@ -1605,8 +1587,8 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
 /// OTP source: `erlang.erl::system_monitor/2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 2, cost = 1)]
 pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Exception> {
-    match &monitor_pid.0 {
-        Repr::Pid(p) => {
+    match monitor_pid.view() {
+        ReprView::Pid(p) => {
             validate_system_monitor_opts(&options)?;
             Ok(set_system_monitor(Some(p.inner().clone()), options))
         }
@@ -1658,11 +1640,7 @@ fn trace_now_triple() -> Term {
     let rest = us % 1_000_000_000_000;
     let secs = rest / 1_000_000;
     let micros = rest % 1_000_000;
-    Term(Repr::Tuple(Box::new(vec![
-        Term(Repr::Int(mega)),
-        Term(Repr::Int(secs)),
-        Term(Repr::Int(micros)),
-    ])))
+    Term::tuple(vec![Term::int(mega), Term::int(secs), Term::int(micros)])
 }
 
 /// Build the timestamp term for a given timestamp-type bit, or `None` when
@@ -1676,14 +1654,11 @@ fn trace_now_triple() -> Term {
 fn timestamp_term(ts_type: u32) -> Option<Term> {
     match ts_type {
         trace_flags::TRACE_TS_NOW => Some(trace_now_triple()),
-        trace_flags::TRACE_TS_MONOTONIC => Some(Term(Repr::Int(trace_monotonic_ns()))),
+        trace_flags::TRACE_TS_MONOTONIC => Some(Term::int(trace_monotonic_ns())),
         trace_flags::TRACE_TS_STRICT_MONOTONIC => {
             let mono = trace_monotonic_ns();
             let unique = STRICT_MONO_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64;
-            Some(Term(Repr::Tuple(Box::new(vec![
-                Term(Repr::Int(mono)),
-                Term(Repr::Int(unique)),
-            ]))))
+            Some(Term::tuple(vec![Term::int(mono), Term::int(unique)]))
         }
         _ => None,
     }
@@ -1704,14 +1679,14 @@ fn finish_trace_message(mut elems: Vec<Term>, ts_type: u32) -> Term {
         // Flip the leading `trace` atom to `trace_ts`. `seq_trace` events keep
         // their own head atom, but no emit helper here builds those, so a plain
         // `trace`-only check is sufficient and mirrors the NIF guard.
-        if let Repr::Atom(a) = &elems[0].0
+        if let ReprView::Atom(a) = elems[0].view()
             && a.atom().as_str() == "trace"
         {
             elems[0] = atom_named("trace_ts");
         }
         elems.push(ts);
     }
-    Term(Repr::Tuple(Box::new(elems)))
+    Term::tuple(elems)
 }
 
 /// Read the timestamp-type bits from a tracee's PCB `trace_flags`.
@@ -1938,9 +1913,9 @@ pub fn emit_call_event_ms_silent(
     let arity = {
         let mut n = 0u32;
         let mut cur = &args_list;
-        while let Repr::Cons(cell) = &cur.0 {
+        while let ReprView::Cons(_cell_h, cell_t) = cur.view() {
             n += 1;
-            cur = &cell.1;
+            cur = cell_t;
         }
         n
     };
@@ -2036,17 +2011,17 @@ pub fn emit_call_event_ms_silent(
         if !decision.emit || force_suppress {
             continue;
         }
-        let mfa_tuple = Term(Repr::Tuple(Box::new(vec![
+        let mfa_tuple = Term::tuple(vec![
             atom_named(module),
             atom_named(function),
             args_list.clone(),
-        ])));
+        ]);
         // Base 4-tuple; append the match_spec_result (the {message,X} term)
         // as a 5th element when present, matching OTP's default tracer NIF
         // (`erl_tracer_nif.c:206`: append `match_spec_result` when != am_true).
         let mut elems = vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("call"),
             mfa_tuple,
         ];
@@ -2080,16 +2055,16 @@ pub fn emit_return_to_event(
     function: &str,
     arity: u32,
 ) {
-    let mfa = Term(Repr::Tuple(Box::new(vec![
+    let mfa = Term::tuple(vec![
         atom_named(module),
         atom_named(function),
-        Term(Repr::Int(arity as i64)),
-    ])));
+        Term::int(arity as i64),
+    ]);
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("return_to"),
             mfa,
         ],
@@ -2122,16 +2097,16 @@ pub fn emit_return_from_event(
     arity: u32,
     ret_val: Term,
 ) {
-    let mfa = Term(Repr::Tuple(Box::new(vec![
+    let mfa = Term::tuple(vec![
         atom_named(module),
         atom_named(function),
-        Term(Repr::Int(arity as i64)),
-    ])));
+        Term::int(arity as i64),
+    ]);
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("return_from"),
             mfa,
             ret_val,
@@ -2174,7 +2149,7 @@ pub fn emit_send_event(
     let event_msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("send"),
             msg,
             to,
@@ -2200,7 +2175,7 @@ pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
     let event_msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("receive"),
             msg,
         ],
@@ -2229,18 +2204,14 @@ pub fn emit_spawn_event(
     function: &str,
     args: Term,
 ) {
-    let mfa = Term(Repr::Tuple(Box::new(vec![
-        atom_named(module),
-        atom_named(function),
-        args,
-    ])));
+    let mfa = Term::tuple(vec![atom_named(module), atom_named(function), args]);
     let ts = tracee_ts_type(table, parent);
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(parent.clone())))),
+            Term::pid(DreamPid::new(parent.clone())),
             atom_named("spawn"),
-            Term(Repr::Pid(Box::new(DreamPid::new(child.clone())))),
+            Term::pid(DreamPid::new(child.clone())),
             mfa,
         ],
         ts,
@@ -2269,7 +2240,7 @@ pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named("exit"),
             reason,
         ],
@@ -2302,16 +2273,13 @@ pub fn emit_gc_event(
     heap_words: usize,
 ) {
     // Build `[{heap_size, N}]`.
-    let kv = Term(Repr::Tuple(Box::new(vec![
-        atom_named("heap_size"),
-        Term(Repr::Int(heap_words as i64)),
-    ])));
-    let info = Term(Repr::Cons(Box::new((kv, Term::nil()))));
+    let kv = Term::tuple(vec![atom_named("heap_size"), Term::int(heap_words as i64)]);
+    let info = Term::cons(kv, Term::nil());
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named(what),
             info,
         ],
@@ -2353,7 +2321,7 @@ pub fn emit_proc_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named(what),
             data,
         ],
@@ -2387,7 +2355,7 @@ pub fn emit_sched_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            Term::pid(DreamPid::new(tracee.clone())),
             atom_named(what),
             mfa,
         ],
@@ -2614,7 +2582,7 @@ fn registry_mfa_trace_active(
 mod tests {
     use super::*;
     use dreamvm_process::trace_flags::{TRACE_RECEIVE, TRACE_SEND};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     fn nil() -> Term {
         Term::nil()
@@ -2625,11 +2593,11 @@ mod tests {
     }
 
     fn list1(a: Term) -> Term {
-        Term(Repr::Cons(Box::new((a, nil()))))
+        Term::cons(a, nil())
     }
 
     fn list2(a: Term, b: Term) -> Term {
-        Term(Repr::Cons(Box::new((a, list1(b)))))
+        Term::cons(a, list1(b))
     }
 
     /// RAII guard that installs a fresh `VmRegistries` for the current test
@@ -2722,7 +2690,7 @@ mod tests {
         let result =
             apply_trace_pattern_body(&atom("on_load"), &atom("true"), &nil(), SESSION_DEFAULT)
                 .unwrap();
-        assert!(matches!(result.0, Repr::Int(0)));
+        assert!(matches!(result.view(), ReprView::Int(0)));
     }
 
     #[test]
@@ -2730,11 +2698,11 @@ mod tests {
         let _vm = VmGuard::new();
         let m = atom("lists");
         let f = atom("sort");
-        let a = Term(Repr::Int(1));
-        let mfa = Term(Repr::Tuple(Box::new(vec![m, f, a])));
+        let a = Term::int(1);
+        let mfa = Term::tuple(vec![m, f, a]);
         let result =
             apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT).unwrap();
-        assert!(matches!(result.0, Repr::Int(1)));
+        assert!(matches!(result.view(), ReprView::Int(1)));
 
         let vm = trace_vm();
         let map = vm.trace.read().unwrap();
@@ -2779,9 +2747,9 @@ mod tests {
     #[test]
     fn trace_info_flags_empty() {
         let result = trace_info_pid_item("flags", 0, None).unwrap();
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2);
-            assert!(matches!(elems[1].0, Repr::Nil));
+            assert!(matches!(elems[1].view(), ReprView::Nil));
         } else {
             panic!("expected tuple");
         }
@@ -2790,8 +2758,8 @@ mod tests {
     #[test]
     fn trace_info_tracer_none_returns_nil() {
         let result = trace_info_pid_item("tracer", 0, None).unwrap();
-        if let Repr::Tuple(elems) = &result.0 {
-            assert!(matches!(elems[1].0, Repr::Nil));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert!(matches!(elems[1].view(), ReprView::Nil));
         } else {
             panic!("expected tuple");
         }
@@ -2841,11 +2809,13 @@ mod tests {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_return_to_event(&mut table, &tracee, &tracer, "mymod", "myfun", 2);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "return_to tuple must have 4 elements");
-            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "return_to"));
+            assert!(
+                matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "return_to")
+            );
             // elems[3] is {M, F, Arity}
-            assert!(matches!(&elems[3].0, Repr::Tuple(t) if t.len() == 3));
+            assert!(matches!(elems[3].view(), ReprView::Tuple(t) if t.len() == 3));
         } else {
             panic!("expected tuple, got {msg:?}");
         }
@@ -2854,13 +2824,13 @@ mod tests {
     #[test]
     fn emit_send_event_delivers_correct_shape() {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
-        let to_pid = Term(Repr::Pid(Box::new(DreamPid::new(tracer.clone()))));
-        emit_send_event(&mut table, &tracee, &tracer, Term(Repr::Int(42)), to_pid);
+        let to_pid = Term::pid(DreamPid::new(tracer.clone()));
+        emit_send_event(&mut table, &tracee, &tracer, Term::int(42), to_pid);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 5, "send tuple must have 5 elements");
-            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "send"));
-            assert!(matches!(&elems[3].0, Repr::Int(42)));
+            assert!(matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"));
+            assert!(matches!(elems[3].view(), ReprView::Int(42)));
         } else {
             panic!("expected tuple");
         }
@@ -2869,12 +2839,12 @@ mod tests {
     #[test]
     fn emit_recv_event_delivers_correct_shape() {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
-        emit_recv_event(&mut table, &tracee, &tracer, Term(Repr::Int(99)));
+        emit_recv_event(&mut table, &tracee, &tracer, Term::int(99));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "recv tuple must have 4 elements");
-            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "receive"));
-            assert!(matches!(&elems[3].0, Repr::Int(99)));
+            assert!(matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"));
+            assert!(matches!(elems[3].view(), ReprView::Int(99)));
         } else {
             panic!("expected tuple");
         }
@@ -2894,11 +2864,11 @@ mod tests {
             Term::nil(),
         );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 5, "spawn tuple must have 5 elements");
-            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "spawn"));
-            assert!(matches!(&elems[3].0, Repr::Pid(_)));
-            assert!(matches!(&elems[4].0, Repr::Tuple(t) if t.len() == 3));
+            assert!(matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn"));
+            assert!(matches!(elems[3].view(), ReprView::Pid(_)));
+            assert!(matches!(elems[4].view(), ReprView::Tuple(t) if t.len() == 3));
         } else {
             panic!("expected tuple");
         }
@@ -2909,10 +2879,10 @@ mod tests {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_exit_event(&mut table, &tracee, &tracer, atom("normal"));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "exit tuple must have 4 elements");
-            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "exit"));
-            assert!(matches!(&elems[3].0, Repr::Atom(a) if a.atom().as_str() == "normal"));
+            assert!(matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "exit"));
+            assert!(matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "normal"));
         } else {
             panic!("expected tuple");
         }
@@ -2923,14 +2893,14 @@ mod tests {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 128);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
-        if let Repr::Tuple(elems) = &msg.0 {
+        if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "gc tuple must have 4 elements");
             assert!(matches!(
-                &elems[2].0,
-                Repr::Atom(a) if a.atom().as_str() == "gc_minor_start"
+                elems[2].view(),
+                ReprView::Atom(a) if a.atom().as_str() == "gc_minor_start"
             ));
             // elems[3] is the info proplist
-            assert!(matches!(&elems[3].0, Repr::Cons(_)));
+            assert!(matches!(elems[3].view(), ReprView::Cons(_, _)));
         } else {
             panic!("expected tuple");
         }
@@ -2941,11 +2911,7 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     fn mfa_tuple(m: &str, f: &str, a: i64) -> Term {
-        Term(Repr::Tuple(Box::new(vec![
-            atom(m),
-            atom(f),
-            Term(Repr::Int(a)),
-        ])))
+        Term::tuple(vec![atom(m), atom(f), Term::int(a)])
     }
 
     fn call_count_list() -> Term {
@@ -2954,8 +2920,8 @@ mod tests {
 
     /// Helper: extract the second element of a `{Key, Value}` 2-tuple.
     fn tuple_value(t: &Term) -> Term {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             other => panic!("expected 2-tuple, got {other:?}"),
         }
     }
@@ -2970,17 +2936,13 @@ mod tests {
         let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
-            atom("cc_mod_zero"),
-            atom("fun_zero"),
-            Term(Repr::Int(1)),
-        ])));
+        let info_target = Term::tuple(vec![atom("cc_mod_zero"), atom("fun_zero"), Term::int(1)]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         // The counter was just enabled; no calls yet -> 0.
         assert!(
-            matches!(val.0, Repr::Int(0)),
+            matches!(val.view(), ReprView::Int(0)),
             "fresh call_count must be 0, got {val:?}"
         );
     }
@@ -2995,16 +2957,12 @@ mod tests {
         apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
             .unwrap();
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
-            atom("cc_mod_off"),
-            atom("fun_off"),
-            Term(Repr::Int(1)),
-        ])));
+        let info_target = Term::tuple(vec![atom("cc_mod_off"), atom("fun_off"), Term::int(1)]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
-            matches!(&val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "call_count must be false when not enabled, got {val:?}"
         );
     }
@@ -3029,16 +2987,12 @@ mod tests {
             maybe_increment_call_count("cc_mod_incr2", "fun_incr2", 2);
         }
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
-            atom("cc_mod_incr2"),
-            atom("fun_incr2"),
-            Term(Repr::Int(2)),
-        ])));
+        let info_target = Term::tuple(vec![atom("cc_mod_incr2"), atom("fun_incr2"), Term::int(2)]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
-            matches!(val.0, Repr::Int(3)),
+            matches!(val.view(), ReprView::Int(3)),
             "call_count must be 3 after three maybe_increment_call_counts, got {val:?}"
         );
     }
@@ -3056,7 +3010,7 @@ mod tests {
 
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         // Call emit_call_event without calling maybe_increment_call_count first.
-        let args = list1(Term(Repr::Int(99)));
+        let args = list1(Term::int(99));
         emit_call_event(
             &mut table,
             &tracee,
@@ -3066,16 +3020,16 @@ mod tests {
             args,
         );
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
+        let info_target = Term::tuple(vec![
             atom("cc_mod_emit_sep"),
             atom("fun_emit_sep"),
-            Term(Repr::Int(1)),
-        ])));
+            Term::int(1),
+        ]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
-            matches!(val.0, Repr::Int(0)),
+            matches!(val.view(), ReprView::Int(0)),
             "emit_call_event alone must NOT increment call_count; got {val:?}"
         );
     }
@@ -3090,17 +3044,17 @@ mod tests {
         // returns immediately without touching the registry.
         maybe_increment_call_count("cc_mod_fast_path", "fun_fast_path", 0);
         // No assertion needed -- the point is it does not panic and writes nothing.
-        let info_target = Term(Repr::Tuple(Box::new(vec![
+        let info_target = Term::tuple(vec![
             atom("cc_mod_fast_path"),
             atom("fun_fast_path"),
-            Term(Repr::Int(0)),
-        ])));
+            Term::int(0),
+        ]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         // Not enabled -> false.
         assert!(
-            matches!(&val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "never-enabled MFA must return false, got {val:?}"
         );
     }
@@ -3122,16 +3076,16 @@ mod tests {
             maybe_increment_call_count("cc_mod_multi_proc", "fun_multi_proc", 3);
         }
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
+        let info_target = Term::tuple(vec![
             atom("cc_mod_multi_proc"),
             atom("fun_multi_proc"),
-            Term(Repr::Int(3)),
-        ])));
+            Term::int(3),
+        ]);
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
-            matches!(val.0, Repr::Int(5)),
+            matches!(val.view(), ReprView::Int(5)),
             "call_count must be 5 after 5 increments from different processes; got {val:?}"
         );
     }
@@ -3360,7 +3314,7 @@ mod tests {
         register_tracee_in_session(&mut table, &tracee, sid_b, &tracer_b);
 
         // Call fn_a -- only Session A should fire.
-        let args = list1(Term(Repr::Int(1)));
+        let args = list1(Term::int(1));
         emit_call_event(
             &mut table,
             &tracee,
@@ -3468,9 +3422,11 @@ mod tests {
 
         // Verify message shape for the default-session delivery.
         if let Some(msg) = msg_default {
-            if let Repr::Tuple(elems) = &msg.0 {
+            if let ReprView::Tuple(elems) = msg.view() {
                 assert_eq!(elems.len(), 4, "call trace tuple must have 4 elements");
-                assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "call"));
+                assert!(
+                    matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "call")
+                );
             } else {
                 panic!("expected tuple, got {msg:?}");
             }
@@ -3541,19 +3497,19 @@ mod tests {
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
-        let target = Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone()))));
+        let target = Term::pid(DreamPid::new(tracee.clone()));
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
         // Must be {flags, [...]} where the list contains at least `call`.
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2, "result must be a 2-tuple");
             assert!(
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "flags"),
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "flags"),
                 "first element must be `flags`"
             );
             // The list must be non-empty (TRACE_CALLS is set).
             assert!(
-                matches!(&elems[1].0, Repr::Cons(_)),
+                matches!(elems[1].view(), ReprView::Cons(_, _)),
                 "flags list must be non-empty for a traced process, got {:?}",
                 elems[1]
             );
@@ -3566,9 +3522,9 @@ mod tests {
         let session_b = trace_session_allocate();
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
         let result_b = trace_info_body(Some(&mut table), &target, &atom("flags"), sid_b).unwrap();
-        if let Repr::Tuple(elems) = &result_b.0 {
+        if let ReprView::Tuple(elems) = result_b.view() {
             assert!(
-                matches!(&elems[1].0, Repr::Nil),
+                matches!(elems[1].view(), ReprView::Nil),
                 "unregistered session must report empty flags, got {:?}",
                 elems[1]
             );
@@ -3609,15 +3565,11 @@ mod tests {
             *reg.call_counts.entry(key).or_insert(0) += 7;
         }
 
-        let info_target = Term(Repr::Tuple(Box::new(vec![
-            atom("ti3_mod"),
-            atom("ti3_fn"),
-            Term(Repr::Int(2)),
-        ])));
+        let info_target = Term::tuple(vec![atom("ti3_mod"), atom("ti3_fn"), Term::int(2)]);
         let result = trace_info_body(None, &info_target, &atom("call_count"), sid).unwrap();
         let val = tuple_value(&result);
         assert!(
-            matches!(val.0, Repr::Int(7)),
+            matches!(val.view(), ReprView::Int(7)),
             "session call_count must be 7, got {val:?}"
         );
 
@@ -3627,7 +3579,7 @@ mod tests {
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val_def = tuple_value(&result_def);
         assert!(
-            matches!(&val_def.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(val_def.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "default session must not see custom session's counter, got {val_def:?}"
         );
 
@@ -3660,13 +3612,13 @@ mod tests {
 
         // After destruction the registry entry is gone; trace_info_body must
         // return {flags, undefined} rather than panicking or returning stale data.
-        let target = Term(Repr::Pid(Box::new(DreamPid::new(tracee))));
+        let target = Term::pid(DreamPid::new(tracee));
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
-        if let Repr::Tuple(elems) = &result.0 {
+        if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2, "result must be a 2-tuple");
             assert!(
-                matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "undefined"),
+                matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
                 "destroyed session must yield undefined, got {:?}",
                 elems[1]
             );

@@ -47,7 +47,7 @@ use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 use erly_symbols::Pid as ErlPid;
 
 use harness::{EpmdGuard, epmd_available};
@@ -153,34 +153,34 @@ fn leaf_paths(pki: &ClusterPki, idx: usize) -> (&Path, &Path, &Path) {
 }
 
 /// Whether `msg` is a `{nodedown, victim}` tuple.
-fn is_nodedown(msg: &Repr, victim: &str) -> bool {
-    let Repr::Tuple(elems) = msg else {
+fn is_nodedown(msg: ReprView, victim: &str) -> bool {
+    let ReprView::Tuple(elems) = msg else {
         return false;
     };
     if elems.len() != 2 {
         return false;
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return false;
     };
-    let Repr::Atom(node) = &elems[1].0 else {
+    let ReprView::Atom(node) = elems[1].view() else {
         return false;
     };
     tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim
 }
 
 /// Whether `msg` is a `{nodeup, victim}` tuple.
-fn is_nodeup(msg: &Repr, victim: &str) -> bool {
-    let Repr::Tuple(elems) = msg else {
+fn is_nodeup(msg: ReprView, victim: &str) -> bool {
+    let ReprView::Tuple(elems) = msg else {
         return false;
     };
     if elems.len() != 2 {
         return false;
     }
-    let Repr::Atom(tag) = &elems[0].0 else {
+    let ReprView::Atom(tag) = elems[0].view() else {
         return false;
     };
-    let Repr::Atom(node) = &elems[1].0 else {
+    let ReprView::Atom(node) = elems[1].view() else {
         return false;
     };
     tag.atom().as_str() == "nodeup" && node.atom().as_str() == victim
@@ -321,7 +321,7 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
         .poll_until(100, |mn| {
             mn.mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodedown(&m.0, victim))
+                .any(|m| is_nodedown(m.view(), victim))
         })
         .await;
     assert!(
@@ -376,7 +376,7 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
         .poll_until(500, |mn| {
             mn.mailbox_of(&subscriber)
                 .iter()
-                .any(|m| is_nodeup(&m.0, victim))
+                .any(|m| is_nodeup(m.view(), victim))
         })
         .await;
     assert!(

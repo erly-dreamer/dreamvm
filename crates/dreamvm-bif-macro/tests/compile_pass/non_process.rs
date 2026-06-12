@@ -19,7 +19,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{Term};
 
 // ---------------------------------------------------------------------------
 // Stubs (mirrors wants_process.rs)
@@ -63,7 +63,7 @@ impl BifProcess for TestProcess {
         _args: &[Term],
         _ctx: Option<&mut ()>,
     ) -> Result<Term, Exception> {
-        Err(Exception::error(Term(Repr::Int(0))))
+        Err(Exception::error(Term::int(0)))
     }
 }
 
@@ -87,7 +87,7 @@ fn bif_reverse(list: Term) -> Result<Term, Exception> {
 /// Compound `len(argN)` arithmetic with a literal.
 #[bif(module = "lists", name = "zip", arity = 2, cost = "len(arg1) * len(arg2) + 1")]
 fn bif_zip(_a: Term, _b: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Nil))
+    Ok(Term::nil())
 }
 
 // ---------------------------------------------------------------------------
@@ -96,14 +96,14 @@ fn bif_zip(_a: Term, _b: Term) -> Result<Term, Exception> {
 
 fn list3() -> Term {
     // [1, 2, 3]
-    Term::cons(Term(Repr::Int(1)), Term::cons(Term(Repr::Int(2)), Term::cons(Term(Repr::Int(3)), Term(Repr::Nil),),),)
+    Term::cons(Term::int(1), Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil(),),),)
 }
 
 fn main() {
     let mut proc = TestProcess::new();
 
     // Literal cost path.
-    let _r = bif_echo_bif::<TestPolicy, _>(&mut proc, &[Term(Repr::Int(7))]);
+    let _r = bif_echo_bif::<TestPolicy, _>(&mut proc, &[Term::int(7)]);
 
     // len(argN) over a proper list of length 3.
     let _r = bif_reverse_bif::<TestPolicy, _>(&mut proc, &[list3()]);

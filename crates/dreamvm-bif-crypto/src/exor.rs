@@ -62,7 +62,7 @@ mod tests {
     // N1 (ADR 0013): lib body routes construction through `Term::*`; the
     // remaining `Repr::` sites here are test-only match patterns (N3
     // exception). Import scoped to tests so module-top stays Repr-free.
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
 
     fn binary(s: &[u8]) -> Term {
         Term::binary(s.to_vec())
@@ -83,8 +83,8 @@ mod tests {
         // 1^4=5, 2^5=7, 3^6=5
         let result =
             bif_exor_2_inner(binary(&[1, 2, 3]), binary(&[4, 5, 6])).expect("should succeed");
-        match &result.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), &[5u8, 7, 5]),
+        match result.view() {
+            ReprView::Binary(b) => assert_eq!(b, &[5u8, 7, 5]),
             _ => panic!("expected binary"),
         }
     }
@@ -94,8 +94,8 @@ mod tests {
         // crypto:exor(X, X) -> <<0, 0, ...>>  (XOR identity)
         let data = [0xDE, 0xAD, 0xBE, 0xEF];
         let result = bif_exor_2_inner(binary(&data), binary(&data)).expect("should succeed");
-        match &result.0 {
-            Repr::Binary(b) => assert!(b.iter().all(|&x| x == 0)),
+        match result.view() {
+            ReprView::Binary(b) => assert!(b.iter().all(|&x| x == 0)),
             _ => panic!("expected binary"),
         }
     }
@@ -112,8 +112,8 @@ mod tests {
             .map(|(p, m)| p ^ m)
             .collect();
         let unmasked = bif_exor_2_inner(binary(&masked), binary(&mask)).expect("should succeed");
-        match &unmasked.0 {
-            Repr::Binary(b) => assert_eq!(b.as_slice(), payload),
+        match unmasked.view() {
+            ReprView::Binary(b) => assert_eq!(b, payload),
             _ => panic!("expected binary"),
         }
     }
@@ -122,8 +122,8 @@ mod tests {
     fn xor_empty_binaries_returns_empty() {
         // crypto:exor(<<>>, <<>>) -> <<>>
         let result = bif_exor_2_inner(binary(b""), binary(b"")).expect("should succeed");
-        match &result.0 {
-            Repr::Binary(b) => assert!(b.is_empty()),
+        match result.view() {
+            ReprView::Binary(b) => assert!(b.is_empty()),
             _ => panic!("expected binary"),
         }
     }
@@ -142,8 +142,8 @@ mod tests {
         let a = list(&[Term::int(1), Term::int(2), Term::int(3)]);
         let b = list(&[Term::int(4), Term::int(5), Term::int(6)]);
         let result = bif_exor_2_inner(a, b).expect("iodata lists must be accepted");
-        match &result.0 {
-            Repr::Binary(out) => assert_eq!(out.as_slice(), &[5u8, 7, 5]),
+        match result.view() {
+            ReprView::Binary(out) => assert_eq!(out, &[5u8, 7, 5]),
             _ => panic!("expected binary"),
         }
     }
@@ -155,8 +155,8 @@ mod tests {
         let a = list(&[binary(&[1]), Term::int(2)]);
         let b = list(&[binary(&[3]), Term::int(4)]);
         let result = bif_exor_2_inner(a, b).expect("nested iodata must be accepted");
-        match &result.0 {
-            Repr::Binary(out) => assert_eq!(out.as_slice(), &[2u8, 6]),
+        match result.view() {
+            ReprView::Binary(out) => assert_eq!(out, &[2u8, 6]),
             _ => panic!("expected binary"),
         }
     }

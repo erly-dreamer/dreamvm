@@ -31,7 +31,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,7 +51,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term(Repr::Atom(ok_idx))),
+            src: Operand::Literal(Term::atom_indexed(ok_idx)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -133,7 +133,7 @@ fn wedge_sentinel_detects_and_recovers() {
     let ok_atom = sched.atom_table().intern("ok").expect("intern ok");
     sched
         .process_table_mut()
-        .send(&pid, Term(Repr::Atom(ok_atom)));
+        .send(&pid, Term::atom_indexed(ok_atom));
 
     // Slot 2: the sentinel fires here (debug_assertions build), detects the
     // wedge, and pushes the pid back via pending_wakeups. The process then

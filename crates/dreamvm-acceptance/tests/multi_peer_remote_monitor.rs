@@ -89,7 +89,7 @@ use dreamvm_process::{
     ExitReason, PendingDistMonitor, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
-use dreamvm_term::{Pid as DvmPid, Repr, Term};
+use dreamvm_term::{Pid as DvmPid, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
@@ -517,7 +517,7 @@ async fn nodedown_delivers_noconnection_down() {
                 .map(|sig| {
                     // Verify it is the noconnection reason.
                     if let Signal::Down { reason, .. } = &sig
-                        && let Repr::Atom(a) = &reason.0
+                        && let ReprView::Atom(a) = reason.view()
                     {
                         return a.atom().as_str() == "noconnection";
                     }
@@ -640,7 +640,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     };
 
     // The BIF must return a Ref term.
-    let Repr::Ref(dvm_ref) = &bif_result.0 else {
+    let ReprView::Ref(dvm_ref) = bif_result.view() else {
         panic!("erlang:monitor/2 must return a Ref; got {:?}", bif_result);
     };
     let monitor_ref = dvm_ref.inner().clone();
@@ -880,7 +880,7 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
 
     // Verify the reason is `noproc`.
     let reason = captured_reason.expect("DOWN must have been captured");
-    let Repr::Atom(reason_atom) = &reason.0 else {
+    let ReprView::Atom(reason_atom) = reason.view() else {
         panic!("DOWN reason must be an atom; got {reason:?}");
     };
     assert_eq!(
@@ -1019,7 +1019,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     );
     if let Some(Signal::Down { reason, ref_id, .. }) = down {
         assert_eq!(ref_id, ref_, "DOWN must carry the correct monitor ref");
-        let Repr::Atom(ref reason_atom) = reason.0 else {
+        let ReprView::Atom(reason_atom) = reason.view() else {
             panic!("DOWN reason must be an atom");
         };
         assert_eq!(

@@ -317,12 +317,12 @@ impl TargetNode {
 /// Flatten a DREAM `Term` proper list into a `Vec<Term>` (a small local copy of
 /// the scheduler's `collect_list_terms`; an empty / improper tail terminates).
 fn collect_list_terms(term: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
-    use dreamvm_term::Repr;
+    use dreamvm_term::ReprView;
     let mut out = Vec::new();
     let mut cur = term;
-    while let Repr::Cons(pair) = &cur.0 {
-        out.push(pair.0.clone());
-        cur = &pair.1;
+    while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+        out.push(pair_h.clone());
+        cur = pair_t;
     }
     out
 }

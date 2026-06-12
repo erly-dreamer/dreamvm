@@ -273,22 +273,14 @@ naming a `Repr::` variant. The single check is
 rg "Repr::" crates/ -g '!crates/dreamvm-term/**'
 ```
 
-which, after N1, returns only **documented exceptions** -- term *inspection*
-sites that pattern-match `Repr::` variants directly (`match &t.0 { Repr::Tuple(..)
-=> .. }`, `if let`, `matches!`, `let Repr::.. = ..`). These multi-arm /
-binding matches cannot be expressed by a single accessor without restructuring
-control flow, so they are left as the N3 fix list (N3 keeps `Repr` as the
-internal view the tagged `Term` projects to, and these match sites are rewritten
-against that view at flip time). N1 deliberately does not convert them: a
-mechanical accessor rewrite of a multi-arm match would change control flow and
-risk a semantic regression, violating N1's green-by-construction contract. The
-`BigInt` construction sites are also left naked where a call site builds a
-`Repr::BigInt` it knows is out-of-range, because `Term::bigint()` demotes and
-the two are only identical for genuinely out-of-range values.
-
-For crates whose only remaining `Repr::` use is inside a `#[cfg(test)] mod
-tests` (test-only match patterns), the `Repr` import is scoped into the test
-module so the module-top stays `Repr`-free.
+returned, after N1, only term *inspection* sites that pattern-match `Repr::`
+variants directly (`match &t.0 { Repr::Tuple(..) => .. }`, `if let`, `matches!`,
+`let Repr::.. = ..`). N1 deliberately left these multi-arm / binding matches:
+a mechanical accessor rewrite of a multi-arm match would change control flow and
+risk a semantic regression, violating N1's green-by-construction contract.
+**N3 step 3 has since migrated all of them onto the `ReprView` projection**
+(see the step-3 section below); after step 3 the `rg` check returns only
+non-code residue, and no crate outside `dreamvm-term` names the enum in code.
 
 ### `ReprView` projection API + golden-vector oracle (narrow-Term chunk N3 steps 1-2, ADR 0013)
 
@@ -377,6 +369,59 @@ excluded from the `Ord`/`Eq` matrices (`term_rank` panics on them; their
 resource because resource `Hash`/ordering are `Arc`-pointer-based and
 run-nondeterministic -- its hash line records a sentinel, its single-entry
 ordering rows are deterministic.
+
+### `Repr`-match -> `ReprView` migration (narrow-Term chunk N3 step 3, ADR 0013)
+
+Step 3 is the mechanical sweep that moved every workspace `Repr::`-pattern
+*inspection* site off the boxed enum and onto the `view()` / `view_mut()` /
+`into_repr_owned()` projections (playbook section 5, Option A). After it:
+
+- `match &t.0 { Repr::X(..) => }` -> `match t.view() { ReprView::X(..) => }`
+- `if let Repr::X(..) = &t.0` -> `if let ReprView::X(..) = t.view()`
+- `matches!(t.0, Repr::X(..))` -> `matches!(t.view(), ReprView::X(..))`
+- `&mut t.0` in-place mutation -> `t.view_mut()` / `ReprViewMut::X`
+- by-value `into_repr()` consumers -> `into_repr_owned()` / `ReprOwned::X`
+- residual naked construction (`Term(Repr::Nil)` etc.) -> the `Term::*`
+  constructors; the by-value catch-all reconstruction added
+  `Term::from_repr_owned(ReprOwned) -> Term`, the inverse of
+  `into_repr_owned()` (used where a consumer destructured a term, handled some
+  arms, and needs to rebuild the original for the fall-through path).
+
+Three projection-shape consequences the rename surfaces, all green-by-construction:
+
+- `ReprView::Int`/`ReprOwned::Int` carry an *owned* `i64`, not `&i64` as the
+  old `Repr::Int` arm did. Sites that wrote `*n` drop the deref; sites passing
+  `n` where `&i64` was expected (`(0..=N).contains(&n)`) add the borrow.
+- `ReprView::Cons` is a *two-field* `(&Term, &Term)` arm; the old single-binding
+  `Repr::Cons(cell)` + `cell.0`/`cell.1` becomes `Cons(head, tail)`.
+- the boxed arms (`Pid`, `Ref`, `Resource`, `BigInt`, `MatchContext`, ...) yield
+  one borrow level, not two: `(*p).clone()` / `b.to_vec()` replace the old
+  `(**p).clone()` / `b.clone()` on the `&Box<_>` payload.
+
+The `#[bif]` macro's `cost = "len(argN)"` DSL lowering (`dreamvm-bif-macro`
+`cost.rs`) also emits the projection now -- a fully-qualified
+`::dreamvm_term::ReprView::Cons(_, __cell_t)` list walk -- so every BIF declared
+with a `len(argN)` cost charges proportionally to its argument length without
+naming the enum.
+
+**The invariant after step 3:** no crate outside `dreamvm-term` references the
+`Repr` enum in *code*. The check
+
+```
+rg "Repr::" crates/ -g '!crates/dreamvm-term/**'
+```
+
+returns only non-code residue -- doc comments, `panic!`/`assert!` message
+string literals (`"expected Repr::Atom"`), `.erl`/`.toml` fixture data, and
+`dreamvm-ir`'s unrelated `ModuleRepr` type (substring match). The single
+remaining `Repr`-import-suppression stub in a test (`_use_repr(_r: Repr)`,
+a residue of an earlier partial pass) was deleted. This is exactly ADR 0013's
+"isolate the flip to `term.rs`" promise delivered: **step 4 (the `Term(u64)`
+storage flip + `tagged.rs` unsafe kernel) now touches only `term.rs` /
+`tagged.rs` in `dreamvm-term`** -- it re-implements the three projection bodies
+over the tagged word with zero downstream call-site change. The remaining
+`Repr::` references inside `dreamvm-term` itself (the still-boxed N0 enum, its
+constructors, and the projection shims) are step 4's fix list.
 
 ### Binary match context (v0.5 A1)
 

@@ -60,7 +60,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 use erly_erldist_tokio::AsyncAdapter;
 
 use crate::error::PgBifError;
@@ -147,13 +147,13 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
             PgBifId::WHICH_GROUPS => self.bif_which_groups(args),
             PgBifId::GET_MEMBERS => self.bif_get_members(args),
             PgBifId::GET_LOCAL_MEMBERS => self.bif_get_local_members(args),
-            _ => Err(Exception::error(Term(dreamvm_term::Repr::Atom(
+            _ => Err(Exception::error(Term::atom_indexed(
                 dreamvm_term::AtomIndex::pack(
                     erly_symbols::Atom::from_utf8(b"undef").unwrap(),
                     0,
                     0,
                 ),
-            )))),
+            ))),
         }
     }
 
@@ -215,7 +215,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(BifReturn::Term(Term(Repr::Nil)));
+            return Ok(BifReturn::Term(Term::nil()));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
@@ -246,7 +246,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(BifReturn::Term(Term(Repr::Nil)));
+            return Ok(BifReturn::Term(Term::nil()));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 

@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_etf::dream_to_etf_unindexed;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::format as iolib_format;
 use erly_symbols::Pid as ErlPid;
@@ -131,7 +131,7 @@ enum Device {
 /// Use [`classify_device_3`] for the arity-3 form (which also handles the
 /// `standard_io`/`user` -> GL alias) and `resolve_gl_device` for arity-1/2.
 fn classify_device(device: &Term) -> Device {
-    if let Repr::Atom(a) = &device.0
+    if let ReprView::Atom(a) = device.view()
         && a.atom().as_str() == "standard_error"
     {
         return Device::Stderr;
@@ -146,11 +146,11 @@ fn classify_device(device: &Term) -> Device {
     //
     // OTP source: erts/preloaded/src/prim_file.erl -- the fd record shape is
     // {file_descriptor, Module, Data} where Module == prim_file.
-    if let Repr::Tuple(elems) = &device.0
+    if let ReprView::Tuple(elems) = device.view()
         && elems.len() == 3
-        && let Repr::Atom(tag) = &elems[0].0
+        && let ReprView::Atom(tag) = elems[0].view()
         && tag.atom().as_str() == "file_descriptor"
-        && let Repr::Atom(module) = &elems[1].0
+        && let ReprView::Atom(module) = elems[1].view()
         && module.atom().as_str() == "prim_file"
     {
         return Device::PrimFileFd(device.clone());
@@ -186,7 +186,7 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
 /// lookup path gives correct OTP-compatible behaviour once the
 /// `user_drv` skeleton registers `user`.
 fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
-    if let Repr::Atom(a) = &device.0
+    if let ReprView::Atom(a) = device.view()
         && a.atom().as_str() == "standard_io"
     {
         return resolve_gl_device(caller, table);
@@ -208,29 +208,29 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
 /// caller maps to `badarg`. OTP's `io_lib:format/2` requires `string() |
 /// binary()`; a non-list/binary Format raises `badarg`.
 fn format_string(format: &Term) -> Option<String> {
-    match &format.0 {
-        Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
+    match format.view() {
+        ReprView::Binary(bytes) => match std::str::from_utf8(bytes) {
             Ok(s) => Some(s.to_owned()),
             // Non-UTF-8 binary: latin-1 byte-per-char fallback. Matches the
             // pre-erly-io-lib behaviour of the in-tree subset.
             Err(_) => Some(bytes.iter().map(|b| *b as char).collect()),
         },
-        Repr::Nil => Some(String::new()),
-        Repr::Cons(_) => {
+        ReprView::Nil => Some(String::new()),
+        ReprView::Cons(_, _) => {
             let mut out = String::new();
             let mut cur = format;
             loop {
-                match &cur.0 {
-                    Repr::Nil => return Some(out),
-                    Repr::Cons(cell) => {
-                        match &cell.0.0 {
-                            Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
-                                let c = char::from_u32(*n as u32)?;
+                match cur.view() {
+                    ReprView::Nil => return Some(out),
+                    ReprView::Cons(cell_h, cell_t) => {
+                        match cell_h.view() {
+                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                let c = char::from_u32(n as u32)?;
                                 out.push(c);
                             }
                             _ => return None,
                         }
-                        cur = &cell.1;
+                        cur = cell_t;
                     }
                     _ => return None, // improper list
                 }
@@ -248,11 +248,11 @@ fn collect_etf_args(args: &Term) -> Option<Vec<EtfTerm>> {
     let mut out = Vec::new();
     let mut cur = args;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                out.push(dream_to_etf_unindexed(&cell.0).ok()?);
-                cur = &cell.1;
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(cell_h, cell_t) => {
+                out.push(dream_to_etf_unindexed(cell_h).ok()?);
+                cur = cell_t;
             }
             _ => return None,
         }
@@ -573,7 +573,7 @@ fn send_io_request_to_pid(
     passthrough_reply: bool,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    let Repr::Pid(io_pid) = &io_pid_term.0 else {
+    let ReprView::Pid(io_pid) = io_pid_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
     let io_erl_pid = io_pid.inner().clone();
@@ -636,7 +636,7 @@ fn send_io_request_to_pid(
 /// The empty argument list, used by the arity-1 forms.
 #[inline]
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 /// `io:format/1` -- write Format with no arguments to the calling process's
@@ -834,9 +834,9 @@ pub fn bif_io_fwrite_3(
 /// `badarg`s on any other.
 fn iodata_to_bytes(chars: &Term) -> Result<Vec<u8>, Exception> {
     let mut buf: Vec<u8> = Vec::new();
-    match &chars.0 {
-        Repr::Binary(bytes) => buf.extend_from_slice(bytes),
-        Repr::Nil | Repr::Cons(_) => crate::stdlib::collect_iolist(chars, &mut buf)?,
+    match chars.view() {
+        ReprView::Binary(bytes) => buf.extend_from_slice(bytes),
+        ReprView::Nil | ReprView::Cons(_, _) => crate::stdlib::collect_iolist(chars, &mut buf)?,
         _ => return Err(Exception::badarg_no_interner()),
     }
     Ok(buf)
@@ -912,8 +912,8 @@ pub fn bif_io_put_chars_2(device: Term, chars: Term) -> Result<Term, Exception> 
 /// [Io, Encoding, Chars])`.
 #[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 3, cost = 1)]
 pub fn bif_io_put_chars_3(device: Term, encoding: Term, chars: Term) -> Result<Term, Exception> {
-    match &encoding.0 {
-        Repr::Atom(a) if matches!(a.atom().as_str(), "unicode" | "latin1") => {}
+    match encoding.view() {
+        ReprView::Atom(a) if matches!(a.atom().as_str(), "unicode" | "latin1") => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     put_chars_to(classify_device(&device), &chars)
@@ -990,7 +990,7 @@ pub fn bif_io_setopts_2(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    if matches!(&io.0, Repr::Pid(_)) {
+    if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
         // setopts always returns ok; use IoReplyFuture (passthrough_reply = false).
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
@@ -1058,7 +1058,7 @@ pub fn bif_io_getopts_1(
     io: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    if matches!(&io.0, Repr::Pid(_)) {
+    if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
         // getopts returns the opts list verbatim; use IoReplyPassthrough (passthrough = true).
         return send_io_request_to_pid(caller, &io, term_atom("getopts"), true, table);
@@ -1126,14 +1126,14 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
     let mut out = Vec::new();
     let mut cur = opts;
     loop {
-        match &cur.0 {
-            Repr::Nil => return Some(out),
-            Repr::Cons(cell) => {
-                let entry = &cell.0;
-                match &entry.0 {
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(cell_h, cell_t) => {
+                let entry = &cell_h;
+                match entry.view() {
                     // `{Key, Value}` two-tuple.
-                    Repr::Tuple(t) if t.len() == 2 => {
-                        if let Repr::Atom(key) = &t[0].0 {
+                    ReprView::Tuple(t) if t.len() == 2 => {
+                        if let ReprView::Atom(key) = t[0].view() {
                             out.push((key.clone(), t[1].clone()));
                         } else {
                             return None;
@@ -1141,7 +1141,7 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
                     }
                     // Bare atom shortcut: `binary`, `list`, `latin1`,
                     // `unicode`, `utf8`.
-                    Repr::Atom(a) => match a.atom().as_str() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "binary" => out.push((a.clone(), term_atom("true"))),
                         "list" => out.push((atom_index("binary"), term_atom("false"))),
                         "latin1" => out.push((atom_index("encoding"), term_atom("latin1"))),
@@ -1151,7 +1151,7 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
                     },
                     _ => return None,
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => return None,
         }
@@ -1204,7 +1204,7 @@ fn default_getopts() -> Vec<(&'static str, Term)> {
 fn list_of_pairs(pairs: Vec<(AtomIndex, Term)>) -> Term {
     let mut acc = Term::nil();
     for (k, v) in pairs.into_iter().rev() {
-        let pair = Term::tuple(vec![Term(Repr::Atom(k)), v]);
+        let pair = Term::tuple(vec![Term::atom_indexed(k), v]);
         acc = Term::cons(pair, acc);
     }
     acc
@@ -1235,9 +1235,9 @@ enum IoDeviceTarget {
 
 /// Classify a non-`Pid` `io` device for the `setopts`/`getopts` fast path.
 fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
-    match &io.0 {
+    match io.view() {
         // The standard devices map to the caller's per-process option store.
-        Repr::Atom(a) => match a.atom().as_str() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "standard_io" | "standard_error" | "user" => IoDeviceTarget::LocalStore,
             // Any other atom is a registered-name reference: resolve via
             // whereis. A live process forwards; an unregistered name is an
@@ -1250,10 +1250,10 @@ fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
             },
         },
         // The {file_descriptor, prim_file, _} fd tuple is a local handle.
-        Repr::Tuple(elems)
+        ReprView::Tuple(elems)
             if elems.len() == 3
-                && matches!(&elems[0].0, Repr::Atom(t) if t.atom().as_str() == "file_descriptor")
-                && matches!(&elems[1].0, Repr::Atom(m) if m.atom().as_str() == "prim_file") =>
+                && matches!(elems[0].view(), ReprView::Atom(t) if t.atom().as_str() == "file_descriptor")
+                && matches!(elems[1].view(), ReprView::Atom(m) if m.atom().as_str() == "prim_file") =>
         {
             IoDeviceTarget::LocalStore
         }
@@ -1443,7 +1443,7 @@ pub fn bif_io_get_line_2(
     //
     // For standard_io / user / atoms / other non-Pid values, fall through to
     // the GL-based routing (send_input_request) as before.
-    if let Repr::Pid(device_pid) = &device.0 {
+    if let ReprView::Pid(device_pid) = device.view() {
         let device_erl = device_pid.inner().clone();
         let is_local = device_erl.node() == table.local_node();
 
@@ -1515,8 +1515,8 @@ pub fn bif_io_get_chars_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     // Validate N: must be a non-negative integer (OTP guard).
-    match &count.0 {
-        Repr::Int(n) if *n >= 0 => {}
+    match count.view() {
+        ReprView::Int(n) if n >= 0 => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let request_inner = Term::tuple(vec![
@@ -1546,8 +1546,8 @@ pub fn bif_io_get_chars_3(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     // Validate N: must be a non-negative integer.
-    match &count.0 {
-        Repr::Int(n) if *n >= 0 => {}
+    match count.view() {
+        ReprView::Int(n) if n >= 0 => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
     let request_inner = Term::tuple(vec![
@@ -1651,8 +1651,8 @@ pub fn bif_io_columns_1(_device: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isatty(fd: Term) -> Result<Term, Exception> {
     use std::io::IsTerminal;
-    let result = match &fd.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let result = match fd.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "stdin" => std::io::stdin().is_terminal(),
             "stdout" => std::io::stdout().is_terminal(),
             "stderr" => std::io::stderr().is_terminal(),
@@ -1977,11 +1977,11 @@ mod phase4_iter_tests {
         let mut out = Vec::new();
         let mut cur = list;
         loop {
-            match &cur.0 {
-                Repr::Nil => return out,
-                Repr::Cons(cell) => {
-                    out.push(cell.0.clone());
-                    cur = &cell.1;
+            match cur.view() {
+                ReprView::Nil => return out,
+                ReprView::Cons(cell_h, cell_t) => {
+                    out.push(cell_h.clone());
+                    cur = cell_t;
                 }
                 _ => return out,
             }
@@ -1991,9 +1991,9 @@ mod phase4_iter_tests {
     /// Find the {Key, Value} pair for `key` in a getopts reply list.
     fn lookup_opt(reply: &Term, key: &str) -> Option<Term> {
         for entry in from_list(reply) {
-            if let Repr::Tuple(t) = &entry.0
+            if let ReprView::Tuple(t) = entry.view()
                 && t.len() == 2
-                && let Repr::Atom(a) = &t[0].0
+                && let ReprView::Atom(a) = t[0].view()
                 && a.atom().as_str() == key
             {
                 return Some(t[1].clone());
@@ -2173,8 +2173,8 @@ mod phase4_iter_tests {
     #[test]
     fn prim_tty_isatty_stdout_returns_boolean_or_ebadf() {
         let r = bif_prim_tty_isatty_inner(atom("stdout")).unwrap();
-        let s = match &r.0 {
-            Repr::Atom(a) => a.atom().as_str().to_owned(),
+        let s = match r.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
             _ => panic!("expected atom, got {:?}", r),
         };
         // Test runners typically have non-tty stdout; either bool is valid.
@@ -2203,12 +2203,14 @@ mod phase4_iter_tests {
     #[test]
     fn io_rows_0_returns_error_enotsup() {
         let r = bif_io_rows_0_inner().unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(n))
-                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
-                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
-            },
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(n))
+                        if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                    _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+                }
+            }
             _ => panic!("expected 2-tuple, got {:?}", r),
         }
     }
@@ -2216,12 +2218,14 @@ mod phase4_iter_tests {
     #[test]
     fn io_columns_0_returns_error_enotsup() {
         let r = bif_io_columns_0_inner().unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(n))
-                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
-                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
-            },
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(n))
+                        if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                    _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+                }
+            }
             _ => panic!("expected 2-tuple, got {:?}", r),
         }
     }
@@ -2229,12 +2233,14 @@ mod phase4_iter_tests {
     #[test]
     fn io_rows_1_returns_error_enotsup_for_any_device() {
         let r = bif_io_rows_1_inner(atom("standard_io")).unwrap();
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(n))
-                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
-                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
-            },
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(n))
+                        if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                    _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+                }
+            }
             _ => panic!("expected 2-tuple, got {:?}", r),
         }
     }
@@ -2260,7 +2266,7 @@ mod gl_routing_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_error::BifReturn;
     use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     use super::*;
 
@@ -2364,7 +2370,7 @@ mod gl_routing_tests {
         // Phase B: ReplyAs is a unique Ref (not the caller pid) so it is
         // unambiguous across concurrent io_requests.
         let msg = &messages[0];
-        let Repr::Tuple(fields) = &msg.0 else {
+        let ReprView::Tuple(fields) = msg.view() else {
             panic!("expected tuple, got {msg:?}");
         };
         assert_eq!(fields.len(), 4);
@@ -2373,11 +2379,11 @@ mod gl_routing_tests {
         assert_eq!(fields[1], Term::pid(caller.clone()));
         // ReplyAs is a ref (not the caller pid -- that was the Phase A shape).
         assert!(
-            matches!(&fields[2].0, Repr::Ref(_)),
+            matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref, got {:?}",
             fields[2]
         );
-        let Repr::Tuple(inner) = &fields[3].0 else {
+        let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
         assert_eq!(inner[0], atom("put_chars"));
@@ -2415,17 +2421,17 @@ mod gl_routing_tests {
 
         let messages = peek_mailbox(&table, &gl);
         assert_eq!(messages.len(), 1);
-        let Repr::Tuple(fields) = &messages[0].0 else {
+        let ReprView::Tuple(fields) = messages[0].view() else {
             panic!("expected tuple");
         };
         assert_eq!(fields[0], atom("io_request"));
         // ReplyAs is a Ref (Phase B shape).
         assert!(
-            matches!(&fields[2].0, Repr::Ref(_)),
+            matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref"
         );
         // Payload is the rendered "99".
-        let Repr::Tuple(inner) = &fields[3].0 else {
+        let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
         assert_eq!(inner[2], Term::binary(b"99".to_vec()));
@@ -2559,7 +2565,7 @@ mod gl_routing_tests {
         // Message shape: {io_request, CallerPid, FreshRef, {put_chars, unicode, <<"hello">>}}.
         // F10 fix: ReplyAs is now a fresh ref (not the caller pid), matching
         // OTP's execute_request/3 which uses `Mref = erlang:monitor(process, Pid)`.
-        let Repr::Tuple(fields) = &pending[0].msg.0 else {
+        let ReprView::Tuple(fields) = pending[0].msg.view() else {
             panic!("expected tuple io_request, got {:?}", pending[0].msg);
         };
         assert_eq!(fields.len(), 4);
@@ -2567,11 +2573,11 @@ mod gl_routing_tests {
         assert_eq!(fields[1], Term::pid(caller.clone()));
         // ReplyAs is a fresh ref, not the caller pid.
         assert!(
-            matches!(&fields[2].0, Repr::Ref(_)),
+            matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a fresh Ref for remote GL (F10 fix), got {:?}",
             fields[2]
         );
-        let Repr::Tuple(inner) = &fields[3].0 else {
+        let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner put_chars tuple");
         };
         assert_eq!(inner[0], atom("put_chars"));
@@ -2638,7 +2644,7 @@ mod gl_routing_tests {
             .map(|p| p.mailbox.peek_all())
             .unwrap_or_default();
         assert_eq!(gl_messages.len(), 1, "GL must have received the io_request");
-        let Repr::Tuple(req_fields) = &gl_messages[0].0 else {
+        let ReprView::Tuple(req_fields) = gl_messages[0].view() else {
             panic!("expected io_request tuple");
         };
         let reply_as_term = req_fields[2].clone();
@@ -2698,10 +2704,7 @@ mod gl_routing_tests {
     fn tilde_p_map_otp_shape() {
         // OTP's ~p of #{a => 1} renders as "#{a => 1}".
         use dreamvm_term::SortedMap;
-        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![(
-            atom("a"),
-            Term::from(1i64),
-        )]))));
+        let map = Term::map_from_sorted_map(SortedMap::new(vec![(atom("a"), Term::from(1i64))]));
         assert_eq!(fmt("~p", vec![map]).unwrap(), "#{a => 1}");
     }
 
@@ -2799,7 +2802,7 @@ mod gl_routing_tests {
         let pending = table.take_pending_dist_sends();
         assert_eq!(pending.len(), 1);
 
-        let Repr::Tuple(fields) = &pending[0].msg.0 else {
+        let ReprView::Tuple(fields) = pending[0].msg.view() else {
             panic!("expected io_request tuple");
         };
         assert_eq!(fields.len(), 4);
@@ -2808,7 +2811,7 @@ mod gl_routing_tests {
         assert_eq!(fields[1], Term::pid(caller.clone()));
         // ReplyAs field: must be a fresh ref, never the caller pid.
         assert!(
-            matches!(&fields[2].0, Repr::Ref(_)),
+            matches!(fields[2].view(), ReprView::Ref(_)),
             "F10: ReplyAs must be a fresh Ref, not the caller pid; got {:?}",
             fields[2]
         );
@@ -2946,7 +2949,7 @@ mod get_line_get_chars_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_error::BifReturn;
     use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     use super::*;
 
@@ -2978,7 +2981,7 @@ mod get_line_get_chars_tests {
         let Some(req) = msgs.first() else {
             return false;
         };
-        let Repr::Tuple(fields) = &req.0 else {
+        let ReprView::Tuple(fields) = req.view() else {
             return false;
         };
         if fields.len() != 4 {
@@ -3086,18 +3089,18 @@ mod get_line_get_chars_tests {
             .unwrap_or_default();
         assert_eq!(msgs.len(), 1, "GL must receive exactly one io_request");
 
-        let Repr::Tuple(fields) = &msgs[0].0 else {
+        let ReprView::Tuple(fields) = msgs[0].view() else {
             panic!("expected io_request tuple, got {:?}", msgs[0]);
         };
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
         assert_eq!(fields[1], Term::pid(caller.clone()));
         assert!(
-            matches!(&fields[2].0, Repr::Ref(_)),
+            matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref"
         );
         // Inner: {get_line, unicode, Prompt}
-        let Repr::Tuple(inner) = &fields[3].0 else {
+        let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
         assert_eq!(inner.len(), 3);
@@ -3183,10 +3186,10 @@ mod get_line_get_chars_tests {
             .map(|p| p.mailbox.peek_all())
             .unwrap_or_default();
         assert_eq!(msgs.len(), 1);
-        let Repr::Tuple(fields) = &msgs[0].0 else {
+        let ReprView::Tuple(fields) = msgs[0].view() else {
             panic!("expected io_request tuple");
         };
-        let Repr::Tuple(inner) = &fields[3].0 else {
+        let ReprView::Tuple(inner) = fields[3].view() else {
             panic!("expected inner tuple");
         };
         assert_eq!(inner.len(), 4, "get_chars inner tuple must have 4 elements");

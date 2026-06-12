@@ -65,7 +65,7 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 use erly_erldist_tokio::{ConnectOptions, HandshakeIdentity, HandshakeRole, connect};
 use erly_symbols::NodeName;
 
@@ -81,8 +81,8 @@ const N2: &str = "dist_app_n2@127.0.0.1";
 // ---------------------------------------------------------------------------
 
 fn is_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) -> bool {
-    match &term.0 {
-        Repr::Atom(idx) => at
+    match term.view() {
+        ReprView::Atom(idx) => at
             .by_index(idx.clone())
             .map(|n| &*n == expected)
             .unwrap_or(false),
@@ -216,8 +216,8 @@ async fn distributed_app_failover_n2_starts_after_n1_goes_down() {
         .mailbox
         .peek_all();
 
-    let got_nodedown = msgs.iter().any(|m| match &m.0 {
-        Repr::Tuple(elems) if elems.len() == 2 => {
+    let got_nodedown = msgs.iter().any(|m| match m.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
             is_atom(&elems[0], &at2, "nodedown") && is_atom(&elems[1], &at2, N1)
         }
         _ => false,

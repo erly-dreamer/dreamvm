@@ -23,7 +23,7 @@
 //! `otp/maps.beam` in `build_supervisor_vm`.
 
 use dreamvm::Vm;
-use dreamvm_term::Repr;
+use dreamvm_term::ReprView;
 
 #[test]
 fn maps_fold_with_throwing_fun_returns_thrown_term() {
@@ -46,20 +46,20 @@ fn maps_fold_with_throwing_fun_returns_thrown_term() {
         .expect("maps_fold_throw_probe:run/0 must complete");
 
     // Expected: {found, b, 2}
-    let Repr::Tuple(elems) = &result.0 else {
+    let ReprView::Tuple(elems) = result.view() else {
         panic!("expected 3-tuple {{found, b, 2}}, got {result:?}");
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
-    match &elems[0].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "found"),
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "found"),
         _ => panic!("expected atom tag `found`, got {:?}", elems[0]),
     }
-    match &elems[1].0 {
-        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "b"),
+    match elems[1].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "b"),
         _ => panic!("expected atom key `b`, got {:?}", elems[1]),
     }
-    match &elems[2].0 {
-        Repr::Int(n) => assert_eq!(*n, 2),
+    match elems[2].view() {
+        ReprView::Int(n) => assert_eq!(n, 2),
         _ => panic!("expected integer value 2, got {:?}", elems[2]),
     }
 }

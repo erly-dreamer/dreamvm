@@ -33,7 +33,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Term};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -72,11 +72,11 @@ fn bench_arith_add_interp(c: &mut Criterion) {
             let result = dreamvm_interp::call_function(
                 &module,
                 add_atom.clone(),
-                &[Term(Repr::Int(black_box(3))), Term(Repr::Int(black_box(4)))],
+                &[Term::int(black_box(3)), Term::int(black_box(4))],
                 &bif_table,
             );
             assert!(result.is_ok());
-            assert_eq!(result.unwrap(), Term(Repr::Int(7)));
+            assert_eq!(result.unwrap(), Term::int(7));
         });
     });
 }
@@ -99,7 +99,7 @@ fn bench_arith_add_jit(c: &mut Criterion) {
         &module,
         add_atom.clone(),
         2,
-        &[Term(Repr::Int(3)), Term(Repr::Int(4))],
+        &[Term::int(3), Term::int(4)],
         &bif_table,
     );
 
@@ -125,11 +125,11 @@ fn bench_arith_add_jit(c: &mut Criterion) {
                 &module,
                 add_atom.clone(),
                 2,
-                &[Term(Repr::Int(black_box(3))), Term(Repr::Int(black_box(4)))],
+                &[Term::int(black_box(3)), Term::int(black_box(4))],
                 &bif_table,
             );
             assert!(result.is_ok());
-            assert_eq!(result.unwrap(), Term(Repr::Int(7)));
+            assert_eq!(result.unwrap(), Term::int(7));
         });
     });
 }

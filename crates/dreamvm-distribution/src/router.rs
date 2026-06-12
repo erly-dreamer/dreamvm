@@ -33,7 +33,7 @@ use dreamvm_process::{
     DistSpawnOutcome, ExitReason, ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -1611,13 +1611,13 @@ pub fn apply_events_to_table(
                 };
 
                 // Collect the ETF-derived arg list (already a DREAM Term).
-                let spawn_args = match &args.0 {
-                    Repr::Cons(_) => {
+                let spawn_args = match args.view() {
+                    ReprView::Cons(_, _) => {
                         let mut cur = &args;
                         let mut v = Vec::new();
-                        while let Repr::Cons(pair) = &cur.0 {
-                            v.push(pair.0.clone());
-                            cur = &pair.1;
+                        while let ReprView::Cons(pair_h, pair_t) = cur.view() {
+                            v.push(pair_h.clone());
+                            cur = pair_t;
                         }
                         v
                     }
@@ -1726,9 +1726,9 @@ pub fn apply_events_to_table(
                 let msg = if ok {
                     // {spawn_reply, Ref, ok, Pid}
                     Term::tuple(vec![
-                        Term(Repr::Atom(spawn_reply_idx)),
+                        Term::atom_indexed(spawn_reply_idx),
                         Term::reference(DreamRef::new(request_id.into_inner())),
-                        Term(Repr::Atom(ok_idx)),
+                        Term::atom_indexed(ok_idx),
                         Term::pid(DreamPid::new(pid.into_inner())),
                     ])
                 } else {
@@ -1738,9 +1738,9 @@ pub fn apply_events_to_table(
                     };
                     // {spawn_reply, Ref, error, Reason}
                     Term::tuple(vec![
-                        Term(Repr::Atom(spawn_reply_idx)),
+                        Term::atom_indexed(spawn_reply_idx),
                         Term::reference(DreamRef::new(request_id.into_inner())),
-                        Term(Repr::Atom(error_idx)),
+                        Term::atom_indexed(error_idx),
                         reason,
                     ])
                 };
@@ -1870,8 +1870,8 @@ fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
         .intern("malformed_reason")
         .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
     Term::tuple(vec![
-        Term(Repr::Atom(error_idx)),
-        Term(Repr::Atom(reason_idx)),
+        Term::atom_indexed(error_idx),
+        Term::atom_indexed(reason_idx),
     ])
 }
 
@@ -1881,8 +1881,8 @@ fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
 /// events, where the reason is stored as a `Term` (the Q5 resolution: raw
 /// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
 fn term_to_exit_reason(reason: Term) -> ExitReason {
-    match &reason.0 {
-        Repr::Atom(idx) => {
+    match reason.view() {
+        ReprView::Atom(idx) => {
             let name = idx.atom().as_str();
             if name == "kill" {
                 return ExitReason::Kill;
@@ -1939,22 +1939,22 @@ fn deliver_nodeup(node: &str, table: &mut ProcessTable, atom_table: &Arc<AtomTab
         for _ in 0..with_info {
             let info_list = Term::cons(
                 Term::tuple(vec![
-                    Term(Repr::Atom(node_type_idx.clone())),
-                    Term(Repr::Atom(visible_idx.clone())),
+                    Term::atom_indexed(node_type_idx.clone()),
+                    Term::atom_indexed(visible_idx.clone()),
                 ]),
-                Term(Repr::Nil),
+                Term::nil(),
             );
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodeup_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodeup_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
                 info_list,
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodeup_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodeup_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
             ]);
             table.deliver_external(&pid, msg);
         }
@@ -2094,30 +2094,30 @@ fn deliver_nodedown_subscribers(
         for _ in 0..with_reason {
             let info_list = Term::cons(
                 Term::tuple(vec![
-                    Term(Repr::Atom(nodedown_reason_idx.clone())),
-                    Term(Repr::Atom(reason_atom_idx.clone())),
+                    Term::atom_indexed(nodedown_reason_idx.clone()),
+                    Term::atom_indexed(reason_atom_idx.clone()),
                 ]),
-                Term(Repr::Nil),
+                Term::nil(),
             );
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodedown_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
                 info_list,
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..info_no_reason_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
-                Term(Repr::Nil),
+                Term::atom_indexed(nodedown_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
+                Term::nil(),
             ]);
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![
-                Term(Repr::Atom(nodedown_idx.clone())),
-                Term(Repr::Atom(node_atom_idx.clone())),
+                Term::atom_indexed(nodedown_idx.clone()),
+                Term::atom_indexed(node_atom_idx.clone()),
             ]);
             table.deliver_external(&pid, msg);
         }
@@ -3046,7 +3046,7 @@ fn oversized_exit_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
     let idx = atom_table
         .intern("oversized_exit_reason")
         .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    ExitReason::Abnormal(Term(Repr::Atom(idx)))
+    ExitReason::Abnormal(Term::atom_indexed(idx))
 }
 
 /// Build the `{error, malformed_reason}` substitution term for undecipherable
@@ -3062,8 +3062,8 @@ fn malformed_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
         .intern("malformed_reason")
         .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
     ExitReason::Abnormal(Term::tuple(vec![
-        Term(Repr::Atom(error_idx)),
-        Term(Repr::Atom(reason_idx)),
+        Term::atom_indexed(error_idx),
+        Term::atom_indexed(reason_idx),
     ]))
 }
 
@@ -4030,7 +4030,7 @@ mod tests {
                 );
                 assert_eq!(to.inner().id(), pid.id(), "pid id preserved");
                 assert!(
-                    matches!(m.0, dreamvm_term::Repr::Int(42)),
+                    matches!(m.view(), ReprView::Int(42)),
                     "message term must be Int(42)"
                 );
             }
@@ -4074,7 +4074,7 @@ mod tests {
             } => {
                 // Reason must be a Term (atom `shutdown`), not ExitReason.
                 assert!(
-                    matches!(&reason.0, dreamvm_term::Repr::Atom(_)),
+                    matches!(reason.view(), ReprView::Atom(_)),
                     "exit reason must be a raw Term atom"
                 );
             }
@@ -4139,7 +4139,7 @@ mod tests {
 
         let event = DistEvent::Send {
             to: dream_pid,
-            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(77)),
+            msg: dreamvm_term::Term::int(77),
             trace_token: None,
         };
 
@@ -4239,7 +4239,7 @@ mod tests {
 
         let event = DistEvent::Send {
             to: DreamPid::new(dead),
-            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(99)),
+            msg: dreamvm_term::Term::int(99),
             trace_token: None,
         };
 
@@ -4264,7 +4264,7 @@ mod tests {
 
         let event = DistEvent::RegSend {
             to_name: "unbound_name".to_string(),
-            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(11)),
+            msg: dreamvm_term::Term::int(11),
             trace_token: None,
         };
 
@@ -4889,7 +4889,7 @@ mod tests {
                 assert_eq!(name, "myserver", "name preserved");
                 assert_eq!(from.inner(), &sender, "sender pid preserved");
                 assert!(
-                    matches!(&reason.0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "shutdown"),
+                    matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown"),
                     "reason term preserved as the shutdown atom"
                 );
             }
@@ -4935,7 +4935,7 @@ mod tests {
                 assert_eq!(alias.inner(), &alias_ref, "alias ref preserved");
                 assert_eq!(from.inner(), &sender, "sender pid preserved");
                 assert!(
-                    matches!(&reason.0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "kill"),
+                    matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "kill"),
                     "reason term preserved as the kill atom"
                 );
             }
@@ -5180,7 +5180,7 @@ mod tests {
     #[test]
     fn collect_monitor_p_exit_pushes_monitor_p_exit_event_with_raw_term_reason() {
         use dreamvm_resources::{DistEvent, DistInbox};
-        use dreamvm_term::Repr;
+        use dreamvm_term::ReprView;
 
         let at = atom_table();
         let mut table = process_table(&at);
@@ -5214,7 +5214,7 @@ mod tests {
                 assert_eq!(from.inner(), &remote_watched, "watched pid preserved");
                 // The reason must be a raw DREAM Term (an atom in this case).
                 assert!(
-                    matches!(&reason.0, Repr::Atom(_)),
+                    matches!(reason.view(), ReprView::Atom(_)),
                     "reason must be a raw Term atom, not ExitReason"
                 );
             }
@@ -5628,7 +5628,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            args: dreamvm_term::Term::nil(),
             link: true,
             monitor: false,
         };
@@ -5706,7 +5706,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            args: dreamvm_term::Term::nil(),
             link: false,
             monitor: true,
         };
@@ -5777,7 +5777,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            args: dreamvm_term::Term::nil(),
             link: true,
             monitor: true,
         };
@@ -5838,7 +5838,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            args: dreamvm_term::Term::nil(),
             link: false,
             monitor: false,
         };
@@ -6260,7 +6260,7 @@ mod tests {
                 ..
             } => {
                 // Must be the interned `shutdown` atom, not the substitution.
-                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for shutdown reason; got {t:?}");
                 };
                 let name = at.by_index(idx.clone()).unwrap();
@@ -6304,7 +6304,7 @@ mod tests {
                 reason: ExitReason::Abnormal(t),
                 ..
             } => {
-                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for substituted reason; got {t:?}");
                 };
                 let name = at.by_index(idx.clone()).unwrap();
@@ -6352,7 +6352,7 @@ mod tests {
                 reason: ExitReason::Abnormal(t),
                 ..
             } => {
-                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for substituted reason; got {t:?}");
                 };
                 let name = at.by_index(idx.clone()).unwrap();

@@ -17,7 +17,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -30,7 +30,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn int_term(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 fn bin_term(b: Vec<u8>) -> Term {
@@ -38,7 +38,7 @@ fn bin_term(b: Vec<u8>) -> Term {
 }
 
 fn nil() -> Term {
-    Term(Repr::Nil)
+    Term::nil()
 }
 
 fn cons(head: Term, tail: Term) -> Term {
@@ -69,8 +69,8 @@ fn unwrap_or_panic(r: Result<BifReturn, dreamvm_error::Exception>, context: &str
 
 /// Extract the two elements from a 2-tuple Term.
 fn unpack_tuple2(t: Term, context: &str) -> (Term, Term) {
-    match t.into_repr() {
-        Repr::Tuple(v) if v.len() == 2 => {
+    match t.into_repr_owned() {
+        ReprOwned::Tuple(v) if v.len() == 2 => {
             let mut iter = v.into_iter();
             (iter.next().unwrap(), iter.next().unwrap())
         }
@@ -83,10 +83,10 @@ fn flatten_list(t: Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = t;
     loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 out.push(head);
                 cur = tail;
             }
@@ -98,17 +98,17 @@ fn flatten_list(t: Term) -> Vec<Term> {
 
 /// Extract bytes from a Binary Term.
 fn binary_bytes(t: Term, context: &str) -> Vec<u8> {
-    match t.into_repr() {
-        Repr::Binary(b) => *b,
+    match t.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
         other => panic!("{context}: expected Binary, got {other:?}"),
     }
 }
 
 /// Build a BigUint from a key_integer term (Binary = big-endian).
 fn term_to_biguint(t: &Term) -> num_bigint::BigUint {
-    match &t.0 {
-        Repr::Binary(b) => num_bigint::BigUint::from_bytes_be(b),
-        Repr::Int(n) if *n >= 0 => num_bigint::BigUint::from(*n as u64),
+    match t.view() {
+        ReprView::Binary(b) => num_bigint::BigUint::from_bytes_be(b),
+        ReprView::Int(n) if n >= 0 => num_bigint::BigUint::from(n as u64),
         other => panic!("term_to_biguint: unexpected term {other:?}"),
     }
 }
@@ -332,8 +332,8 @@ fn generate_key_rsa_2048_round_trip() {
         ],
     );
     match bad_md {
-        Err(e) => match &e.value.0 {
-            Repr::Atom(a) => assert_eq!(
+        Err(e) => match e.value.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "badarg",
                 "an unsupported rsa_oaep_md must raise error:badarg"
@@ -564,8 +564,8 @@ fn generate_key_eddsa_ed448_returns_notsup() {
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("eddsa"), atom_term("ed448")]));
 
     let err = result.expect_err("ed448 must raise notsup");
-    let reason = match err.value.into_repr() {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let reason = match err.value.into_repr_owned() {
+        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(
@@ -594,8 +594,8 @@ fn generate_key_unknown_curve_returns_notsup() {
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x448")]));
 
     let err = result.expect_err("x448 must raise notsup");
-    let reason = match err.value.into_repr() {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let reason = match err.value.into_repr_owned() {
+        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(
@@ -839,8 +839,8 @@ fn generate_key_unknown_type_returns_notsup() {
     let result = unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("srp"), nil()]));
 
     let err = result.expect_err("srp must raise notsup");
-    let reason = match err.value.into_repr() {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let reason = match err.value.into_repr_owned() {
+        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(
@@ -874,8 +874,8 @@ fn generate_key_rsa_3arity_non_undefined_is_function_clause() {
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("rsa"), params, int_term(7)]));
 
     let err = result.expect_err("rsa/3 with non-undefined PrivKeyIn must raise");
-    let reason = match err.value.into_repr() {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let reason = match err.value.into_repr_owned() {
+        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(

@@ -32,7 +32,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 use num_traits::Signed;
@@ -71,26 +71,26 @@ fn atom_str(s: &'static [u8]) -> Term {
 // ---------------------------------------------------------------------------
 
 fn term_word_size(t: &Term) -> i64 {
-    match &t.0 {
-        Repr::Int(_) => 1,
-        Repr::BigInt(b) => bigint_word_size(b),
-        Repr::Float(_) => 2, // boxed float = header + 64-bit double
-        Repr::Atom(_) => 1,
-        Repr::Nil => 1,
-        Repr::Pid(_) => 1,
-        Repr::Port(_) => 1,
-        Repr::Ref(_) => 1,
-        Repr::Fun(_) => 4, // header + module + index + env_ptr (rough)
-        Repr::Tuple(elems) => {
+    match t.view() {
+        ReprView::Int(_) => 1,
+        ReprView::BigInt(b) => bigint_word_size(b),
+        ReprView::Float(_) => 2, // boxed float = header + 64-bit double
+        ReprView::Atom(_) => 1,
+        ReprView::Nil => 1,
+        ReprView::Pid(_) => 1,
+        ReprView::Port(_) => 1,
+        ReprView::Ref(_) => 1,
+        ReprView::Fun(_) => 4, // header + module + index + env_ptr (rough)
+        ReprView::Tuple(elems) => {
             // Header + arity + body sizes.
             let body: i64 = elems.iter().map(term_word_size).sum();
             2 + body
         }
-        Repr::Cons(cell) => {
+        ReprView::Cons(cell_h, cell_t) => {
             // 2 words for the cons cell, plus the contents flat-sized.
-            2 + term_word_size(&cell.0) + term_word_size(&cell.1)
+            2 + term_word_size(cell_h) + term_word_size(cell_t)
         }
-        Repr::Map(sm) => {
+        ReprView::Map(sm) => {
             // Header + flatmap arity + keys arity + body sizes.
             let body: i64 = sm
                 .as_slice()
@@ -99,18 +99,18 @@ fn term_word_size(t: &Term) -> i64 {
                 .sum();
             4 + body
         }
-        Repr::HamtMap(hm) => {
+        ReprView::HamtMap(hm) => {
             let body: i64 = hm
                 .iter()
                 .map(|(k, v)| term_word_size(k) + term_word_size(v))
                 .sum();
             4 + body
         }
-        Repr::Binary(b) => {
+        ReprView::Binary(b) => {
             // Header + data words.
             4 + (b.len() as i64).saturating_add(7) / 8
         }
-        Repr::Resource(_) => 3,
+        ReprView::Resource(_) => 3,
         // BEAM-internal transient terms (in-progress bs_match contexts,
         // NON_VALUE sentinel). Not user-observable from the runtime; treat
         // as 1 word for the calc.
@@ -133,7 +133,7 @@ fn bigint_word_size(b: &NumBigInt) -> i64 {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_flat_size_1`.
 #[bif(module = "erts_debug", name = "flat_size", arity = 1, cost = 1)]
 pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(term_word_size(&term))))
+    Ok(Term::int(term_word_size(&term)))
 }
 
 /// `erts_debug:size/1(Term)` -- size in heap words accounting for sharing.
@@ -145,7 +145,7 @@ pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_1`.
 #[bif(module = "erts_debug", name = "size", arity = 1, cost = 1)]
 pub fn bif_erts_debug_size_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(term_word_size(&term))))
+    Ok(Term::int(term_word_size(&term)))
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +181,7 @@ pub fn bif_erts_debug_same_2(a: Term, b: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_shared_1`.
 #[bif(module = "erts_debug", name = "size_shared", arity = 1, cost = 1)]
 pub fn bif_erts_debug_size_shared_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(term_word_size(&term))))
+    Ok(Term::int(term_word_size(&term)))
 }
 
 /// `erts_debug:copy_shared/2(Term, CopyLiterals)` -- copy a term, sharing
@@ -226,16 +226,16 @@ pub fn bif_erts_debug_copy_shared_2(term: Term, _copy_literals: Term) -> Result<
     cost = 1
 )]
 pub fn bif_erts_debug_get_internal_state_1(key: Term) -> Result<Term, Exception> {
-    match &key.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match key.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "available_internal_state" => Ok(atom_true()),
             "reds_left" => {
                 // Reduction counter not accessible here; 0 is honest.
-                Ok(Term(Repr::Int(0)))
+                Ok(Term::int(0))
             }
             "memory" => {
                 // DREAM uses the Rust global allocator; no per-allocator stats.
-                Ok(Term(Repr::Nil))
+                Ok(Term::nil())
             }
             _ => Err(Exception::undef_no_interner()),
         },
@@ -261,8 +261,8 @@ pub fn bif_erts_debug_get_internal_state_1(key: Term) -> Result<Term, Exception>
     cost = 1
 )]
 pub fn bif_erts_debug_set_internal_state_2(key: Term, _value: Term) -> Result<Term, Exception> {
-    match &key.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match key.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "available_internal_state" => {
                 // Pretend state transitions: first call -> was false.
                 Ok(atom_false())
@@ -288,7 +288,7 @@ pub fn bif_erts_debug_set_internal_state_2(key: Term, _value: Term) -> Result<Te
 /// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_instructions_0`.
 #[bif(module = "erts_debug", name = "instructions", arity = 0, cost = 1)]
 pub fn bif_erts_debug_instructions_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Nil))
+    Ok(Term::nil())
 }
 
 /// `erts_debug:interpreter_size/0` -- size of the C BEAM emulator in bytes.
@@ -301,7 +301,7 @@ pub fn bif_erts_debug_instructions_0() -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_interpreter_size_0`.
 #[bif(module = "erts_debug", name = "interpreter_size", arity = 0, cost = 1)]
 pub fn bif_erts_debug_interpreter_size_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(0)))
+    Ok(Term::int(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -323,15 +323,15 @@ pub fn bif_erts_debug_interpreter_size_0() -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_map.c::erts_debug_map_info_1`.
 #[bif(module = "erts_debug", name = "map_info", arity = 1, cost = 1)]
 pub fn bif_erts_debug_map_info_1(map: Term) -> Result<Term, Exception> {
-    match &map.0 {
-        Repr::HamtMap(hm) => {
+    match map.view() {
+        ReprView::HamtMap(hm) => {
             let size = hm.len() as i64;
             let key = atom_str(b"size");
             let val = Term::int(size);
             let pair = Term::tuple(vec![key, val]);
-            Ok(Term::cons(pair, Term(Repr::Nil)))
+            Ok(Term::cons(pair, Term::nil()))
         }
-        Repr::Map(_) => {
+        ReprView::Map(_) => {
             // OTP raises badarg for flatmaps.
             Err(Exception::badarg_no_interner())
         }
@@ -496,41 +496,38 @@ mod tests {
 
     #[test]
     fn flat_size_small_int_is_one_word() {
-        let res = bif_erts_debug_flat_size_1_inner(Term(Repr::Int(42))).unwrap();
-        assert!(matches!(res.0, Repr::Int(1)));
+        let res = bif_erts_debug_flat_size_1_inner(Term::int(42)).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(1)));
     }
 
     #[test]
     fn flat_size_nil_is_one_word() {
-        let res = bif_erts_debug_flat_size_1_inner(Term(Repr::Nil)).unwrap();
-        assert!(matches!(res.0, Repr::Int(1)));
+        let res = bif_erts_debug_flat_size_1_inner(Term::nil()).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(1)));
     }
 
     #[test]
     fn flat_size_tuple_of_two_ints_is_four() {
         // Tuple header (2) + 2 int words = 4
-        let t = Term::tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]);
+        let t = Term::tuple(vec![Term::int(1), Term::int(2)]);
         let res = bif_erts_debug_flat_size_1_inner(t).unwrap();
-        assert!(matches!(res.0, Repr::Int(4)));
+        assert!(matches!(res.view(), ReprView::Int(4)));
     }
 
     #[test]
     fn flat_size_proper_list_of_three() {
         // [1,2,3] = cons + 1 + cons + 1 + cons + 1 + nil = 2+1+2+1+2+1+1 = 10
         let l = Term::cons(
-            Term(Repr::Int(1)),
-            Term::cons(
-                Term(Repr::Int(2)),
-                Term::cons(Term(Repr::Int(3)), Term(Repr::Nil)),
-            ),
+            Term::int(1),
+            Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
         );
         let res = bif_erts_debug_flat_size_1_inner(l).unwrap();
-        assert!(matches!(res.0, Repr::Int(10)));
+        assert!(matches!(res.view(), ReprView::Int(10)));
     }
 
     #[test]
     fn size_returns_same_as_flat_size() {
-        let t = Term::tuple(vec![Term(Repr::Int(1)), Term::binary(b"hello".to_vec())]);
+        let t = Term::tuple(vec![Term::int(1), Term::binary(b"hello".to_vec())]);
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let sized = bif_erts_debug_size_1_inner(t).unwrap();
         assert_eq!(flat, sized);
@@ -542,7 +539,7 @@ mod tests {
         let b = atom("hello");
         let res = bif_erts_debug_same_2_inner(a, b).unwrap();
         assert!(
-            matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true atom, got {res:?}"
         );
     }
@@ -553,7 +550,7 @@ mod tests {
         let b = atom("world");
         let res = bif_erts_debug_same_2_inner(a, b).unwrap();
         assert!(
-            matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false atom, got {res:?}"
         );
     }
@@ -564,14 +561,14 @@ mod tests {
         let b = Term::int(42);
         let res = bif_erts_debug_same_2_inner(a, b).unwrap();
         assert!(
-            matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true atom, got {res:?}"
         );
     }
 
     #[test]
     fn size_shared_equals_flat_size() {
-        let t = Term::tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]);
+        let t = Term::tuple(vec![Term::int(1), Term::int(2)]);
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let shared = bif_erts_debug_size_shared_1_inner(t).unwrap();
         assert_eq!(flat, shared);
@@ -579,7 +576,7 @@ mod tests {
 
     #[test]
     fn copy_shared_returns_term_unchanged() {
-        let t = Term::tuple(vec![Term(Repr::Int(99))]);
+        let t = Term::tuple(vec![Term::int(99)]);
         let flag = atom("false");
         let res = bif_erts_debug_copy_shared_2_inner(t.clone(), flag).unwrap();
         assert_eq!(res, t);
@@ -590,7 +587,7 @@ mod tests {
         let key = atom("available_internal_state");
         let res = bif_erts_debug_get_internal_state_1_inner(key).unwrap();
         assert!(
-            matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "expected true, got {res:?}"
         );
     }
@@ -599,7 +596,7 @@ mod tests {
     fn get_internal_state_reds_left() {
         let key = atom("reds_left");
         let res = bif_erts_debug_get_internal_state_1_inner(key).unwrap();
-        assert!(matches!(res.0, Repr::Int(0)));
+        assert!(matches!(res.view(), ReprView::Int(0)));
     }
 
     #[test]
@@ -615,7 +612,7 @@ mod tests {
         let val = atom("true");
         let res = bif_erts_debug_set_internal_state_2_inner(key, val).unwrap();
         assert!(
-            matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false, got {res:?}"
         );
     }
@@ -623,18 +620,18 @@ mod tests {
     #[test]
     fn instructions_returns_nil() {
         let res = bif_erts_debug_instructions_0_inner().unwrap();
-        assert!(matches!(res.0, Repr::Nil));
+        assert!(matches!(res.view(), ReprView::Nil));
     }
 
     #[test]
     fn interpreter_size_returns_zero() {
         let res = bif_erts_debug_interpreter_size_0_inner().unwrap();
-        assert!(matches!(res.0, Repr::Int(0)));
+        assert!(matches!(res.view(), ReprView::Int(0)));
     }
 
     #[test]
     fn map_info_flatmap_raises_badarg() {
-        let pairs = vec![(atom("a"), Term(Repr::Int(1)))];
+        let pairs = vec![(atom("a"), Term::int(1))];
         let map = Term::map_from_pairs(pairs);
         let err = bif_erts_debug_map_info_1_inner(map).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));

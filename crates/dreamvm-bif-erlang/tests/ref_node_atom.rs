@@ -23,7 +23,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
 use dreamvm_error::BifReturn;
 use dreamvm_process::{PidGenerator, ProcessTable, SpawnOpts};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
 use erly_symbols::Atom;
 
@@ -37,8 +37,8 @@ fn atom(s: &str) -> Atom {
 
 /// Extract the node-atom string from a `Repr::Ref` term, panicking otherwise.
 fn ref_node(t: &Term) -> String {
-    match &t.0 {
-        Repr::Ref(r) => r.inner().node().as_str().to_string(),
+    match t.view() {
+        ReprView::Ref(r) => r.inner().node().as_str().to_string(),
         other => panic!("expected Repr::Ref, got {other:?}"),
     }
 }

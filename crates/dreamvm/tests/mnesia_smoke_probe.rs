@@ -333,9 +333,9 @@ run() ->
     // 2M confirms any future drain would be starvation, not a scheduler bug.
     let result = drive_entry(&mut sched, &entry, 2_000_000);
 
-    use dreamvm_term::Repr;
-    match &result.0 {
-        Repr::Atom(a) if a.atom().as_str() == "pass" => {
+    use dreamvm_term::ReprView;
+    match result.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
             eprintln!("[mnesia_smoke_probe] ALL STEPS PASSED -- full green smoke");
         }
         other => panic!(

@@ -98,7 +98,7 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::{ReprView, Term};
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
@@ -130,7 +130,7 @@ mod tests {
         let at = atom_table();
         let etf = EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"hello").unwrap());
         let dream = etf_to_dream(&etf, &at).unwrap();
-        let Repr::Atom(ref idx) = dream.0 else {
+        let ReprView::Atom(idx) = dream.view() else {
             panic!("expected Atom repr");
         };
         assert_eq!(at.by_index(idx.clone()).unwrap().as_ref(), "hello");

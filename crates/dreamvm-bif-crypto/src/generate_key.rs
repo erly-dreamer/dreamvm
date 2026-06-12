@@ -93,7 +93,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use num_bigint::BigUint;
 
 use crate::hash::{atom_badarg, atom_notsup};
@@ -144,8 +144,8 @@ fn biguint_to_fixed_term(n: &BigUint, width: usize) -> Term {
 
 /// Check whether `t` is the atom `undefined`.
 fn is_undefined(t: &Term) -> bool {
-    match &t.0 {
-        Repr::Atom(a) => a.atom().as_str() == "undefined",
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str() == "undefined",
         _ => false,
     }
 }
@@ -159,10 +159,10 @@ fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
     let mut out = Vec::new();
     let mut cursor = t;
     loop {
-        match &cursor.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                let (head, tail) = cell.as_ref();
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
                 out.push(head.clone());
                 cursor = tail;
             }
@@ -183,9 +183,9 @@ fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
         use rand::rngs::OsRng;
         SecretKey::random(&mut OsRng)
     } else {
-        let bytes = match &priv_term.0 {
-            Repr::Binary(b) => b.clone(),
-            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -214,9 +214,9 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
         use rand::rngs::OsRng;
         SecretKey::random(&mut OsRng)
     } else {
-        let bytes = match &priv_term.0 {
-            Repr::Binary(b) => b.clone(),
-            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -257,9 +257,9 @@ fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
     let secret: StaticSecret = if is_undefined(priv_term) {
         StaticSecret::random_from_rng(rand::rngs::OsRng)
     } else {
-        let bytes = match &priv_term.0 {
-            Repr::Binary(b) => b.clone(),
-            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
         };
         let arr: [u8; 32] = bytes
             .as_slice()
@@ -289,13 +289,13 @@ fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
 fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
     use x25519_dalek::{PublicKey, StaticSecret};
 
-    let pub_bytes = match &others_pub.0 {
-        Repr::Binary(b) => b.clone(),
-        _ => Box::new(key_integer_to_biguint(others_pub)?.to_bytes_be()),
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
     };
-    let priv_bytes = match &my_priv.0 {
-        Repr::Binary(b) => b.clone(),
-        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
     };
 
     let pub_arr: [u8; 32] = pub_bytes
@@ -324,12 +324,12 @@ fn ecdh_p256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
     use p256::ecdh::diffie_hellman;
     use p256::{PublicKey, SecretKey};
 
-    let priv_bytes = match &my_priv.0 {
-        Repr::Binary(b) => b.clone(),
-        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
     };
-    let pub_bytes = match &others_pub.0 {
-        Repr::Binary(b) => b.clone(),
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -345,12 +345,12 @@ fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
     use p384::ecdh::diffie_hellman;
     use p384::{PublicKey, SecretKey};
 
-    let priv_bytes = match &my_priv.0 {
-        Repr::Binary(b) => b.clone(),
-        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
     };
-    let pub_bytes = match &others_pub.0 {
-        Repr::Binary(b) => b.clone(),
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -380,10 +380,10 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
 
 fn rsa_generate(params: &Term) -> Result<Term, Exception> {
     // params = {ModulusSizeBits, PublicExponent}
-    let (modulus_bits, pub_exp_bn) = match &params.0 {
-        Repr::Tuple(parts) if parts.len() == 2 => {
-            let bits = match &parts[0].0 {
-                Repr::Int(i) if *i > 0 => *i as usize,
+    let (modulus_bits, pub_exp_bn) = match params.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => {
+            let bits = match parts[0].view() {
+                ReprView::Int(i) if i > 0 => i as usize,
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             };
             let exp_bn = key_integer_to_biguint(&parts[1])?;
@@ -524,8 +524,8 @@ fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
         seed
     } else {
-        match &priv_term.0 {
-            Repr::Binary(b) => (**b).clone(),
+        match priv_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
             _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
         }
     };
@@ -555,15 +555,15 @@ fn dispatch_generate_key(
     params: &Term,
     priv_in: &Term,
 ) -> Result<Term, Exception> {
-    let type_atom = match &type_term.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let type_atom = match type_term.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
     match type_atom.as_str() {
         "ecdh" => {
-            let curve = match &params.0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let curve = match params.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             };
             match curve.as_str() {
@@ -575,8 +575,8 @@ fn dispatch_generate_key(
             }
         }
         "eddsa" => {
-            let curve = match &params.0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+            let curve = match params.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             };
             match curve.as_str() {
@@ -647,15 +647,15 @@ pub fn bif_compute_key_4(
     my_priv: Term,
     params: Term,
 ) -> Result<Term, Exception> {
-    let type_atom = match &type_term.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let type_atom = match type_term.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     if type_atom != "ecdh" {
         return Err(Exception::error(Term::atom(atom_notsup().clone())));
     }
-    let curve = match &params.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let curve = match params.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     match curve.as_str() {

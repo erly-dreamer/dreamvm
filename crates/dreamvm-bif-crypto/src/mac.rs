@@ -46,7 +46,7 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use sm3::Sm3;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
@@ -69,8 +69,8 @@ pub fn bif_mac_4(
     key: Term,
     data: Term,
 ) -> Result<Term, Exception> {
-    let mac_type_str = match &mac_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let mac_type_str = match mac_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
@@ -89,8 +89,8 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
     let data_bytes = flatten_iodata(&data)?;
     let data_bytes = data_bytes.as_slice();
 
-    let mac_bytes: Vec<u8> = match &hash_algo.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    let mac_bytes: Vec<u8> = match hash_algo.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             // SHA-1 (canonical OTP atom: `sha`; also accept `sha1`).
             // OTP: lib/crypto/c_src/mac.c, HMAC-SHA1 path.
             // The `hmac` crate requires a RustCrypto digest::Mac implementor.
@@ -241,8 +241,8 @@ fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception
     let key_bytes = flatten_iodata(&key)?;
     let data_bytes = flatten_iodata(&data)?;
 
-    let sub_str = match &sub_type.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let sub_str = match sub_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 

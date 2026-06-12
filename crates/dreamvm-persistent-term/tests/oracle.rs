@@ -8,7 +8,7 @@ use std::sync::Arc;
 use dreamvm_error::BifReturn;
 use dreamvm_persistent_term::dispatch::dispatch as pt_dispatch;
 use dreamvm_persistent_term::{BifTable, PersistentTermTable};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::{OracleProvenance, load_oracle, parse_term_notation};
 
 fn expect_term(br: BifReturn) -> Term {
@@ -111,8 +111,8 @@ fn dispatch_by_tag(
             let r = call(table, m, a, &[]);
             return Some(r.map(|br| {
                 let l = expect_term(br);
-                match &l.0 {
-                    Repr::Nil | Repr::Cons(_) => Term::nil(),
+                match l.view() {
+                    ReprView::Nil | ReprView::Cons(_, _) => Term::nil(),
                     _ => panic!("not list"),
                 }
             }));
@@ -131,8 +131,8 @@ fn dispatch_by_tag(
             return Some(r.map(|br| {
                 let map = expect_term(br);
                 let count = map_count(&map);
-                match &count.0 {
-                    dreamvm_term::Repr::Int(n) if *n >= 0 => Term::from(0i64),
+                match count.view() {
+                    ReprView::Int(n) if n >= 0 => Term::from(0i64),
                     _ => panic!("bad count"),
                 }
             }));
@@ -143,8 +143,8 @@ fn dispatch_by_tag(
             return Some(r.map(|br| {
                 let map = expect_term(br);
                 let count = map_count(&map);
-                match &count.0 {
-                    dreamvm_term::Repr::Int(n) if *n >= 1 => Term::from(1i64),
+                match count.view() {
+                    ReprView::Int(n) if n >= 1 => Term::from(1i64),
                     _ => panic!("bad count"),
                 }
             }));
@@ -166,11 +166,11 @@ fn list_len(t: &Term) -> i64 {
     let mut n = 0i64;
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => return n,
-            Repr::Cons(c) => {
+        match cur.view() {
+            ReprView::Nil => return n,
+            ReprView::Cons(_c_h, c_t) => {
                 n += 1;
-                cur = &c.1;
+                cur = c_t;
             }
             _ => panic!("not a list"),
         }
@@ -179,8 +179,8 @@ fn list_len(t: &Term) -> i64 {
 
 fn map_count(t: &Term) -> Term {
     let count_atom = atom("count");
-    match &t.0 {
-        Repr::Map(pairs) => pairs
+    match t.view() {
+        ReprView::Map(pairs) => pairs
             .iter()
             .find(|(k, _)| *k == count_atom)
             .map(|(_, v)| v.clone())
@@ -191,16 +191,16 @@ fn map_count(t: &Term) -> Term {
 
 fn map_memory(t: &Term) -> i64 {
     let memory_atom = atom("memory");
-    let term = match &t.0 {
-        Repr::Map(pairs) => pairs
+    let term = match t.view() {
+        ReprView::Map(pairs) => pairs
             .iter()
             .find(|(k, _)| *k == memory_atom)
             .map(|(_, v)| v.clone())
             .expect("no memory key"),
         _ => panic!("not a map"),
     };
-    match &term.0 {
-        dreamvm_term::Repr::Int(n) => *n,
+    match term.view() {
+        ReprView::Int(n) => n,
         _ => panic!("memory is not an integer"),
     }
 }
@@ -348,7 +348,7 @@ fn info0_schema_check() {
     let r = call(&t, "info", 0, &[]).unwrap();
     let map = expect_term(r);
     let count = map_count(&map);
-    assert!(matches!(&count.0, dreamvm_term::Repr::Int(n) if *n >= 0));
+    assert!(matches!(count.view(), ReprView::Int(n) if n >= 0));
 }
 
 #[test]
@@ -479,7 +479,7 @@ fn no_ctx_get_0_returns_empty_list() {
     let r = no_ctx_dispatch(&t, "get", 0, &[]).unwrap();
     let term = expect_term(r);
     assert!(
-        matches!(&term.0, dreamvm_term::Repr::Nil),
+        matches!(term.view(), ReprView::Nil),
         "expected Nil, got {term:?}"
     );
 }
@@ -641,8 +641,8 @@ fn info0_map_shape_is_count_and_memory() {
     call(&t, "put", 2, &[atom("shape_k"), int(1)]).unwrap();
     let r = call(&t, "info", 0, &[]).unwrap();
     let map = expect_term(r);
-    match &map.0 {
-        Repr::Map(pairs) => {
+    match map.view() {
+        ReprView::Map(pairs) => {
             let count_key = atom("count");
             let memory_key = atom("memory");
             assert!(

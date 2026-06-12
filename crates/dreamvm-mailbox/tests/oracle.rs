@@ -27,7 +27,7 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use dreamvm_mailbox::{Mailbox, RecvResult};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Oracle TOML types
@@ -94,15 +94,15 @@ struct MailboxOracleFile {
 // ---------------------------------------------------------------------------
 
 fn int(n: i64) -> Term {
-    Term(Repr::Int(n))
+    Term::int(n)
 }
 
 /// Named predicate factory.
 fn make_matcher(predicate: &str) -> Box<dyn Fn(&Term) -> bool> {
     match predicate {
         "any" => Box::new(|_: &Term| true),
-        "even" => Box::new(|t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0)),
-        "odd" => Box::new(|t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 != 0)),
+        "even" => Box::new(|t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 == 0)),
+        "odd" => Box::new(|t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 != 0)),
         other => panic!("unknown predicate {:?} in oracle entry", other),
     }
 }
@@ -186,7 +186,7 @@ fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
     mb.push(int(1));
     mb.push(int(3));
 
-    let is_even = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0);
+    let is_even = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 == 0);
 
     // First receive: no even numbers -> Suspend.
     let r1 = mb.try_receive(is_even);
@@ -226,8 +226,8 @@ fn run_save_ptr_advance(entry: &MailboxOracleEntry) {
     // Verify the remaining messages are [1, 3] in order.
     let remaining: Vec<i64> = mb
         .drain()
-        .map(|t| match t.0 {
-            Repr::Int(n) => n,
+        .map(|t| match t.view() {
+            ReprView::Int(n) => n,
             _ => panic!("unexpected term variant"),
         })
         .collect();
@@ -251,8 +251,8 @@ fn run_save_ptr_reset(entry: &MailboxOracleEntry) {
     mb.push(int(3));
     mb.push(int(4));
 
-    let is_even = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 == 0);
-    let is_odd = |t: &Term| matches!(&t.0, Repr::Int(n) if n % 2 != 0);
+    let is_even = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 == 0);
+    let is_odd = |t: &Term| matches!(t.view(), ReprView::Int(n) if n % 2 != 0);
 
     // First receive: even -> 2.
     let r1 = mb.try_receive(is_even);
@@ -306,7 +306,7 @@ fn run_timeout_reset(entry: &MailboxOracleEntry) {
     mb.push(int(2));
 
     // Timed-out scan: nothing matched (selective receive for an absent term).
-    let timed_out = mb.try_receive(|t| matches!(&t.0, Repr::Int(n) if *n == 99));
+    let timed_out = mb.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 99));
     assert_eq!(
         timed_out,
         RecvResult::Suspend,
@@ -358,7 +358,7 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     mb.push(int(21));
 
     // A-tagged: integers in [10,19].
-    let is_a = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 10 && *n < 20);
+    let is_a = |t: &Term| matches!(t.view(), ReprView::Int(n) if (10..20).contains(&n));
 
     let r1 = mb.try_receive(is_a);
     let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("10"));
@@ -390,8 +390,8 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     // The two B-tagged messages must survive in arrival order: [20, 21].
     let remaining: Vec<i64> = mb
         .drain()
-        .map(|t| match t.0 {
-            Repr::Int(n) => n,
+        .map(|t| match t.view() {
+            ReprView::Int(n) => n,
             _ => panic!("unexpected term variant in two_sender_a_order"),
         })
         .collect();
@@ -416,12 +416,12 @@ fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
     mb.push(int(21));
 
     // Drain A-tagged first (to set up a state where only B-tagged remain).
-    let is_a = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 10 && *n < 20);
+    let is_a = |t: &Term| matches!(t.view(), ReprView::Int(n) if (10..20).contains(&n));
     mb.try_receive(is_a); // consumes 10
     mb.try_receive(is_a); // consumes 11
 
     // Now receive B-tagged in order.
-    let is_b = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 20);
+    let is_b = |t: &Term| matches!(t.view(), ReprView::Int(n) if n >= 20);
 
     let r1 = mb.try_receive(is_b);
     let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("20"));
@@ -462,8 +462,8 @@ fn tagged(tag: i64, payload: i64) -> Term {
 }
 
 fn tag_of(t: &Term) -> Option<i64> {
-    match &t.0 {
-        Repr::Int(n) => Some(n / 10),
+    match t.view() {
+        ReprView::Int(n) => Some(n / 10),
         _ => None,
     }
 }
@@ -503,8 +503,8 @@ fn run_multi_guard_tag2_first(entry: &MailboxOracleEntry) {
     // Remaining must be [tag1:1, tag1:3] == [11, 13] in arrival order.
     let remaining: Vec<i64> = mb
         .drain()
-        .map(|t| match t.0 {
-            Repr::Int(n) => n,
+        .map(|t| match t.view() {
+            ReprView::Int(n) => n,
             _ => panic!("unexpected term variant in multi_guard_tag2_first"),
         })
         .collect();
@@ -577,7 +577,7 @@ fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
     mb.push(int(2)); // ordinary message after EXIT
 
     // Ordinary receive: match anything that is NOT the EXIT sentinel.
-    let is_ordinary = |t: &Term| matches!(&t.0, Repr::Int(n) if *n != 999);
+    let is_ordinary = |t: &Term| matches!(t.view(), ReprView::Int(n) if n != 999);
 
     let r = mb.try_receive(is_ordinary);
     let expected = parse_expected_consumed(entry.expected_consumed.as_deref().unwrap_or("1"));
@@ -601,8 +601,8 @@ fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
     // EXIT sentinel and ordinary_2 must survive in arrival order.
     let remaining: Vec<i64> = mb
         .drain()
-        .map(|t| match t.0 {
-            Repr::Int(n) => n,
+        .map(|t| match t.view() {
+            ReprView::Int(n) => n,
             _ => panic!("unexpected term variant in exit_signal_queued"),
         })
         .collect();
@@ -625,8 +625,8 @@ fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
     mb.push(int(999));
     mb.push(int(2));
 
-    let is_ordinary = |t: &Term| matches!(&t.0, Repr::Int(n) if *n != 999);
-    let is_exit = |t: &Term| matches!(&t.0, Repr::Int(n) if *n == 999);
+    let is_ordinary = |t: &Term| matches!(t.view(), ReprView::Int(n) if n != 999);
+    let is_exit = |t: &Term| matches!(t.view(), ReprView::Int(n) if n == 999);
 
     let r1 = mb.try_receive(is_ordinary);
     let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("1"));

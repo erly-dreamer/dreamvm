@@ -10,7 +10,7 @@
 //! other type-test guards in [`super::guards`].
 
 use dreamvm_ir::{DreamModule, Label, Operand, Register};
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
@@ -28,8 +28,8 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     pairs: &[(Operand, Register)],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    match &map_val.0 {
-        Repr::Map(sm) => {
+    match map_val.view() {
+        ReprView::Map(sm) => {
             // Small map (<=32 entries): sorted Vec -- binary_search is O(log n).
             let entries = sm.as_slice();
             let mut resolved = Vec::with_capacity(pairs.len());
@@ -57,7 +57,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map (>32 entries): HAMT -- use O(log n) direct key lookup
             // rather than extracting and sorting all entries O(n log n).
             // Opcode key sets are typically tiny (1-3 keys), so a loop of
@@ -110,8 +110,8 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     keys: &[Operand],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    match &map_val.0 {
-        Repr::Map(sm) => {
+    match map_val.view() {
+        ReprView::Map(sm) => {
             // Small map: sorted Vec -- binary_search is O(log n) per key.
             let entries = sm.as_slice();
             let mut all_found = true;
@@ -132,7 +132,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map: HAMT -- O(log n) direct contains check per key;
             // no full-map sort needed.
             let mut all_found = true;
@@ -182,8 +182,8 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    match &src_val.0 {
-        Repr::Map(sm) => {
+    match src_val.view() {
+        ReprView::Map(sm) => {
             // Small map: sorted Vec -- maintain sort invariant via
             // binary_search + insert/update in place.
             let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
@@ -201,7 +201,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map: HAMT -- each insert is O(log n); no sort or rebuild
             // required. Clone the persistent map once and apply mutations.
             let mut new_hamt = hamt.clone();
@@ -210,7 +210,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 let v = eval_operand(v_op, process)?;
                 new_hamt.insert(k, v);
             }
-            let new_map = Term(Repr::HamtMap(new_hamt));
+            let new_map = Term::hamt_map(new_hamt);
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
@@ -244,8 +244,8 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    match &src_val.0 {
-        Repr::Map(sm) => {
+    match src_val.view() {
+        ReprView::Map(sm) => {
             // Small map: validate all keys exist first (no partial writes), then
             // update in sorted-Vec order.
             let entries = sm.as_slice().to_vec();
@@ -283,7 +283,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        Repr::HamtMap(hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map: validate all keys exist first (all-or-nothing semantics),
             // then apply updates via O(log n) HAMT insert rather than sorting.
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
@@ -303,7 +303,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 for (k, v) in resolved {
                     new_hamt.insert(k, v);
                 }
-                let new_map = Term(Repr::HamtMap(new_hamt));
+                let new_map = Term::hamt_map(new_hamt);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
             } else if fail == Label::NO_FAIL {
@@ -340,7 +340,7 @@ mod tests {
     //! and the all-or-nothing invariant is maintained.
 
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
-    use dreamvm_term::{AtomIndex, Repr, Term};
+    use dreamvm_term::{AtomIndex, ReprView, Term};
 
     use crate::Process;
     use crate::dispatch::maps::{get_map_elements, has_map_fields, put_map_assoc, put_map_exact};
@@ -372,7 +372,7 @@ mod tests {
     /// Verify the result is a HamtMap (not silently downgraded to SortedMap).
     fn assert_is_hamt(t: &Term) {
         assert!(
-            matches!(t.0, Repr::HamtMap(_)),
+            matches!(t.view(), ReprView::HamtMap(_)),
             "expected HamtMap, got {:?}",
             t
         );
@@ -439,7 +439,7 @@ mod tests {
             err
         );
         // All-or-nothing: X(0) must not have been written.
-        assert_eq!(proc.x_regs[0], Term(Repr::Nil));
+        assert_eq!(proc.x_regs[0], Term::nil());
     }
 
     // --- has_map_fields ---------------------------------------------------------
@@ -496,7 +496,7 @@ mod tests {
             .expect("put_map_assoc should succeed");
         let result = proc.x_regs[0].clone();
         assert_is_hamt(&result);
-        if let Repr::HamtMap(h) = &result.0 {
+        if let ReprView::HamtMap(h) = result.view() {
             assert_eq!(h.get(&Term::int(100)), Some(&Term::int(999)));
             // Existing key untouched.
             assert_eq!(h.get(&Term::int(7)), Some(&Term::int(70)));
@@ -519,7 +519,7 @@ mod tests {
             .expect("put_map_assoc should succeed");
         let result = proc.x_regs[0].clone();
         assert_is_hamt(&result);
-        if let Repr::HamtMap(h) = &result.0 {
+        if let ReprView::HamtMap(h) = result.view() {
             assert_eq!(h.get(&Term::int(5)), Some(&Term::int(555)));
             assert_eq!(h.len(), 50); // size unchanged
         }
@@ -543,7 +543,7 @@ mod tests {
             .expect("put_map_exact should succeed");
         let result = proc.x_regs[0].clone();
         assert_is_hamt(&result);
-        if let Repr::HamtMap(h) = &result.0 {
+        if let ReprView::HamtMap(h) = result.view() {
             assert_eq!(h.get(&Term::int(10)), Some(&Term::int(777)));
         }
     }

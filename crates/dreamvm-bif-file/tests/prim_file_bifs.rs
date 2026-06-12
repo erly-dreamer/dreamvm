@@ -15,7 +15,7 @@ use std::io::Write;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 use dreamvm_error::BifReturn;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
 
@@ -88,15 +88,15 @@ fn charlist_to_string(t: &Term) -> String {
     let mut out = String::new();
     let mut cur = t;
     loop {
-        match &cur.0 {
-            Repr::Nil => return out,
-            Repr::Cons(cell) => {
-                if let Repr::Int(n) = &cell.0.0
-                    && let Some(c) = char::from_u32(*n as u32)
+        match cur.view() {
+            ReprView::Nil => return out,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Int(n) = cell_h.view()
+                    && let Some(c) = char::from_u32(n as u32)
                 {
                     out.push(c);
                 }
-                cur = &cell.1;
+                cur = cell_t;
             }
             _ => panic!("not a proper list: {cur:?}"),
         }
@@ -117,7 +117,7 @@ fn prim_file_read_file_binary_path_ok() {
     let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // Expect {ok, <<"hello world">>}.
-    if let Repr::Tuple(elems) = &reply.0 {
+    if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2);
         assert_eq!(elems[0], atom_term("ok"));
         assert_eq!(elems[1], binary_term(b"hello world"));
@@ -243,13 +243,13 @@ fn prim_file_read_file_info_regular_file_shape() {
     let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}.
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple, got {reply:?}");
     };
     assert_eq!(outer.len(), 2);
     assert_eq!(outer[0], atom_term("ok"));
 
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected #file_info{{}} tuple, got {:?}", outer[1]);
     };
     assert_eq!(info.len(), 14, "#file_info{{}} has 14 fields");
@@ -257,26 +257,26 @@ fn prim_file_read_file_info_regular_file_shape() {
     assert_eq!(info[1], Term::from(5i64), "size in bytes");
     assert_eq!(info[2], atom_term("regular"));
     // info[3] (access) varies by umask; just assert it is an atom.
-    assert!(matches!(info[3].0, Repr::Atom(_)));
+    assert!(matches!(info[3].view(), ReprView::Atom(_)));
     // info[4..7] (atime/mtime/ctime) for /1 are `{{Y,M,D},{H,M,S}}` calendar
     // tuples in the LOCAL timezone -- OTP's `prim_file:read_file_info/1`
     // defaults to `{time, local}`. Shape: `{{int,int,int},{int,int,int}}`.
     for (i, field) in info.iter().enumerate().take(7).skip(4) {
-        let Repr::Tuple(outer) = &field.0 else {
+        let ReprView::Tuple(outer) = field.view() else {
             panic!("time field {i} should be a calendar tuple, got {field:?}");
         };
         assert_eq!(outer.len(), 2, "calendar shape is {{Date, Time}}");
-        let Repr::Tuple(date) = &outer[0].0 else {
+        let ReprView::Tuple(date) = outer[0].view() else {
             panic!("date side of time field {i} should be a tuple");
         };
-        let Repr::Tuple(time) = &outer[1].0 else {
+        let ReprView::Tuple(time) = outer[1].view() else {
             panic!("time side of time field {i} should be a tuple");
         };
         assert_eq!(date.len(), 3, "date is {{Y,M,D}}");
         assert_eq!(time.len(), 3, "time is {{H,M,S}}");
         for component in date.iter().chain(time.iter()) {
             assert!(
-                matches!(component.0, Repr::Int(_)),
+                matches!(component.view(), ReprView::Int(_)),
                 "calendar components must be integers, got {component:?}"
             );
         }
@@ -297,16 +297,16 @@ fn prim_file_read_file_info_2_time_posix_returns_seconds() {
     let arg = binary_term(path.to_str().unwrap().as_bytes());
     let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple, got {reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"));
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected #file_info{{}} tuple");
     };
     for (i, field) in info.iter().enumerate().take(7).skip(4) {
         assert!(
-            matches!(field.0, Repr::Int(_)),
+            matches!(field.view(), ReprView::Int(_)),
             "time field {i} should be a posix-integer Int, got {field:?}"
         );
     }
@@ -323,20 +323,20 @@ fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
     let arg = binary_term(path.to_str().unwrap().as_bytes());
     let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
     };
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected #file_info{{}} tuple");
     };
     // mtime in UTC: positive year, month/day/hour/min/sec in valid ranges.
-    let Repr::Tuple(mtime) = &info[5].0 else {
+    let ReprView::Tuple(mtime) = info[5].view() else {
         panic!("mtime must be a calendar tuple under {{time, universal}}");
     };
-    let Repr::Tuple(date) = &mtime[0].0 else {
+    let ReprView::Tuple(date) = mtime[0].view() else {
         panic!("date side")
     };
-    let Repr::Int(year) = date[0].0 else {
+    let ReprView::Int(year) = date[0].view() else {
         panic!("year")
     };
     assert!(year >= 1970, "fresh file's mtime year cannot be pre-epoch");
@@ -392,7 +392,7 @@ fn prim_file_read_file_info_2_unknown_proper_list_opts_defaults_local() {
         tuple([atom_term("other"), atom_term("v")]),
     ]);
     let reply = expect_term((bif.func)(&[arg, opts]).expect("proper-list Opts must not raise"));
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
     };
     assert_eq!(outer[0], atom_term("ok"), "valid file + proper Opts -> ok");
@@ -408,17 +408,17 @@ fn prim_file_read_file_info_2_default_time_is_local_calendar() {
 
     let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term(Repr::Nil)]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg, Term::nil()]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
     };
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected #file_info{{}} tuple");
     };
     // mtime must be a calendar tuple, not an Int.
     assert!(
-        matches!(info[5].0, Repr::Tuple(_)),
+        matches!(info[5].view(), ReprView::Tuple(_)),
         "default mtime must be a calendar tuple, got {:?}",
         info[5]
     );
@@ -450,7 +450,7 @@ fn prim_file_list_dir_returns_charlist_names() {
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
     let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"));
@@ -459,9 +459,9 @@ fn prim_file_list_dir_returns_charlist_names() {
     // (the OS does not guarantee order).
     let mut names = Vec::new();
     let mut cur = &outer[1];
-    while let Repr::Cons(cell) = &cur.0 {
-        names.push(charlist_to_string(&cell.0));
-        cur = &cell.1;
+    while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+        names.push(charlist_to_string(cell_h));
+        cur = cell_t;
     }
     names.sort();
     assert_eq!(names, vec!["a.txt".to_string(), "b.txt".to_string()]);
@@ -488,13 +488,13 @@ fn prim_file_get_cwd_returns_ok_charlist() {
     let bif = lookup("prim_file", "get_cwd", 0);
     let reply = expect_term((bif.func)(&[]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
     };
     assert_eq!(outer.len(), 2);
     assert_eq!(outer[0], atom_term("ok"));
     // The cwd is a non-empty proper list.
-    assert!(matches!(outer[1].0, Repr::Cons(_)));
+    assert!(matches!(outer[1].view(), ReprView::Cons(_, _)));
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn prim_file_get_cwd_matches_process_cwd() {
 
     let expected = std::env::current_dir().expect("current_dir");
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"));
@@ -533,7 +533,7 @@ fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
     let arg = binary_term(b"/this/path/should/not/exist/at/all/ever");
     let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected error tuple, got {reply:?}");
     };
     assert_eq!(outer.len(), 2);
@@ -542,7 +542,7 @@ fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
     // missing path the OS rejected; both are documented in
     // `io_error_to_posix`'s mapping. Assert it's a posix atom rather
     // than pinning to one specific value.
-    assert!(matches!(outer[1].0, Repr::Atom(_)));
+    assert!(matches!(outer[1].view(), ReprView::Atom(_)));
 }
 
 #[test]
@@ -875,7 +875,7 @@ fn prim_file_write_file_3_empty_modes_overwrites() {
         (bif.func)(&[
             binary_term(path.to_str().unwrap().as_bytes()),
             binary_term(b"new"),
-            Term(dreamvm_term::Repr::Nil),
+            Term::nil(),
         ])
         .expect("BIF body ok"),
     );
@@ -1052,7 +1052,7 @@ fn prim_file_make_symlink_and_read_link_round_trip() {
             .expect("read_link BIF body ok"),
     );
 
-    let Repr::Tuple(outer) = &read_reply.0 else {
+    let ReprView::Tuple(outer) = read_reply.view() else {
         panic!("expected tuple, got {read_reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"));
@@ -1093,11 +1093,11 @@ fn prim_file_read_link_info_follows_symlink_to_regular() {
         (bif.func)(&[binary_term(link.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
     );
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple");
     };
     assert_eq!(outer[0], atom_term("ok"));
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected #file_info{{}} tuple");
     };
     // lstat on a symlink reports `symlink` type, not `regular`.
@@ -1148,14 +1148,14 @@ fn prim_file_open_write_close_round_trip() {
     );
 
     // {ok, {file_descriptor, prim_file, <Resource>}}
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected tuple from open, got {open_reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"));
     let fd = outer[1].clone();
 
     // Verify the #file_descriptor{} shape: {file_descriptor, prim_file, _}.
-    let Repr::Tuple(fd_tuple) = &fd.0 else {
+    let ReprView::Tuple(fd_tuple) = fd.view() else {
         panic!("expected file_descriptor tuple, got {fd:?}");
     };
     assert_eq!(fd_tuple.len(), 3);
@@ -1235,7 +1235,7 @@ fn prim_file_open_exclusive_creates_new_file() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected open to succeed, got {reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"), "exclusive create must succeed");
@@ -1257,7 +1257,7 @@ fn prim_file_write_to_closed_handle_is_einval() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1303,7 +1303,7 @@ fn prim_file_read_line_single_line_with_newline() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed, got {open_reply:?}");
     };
     let fd = outer[1].clone();
@@ -1331,7 +1331,7 @@ fn prim_file_read_line_multiple_lines_in_order() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1368,7 +1368,7 @@ fn prim_file_read_line_eof_on_empty_file() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1394,7 +1394,7 @@ fn prim_file_read_line_no_trailing_newline_returns_partial() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1425,7 +1425,7 @@ fn prim_file_read_line_crlf_normalized_to_lf() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1474,7 +1474,7 @@ fn prim_file_read_handle_info_1_matches_read_file_info_1() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1483,14 +1483,14 @@ fn prim_file_read_handle_info_1_matches_read_file_info_1() {
     let reply = expect_term((bif.func)(&[fd]).expect("read_handle_info BIF body ok"));
 
     // Outer shape: {ok, {file_info, ...}}.
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer ok-tuple, got {reply:?}");
     };
     assert_eq!(outer.len(), 2, "outer tuple must be 2-element");
     assert_eq!(outer[0], atom_term("ok"));
 
     // Inner #file_info{}: 14-element tuple with file_info tag.
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected file_info tuple, got {:?}", outer[1]);
     };
     assert_eq!(info.len(), 14, "#file_info{{}} must be 14 elements");
@@ -1515,7 +1515,7 @@ fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1524,28 +1524,28 @@ fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
     let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
     let reply = expect_term((bif.func)(&[fd, opts]).expect("read_handle_info/2 BIF body ok"));
 
-    let Repr::Tuple(outer) = &reply.0 else {
+    let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer ok-tuple");
     };
     assert_eq!(outer[0], atom_term("ok"));
 
-    let Repr::Tuple(info) = &outer[1].0 else {
+    let ReprView::Tuple(info) = outer[1].view() else {
         panic!("expected file_info tuple");
     };
     assert_eq!(info.len(), 14);
     // Posix time: atime (index 4), mtime (5), ctime (6) must be integers.
     assert!(
-        matches!(info[4].0, Repr::Int(_)),
+        matches!(info[4].view(), ReprView::Int(_)),
         "atime must be an integer in posix mode, got {:?}",
         info[4]
     );
     assert!(
-        matches!(info[5].0, Repr::Int(_)),
+        matches!(info[5].view(), ReprView::Int(_)),
         "mtime must be an integer in posix mode, got {:?}",
         info[5]
     );
     assert!(
-        matches!(info[6].0, Repr::Int(_)),
+        matches!(info[6].view(), ReprView::Int(_)),
         "ctime must be an integer in posix mode, got {:?}",
         info[6]
     );
@@ -1566,7 +1566,7 @@ fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
@@ -1631,7 +1631,7 @@ fn prim_file_open_append_mode_appends() {
         (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
             .expect("open BIF body ok"),
     );
-    let Repr::Tuple(outer) = &open_reply.0 else {
+    let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();

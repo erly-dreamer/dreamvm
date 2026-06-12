@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{ReprView, Term};
 use tokio::net::TcpListener;
 
 use crate::atoms::{
@@ -217,14 +217,14 @@ fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
     let mut bytes = Vec::new();
     let mut current = list;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => bytes.push(n as u8),
                     _ => return Err(badarg()),
                 }
-                current = &cell.1;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -249,9 +249,9 @@ pub(crate) fn extract_iodata_pub(t: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
-    match &t.0 {
-        Repr::Binary(bytes) => Ok((**bytes).clone()),
-        Repr::Cons(_) | Repr::Nil => {
+    match t.view() {
+        ReprView::Binary(bytes) => Ok(bytes.to_vec()),
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let mut out = Vec::new();
             append_iolist(t, &mut out)?;
             Ok(out)
@@ -265,21 +265,21 @@ fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut current = list;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Binary(bytes) => {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Binary(bytes) => {
                 // Improper list with a binary tail, e.g. `[<<"a">> | <<"b">>]`.
                 out.extend_from_slice(bytes);
                 break;
             }
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
-                    Repr::Binary(bytes) => out.extend_from_slice(bytes),
-                    Repr::Cons(_) | Repr::Nil => append_iolist(&cell.0, out)?,
+            ReprView::Cons(cell_h, cell_t) => {
+                match cell_h.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
+                    ReprView::Binary(bytes) => out.extend_from_slice(bytes),
+                    ReprView::Cons(_, _) | ReprView::Nil => append_iolist(cell_h, out)?,
                     _ => return Err(badarg()),
                 }
-                current = &cell.1;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -299,9 +299,9 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// `services_table()`).
 /// Unknown names raise `badarg` (the lookup failure path).
 pub(crate) fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
-    match &port_term.0 {
-        Repr::Int(n) if (0..=65535).contains(n) => Ok(*n as u16),
-        Repr::Atom(a) => service_name_to_port(a.atom().as_str()).ok_or_else(badarg),
+    match port_term.view() {
+        ReprView::Int(n) if (0..=65535).contains(&n) => Ok(n as u16),
+        ReprView::Atom(a) => service_name_to_port(a.atom().as_str()).ok_or_else(badarg),
         _ => Err(badarg()),
     }
 }
@@ -518,8 +518,8 @@ pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
 pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
-    let rref = match &listener_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match listener_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -557,14 +557,14 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
 pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
-    let timeout_ms: Option<u64> = match &timeout_term.0 {
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
         _ => return Err(badarg()),
     };
 
-    let rref = match &listener_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match listener_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -705,16 +705,16 @@ pub fn bif_prim_inet_async_accept_2(
     // non-negative integers and the atom `infinity`.  A timeout of 0 fires
     // immediately with `{error, timeout}` if no connection is ready
     // (non-blocking attempt).
-    let timeout_ms: Option<u64> = match &timeout_term.0 {
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
         // `-1` from legacy wire encoding maps to infinity.
-        Repr::Int(n) if *n == -1 => None,
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        ReprView::Int(-1) => None,
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
         _ => return Err(badarg()),
     };
 
-    let rref = match &listener_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match listener_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -841,8 +841,8 @@ pub fn bif_connect_3(
     // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
     // type-valid; the connect simply fails at the OS level with an
     // `{error, _}` value, not a raised `badarg`.
-    let port: u16 = match &port_term.0 {
-        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
+    let port: u16 = match port_term.view() {
+        ReprView::Int(n) if (0..=65535).contains(&n) => n as u16,
         _ => return Err(badarg()),
     };
 
@@ -936,17 +936,17 @@ pub fn bif_connect_4(
     // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
     // type-valid; the connect simply fails at the OS level with an
     // `{error, _}` value, not a raised `badarg`.
-    let port: u16 = match &port_term.0 {
-        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
+    let port: u16 = match port_term.view() {
+        ReprView::Int(n) if (0..=65535).contains(&n) => n as u16,
         _ => return Err(badarg()),
     };
 
     // Timeout: `infinity` or non-negative integer milliseconds.
     // OTP: `lib/kernel/src/inet.erl:start_timer/1` -- infinity stays as-is;
     // integer ms is a deadline for the entire connect operation.
-    let timeout_ms: Option<u64> = match &timeout_term.0 {
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
         _ => return Err(badarg()),
     };
 
@@ -1046,21 +1046,21 @@ pub(crate) enum ConnectHost {
 ///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
 ///   `lib/kernel/src/inet.erl` `getaddrs_tm/3`).
 pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
-    let host_str: String = match &host_term.0 {
-        Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
+    let host_str: String = match host_term.view() {
+        ReprView::Binary(bytes) => match std::str::from_utf8(bytes) {
             Ok(s) => s.to_string(),
             Err(_) => return Err(badarg()),
         },
-        Repr::Cons(_) | Repr::Nil => {
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let bytes = collect_list_bytes(host_term)?;
             String::from_utf8(bytes).map_err(|_| badarg())?
         }
-        Repr::Atom(a) => match a.atom().as_str() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "any" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
             "loopback" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             other => other.to_string(),
         },
-        Repr::Tuple(elems) => return parse_ip_tuple(elems).map(ConnectHost::Ip),
+        ReprView::Tuple(elems) => return parse_ip_tuple(elems).map(ConnectHost::Ip),
         _ => return Err(badarg()),
     };
 
@@ -1081,8 +1081,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
         4 => {
             let mut octets = [0u8; 4];
             for (slot, e) in octets.iter_mut().zip(elems) {
-                match &e.0 {
-                    Repr::Int(n) if (0..=255).contains(n) => *slot = *n as u8,
+                match e.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => *slot = n as u8,
                     _ => return Err(badarg()),
                 }
             }
@@ -1093,8 +1093,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
         8 => {
             let mut segs = [0u16; 8];
             for (slot, e) in segs.iter_mut().zip(elems) {
-                match &e.0 {
-                    Repr::Int(n) if (0..=65535).contains(n) => *slot = *n as u16,
+                match e.view() {
+                    ReprView::Int(n) if (0..=65535).contains(&n) => *slot = n as u16,
                     _ => return Err(badarg()),
                 }
             }
@@ -1126,8 +1126,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// field.
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
 pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -1194,13 +1194,13 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
 pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
-    let length: usize = match &length_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let length: usize = match length_term.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
     };
 
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -1230,19 +1230,19 @@ pub fn bif_recv_3(
     length_term: Term,
     timeout_term: Term,
 ) -> Result<BifReturn, Exception> {
-    let length: usize = match &length_term.0 {
-        Repr::Int(n) if *n >= 0 => *n as usize,
+    let length: usize = match length_term.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
     };
 
-    let timeout_ms: Option<u64> = match &timeout_term.0 {
-        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
         _ => return Err(badarg()),
     };
 
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -1286,8 +1286,8 @@ pub fn bif_recv_3(
 /// OTP: `lib/kernel/src/gen_tcp.erl:close/1`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "close", arity = 1, cost = 5)]
 pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -1372,8 +1372,8 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
 /// OTP: `lib/kernel/src/inet.erl:close/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "close", arity = 1, cost = 5)]
 pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
-    match &socket_term.0 {
-        Repr::Resource(_) => {}
+    match socket_term.view() {
+        ReprView::Resource(_) => {}
         _ => return Err(badarg()),
     }
 
@@ -1383,8 +1383,8 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
     }
 
     // TCP socket and listener path -- identical to gen_tcp:close/1.
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => unreachable!("already checked above"),
     };
 
@@ -1599,8 +1599,8 @@ pub fn close_owned_sockets_for_owner(
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
     // argument has no matching clause -> badarg.
-    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
-        (Repr::Resource(r), Repr::Pid(p)) => ((**r).clone(), (**p).clone()),
+    let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
+        (ReprView::Resource(r), ReprView::Pid(p)) => ((*r).clone(), (*p).clone()),
         _ => return Err(badarg()),
     };
 
@@ -1683,8 +1683,8 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 #[dreamvm_bif_macro::bif(module = "inet", name = "setopts", arity = 2, cost = 5)]
 pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Validate the socket term.
-    match &socket_term.0 {
-        Repr::Resource(_) => {}
+    match socket_term.view() {
+        ReprView::Resource(_) => {}
         _ => return Err(badarg()),
     }
 
@@ -1698,7 +1698,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     }
 
     // Snapshot the socket resource and fd for option reads/writes.
-    let socket_res_opt = if let Repr::Resource(r) = &socket_term.0 {
+    let socket_res_opt = if let ReprView::Resource(r) = socket_term.view() {
         lookup_socket(r)
     } else {
         None
@@ -1723,8 +1723,8 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     // makes the intent clear and guards against any future refactor of
     // try_udp_setopts.
     if socket_res_opt.is_none() {
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r,
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r,
             _ => unreachable!("validated above"),
         };
         if lookup_listener(rref).is_none() && !crate::udp::is_live_udp_socket(rref) {
@@ -1746,10 +1746,10 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 
     let mut current = &opts_term;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match parse_setopts_entry(&cell.0)? {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match parse_setopts_entry(cell_h)? {
                     // A bad `{active, BadVal}` value returns `{error, einval}`
                     // as a value, matching OTP `prim_inet:setopts`
                     // (`enc_opt_val` -> `throw(einval)` ->
@@ -1765,9 +1765,9 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::Other => {}
                 }
                 if let Some(ref fd) = socket_fd_opt {
-                    inet_apply_kernel_opt(&cell.0, fd.as_ref());
+                    inet_apply_kernel_opt(cell_h, fd.as_ref());
                 }
-                current = &cell.1;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -1841,33 +1841,33 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 /// Only options that map to `setsockopt` calls are handled; all others pass
 /// through silently. Matches OTP's `prim_inet:setopts` dispatch.
 fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
-    if let Repr::Tuple(elems) = &opt.0
+    if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
-        && let Repr::Atom(key) = &elems[0].0
+        && let ReprView::Atom(key) = elems[0].view()
     {
         match key.atom().as_str() {
             "nodelay" => {
-                if let Repr::Atom(v) = &elems[1].0 {
+                if let ReprView::Atom(v) = elems[1].view() {
                     socket_set_nodelay(fd, v.atom().as_str() == "true");
                 }
             }
             "keepalive" => {
-                if let Repr::Atom(v) = &elems[1].0 {
+                if let ReprView::Atom(v) = elems[1].view() {
                     socket_set_keepalive(fd, v.atom().as_str() == "true");
                 }
             }
             "recbuf" => {
-                if let Repr::Int(n) = &elems[1].0
-                    && *n > 0
+                if let ReprView::Int(n) = elems[1].view()
+                    && n > 0
                 {
-                    socket_set_recbuf(fd, *n as usize);
+                    socket_set_recbuf(fd, n as usize);
                 }
             }
             "sndbuf" => {
-                if let Repr::Int(n) = &elems[1].0
-                    && *n > 0
+                if let ReprView::Int(n) = elems[1].view()
+                    && n > 0
                 {
-                    socket_set_sndbuf(fd, *n as usize);
+                    socket_set_sndbuf(fd, n as usize);
                 }
             }
             _ => {}
@@ -1912,11 +1912,11 @@ enum SetoptsEntry {
 /// error variant (e.g. `BadActive` for an out-of-range `{active, Val}`), not a
 /// raised exception, matching OTP's `prim_inet:setopts` error model.
 fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
-    match &opt.0 {
-        Repr::Atom(_) => Ok(SetoptsEntry::Other), // bare-atom option: accepted
-        Repr::Tuple(elems) if elems.len() == 2 => {
-            let key = match &elems[0].0 {
-                Repr::Atom(a) => a.atom().as_str().to_string(),
+    match opt.view() {
+        ReprView::Atom(_) => Ok(SetoptsEntry::Other), // bare-atom option: accepted
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let key = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Ok(SetoptsEntry::Other),
             };
             match key.as_str() {
@@ -1938,17 +1938,17 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                     None => SetoptsEntry::BadActive,
                 }),
                 "send_timeout" => {
-                    let ms = match &elems[1].0 {
-                        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-                        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+                    let ms = match elems[1].view() {
+                        ReprView::Int(n) if n >= 0 => Some(n as u64),
+                        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
                         _ => return Ok(SetoptsEntry::Other), // silently ignore bad value
                     };
                     Ok(SetoptsEntry::SendTimeout(ms))
                 }
                 "send_timeout_close" => {
-                    let v = match &elems[1].0 {
-                        Repr::Atom(a) if a.atom().as_str() == "true" => true,
-                        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+                    let v = match elems[1].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+                        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
                         _ => return Ok(SetoptsEntry::Other),
                     };
                     Ok(SetoptsEntry::SendTimeoutClose(v))
@@ -1956,9 +1956,9 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                 "exit_on_close" => {
                     // OTP: prim_inet.erl:1574 `enc_opt(exit_on_close) -> ?INET_LOPT_EXITONCLOSE`
                     // type_opt_1(exit_on_close) -> bool  (prim_inet.erl:1771)
-                    let v = match &elems[1].0 {
-                        Repr::Atom(a) if a.atom().as_str() == "true" => true,
-                        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+                    let v = match elems[1].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+                        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
                         _ => return Ok(SetoptsEntry::Other),
                     };
                     Ok(SetoptsEntry::ExitOnClose(v))
@@ -1992,8 +1992,8 @@ enum ActiveSetValue {
 ///
 /// OTP source: `erts/preloaded/src/prim_inet.erl` `enc_opt_val` lines 2401-2424.
 fn parse_active_value_ext(val: &Term) -> Option<ActiveSetValue> {
-    match &val.0 {
-        Repr::Atom(a) => match a.atom().as_str() {
+    match val.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
             "false" => Some(ActiveSetValue::Mode(ActiveMode::Passive)),
             "true" => Some(ActiveSetValue::Mode(ActiveMode::True)),
             "once" => Some(ActiveSetValue::Mode(ActiveMode::Once)),
@@ -2002,15 +2002,15 @@ fn parse_active_value_ext(val: &Term) -> Option<ActiveSetValue> {
         // {active, N}: N in [-32768, 32767]. Positive N and 0 are absolute;
         // negative N is a delta. All go through the delta path so the driver's
         // `ac += nval` accumulation is preserved.
-        Repr::Int(n) if (-32768..=32767).contains(n) => Some(ActiveSetValue::Delta(*n as i16)),
+        ReprView::Int(n) if (-32768..=32767).contains(&n) => Some(ActiveSetValue::Delta(n as i16)),
         _ => None,
     }
 }
 
 /// Look up the `SocketState` resource for an `{active, _}` arming.
 fn lookup_active_socket(socket_term: &Term) -> Option<Resource<SocketState>> {
-    match &socket_term.0 {
-        Repr::Resource(r) => lookup_socket(r),
+    match socket_term.view() {
+        ReprView::Resource(r) => lookup_socket(r),
         _ => None,
     }
 }
@@ -2100,8 +2100,8 @@ fn apply_active_mode(
 /// OTP: `lib/kernel/src/inet.erl:getopts/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
-    match &socket_term.0 {
-        Repr::Resource(_) => {}
+    match socket_term.view() {
+        ReprView::Resource(_) => {}
         _ => return Err(badarg()),
     }
 
@@ -2114,8 +2114,8 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     //   TCP connected+closed:  getopts -> {error, einval}
     //   UDP closed:            getopts -> {error, einval}
     {
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r,
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r,
             _ => unreachable!("validated above"),
         };
         let in_tcp_socket = lookup_socket(rref).is_some();
@@ -2133,7 +2133,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .and_then(socket_delivery::active_mode)
         .or_else(|| {
             // UDP path: check if it's a UDP socket and get its active mode.
-            if let Repr::Resource(r) = &socket_term.0 {
+            if let ReprView::Resource(r) = socket_term.view() {
                 crate::udp::try_udp_active_mode(r)
             } else {
                 None
@@ -2142,7 +2142,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .unwrap_or(ActiveMode::Passive);
 
     // Snapshot the socket fd and state-level options for kernel + soft option reads.
-    let socket_res_opt = if let Repr::Resource(r) = &socket_term.0 {
+    let socket_res_opt = if let ReprView::Resource(r) = socket_term.view() {
         lookup_socket(r)
     } else {
         None
@@ -2166,11 +2166,11 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
     loop {
-        match &current.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
                 if let Some(pair) = getopts_pair(
-                    &cell.0,
+                    cell_h,
                     active,
                     socket_fd_opt.as_deref(),
                     send_timeout_ms,
@@ -2179,7 +2179,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                 ) {
                     pairs.push(pair);
                 }
-                current = &cell.1;
+                current = cell_t;
             }
             _ => return Err(badarg()),
         }
@@ -2188,7 +2188,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     let list = pairs
         .into_iter()
         .rev()
-        .fold(Term(Repr::Nil), |tail, head| Term::cons(head, tail));
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
@@ -2201,8 +2201,8 @@ fn getopts_pair(
     send_timeout_close: bool,
     exit_on_close: bool,
 ) -> Option<Term> {
-    let name_str = match &name.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    let name_str = match name.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
     };
 
@@ -2280,8 +2280,8 @@ fn active_mode_term(mode: ActiveMode) -> Term {
 /// OTP: `lib/kernel/src/inet.erl:peername/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -2314,8 +2314,8 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 /// OTP: `lib/kernel/src/inet.erl:sockname/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -2354,8 +2354,8 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 /// OTP: `lib/kernel/src/inet.erl:port/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
 pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
 
@@ -2401,8 +2401,8 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 /// ctl command. DREAM exposes the fd directly so the file BIF can issue the
 /// syscall without going through the port/driver layer.
 pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::OwnedFd>> {
-    let rref = match &socket_term.0 {
-        Repr::Resource(r) => r.clone(),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return None,
     };
     let res = lookup_socket(&rref)?;
@@ -2474,7 +2474,6 @@ mod tests {
     use std::sync::OnceLock;
 
     use dreamvm_error::BifReturn;
-    use dreamvm_term::Repr;
 
     use super::*;
 
@@ -2500,7 +2499,7 @@ mod tests {
     }
 
     fn nil() -> Term {
-        Term(Repr::Nil)
+        Term::nil()
     }
 
     fn list(items: Vec<Term>) -> Term {
@@ -2552,9 +2551,9 @@ mod tests {
     }
 
     fn expect_ok_int(t: Term) -> i64 {
-        match t.0 {
-            Repr::Tuple(ref elems) if elems.len() == 2 => match elems[1].0 {
-                Repr::Int(n) => n,
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Int(n) => n,
                 _ => panic!("expected Int in ok tuple, got {t:?}"),
             },
             _ => panic!("expected {{ok, Int}}, got {t:?}"),
@@ -2562,9 +2561,9 @@ mod tests {
     }
 
     fn expect_ok_binary(t: Term) -> Vec<u8> {
-        match t.0 {
-            Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[1].0 {
-                Repr::Binary(b) => (**b).clone(),
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Binary(b) => b.to_vec(),
                 _ => panic!("expected Binary in ok tuple, got {t:?}"),
             },
             _ => panic!("expected {{ok, Binary}}, got {t:?}"),
@@ -2572,15 +2571,15 @@ mod tests {
     }
 
     fn is_ok_atom(t: &Term) -> bool {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str() == "ok",
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str() == "ok",
             _ => false,
         }
     }
 
     fn rref_term(t: &Term) -> Term {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
             _ => panic!("expected 2-tuple, got {t:?}"),
         }
     }
@@ -2738,14 +2737,14 @@ mod tests {
         // peername on the server socket should be the client's address.
         let peername = bif_peername_1_inner(server_rref_t.clone()).expect("peername must succeed");
         assert!(
-            matches!(peername.0, Repr::Tuple(_)),
+            matches!(peername.view(), ReprView::Tuple(_)),
             "peername must return {{ok, Addr}}: {peername:?}"
         );
 
         // sockname on the server socket should be 127.0.0.1:port.
         let sockname = bif_sockname_1_inner(server_rref_t.clone()).expect("sockname must succeed");
         assert!(
-            matches!(sockname.0, Repr::Tuple(_)),
+            matches!(sockname.view(), ReprView::Tuple(_)),
             "sockname must return {{ok, Addr}}: {sockname:?}"
         );
 
@@ -2797,11 +2796,11 @@ mod tests {
         let bad = Term::tuple(vec![atom_term("active"), atom_term("foo")]);
         let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![bad]))
             .expect("a bad active value must NOT raise; it returns {error, einval}");
-        match &r.0 {
-            Repr::Tuple(t) if t.len() == 2 => {
-                assert!(matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "error"));
+        match r.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"));
                 assert!(
-                    matches!(&t[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    matches!(t[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
                     "expected {{error, einval}}, got {r:?}"
                 );
             }
@@ -2813,7 +2812,7 @@ mod tests {
         let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![big]))
             .expect("out-of-range active count returns {error, einval}");
         assert!(
-            matches!(&r.0, Repr::Tuple(t) if matches!(&t[1].0, Repr::Atom(a) if a.atom().as_str() == "einval")),
+            matches!(r.view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval")),
             "expected {{error, einval}} for out-of-range count, got {r:?}"
         );
 
@@ -2836,7 +2835,7 @@ mod tests {
         let result =
             bif_getopts_2_inner(listener_rref_t.clone(), names).expect("getopts must not raise");
         assert!(
-            matches!(result.0, Repr::Tuple(_)),
+            matches!(result.view(), ReprView::Tuple(_)),
             "getopts must return {{ok, List}}: {result:?}"
         );
 
@@ -2853,14 +2852,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn assert_is_einval(t: &Term, context: &str) {
-        match &t.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "{context}: first element must be 'error', got {t:?}"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
                     "{context}: second element must be 'einval', got {t:?}"
                 );
             }
@@ -3095,8 +3094,8 @@ mod tests {
 
         let result = t_connect_3(atom_term("loopback"), int(port as i64), nil())
             .expect("connect must not raise on atom host");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     is_ok_atom(&elems[0]),
                     "connect to loopback must return ok tuple, got {result:?}"
@@ -3118,9 +3117,9 @@ mod tests {
         let _g = rt.enter();
         let r = t_connect_3(atom_term("no-such-host.invalid"), int(80), nil())
             .expect("connect must not raise");
-        match &r.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
-                Repr::Atom(a) => assert_eq!(
+        match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "nxdomain",
                     "unresolvable atom hostname must return {{error, nxdomain}}"
@@ -3146,8 +3145,8 @@ mod tests {
         let ipv4 = Term::tuple(vec![int(127), int(0), int(0), int(1)]);
         let result = t_connect_3(ipv4, int(port as i64), nil())
             .expect("connect must not raise on ipv4 tuple host");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     is_ok_atom(&elems[0]),
                     "connect to ipv4 tuple must return ok tuple, got {result:?}"
@@ -3173,9 +3172,9 @@ mod tests {
         // Port 0 must not raise -- it resolves to an OS connect that fails.
         let result = t_connect_3(atom_term("loopback"), int(0), nil())
             .expect("port 0 must not raise badarg");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => assert!(
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => assert!(
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                 "port 0 connect must return an {{error, _}} value: {result:?}"
             ),
             _ => panic!("expected {{error, _}}: {result:?}"),
@@ -3331,8 +3330,8 @@ mod tests {
         .expect("worker thread must not panic");
 
         let exc = outcome.expect_err("listen with no runtime must return an exception, not Ok");
-        match &exc.value.0 {
-            Repr::Atom(a) => assert_eq!(
+        match exc.value.view() {
+            ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "no_runtime",
                 "expected error:no_runtime, got {exc:?}"
@@ -3354,8 +3353,8 @@ mod tests {
 
     /// Read the recorded controlling pid off a socket resource term.
     fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!("expected a socket resource term"),
         };
         let res = lookup_socket(&rref).expect("socket must be registered");
@@ -3388,14 +3387,10 @@ mod tests {
         // Ownership is now recorded on the socket -- this is what the active-mode
         // delivery loop reads to target {tcp, Socket, Data} at the new owner.
         let recorded = owner_of(&server).expect("owner must be recorded");
-        let Repr::Pid(expected) = &worker.0 else {
+        let ReprView::Pid(expected) = worker.view() else {
             unreachable!()
         };
-        assert_eq!(
-            &recorded,
-            expected.as_ref(),
-            "recorded owner must be the new pid"
-        );
+        assert_eq!(&recorded, expected, "recorded owner must be the new pid");
 
         // Re-targeting to a second pid overwrites the first (a worker may hand
         // the socket on again).
@@ -3403,21 +3398,17 @@ mod tests {
         bif_controlling_process_2_inner(server.clone(), worker2.clone())
             .expect("second transfer must not raise");
         let recorded2 = owner_of(&server).expect("owner must be recorded");
-        let Repr::Pid(expected2) = &worker2.0 else {
+        let ReprView::Pid(expected2) = worker2.view() else {
             unreachable!()
         };
-        assert_eq!(
-            &recorded2,
-            expected2.as_ref(),
-            "re-target must overwrite the owner"
-        );
+        assert_eq!(&recorded2, expected2, "re-target must overwrite the owner");
     }
 
     /// Write a controlling pid onto a socket resource term (test helper:
     /// simulates a socket that already has a recorded owner).
     fn set_owner_of(socket_term: &Term, pid: dreamvm_term::Pid) {
-        let rref = match &socket_term.0 {
-            Repr::Resource(r) => r.clone(),
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
             _ => panic!("expected a socket resource term"),
         };
         let res = lookup_socket(&rref).expect("socket must be registered");
@@ -3457,14 +3448,16 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         let term = result.expect("controlling_process must not raise");
-        match &term.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(r)) => {
-                    assert_eq!(e.atom().as_str(), "error");
-                    assert_eq!(r.atom().as_str(), "not_owner");
+        match term.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(r)) => {
+                        assert_eq!(e.atom().as_str(), "error");
+                        assert_eq!(r.atom().as_str(), "not_owner");
+                    }
+                    _ => panic!("expected {{error, not_owner}}, got {term:?}"),
                 }
-                _ => panic!("expected {{error, not_owner}}, got {term:?}"),
-            },
+            }
             _ => panic!("expected {{error, not_owner}}, got {term:?}"),
         }
 
@@ -3539,14 +3532,16 @@ mod tests {
         let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
         let lref = rref_term(&listen);
         let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
-                (Repr::Atom(e), Repr::Atom(r)) => {
-                    assert_eq!(e.atom().as_str(), "error");
-                    assert_eq!(r.atom().as_str(), "einval");
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(r)) => {
+                        assert_eq!(e.atom().as_str(), "error");
+                        assert_eq!(r.atom().as_str(), "einval");
+                    }
+                    _ => panic!("expected {{error, einval}}, got {result:?}"),
                 }
-                _ => panic!("expected {{error, einval}}, got {result:?}"),
-            },
+            }
             _ => panic!("expected {{error, einval}}, got {result:?}"),
         }
     }
@@ -3579,8 +3574,8 @@ mod tests {
 
         // Grab the client's split handles and the server's read handle.
         let client_inner = {
-            let r = match &client.0 {
-                Repr::Resource(r) => r.clone(),
+            let r = match client.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => unreachable!(),
             };
             lookup_socket(&r)
@@ -3589,8 +3584,8 @@ mod tests {
                 .unwrap()
         };
         let server_inner = {
-            let r = match &server.0 {
-                Repr::Resource(r) => r.clone(),
+            let r = match server.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => unreachable!(),
             };
             lookup_socket(&r)
@@ -3655,8 +3650,8 @@ mod tests {
         // table so the only remaining clone drops. This is the implicit-drop
         // path (process exits without close); the OwnedReadHalf/OwnedWriteHalf
         // drop, closing the fd.
-        let server_key = match &server.0 {
-            Repr::Resource(r) => r.as_ptr() as usize,
+        let server_key = match server.view() {
+            ReprView::Resource(r) => r.as_ptr() as usize,
             _ => unreachable!(),
         };
         let removed = socket_table()
@@ -3669,9 +3664,9 @@ mod tests {
 
         // The client now reads EOF (recv(0) maps EOF -> {error, closed}).
         let result = t_recv_3(client, int(0), int(1000)).expect("recv must not raise");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
-                Repr::Atom(a) => assert_eq!(
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "closed",
                     "peer must observe a closed socket after the resource drops"
@@ -3701,8 +3696,8 @@ mod tests {
         // pattern -- `block_on` from a non-worker thread is allowed). The main
         // thread then runs the hostname connect concurrently.
         let listener_inner = {
-            let r = match &lref.0 {
-                Repr::Resource(r) => r.clone(),
+            let r = match lref.view() {
+                ReprView::Resource(r) => r.clone(),
                 _ => unreachable!(),
             };
             lookup_listener(&r)
@@ -3725,7 +3720,7 @@ mod tests {
         let result =
             t_connect_3(binary(b"localhost"), int(port), nil()).expect("connect must not raise");
         assert!(
-            matches!(&result.0, Repr::Tuple(e) if e.len() == 2 && is_ok_atom(&e[0])),
+            matches!(result.view(), ReprView::Tuple(e) if e.len() == 2 && is_ok_atom(&e[0])),
             "connect to localhost hostname must return {{ok, Socket}}, got {result:?}"
         );
 
@@ -3743,9 +3738,9 @@ mod tests {
         // by RFC 6761 to never resolve.
         let result = t_connect_3(binary(b"no-such-host.invalid"), int(80), nil())
             .expect("connect must not raise");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
-                Repr::Atom(a) => assert_eq!(
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+                ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "nxdomain",
                     "unresolvable hostname must return {{error, nxdomain}}"
@@ -3809,7 +3804,7 @@ mod tests {
         let deliveries: Vec<_> = socket_delivery::drain()
             .into_iter()
             .filter(|d| {
-                let Repr::Pid(w) = &worker.0 else {
+                let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
                 d.owner.inner() == w.inner()
@@ -3829,12 +3824,12 @@ mod tests {
         let active_now =
             bif_getopts_2_inner(server.clone(), list(vec![atom_term("active")])).expect("getopts");
         // {ok, [{active, false}]}
-        if let Repr::Tuple(t) = &active_now.0
-            && let Repr::Cons(cell) = &t[1].0
-            && let Repr::Tuple(pair) = &cell.0.0
+        if let ReprView::Tuple(t) = active_now.view()
+            && let ReprView::Cons(cell_h, _cell_t) = t[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
         {
             assert!(
-                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                 "after active:once delivery, getopts active must be false: {active_now:?}"
             );
         }
@@ -3870,7 +3865,7 @@ mod tests {
         let deliveries: Vec<_> = socket_delivery::drain()
             .into_iter()
             .filter(|d| {
-                let Repr::Pid(w) = &worker.0 else {
+                let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
                 d.owner.inner() == w.inner()
@@ -3894,8 +3889,8 @@ mod tests {
 
     /// Extract the inner `dreamvm_term::Pid` from a `Repr::Pid` term.
     fn pid_of(pid_t: &Term) -> dreamvm_term::Pid {
-        match &pid_t.0 {
-            Repr::Pid(p) => (**p).clone(),
+        match pid_t.view() {
+            ReprView::Pid(p) => (*p).clone(),
             _ => panic!("expected a pid term"),
         }
     }
@@ -3918,7 +3913,7 @@ mod tests {
 
     /// Is the listener handle still present in `LISTENER_TABLE`?
     fn listener_in_table(listener_term: &Term) -> bool {
-        let Repr::Resource(rref) = &listener_term.0 else {
+        let ReprView::Resource(rref) = listener_term.view() else {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
@@ -3930,7 +3925,7 @@ mod tests {
 
     /// Is the socket handle still present in `SOCKET_TABLE`?
     fn socket_in_table(socket_term: &Term) -> bool {
-        let Repr::Resource(rref) = &socket_term.0 else {
+        let ReprView::Resource(rref) = socket_term.view() else {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
@@ -4219,8 +4214,8 @@ mod tests {
 
     /// Extract the atom name from an atom `Term`.
     fn error_reason_of(t: Term) -> String {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str().to_string(),
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
             _ => panic!("io_error_term must return an atom, got {t:?}"),
         }
     }
@@ -4321,16 +4316,16 @@ mod tests {
         let names = list(vec![atom_term("send_timeout")]);
         let got = bif_getopts_2_inner(client.clone(), names).expect("getopts");
         // {ok, [{send_timeout, 1}]}
-        if let Repr::Tuple(outer) = &got.0
-            && let Repr::Cons(cell) = &outer[1].0
-            && let Repr::Tuple(pair) = &cell.0.0
+        if let ReprView::Tuple(outer) = got.view()
+            && let ReprView::Cons(cell_h, _cell_t) = outer[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
         {
             assert!(
-                matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "send_timeout"),
+                matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "send_timeout"),
                 "getopts must return send_timeout key, got {got:?}"
             );
             assert!(
-                matches!(&pair[1].0, Repr::Int(n) if *n == 1),
+                matches!(pair[1].view(), ReprView::Int(n) if n == 1),
                 "getopts must return the stored send_timeout value 1, got {got:?}"
             );
         } else {
@@ -4379,12 +4374,12 @@ mod tests {
         // getopts must reflect the reduced count.
         let names = list(vec![atom_term("active")]);
         let got = bif_getopts_2_inner(server.clone(), names).expect("getopts");
-        if let Repr::Tuple(outer) = &got.0
-            && let Repr::Cons(cell) = &outer[1].0
-            && let Repr::Tuple(pair) = &cell.0.0
+        if let ReprView::Tuple(outer) = got.view()
+            && let ReprView::Cons(cell_h, _cell_t) = outer[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
         {
             assert!(
-                matches!(&pair[1].0, Repr::Int(n) if *n == 3),
+                matches!(pair[1].view(), ReprView::Int(n) if n == 3),
                 "after {{active, -2}} on N=5, active must be 3, got {got:?}"
             );
         } else {
@@ -4423,12 +4418,12 @@ mod tests {
         // getopts must report active:false.
         let names = list(vec![atom_term("active")]);
         let got = bif_getopts_2_inner(server.clone(), names).expect("getopts");
-        if let Repr::Tuple(outer) = &got.0
-            && let Repr::Cons(cell) = &outer[1].0
-            && let Repr::Tuple(pair) = &cell.0.0
+        if let ReprView::Tuple(outer) = got.view()
+            && let ReprView::Cons(cell_h, _cell_t) = outer[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
         {
             assert!(
-                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                 "after large negative delta, active must be false, got {got:?}"
             );
         } else {
@@ -4470,12 +4465,12 @@ mod tests {
         // Still passive.
         let names = list(vec![atom_term("active")]);
         let got = bif_getopts_2_inner(server.clone(), names).expect("getopts");
-        if let Repr::Tuple(outer) = &got.0
-            && let Repr::Cons(cell) = &outer[1].0
-            && let Repr::Tuple(pair) = &cell.0.0
+        if let ReprView::Tuple(outer) = got.view()
+            && let ReprView::Cons(cell_h, _cell_t) = outer[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
         {
             assert!(
-                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                 "socket must stay passive after negative delta on passive, got {got:?}"
             );
         }
@@ -4526,16 +4521,16 @@ mod tests {
         // Call async_accept with infinity timeout -- must return {ok, Integer}.
         let result = bif_prim_inet_async_accept_2_inner(lrref.clone(), atom_term("infinity"))
             .expect("async_accept with valid listener must not raise");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "async_accept must return {{ok, Integer}}, got {result:?}"
                 );
                 // OTP contract: the ref is a plain integer (u16 counter), not an
                 // Erlang reference.
                 assert!(
-                    matches!(&elems[1].0, Repr::Int(_)),
+                    matches!(elems[1].view(), ReprView::Int(_)),
                     "second element must be an integer (u16 counter), not a Ref -- \
                      OTP prim_inet:async_accept/2 returns {{ok, u16()}}, got {result:?}"
                 );
@@ -4579,10 +4574,10 @@ mod tests {
         let r2 = bif_prim_inet_async_accept_2_inner(lrref.clone(), int(5000))
             .expect("second async_accept must succeed");
 
-        let ref1 = match &r1.0 {
-            Repr::Tuple(e) => {
+        let ref1 = match r1.view() {
+            ReprView::Tuple(e) => {
                 assert!(
-                    matches!(&e[1].0, Repr::Int(_)),
+                    matches!(e[1].view(), ReprView::Int(_)),
                     "first async_accept ref must be an integer, got {:?}",
                     e[1]
                 );
@@ -4590,10 +4585,10 @@ mod tests {
             }
             _ => panic!("expected tuple"),
         };
-        let ref2 = match &r2.0 {
-            Repr::Tuple(e) => {
+        let ref2 = match r2.view() {
+            ReprView::Tuple(e) => {
                 assert!(
-                    matches!(&e[1].0, Repr::Int(_)),
+                    matches!(e[1].view(), ReprView::Int(_)),
                     "second async_accept ref must be an integer, got {:?}",
                     e[1]
                 );
@@ -4629,8 +4624,8 @@ mod tests {
         let result = bif_prim_inet_async_accept_2_inner(lrref.clone(), int(0))
             .expect("async_accept timeout=0 must not raise");
         // Verify synchronous {ok, Ref} shape.
-        let expected_ref = match &result.0 {
-            Repr::Tuple(e) => e[1].clone(),
+        let expected_ref = match result.view() {
+            ReprView::Tuple(e) => e[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
         };
 
@@ -4652,8 +4647,8 @@ mod tests {
                 // Only completions for `expected_ref` matter.
                 // Off-slot: caller_pid=None, so nothing should be pushed for us.
                 // (Other tests may have left completions if they ran concurrently.)
-                match &c.msg.0 {
-                    Repr::Tuple(elems) if elems.len() == 4 => {
+                match c.msg.view() {
+                    ReprView::Tuple(elems) if elems.len() == 4 => {
                         // {inet_async, L, Ref, _}: check the ref matches.
                         elems[2] != expected_ref
                     }
@@ -4702,8 +4697,8 @@ mod tests {
             .expect("async_accept must succeed");
         async_bif::clear_current_pid();
 
-        let expected_ref = match &result.0 {
-            Repr::Tuple(e) => e[1].clone(),
+        let expected_ref = match result.view() {
+            ReprView::Tuple(e) => e[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
         };
 
@@ -4721,7 +4716,7 @@ mod tests {
             let batch = dreamvm_resources::inet_async_inbox::drain();
             for c in batch {
                 // Other completions (from parallel tests) are dropped; only ours matters.
-                if let Repr::Tuple(elems) = &c.msg.0
+                if let ReprView::Tuple(elems) = c.msg.view()
                     && elems.len() == 4
                     && elems[2] == expected_ref
                 {
@@ -4746,32 +4741,32 @@ mod tests {
         );
 
         // The message shape: {inet_async, ListenSocket, Ref, {ok, Socket}}.
-        if let Repr::Tuple(elems) = &comp.msg.0 {
+        if let ReprView::Tuple(elems) = comp.msg.view() {
             assert_eq!(elems.len(), 4, "message must be 4-tuple");
             // elems[0] = inet_async atom
             assert!(
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "inet_async"),
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "inet_async"),
                 "first element must be inet_async atom, got {:?}",
                 elems[0]
             );
             // elems[1] = ListenSocket (resource)
             assert!(
-                matches!(&elems[1].0, Repr::Resource(_)),
+                matches!(elems[1].view(), ReprView::Resource(_)),
                 "second element must be the listen socket resource, got {:?}",
                 elems[1]
             );
             // elems[2] = the Ref we received
             assert_eq!(elems[2], expected_ref, "third element must be our Ref");
             // elems[3] = {ok, AcceptedSocket}
-            if let Repr::Tuple(res_elems) = &elems[3].0 {
+            if let ReprView::Tuple(res_elems) = elems[3].view() {
                 assert_eq!(res_elems.len(), 2, "{{ok, Socket}} must be 2-tuple");
                 assert!(
-                    matches!(&res_elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(res_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "result must be {{ok, Socket}}, got {:?}",
                     elems[3]
                 );
                 assert!(
-                    matches!(&res_elems[1].0, Repr::Resource(_)),
+                    matches!(res_elems[1].view(), ReprView::Resource(_)),
                     "accepted socket must be a resource, got {:?}",
                     res_elems[1]
                 );
@@ -4812,20 +4807,20 @@ mod tests {
             bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
                 .expect("getopts must not raise");
         // {ok, [{exit_on_close, true}]}
-        if let Repr::Tuple(outer) = &result.0 {
+        if let ReprView::Tuple(outer) = result.view() {
             assert!(
                 is_ok_atom(&outer[0]),
                 "getopts must return ok tuple, got {result:?}"
             );
-            if let Repr::Cons(cell) = &outer[1].0 {
-                if let Repr::Tuple(pair) = &cell.0.0 {
+            if let ReprView::Cons(cell_h, _cell_t) = outer[1].view() {
+                if let ReprView::Tuple(pair) = cell_h.view() {
                     assert_eq!(pair.len(), 2);
                     assert!(
-                        matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "exit_on_close"),
+                        matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "exit_on_close"),
                         "key must be exit_on_close"
                     );
                     assert!(
-                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "true"),
+                        matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
                         "default exit_on_close must be true, got {:?}",
                         pair[1]
                     );
@@ -4870,11 +4865,11 @@ mod tests {
         let getopts_result =
             bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
                 .expect("getopts must not raise");
-        if let Repr::Tuple(outer) = &getopts_result.0 {
-            if let Repr::Cons(cell) = &outer[1].0 {
-                if let Repr::Tuple(pair) = &cell.0.0 {
+        if let ReprView::Tuple(outer) = getopts_result.view() {
+            if let ReprView::Cons(cell_h, _cell_t) = outer[1].view() {
+                if let ReprView::Tuple(pair) = cell_h.view() {
                     assert!(
-                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                        matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                         "exit_on_close must be false after setopts, got {:?}",
                         pair[1]
                     );
@@ -4950,14 +4945,14 @@ mod tests {
 
         // Recv again: the client shut down its write side, so we see EOF -> {error, closed}.
         let eof_result = t_recv_2(server_rref.clone(), int(1)).expect("recv EOF must not raise");
-        match &eof_result.0 {
-            Repr::Tuple(e) if e.len() == 2 => {
+        match eof_result.view() {
+            ReprView::Tuple(e) if e.len() == 2 => {
                 assert!(
-                    matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "EOF must be {{error, _}}, got {eof_result:?}"
                 );
                 assert!(
-                    matches!(&e[1].0, Repr::Atom(a) if a.atom().as_str() == "closed"),
+                    matches!(e[1].view(), ReprView::Atom(a) if a.atom().as_str() == "closed"),
                     "EOF reason must be closed, got {eof_result:?}"
                 );
             }
@@ -5021,11 +5016,11 @@ mod tests {
         let getopts_result =
             bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
                 .expect("getopts must not raise");
-        if let Repr::Tuple(outer) = &getopts_result.0 {
-            if let Repr::Cons(cell) = &outer[1].0 {
-                if let Repr::Tuple(pair) = &cell.0.0 {
+        if let ReprView::Tuple(outer) = getopts_result.view() {
+            if let ReprView::Cons(cell_h, _cell_t) = outer[1].view() {
+                if let ReprView::Tuple(pair) = cell_h.view() {
                     assert!(
-                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "true"),
+                        matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
                         "default exit_on_close must be true, got {:?}",
                         pair[1]
                     );
@@ -5042,14 +5037,14 @@ mod tests {
         // Recv on a socket where the peer's write side is closed -> {error, closed}.
         let _client_stream = rx.recv().expect("client stream");
         let eof_result = t_recv_2(server_rref.clone(), int(1)).expect("recv must not raise");
-        match &eof_result.0 {
-            Repr::Tuple(e) if e.len() == 2 => {
+        match eof_result.view() {
+            ReprView::Tuple(e) if e.len() == 2 => {
                 assert!(
-                    matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
                     "EOF must be {{error, _}}"
                 );
                 assert!(
-                    matches!(&e[1].0, Repr::Atom(a) if a.atom().as_str() == "closed"),
+                    matches!(e[1].view(), ReprView::Atom(a) if a.atom().as_str() == "closed"),
                     "EOF reason must be closed"
                 );
             }
@@ -5196,19 +5191,19 @@ mod tests {
 
         // Verify the term shape: {ok, {{A, B, C, D}, Port}}.
         let peername = bif_peername_1_inner(server_rref.clone()).expect("peername must not raise");
-        match &peername.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
+        match peername.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
                 assert!(
-                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "peername outer tag must be ok"
                 );
-                match &outer[1].0 {
-                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
-                        match &addr_port[0].0 {
-                            Repr::Tuple(ip) if ip.len() == 4 => {
+                match outer[1].view() {
+                    ReprView::Tuple(addr_port) if addr_port.len() == 2 => {
+                        match addr_port[0].view() {
+                            ReprView::Tuple(ip) if ip.len() == 4 => {
                                 for octet in ip.iter() {
                                     assert!(
-                                        matches!(octet.0, Repr::Int(_)),
+                                        matches!(octet.view(), ReprView::Int(_)),
                                         "each IPv4 octet must be an int"
                                     );
                                 }
@@ -5216,7 +5211,7 @@ mod tests {
                             other => panic!("expected 4-tuple IPv4 addr, got {other:?}"),
                         }
                         assert!(
-                            matches!(addr_port[1].0, Repr::Int(p) if p > 0),
+                            matches!(addr_port[1].view(), ReprView::Int(p) if p > 0),
                             "peer port must be a positive int"
                         );
                     }
@@ -5264,18 +5259,18 @@ mod tests {
                 .expect("getopts must not raise");
 
         // Unwrap {ok, [{active, false}]}.
-        match &getopts_result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
-                assert!(matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"));
-                match &outer[1].0 {
-                    Repr::Cons(cell) => match &cell.0.0 {
-                        Repr::Tuple(pair) if pair.len() == 2 => {
+        match getopts_result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert!(matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
+                match outer[1].view() {
+                    ReprView::Cons(cell_h, _cell_t) => match cell_h.view() {
+                        ReprView::Tuple(pair) if pair.len() == 2 => {
                             assert!(
-                                matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "active"),
+                                matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "active"),
                                 "key must be active"
                             );
                             assert!(
-                                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                                matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                                 "value must be false, got {:?}",
                                 pair[1]
                             );
@@ -5296,10 +5291,10 @@ mod tests {
     /// Helper used by inet:close UDP test -- checks term is either the `ok`
     /// atom or a `{ok, _}` tuple (gen_udp:open returns `{ok, Socket}`).
     fn is_ok_atom_or_ok_tuple(t: &Term) -> bool {
-        match &t.0 {
-            Repr::Atom(a) => a.atom().as_str() == "ok",
-            Repr::Tuple(elems) if !elems.is_empty() => {
-                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
+        match t.view() {
+            ReprView::Atom(a) => a.atom().as_str() == "ok",
+            ReprView::Tuple(elems) if !elems.is_empty() => {
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
             }
             _ => false,
         }
@@ -5333,14 +5328,14 @@ mod tests {
         let _g = rt.enter();
 
         let result = bif_listen_2_inner(int(0), nil()).expect("listen/2 must succeed");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "gen_tcp:listen/2 must return {{ok, _}}, first elem not ok: {result:?}"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Resource(_)),
+                    matches!(elems[1].view(), ReprView::Resource(_)),
                     "gen_tcp:listen/2 must return {{ok, Resource}}, second elem wrong: {result:?}"
                 );
             }
@@ -5362,7 +5357,7 @@ mod tests {
 
         let result = bif_close_1_inner(lrref).expect("close/1 must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "gen_tcp:close/1 must return the bare atom ok (not a tuple), got {result:?}"
         );
     }
@@ -5388,7 +5383,7 @@ mod tests {
         let result =
             t_send_2(client_rref.clone(), binary(b"hello")).expect("send/2 must not raise");
         assert!(
-            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "gen_tcp:send/2 must return the bare atom ok (not a tuple), got {result:?}"
         );
 
@@ -5420,14 +5415,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         let result = t_recv_2(server_rref.clone(), int(0)).expect("recv/2 must not raise");
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "gen_tcp:recv/2 must return {{ok, _}}, first elem not ok: {result:?}"
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Binary(_)),
+                    matches!(elems[1].view(), ReprView::Binary(_)),
                     "gen_tcp:recv/2 must return {{ok, Binary}}, second elem not binary: {result:?}"
                 );
             }
@@ -5462,23 +5457,23 @@ mod tests {
             bif_peername_1_inner(server_rref.clone()).expect("inet:peername/1 must not raise");
 
         // Assert: {ok, {AddrTuple, Port}}
-        match &result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
                 assert!(
-                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "inet:peername/1 must return {{ok, _}}: {result:?}"
                 );
-                match &outer[1].0 {
-                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
+                match outer[1].view() {
+                    ReprView::Tuple(addr_port) if addr_port.len() == 2 => {
                         // First element: 4-tuple IPv4 address {A, B, C, D}.
                         assert!(
-                            matches!(&addr_port[0].0, Repr::Tuple(ip) if ip.len() == 4),
+                            matches!(addr_port[0].view(), ReprView::Tuple(ip) if ip.len() == 4),
                             "inet:peername/1 addr must be a 4-tuple IPv4, got {:?}",
                             addr_port[0]
                         );
                         // Second element: integer port.
                         assert!(
-                            matches!(&addr_port[1].0, Repr::Int(_)),
+                            matches!(addr_port[1].view(), ReprView::Int(_)),
                             "inet:peername/1 port must be an integer, got {:?}",
                             addr_port[1]
                         );
@@ -5514,21 +5509,21 @@ mod tests {
             .expect("inet:sockname/1 on listener must not raise");
 
         // Assert: {ok, {AddrTuple, Port}}
-        match &result.0 {
-            Repr::Tuple(outer) if outer.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
                 assert!(
-                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "inet:sockname/1 must return {{ok, _}}: {result:?}"
                 );
-                match &outer[1].0 {
-                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
+                match outer[1].view() {
+                    ReprView::Tuple(addr_port) if addr_port.len() == 2 => {
                         assert!(
-                            matches!(&addr_port[0].0, Repr::Tuple(ip) if ip.len() == 4),
+                            matches!(addr_port[0].view(), ReprView::Tuple(ip) if ip.len() == 4),
                             "inet:sockname/1 addr must be a 4-tuple IPv4, got {:?}",
                             addr_port[0]
                         );
                         assert!(
-                            matches!(&addr_port[1].0, Repr::Int(_)),
+                            matches!(addr_port[1].view(), ReprView::Int(_)),
                             "inet:sockname/1 port must be an integer, got {:?}",
                             addr_port[1]
                         );
@@ -5576,22 +5571,22 @@ mod tests {
         let result = bif_prim_inet_async_accept_2_inner(lrref.clone(), int(60_000))
             .expect("prim_inet:async_accept/2 must not raise with a valid listener");
 
-        match &result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
+        match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
                 assert!(
-                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                     "prim_inet:async_accept/2 must return {{ok, _}}: {result:?}"
                 );
                 // CRITICAL: second element must be Int, never Ref.
                 assert!(
-                    matches!(&elems[1].0, Repr::Int(_)),
+                    matches!(elems[1].view(), ReprView::Int(_)),
                     "prim_inet:async_accept/2 must return {{ok, Integer}} (u16 counter); \
                      got a non-integer -- OTP contract violation: {result:?}"
                 );
                 // The integer must fit in u16 (OTP wire protocol uses 2-byte encoding).
-                if let Repr::Int(n) = &elems[1].0 {
+                if let ReprView::Int(n) = elems[1].view() {
                     assert!(
-                        *n >= 0 && *n <= u16::MAX as i64,
+                        n >= 0 && n <= u16::MAX as i64,
                         "async_accept ref must be a u16 (0..=65535), got {n}"
                     );
                 }
