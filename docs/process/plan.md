@@ -61,17 +61,20 @@ Wave 1 INTEGRATED (preflight green): timer cross-node refs,
 fired-monitor fix (boot clean of the DOWN report), init:stop
 halt-drain (`q().` prints `ok` + prompt, OTP-identical).
 
-Wave 2 INTEGRATED so far (gate-green per pick; preflight pending at
-wave close): ETS match-spec `is_record/3` guard (+ the empirical
-finding that is_record/2 does NOT exist in guard_tab), shell-mode
-banner hygiene (boot is OTP-shaped to the byte),
+Wave 2 INTEGRATED (preflight green): ETS match-spec `is_record/3`
+guard (+ the finding that is_record/2 does NOT exist in guard_tab),
+shell-mode banner hygiene (boot OTP-shaped to the byte),
 `system_info(version)` -> emulated ERTS version ("Eshell V17.0.1"),
 the default-tracing-filter fix (bare "notice" used to drop ALL
 events), dispatch-trace process-BIF + send streams (469 + 74 events
-where boot showed zero).
+where boot showed zero), and the DBIF_ALL body-position lift for
+match-spec guard BIFs.
 
-Still in flight (1 of 2 slots): slot-4 match-spec body-position
-guard BIFs (DBIF_ALL set).
+Wave 3 IN FLIGHT (2 of 2 under the cap):
+- slot-1: match-spec truth semantics (Guard::Truthy must require
+  exactly `true`; and/or evaluate-all + eval-time boolean check;
+  keep andalso/orelse short-circuit) -- all probed divergences
+- slot-2: pdict BIF inventory warnings triage + fix
 
 DoD per wave: every slot branch reviewed, integrated
 ff-only/cherry-pick, `just preflight` green on main, slots reset,
