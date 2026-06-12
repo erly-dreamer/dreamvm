@@ -24,6 +24,21 @@ Division of labour:
 the git log is the canonical history), reclassify stale, promote
 ripe. This doc is forward-looking; tombstones belong in git.
 
+> **CONFIRMED-RESOLVED (2026-06-12 stale audit) -- treat as struck, do
+> NOT re-dispatch.** A backlog audit
+> (`docs/process/backlog-stale-audit-2026-06-12.md`) found these entries
+> below are already DONE (each cited to a commit + code location);
+> physically delete on the next grooming pass:
+> (1) `erlang:get/1`+`put/2` BifFn dispatch safety (typed pdict_misroute);
+> (2) `system_flag/2` `schedulers_online`; (3) `erlang:raise/2` deletion;
+> (4) `NifStartBifIntercept` Trap-return fix; (5) `prim_tty:isatty/1`
+> real check (`std::io::IsTerminal`); (6) `string:list_to_float/1`;
+> (7) OTP 27+ native coverage BIF stubs; (8) `fullsweep_after` ->
+> `ProcessHeap::set_max_minor_gcs` wire. PARTIAL (keep, reframe): zlib
+> `deflateParams/3` (BIF exists; only mid-stream-continuity remains);
+> `ets:tab2file/2`+`file2tab/1` (implemented; OTP `disk_log`-format
+> divergence, not absence).
+
 ## Classification
 
 Per `docs/stewardship/scope-and-completeness.md`:
