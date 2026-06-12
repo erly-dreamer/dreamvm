@@ -163,11 +163,24 @@ pub struct Environment {
     // -----------------------------------------------------------------------
     // Mutable VM-wide state
     // -----------------------------------------------------------------------
-    /// Per-VM ETS registry (A5 fix-pass).
+    /// Per-VM ETS registry (A5 fix-pass; Chunk 3 of sched-decomposition).
     ///
-    /// Owns all live ETS tables for this scheduler's VM. Each process slot's
-    /// `ProcessBifCtx` receives a `&mut EtsRegistry` borrow.
-    pub ets_registry: EtsRegistry,
+    /// Owns all live ETS tables for this scheduler's VM.  The directory
+    /// (table map, name map, next-id counter) is behind an `RwLock`:
+    ///
+    /// - Directory-mutating ops (`new_table`, `delete_table`, `rename`,
+    ///   `handle_owner_exit`) acquire a write lock.
+    /// - Data ops and directory-read ops (`insert`, `lookup`, `select`, …,
+    ///   `first`, `next`) acquire a read lock; per-table data is protected
+    ///   by the per-`Table` `Arc<RwLock<Table>>` layer inside `EtsRegistry`.
+    ///
+    /// Lock ordering (per `docs/design/scheduler-environment-decomposition.md`):
+    ///   controllers → **ets_registry** → code_server → code_path → modules
+    ///
+    /// No lock is held across an ETS BIF dispatch call or across a fold
+    /// snapshot; the read guard is dropped before re-entering the interpreter
+    /// to eliminate any risk of re-entrant acquisition.
+    pub ets_registry: RwLock<EtsRegistry>,
 
     /// Per-Scheduler module + export view (Phase 1 of the dreamvm-sched
     /// god-object decomposition; see `docs/design/sched-decomposition.md`).
@@ -292,7 +305,7 @@ impl Environment {
         Self {
             atom_table,
             bifs,
-            ets_registry,
+            ets_registry: RwLock::new(ets_registry),
             modules: ModuleRegistry::new(dispatch_table, export_registry),
             code_server: CodeServer::new(),
             code_path: CodePath::new(),

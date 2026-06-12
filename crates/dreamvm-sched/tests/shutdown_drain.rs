@@ -350,8 +350,15 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
         let mod_atom = Term(Repr::Atom(mod_idx));
         let fun_atom = Term(Repr::Atom(atoms.intern("run").expect("intern")));
         let val = Term(Repr::Tuple(vec![mod_atom, fun_atom]));
-        let (ctrl, ets) = sched.application_env_mut();
-        ctrl.set_env("kernel", key, val, false, ets, &atoms);
+        let (ctrl, ets_lock) = sched.application_env_mut();
+        ctrl.set_env(
+            "kernel",
+            key,
+            val,
+            false,
+            &mut ets_lock.write().expect("ets registry lock poisoned"),
+            &atoms,
+        );
     }
 
     // No runnable processes before the hooks call.
@@ -403,8 +410,15 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
             atoms.intern("shutdown_timeout").expect("intern"),
         ));
         let val = Term::from(50i64);
-        let (ctrl, ets) = sched.application_env_mut();
-        ctrl.set_env("kernel", key, val, false, ets, &atoms);
+        let (ctrl, ets_lock) = sched.application_env_mut();
+        ctrl.set_env(
+            "kernel",
+            key,
+            val,
+            false,
+            &mut ets_lock.write().expect("ets registry lock poisoned"),
+            &atoms,
+        );
     }
 
     // Case A: no CLI value -- env value must be used.

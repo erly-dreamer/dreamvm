@@ -169,8 +169,11 @@ pub(crate) fn dispatch_erts_internal_bif(
         //   `erts_internal_ets_raw_first_1`;
         //   `erts/preloaded/src/erts_internal.erl:934` (NIF stub spec).
         ("ets_raw_first", 1) => {
-            let ets = ctx.ets_registry.as_mut()?;
-            let result = ets
+            // first is &self (per-table lock only): read lock.
+            let ets_lock = ctx.ets_registry.as_ref()?;
+            let result = ets_lock
+                .read()
+                .expect("ets registry lock poisoned")
                 .first(&args[0], caller_pid)
                 .map_err(|e| e.into_exception());
             Some(result)
@@ -185,8 +188,11 @@ pub(crate) fn dispatch_erts_internal_bif(
         //   `erts_internal_ets_raw_next_2`;
         //   `erts/preloaded/src/erts_internal.erl:940` (NIF stub spec).
         ("ets_raw_next", 2) => {
-            let ets = ctx.ets_registry.as_mut()?;
-            let result = ets
+            // next is &self (per-table lock only): read lock.
+            let ets_lock = ctx.ets_registry.as_ref()?;
+            let result = ets_lock
+                .read()
+                .expect("ets registry lock poisoned")
                 .next(&args[0], caller_pid, args[1].clone())
                 .map_err(|e| e.into_exception());
             Some(result)

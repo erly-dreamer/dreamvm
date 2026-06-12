@@ -80,7 +80,7 @@ pub(crate) fn memory_bytes(category: &str, ctx: &ProcessBifCtx<'_>) -> u64 {
     let ets_bytes = || -> u64 {
         ctx.ets_registry
             .as_ref()
-            .map(|r| (r.table_count() as u64) * 4096)
+            .map(|r| (r.read().expect("ets registry lock poisoned").table_count() as u64) * 4096)
             .unwrap_or(0)
     };
 

@@ -188,27 +188,32 @@ fn phase3_otp_ac_kernelprocess_boot() {
         Term(Repr::Atom(atoms.intern("logger_level").expect("atom"))),
     ]));
     let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom")));
-    let (_ctrl, ets) = sched.application_env_mut();
-    // Assertion 2: ac_tab is the real OTP-created public named ETS table.
-    // OTP creates it via `ets:new(ac_tab, [set, public, named_table,
-    // {read_concurrency,true}])` (application_controller.erl:544).
-    assert!(
-        ets.get_by_name("ac_tab").is_some(),
-        "ac_tab must exist (real OTP `ets:new` in application_controller:init/2)"
-    );
-    // Assertion 4: kernel env is queryable through the real path.
-    // After items 1-5 land, env lookup goes through real ETS lookup_element
-    // per `application_controller.erl:355`:
-    //   ets:lookup_element(ac_tab, {env, kernel, Key}, 2, NotFound)
-    // The probe checks `logger_level` (one of kernel's standard env keys),
-    // tolerating either the .app default or any sys.config override; the
-    // assertion is that the lookup *succeeds*, not the specific value.
-    let result = ets.lookup(&tab, &ac_pid, env_key);
-    assert!(
-        result.is_ok(),
-        "ac_tab lookup of {{env, kernel, logger_level}} must succeed once AC \
-         is running with its kernel descriptor loaded"
-    );
+    // Assertions 2 + 4: scoped so the mutable borrow from application_env_mut
+    // is released before the immutable process_table() calls below.
+    {
+        let (_ctrl, ets_lock) = sched.application_env_mut();
+        let ets = ets_lock.read().expect("ets registry lock poisoned");
+        // Assertion 2: ac_tab is the real OTP-created public named ETS table.
+        // OTP creates it via `ets:new(ac_tab, [set, public, named_table,
+        // {read_concurrency,true}])` (application_controller.erl:544).
+        assert!(
+            ets.get_by_name("ac_tab").is_some(),
+            "ac_tab must exist (real OTP `ets:new` in application_controller:init/2)"
+        );
+        // Assertion 4: kernel env is queryable through the real path.
+        // After items 1-5 land, env lookup goes through real ETS lookup_element
+        // per `application_controller.erl:355`:
+        //   ets:lookup_element(ac_tab, {env, kernel, Key}, 2, NotFound)
+        // The probe checks `logger_level` (one of kernel's standard env keys),
+        // tolerating either the .app default or any sys.config override; the
+        // assertion is that the lookup *succeeds*, not the specific value.
+        let result = ets.lookup(&tab, &ac_pid, env_key);
+        assert!(
+            result.is_ok(),
+            "ac_tab lookup of {{env, kernel, logger_level}} must succeed once AC \
+             is running with its kernel descriptor loaded"
+        );
+    }
 
     // Assertion 5: `file_server_2` is registered.
     // `application:ensure_all_started(kernel)` starts kernel_sup which starts

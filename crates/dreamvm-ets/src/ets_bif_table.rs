@@ -43,6 +43,7 @@
 //! `dreamvm-interp` (layer 7) via the same-layer DAG rule (ADR 0001).
 
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -97,11 +98,25 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
 
 /// Function pointer type for ETS BIFs.
 ///
-/// Carries the calling process's `ErlPid`, the argument slice, and a mutable
-/// reference to the VM's `EtsRegistry`. The registry is the single per-VM
-/// table-of-tables; BIF bodies call methods on it.
+/// Carries the calling process's `ErlPid`, the argument slice, and a
+/// reference to the `RwLock`-wrapped VM `EtsRegistry`.
+///
+/// Each BIF acquires the appropriate lock internally:
+/// - Data BIFs (insert, lookup, delete_key, select, …) — `ets.read()`; the
+///   per-table `Arc<RwLock<Table>>` provides the per-object lock. The
+///   registry read lock is held only for the directory lookup, then dropped
+///   before the per-table lock is acquired (as the `EtsRegistry` docs
+///   require).
+/// - Directory-mutating BIFs (new/2, delete/1, rename/2) — `ets.write()`;
+///   these modify `tables`, `named`, or `next_id` and need exclusive access
+///   to the directory.
+///
+/// This is the Chunk 3 lock discipline from
+/// `docs/design/scheduler-environment-decomposition.md`: registry data ops
+/// are already `&self`; only the directory needs a lock, and it is held
+/// per-operation, not per-slot.
 pub type EtsBifFn =
-    fn(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception>;
+    fn(caller: &ErlPid, args: &[Term], ets: &RwLock<EtsRegistry>) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // EtsBifEntry
@@ -125,11 +140,18 @@ pub struct EtsBifEntry {
 // Shim functions
 // ---------------------------------------------------------------------------
 
-fn shim_new_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_new_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let opts = parse_table_options(&args[1]).map_err(|e| e.into_exception())?;
     let named = opts.named_table;
+    // new_table mutates the directory (tables, named, next_id): write lock.
     let id = ets
+        .write()
+        .expect("ets registry lock poisoned")
         .new_table(args[0].clone(), opts, caller.clone())
         .map_err(|e| e.into_exception())?;
     // OTP `ets:new/2` (`erl_db.c::ets_new_2`): with the `named_table`
@@ -145,7 +167,11 @@ fn shim_new_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<T
     }
 }
 
-fn shim_insert_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_insert_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     // Extract key from the tuple being inserted for the trace (first element of the tuple).
     let key_for_trace: Term = match &args[1].0 {
@@ -153,7 +179,10 @@ fn shim_insert_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
         _ => args[1].clone(),
     };
     trace_ets_pg("insert", &args[0], &key_for_trace, None);
-    ets.insert(&args[0], caller, args[1].clone())
+    // insert is &self (per-table lock only): read lock.
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .insert(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())?;
     Ok(atom_term("true"))
 }
@@ -161,18 +190,27 @@ fn shim_insert_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
 fn shim_insert_new_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let inserted = ets
+        .read()
+        .expect("ets registry lock poisoned")
         .insert_new(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())?;
     Ok(atom_term(if inserted { "true" } else { "false" }))
 }
 
-fn shim_all_0(_caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_all_0(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 0);
-    let tids = ets.all_table_terms();
+    let tids = ets
+        .read()
+        .expect("ets registry lock poisoned")
+        .all_table_terms();
     // Build a proper list from the Vec<Term>.
     let mut acc = Term(Repr::Nil);
     for t in tids.into_iter().rev() {
@@ -181,10 +219,16 @@ fn shim_all_0(_caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<
     Ok(acc)
 }
 
-fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_lookup_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     trace_ets_pg("lookup", &args[0], &args[1], None);
     let result = ets
+        .read()
+        .expect("ets registry lock poisoned")
         .lookup(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())?;
     // Log result summary: found vs not-found.
@@ -211,15 +255,23 @@ fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
     Ok(result)
 }
 
-fn shim_delete_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_delete_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.delete(&args[0], caller).map_err(|e| e.into_exception())
+    // delete (table-destroy) removes from directory: write lock.
+    ets.write()
+        .expect("ets registry lock poisoned")
+        .delete(&args[0], caller)
+        .map_err(|e| e.into_exception())
 }
 
 fn shim_whereis_1(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     // OTP `ets_whereis_1` (`erl_db.c::ets_whereis_1`): non-atom arg ->
@@ -229,7 +281,11 @@ fn shim_whereis_1(
         Repr::Atom(idx) => idx.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match ets.get_by_name(&name) {
+    match ets
+        .read()
+        .expect("ets registry lock poisoned")
+        .get_by_name(&name)
+    {
         Some(arc) => {
             let id = arc.read().expect("ets table lock poisoned").id;
             Ok(TableId(id).to_term())
@@ -238,123 +294,188 @@ fn shim_whereis_1(
     }
 }
 
-fn shim_delete_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_delete_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.delete_key(&args[0], caller, args[1].clone())
+    // delete_key removes objects within a table: &self (per-table lock only).
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .delete_key(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_delete_object_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.delete_object(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .delete_object(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
-fn shim_member_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_member_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.member(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .member(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_tab2list_1(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.tab2list(&args[0], caller)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .tab2list(&args[0], caller)
         .map_err(|e| e.into_exception())
 }
 
-fn shim_first_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_first_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.first(&args[0], caller).map_err(|e| e.into_exception())
-}
-
-fn shim_next_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    ets.next(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .first(&args[0], caller)
         .map_err(|e| e.into_exception())
 }
 
-fn shim_last_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    ets.last(&args[0], caller).map_err(|e| e.into_exception())
+fn shim_next_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .next(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())
 }
 
-fn shim_prev_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_last_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .last(&args[0], caller)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_prev_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.prev(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .prev(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_first_lookup_1(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.first_lookup(&args[0], caller)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .first_lookup(&args[0], caller)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_last_lookup_1(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.last_lookup(&args[0], caller)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .last_lookup(&args[0], caller)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_next_lookup_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.next_lookup(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .next_lookup(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_prev_lookup_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.prev_lookup(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .prev_lookup(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_delete_all_objects_1(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.delete_all_objects(&args[0], caller)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .delete_all_objects(&args[0], caller)
         .map_err(|e| e.into_exception())
 }
 
-fn shim_info_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_info_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     // OTP `erl_db.c::ets_info_1`: when the table does not exist, return the
     // atom `undefined` (not badarg). All other errors surface as badarg.
     // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
-    match ets.info_all(&args[0], caller) {
+    match ets
+        .read()
+        .expect("ets registry lock poisoned")
+        .info_all(&args[0], caller)
+    {
         Ok(v) => Ok(v),
         Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
         Err(e) => Err(e.into_exception()),
     }
 }
 
-fn shim_info_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_info_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let key_str = match &args[1].0 {
         Repr::Atom(idx) => idx.atom().as_str().to_string(),
@@ -365,168 +486,229 @@ fn shim_info_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<
     // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
     // Verified: `observer_cli_lib:render_menu/2` pattern-matches `undefined`
     // from `ets:info(schema, owner)` when mnesia is not running.
-    match ets.info_item(&args[0], caller, &key_str) {
+    match ets
+        .read()
+        .expect("ets registry lock poisoned")
+        .info_item(&args[0], caller, &key_str)
+    {
         Ok(v) => Ok(v),
         Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
         Err(e) => Err(e.into_exception()),
     }
 }
 
-fn shim_select_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_select_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.select(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
-fn shim_select_3(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_select_3(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let limit = match &args[2].0 {
         Repr::Int(n) => *n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.select3(&args[0], caller, &args[1], limit)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select3(&args[0], caller, &args[1], limit)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_1(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.select_continue(&args[0])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_continue(&args[0])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_reverse_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.select_reverse(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_reverse(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_reverse_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let limit = match &args[2].0 {
         Repr::Int(n) => *n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.select_reverse3(&args[0], caller, &args[1], limit)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_reverse3(&args[0], caller, &args[1], limit)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_reverse_1(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.select_reverse_continue(&args[0])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_reverse_continue(&args[0])
         .map_err(|e| e.into_exception())
 }
 
-fn shim_slot_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_slot_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.slot(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .slot(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_delete_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.select_delete(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_delete(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_match_delete_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.match_delete(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_delete(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_match_object_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.match_object(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_object(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
-fn shim_match_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_match_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.match_pattern(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_pattern(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
-fn shim_match_3(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_match_3(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let limit = match &args[2].0 {
         Repr::Int(n) => *n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.match3(&args[0], caller, &args[1], limit)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match3(&args[0], caller, &args[1], limit)
         .map_err(|e| e.into_exception())
 }
 
-fn shim_match_1(_caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_match_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.match_continue(&args[0]).map_err(|e| e.into_exception())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_continue(&args[0])
+        .map_err(|e| e.into_exception())
 }
 
 fn shim_match_object_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let limit = match &args[2].0 {
         Repr::Int(n) => *n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.match_object3(&args[0], caller, &args[1], limit)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_object3(&args[0], caller, &args[1], limit)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_match_object_1(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.match_object_continue(&args[0])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_object_continue(&args[0])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_replace_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.select_replace(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_replace(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_lookup_element_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let pos = match &args[2].0 {
@@ -535,6 +717,8 @@ fn shim_lookup_element_3(
     };
     trace_ets_pg("lookup_element", &args[0], &args[1], None);
     let result = ets
+        .read()
+        .expect("ets registry lock poisoned")
         .lookup_element(&args[0], caller, args[1].clone(), pos)
         .map_err(|e| e.into_exception());
     if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
@@ -572,7 +756,7 @@ fn shim_lookup_element_3(
 fn shim_lookup_element_default_4(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 4);
     let pos = match &args[2].0 {
@@ -581,6 +765,8 @@ fn shim_lookup_element_default_4(
     };
     trace_ets_pg("lookup_element_default", &args[0], &args[1], None);
     let result = ets
+        .read()
+        .expect("ets registry lock poisoned")
         .lookup_element_default(&args[0], caller, args[1].clone(), pos, args[3].clone())
         .map_err(|e| e.into_exception());
     if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
@@ -620,106 +806,139 @@ fn shim_lookup_element_default_4(
 fn shim_give_away_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     let new_owner = match &args[1].0 {
         Repr::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.give_away(&args[0], caller, new_owner, args[2].clone())
+    // give_away is &self (only mutates per-table owner field): read lock.
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .give_away(&args[0], caller, new_owner, args[2].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_update_element_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    ets.update_element(&args[0], caller, args[1].clone(), &args[2])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .update_element(&args[0], caller, args[1].clone(), &args[2])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_update_counter_3(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    ets.update_counter(&args[0], caller, args[1].clone(), &args[2], None)
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .update_counter(&args[0], caller, args[1].clone(), &args[2], None)
         .map_err(|e| e.into_exception())
 }
 
 fn shim_select_count_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.select_count(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .select_count(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
-fn shim_rename_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_rename_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.rename(&args[0], caller, args[1].clone())
+    // rename mutates the named directory index: write lock.
+    ets.write()
+        .expect("ets registry lock poisoned")
+        .rename(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
-fn shim_take_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+fn shim_take_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.take(&args[0], caller, args[1].clone())
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .take(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_safe_fixtable_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.safe_fixtable(&args[0], caller, &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .safe_fixtable(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_setopts_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.setopts(&args[0], caller, &args[1])
+    // setopts is &self (only mutates per-table fields): read lock.
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .setopts(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_match_spec_compile_1(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.match_spec_compile(&args[0])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_spec_compile(&args[0])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_match_spec_run_2(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.match_spec_run(&args[0], &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .match_spec_run(&args[0], &args[1])
         .map_err(|e| e.into_exception())
 }
 
 fn shim_repair_continuation_2(
     _caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.repair_continuation(&args[0], &args[1])
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .repair_continuation(&args[0], &args[1])
         .map_err(|e| e.into_exception())
 }
 
@@ -787,7 +1006,7 @@ fn flatten_charlist_or_binary(t: &Term) -> Option<String> {
 fn shim_tab2file_2(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
 
@@ -795,13 +1014,15 @@ fn shim_tab2file_2(
     let filename =
         flatten_charlist_or_binary(&args[1]).ok_or_else(Exception::badarg_no_interner)?;
 
-    // Get table info and objects.
-    let info_term = ets
+    // Get table info and objects. info_all and tab2list are &self: read lock.
+    let reg = ets.read().expect("ets registry lock poisoned");
+    let info_term = reg
         .info_all(&args[0], caller)
         .map_err(|e| e.into_exception())?;
-    let objects_term = ets
+    let objects_term = reg
         .tab2list(&args[0], caller)
         .map_err(|e| e.into_exception())?;
+    drop(reg);
 
     // Build {tab2file_v1, Info, Objects}
     let tag = atom_term("tab2file_v1");
@@ -851,7 +1072,7 @@ fn shim_tab2file_2(
 fn shim_file2tab_1(
     caller: &ErlPid,
     args: &[Term],
-    ets: &mut EtsRegistry,
+    ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
 
@@ -915,19 +1136,23 @@ fn shim_file2tab_1(
     // Create a new table with the restored options.
     use crate::registry::parse_table_options;
     let table_opts = parse_table_options(&opts_term).map_err(|e| e.into_exception())?;
+    // new_table mutates the directory: write lock, then release before inserts.
     let tid = ets
+        .write()
+        .expect("ets registry lock poisoned")
         .new_table(table_name.clone(), table_opts, caller.clone())
         .map_err(|e| e.into_exception())?;
     let tid_term = tid.to_term();
 
-    // Insert all objects.
+    // Insert all objects. insert is &self (per-table lock only): read lock.
+    let reg = ets.read().expect("ets registry lock poisoned");
     let mut cur = &objects_term;
     loop {
         match &cur.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (obj, tail) = cell.as_ref();
-                ets.insert(&tid_term, caller, obj.clone())
+                reg.insert(&tid_term, caller, obj.clone())
                     .map_err(|e| e.into_exception())?;
                 cur = tail;
             }
@@ -937,6 +1162,7 @@ fn shim_file2tab_1(
             }
         }
     }
+    drop(reg);
 
     Ok(Term(Repr::Tuple(vec![atom_term("ok"), tid_term])))
 }
@@ -1511,7 +1737,7 @@ impl EtsBifTable {
         idx: usize,
         caller: &ErlPid,
         args: &[Term],
-        ets: &mut EtsRegistry,
+        ets: &RwLock<EtsRegistry>,
     ) -> Result<Term, Exception> {
         let entry = ETS_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
             panic!(
@@ -1915,10 +2141,14 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
     }
 
+    fn make_ets() -> RwLock<EtsRegistry> {
+        RwLock::new(EtsRegistry::new())
+    }
+
     #[test]
     fn whereis_returns_undefined_for_unknown_name() {
-        let mut ets = EtsRegistry::new();
-        let res = shim_whereis_1(&caller_pid(), &[atom_arg("no_such_table")], &mut ets).unwrap();
+        let ets = make_ets();
+        let res = shim_whereis_1(&caller_pid(), &[atom_arg("no_such_table")], &ets).unwrap();
         match res.into_repr() {
             Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "undefined"),
             other => panic!("expected `undefined` atom, got {other:?}"),
@@ -1934,15 +2164,17 @@ mod tests {
         // whereis(name) -> tid mapping under test is unaffected. Renamed
         // from `whereis_returns_tid_for_named_table` -- the prior name read
         // as if it pinned `ets:new`'s return shape too, which it does not.
-        let mut ets = EtsRegistry::new();
+        let ets = make_ets();
         let opts = crate::TableOptions {
             named_table: true,
             ..Default::default()
         };
         let created = ets
+            .write()
+            .unwrap()
             .new_table(atom_arg("logger_cfg"), opts, caller_pid())
             .expect("create named table");
-        let res = shim_whereis_1(&caller_pid(), &[atom_arg("logger_cfg")], &mut ets).unwrap();
+        let res = shim_whereis_1(&caller_pid(), &[atom_arg("logger_cfg")], &ets).unwrap();
         assert_eq!(
             TableId::from_term(&res),
             Some(created),
@@ -1952,9 +2184,8 @@ mod tests {
 
     #[test]
     fn whereis_raises_badarg_for_non_atom() {
-        let mut ets = EtsRegistry::new();
-        let err =
-            shim_whereis_1(&caller_pid(), &[Term(Repr::Int(42))], &mut ets).expect_err("badarg");
+        let ets = make_ets();
+        let err = shim_whereis_1(&caller_pid(), &[Term(Repr::Int(42))], &ets).expect_err("badarg");
         assert!(
             format!("{err:?}").contains("badarg"),
             "non-atom whereis arg must raise badarg (got {err:?})",
@@ -1980,11 +2211,11 @@ mod tests {
     fn info_2_no_such_table_returns_undefined_not_badarg() {
         // B2: ets:info(NonexistentTable, owner) must return `undefined`,
         // not raise badarg. OTP source: erl_db.c::ets_info_2.
-        let mut ets = EtsRegistry::new();
+        let ets = make_ets();
         let res = shim_info_2(
             &caller_pid(),
             &[atom_arg("schema"), atom_arg("owner")],
-            &mut ets,
+            &ets,
         )
         .expect("ets:info/2 on missing table must not raise");
         match res.into_repr() {
@@ -2001,8 +2232,8 @@ mod tests {
     fn info_1_no_such_table_returns_undefined_not_badarg() {
         // B2: ets:info(NonexistentTable) must return `undefined`,
         // not raise badarg. OTP source: erl_db.c::ets_info_1.
-        let mut ets = EtsRegistry::new();
-        let res = shim_info_1(&caller_pid(), &[atom_arg("schema")], &mut ets)
+        let ets = make_ets();
+        let res = shim_info_1(&caller_pid(), &[atom_arg("schema")], &ets)
             .expect("ets:info/1 on missing table must not raise");
         match res.into_repr() {
             Repr::Atom(idx) => assert_eq!(
@@ -2017,17 +2248,19 @@ mod tests {
     #[test]
     fn info_2_existing_table_returns_value() {
         // Sanity: ets:info/2 on a real table still returns the proper value.
-        let mut ets = EtsRegistry::new();
+        let ets = make_ets();
         let opts = crate::TableOptions {
             named_table: true,
             ..Default::default()
         };
-        ets.new_table(atom_arg("my_table"), opts, caller_pid())
+        ets.write()
+            .unwrap()
+            .new_table(atom_arg("my_table"), opts, caller_pid())
             .expect("create table");
         let res = shim_info_2(
             &caller_pid(),
             &[atom_arg("my_table"), atom_arg("type")],
-            &mut ets,
+            &ets,
         )
         .expect("ets:info/2 on existing table must not raise");
         // type is 'set' (the default)
@@ -2086,7 +2319,7 @@ mod tests {
                 .collect(),
         );
 
-        let mut ets = EtsRegistry::new();
+        let ets = make_ets();
         // Unnamed source table with a distinctive option set.
         let opts_term = list_arg(vec![
             atom_arg("ordered_set"),
@@ -2096,34 +2329,40 @@ mod tests {
             tuple_arg(vec![atom_arg("write_concurrency"), atom_arg("true")]),
         ]);
         let opts = parse_table_options(&opts_term).unwrap();
-        let id = ets.new_table(atom_arg("src"), opts, caller_pid()).unwrap();
+        let id = ets
+            .write()
+            .unwrap()
+            .new_table(atom_arg("src"), opts, caller_pid())
+            .unwrap();
         let tid = id.to_term();
-        ets.insert(
-            &tid,
-            &caller_pid(),
-            tuple_arg(vec![atom_arg("a"), Term(Repr::Int(1))]),
-        )
-        .unwrap();
+        ets.read()
+            .unwrap()
+            .insert(
+                &tid,
+                &caller_pid(),
+                tuple_arg(vec![atom_arg("a"), Term(Repr::Int(1))]),
+            )
+            .unwrap();
 
-        shim_tab2file_2(&caller_pid(), &[tid.clone(), filename.clone()], &mut ets)
+        shim_tab2file_2(&caller_pid(), &[tid.clone(), filename.clone()], &ets)
             .expect("tab2file must succeed");
         let restored =
-            shim_file2tab_1(&caller_pid(), &[filename], &mut ets).expect("file2tab must succeed");
+            shim_file2tab_1(&caller_pid(), &[filename], &ets).expect("file2tab must succeed");
         let new_tid = match &restored.0 {
             Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
             other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
         };
 
-        let info_of = |key: &str, ets: &mut EtsRegistry| -> Term {
-            shim_info_2(&caller_pid(), &[new_tid.clone(), atom_arg(key)], ets).unwrap()
+        let info_of = |key: &str| -> Term {
+            shim_info_2(&caller_pid(), &[new_tid.clone(), atom_arg(key)], &ets).unwrap()
         };
         let is_atom = |t: &Term, s: &str| matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == s);
 
-        assert!(is_atom(&info_of("type", &mut ets), "ordered_set"));
-        assert!(is_atom(&info_of("protection", &mut ets), "public"));
-        assert!(is_atom(&info_of("read_concurrency", &mut ets), "true"));
-        assert!(is_atom(&info_of("write_concurrency", &mut ets), "true"));
-        let keypos = info_of("keypos", &mut ets);
+        assert!(is_atom(&info_of("type"), "ordered_set"));
+        assert!(is_atom(&info_of("protection"), "public"));
+        assert!(is_atom(&info_of("read_concurrency"), "true"));
+        assert!(is_atom(&info_of("write_concurrency"), "true"));
+        let keypos = info_of("keypos");
         assert!(matches!(&keypos.0, Repr::Int(2)), "keypos must round-trip");
 
         let _ = std::fs::remove_file(&path);

@@ -1738,7 +1738,7 @@ impl EtsRegistry {
     /// Only the table owner may call `setopts/2` (OTP line 3202:
     /// `if (tb->common.owner != BIF_P->common.id) goto badarg`).
     pub fn setopts(
-        &mut self,
+        &self, // does not modify the directory (tables/named/next_id); only per-table fields
         tid: &Term,
         caller: &ErlPid,
         opts_term: &Term,

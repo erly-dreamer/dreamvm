@@ -11,7 +11,7 @@
 //! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
@@ -310,7 +310,15 @@ pub struct ProcessBifCtx<'a> {
     /// `None` when ETS is not configured (e.g. single-function call paths
     /// via `call_function` that do not need ETS). Must be `Some` when
     /// `ets_bif_table` is `Some`.
-    pub ets_registry: Option<&'a mut EtsRegistry>,
+    ///
+    /// Chunk 3 of `docs/design/scheduler-environment-decomposition.md`: the
+    /// field holds `&RwLock<EtsRegistry>` rather than `&mut EtsRegistry`. Each
+    /// BIF acquires the appropriate lock per-operation (read for data ops,
+    /// write for directory-mutating ops such as `new/2`, `delete/1`, `rename/2`),
+    /// not per-slot. This is the first step toward `Arc<Environment>` sharing:
+    /// a shared reference to the `RwLock` can safely cross scheduler threads
+    /// once `Environment` becomes `Arc<Environment>` (Chunk 8).
+    pub ets_registry: Option<&'a RwLock<EtsRegistry>>,
     /// The per-scheduler port table, required for port BIF dispatch.
     ///
     /// When `Some`, the dispatch loop intercepts `erlang:open_port/2`,
@@ -7564,9 +7572,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_ref()
             .map(|ctx| {
-                ctx.ets_registry
-                    .as_ref()
-                    .is_none_or(|ets| ets.get_by_name("ac_tab").is_none())
+                ctx.ets_registry.as_ref().is_none_or(|ets| {
+                    ets.read()
+                        .expect("ets registry lock poisoned")
+                        .get_by_name("ac_tab")
+                        .is_none()
+                })
             })
             .unwrap_or(true);
         if !ac_tab_absent {
@@ -8536,7 +8547,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::Bif,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
-            let ets = ctx.ets_registry.as_mut();
+            let ets = ctx.ets_registry.as_ref();
             let caller_erl = self.process.pid.inner().clone();
             match ets {
                 Some(ets) => match ctx
@@ -9349,7 +9360,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .ets_bif_table
                                 .and_then(|t| t.lookup(func_name, dest.arity));
                             if let Some(ets_idx) = ets_idx {
-                                if let Some(ets) = ctx.ets_registry.as_mut() {
+                                if let Some(ets) = ctx.ets_registry.as_ref() {
                                     trace_dispatch(
                                         "CallExt",
                                         module_name,
@@ -9371,7 +9382,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     // ops mutate the table (select_delete).
                                     let scan_cost = if is_ets_scan_family(func_name) {
                                         args.first()
-                                            .and_then(|tid| ets.item_count_of(tid))
+                                            .and_then(|tid| {
+                                                ets.read()
+                                                    .expect("ets registry lock poisoned")
+                                                    .item_count_of(tid)
+                                            })
                                             .map(|n| n.min(u32::MAX as u64) as u32)
                                             .unwrap_or(0)
                                     } else {
@@ -9427,17 +9442,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
                                     let caller_erl = self.process.pid.inner().clone();
-                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_mut() {
+                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_ref() {
                                         Some(ets) => {
                                             let kind = ho_table.kind(ho_idx);
                                             let tid = &args[2];
+                                            let guard =
+                                                ets.read().expect("ets registry lock poisoned");
                                             let (snap, ek) = match kind {
                                                 dreamvm_ets::FoldKind::Left => (
-                                                    ets.snapshot_foldl(tid, &caller_erl),
+                                                    guard.snapshot_foldl(tid, &caller_erl),
                                                     EtsFoldKind::Left,
                                                 ),
                                                 dreamvm_ets::FoldKind::Right => (
-                                                    ets.snapshot_foldr(tid, &caller_erl),
+                                                    guard.snapshot_foldr(tid, &caller_erl),
                                                     EtsFoldKind::Right,
                                                 ),
                                             };
@@ -10324,7 +10341,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .ets_bif_table
                                 .and_then(|t| t.lookup(func_name, dest.arity));
                             if let Some(ets_idx) = ets_idx {
-                                if let Some(ets) = ctx.ets_registry.as_mut() {
+                                if let Some(ets) = ctx.ets_registry.as_ref() {
                                     trace_dispatch(
                                         "CallExtOnly",
                                         module_name,
@@ -10375,17 +10392,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
                                     let caller_erl = self.process.pid.inner().clone();
-                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_mut() {
+                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_ref() {
                                         Some(ets) => {
                                             let kind = ho_table.kind(ho_idx);
                                             let tid = &args[2];
+                                            let guard =
+                                                ets.read().expect("ets registry lock poisoned");
                                             let (snap, ek) = match kind {
                                                 dreamvm_ets::FoldKind::Left => (
-                                                    ets.snapshot_foldl(tid, &caller_erl),
+                                                    guard.snapshot_foldl(tid, &caller_erl),
                                                     EtsFoldKind::Left,
                                                 ),
                                                 dreamvm_ets::FoldKind::Right => (
-                                                    ets.snapshot_foldr(tid, &caller_erl),
+                                                    guard.snapshot_foldr(tid, &caller_erl),
                                                     EtsFoldKind::Right,
                                                 ),
                                             };
@@ -23817,7 +23836,7 @@ mod tests {
         bif_table: &'a ProcessBifTable,
         atom_table: &'a AtomTable,
         ets_bif_table: &'a EtsBifTable,
-        ets_registry: &'a mut EtsRegistry,
+        ets_registry: &'a RwLock<EtsRegistry>,
     ) -> ProcessBifCtx<'a> {
         let mut ctx = ProcessBifCtx::for_test(table, bif_table, atom_table);
         ctx.ets_bif_table = Some(ets_bif_table);
@@ -23842,7 +23861,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let mut reg = EtsRegistry::new();
+        let reg = RwLock::new(EtsRegistry::new());
         let owner_erl = test_owner_pid();
 
         // Create an empty set table (anonymous: name is just an atom used as Tid term).
@@ -23852,6 +23871,8 @@ mod tests {
             ..TableOptions::default()
         };
         let tid = reg
+            .write()
+            .unwrap()
             .new_table(tab_name, table_opts, owner_erl.clone())
             .unwrap();
         let tid_term = tid.to_term();
@@ -23861,7 +23882,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &mut reg,
+            &reg,
         );
         let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_first",
@@ -23888,7 +23909,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let mut reg = EtsRegistry::new();
+        let reg = RwLock::new(EtsRegistry::new());
         let owner_erl = test_owner_pid();
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test_pop").unwrap());
@@ -23897,6 +23918,8 @@ mod tests {
             ..TableOptions::default()
         };
         let tid = reg
+            .write()
+            .unwrap()
             .new_table(tab_name, table_opts, owner_erl.clone())
             .unwrap();
         let tid_term = tid.to_term();
@@ -23907,7 +23930,10 @@ mod tests {
                 Term(Repr::Int(k)),
                 Term(Repr::Int(k * 10)),
             ]));
-            reg.insert(&tid_term, &owner_erl, obj).unwrap();
+            reg.read()
+                .unwrap()
+                .insert(&tid_term, &owner_erl, obj)
+                .unwrap();
         }
 
         let mut ctx = make_ets_ctx(
@@ -23915,7 +23941,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &mut reg,
+            &reg,
         );
         let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_first",
@@ -23944,7 +23970,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let mut reg = EtsRegistry::new();
+        let reg = RwLock::new(EtsRegistry::new());
         let owner_erl = test_owner_pid();
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_next_test").unwrap());
@@ -23953,13 +23979,18 @@ mod tests {
             ..TableOptions::default()
         };
         let tid = reg
+            .write()
+            .unwrap()
             .new_table(tab_name, table_opts, owner_erl.clone())
             .unwrap();
         let tid_term = tid.to_term();
 
         // Insert one entry with key 42.
         let obj = Term(Repr::Tuple(vec![Term(Repr::Int(42)), Term(Repr::Int(0))]));
-        reg.insert(&tid_term, &owner_erl, obj).unwrap();
+        reg.read()
+            .unwrap()
+            .insert(&tid_term, &owner_erl, obj)
+            .unwrap();
 
         // first -> 42
         let first_key = {
@@ -23968,7 +23999,7 @@ mod tests {
                 &process_bif_table,
                 &atom_table,
                 &ets_bif_table,
-                &mut reg,
+                &reg,
             );
             dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
                 "ets_raw_first",
@@ -23988,7 +24019,7 @@ mod tests {
             &process_bif_table,
             &atom_table,
             &ets_bif_table,
-            &mut reg,
+            &reg,
         );
         let next_result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             "ets_raw_next",

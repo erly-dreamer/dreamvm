@@ -10,6 +10,7 @@
 //! `application_controller.beam` gen_server.
 
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ets::{AccessMode, EtsRegistry, TableId, TableOptions, TableType};
@@ -1568,7 +1569,14 @@ pub fn kernel_app_keys_from_code_path(
 ///
 /// Returns `false` when `ac_tab` doesn't exist (no AC ever booted),
 /// the lookup raises (badarg etc.), or the lookup returns an empty list.
-pub fn is_app_running(ets: &EtsRegistry, atoms: &AtomTable, caller: &ErlPid, app: &str) -> bool {
+pub fn is_app_running(
+    ets: &RwLock<EtsRegistry>,
+    atoms: &AtomTable,
+    caller: &ErlPid,
+    app: &str,
+) -> bool {
+    // Both `get_by_name` and `lookup` are &self (per-table lock only): read lock.
+    let ets = ets.read().expect("ets registry lock poisoned");
     let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom cap")));
     if ets.get_by_name("ac_tab").is_none() {
         return false;

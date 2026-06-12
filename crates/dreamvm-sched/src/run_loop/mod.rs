@@ -314,7 +314,7 @@ impl Scheduler {
                 lists_ho_bif_table: Some(&self.env.bifs.lists_ho_bif_table),
                 maps_ho_bif_table: Some(&self.env.bifs.maps_ho_bif_table),
                 ets_bif_table: Some(&self.env.bifs.ets_bif_table),
-                ets_registry: Some(&mut self.env.ets_registry),
+                ets_registry: Some(&self.env.ets_registry),
                 ets_ho_bif_table: Some(&self.env.bifs.ets_ho_bif_table),
                 ssl_ho_bif_table: Some(&self.env.bifs.ssl_ho_bif_table),
                 module_table: Some(Arc::clone(self.env.modules.dispatch_table())),

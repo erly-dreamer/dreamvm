@@ -107,7 +107,7 @@ pub use task::Task;
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -787,12 +787,14 @@ impl Scheduler {
         &mut self.table
     }
 
-    /// Mutable borrow of the `EtsRegistry`.
+    /// Borrow of the `RwLock<EtsRegistry>`.
     ///
-    /// Used by the daemon's `configure_vm_flags` to apply `+e` before
-    /// any BEAM code runs.
-    pub fn ets_registry_mut(&mut self) -> &mut EtsRegistry {
-        &mut self.env.ets_registry
+    /// Callers that mutate the directory (e.g. `set_max_tables`) must acquire
+    /// a write lock; callers that only read (e.g. `get_by_name`) must acquire
+    /// a read lock. The `&mut self` receiver is kept so pre-boot call sites
+    /// do not need to change their borrow shape.
+    pub fn ets_registry_mut(&mut self) -> &RwLock<EtsRegistry> {
+        &self.env.ets_registry
     }
 
     /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
@@ -869,8 +871,8 @@ impl Scheduler {
     /// registry are returned together because the seeders take both (`ac_tab`
     /// lives in the registry; the controller gates the `set_env` writes), and a
     /// single split borrow avoids two overlapping `&mut self` calls.
-    pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &mut EtsRegistry) {
-        (&mut self.controllers.ac, &mut self.env.ets_registry)
+    pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &RwLock<EtsRegistry>) {
+        (&mut self.controllers.ac, &self.env.ets_registry)
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary
@@ -892,8 +894,15 @@ impl Scheduler {
         use dreamvm_term::{Repr, Term};
         use erly_symbols::Pid as ErlPid;
 
-        // Check if the `logger` named table already exists.
-        if self.env.ets_registry.get_by_name("logger").is_some() {
+        // Check if the `logger` named table already exists (read lock).
+        if self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .get_by_name("logger")
+            .is_some()
+        {
             return;
         }
 
@@ -920,9 +929,12 @@ impl Scheduler {
             ..TableOptions::default()
         };
 
+        // new_table mutates the directory: write lock.
         let tid = match self
             .env
             .ets_registry
+            .write()
+            .expect("ets registry lock poisoned")
             .new_table(logger_term, opts, owner.clone())
         {
             Ok(tid) => tid,
@@ -960,8 +972,14 @@ impl Scheduler {
 
         let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
 
+        // insert is &self (per-table lock only): read lock.
         let tid_term = dreamvm_ets::TableId(tid.0).to_term();
-        let _ = self.env.ets_registry.insert(&tid_term, &owner, row);
+        let _ = self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .insert(&tid_term, &owner, row);
         // Note: `logger_config:allow/1` uses `persistent_term:get({logger_config,
         // primary_key}, ?NOTICE)` (with default ?NOTICE = 5) before checking ETS.
         // DREAM's `persistent_term:get/2` returns the default when the key is
@@ -998,7 +1016,15 @@ impl Scheduler {
         use erly_symbols::Pid as ErlPid;
 
         // No-op if ac_tab already exists (full OTP boot created it).
-        if self.env.ets_registry.get_by_name("ac_tab").is_some() {
+        // get_by_name is &self: read lock.
+        if self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .get_by_name("ac_tab")
+            .is_some()
+        {
             return;
         }
 
@@ -1019,9 +1045,12 @@ impl Scheduler {
             ..TableOptions::default()
         };
 
+        // new_table mutates the directory: write lock.
         let tid = match self
             .env
             .ets_registry
+            .write()
+            .expect("ets registry lock poisoned")
             .new_table(ac_tab_term, opts, owner.clone())
         {
             Ok(tid) => tid,
@@ -1041,10 +1070,16 @@ impl Scheduler {
         let pop_key = mk_atom(self, "prevent_overlapping_partitions");
         let true_term = mk_atom(self, "true");
 
+        // insert is &self (per-table lock only): read lock.
+        let ets = self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned");
         for app_key in [ca_key, pop_key] {
             let key_tuple = Term(Repr::Tuple(vec![env.clone(), kernel.clone(), app_key]));
             let row = Term(Repr::Tuple(vec![key_tuple, true_term.clone()]));
-            let _ = self.env.ets_registry.insert(&tid_term, &owner, row);
+            let _ = ets.insert(&tid_term, &owner, row);
         }
     }
 
@@ -1198,10 +1233,12 @@ impl Scheduler {
             dump.modules = modules;
         }
 
-        // ETS table snapshot.
+        // ETS table snapshot (read lock: ets_snapshot is &self).
         dump.ets_tables = self
             .env
             .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
             .ets_snapshot()
             .into_iter()
             .map(|s| EtsTableInfo {
@@ -1341,8 +1378,14 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.controllers.ac, &self.env.ets_registry);
-            ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
+            let ctrl = &self.controllers.ac;
+            // get_env takes &EtsRegistry: acquire read lock for the lookup.
+            let ets_guard = self
+                .env
+                .ets_registry
+                .read()
+                .expect("ets registry lock poisoned");
+            ctrl.get_env("kernel", &key, &ets_guard, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Int(n) if n > 0 => Some(n as u64),
                     _ => None,
@@ -1367,8 +1410,14 @@ impl Scheduler {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.controllers.ac, &self.env.ets_registry);
-            ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
+            let ctrl = &self.controllers.ac;
+            // get_env takes &EtsRegistry: acquire read lock for the lookup.
+            let ets_guard = self
+                .env
+                .ets_registry
+                .read()
+                .expect("ets registry lock poisoned");
+            ctrl.get_env("kernel", &key, &ets_guard, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Tuple(ref elems) if elems.len() == 2 => {
                         let m = match &elems[0].0 {

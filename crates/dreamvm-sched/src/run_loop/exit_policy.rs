@@ -66,7 +66,13 @@ impl Scheduler {
     /// then raises `:badarg` and the cascade repeats. Phoenix.Tracker is the
     /// load-bearing case at v0.5.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
-        let transfers = self.env.ets_registry.handle_owner_exit(pid);
+        // handle_owner_exit mutates the directory: write lock.
+        let transfers = self
+            .env
+            .ets_registry
+            .write()
+            .expect("ets registry lock poisoned")
+            .handle_owner_exit(pid);
         for (heir_pid, msg) in transfers {
             self.deliver_to_mailbox(&heir_pid, msg);
         }

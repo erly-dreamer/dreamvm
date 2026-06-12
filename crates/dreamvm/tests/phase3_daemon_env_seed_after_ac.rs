@@ -158,7 +158,8 @@ fn phase3_daemon_env_seed_after_ac() {
         Term(Repr::Atom(atoms.intern("mykey").expect("atom"))),
     ]));
 
-    let (_ctrl, ets) = sched.application_env_mut();
+    let (_ctrl, ets_lock) = sched.application_env_mut();
+    let ets = ets_lock.read().expect("ets registry lock poisoned");
 
     let result = ets
         .lookup(&tab, &ac_pid, lookup_key)

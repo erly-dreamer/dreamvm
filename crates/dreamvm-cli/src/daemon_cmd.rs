@@ -2802,7 +2802,11 @@ fn configure_vm_flags(
     }
     // +e: wire into the ETS registry limit.
     if let Some(n) = vm_flags.max_tables {
-        scheduler.ets_registry_mut().set_max_tables(n);
+        scheduler
+            .ets_registry_mut()
+            .write()
+            .expect("ets registry lock poisoned")
+            .set_max_tables(n);
         tracing::info!(max_tables = n, "+e: ETS table limit set");
     }
 

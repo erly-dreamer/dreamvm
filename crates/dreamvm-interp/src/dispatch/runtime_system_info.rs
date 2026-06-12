@@ -176,7 +176,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             let count = ctx
                 .ets_registry
                 .as_ref()
-                .map(|r| r.table_count() as i64)
+                .map(|r| r.read().expect("ets registry lock poisoned").table_count() as i64)
                 .unwrap_or(0);
             Some(Term::from(count))
         }
