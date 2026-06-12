@@ -90,7 +90,10 @@ becomes a priority.
   added the first *request/reply* variant `IntrospectRequest { target,
   requester, req_ref, items }` (a cross-process `process_info` snapshot
   request) plus its companions: `IntrospectItems` (the snapshot-key set --
-  `CurrentStacktrace` at O4a, grows additively for O4b/O4c) and
+  `CurrentStacktrace` at O4a; O4b added `Dictionary`,
+  `DictionaryKey(Term)` [the `{dictionary, Key}` form, carrying the lookup
+  key as a layer-4 `Term` in the envelope], `StackSize`, `CatchLevel`,
+  `Label`, `Backtrace`; grows additively for O4c) and
   `IntrospectReply` (the on-scheduler-thread reply cell, an
   `Arc<Mutex<Option<Term>>>` the trapped requester's future polls and the
   target's serve point fills -- a hand-rolled cell, not tokio oneshot, to stay

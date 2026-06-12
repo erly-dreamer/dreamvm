@@ -221,3 +221,221 @@ fn process_info_cross_current_stacktrace_matches_otp() {
          (B = {b_pid:?})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// O4b: dictionary / {dictionary, Key} / stack_size / catchlevel / label /
+// backtrace -- the stack + dictionary snapshot keys.
+// ---------------------------------------------------------------------------
+
+/// Construct an atom term from a string (test-local convenience).
+fn mk_atom(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+}
+
+/// The atom name of a `Repr::Atom`, or a panic with context.
+fn atom_str(term: &Term, what: &str) -> String {
+    match &term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_owned(),
+        other => panic!("{what} must be an atom, got {other:?}"),
+    }
+}
+
+/// Look up `Key` in a `[{Key, Value} | ...]` proplist term, returning the
+/// Value. Panics if absent (the fixture builds every entry, so absence is a
+/// fixture/serve bug worth failing loud on).
+fn proplist_get(list: &Term, key: &str) -> Term {
+    for entry in list_elems(list) {
+        if let Repr::Tuple(pair) = &entry.0
+            && pair.len() == 2
+            && atom_str(&pair[0], "proplist key") == key
+        {
+            return pair[1].clone();
+        }
+    }
+    panic!("proplist missing key `{key}`");
+}
+
+/// Decompose a `{Key, Value}` 2-tuple, returning `(key_string, value)`.
+fn key_value(term: &Term, what: &str) -> (String, Term) {
+    match &term.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => (
+            atom_str(&elems[0], &format!("{what} key")),
+            elems[1].clone(),
+        ),
+        other => panic!("{what} must be a {{Key, Value}} 2-tuple, got {other:?}"),
+    }
+}
+
+/// Normalise a `dictionary` `[{K, V}]` list into a sorted `Vec<(String, String)>`
+/// keyed/valued by `{:?}` debug text, so the assertion is order-independent (the
+/// process-dictionary iteration order is not a BEAM-semantic guarantee).
+fn dict_pairs_sorted(list: &Term) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = list_elems(list)
+        .iter()
+        .map(|entry| match &entry.0 {
+            Repr::Tuple(pair) if pair.len() == 2 => {
+                (format!("{:?}", pair[0].0), format!("{:?}", pair[1].0))
+            }
+            other => panic!("dictionary entry must be a {{K, V}} 2-tuple, got {other:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn process_info_cross_o4b_keys_match_otp() {
+    // The fixture returns `{ok, B, Proplist}` where Proplist carries the reply of
+    // `process_info(B, Key)` for each O4b key (B parked in a `receive` inside a
+    // live `try`, pdict seeded), plus two self-introspection probes. Reference
+    // values captured live from OTP 29.0.1.
+    let result = run_fixture("process_info_cross_o4b");
+
+    let top = match &result.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => elems,
+        other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
+    };
+    assert_eq!(atom_str(&top[0], "leading tag"), "ok");
+    // B pinned by position: a live pid (pid/ref structural pinning, section-7).
+    assert!(
+        matches!(&top[1].0, Repr::Pid(_)),
+        "expected B to be a pid, got {:?}",
+        top[1].0
+    );
+    let pl = &top[2];
+
+    // dictionary: {dictionary, [{K, V} | ...]}. OTP includes the
+    // '$process_label' entry in the full list. Order-independent set match.
+    let (k, dict_val) = key_value(&proplist_get(pl, "dictionary"), "dictionary reply");
+    assert_eq!(k, "dictionary");
+    let mut expected_dict = vec![
+        (
+            format!("{:?}", mk_atom("colour").0),
+            format!("{:?}", mk_atom("blue").0),
+        ),
+        (
+            format!("{:?}", mk_atom("count").0),
+            format!("{:?}", Term::int(7).0),
+        ),
+        (
+            format!("{:?}", mk_atom("$process_label").0),
+            format!(
+                "{:?}",
+                Term::tuple(vec![mk_atom("my_worker"), Term::int(1)]).0
+            ),
+        ),
+    ];
+    expected_dict.sort();
+    assert_eq!(
+        dict_pairs_sorted(&dict_val),
+        expected_dict,
+        "cross-process dictionary must match OTP 29.0.1 (order-independent)"
+    );
+
+    // {dictionary, colour}: {{dictionary, colour}, blue}.
+    let dict_colour = proplist_get(pl, "dict_colour");
+    match &dict_colour.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0].0 {
+                Repr::Tuple(kt) if kt.len() == 2 => {
+                    assert_eq!(atom_str(&kt[0], "dict-key tag"), "dictionary");
+                    assert_eq!(atom_str(&kt[1], "dict lookup key"), "colour");
+                }
+                other => panic!("expected {{dictionary, colour}} key tuple, got {other:?}"),
+            }
+            assert_eq!(atom_str(&elems[1], "dict colour value"), "blue");
+        }
+        other => panic!("expected {{{{dictionary, colour}}, blue}}, got {other:?}"),
+    }
+
+    // {dictionary, no_such_key}: {{dictionary, no_such_key}, undefined}.
+    let dict_absent = proplist_get(pl, "dict_absent");
+    match &dict_absent.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                atom_str(&elems[1], "absent dict value"),
+                "undefined",
+                "absent {{dictionary, Key}} must be `undefined` (OTP)"
+            );
+        }
+        other => panic!("expected {{{{dictionary, _}}, undefined}}, got {other:?}"),
+    }
+
+    // stack_size: {stack_size, N}. N is layout-dependent (DREAM's y_top vs OTP's
+    // STACK_START - stop); pin the SHAPE + a non-negative integer, not the exact
+    // count (section-8 normalisation: same rule as garbage_collection_info).
+    let (k, ss_val) = key_value(&proplist_get(pl, "stack_size"), "stack_size reply");
+    assert_eq!(k, "stack_size");
+    match &ss_val.0 {
+        Repr::Int(n) => assert!(*n >= 0, "stack_size must be non-negative, got {n}"),
+        other => panic!("stack_size value must be an integer, got {other:?}"),
+    }
+
+    // catchlevel: {catchlevel, 1}. B is parked inside one `try` -> exactly one
+    // catch frame. This is a SEMANTIC count (active catch/try frames), identical
+    // in DREAM and OTP -- pinned exactly.
+    let (k, cl_val) = key_value(&proplist_get(pl, "catchlevel"), "catchlevel reply");
+    assert_eq!(k, "catchlevel");
+    match &cl_val.0 {
+        Repr::Int(n) => assert_eq!(*n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.1)"),
+        other => panic!("catchlevel value must be an integer, got {other:?}"),
+    }
+
+    // label: {label, {my_worker, 1}} -- the '$process_label' pdict entry.
+    let (k, label_val) = key_value(&proplist_get(pl, "label"), "label reply");
+    assert_eq!(k, "label");
+    match &label_val.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(atom_str(&elems[0], "label tag"), "my_worker");
+            assert!(
+                matches!(&elems[1].0, Repr::Int(1)),
+                "label tuple must be {{my_worker, 1}}, got {:?}",
+                elems[1].0
+            );
+        }
+        other => panic!("label must be {{my_worker, 1}}, got {other:?}"),
+    }
+
+    // backtrace: {backtrace, Bin}. OTP emits an allocator/layout-flavoured text
+    // dump; pin that it is a NON-EMPTY binary containing the expected MFA names
+    // (section-8: backtrace asserts text presence + names, not byte-exact).
+    let (k, bt_val) = key_value(&proplist_get(pl, "backtrace"), "backtrace reply");
+    assert_eq!(k, "backtrace");
+    let bt_bytes: Vec<u8> = match &bt_val.0 {
+        Repr::Binary(b) => (**b).clone(),
+        other => panic!("backtrace value must be a binary, got {other:?}"),
+    };
+    assert!(!bt_bytes.is_empty(), "backtrace binary must be non-empty");
+    let bt_text = String::from_utf8_lossy(&bt_bytes);
+    for needle in ["ready_and_wait", "worker"] {
+        assert!(
+            bt_text.contains(needle),
+            "backtrace text must mention `{needle}`; got:\n{bt_text}"
+        );
+    }
+
+    // self_label: {label, undefined} -- A has no '$process_label'. Exercises the
+    // SAME builder through the self-intercept path (one builder, two entry
+    // points); pins the unset-label `undefined` shape.
+    let (k, self_label) = key_value(&proplist_get(pl, "self_label"), "self_label reply");
+    assert_eq!(k, "label");
+    assert_eq!(
+        atom_str(&self_label, "self label value"),
+        "undefined",
+        "A has no process label -> {{label, undefined}}"
+    );
+
+    // self_dict: {{dictionary, run_marker}, found} -- A's own live pdict via the
+    // self-intercept's {dictionary, Key} path.
+    let self_dict = proplist_get(pl, "self_dict");
+    match &self_dict.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                atom_str(&elems[1], "self dict value"),
+                "found",
+                "self {{dictionary, run_marker}} must read A's live pdict"
+            );
+        }
+        other => panic!("expected {{{{dictionary, run_marker}}, found}}, got {other:?}"),
+    }
+}

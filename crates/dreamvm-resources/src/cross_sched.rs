@@ -185,14 +185,40 @@ pub enum CrossSchedSignal {
 /// (`erl_proc_sig_queue.c` process-info request).
 ///
 /// O4a ships exactly one key (`current_stacktrace`) to prove the request /
-/// serve / reply round-trip end-to-end. O4b/O4c extend this set
-/// (`dictionary`, `stack_size`, `catchlevel`, `current_function`,
-/// `garbage_collection_info`, ...); the variant is `#[non_exhaustive]`-free
+/// serve / reply round-trip end-to-end. O4b adds the stack + dictionary keys
+/// (`dictionary`, `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`,
+/// `backtrace`); O4c extends further (`current_function`,
+/// `garbage_collection_info`, ...). The variant is `#[non_exhaustive]`-free
 /// per ADR 0007 (pre-1.0, no API hardening) and grows additively.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntrospectItems {
     /// `process_info(Pid, current_stacktrace)` -- the O4a proof key.
     CurrentStacktrace,
+    /// `process_info(Pid, dictionary)` -- the full process dictionary as a
+    /// `[{K, V}]` list (O4b). OTP `ERTS_PI_IX_DICTIONARY`.
+    Dictionary,
+    /// `process_info(Pid, {dictionary, Key})` -- a single dictionary entry,
+    /// `undefined` when absent (O4b). The looked-up key rides in the request
+    /// (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`, the `ERTS_PI_FLAG_KEY_TUPLE2`
+    /// arm). It is a plain `Term` carried by the layer-4 envelope, exactly as
+    /// [`CrossSchedSignal::Send`]'s `msg` is -- it stays `Send` + `Clone`.
+    DictionaryKey(Term),
+    /// `process_info(Pid, stack_size)` -- the target's stack size in words
+    /// (O4b). OTP `ERTS_PI_IX_STACK_SIZE` (`STACK_START - stop`); DREAM serves
+    /// it via the snapshot because the Y-stack lives in the layer-7
+    /// `ProcessImpl` (the observable `{stack_size, N}` term is identical).
+    StackSize,
+    /// `process_info(Pid, catchlevel)` -- the depth of active `catch`/`try`
+    /// frames (O4b). OTP `ERTS_PI_IX_CATCHLEVEL` (`make_small(catchlevel(rp))`);
+    /// DREAM's catch stack lives in the layer-7 `ProcessImpl`, so it routes via
+    /// the snapshot (the `{catchlevel, N}` term is identical).
+    CatchLevel,
+    /// `process_info(Pid, label)` -- the `'$process_label'` pdict entry, or
+    /// `undefined` when unset (O4b). OTP `ERTS_PI_IX_LABEL`.
+    Label,
+    /// `process_info(Pid, backtrace)` -- the text stack dump as a binary
+    /// (O4b). OTP `ERTS_PI_IX_BACKTRACE` (`erts_stack_dump`).
+    Backtrace,
 }
 
 /// The on-scheduler-thread reply transport for an introspection request
@@ -428,6 +454,19 @@ mod tests {
         };
         // The router picks the target's home scheduler -- never the requester's.
         assert_eq!(sig.target(), &target);
+    }
+
+    #[test]
+    fn introspect_items_dictionary_key_carries_lookup_key() {
+        // The `{dictionary, Key}` form (O4b) carries the looked-up key in the
+        // request envelope -- a plain `Term`, like `Send`'s `msg`. The variant
+        // stays `Clone` + `PartialEq` so the request can be parked and compared.
+        let lookup_key = Term::atom(erly_symbols::Atom::from_utf8(b"colour").expect("valid"));
+        let item = IntrospectItems::DictionaryKey(lookup_key.clone());
+        assert_eq!(item.clone(), IntrospectItems::DictionaryKey(lookup_key));
+        // A different key is a different item (PartialEq is structural).
+        let other = Term::atom(erly_symbols::Atom::from_utf8(b"count").expect("valid"));
+        assert_ne!(item, IntrospectItems::DictionaryKey(other));
     }
 
     #[test]

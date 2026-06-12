@@ -478,16 +478,39 @@ substrate (O4a) lands first and the keys hang off it.
   + exactly-once on the reply cell).
   *Depends on:* R1, R2 (landed). N=1.
 
-- **O4b -- stack + dictionary keys.** Route `dictionary`,
+- **O4b -- stack + dictionary keys. LANDED.** Routed `dictionary`,
   `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`,
-  `backtrace` through the O4a substrate, each reusing the self-builder
-  logic (extend `process_info_self_exec_state` to cover the keys the
-  self path does not yet emit, e.g. `backtrace` text / `catchlevel`,
-  so the *one builder* covers both routes). *Gate:* cross-process
-  differential per key against OTP 29.0.1 -- shapes from the section-4
-  table (dictionary `[{K,V}]`; stack_size in words; backtrace binary
-  text presence + the `is_CP` frame set; catchlevel integer; label
-  term/undefined).
+  `backtrace` through the O4a substrate. Extended `IntrospectItems`
+  additively (`Dictionary`, `DictionaryKey(Term)`, `StackSize`,
+  `CatchLevel`, `Label`, `Backtrace` -- the `{dictionary, Key}` form
+  carries the lookup key as a layer-4 `Term` in the request envelope,
+  exactly as `CrossSchedSignal::Send`'s `msg` does). Extended the
+  shared `process_info_self_exec_state` builder with `stack_size`
+  (DREAM's `y_top` watermark, the used-stack-word analogue of OTP's
+  `STACK_START - stop`), `catchlevel` (`catch_stack.len()`, the DREAM
+  analogue of `p->catches`), and `label` (`'$process_label'` pdict
+  read); `dictionary` / `{dictionary, Key}` / `backtrace` were already
+  in the builder from O4a (self path) and now ride the cross route too.
+  The builder gained two args (`y_top`, `catch_depth`) threaded at both
+  entry points (the self-intercept and `serve_introspect_items`), so
+  the *one builder* still serves both routes. The cross-intercept's
+  key->item map recognises the six O4b keys (atom form + the
+  `{dictionary, Key}` tuple form); local keys still fall through to the
+  layer-6 BIF (OTP's fast/slow split). *Gate (green):*
+  `process_info_cross_o4b.beam` -- A introspects B (parked in a
+  `receive` inside a live `try`, pdict seeded with `colour`/`count`/
+  `'$process_label'`) for every O4b key, plus two self-introspection
+  probes; differential against OTP 29.0.1 (live reference captured):
+  dictionary `[{K,V}]` as an order-independent set (pdict order is not
+  a BEAM-semantic guarantee); `{dictionary, colour}` -> `blue`;
+  `{dictionary, no_such_key}` -> `undefined`; `stack_size` an integer
+  by shape (the count is layout-dependent -- DREAM `y_top` vs OTP
+  `STACK_START - stop`; section-8 normalisation, same rule as
+  `garbage_collection_info`); `catchlevel` `1` exactly (a semantic
+  active-catch-frame count, identical in DREAM and OTP); `label` ->
+  `{my_worker, 1}`; `backtrace` a non-empty binary containing the
+  expected MFA names; `self_label` -> `undefined` and `self_dict` ->
+  `found` proving the self-intercept path shares the same builder.
   *Depends on:* O4a. N=1.
 
 - **O4c -- function/location/GC keys.** Route `current_function`,

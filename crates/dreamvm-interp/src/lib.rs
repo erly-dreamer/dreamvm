@@ -9165,6 +9165,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip,
             &self.process.call_stack,
             &self.process.pdict,
+            self.process.y_top,
+            self.process.catch_stack.len(),
         )
     }
 
@@ -9198,6 +9200,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip,
                 &self.process.call_stack,
                 &self.process.pdict,
+                self.process.y_top,
+                self.process.catch_stack.len(),
             );
             // Deliver to the requester's trap cell (N=1 on-thread transport).
             // No explicit wakeup needed: `resume_completed_traps` polls EVERY
@@ -9251,10 +9255,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ReprView::Pid(p) => p.inner().clone(),
             _ => return None,
         };
-        // Map the key to a snapshot item set. O4a: current_stacktrace only.
-        let items = match self.process.x_regs[1].view() {
-            ReprView::Atom(idx) if idx.atom().as_str() == "current_stacktrace" => {
-                dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace
+        // Map the key to a snapshot item. O4a: current_stacktrace. O4b adds
+        // dictionary / {dictionary, Key} / stack_size / catchlevel / label /
+        // backtrace -- the keys whose values live in the layer-7 `ProcessImpl`
+        // (call_stack / pdict / y_stack / catch_stack) and so cannot be read by
+        // the layer-6 BIF. Local keys (status, heap_size, reductions, ...) are
+        // NOT mapped here: they fall through to the generic BIF, which reads the
+        // layer-6 `Process` directly (OTP's fast/slow split).
+        use dreamvm_resources::cross_sched::IntrospectItems;
+        let key_term = self.process.x_regs[1].clone();
+        let items = match key_term.view() {
+            ReprView::Atom(idx) => match idx.atom().as_str() {
+                "current_stacktrace" => IntrospectItems::CurrentStacktrace,
+                "dictionary" => IntrospectItems::Dictionary,
+                "stack_size" => IntrospectItems::StackSize,
+                "catchlevel" => IntrospectItems::CatchLevel,
+                "label" => IntrospectItems::Label,
+                "backtrace" => IntrospectItems::Backtrace,
+                _ => return None,
+            },
+            // `{dictionary, Key}` tuple-key form -- carry the lookup key in the
+            // request (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`).
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a)
+                        if a.atom().as_str() == "dictionary") =>
+            {
+                IntrospectItems::DictionaryKey(elems[1].clone())
             }
             _ => return None,
         };
@@ -16150,6 +16177,8 @@ fn process_info_self_exec_state(
     cur_ip: usize,
     call_stack: &[ReturnFrame],
     pdict: &[(Term, Term)],
+    y_top: usize,
+    catch_depth: usize,
 ) -> Option<Term> {
     // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
     // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
@@ -16321,6 +16350,55 @@ fn process_info_self_exec_state(
             let bin = Term::binary(buf.into_bytes());
             Some(Term::tuple(vec![key.clone(), bin]))
         }
+        "stack_size" => {
+            // `{stack_size, N}` -- the process stack size in WORDS. OTP computes
+            // `STACK_START(rp) - rp->stop`: the count of stack words currently
+            // in use (call frames + live Y-slots). In DREAM the Y-stack lives in
+            // `ProcessImpl` (`y_top` is the logical word watermark; data above it
+            // is latent, preserved for outer-catch restoration -- not "in use"),
+            // so `y_top` is the DREAM analogue of OTP's used-stack-word count.
+            // The returned `{stack_size, N}` shape is identical to OTP; only the
+            // route (snapshot vs OTP's lock-read) differs -- the oracle pins the
+            // term. OTP source: `erl_bif_info.c` `ERTS_PI_IX_STACK_SIZE`.
+            Some(Term::tuple(vec![key.clone(), Term::int(y_top as i64)]))
+        }
+        "catchlevel" => {
+            // `{catchlevel, N}` -- the count of active `catch`/`try` frames. OTP:
+            // `make_small(catchlevel(rp))` where `catchlevel` returns `p->catches`
+            // (`beam_common.c:2347`). DREAM tracks each active catch/try frame in
+            // `ProcessImpl::catch_stack`, so its depth is the DREAM `p->catches`.
+            // The `{catchlevel, N}` term is identical to OTP; DREAM serves it via
+            // the snapshot because the catch stack lives at layer 7 (see the O4
+            // design's catchlevel placement note). OTP source:
+            // `erl_bif_info.c:2168` `ERTS_PI_IX_CATCHLEVEL`.
+            Some(Term::tuple(vec![
+                key.clone(),
+                Term::int(catch_depth as i64),
+            ]))
+        }
+        "label" => {
+            // `{label, Term | undefined}` -- the process label set by
+            // `proc_lib:set_label/1`, stored under the `'$process_label'` key in
+            // the process dictionary. OTP: `erts_pd_hash_get(rp, am_DollarProcessLabel)`
+            // returns the value or `am_undefined` when unset
+            // (`erl_bif_info.c:2304`). DREAM reads the live pdict here (the same
+            // `cmp_equiv_eq` linear scan `dictionary`/`{dictionary, Key}` use).
+            let label_key = Term::atom(
+                erly_symbols::Atom::from_utf8(b"$process_label")
+                    .expect("$process_label is a valid atom"),
+            );
+            let val = pdict
+                .iter()
+                .find(|(k, _)| k.cmp_equiv_eq(&label_key))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| {
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"undefined")
+                            .expect("undefined is a valid ASCII atom"),
+                    )
+                });
+            Some(Term::tuple(vec![key.clone(), val]))
+        }
         _ => None,
     }
 }
@@ -16337,31 +16415,70 @@ fn process_info_self_exec_state(
 /// tuple, identical in shape to `process_info/2`'s single-key form so the
 /// trapped requester BIF returns it directly.
 ///
-/// O4a ships the `current_stacktrace` item; O4b/O4c add the rest by extending
-/// this match alongside `IntrospectItems` and `process_info_self_exec_state`.
+/// O4a ships the `current_stacktrace` item; O4b adds `dictionary`,
+/// `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`, `backtrace`; O4c
+/// adds the rest -- all by extending this match alongside `IntrospectItems` and
+/// `process_info_self_exec_state` (the one builder, two entry points).
 fn serve_introspect_items(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
     cur_module: &DreamModule,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
     pdict: &[(Term, Term)],
+    y_top: usize,
+    catch_depth: usize,
 ) -> Term {
     use dreamvm_resources::cross_sched::IntrospectItems;
-    match items {
-        IntrospectItems::CurrentStacktrace => {
-            let key = Term::atom(
-                erly_symbols::Atom::from_utf8(b"current_stacktrace")
-                    .expect("current_stacktrace is a valid ASCII atom"),
-            );
-            // The self-builder yields `{current_stacktrace, [...]}` -- the same
-            // shape OTP delivers for the cross-process request. `None` is
-            // unreachable for this key (the builder always handles it), but
-            // degrade to an empty stacktrace rather than panic on user-facing
-            // infrastructure (resilience.md).
-            process_info_self_exec_state(&key, cur_module, cur_ip, call_stack, pdict)
-                .unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
+    // Each item maps to the atom (or `{dictionary, Key}` tuple) key the shared
+    // `process_info_self_exec_state` builder dispatches on. The builder yields
+    // the same `{Key, Value}` shape OTP delivers for the cross-process request
+    // (one builder, two entry points -- OTP's `erts_process_info` invariant).
+    // `None` is unreachable for any mapped key (the builder always handles it),
+    // but degrade to `{Key, []}` rather than panic on user-facing infrastructure
+    // (resilience.md).
+    let key = match items {
+        IntrospectItems::CurrentStacktrace => Term::atom(
+            erly_symbols::Atom::from_utf8(b"current_stacktrace")
+                .expect("current_stacktrace is a valid ASCII atom"),
+        ),
+        IntrospectItems::Dictionary => Term::atom(
+            erly_symbols::Atom::from_utf8(b"dictionary").expect("dictionary is a valid ASCII atom"),
+        ),
+        IntrospectItems::DictionaryKey(lookup_key) => {
+            // The builder dispatches the `{dictionary, LookupKey}` tuple-key form
+            // (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`) and wraps the result as
+            // `{{dictionary, LookupKey}, Value}`.
+            Term::tuple(vec![
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"dictionary")
+                        .expect("dictionary is a valid ASCII atom"),
+                ),
+                lookup_key.clone(),
+            ])
         }
-    }
+        IntrospectItems::StackSize => Term::atom(
+            erly_symbols::Atom::from_utf8(b"stack_size").expect("stack_size is a valid ASCII atom"),
+        ),
+        IntrospectItems::CatchLevel => Term::atom(
+            erly_symbols::Atom::from_utf8(b"catchlevel").expect("catchlevel is a valid ASCII atom"),
+        ),
+        IntrospectItems::Label => Term::atom(
+            erly_symbols::Atom::from_utf8(b"label").expect("label is a valid ASCII atom"),
+        ),
+        IntrospectItems::Backtrace => Term::atom(
+            erly_symbols::Atom::from_utf8(b"backtrace").expect("backtrace is a valid ASCII atom"),
+        ),
+    };
+    process_info_self_exec_state(
+        &key,
+        cur_module,
+        cur_ip,
+        call_stack,
+        pdict,
+        y_top,
+        catch_depth,
+    )
+    .unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
 }
 
 /// Whether `pid_term` refers to the running process `self_pid` -- the gate for
