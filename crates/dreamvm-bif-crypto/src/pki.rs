@@ -29,7 +29,7 @@
 //! ## OTP record shapes produced
 //!
 //! - `'RSAPublicKey'`:   `{'RSAPublicKey', Modulus::integer(), PublicExponent::integer()}`
-//! - `'RSAPrivateKey'`:  `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`
+//! - `'RSAPrivateKey'`:  `{'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`
 //! - `'ECPrivateKey'`:   `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE, asn1_NOVALUE}`
 //! - `'OTPCertificate'`: `{'OTPCertificate', OTPTBSCertificate, SigAlg, Sig}`
 //!
@@ -187,10 +187,16 @@ fn decode_rsa_pub_key(der: &[u8]) -> Result<Term, Exception> {
     Ok(record("RSAPublicKey", vec![n, e]))
 }
 
-/// `der_decode('RSAPrivateKey', Der)` -> `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`
+/// `der_decode('RSAPrivateKey', Der)` -> `{'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`
 ///
 /// Parses PKCS#1 RSAPrivateKey DER.
 /// OTP: `lib/public_key/include/public_key.hrl:39-51`.
+///
+/// The `version` field is the atom `'two-prime'` (not integer 0).
+/// OTP's ASN.1 compiler maps `PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }`
+/// to named-integer atoms. OTP probe (OTP 29.0.1):
+///   `element(2, public_key:generate_key({rsa, 2048, 65537})) -> 'two-prime'`
+/// Source: `~/github/erlang/otp/lib/public_key/asn1/PKCS-1.asn1` line 320.
 fn decode_rsa_priv_key(der: &[u8]) -> Result<Term, Exception> {
     use rsa::pkcs1::DecodeRsaPrivateKey;
     let k = rsa::RsaPrivateKey::from_pkcs1_der(der)
@@ -233,7 +239,7 @@ fn decode_rsa_priv_key(der: &[u8]) -> Result<Term, Exception> {
     Ok(record(
         "RSAPrivateKey",
         vec![
-            Term(Repr::Int(0)), // version
+            Term::atom(atom_two_prime().clone()), // version: 'two-prime' atom (PKCS1-Version named integer 0)
             biguint_to_int(&n),
             biguint_to_int(&e),
             biguint_to_int(&d),
@@ -283,6 +289,14 @@ fn spki_named_curve(spki: &SubjectPublicKeyInfo<'_>) -> Term {
         ]));
     }
     Term::atom(atom_novalue().clone())
+}
+
+fn atom_two_prime() -> &'static Atom {
+    static A: OnceLock<Atom> = OnceLock::new();
+    // PKCS-1.asn1: PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }
+    // OTP's ASN.1 compiler decodes value 0 as the atom 'two-prime'.
+    // OTP probe (OTP 29.0.1): element(2, public_key:generate_key({rsa,2048,65537})) -> 'two-prime'
+    A.get_or_init(|| Atom::from_utf8(b"two-prime").expect("ascii"))
 }
 
 fn atom_ec_priv_key_ver1() -> &'static Atom {
@@ -944,6 +958,11 @@ mod tests {
 
     #[test]
     fn der_decode_rsa_priv_key_round_trip() {
+        // OTP probe (OTP 29.0.1):
+        //   public_key:generate_key({rsa, 2048, 65537}),
+        //   element(2, Key) -> 'two-prime'  (not integer 0)
+        // PKCS-1.asn1: PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }
+        // OTP's ASN.1 compiler decodes named-integer value 0 as the atom 'two-prime'.
         let (_, priv_der) = rsa_key_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"RSAPrivateKey").unwrap()),
@@ -956,7 +975,12 @@ mod tests {
         // tag + 10 fields = 11
         assert_eq!(f.len(), 11);
         assert!(matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"));
-        assert_eq!(f[1], Term(Repr::Int(0))); // version
+        // version: OTP probe shows 'two-prime' atom (PKCS1-Version named integer 0).
+        assert!(
+            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "two-prime"),
+            "version must be atom 'two-prime' (OTP PKCS1-Version named integer), got {:?}",
+            f[1]
+        );
     }
 
     #[test]
@@ -1045,7 +1069,8 @@ mod tests {
         )
         .unwrap();
         // Must decode to the inner RSAPrivateKey:
-        // {'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
+        // {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
+        // OTP probe (OTP 29.0.1): version field is atom 'two-prime' (PKCS1-Version named integer 0).
         let Repr::Tuple(ref f) = result.0 else {
             panic!("expected tuple, got {:?}", result)
         };
@@ -1054,7 +1079,11 @@ mod tests {
             matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
             "tag must be RSAPrivateKey"
         );
-        assert_eq!(f[1], Term(Repr::Int(0)), "version must be 0");
+        assert!(
+            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "two-prime"),
+            "version must be atom 'two-prime', got {:?}",
+            f[1]
+        );
         assert!(
             matches!(&f[2].0, Repr::Int(_) | Repr::BigInt(_)),
             "N must be integer"
