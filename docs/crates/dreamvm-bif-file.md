@@ -153,6 +153,34 @@ read + write surface. Unrecognised `file:*` MFAs fall through to autoload
 variable is set (modern Linux/macOS). Matches OTP's `PRIMITIVE_UTF8_CHECK`
 branch in `erl_sys_common_misc.c`.
 
+### `{time, bogus}` badarg parity + chrono removal
+
+`read_file_info/2` and `read_link_info/2` previously coerced any
+unrecognised `{time, T}` value to `local` and returned `{ok, #file_info{}}`.
+OTP's `prim_file.erl:read_info_1/3` stats first, then calls `adjust_times/2`
+which clause-errors on unknown time atoms; `read_info_1`'s `catch error:_`
+converts that to `{error, badarg}`. A missing path still returns
+`{error, enoent}` because the stat runs before the conversion.
+
+Fix: `time_opt_from_opts` resolves opts to `TimeOpt::Known(f)` or
+`TimeOpt::Badarg`; `read_file_info_with_time_opt` and
+`read_link_info_with_time_opt` stat first, then check `TimeOpt::Badarg`
+before returning. Pinned by four new integration tests:
+- `prim_file_read_file_info_2_bogus_time_on_existing_file_is_badarg`
+- `prim_file_read_file_info_2_bogus_time_on_missing_file_is_enoent`
+- `prim_file_read_link_info_2_bogus_time_on_existing_file_is_badarg`
+- `prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent`
+
+The fix also retires the duplicate chrono time rendering in `reply.rs`:
+time conversions (`localtime_r` / `gmtime_r`) are delegated to
+`erly_file_host_core::fs_ops::read_file_info`, which uses the same syscall
+path as C BEAM. chrono is removed as a dependency; `reply.rs`'s
+`file_time_term` now directly encodes the `FileTime::Posix` /
+`FileTime::Calendar` variants that `fs_ops` returns. This also retires
+chrono's second edge divergence: its `Local` falls back to UTC on a missing
+or unparseable `TZ` environment variable, where OTP and erly use
+`localtime_r`.
+
 ## Definition of done (Phase 1) -- shipped
 
 - `prim_file:*` + `erl_prim_loader:read_file/1` BIFs registered and
@@ -276,26 +304,6 @@ amendment in ADR 0012.
   deferred -- they ship in Chain F; see `BIF_REGISTRY` in `dispatch.rs`.)
 - **`prim_file:write_file_info/{2,3}`.** Write stat metadata (mtime, mode,
   etc.). Not on any current boot path; deferred until a consumer surfaces.
-- **`{time, T}` badarg parity in `read_file_info/2` / `read_link_info/2`
-  (+ retire the duplicate chrono time rendering).** v0.6-IN divergence:
-  `time_format_from_opts` coerces an unrecognised time value -- `{time,
-  bogus}`, `{time, 42}`, or a bare `time` key (OTP's `proplist_get_value`
-  returns `true` for it) -- to `local` and replies `{ok, Info}`. OTP stats
-  first, then `adjust_times` clause-errors on the unknown `TimeType` and
-  `read_info_1`'s `catch error:_` converts it to `{error, badarg}`
-  (`erts/preloaded/src/prim_file.erl`); a missing path still surfaces
-  `{error, enoent}` because the stat runs before the conversion. Surfaced
-  by the 2026-06 erly sync: `erly-file-host-core` now models exactly this
-  (`TimeOption::Badarg`, stat-first ordering) and `fs_ops::read_file_info`
-  takes a `FileTimeFormat`. Fix shape: resolve `Opts` to
-  format-or-badarg, stat first, and delegate time rendering to
-  `fs_ops::read_file_info(path, FileTimeFormat)` -- which also retires the
-  duplicate chrono conversion in `reply.rs` and its second edge
-  divergence: chrono's `Local` falls back to UTC on a missing or
-  unparseable `TZ`, where OTP and erly use `localtime_r`. chrono's only
-  user in this crate is `reply.rs`, so the dep goes too. Failing
-  differential test first: `{time, bogus}` on an existing file ->
-  `{error, badarg}`; same opts on a missing path -> `{error, enoent}`.
 
 ## Dependencies
 

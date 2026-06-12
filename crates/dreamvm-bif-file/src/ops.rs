@@ -52,8 +52,8 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    TimeFormat, error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist,
-    ok_charlist_list, ok_file_info,
+    error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list,
+    ok_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -140,7 +140,7 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
 /// system's local timezone.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
-    read_file_info_with_time(&filename, TimeFormat::Local)
+    read_file_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
 }
 
 // ---------------------------------------------------------------------------
@@ -151,39 +151,72 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 ///
 /// `Opts` carries `{time, posix | local | universal}` (default `local` per
 /// OTP `prim_file.erl:650`). The `time` value selects the encoding of the
-/// `atime` / `mtime` / `ctime` fields (`prim_file.erl:909-912`); other
-/// `Opts` entries are inert (`raw` is accepted but does not affect the
-/// reply shape -- it is purely a transport hint on the BEAM-side).
+/// `atime` / `mtime` / `ctime` fields; other `Opts` entries are inert.
+/// An unrecognised `{time, Atom}` yields `{error, badarg}` (stat runs first,
+/// consistent with OTP's `adjust_times` raising inside the `catch error:_ ->`
+/// handler at `prim_file.erl:657-664`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
-    read_file_info_with_time(&filename, time_format_from_opts(&opts)?)
+    read_file_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
 }
 
-fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
-    // OTP `file:read_file_info/1,2` (and thus `prim_file:read_file_info/1,2`)
-    // always returns `{ok, Info} | {error, Reason}` -- it NEVER throws.  When
-    // the filename argument is not a valid path (e.g. a list of tuples as
-    // `filelib:is_file/1` passes when `mime_types` is a proplist), C BEAM
-    // returns `{error, badarg}`.  DREAM must do the same; propagating the
-    // exception as a throw diverges from BEAM and crashes callers that only
-    // pattern-match on the `{error, _}` return shape (e.g. `filelib:do_is_file`
-    // matching `_` -> false).
-    //
+/// Stat an existing file and render the `#file_info{}` reply with the given
+/// `TimeOpt`.
+///
+/// OTP stat-first ordering (`prim_file.erl:657-664`):
+/// - The stat (`read_info_nif`) runs before `adjust_times`.
+/// - A missing path returns `{error, enoent}` regardless of `time` option.
+/// - `adjust_times` with an unrecognised `TimeType` raises `function_clause`,
+///   caught as `{error, badarg}`.
+///
+/// DREAM delegates time rendering to `erly_file_host_core::fs_ops::read_file_info`
+/// with the resolved `FileTimeFormat` rather than doing a chrono conversion
+/// post-stat. This matches erly's `localtime_r`-backed local-time rendering
+/// (chrono's `Local` may fall back to UTC on a missing `TZ`, diverging from
+/// OTP; erly's implementation uses `localtime_r` directly as C BEAM does).
+fn read_file_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
     // OTP source: `prim_file_nif.c::read_info_nif` returns `{error, badarg}`
-    // for a non-path argument; `file.erl:check_and_call` forwards that value
-    // unchanged.  `filelib:eval_read_file_info/2` passes the value through
-    // without catching it; `filelib:do_is_file/2` catches any non-ok result
-    // in its wildcard arm and returns `false`.
+    // for a non-path argument; callers that only pattern-match on `{error, _}`
+    // (e.g. `filelib:do_is_file`) must not see a raised exception here.
     let Ok(path) = extract_path(filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    // Request raw POSIX seconds from the host; the BEAM-surface encoding
-    // (calendar tuple vs integer, per the caller's `{time, _}` option) is
-    // rendered by `ok_file_info` / `file_time` in reply.rs.
-    match fs_ops::read_file_info(&path, FileTimeFormat::Posix) {
-        Ok(info) => Ok(ok_file_info(info, time)),
+
+    // Stat first.  If the path does not exist, return `{error, enoent}` (or
+    // the appropriate posix code) regardless of `time_opt`.
+    let fmt = match time_opt {
+        TimeOpt::Known(f) => f,
+        // Badarg: stat first, fail with badarg only if stat succeeds.
+        // Pass `FileTimeFormat::Posix` to minimise work when we'll discard the result.
+        TimeOpt::Badarg => {
+            return match fs_ops::read_file_info(&path, FileTimeFormat::Posix) {
+                Ok(_info) => Ok(error_named_reason("badarg")),
+                Err(p) => Ok(error_posix(p)),
+            };
+        }
+    };
+
+    match fs_ops::read_file_info(&path, fmt) {
+        Ok(info) => Ok(ok_file_info(info)),
         Err(p) => Ok(error_posix(p)),
     }
+}
+
+/// The resolved `{time, _}` value from a `read_file_info/2` / `read_link_info/2`
+/// opts proplist.
+///
+/// Mirrors `erly_file_host_core::request::TimeOption` but lives here to avoid
+/// a cross-crate dep at this layer.
+///
+/// - `Known(fmt)` -- `posix`, `local`, or `universal`.
+/// - `Badarg` -- the `{time, _}` entry is present but the value is not one of
+///   the three recognised atoms. OTP's `adjust_times/2` has no clause for an
+///   unknown `TimeType`, so it raises `function_clause` which is caught by
+///   `read_info_1`'s outer `catch error:_ -> {error, badarg}`.
+///   (`erts/preloaded/src/prim_file.erl:683-691`)
+enum TimeOpt {
+    Known(FileTimeFormat),
+    Badarg,
 }
 
 /// Resolve the `{time, _}` entry from `Opts`, defaulting to `local`.
@@ -204,14 +237,23 @@ fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, E
 /// So a non-list `Opts` (atom, tuple, integer, ...) -- or an improper tail
 /// reached mid-traversal -- matches no clause and raises `function_clause`.
 /// A proper list whose entries do not match `{time, _}` falls through to the
-/// `local` default. We mirror that exactly: `Err(function_clause)` for the
-/// no-clause cases, `Ok(TimeFormat)` otherwise.
-fn time_format_from_opts(opts: &Term) -> Result<TimeFormat, Exception> {
+/// `local` default.
+///
+/// An unrecognised time value (e.g. `{time, bogus}`) is returned as
+/// `Ok(TimeOpt::Badarg)` -- the stat runs first, and only if it succeeds does
+/// `adjust_times` raise `function_clause` → `{error, badarg}`.  A missing path
+/// therefore surfaces `{error, enoent}` even when the time option is bogus
+/// (stat-first ordering, `prim_file.erl:657-664`).
+///
+/// We mirror that exactly: `Err(function_clause)` for the no-clause cases,
+/// `Ok(TimeOpt::Badarg)` for an unrecognised time atom,
+/// `Ok(TimeOpt::Known(fmt))` otherwise.
+fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
     let mut cur = opts;
     loop {
         match &cur.0 {
             // proplist_get_value(_, [], Default) -> Default.
-            Repr::Nil => return Ok(TimeFormat::Local),
+            Repr::Nil => return Ok(TimeOpt::Known(FileTimeFormat::Local)),
             Repr::Cons(pair) => {
                 // Match `{time, Value}` (the `[{Key, Value} | _]` clause).
                 if let Repr::Tuple(elems) = &pair.0.0
@@ -221,11 +263,14 @@ fn time_format_from_opts(opts: &Term) -> Result<TimeFormat, Exception> {
                 {
                     return Ok(match &elems[1].0 {
                         Repr::Atom(val) => match val.atom().as_str() {
-                            "posix" => TimeFormat::Posix,
-                            "universal" => TimeFormat::Universal,
-                            _ => TimeFormat::Local,
+                            "posix" => TimeOpt::Known(FileTimeFormat::Posix),
+                            "universal" => TimeOpt::Known(FileTimeFormat::Universal),
+                            "local" => TimeOpt::Known(FileTimeFormat::Local),
+                            // Any other atom: badarg after stat succeeds.
+                            _ => TimeOpt::Badarg,
                         },
-                        _ => TimeFormat::Local,
+                        // Non-atom time value: same badarg path as unknown atom.
+                        _ => TimeOpt::Badarg,
                     });
                 }
                 // Any other head: recurse on the tail (`[_Other | Rest]`).
@@ -593,7 +638,7 @@ pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
 /// -> `read_info_nif(Path, 0)` (0 = lstat, 1 = stat).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception> {
-    read_link_info_with_time(&filename, TimeFormat::Local)
+    read_link_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,19 +650,32 @@ pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception>
 /// lstat with optional `{time, posix | local | universal}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
-    read_link_info_with_time(&filename, time_format_from_opts(&opts)?)
+    read_link_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
 }
 
-fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
-    // Like `read_file_info`, OTP's `read_link_info/1,2` route through
-    // `read_info_1`, which catches `error:_ -> {error, badarg}` for a non-path
-    // argument (`erts/preloaded/src/prim_file.erl:652-664`); it never throws.
+/// Lstat an existing path and render the `#file_info{}` reply with the given
+/// `TimeOpt`.
+///
+/// Same stat-first + badarg ordering as `read_file_info_with_time_opt`.
+/// OTP reference: `prim_file.erl:652-664` `read_link_info/1,2` ->
+/// `read_info_1(Name, 0, ...)` (0 = lstat, 1 = stat).
+fn read_link_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
     let Ok(path) = extract_path(filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    // Raw POSIX seconds from the host; see `read_file_info_with_time`.
-    match fs_ops::read_link_info(&path, FileTimeFormat::Posix) {
-        Ok(info) => Ok(ok_file_info(info, time)),
+
+    let fmt = match time_opt {
+        TimeOpt::Known(f) => f,
+        TimeOpt::Badarg => {
+            return match fs_ops::read_link_info(&path, FileTimeFormat::Posix) {
+                Ok(_info) => Ok(error_named_reason("badarg")),
+                Err(p) => Ok(error_posix(p)),
+            };
+        }
+    };
+
+    match fs_ops::read_link_info(&path, fmt) {
+        Ok(info) => Ok(ok_file_info(info)),
         Err(p) => Ok(error_posix(p)),
     }
 }

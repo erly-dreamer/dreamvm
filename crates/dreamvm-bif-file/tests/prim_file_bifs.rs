@@ -638,6 +638,126 @@ fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
 }
 
 // ---------------------------------------------------------------------------
+// {time, bogus} badarg parity -- OTP differential tests
+//
+// OTP `prim_file:read_file_info/2` (and `read_link_info/2`) call
+// `adjust_times(FileInfo, TimeType)` which pattern-matches on the known time
+// types.  An unrecognised `TimeType` atom (anything other than `posix`,
+// `local`, `universal`) has no matching clause in `adjust_times`, raising
+// `function_clause` inside the body's `try`/`catch error:_ -> {error, badarg}`
+// (`erts/preloaded/src/prim_file.erl:657-664`).
+//
+// OTP further performs the *stat first, adjust times second* ordering:
+// a missing path with a bogus time option returns `{error, enoent}` (the stat
+// fires and fails before `adjust_times` runs), not `{error, badarg}`.
+//
+// Verified against OTP 29.0.1:
+//   erl -eval 'R = prim_file:read_file_info("/etc/hostname", [{time, bogus}]),
+//              io:format("~w~n", [R]), halt().'
+//   -> {error,badarg}
+//   erl -eval 'R = prim_file:read_file_info("/no/such", [{time, bogus}]),
+//              io:format("~w~n", [R]), halt().'
+//   -> {error,enoent}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_read_file_info_2_bogus_time_on_existing_file_is_badarg() {
+    // RED: prior to fix, DREAM coerced `bogus` to `local` and returned `{ok, Info}`.
+    // OTP contract: `{error, badarg}` for any unrecognised time atom.
+    //
+    // OTP source: `prim_file.erl:657-664` `read_info_1/3` -> `adjust_times/2`;
+    // `adjust_times` has no clause for unknown `TimeType` -> `function_clause`
+    // -> caught by `catch error:_ -> {error, badarg}`.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bogus_time.txt", b"x");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), opts])
+            .expect("bogus time on existing file must return, not raise"),
+    );
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("badarg")]),
+        "bogus time atom on existing file: OTP returns {{error, badarg}}"
+    );
+}
+
+#[test]
+fn prim_file_read_file_info_2_bogus_time_on_missing_file_is_enoent() {
+    // OTP stat-first ordering: stat runs before `adjust_times`, so a missing
+    // path returns `{error, enoent}` even when the time option is bogus.
+    //
+    // OTP source: `prim_file.erl:657-664`:
+    //   read_info_1(Name, FollowLinks, TimeType) ->
+    //     try
+    //       case read_info_nif(encode_path(Name), FollowLinks) of
+    //         {error, Reason} -> {error, Reason};   <-- enoent fires here
+    //         FileInfo -> {ok, adjust_times(FileInfo, TimeType)}  <-- bogus atom here
+    //       end
+    //     catch
+    //       error:_ -> {error, badarg}
+    //
+    // Verified against OTP 29.0.1:
+    //   prim_file:read_file_info("/no/such", [{time, bogus}]) -> {error,enoent}
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("nope.txt");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes()), opts])
+            .expect("must return, not raise"),
+    );
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("enoent")]),
+        "missing path + bogus time: OTP returns {{error, enoent}} (stat-first ordering)"
+    );
+}
+
+#[test]
+fn prim_file_read_link_info_2_bogus_time_on_existing_file_is_badarg() {
+    // Same `adjust_times` path as `read_file_info/2`.
+    // OTP source: `prim_file.erl:653-655` `read_link_info/2` ->
+    // `read_info_1(Name, 0, proplist_get_value(time, Opts, local))`.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bogus_link_time.txt", b"x");
+
+    let bif = lookup("prim_file", "read_link_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), opts])
+            .expect("bogus time on existing file must return, not raise"),
+    );
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("badarg")]),
+        "bogus time atom on existing file: OTP returns {{error, badarg}}"
+    );
+}
+
+#[test]
+fn prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent() {
+    // Same stat-first ordering as `read_file_info/2`.
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("nope_link.txt");
+
+    let bif = lookup("prim_file", "read_link_info", 2);
+    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes()), opts])
+            .expect("must return, not raise"),
+    );
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("enoent")]),
+        "missing path + bogus time: OTP returns {{error, enoent}} (stat-first ordering)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // v0.6 Chain F: write side differential oracle tests.
 //
 // Each test stages a real on-disk condition and asserts the BIF returns the
