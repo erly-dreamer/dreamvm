@@ -167,6 +167,30 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
     Ok(term)
 }
 
+/// `error_logger:warning_map/0` -> `warning`.
+///
+/// OTP source: `lib/kernel/src/error_logger.erl:180` -- NIF stub backed by
+/// `erts/emulator/beam/erl_bif_info.c:4327` (`error_logger_warning_map_0`);
+/// listed in `erts/emulator/beam/bif.tab:471`.
+///
+/// Returns the atom that OTP's `-W` flag selects for warning-level events:
+/// `warning` (default), `error`, or `info`. DREAM has no `-W` flag
+/// plumbing; the default is always `warning`.
+///
+/// Called by `error_logger:maybe_map_warnings/3` (`error_logger.erl:332`)
+/// when a warning-level event is routed through the legacy gen_event path.
+/// Returning `warning` is correct for the default configuration and keeps
+/// `maybe_map_warnings/3` on the fast (no-op remap) path.
+///
+/// OTP default: `erts_error_logger_warnings = am_warning`
+/// (`erts/emulator/beam/erl_init.c:1352`).
+#[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_map", arity = 0, cost = 1)]
+pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        Atom::from_utf8(b"warning").expect("static atom"),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // error_logger:* legacy SASL surface -- DROPPED (option (a) extension).
 // ---------------------------------------------------------------------------
@@ -242,5 +266,19 @@ mod tests {
             got_nested, nested,
             "nested term must pass through unchanged"
         );
+    }
+
+    /// `error_logger:warning_map/0` returns the atom `warning`.
+    ///
+    /// OTP `erl_init.c:1352` sets the default to `am_warning`; `erl_bif_info.c:4327`
+    /// returns it. DREAM has no `-W` flag, so `warning` is always correct.
+    /// This test pins the default so any future env-aware wiring is a deliberate change.
+    #[test]
+    fn warning_map_returns_warning_atom() {
+        let got = bif_error_logger_warning_map_0_inner().expect("infallible accessor");
+        match &got.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "warning"),
+            other => panic!("expected atom `warning`, got {other:?}"),
+        }
     }
 }

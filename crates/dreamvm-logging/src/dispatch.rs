@@ -26,7 +26,7 @@ use dreamvm_term::Term;
 
 use crate::bifs::{
     bif_dream_internal_emit_log_event_1_inner, bif_error_logger_get_format_depth_0_inner,
-    bif_error_logger_limit_term_1_inner,
+    bif_error_logger_limit_term_1_inner, bif_error_logger_warning_map_0_inner,
 };
 
 /// The BIF function-pointer type (mirrors `dreamvm-bif-erlang::BifFn`).
@@ -65,6 +65,11 @@ fn shim_el_limit_term_1(args: &[Term]) -> Result<dreamvm_error::BifReturn, Excep
     bif_error_logger_limit_term_1_inner(args[0].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
+fn shim_el_warning_map_0(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_error_logger_warning_map_0_inner().map(dreamvm_error::BifReturn::Term)
+}
+
 // ---------------------------------------------------------------------------
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
@@ -97,6 +102,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 1,
         func: shim_el_limit_term_1,
+    },
+    BifEntry {
+        module: "error_logger",
+        function: "warning_map",
+        arity: 0,
+        cost: 1,
+        func: shim_el_warning_map_0,
     },
     // --- error_logger: chain-bypassing SASL shims DROPPED (option (a)
     // extension; see bifs.rs for the rationale). error_logger.beam's
