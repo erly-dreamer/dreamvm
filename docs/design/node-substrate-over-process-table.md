@@ -639,9 +639,15 @@ re-mint it. The change is mechanical and entirely additive at the call
 sites; it does not alter the two-half drive model or any `HostOp`.
 
 > Implementation note for the code lane: this touches `dreamvm-process`,
-> `dreamvm-sched`, and `dreamvm-host-runtime` and is a docs-decided,
-> code-pending fix. It is a single cohesive chunk (call it **C6** in the
-> sequence below), independent of the host-ordering work.
+> `dreamvm-sched`, and `dreamvm-host-runtime`. It is a single cohesive chunk
+> (**C6** in the sequence below), independent of the host-ordering work.
+> **Landed:** `ProcessTable` holds `Arc<PidGenerator>`,
+> `ProcessTable::arc_pid_gen()` / `Scheduler::arc_pid_gen()` mirror
+> `arc_atom_table()`, and `SubstrateWiring` sources its generator from
+> `sched.arc_pid_gen()`. A `dreamvm-process` table-test interleaves host
+> mints (via `arc_pid_gen()`) with table spawns and asserts no collision.
+> `ProcessTable::with_arc_pid_gen` is the `Arc` constructor; the by-value
+> `with_pid_gen` still works (it wraps in an `Arc` internally).
 
 ### Decision 2 -- widen the seams; the trait changes only for spawn reply
 
@@ -872,7 +878,7 @@ hook guards it.
 | Chunk | Host | New seam capability | Gated on |
 | --- | --- | --- | --- |
 | C5 | conformance hook | none | C4 (done) |
-| C6 | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
+| C6 (done) | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
 | C7 | code | none | C5 |
 | C8 | io | `HostOp::Send { from }` (Decision 2a) | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |

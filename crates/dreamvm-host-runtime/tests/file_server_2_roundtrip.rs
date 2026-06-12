@@ -30,13 +30,12 @@
 //!    the caller `Waiting -> Runnable` (the parked `receive {Mref, Reply}`
 //!    would now match).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
-use dreamvm_process::{PidGenerator, ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Repr, Term as DreamTerm};
@@ -90,15 +89,17 @@ fn local_gen_call_to_file_server_2_round_trips() {
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
     // (2) Register file_server_2 -> supervisor_pid and launch the drive task.
-    //     The Tx mints host self-pids from a generator on the same node;
-    //     file_server_2 stays bound to supervisor_pid (the host's own duplicate
-    //     registration loses the race -- see the module doc).
+    //     The Tx mints host self-pids from the SAME generator the table spawns
+    //     from (`sched.arc_pid_gen()`, ADR 0015 C6), so a host self-pid can
+    //     never collide with a table-spawned pid; file_server_2 stays bound to
+    //     supervisor_pid (the host's own duplicate registration loses the race
+    //     -- see the module doc).
     SupervisedFileHost::start(
         supervisor_pid.clone(),
         inbound,
         SubstrateWiring {
             host_op_tx: sched.host_op_sender(),
-            pid_gen: Arc::new(PidGenerator::new(atom(NODE))),
+            pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
         },
         FileRoot::new(dir.path().to_path_buf()),

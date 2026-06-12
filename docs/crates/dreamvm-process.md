@@ -138,7 +138,15 @@ Exit signal semantics cited from OTP source:
 - `ProcessTable`: in-VM process registry. Coordinates spawn, exit
   propagation, link/monitor dispatch at v0.2 (single-scheduler).
 - `PidGenerator`: monotonically-increasing local PID counter. Issues
-  `erly_symbols::Pid` values per ADR 0004.
+  `erly_symbols::Pid` values per ADR 0004. `next(&self)` is atomic
+  (interior-mutable). The `ProcessTable` holds it as `Arc<PidGenerator>`
+  and exposes `arc_pid_gen()` (mirroring the shared `Arc<AtomTable>` /
+  `arc_atom_table()`), so an in-process erly host (`dreamvm-node-substrate`'s
+  `DreamSubstrateTx`) mints self-pids from the SAME counter the table spawns
+  from -- no colliding pids (ADR 0015 C6). Sharing a pure counter is
+  ADR-0014-safe: it is not the mutable runtime state ADR 0014 forbids
+  sharing. `with_arc_pid_gen` is the `Arc` constructor; `with_pid_gen` still
+  takes a `PidGenerator` by value (wrapping it internally).
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.

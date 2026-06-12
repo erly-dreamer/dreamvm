@@ -998,6 +998,17 @@ impl Scheduler {
         Arc::clone(&self.env.atom_table)
     }
 
+    /// Return a clone of this node's `Arc<PidGenerator>` -- the SAME generator
+    /// the owning `ProcessTable` spawns from.
+    ///
+    /// Feeds the in-process erly host seam: a `SubstrateWiring` built from this
+    /// hands `DreamSubstrateTx` the table's generator, so a host's minted
+    /// self-pid can never collide with a table-spawned pid (ADR 0015 C6).
+    /// Mirrors [`Self::arc_atom_table`].
+    pub fn arc_pid_gen(&self) -> Arc<dreamvm_process::PidGenerator> {
+        self.process_table().arc_pid_gen()
+    }
+
     /// Lock the `ControllerSet` and return a guard together with a reference
     /// to the ETS registry lock, for boot-time config seeders and AC-state
     /// inspection.

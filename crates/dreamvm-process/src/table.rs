@@ -553,7 +553,17 @@ pub struct ProcessTable {
     /// All live processes, keyed by canonical PID.
     processes: HashMap<ErlPid, Process>,
     /// PID generator for this node.
-    pid_gen: PidGenerator,
+    ///
+    /// Held as `Arc<PidGenerator>` so an in-process erly host (the
+    /// `dreamvm-node-substrate` `DreamSubstrateTx`) mints its self-pids from
+    /// the SAME counter the table spawns from -- otherwise two independent
+    /// atomic counters starting at the same state would mint colliding
+    /// `ErlPid`s (ADR 0015 C6). `PidGenerator::next(&self)` is already atomic
+    /// (interior-mutable), so the `Arc` shares the counter lock-free with no
+    /// API change. This is the same status as the shared `Arc<AtomTable>`
+    /// below: a pure counter is not runtime state, so ADR 0014's
+    /// by-value-table rule is unaffected.
+    pid_gen: Arc<PidGenerator>,
     /// Shared atom table (needed for EXIT/DOWN message construction).
     ///
     /// Held as `Arc<AtomTable>` so the `Scheduler` and `ProcessTable` share
@@ -779,7 +789,7 @@ impl ProcessTable {
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self {
             processes: HashMap::new(),
-            pid_gen: PidGenerator::local(),
+            pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
             pending_dist_sends: Vec::new(),
@@ -805,6 +815,17 @@ impl ProcessTable {
     /// consult. This closes the gap where refs always carried `nonode@nohost`
     /// even after `Scheduler::with_node` was used to stamp live-identity pids.
     pub fn with_pid_gen(pid_gen: PidGenerator, atom_table: Arc<AtomTable>) -> Self {
+        Self::with_arc_pid_gen(Arc::new(pid_gen), atom_table)
+    }
+
+    /// Create a table from an already-shared `Arc<PidGenerator>`.
+    ///
+    /// The `Arc` variant of [`Self::with_pid_gen`]: the caller keeps a clone
+    /// of the same generator (via [`Self::arc_pid_gen`] or by constructing the
+    /// `Arc` itself) so an in-process host mints self-pids from the same
+    /// counter the table spawns from (ADR 0015 C6). The timer wheel still
+    /// inherits the generator's node atom so timer refs carry the live name.
+    pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
             processes: HashMap::new(),
@@ -1099,6 +1120,18 @@ impl ProcessTable {
     /// HashMap.
     pub fn local_node(&self) -> &erly_symbols::Atom {
         self.pid_gen.node()
+    }
+
+    /// Return a clone of the `Arc<PidGenerator>` for callers that need to mint
+    /// pids from the SAME counter this table spawns from.
+    ///
+    /// The in-process erly host seam (`dreamvm-node-substrate`'s
+    /// `DreamSubstrateTx`) feeds its `local_pid` ops from this so a host's
+    /// self-pid can never collide with a table-spawned pid (ADR 0015 C6).
+    /// Mirrors [`Self`]'s `Arc<AtomTable>` sharing and the scheduler's
+    /// `arc_atom_table()` / `arc_pid_gen()` accessors.
+    pub fn arc_pid_gen(&self) -> Arc<PidGenerator> {
+        Arc::clone(&self.pid_gen)
     }
 
     /// Whether `target` is owned by *this* scheduler's table (the pid-home
@@ -2606,6 +2639,44 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).expect("process must be in table");
         assert_eq!(proc.status, ProcessStatus::Runnable);
+    }
+
+    /// ADR 0015 C6: an in-process host minting self-pids from the table's
+    /// shared `Arc<PidGenerator>` must never collide with a table-spawned pid.
+    ///
+    /// This is the regression guard for the bug C6 fixes: before the field
+    /// became `Arc<PidGenerator>`, the host's `DreamSubstrateTx` held a
+    /// *separate* generator that started at the same counter state, so a
+    /// host mint and a table spawn would issue identical `ErlPid`s. Sharing
+    /// the one Arc means the atomic counter is single-source: interleaved
+    /// mints from both faces are all distinct.
+    #[test]
+    fn host_minted_and_table_spawned_pids_never_collide() {
+        use std::collections::HashSet;
+
+        let mut t = table();
+        // The host's view: the SAME generator the table spawns from.
+        let host_gen = t.arc_pid_gen();
+        assert!(
+            Arc::ptr_eq(&host_gen, &t.pid_gen),
+            "arc_pid_gen must hand out the table's own generator, not a clone of the value"
+        );
+
+        let mut seen: HashSet<ErlPid> = HashSet::new();
+        // Interleave host mints (off-scheduler self-pid allocation) with table
+        // spawns (on-scheduler process creation); every pid must be unique.
+        for _ in 0..500 {
+            let host_pid = host_gen.next();
+            assert!(
+                seen.insert(host_pid.clone()),
+                "host-minted pid {host_pid:?} collided"
+            );
+            let table_pid = t.spawn(SpawnOpts::default());
+            assert!(
+                seen.insert(table_pid.clone()),
+                "table-spawned pid {table_pid:?} collided with a host-minted pid"
+            );
+        }
     }
 
     #[test]
