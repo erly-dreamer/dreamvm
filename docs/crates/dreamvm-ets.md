@@ -34,7 +34,7 @@ is deferred.
 - Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
   for `ordered_set`.
 - Table-level `RwLock` for concurrent read access.
-- Core BIFs shipped (39 registry entries: 37 regular `ets:*/N` MFAs in
+- Core BIFs shipped (46 registry entries: 44 regular `ets:*/N` MFAs in
   `ETS_BIF_REGISTRY` + 2 higher-order MFAs, `foldl/3` / `foldr/3`, in
   `ETS_HO_BIF_REGISTRY`):
   - `ets:new/2` -- table creation with full option parsing
@@ -56,6 +56,25 @@ is deferred.
   - `ets:delete/2` -- delete all objects by key.
   - `ets:delete_object/2` -- delete specific object.
   - `ets:first/1`, `ets:next/2`, `ets:last/1`, `ets:prev/2` -- iteration.
+  - `ets:first_lookup/1`, `ets:last_lookup/1`, `ets:next_lookup/2`,
+    `ets:prev_lookup/2` -- OTP-25 combined iterate+lookup: return
+    `{Key, [Object]}` (the object list is ALWAYS a proper list -- one
+    element for set/ordered_set, every object for bag/duplicate_bag) for
+    the reached key, or `'$end_of_table'`. They reuse the same navigation
+    (`Table::first`/`next`/`last`/`prev`) + `Table::lookup` machinery as the
+    plain iterators (no parallel cursor); `next_lookup`/`prev_lookup` look up
+    the RETURNED key, and OTP returns the successor/predecessor of a missing
+    key for ordered tables. `EtsRegistry::{first,last,next,prev}_lookup` via
+    the `key_lookup_pair` helper. OTP: `ets.erl::first_lookup/1` (line 471),
+    `last_lookup/1` (851), `next_lookup/2` (1472), `prev_lookup/2` (1523).
+  - `ets:delete_all_objects/1` -- clear every object but KEEP the table
+    (vs `delete/1` which destroys it); returns `true`. The table identity,
+    options, ownership, and name index survive, so `ets:info(T, size)`
+    becomes `0` and a subsequent insert succeeds. `Table::clear` empties the
+    backing store under the write lock; requires write access.
+    OTP: `ets.erl::delete_all_objects/1` (line 387) routes through the
+    `ets:internal_delete_all/2` BIF (`erl_db.c::ets_internal_delete_all_2`);
+    DREAM exposes the public arity directly.
   - `ets:tab2list/1` -- all objects as BEAM list.
   - `ets:info/1`, `ets:info/2` -- table introspection.
   - `ets:select/2` -- match-spec query (compiler + interpreter wired).
@@ -205,20 +224,27 @@ is deferred.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 37 regular
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 44 regular
   `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
   interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
   `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
-  bytecode can call all 39 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  bytecode can call all 46 wired ETS BIFs via the `call_ext` / `call_ext_only`
   dispatch path (A5 fix-pass; wired in `dreamvm-sched`). The B5 chunk added
   `select/3`, `select/1`, `select_delete/2`, `match_delete/2`. The v0.6 ETS
   BIF surface chunk added `select_count/2`, `rename/2`, `take/2`,
   `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`, `match_spec_run/2`,
-  `repair_continuation/2`.
+  `repair_continuation/2`. The stdlib-sweep gap-fill added the OTP-25
+  combined iterate+lookup family (`first_lookup/1`, `last_lookup/1`,
+  `next_lookup/2`, `prev_lookup/2`) and `delete_all_objects/1`.
 - Differential oracle entries in `tests/oracles/ets_oracle.toml` and
   `tests/oracle.rs` (all green). The v0.6 ETS BIF surface chunk added 22
   oracle entries and 24 new oracle tests covering the
-  8 new BIFs, all verified against OTP 29.0.1 source. The B5 chunk added Tracker-shaped vectors:
+  8 new BIFs, all verified against OTP 29.0.1 source. The stdlib-sweep
+  gap-fill added 6 oracle entries + 6 oracle tests for the
+  `*_lookup` family and `delete_all_objects/1` (return shape `{Key,
+  [Object]}`/`'$end_of_table'`, set/ordered_set/bag ordering, and the
+  clear-but-keep semantics), live-verified against OTP 29.0.1.
+  The B5 chunk added Tracker-shaped vectors:
   `select/3` batching + `select/1` continuation, `select_delete/2` count +
   actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
   and the `{rep}` constant-tuple-constructor guard, on ordered_set and
@@ -394,6 +420,18 @@ is deferred.
 - [x] `ets:select_count/2` -- count matching objects (v0.6 BIF surface chunk).
 - [x] `ets:rename/2` -- rename a named table (v0.6 BIF surface chunk).
 - [x] `ets:take/2` -- atomic remove + return for key (v0.6 BIF surface chunk).
+- [x] `ets:first_lookup/1`, `ets:last_lookup/1`, `ets:next_lookup/2`,
+      `ets:prev_lookup/2` -- OTP-25 combined iterate+lookup; return
+      `{Key, [Object]}` (object list always proper, every object for
+      bag/duplicate_bag) or `'$end_of_table'`, reusing the existing
+      navigation + lookup machinery (stdlib-sweep gap-fill). Shapes +
+      ordering pinned live against OTP 29.0.1; 8 unit + 6 oracle tests;
+      red-before-green confirmed.
+- [x] `ets:delete_all_objects/1` -- clear all objects, KEEP the table;
+      returns `true` (vs `delete/1` which destroys it). `Table::clear`
+      empties the backing store under the write lock (stdlib-sweep
+      gap-fill). Verified vs OTP 29.0.1: `true`, size 0, table survives a
+      fresh insert; 2 unit + 1 oracle test; red-before-green confirmed.
 - [x] `ets:safe_fixtable/2` -- no-op stub with correct OTP input validation;
       real fixation deferred to multi-scheduler (v0.6 BIF surface chunk).
 - [x] `ets:setopts/2` -- post-creation option mutation: heir and protection

@@ -444,17 +444,19 @@ verification; OTP source map `nif_error` lines -> function names.
   deferred section for the engineering reason and ADR 0009 context.
 
 `ets` module:
-- `ets:delete_all_objects/1` -- pure-Erlang wrapper calls
-  `ets:internal_delete_all/2` (BIF-backed, `ets.erl:392-397`); neither
-  is registered in DREAM's `ETS_BIF_REGISTRY`. Commonly used for
-  cache-flush and mnesia. Fix: add `internal_delete_all/2` shim +
-  `delete_all_objects/1` to `crates/dreamvm-ets/src/ets_bif_table.rs`.
-- `ets:first_lookup/1`, `ets:last_lookup/1`, `ets:next_lookup/2`,
-  `ets:prev_lookup/2` -- combined iterate+lookup BIFs added in OTP 25;
-  BIF-backed (`ets.erl:471,851,1472,1523`). Used for single-step
-  traversal without a second `ets:lookup/2` call. Fix: add to
-  `ets_bif_table.rs`; return `{Key, Objects}` tuples from the existing
-  ordered-store iterator.
+- RESOLVED (stdlib-sweep gap-fill): `ets:delete_all_objects/1` -- clears
+  all objects, keeps the table, returns `true`. DREAM exposes the public
+  arity directly (`Table::clear` under the write lock) rather than the
+  `internal_delete_all/2` shim; behaviourally equivalent. Registered in
+  `ETS_BIF_REGISTRY` + `EtsRegistry::delete_all_objects`; 2 unit + 1
+  oracle test, red-before-green vs OTP 29.0.1.
+- RESOLVED (stdlib-sweep gap-fill): `ets:first_lookup/1`,
+  `ets:last_lookup/1`, `ets:next_lookup/2`, `ets:prev_lookup/2` --
+  OTP-25 combined iterate+lookup. Return `{Key, [Object]}` (object list
+  ALWAYS proper; every object for bag/duplicate_bag) or `'$end_of_table'`,
+  reusing the existing navigation + lookup machinery via the
+  `key_lookup_pair` helper. Registered + `EtsRegistry::{first,last,next,
+  prev}_lookup`; 8 unit + 6 oracle tests, red-before-green vs OTP 29.0.1.
 - `ets:match/1,3` (continuation variants), `ets:match_object/1,3`
   (continuation variants) -- BIF-backed paginated traversal
   (`ets.erl:1037,1063,1094,1155`). The arity-2 `match/2` and

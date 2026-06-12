@@ -307,6 +307,179 @@ fn oracle_first_on_empty_table() {
     assert_eq!(result, atom_term("$end_of_table"));
 }
 
+// ---------------------------------------------------------------------------
+// OTP-25 combined iterate+lookup family + delete_all_objects/1.
+// Shapes pinned live against OTP 29.0.1 (see ets_oracle.toml entries).
+// ---------------------------------------------------------------------------
+
+fn ordered_set_tid(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term("os"), opts, owner.clone())
+        .unwrap()
+        .to_term()
+}
+
+#[test]
+fn oracle_first_lookup_next_lookup_ordered_set_forward() {
+    // OTP: {a,[{a,1}]} = first_lookup, {b,[{b,2}]} = next_lookup(.,a),
+    //      '$end_of_table' = next_lookup(.,c).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_tid(&mut reg, &owner);
+    for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
+        reg.insert(&tid, &owner, tuple(vec![atom_term(k), int(v)]))
+            .unwrap();
+    }
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        tuple(vec![
+            atom_term("a"),
+            list(vec![tuple(vec![atom_term("a"), int(1)])])
+        ])
+    );
+    assert_eq!(
+        reg.next_lookup(&tid, &owner, atom_term("a")).unwrap(),
+        tuple(vec![
+            atom_term("b"),
+            list(vec![tuple(vec![atom_term("b"), int(2)])])
+        ])
+    );
+    assert_eq!(
+        reg.next_lookup(&tid, &owner, atom_term("c")).unwrap(),
+        atom_term("$end_of_table")
+    );
+}
+
+#[test]
+fn oracle_last_lookup_prev_lookup_ordered_set_reverse() {
+    // OTP: {c,[{c,3}]} = last_lookup, {b,[{b,2}]} = prev_lookup(.,c),
+    //      '$end_of_table' = prev_lookup(.,a).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_tid(&mut reg, &owner);
+    for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
+        reg.insert(&tid, &owner, tuple(vec![atom_term(k), int(v)]))
+            .unwrap();
+    }
+    assert_eq!(
+        reg.last_lookup(&tid, &owner).unwrap(),
+        tuple(vec![
+            atom_term("c"),
+            list(vec![tuple(vec![atom_term("c"), int(3)])])
+        ])
+    );
+    assert_eq!(
+        reg.prev_lookup(&tid, &owner, atom_term("c")).unwrap(),
+        tuple(vec![
+            atom_term("b"),
+            list(vec![tuple(vec![atom_term("b"), int(2)])])
+        ])
+    );
+    assert_eq!(
+        reg.prev_lookup(&tid, &owner, atom_term("a")).unwrap(),
+        atom_term("$end_of_table")
+    );
+}
+
+#[test]
+fn oracle_first_lookup_empty_is_end_of_table() {
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_tid(&mut reg, &owner);
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        atom_term("$end_of_table")
+    );
+    assert_eq!(
+        reg.last_lookup(&tid, &owner).unwrap(),
+        atom_term("$end_of_table")
+    );
+}
+
+#[test]
+fn oracle_first_lookup_set_wraps_single_object_in_list() {
+    // OTP: {k,[{k,42}]} = ets:first_lookup(T) on a set table.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("s"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![atom_term("k"), int(42)]))
+        .unwrap();
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        tuple(vec![
+            atom_term("k"),
+            list(vec![tuple(vec![atom_term("k"), int(42)])])
+        ])
+    );
+}
+
+#[test]
+fn oracle_first_lookup_bag_returns_all_objects() {
+    // OTP: {a,[{a,1},{a,2}]} = ets:first_lookup(T) on a bag table.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::Bag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("b"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    reg.insert(&tid, &owner, tuple(vec![atom_term("a"), int(1)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![atom_term("a"), int(2)]))
+        .unwrap();
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        tuple(vec![
+            atom_term("a"),
+            list(vec![
+                tuple(vec![atom_term("a"), int(1)]),
+                tuple(vec![atom_term("a"), int(2)]),
+            ])
+        ])
+    );
+}
+
+#[test]
+fn oracle_delete_all_objects_clears_and_keeps_table() {
+    // OTP: true = delete_all_objects, then size 0, first '$end_of_table',
+    //      and a fresh insert is visible (the table survives).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_tid(&mut reg, &owner);
+    for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
+        reg.insert(&tid, &owner, tuple(vec![atom_term(k), int(v)]))
+            .unwrap();
+    }
+    assert_eq!(
+        reg.delete_all_objects(&tid, &owner).unwrap(),
+        atom_term("true")
+    );
+    assert_eq!(reg.info_item(&tid, &owner, "size").unwrap(), int(0));
+    assert_eq!(reg.first(&tid, &owner).unwrap(), atom_term("$end_of_table"));
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        atom_term("$end_of_table")
+    );
+    reg.insert(&tid, &owner, tuple(vec![atom_term("z"), int(9)]))
+        .unwrap();
+    assert_eq!(
+        reg.first_lookup(&tid, &owner).unwrap(),
+        tuple(vec![
+            atom_term("z"),
+            list(vec![tuple(vec![atom_term("z"), int(9)])])
+        ])
+    );
+}
+
 #[test]
 fn oracle_tab2list_length() {
     // OTP: 2 = length(ets:tab2list(T)) after 2 inserts.

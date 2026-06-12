@@ -1790,3 +1790,91 @@ otp_verification = """
   ets:match_spec_compile([{{'$1'},[],[{binary_part,'$1',1,99}]}])).
 """
 expected_value = "[<<2,3>>]"
+
+# ---------------------------------------------------------------------------
+# OTP-25 combined iterate+lookup family: first_lookup/1, last_lookup/1,
+# next_lookup/2, prev_lookup/2, plus delete_all_objects/1.
+#
+# Return shape `{Key, [Object]} | '$end_of_table'` pinned live against OTP
+# 29.0.1 (object list is ALWAYS a proper list, even for set/ordered_set;
+# carries every object for bag/duplicate_bag). delete_all_objects/1 returns
+# the atom `true`, empties the table, and leaves the table existing.
+# OTP source: lib/stdlib/src/ets.erl first_lookup/1 (471), last_lookup/1
+# (851), next_lookup/2 (1472), prev_lookup/2 (1523),
+# delete_all_objects/1 (387) -> internal_delete_all/2.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "first_lookup_next_lookup_ordered_set_forward"
+bif = "first_lookup"
+description = "ordered_set first_lookup/next_lookup forward walk returns {Key,[Object]}; off-end is '$end_of_table'"
+otp_verification = """
+T = ets:new(t, [ordered_set]),
+ets:insert(T, [{a,1},{b,2},{c,3}]),
+{a,[{a,1}]} = ets:first_lookup(T),
+{b,[{b,2}]} = ets:next_lookup(T, a),
+'$end_of_table' = ets:next_lookup(T, c).
+"""
+expected_value = "{a,[{a,1}]}"
+
+[[entries]]
+name = "last_lookup_prev_lookup_ordered_set_reverse"
+bif = "last_lookup"
+description = "ordered_set last_lookup/prev_lookup reverse walk returns {Key,[Object]}; before-first is '$end_of_table'"
+otp_verification = """
+T = ets:new(t, [ordered_set]),
+ets:insert(T, [{a,1},{b,2},{c,3}]),
+{c,[{c,3}]} = ets:last_lookup(T),
+{b,[{b,2}]} = ets:prev_lookup(T, c),
+'$end_of_table' = ets:prev_lookup(T, a).
+"""
+expected_value = "{c,[{c,3}]}"
+
+[[entries]]
+name = "first_lookup_empty_is_end_of_table"
+bif = "first_lookup_empty"
+description = "first_lookup/last_lookup on an empty table return '$end_of_table'"
+otp_verification = """
+T = ets:new(t, [ordered_set]),
+'$end_of_table' = ets:first_lookup(T),
+'$end_of_table' = ets:last_lookup(T).
+"""
+expected_value = "$end_of_table"
+
+[[entries]]
+name = "first_lookup_set_wraps_single_object_in_list"
+bif = "first_lookup_set"
+description = "set first_lookup wraps the single matching object in a proper list"
+otp_verification = """
+T = ets:new(t, [set]),
+ets:insert(T, {k,42}),
+{k,[{k,42}]} = ets:first_lookup(T).
+"""
+expected_value = "{k,[{k,42}]}"
+
+[[entries]]
+name = "first_lookup_bag_returns_all_objects"
+bif = "first_lookup_bag"
+description = "bag first_lookup returns every object for the key in one list"
+otp_verification = """
+T = ets:new(t, [bag]),
+ets:insert(T, [{a,1},{a,2}]),
+{a,[{a,1},{a,2}]} = ets:first_lookup(T).
+"""
+expected_value = "{a,[{a,1},{a,2}]}"
+
+[[entries]]
+name = "delete_all_objects_clears_and_keeps_table"
+bif = "delete_all_objects"
+description = "delete_all_objects/1 returns true, empties the table (size 0, first '$end_of_table'), table survives a fresh insert"
+otp_verification = """
+T = ets:new(t, [ordered_set]),
+ets:insert(T, [{a,1},{b,2},{c,3}]),
+true = ets:delete_all_objects(T),
+0 = ets:info(T, size),
+'$end_of_table' = ets:first(T),
+'$end_of_table' = ets:first_lookup(T),
+ets:insert(T, {z,9}),
+{z,[{z,9}]} = ets:first_lookup(T).
+"""
+expected_value = "true"

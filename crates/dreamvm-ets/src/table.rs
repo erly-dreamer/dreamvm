@@ -870,6 +870,27 @@ impl Table {
     }
 
     // -----------------------------------------------------------------------
+    // clear (delete_all_objects)
+    // -----------------------------------------------------------------------
+
+    /// Remove every object from the table while keeping the table itself.
+    ///
+    /// Backs `ets:delete_all_objects/1` (OTP routes the public BIF through
+    /// `ets:internal_delete_all/2`). The table identity, options, ownership,
+    /// and name index are untouched; only the backing store is emptied, so a
+    /// subsequent `insert` works and `ets:info(T, size)` reports `0`.
+    ///
+    /// OTP source: `erl_db.c::ets_internal_delete_all_2` -> per-backend
+    /// `db_delete_all_objects` (`erl_db_hash.c` / `erl_db_tree.c`).
+    pub(crate) fn clear(&self) {
+        let mut guard = self.inner.write().unwrap();
+        match &mut *guard {
+            TableBackend::Hash(map) => map.clear(),
+            TableBackend::BTree(map) => map.clear(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // tab2list
     // -----------------------------------------------------------------------
 

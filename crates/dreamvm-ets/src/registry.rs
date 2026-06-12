@@ -685,6 +685,91 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:first_lookup/1, ets:last_lookup/1, ets:next_lookup/2,
+    // ets:prev_lookup/2 (OTP 25+)
+    //
+    // Each returns `{Key, [Object]}` for the key reached, or the atom
+    // `'$end_of_table'` when the traversal has no further key. They are the
+    // single-pass equivalent of `first/1`+`lookup/2` etc.: the returned object
+    // list is ALWAYS a proper list, even for `set`/`ordered_set` (one element),
+    // and carries every object for `bag`/`duplicate_bag`. They reuse the same
+    // navigation + lookup machinery as the plain iterators -- no parallel
+    // cursor.
+    //
+    // OTP source: `ets.erl::first_lookup/1` (line 471), `last_lookup/1`
+    // (851), `next_lookup/2` (1472), `prev_lookup/2` (1523) -- each a
+    // BIF-backed combined traverse+get; the spec is `{Key, [Object]} |
+    // '$end_of_table'`.
+    // -----------------------------------------------------------------------
+
+    /// Return `{Key, [Object]}` for the first key, or `'$end_of_table'`.
+    ///
+    /// OTP source: `ets.erl::first_lookup/1`.
+    pub fn first_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        Ok(key_lookup_pair(&t, t.first()))
+    }
+
+    /// Return `{Key, [Object]}` for the last key, or `'$end_of_table'`.
+    ///
+    /// OTP source: `ets.erl::last_lookup/1`.
+    pub fn last_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        Ok(key_lookup_pair(&t, t.last()))
+    }
+
+    /// Return `{NextKey, [Object]}` for the key after `key`, or
+    /// `'$end_of_table'`.
+    ///
+    /// The objects belong to the RETURNED key, not the input key (which may
+    /// not even be present -- OTP returns the successor of a missing key for
+    /// ordered tables).
+    ///
+    /// OTP source: `ets.erl::next_lookup/2`.
+    pub fn next_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        Ok(key_lookup_pair(&t, t.next(&key)))
+    }
+
+    /// Return `{PrevKey, [Object]}` for the key before `key`, or
+    /// `'$end_of_table'`.
+    ///
+    /// OTP source: `ets.erl::prev_lookup/2`.
+    pub fn prev_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        Ok(key_lookup_pair(&t, t.prev(&key)))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:delete_all_objects/1
+    // -----------------------------------------------------------------------
+
+    /// Clear every object from the table while keeping the table.
+    ///
+    /// Returns the atom `true`. Unlike `delete/1` (which destroys the table),
+    /// the table identity, options, ownership, and name survive; only the
+    /// objects are removed, so `ets:info(T, size)` becomes `0` and a
+    /// subsequent insert succeeds. Requires write access.
+    ///
+    /// OTP source: `ets.erl::delete_all_objects/1` (line 387) -> the
+    /// `ets:internal_delete_all/2` BIF -> `erl_db.c::ets_internal_delete_all_2`.
+    pub fn delete_all_objects(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        t.clear();
+        Ok(atom_term("true"))
+    }
+
+    // -----------------------------------------------------------------------
     // ets:tab2list/1
     // -----------------------------------------------------------------------
 
@@ -1715,6 +1800,23 @@ fn end_of_table() -> Term {
     atom_term("$end_of_table")
 }
 
+/// Build the `{Key, [Object]}` pair returned by the `*_lookup` iteration
+/// family, or `'$end_of_table'` when `key` is `None`.
+///
+/// The object list is always a proper list -- one element for set/ordered_set,
+/// every matching object for bag/duplicate_bag -- matching OTP's
+/// `{Key, [Object]}` spec for `first_lookup`/`next_lookup`/`last_lookup`/
+/// `prev_lookup` (`ets.erl`).
+fn key_lookup_pair(t: &Table, key: Option<Term>) -> Term {
+    match key {
+        Some(k) => {
+            let objects = vec_to_list(t.lookup(&k));
+            Term(Repr::Tuple(vec![k, objects]))
+        }
+        None => end_of_table(),
+    }
+}
+
 fn bool_term(s: &'static str) -> Term {
     atom_term(s)
 }
@@ -2408,6 +2510,220 @@ mod tests {
         let tid = id.to_term();
         let first = reg.first(&tid, &owner).unwrap();
         assert_eq!(first, atom("$end_of_table"));
+    }
+
+    // -----------------------------------------------------------------------
+    // first_lookup / last_lookup / next_lookup / prev_lookup (OTP 25+)
+    // delete_all_objects/1
+    //
+    // Shapes pinned against OTP 29.0.1 (mise-pinned):
+    //   ordered_set [{a,1},{b,2},{c,3}]
+    //     first_lookup -> {a,[{a,1}]}; next_lookup(.,a) -> {b,[{b,2}]}
+    //     last_lookup  -> {c,[{c,3}]}; prev_lookup(.,c) -> {b,[{b,2}]}
+    //     next_lookup(.,c) -> '$end_of_table'; prev_lookup(.,a) -> '$end_of_table'
+    //   set: same {Key,[Object]} shape (one object), order consistent
+    //   bag [{a,1},{a,2}]: first_lookup -> {a,[{a,1},{a,2}]}
+    //   delete_all_objects -> true; size 0; first_lookup -> '$end_of_table';
+    //     insert still works (table survives)
+    // -----------------------------------------------------------------------
+
+    fn ordered_set_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+        let mut opts = default_opts();
+        opts.table_type = TableType::OrderedSet;
+        let id = reg.new_table(atom("os"), opts, owner.clone()).unwrap();
+        id.to_term()
+    }
+
+    #[test]
+    fn first_lookup_returns_key_and_object_list_ordered_set() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        reg.insert(&tid, &owner, tuple(vec![atom("b"), int(2)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![atom("a"), int(1)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![atom("c"), int(3)]))
+            .unwrap();
+
+        // first_lookup -> {a, [{a,1}]}
+        let fl = reg.first_lookup(&tid, &owner).unwrap();
+        assert_eq!(
+            fl,
+            tuple(vec![
+                atom("a"),
+                list_term(vec![tuple(vec![atom("a"), int(1)])])
+            ])
+        );
+
+        // next_lookup(., a) -> {b, [{b,2}]}
+        let nl = reg.next_lookup(&tid, &owner, atom("a")).unwrap();
+        assert_eq!(
+            nl,
+            tuple(vec![
+                atom("b"),
+                list_term(vec![tuple(vec![atom("b"), int(2)])])
+            ])
+        );
+
+        // walking off the end -> '$end_of_table'
+        let end = reg.next_lookup(&tid, &owner, atom("c")).unwrap();
+        assert_eq!(end, atom("$end_of_table"));
+    }
+
+    #[test]
+    fn last_lookup_and_prev_lookup_reverse_walk_ordered_set() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
+            reg.insert(&tid, &owner, tuple(vec![atom(k), int(v)]))
+                .unwrap();
+        }
+
+        // last_lookup -> {c, [{c,3}]}
+        let ll = reg.last_lookup(&tid, &owner).unwrap();
+        assert_eq!(
+            ll,
+            tuple(vec![
+                atom("c"),
+                list_term(vec![tuple(vec![atom("c"), int(3)])])
+            ])
+        );
+
+        // prev_lookup(., c) -> {b, [{b,2}]}
+        let pl = reg.prev_lookup(&tid, &owner, atom("c")).unwrap();
+        assert_eq!(
+            pl,
+            tuple(vec![
+                atom("b"),
+                list_term(vec![tuple(vec![atom("b"), int(2)])])
+            ])
+        );
+
+        // before the first key -> '$end_of_table'
+        let end = reg.prev_lookup(&tid, &owner, atom("a")).unwrap();
+        assert_eq!(end, atom("$end_of_table"));
+    }
+
+    #[test]
+    fn first_lookup_on_empty_returns_end_of_table() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        assert_eq!(
+            reg.first_lookup(&tid, &owner).unwrap(),
+            atom("$end_of_table")
+        );
+        assert_eq!(
+            reg.last_lookup(&tid, &owner).unwrap(),
+            atom("$end_of_table")
+        );
+    }
+
+    #[test]
+    fn first_lookup_on_set_returns_key_and_single_object_list() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        // default_opts() is a `set` table.
+        let id = reg
+            .new_table(atom("s"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![atom("k"), int(42)]))
+            .unwrap();
+
+        // Even for set, the object is wrapped in a proper list.
+        let fl = reg.first_lookup(&tid, &owner).unwrap();
+        assert_eq!(
+            fl,
+            tuple(vec![
+                atom("k"),
+                list_term(vec![tuple(vec![atom("k"), int(42)])])
+            ])
+        );
+    }
+
+    #[test]
+    fn first_lookup_on_bag_returns_all_objects_for_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::Bag;
+        let id = reg.new_table(atom("b"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![atom("a"), int(1)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![atom("a"), int(2)]))
+            .unwrap();
+
+        // bag: both objects for key `a` in one list.
+        let fl = reg.first_lookup(&tid, &owner).unwrap();
+        assert_eq!(
+            fl,
+            tuple(vec![
+                atom("a"),
+                list_term(vec![
+                    tuple(vec![atom("a"), int(1)]),
+                    tuple(vec![atom("a"), int(2)]),
+                ])
+            ])
+        );
+    }
+
+    #[test]
+    fn first_lookup_missing_table_is_badarg() {
+        let reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let bogus = TableId(999).to_term();
+        assert!(reg.first_lookup(&bogus, &owner).is_err());
+        assert!(reg.last_lookup(&bogus, &owner).is_err());
+        assert!(reg.next_lookup(&bogus, &owner, atom("a")).is_err());
+        assert!(reg.prev_lookup(&bogus, &owner, atom("a")).is_err());
+    }
+
+    #[test]
+    fn delete_all_objects_clears_table_but_keeps_it() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
+            reg.insert(&tid, &owner, tuple(vec![atom(k), int(v)]))
+                .unwrap();
+        }
+        assert_eq!(reg.item_count_of(&tid), Some(3));
+
+        // returns the atom `true`
+        let r = reg.delete_all_objects(&tid, &owner).unwrap();
+        assert_eq!(r, atom("true"));
+
+        // emptied: size 0, first -> '$end_of_table'
+        assert_eq!(reg.item_count_of(&tid), Some(0));
+        assert_eq!(reg.first(&tid, &owner).unwrap(), atom("$end_of_table"));
+        assert_eq!(
+            reg.first_lookup(&tid, &owner).unwrap(),
+            atom("$end_of_table")
+        );
+
+        // table still exists: a fresh insert works and is visible
+        reg.insert(&tid, &owner, tuple(vec![atom("z"), int(9)]))
+            .unwrap();
+        assert_eq!(reg.item_count_of(&tid), Some(1));
+        assert_eq!(
+            reg.first_lookup(&tid, &owner).unwrap(),
+            tuple(vec![
+                atom("z"),
+                list_term(vec![tuple(vec![atom("z"), int(9)])])
+            ])
+        );
+    }
+
+    #[test]
+    fn delete_all_objects_missing_table_is_badarg() {
+        let reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let bogus = TableId(999).to_term();
+        assert!(reg.delete_all_objects(&bogus, &owner).is_err());
     }
 
     // -----------------------------------------------------------------------

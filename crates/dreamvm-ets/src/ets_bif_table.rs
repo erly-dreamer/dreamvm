@@ -288,6 +288,56 @@ fn shim_prev_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<
         .map_err(|e| e.into_exception())
 }
 
+fn shim_first_lookup_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.first_lookup(&args[0], caller)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_last_lookup_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.last_lookup(&args[0], caller)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_next_lookup_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.next_lookup(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_prev_lookup_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.prev_lookup(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_delete_all_objects_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.delete_all_objects(&args[0], caller)
+        .map_err(|e| e.into_exception())
+}
+
 fn shim_info_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     // OTP `erl_db.c::ets_info_1`: when the table does not exist, return the
@@ -905,13 +955,16 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 39 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// Static ETS BIF registry: 44 regular `ets:*/N` BIFs covering the OTP `ets:*`
 /// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
 /// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
 /// Phoenix.Tracker.State requires, plus `select_count/2`, `rename/2`,
 /// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
-/// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`).
+/// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`,
+/// and the OTP-25 combined iterate+lookup family `first_lookup/1`,
+/// `last_lookup/1`, `next_lookup/2`, `prev_lookup/2` plus
+/// `delete_all_objects/1`).
 ///
 /// Reduction costs:
 /// - Table-structural ops (new/delete-table): 10.
@@ -1018,6 +1071,48 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 2,
         cost: 5,
         func: shim_prev_2,
+    },
+    // OTP 25+ combined iterate+lookup family: return {Key, [Object]} (or
+    // '$end_of_table') in one pass. ets.erl first_lookup/1, last_lookup/1,
+    // next_lookup/2, prev_lookup/2.
+    EtsBifEntry {
+        module: "ets",
+        function: "first_lookup",
+        arity: 1,
+        cost: 5,
+        func: shim_first_lookup_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "last_lookup",
+        arity: 1,
+        cost: 5,
+        func: shim_last_lookup_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "next_lookup",
+        arity: 2,
+        cost: 5,
+        func: shim_next_lookup_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "prev_lookup",
+        arity: 2,
+        cost: 5,
+        func: shim_prev_lookup_2,
+    },
+    // ets:delete_all_objects/1 -- clear all objects, keep the table.
+    // OTP routes the public BIF through ets:internal_delete_all/2; DREAM
+    // exposes the public arity directly (Table::clear). Cost mirrors a
+    // table-structural op since it touches the whole backing store.
+    EtsBifEntry {
+        module: "ets",
+        function: "delete_all_objects",
+        arity: 1,
+        cost: 10,
+        func: shim_delete_all_objects_1,
     },
     EtsBifEntry {
         module: "ets",
@@ -1465,19 +1560,20 @@ mod tests {
 
     #[test]
     fn registry_has_exactly_39_entries() {
-        // 39 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+        // 44 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
-        // first/1, next/2, last/1, prev/2, info/1, info/2, select/2,
-        // select/3, select/1, select_delete/2, match_delete/2,
-        // match_object/2, match/2, lookup_element/3, lookup_element/4,
-        // give_away/3, update_element/3, update_counter/3, whereis/1,
-        // select_count/2, rename/2, take/2, safe_fixtable/2, setopts/2,
-        // match_spec_compile/1, match_spec_run/2, repair_continuation/2,
-        // tab2file/2, file2tab/1.
+        // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
+        // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
+        // info/2, select/2, select/3, select/1, select_delete/2,
+        // match_delete/2, match_object/2, match/2, lookup_element/3,
+        // lookup_element/4, give_away/3, update_element/3, update_counter/3,
+        // whereis/1, select_count/2, rename/2, take/2, safe_fixtable/2,
+        // setopts/2, match_spec_compile/1, match_spec_run/2,
+        // repair_continuation/2, tab2file/2, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            39,
-            "ETS_BIF_REGISTRY must contain exactly 39 entries"
+            44,
+            "ETS_BIF_REGISTRY must contain exactly 44 entries"
         );
     }
 
