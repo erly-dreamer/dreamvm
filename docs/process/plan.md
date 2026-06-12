@@ -69,18 +69,27 @@ DREAM-vs-`erl` wall-clock oracle; `just perf-throughput`,
 `docs/process/perf-throughput-2026-06-12.md`) plus
 `scripts/perf-spawn-rss.sh` (peak-RSS-at-N-idle-procs;
 `docs/process/perf-spawn-rss-2026-06-12.md`) now give a C-BEAM-relative
-verdict on BOTH time and memory. Headline: **3 of 4 compute workloads
-FAIL the 1.5x bar** -- ring (spawn+send, ~34-53x), sieve (list-compute,
-~165x), and fib (bignum-free call/recursion, **90x**) -- while only
-factorial PASSes (0.69x), and only because of DREAM's fast bignum path.
-Outputs byte-identical on both VMs (pure perf, not divergence). Method:
-subtract each VM's start-up floor and adjudicate on *compute*.
+verdict on BOTH time and memory. The throughput oracle measures erl's
+compute IN-PROCESS (`erlang:monotonic_time`), so the ratios are now
+EXACT, not floor-subtracted lower bounds. Headline: **4 of 5 compute
+workloads FAIL the 1.5x bar** (exact ratios):
+- factorial (bignum): **0.68x -- PASS** (DREAM's fast bignum path).
+- gen_server ping-pong: **17.5x FAIL**.
+- ring (spawn+send): **98x FAIL**.
+- fib (bignum-free call/recursion): **125x FAIL**.
+- sieve (list-compute): **1513x FAIL** -- the worst by far.
+Outputs byte-identical on both VMs (pure perf, not divergence).
+(The in-process-erl-timer pass also corrected the old gen_server
+"66x [C-floor]" lower bound -- it was over-subtracted noise; true is
+17.5x. Old ring/sieve/fib estimates were LOW: 98/1513/125 actual.)
 
-The fib result is the sharpest signal: with the bignum confound
-removed, plain call/recursion is still ~90x slower, so **the
-interpreter dispatch loop itself -- not just the list/cons hot path --
-is the core bottleneck.** sieve (165x) and fib (90x) both implicate the
-dispatch loop; ring (50x) adds spawn cost on top.
+The fib + sieve results are the sharpest signal: with the bignum
+confound removed, plain call/recursion is 125x and list-compute is
+1513x slower, so **the interpreter dispatch loop itself -- not just the
+list/cons hot path -- is the core bottleneck.** sieve (1513x) and fib
+(125x) both implicate the dispatch loop; ring (98x) adds spawn cost on
+top. List-compute (sieve) is catastrophically slow and deserves its own
+profiling pass within the dispatch-loop work.
 
 So the v0.6 perf priorities are now CONFIRMED + MEASURED:
 1. **Process-spawn cost + per-process memory floor.** ring ~50x on
@@ -95,22 +104,29 @@ So the v0.6 perf priorities are now CONFIRMED + MEASURED:
    substrate item that must land alongside. (Re-measure spawn *time*
    under the multi-scheduler daemon, not single-shot `dream run`,
    before committing the time-side fix shape.)
-2. **Interpreter dispatch loop (fib 90x, sieve 165x).** Reshaped from
+2. **Interpreter dispatch loop (fib 125x, sieve 1513x).** Reshaped from
    "list/cons hot path" to the dispatch loop itself -- profile the
-   instruction-dispatch + call path, not just cons handling.
-3. **Substrate (single-stream):** multi-scheduler, GC reduction
-   model, bit-level binaries, Chain A `file_server_2` -- these don't
-   parallelize cleanly. The headline substrate work is single-stream;
-   bounded parity/gap-fill + perf-harness chunks still parallelize and
-   are being swept 4-wide as a secondary stream.
+   instruction-dispatch + call path, not just cons handling. sieve's
+   1513x says the list/cons path ALSO needs a dedicated profiling pass
+   within this work (it is far worse than plain call/recursion).
+3. **Substrate (single-stream) is now the phase.** multi-scheduler,
+   GC reduction model, bit-level binaries, Chain A `file_server_2`,
+   the interpreter dispatch-loop perf work, and the `dreamvm-process`
+   per-proc memory floor -- these do NOT parallelize cleanly. The
+   2026-06-12 sessions swept the bounded, crate-disjoint parity /
+   gap-fill / perf-harness backlog ~4-wide to near-exhaustion (the
+   queue is drained: several "open" backlog entries turned out already
+   done, see `docs/process/backlog-stale-audit-2026-06-12.md`). The
+   next phase is a FOCUSED SINGLE STREAM on substrate, not continued
+   fan-out.
 
-Perf-harness follow-ups: `fib` fixture, peak-RSS measurement, AND the
-`gen_server` workload (via lazy code-server on the `dream run` headless
-path -- `Vm::configure_code_path`) all landed this session. The perf
-oracle now covers 5 workloads; gen_server is 66x FAIL [C-floor],
-consistent with ring/fib -- the dispatch loop is the shared bottleneck
-across every non-bignum workload. Still open: an in-VM erl-side timer
-to replace the `[C-floor]` lower bounds.
+Perf-harness follow-ups: ALL landed this session -- `fib` fixture,
+peak-RSS measurement, the `gen_server` workload (lazy code-server on
+`dream run` via `Vm::configure_code_path`), and the in-process erl-side
+timer (exact ratios, `[C-floor]` lower bounds retired). The perf oracle
+covers 5 workloads with exact C-BEAM-relative ratios; the harness side
+of the perf bar is DONE -- what remains is the substrate optimization
+the numbers point to.
 
 Orchestration mechanics (disk-route heavy builds; orchestrator
 reviews since worktree agents can't self-dispatch one; verify each
