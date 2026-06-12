@@ -984,6 +984,20 @@ direction already settled.
   `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM
   compile error. Unverified -- probe first, same family as the
   is_record landing.
+- **Match-spec list construction compiles as Literal.** OTP's
+  `dmc_expr` routes lists through `dmc_list` (`erl_db_util.c:5610`,
+  fn at :4269), compiling each element; DREAM's `compile_expr`
+  treats a list as `Literal`. Consequence: body `[['$1','$2']]`
+  returns the literal atoms `'$1','$2'` instead of bound values --
+  a SILENT wrong-result divergence on pure-BEAM input; list elements
+  containing OTP-illegal forms also compile silently where OTP
+  raises badarg. Surfaced by the 2026-06-12 truth-semantics review;
+  probe-first chunk, same family.
+- **Match-spec body do_catch probe vectors** (for the queued
+  body-'EXIT' chunk): body `{'and',true,5}` / `{'or',true,5}` /
+  `{'xor',true,5}` -> `['EXIT' x4]`; body `{'not','$2'}` over
+  `true/false/5/[1,2]` rows -> `[false,true,'EXIT','EXIT']`
+  (probed 2026-06-12).
 - **Match-spec body error model: OTP substitutes `'EXIT'` per
   failing instruction, DREAM excludes the row.** OTP body eval runs
   under `do_catch` (`erl_db_util.c` matchCatch at :5677, FAIL_TERM =
