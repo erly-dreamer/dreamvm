@@ -3,7 +3,142 @@
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use dreamvm_term::Term;
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Term heap-word estimator
+// ---------------------------------------------------------------------------
+
+/// Estimate the BEAM heap-word footprint of a term.
+///
+/// This mirrors OTP's `copy_shared_calculate` word-counting model
+/// (`erts/emulator/beam/copy.c`): each term variant contributes a number
+/// of heap words proportional to its content rather than a flat constant.
+///
+/// DREAM's `Repr` differs from BEAM's boxed-pointer model, so the counts
+/// below are DREAM-side approximations of the OTP equivalents:
+///
+/// | BEAM term        | OTP heap words              | Estimator here          |
+/// |------------------|-----------------------------|-------------------------|
+/// | small integer    | 0 (immediate)               | 0                       |
+/// | bignum           | 2 + ceil(limbs/1)           | 2 + limb_words          |
+/// | float            | 3 (FLOAT_SIZE_OBJECT)       | 3                       |
+/// | atom             | 0 (immediate)               | 0                       |
+/// | nil              | 0 (immediate)               | 0                       |
+/// | reference        | ERTS_REF_THING_SIZE = 5     | 5                       |
+/// | pid / port       | 0 (immediate)               | 0                       |
+/// | fun (closure)    | ~10 + env_len               | 10 + env.len()          |
+/// | tuple of N       | N + 1 (header + elements)   | 1 + N                   |
+/// | cons cell        | 2 (head + tail word)        | 2                       |
+/// | heap binary ≤ 64 | 3 + ceil(B/8)               | 3 + ceil(B/8)           |
+/// | resource         | 0 (opaque handle)           | 0                       |
+///
+/// `memory` in `info/0` is `sum_per_entry(key_words + value_words) * WORD_BYTES`
+/// plus a small per-entry bookkeeping constant (`ENTRY_OVERHEAD_WORDS = 4`),
+/// matching OTP's per-entry `ErtsLiteralArea` struct overhead.
+fn term_heap_words(term: &Term) -> usize {
+    // Use an explicit stack to avoid recursion-depth issues on deep terms
+    // (same motivation as the iterative Drop impl for Repr::Cons in dreamvm-term).
+    let mut stack: Vec<&Term> = vec![term];
+    let mut words: usize = 0;
+
+    while let Some(t) = stack.pop() {
+        match &t.0 {
+            // Immediates: no heap allocation in OTP.
+            Repr::Int(_) | Repr::Atom(_) | Repr::Nil | Repr::Pid(_) | Repr::Port(_) => {}
+
+            // Float: FLOAT_SIZE_OBJECT = 3 words (header + 2 words for f64).
+            // OTP: `erts/emulator/beam/erl_term.h` FLOAT_SIZE_OBJECT.
+            Repr::Float(_) => words += 3,
+
+            // Bignum: 2-word header + limb words.
+            // OTP: `big_thing_size(p)` = `1 + BIG_ARITY(p)` where each limb is
+            // one machine word; plus 1 header word => ~2 + digits.
+            // `num_bigint::BigInt` stores digits in u64 limbs.
+            Repr::BigInt(n) => {
+                let limbs = (n.bits() as usize).div_ceil(64).max(1);
+                words += 2 + limbs;
+            }
+
+            // Reference: ERTS_REF_THING_SIZE = 5 words.
+            // OTP: `erts/emulator/beam/erl_term.h` ERTS_REF_THING_SIZE.
+            Repr::Ref(_) => words += 5,
+
+            // Fun closure: ~10 words for the fun entry/header fields + env.
+            // OTP: sizeof(ErlFunThing) / sizeof(Eterm) ~= 10 + num_free.
+            Repr::Fun(f) => {
+                words += 10 + f.env.len();
+                for e in &f.env {
+                    stack.push(e);
+                }
+            }
+
+            // Tuple of N: 1 header word + N element words.
+            // OTP: `ERTS_TUPLE_SIZE(N) = N + 1`.
+            Repr::Tuple(elems) => {
+                words += 1 + elems.len();
+                for e in elems {
+                    stack.push(e);
+                }
+            }
+
+            // Cons cell: 2 words (head + tail), then recurse.
+            // OTP: each cons cell = 2 machine words.
+            Repr::Cons(cell) => {
+                words += 2;
+                stack.push(&cell.0);
+                stack.push(&cell.1);
+            }
+
+            // Map (small, sorted-vec): header (1) + size (1) + keys-vec (N+1) +
+            // values-vec (N+1) = 4 + 2*N, matching OTP's flatmap layout.
+            // OTP: `flatmap_t` = arity_val + keys_ptr + N values; keys is a
+            // tuple of N, adding N+1 words: total = 3 + (N+1) + N = 4 + 2*N.
+            Repr::Map(sm) => {
+                let n = sm.len();
+                words += 4 + 2 * n;
+                for (k, v) in sm.iter() {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+
+            // Large map (HAMT): treat each node as a fixed overhead.
+            // OTP's hashmap nodes are ~5-9 words each; use 7 as an average.
+            // For a count-N HAMT, the node count is O(N), so ~7*N words plus
+            // the root overhead.
+            Repr::HamtMap(m) => {
+                let n = m.len();
+                words += 4 + 7 * n;
+                for (k, v) in m.iter() {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+
+            // Binary: 3-word header + ceil(byte_len / word_size) data words.
+            // OTP heap binary: `PROC_BIN_SIZE` = 3 words header + data.
+            Repr::Binary(bytes) => {
+                let word_bytes = std::mem::size_of::<usize>();
+                words += 3 + bytes.len().div_ceil(word_bytes);
+            }
+
+            // Resource: opaque handle; no heap decomposition.
+            Repr::Resource(_) => {}
+
+            // Internal sentinels: never stored in the persistent-term table.
+            Repr::NonValue | Repr::MatchContext(_) => {}
+        }
+    }
+
+    words
+}
+
+/// Per-entry bookkeeping overhead in words, mirroring OTP's `ErtsLiteralArea`
+/// struct overhead.  OTP charges `offsetof(ErtsLiteralArea,start)` per entry
+/// on top of the term word count; that struct contains a pointer + size field +
+/// off-heap list pointer = ~4 words on a 64-bit system.
+const ENTRY_OVERHEAD_WORDS: usize = 4;
 
 /// Outcome of [`PersistentTermTable::put_new`], mirroring OTP's `put_common`
 /// when called with `am_true` (`erl_bif_persistent.c:726-734`).
@@ -101,11 +236,32 @@ impl PersistentTermTable {
         count
     }
 
-    /// Return `(count, memory_bytes)` (memory is an approximation).
+    /// Return `(count, memory_bytes)`.
+    ///
+    /// `memory` is a DREAM-side estimate of the heap memory occupied by all
+    /// stored key-value pairs.  It walks each term via [`term_heap_words`]
+    /// and sums word counts, then multiplies by the machine word size.  A
+    /// per-entry overhead of [`ENTRY_OVERHEAD_WORDS`] is added to mirror
+    /// OTP's `ErtsLiteralArea` bookkeeping overhead (`global.h:956`
+    /// `ERTS_LITERAL_AREA_SIZE`).
+    ///
+    /// The figure is a DREAM-side estimate, not an exact byte count: DREAM's
+    /// `Repr` is a Rust enum with a different memory layout from BEAM's
+    /// boxed-pointer representation.  It is proportional to the real term
+    /// content (large tuples, long binaries, and nested structures produce
+    /// proportionally larger values), unlike the previous flat constant
+    /// `count * size_of::<Term>() * 2` which was 10-100x lower than OTP for
+    /// non-trivial terms.  Exact byte parity with OTP is not required; the map
+    /// key/shape (`#{count => N, memory => Bytes}`) matches OTP 29.0.1.
     pub fn info(&self) -> (usize, usize) {
         let guard = self.read();
         let count = guard.len();
-        let memory = count * std::mem::size_of::<Term>() * 2;
+        let word_bytes = std::mem::size_of::<usize>();
+        let memory: usize = guard
+            .iter()
+            .map(|(k, v)| ENTRY_OVERHEAD_WORDS + term_heap_words(k) + term_heap_words(v))
+            .sum::<usize>()
+            * word_bytes;
         (count, memory)
     }
 

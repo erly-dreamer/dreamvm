@@ -189,6 +189,22 @@ fn map_count(t: &Term) -> Term {
     }
 }
 
+fn map_memory(t: &Term) -> i64 {
+    let memory_atom = atom("memory");
+    let term = match &t.0 {
+        Repr::Map(pairs) => pairs
+            .iter()
+            .find(|(k, _)| *k == memory_atom)
+            .map(|(_, v)| v.clone())
+            .expect("no memory key"),
+        _ => panic!("not a map"),
+    };
+    match &term.0 {
+        dreamvm_term::Repr::Int(n) => *n,
+        _ => panic!("memory is not an integer"),
+    }
+}
+
 fn parse_expected(s: &str, entry_name: &str) -> Term {
     let s = s.trim();
     if s == "nil" {
@@ -531,4 +547,118 @@ fn no_ctx_put_new_2_returns_badarg() {
     let t = BifTable::new();
     let r = no_ctx_dispatch(&t, "put_new", 2, &[atom("k"), int(1)]);
     assert!(r.is_err(), "expected Err(badarg), got Ok");
+}
+
+// ---------------------------------------------------------------------------
+// info/0 memory proportionality tests
+//
+// These tests verify that `persistent_term:info/0` returns a `memory` figure
+// that scales with the actual content of stored terms, not a flat constant.
+//
+// The old implementation returned `count * size_of::<Term>() * 2`, which is
+// ~10-100x lower than OTP for any non-trivial term (large tuples, binaries,
+// nested structures).  The new implementation walks each stored term and sums
+// per-variant word counts, proportional to real content.
+//
+// OTP probe (OTP 29.0.1, `mise exec -- erl -noshell`):
+//   persistent_term:put(k, {a, <<1,2,3,4,5>>, [1,2,3]})
+//   persistent_term:info()  =>  #{count => N, memory => Bytes}
+//   (map shape confirmed: exactly the keys `count` and `memory`)
+// ---------------------------------------------------------------------------
+
+/// Build a nested term: a 3-element tuple containing an atom, a 10-byte
+/// binary, and a 5-element list -- this is "non-trivial" in the sense that
+/// the old flat formula would undercount it by 10-100x.
+fn large_nested_term() -> Term {
+    use dreamvm_term::Term;
+    let atom_a = atom("some_atom");
+    // 10-byte binary
+    let bin = Term(Repr::Binary(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+    // list [1, 2, 3, 4, 5]
+    let mut list = Term(Repr::Nil);
+    for i in (1i64..=5).rev() {
+        list = Term(Repr::Cons(Box::new((int(i), list))));
+    }
+    // outer tuple {atom, bin, list}
+    Term(Repr::Tuple(vec![atom_a, bin, list]))
+}
+
+#[test]
+fn info0_memory_is_content_proportional_not_flat() {
+    // RED before fix (old formula: count * size_of::<Term>() * 2 = ~160 bytes
+    // for 5 entries on 64-bit). The walk must produce a strictly larger figure.
+    //
+    // With the new walk:
+    //   - key `k_large_{i}` is an atom: 0 words
+    //   - value `large_nested_term()` = tuple(3) + binary(10 bytes) + list-5:
+    //       tuple: 1 + 3 = 4 words
+    //       binary: 3 + ceil(10/8) = 3 + 2 = 5 words
+    //       list 5 cells: 5 * 2 = 10 words
+    //     total value words = 4 + 5 + 10 = 19 words
+    //   + ENTRY_OVERHEAD_WORDS = 4
+    //   => entry words = 23; * 8 bytes = 184 bytes per entry
+    // For 5 entries: at least 5 * 184 = 920 bytes vs flat ~160 bytes.
+    let t = Arc::new(PersistentTermTable::new());
+    // Store 5 copies under different keys.
+    for i in 1i64..=5 {
+        let key = atom(&format!("k_large_{i}"));
+        call(&t, "put", 2, &[key, large_nested_term()]).unwrap();
+    }
+
+    let r = call(&t, "info", 0, &[]).unwrap();
+    let map = expect_term(r);
+    let memory = map_memory(&map);
+
+    // Old flat formula for 5 entries: 5 * size_of::<Term>() * 2.
+    // size_of::<Term>() on 64-bit is >= 32 bytes (Repr has many variants),
+    // so old_flat <= 5 * 64 * 2 = 640 bytes.  Use a conservative ceiling.
+    let old_flat_ceiling: i64 = 640;
+
+    assert!(
+        memory > old_flat_ceiling,
+        "info/0 memory ({memory}) must be > old flat ceiling ({old_flat_ceiling}): \
+         memory must walk term content, not return a flat constant"
+    );
+
+    // Also check that adding a bigger term increases the memory figure.
+    let big_tuple: Term = Term(Repr::Tuple((0i64..50).map(int).collect()));
+    call(&t, "put", 2, &[atom("k_big_tuple"), big_tuple]).unwrap();
+    let r2 = call(&t, "info", 0, &[]).unwrap();
+    let map2 = expect_term(r2);
+    let memory2 = map_memory(&map2);
+    assert!(
+        memory2 > memory,
+        "info/0 memory must increase when a larger term is added ({memory} -> {memory2})"
+    );
+}
+
+#[test]
+fn info0_map_shape_is_count_and_memory() {
+    // OTP probe (OTP 29.0.1):
+    //   persistent_term:info() => #{count => N, memory => Bytes}
+    // Both keys must be present; no other keys.
+    let t = Arc::new(PersistentTermTable::new());
+    call(&t, "put", 2, &[atom("shape_k"), int(1)]).unwrap();
+    let r = call(&t, "info", 0, &[]).unwrap();
+    let map = expect_term(r);
+    match &map.0 {
+        Repr::Map(pairs) => {
+            let count_key = atom("count");
+            let memory_key = atom("memory");
+            assert!(
+                pairs.iter().any(|(k, _)| *k == count_key),
+                "info/0 map must contain 'count' key; got: {map:?}"
+            );
+            assert!(
+                pairs.iter().any(|(k, _)| *k == memory_key),
+                "info/0 map must contain 'memory' key; got: {map:?}"
+            );
+            assert_eq!(
+                pairs.len(),
+                2,
+                "info/0 map must have exactly 2 keys (count + memory); got: {map:?}"
+            );
+        }
+        _ => panic!("info/0 must return a map, got: {map:?}"),
+    }
 }

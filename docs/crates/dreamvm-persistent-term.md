@@ -70,10 +70,17 @@ unless marked **DREAM extension**):
   it and so observes BEAM semantics unchanged.
 - `persistent_term:info/0` -- returns `#{count => N, memory => Bytes}`
   matching OTP's `MAP2(hp, am_count, count_term, am_memory,
-  memory_term)` at `erl_bif_persistent.c:977`. v0.3 ships `memory`
-  as an approximation (`count * size_of::<Term>() * 2`) -- DREAM
-  has no literal allocator at v0.3, so exact byte accounting awaits
-  the v0.4+ literal-area work.
+  memory_term)` at `erl_bif_persistent.c:977`. `memory` is a
+  DREAM-side estimate computed by walking each stored term and summing
+  per-variant heap-word counts (mirroring OTP's `copy_shared_calculate`
+  model from `erts/emulator/beam/copy.c`), then multiplying by the
+  machine word size plus a per-entry bookkeeping overhead matching
+  OTP's `ErtsLiteralArea` struct overhead (`global.h:956`). The figure
+  is proportional to real term content (large tuples, long binaries,
+  and nested structures scale appropriately) rather than the v0.3
+  flat constant `count * size_of::<Term>() * 2`. Exact byte parity
+  with OTP is not required -- DREAM's `Repr` differs from BEAM's
+  boxed-pointer layout -- but the estimate is content-proportional.
 - Differential oracle entries for each BIF (ADR 0008); 18 entries
   in `tests/oracles/persistent_term_oracle.toml` verified against
   OTP 29.0.1.
