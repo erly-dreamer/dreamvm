@@ -116,6 +116,23 @@ impl AtomIndex {
     pub fn as_packed(&self) -> u64 {
         self.packed
     }
+
+    /// The low 40 bits of the packed representation: the 24-bit table index
+    /// and the 16-bit generation, with the (always-zero in v0.1) reserved
+    /// high 24 bits masked off.
+    ///
+    /// This is the exact payload the narrow-`Term` N3 atom immediate carries
+    /// in `Term`'s bits `[63:3]` (ADR 0013 section 1.3): `(packed_low40() <<
+    /// 3) | TAG_ATOM`. Because the reserved field is zero in v0.1,
+    /// `packed_low40()` equals [`as_packed`](Self::as_packed) today; the mask
+    /// is explicit so the accessor stays correct if the reserved field is ever
+    /// claimed. The canonical `Atom` is NOT carried in these bits -- it is
+    /// recovered through the atom table (the ADR 0004 lossy-reverse path);
+    /// this accessor is the index/generation half only.
+    pub fn packed_low40(&self) -> u64 {
+        const LOW40_MASK: u64 = (1u64 << 40) - 1;
+        self.packed & LOW40_MASK
+    }
 }
 
 impl PartialEq for AtomIndex {
@@ -240,6 +257,35 @@ mod tests {
         // Generation sits in bits [39:24].
         let expected = (u64::from(max_gen)) << GENERATION_SHIFT;
         assert_eq!(idx.as_packed(), expected);
+    }
+
+    #[test]
+    fn packed_low40_carries_index_and_generation() {
+        // Low 40 bits = 24-bit index | 16-bit generation; reserved high bits
+        // are zero in v0.1, so packed_low40() == as_packed() today. This is
+        // the exact payload the N3 atom immediate carries.
+        let idx = AtomIndex::pack(make_atom("hello"), 0x00AB_CDEF & 0xFFFFFF, 0x1234);
+        let low40 = idx.packed_low40();
+        assert_eq!(low40, idx.as_packed(), "reserved bits zero in v0.1");
+        assert_eq!(low40 & INDEX_MASK, u64::from(idx.index()));
+        assert_eq!(
+            (low40 >> GENERATION_SHIFT) & GENERATION_MASK,
+            u64::from(idx.generation())
+        );
+        // The payload never exceeds 40 bits.
+        assert_eq!(low40 >> 40, 0);
+    }
+
+    #[test]
+    fn packed_low40_at_max_widths() {
+        let max_index = (1u32 << 24) - 1;
+        let idx = AtomIndex::pack(make_atom("x"), max_index, u16::MAX);
+        let low40 = idx.packed_low40();
+        assert_eq!(
+            low40,
+            (u64::from(u16::MAX) << GENERATION_SHIFT) | u64::from(max_index)
+        );
+        assert_eq!(low40 >> 40, 0);
     }
 
     #[test]

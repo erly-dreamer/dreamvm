@@ -290,6 +290,94 @@ For crates whose only remaining `Repr::` use is inside a `#[cfg(test)] mod
 tests` (test-only match patterns), the `Repr` import is scoped into the test
 module so the module-top stays `Repr`-free.
 
+### `ReprView` projection API + golden-vector oracle (narrow-Term chunk N3 steps 1-2, ADR 0013)
+
+N3 steps 1-2 land the two preparatory pieces that de-risk the eventual
+tagged-`u64` storage flip (step 4), both confined to `dreamvm-term` and
+green-by-construction on the still-boxed N0 enum. Step 3 (migrating the
+workspace's ~7800 `match &t.0 { Repr::X => }` inspection sites onto
+`view()`) and step 4 (the `Term(u64)` flip + `tagged.rs` unsafe kernel) are
+separate, later chunks. See `docs/design/narrow-term-n3-playbook.md`.
+
+**Step 2 -- the `ReprView` projection.** The N3 strategic call (playbook
+section 5) is *projection, not rewrite*: `Term` will store a `u64`, but the
+`Repr`-shaped match surface stays, served on demand through a borrowed view.
+This crate now exposes that view as three sibling enums plus their accessors:
+
+- `Term::view(&self) -> ReprView<'_>` -- the hot borrowed read projection.
+  Each arm mirrors a `Repr` variant; heap arms borrow the payload
+  (`Tuple(&[Term])`, `Cons(&Term, &Term)`, `Binary(&[u8])`, ...), immediates
+  carry the decoded value. The ~7800 inspection sites migrate via the
+  mechanical rename `&t.0` -> `t.view()`, `Repr::` -> `ReprView::`, keeping
+  the match-arm structure and the compiler's exhaustiveness check.
+- `Term::view_mut(&mut self) -> ReprViewMut<'_>` -- the mutable projection
+  for the rare in-place mutation sites (`match &mut t.0 { Repr::Tuple(v) =>
+  v.push(..) }`); heap arms borrow `&mut`.
+- `Term::into_repr_owned(self) -> ReprOwned` -- the by-value owned
+  projection, the projection-model sibling of `into_repr()`, for consumers
+  that want to *own* the payload without cloning.
+
+TODAY each is a thin shim over the boxed N0 enum (`view()` matches `&self.0`
+and borrows); step 4 re-implements the three bodies over the tagged word with
+no call-site change. The flip's blast radius is therefore bounded to
+`term.rs`/`tagged.rs` exactly as ADR 0013 promised, and rollback of step 4 is
+a single `git revert` invisible to every downstream crate.
+
+*The pid/port wrinkle.* ADR 0013 section 5.4 flags pid/port as the one arm
+that, at step 4, cannot be borrowed: the tagged word holds only the packed
+`{node_index, ...}`, so the canonical `Pid`/`Port` is recovered by value
+through the `NodeIndexTable`. While N0 still stores a boxed `Pid`/`Port`,
+`view()` borrows it (`ReprView::Pid(&Pid)`), preserving the by-reference shape
+every other arm has and the exact shape step 3 renames onto. No site needs the
+table to *match* on `ReprView::Pid`; only the sites that materialize a
+canonical `Pid` (`pid_to_list`, ETF, `~p`) reach the table, and those carry a
+runtime context. The table-free `as_pid()` / `as_port()` accessors stay as the
+"I only need to know it is a pid" migration target; step 4 adds the
+table-taking recovery accessor alongside them.
+
+*`AtomIndex::packed_low40()`.* The playbook flagged this accessor as
+unverified. It was missing and is now added: it returns the low 40 bits of the
+packed representation (24-bit index + 16-bit generation, reserved high bits
+masked off) -- the exact payload the step-4 atom immediate carries in
+`Term`'s bits `[63:3]` (`(packed_low40() << 3) | TAG_ATOM`). Because the
+reserved field is zero in v0.1 it equals `as_packed()` today; the mask is
+explicit so it stays correct if the reserved field is ever claimed. The
+`from_packed_low40()` reconstructor is *not* added here: rebuilding a full
+`AtomIndex` requires recovering the canonical `Atom` through the atom table
+(the ADR 0004 lossy-reverse path), which is foundation-tier runtime state this
+crate does not hold; that reconstruction is a step-4 concern.
+
+**Step 1 -- the frozen golden-vector oracle.** A curated corpus of `Term`
+values (every `Repr` arm; the `i61` small-int boundary; bignums in/out of
+`i64`; float `-0.0`/`NaN`/subnormal/`inf`; tabled/untabled/quoted atoms;
+1..3-id-word refs incl. the trailing-zero case; local+remote pid/port; empty,
+flat-32 and HAMT-33 maps; nil, proper/improper/string/long-spine lists;
+binaries, a sub-byte bitstring, and the byte-aligned-demotes-to-`Binary`
+invariant; one resource; `non_value`) is serialized to a committed,
+human-reviewable fixture at `crates/dreamvm-term/tests/golden/term_golden.txt`
+by `tests/golden_vectors.rs`. The frozen projections are the ones this crate
+owns: `Debug`, `Display` (`~p`), a fixed-seed reproducible `Hash` (FNV-1a 64,
+since the std `DefaultHasher` seed is not a stability contract), and the
+pairwise `Ord` and `Eq` matrices over the orderable subset. The replay test
+runs against the current N0 build (passing by construction, proving the corpus
++ serialization are correct); step 4 re-runs the identical replay post-flip,
+and any divergence is a hard failure naming the entry + projection. The
+fixture is regenerated only deliberately, by a human, after an intentional
+semantic change: `DREAM_REGEN_GOLDEN=1 cargo test -p dreamvm-term --test
+golden_vectors`, then review the diff.
+
+*Frozen-projection scope.* ETF wire bytes (`term_to_binary`) appear in the
+playbook's corpus but are deliberately absent here: ETF lives in `dreamvm-etf`,
+which *depends on* `dreamvm-term`, so a foundation-tier test cannot reach the
+encoder without inverting the layer DAG. The ETF projection is covered by the
+ADR-0008 differential `.beam` gate (step 4's merge bar) and may grow a sibling
+golden fixture on the `dreamvm-etf` side. `non_value`/`match_context` are
+excluded from the `Ord`/`Eq` matrices (`term_rank` panics on them; their
+`Debug`/`Display`/`Hash` are still frozen), and the corpus carries exactly one
+resource because resource `Hash`/ordering are `Arc`-pointer-based and
+run-nondeterministic -- its hash line records a sentinel, its single-entry
+ordering rows are deterministic.
+
 ### Binary match context (v0.5 A1)
 
 - **`pub struct BinaryMatchContext`** (module `match_context`) -- a position

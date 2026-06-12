@@ -53,6 +53,7 @@ mod float_fmt;
 mod identity;
 pub mod match_context;
 pub mod node_index;
+mod repr_view;
 pub mod resource;
 mod term;
 
@@ -64,5 +65,6 @@ pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
 pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use node_index::{LOCAL_NODE_INDEX, NodeIndexTable, PackedWord, RefKey, channel_no};
+pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, Repr, SortedMap, Term, UNTABLED_GEN};
