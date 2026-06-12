@@ -1917,9 +1917,7 @@ Inline `#[cfg(test)]` tests in `zlib_mod.rs` (red-before-green):
   implementation. Engineering reason: `compress_all_with_enc` uses `Finish`
   which closes the stream; rewriting the base streaming to use Sync/Block
   flushes is a broader change. v0.6-IN.
-- **`zlib:inflateInit/3`**: adds `EoSBehavior` atom (`cut | reset | error`).
-  Not on any active consumer path (DREAM's `gunzip/1` BIF bypasses
-  `zlib.beam`). v0.6-IN (low priority).
+- ~~**`zlib:inflateInit/3`**~~: RESOLVED (see below).
 - **`zlib:set_controlling_process/2`**: changes owning pid of a zlib stream.
   Needs scheduler context not available to BIFs. Deferred until a consumer
   surfaces. v0.6-IN (low priority).
@@ -1942,3 +1940,101 @@ All BIFs have inline `#[cfg(test)]` tests (red-before-green):
   full match, empty binary, empty list, non-binary element.
 - `binary:referenced_byte_size/1`: 4 tests: basic, empty, non-binary badarg,
   flat-repr equality assertion.
+
+## v0.6 stdlib sweep: re:version/0, unicode:bin_is_7bit/1, zlib:inflateInit/3
+
+Three low-priority stdlib-sweep BIFs added as a single cohesive batch
+(all in `dreamvm-bif-erlang`). Red-before-green tests for each.
+
+### `re:version/0` (`src/re.rs`)
+
+Returns the regex-engine version as a `binary()`.
+
+OTP behaviour (OTP 29.0.1): `re:version()` -> `<<"10.47 2025-10-21">>`.
+DREAM uses the Rust `regex` crate (RE2-style, NOT PCRE2). Returning an
+OTP PCRE2 version string would be dishonest -- callers that check for
+PCRE2-specific capabilities (JIT, lookahead, named subpattern limits)
+would be misled.
+
+Decision: return `<<"regex-1.12.3 (RE2/Rust)">>` -- the actual crate
+version + engine label. This is a permanent, documented divergence from
+OTP's content. The key contract is that the BIF returns a non-empty
+`binary()`, not `undef`. Known consumers of the version string in OTP
+stdlib: test-suite only (no production caller found in the sweep).
+
+OTP source: `lib/stdlib/src/re.erl` `version/0` (NIF stub).
+
+OTP probe: `re:version()` -> `<<"10.47 2025-10-21">>` (binary).
+
+Test coverage (inline `#[cfg(test)]` in `re.rs`):
+- `re_version_returns_binary` -- result is `Repr::Binary`.
+- `re_version_binary_is_non_empty` -- not an empty binary.
+- `re_version_binary_is_valid_utf8` -- printable ASCII.
+
+### `unicode:bin_is_7bit/1` (`src/unicode.rs`)
+
+`bin_is_7bit(Binary) -> true | false`. Returns `true` if every byte in
+`Binary` is less than 128, `false` otherwise.
+
+**Non-binary argument behaviour**: OTP's C NIF
+(`erl_unicode.c:unicode_bin_is_7bit_1`) returns `am_false` for
+non-binaries (not `badarg`). The spec says `Binary :: binary()` but the
+NIF implementation uses `erts_get_aligned_binary_bytes` which returns
+NULL for non-binaries, and the `if (bytes == NULL) BIF_RET(am_false)`
+path fires. DREAM matches this observable behaviour.
+
+OTP probe (OTP 29.0.1):
+- `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`
+- `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`
+- `unicode:bin_is_7bit(<<>>)` -> `true`
+- `unicode:bin_is_7bit(foo)` -> `false` (not badarg)
+
+OTP source: `erts/emulator/beam/erl_unicode.c:unicode_bin_is_7bit_1`;
+`erts/emulator/beam/bif.tab` line 510.
+
+Test coverage (inline `#[cfg(test)]` in `unicode.rs`):
+- `bin_is_7bit_true_for_all_low_bytes`
+- `bin_is_7bit_false_for_high_byte`
+- `bin_is_7bit_true_for_empty_binary`
+- `bin_is_7bit_false_for_non_binary` -- non-binary returns false (OTP NIF behaviour)
+- `bin_is_7bit_false_for_byte_128`
+- `bin_is_7bit_true_for_byte_127`
+
+### `zlib:inflateInit/3` (`src/zlib_mod.rs`)
+
+`inflateInit(Z, WindowBits, EoSBehavior) -> ok`
+
+Extends `inflateInit/2` with an end-of-stream behaviour atom:
+- `cut` -- discard post-EOS buffered input (the default, same as `/1,2`).
+- `reset` -- auto-reset stream on post-EOS input (used by the non-DREAM
+  `zlib.beam:gunzip/1` path: `inflateInit(Z, 16+15, reset)`).
+- `error` -- raise `error:data_error` on post-EOS input.
+
+An invalid EoSBehavior atom raises `error:bad_eos_behavior`, mirroring
+`zlib.erl:901` `arg_eos_behavior/1`:
+`(_) -> erlang:error(bad_eos_behavior)`.
+
+`EosBehavior` enum added to `InflateStream`; the `safeInflate/2` path
+now enforces it when `is.eos && !is.pending.is_empty()`:
+- `Cut`: clears pending input and returns `{finished, []}`.
+- `Reset`: resets the codec and continues decompressing.
+- `Error`: returns `error:data_error`.
+
+The `inflateReset/1` BIF preserves `eos_behavior` across reset (matching
+OTP NIF behaviour: reset reuses the `d->eos_behavior` from the original
+init call).
+
+Note: DREAM's `gunzip/1` BIF intercepts before `zlib.beam` runs so the
+`inflateInit(Z, 16+15, reset)` path in `zlib.erl` is bypassed. This BIF
+closes the latent gap for direct `inflateInit/3` callers.
+
+OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/3` (lines 469-474);
+`erts/emulator/nifs/common/zlib_nif.c` `zlib_inflateInit`,
+`zlib_eos_behavior_t`.
+
+Test coverage (inline `#[cfg(test)]` in `zlib_mod.rs`):
+- `inflate_init_3_cut_returns_ok`
+- `inflate_init_3_reset_returns_ok`
+- `inflate_init_3_error_returns_ok`
+- `inflate_init_3_invalid_eos_behavior_raises_bad_eos_behavior`
+- `inflate_init_3_allows_inflate_after_init` -- round-trip through inflate/2.

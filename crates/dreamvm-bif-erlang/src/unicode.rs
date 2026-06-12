@@ -204,6 +204,51 @@ pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term,
     Ok(codepoints_to_binary(&out))
 }
 
+// ---------------------------------------------------------------------------
+// unicode:bin_is_7bit/1
+// ---------------------------------------------------------------------------
+
+/// `unicode:bin_is_7bit(Binary) -> boolean()`
+///
+/// Returns `true` if every byte in `Binary` is less than 128 (i.e. fits in
+/// 7-bit ASCII), `false` otherwise.
+///
+/// **Non-binary argument behaviour**: the OTP NIF (`erl_unicode.c:unicode_bin_is_7bit_1`)
+/// calls `erts_get_aligned_binary_bytes` which returns NULL for non-binary inputs,
+/// causing the BIF to return `am_false` -- NOT `badarg`. The spec says
+/// `Binary :: binary()` but the implementation is permissive.  DREAM matches
+/// the observable NIF behaviour: non-binaries return `false`.
+///
+/// OTP probe (OTP 29.0.1):
+/// - `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`
+/// - `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`
+/// - `unicode:bin_is_7bit(<<>>)` -> `true`
+/// - `unicode:bin_is_7bit(foo)` -> `false` (not badarg)
+///
+/// OTP source: `erts/emulator/beam/erl_unicode.c` `unicode_bin_is_7bit_1`;
+/// `erts/emulator/beam/bif.tab` line 510.
+#[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
+pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
+    let is_7bit = match &data.0 {
+        Repr::Binary(bytes) => bytes.iter().all(|&b| b < 128),
+        // Non-binary: match OTP NIF behaviour (returns false, not badarg).
+        _ => false,
+    };
+    if is_7bit {
+        Ok(Term::atom(
+            erly_symbols::Atom::from_utf8(b"true").expect("true atom"),
+        ))
+    } else {
+        Ok(Term::atom(
+            erly_symbols::Atom::from_utf8(b"false").expect("false atom"),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unicode:characters_to_binary/3
+// ---------------------------------------------------------------------------
+
 /// `unicode:characters_to_binary/3` -- in + out encoding.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 3, cost = 1)]
 pub fn bif_characters_to_binary_3(
@@ -359,5 +404,92 @@ mod tests {
     fn characters_to_list_1_surrogate_codepoint_raises_badarg() {
         let r = bif_characters_to_list_1_inner(list(&[0xD800]));
         assert!(r.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // unicode:bin_is_7bit/1 tests
+    // -----------------------------------------------------------------------
+
+    /// `bin_is_7bit/1` returns `true` for a binary with all bytes < 128.
+    ///
+    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`.
+    /// OTP C source: `erts/emulator/beam/erl_unicode.c:unicode_bin_is_7bit_1`.
+    #[test]
+    fn bin_is_7bit_true_for_all_low_bytes() {
+        let bin = Term(Repr::Binary(vec![1u8, 2, 127]));
+        let r = bif_bin_is_7bit_1_inner(bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "expected true, got {:?}",
+            r
+        );
+    }
+
+    /// `bin_is_7bit/1` returns `false` when any byte >= 128.
+    ///
+    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`.
+    #[test]
+    fn bin_is_7bit_false_for_high_byte() {
+        let bin = Term(Repr::Binary(vec![1u8, 2, 128]));
+        let r = bif_bin_is_7bit_1_inner(bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "expected false, got {:?}",
+            r
+        );
+    }
+
+    /// `bin_is_7bit/1` returns `true` for an empty binary.
+    ///
+    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<>>)` -> `true`.
+    #[test]
+    fn bin_is_7bit_true_for_empty_binary() {
+        let bin = Term(Repr::Binary(vec![]));
+        let r = bif_bin_is_7bit_1_inner(bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "expected true for empty binary, got {:?}",
+            r
+        );
+    }
+
+    /// `bin_is_7bit/1` returns `false` for a non-binary argument.
+    ///
+    /// OTP probe (OTP 29.0.1, `erl_unicode.c:unicode_bin_is_7bit_1`):
+    /// `erts_get_aligned_binary_bytes` returns NULL for non-binaries, and
+    /// the C BIF returns `am_false` -- not badarg.
+    #[test]
+    fn bin_is_7bit_false_for_non_binary() {
+        let not_bin = Term::atom(erly_symbols::Atom::from_utf8(b"hello").unwrap());
+        let r = bif_bin_is_7bit_1_inner(not_bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "expected false for non-binary, got {:?}",
+            r
+        );
+    }
+
+    /// `bin_is_7bit/1` returns `false` for byte value 128 (0x80, first high bit set).
+    #[test]
+    fn bin_is_7bit_false_for_byte_128() {
+        let bin = Term(Repr::Binary(vec![128u8]));
+        let r = bif_bin_is_7bit_1_inner(bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "expected false for byte 128, got {:?}",
+            r
+        );
+    }
+
+    /// `bin_is_7bit/1` returns `true` for byte value 127 (0x7F, last 7-bit value).
+    #[test]
+    fn bin_is_7bit_true_for_byte_127() {
+        let bin = Term(Repr::Binary(vec![127u8]));
+        let r = bif_bin_is_7bit_1_inner(bin).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "expected true for byte 127, got {:?}",
+            r
+        );
     }
 }

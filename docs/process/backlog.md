@@ -615,18 +615,13 @@ Erlang path manipulation. Auto-loads correctly. Only external
 dependency is `file:get_cwd/0` (already intercepted). No action
 needed. (P)
 
-**`unicode` module -- one BIF gap**
+**`unicode` module -- no BIF gaps**
 
-- `unicode:bin_is_7bit/1` -- NIF-backed (`unicode.erl:141`; used
-  internally in `no_conversion_needed/3` called from
-  `unicode:characters_to_binary/3`). DREAM's
-  `characters_to_binary/3` BIF intercepts before the pure-Erlang
-  path so this gap is dormant for the intercept path. However, any
-  caller invoking `unicode:bin_is_7bit/1` directly will hit
-  nif_error. Low priority; no production caller found outside
-  unicode.erl itself. Fix: add to `dreamvm-bif-erlang/src/unicode.rs`
-  as a simple byte scan returning `true` if all bytes < 128. (SI)
-  Classification: **v0.6-IN** (BEAM-compat; NIF-backed; easy fix).
+- ~~`unicode:bin_is_7bit/1`~~ -- RESOLVED. Landed in
+  `src/unicode.rs`. Byte scan returning `true` if all bytes < 128.
+  Non-binary arg returns `false` (matches OTP C NIF behaviour:
+  `erts_get_aligned_binary_bytes` NULL -> `am_false`).
+  OTP source: `erl_unicode.c:unicode_bin_is_7bit_1`.
 
 **`string` module -- already in backlog** (`string:list_to_float/1`
 NIF; listed in first-pass 2026-06-12 above). The rest of the OTP 20+
@@ -634,27 +629,26 @@ unicode string API (`string:to_graphemes/1`, `next_grapheme/1`,
 `next_codepoint/1`, `jaro_similarity/2`, etc.) is pure Erlang and
 auto-loads. No new gaps found. (P)
 
-**`re` module -- two NIF gaps beyond the existing PCRE2 engine entry**
+**`re` module -- one NIF gap remaining**
 
 The PCRE2 engine gap is already backlogged (see "Stdlib BIFs" section
-above). Two additional NIF-backed functions are absent from DREAM:
+above). Two additional NIF-backed functions were absent from DREAM:
 
-- `re:version/0` -- NIF-backed (`re.erl:121`); returns the PCRE
-  version string as a binary (e.g. `<<"10.47 2025-10-21">>`). Not
-  used anywhere in production OTP stdlib code (test-only usage found).
-  Fix: add to `crates/dreamvm-bif-erlang/src/re.rs`; return a static
-  binary matching the RE2 crate version or a synthetic PCRE2 string.
-  Low priority. (P) Classification: **v0.6-IN** (NIF absent).
+- ~~`re:version/0`~~ -- RESOLVED. Landed in `src/re.rs`. Returns a
+  static binary `<<"regex-1.12.3 (RE2/Rust)">>` -- the actual backend
+  version, honest over PCRE2 impersonation. OTP probe: returns a
+  `binary()`. Known consumers: test-only in OTP stdlib; no production
+  caller found. Divergence documented in scope doc.
 - `re:internal_run/4` -- NIF-backed (`re.erl:850`); the low-level
   NIF called by `re.erl`'s `grun2` for the `global` option in
   `re:run/3`. DREAM's own `re:run/3` BIF handles `global` natively
-  (confirmed: `crates/dreamvm-bif-erlang/src/re.rs` lines 693+),
-  so the `re.beam` path via `grun`/`internal_run` is bypassed.
-  This gap is latent only: it surfaces if someone calls
-  `re:internal_run/4` directly (exported but documented as internal).
-  No real production caller found. Fix: add stub that delegates to
-  DREAM's `run_inner` with `FirstCall=true`. (P) Classification:
-  **v0.6-IN** (NIF absent; low priority given DREAM bypasses it).
+  (confirmed: `crates/dreamvm-bif-erlang/src/re.rs`), so the
+  `re.beam` path via `grun`/`internal_run` is bypassed. This gap is
+  latent only: it surfaces if someone calls `re:internal_run/4`
+  directly (exported but documented as internal). No real production
+  caller found. Fix: add stub that delegates to DREAM's `run_inner`
+  with `FirstCall=true`. (P) Classification: **v0.6-IN** (NIF absent;
+  low priority given DREAM bypasses it).
 
 `re:grun/3`, `re:urun/3`, `re:ucompile/2` are pure Erlang and auto-
 load; they call `re:run` / `re:compile` which DREAM intercepts. No
@@ -690,15 +684,13 @@ Also improved: `inflate/2,3` now raises `error:{need_dictionary, Adler}`
 (was `error:data_error`); `safeInflate/2` raises
 `error:{need_dictionary, Adler, []}` (was `error:data_error`).
 
-Still missing (not in this batch):
+Still missing:
 
-- `zlib:inflateInit/3` -- `inflateInit(Z, WindowBits, EoSBehavior)`.
-  DREAM has `/1` and `/2`; `/3` adds an end-of-stream behaviour atom
-  (`cut | reset | error`). OTP `zlib.beam`'s `gunzip/1` calls
-  `inflateInit(Z, 16+15, reset)` -- BUT DREAM's `gunzip/1` BIF
-  intercepts before `zlib.beam` runs, so this is currently bypassed.
-  Latent gap: any code calling `inflateInit/3` directly undef. OTP:
-  `zlib.erl:473`. (P) **v0.6-IN** (low priority; bypassed on main paths).
+- ~~`zlib:inflateInit/3`~~ -- RESOLVED. Landed in `src/zlib_mod.rs`.
+  `EosBehavior` enum (`Cut|Reset|Error`) added to `InflateStream`;
+  the `safeInflate/2` path honours it at EOS. Invalid atom raises
+  `error:bad_eos_behavior` (mirrors `zlib.erl:901` `arg_eos_behavior`).
+  OTP source: `zlib.erl:473`; `zlib_nif.c:zlib_inflateInit`.
 - `zlib:set_controlling_process/2` -- changes the owning pid of a
   zlib stream (for concurrent handoff). OTP: `zlib.erl:201`. Needs
   scheduler context (currently BIFs do not receive pid). Deferred

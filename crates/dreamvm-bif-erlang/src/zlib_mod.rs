@@ -220,6 +220,24 @@ pub(crate) struct DeflateStream {
     pub(crate) pending: Vec<u8>,
 }
 
+/// End-of-stream behaviour for inflate streams.
+///
+/// Controls what happens when `inflate*` is called after the stream has
+/// signalled `Z_STREAM_END` but there is still buffered input remaining.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` lines 134-136 (constants) and
+/// `erts/emulator/nifs/common/zlib_nif.c` `zlib_eos_behavior_t`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EosBehavior {
+    /// Raise `error:data_error` when post-EOS input is consumed.
+    Error,
+    /// Auto-reset the stream and continue decompressing post-EOS input.
+    Reset,
+    /// Silently drop any post-EOS buffered input (the default, matching
+    /// `inflateInit/1` and `inflateInit/2`).
+    Cut,
+}
+
 /// Stateful inflate decoder.
 ///
 /// Holds the live `flate2::Decompress` object so that `safeInflate/2` can
@@ -231,6 +249,8 @@ pub(crate) struct InflateStream {
     pub(crate) pending: Vec<u8>,
     /// True once `StreamEnd` has been returned by the underlying codec.
     pub(crate) eos: bool,
+    /// End-of-stream behaviour set at `inflateInit` time.
+    pub(crate) eos_behavior: EosBehavior,
     /// Last dictionary set via `inflateSetDictionary/2`. Returned by
     /// `inflateGetDictionary/1`. `None` = no dictionary (returns `<<>>`
     /// per OTP `zlib_nif.c` `zlib_inflateGetDictionary`).
@@ -682,7 +702,8 @@ pub fn bif_zlib_deflate_end(z: Term) -> Result<Term, Exception> {
 ///
 /// Initialize Z for inflate (zlib format).
 ///
-/// OTP: `inflateInit/1` calls `inflateInit(Z, ?DEFAULT_WBITS)`.
+/// OTP: `inflateInit/1` calls `inflateInit(Z, ?DEFAULT_WBITS)` which calls
+/// `inflateInit(Z, DEFAULT_WBITS, cut)`.  The default `eos_behavior` is `Cut`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflateInit", arity = 1, cost = 5)]
 pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
@@ -692,6 +713,7 @@ pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
             dec: Box::new(Decompress::new(true)),
             pending: Vec::new(),
             eos: false,
+            eos_behavior: EosBehavior::Cut,
             dict: None,
         }));
         Ok(atom_ok())
@@ -728,6 +750,79 @@ pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Excep
             dec: Box::new(Decompress::new(zlib_header)),
             pending: Vec::new(),
             eos: false,
+            eos_behavior: EosBehavior::Cut,
+            dict: None,
+        }));
+        Ok(atom_ok())
+    })
+}
+
+/// `zlib:inflateInit(Z, WindowBits, EoSBehavior) -> ok`
+///
+/// Initialize Z for inflate, with WindowBits controlling the format and
+/// EoSBehavior controlling what happens when inflate is called after the
+/// compressed stream has ended but additional input is available.
+///
+/// EoSBehavior atoms:
+/// - `cut`   -- silently discard post-EOS buffered input (the default).
+/// - `reset` -- auto-reset the stream on post-EOS input (used by `gunzip/1`
+///              to handle concatenated gzip streams: `inflateInit(Z, 16+15, reset)`).
+/// - `error` -- raise `error:data_error` on post-EOS input.
+///
+/// Invalid EoSBehavior atoms raise `error:bad_eos_behavior`, mirroring the
+/// pure-Erlang validation in `zlib.erl:901` `arg_eos_behavior/1`:
+/// `(_) -> erlang:error(bad_eos_behavior)`.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/3` ->
+/// `inflateInit_nif/3`; `erts/emulator/nifs/common/zlib_nif.c`
+/// `zlib_inflateInit`; `zlib_eos_behavior_t`.
+#[dreamvm_bif_macro::bif(module = "zlib", name = "inflateInit", arity = 3, cost = 5)]
+pub fn bif_zlib_inflate_init_3(
+    z: Term,
+    window_bits: Term,
+    eos_behavior_term: Term,
+) -> Result<Term, Exception> {
+    let wbits: i32 = match &window_bits.0 {
+        Repr::Int(n) => *n as i32,
+        _ => return Err(badarg()),
+    };
+    // Validate and parse EosBehavior atom.  OTP's `arg_eos_behavior/1` raises
+    // `error:bad_eos_behavior` for unrecognised atoms (not `badarg`).
+    let eos_behavior = match &eos_behavior_term.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "cut" => EosBehavior::Cut,
+            "reset" => EosBehavior::Reset,
+            "error" => EosBehavior::Error,
+            _ => {
+                static BAD_EOS: std::sync::OnceLock<erly_symbols::Atom> =
+                    std::sync::OnceLock::new();
+                let atom = BAD_EOS
+                    .get_or_init(|| {
+                        erly_symbols::Atom::from_utf8(b"bad_eos_behavior")
+                            .expect("bad_eos_behavior atom")
+                    })
+                    .clone();
+                return Err(Exception::error(Term::atom(atom)));
+            }
+        },
+        _ => return Err(badarg()),
+    };
+    // Window-bits -> mode + header flag, same logic as inflateInit/2.
+    let (mode, zlib_header) = if wbits < 0 {
+        (ZlibMode::Raw, false)
+    } else if (16..32).contains(&wbits) {
+        (ZlibMode::Gzip, true)
+    } else {
+        (ZlibMode::Zlib, true)
+    };
+    with_stream(&z, |stream| {
+        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = StreamState::Inflate(Box::new(InflateStream {
+            mode,
+            dec: Box::new(Decompress::new(zlib_header)),
+            pending: Vec::new(),
+            eos: false,
+            eos_behavior,
             dict: None,
         }));
         Ok(atom_ok())
@@ -800,8 +895,33 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                 // Enqueue the new input.
                 is.pending.extend_from_slice(&input);
 
-                // If already at EOS and no pending input, return finished with empty.
-                if is.eos {
+                // Post-EOS input: apply eos_behavior.
+                // OTP source: `zlib_nif.c` inflate path:
+                //   if(d->eos_seen && enif_ioq_size(d->input_queue) > 0) {
+                //       switch(d->eos_behavior) { ... } }
+                if is.eos && !is.pending.is_empty() {
+                    match is.eos_behavior {
+                        EosBehavior::Error => {
+                            return Err(data_error());
+                        }
+                        EosBehavior::Reset => {
+                            // Auto-reset and continue decompressing.
+                            let zlib_header = is.mode != ZlibMode::Raw;
+                            is.dec.reset(zlib_header);
+                            is.eos = false;
+                            is.dict = None;
+                            // Fall through to decompress the buffered input.
+                        }
+                        EosBehavior::Cut => {
+                            // Discard buffered input and return finished with empty.
+                            is.pending.clear();
+                            let finished = make_atom("finished");
+                            let empty_list = Term(Repr::Nil);
+                            return Ok(Term(Repr::Tuple(vec![finished, empty_list])));
+                        }
+                    }
+                } else if is.eos {
+                    // No pending input; already finished.
                     let finished = make_atom("finished");
                     let empty_list = Term(Repr::Nil);
                     return Ok(Term(Repr::Tuple(vec![finished, empty_list])));
@@ -960,10 +1080,13 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
                 // Determine zlib_header from the current mode.
                 let zlib_header = is.mode != ZlibMode::Raw;
                 // Reset the live Decompress object, clearing stream state.
+                // eos_behavior is preserved (OTP zlib_nif.c: inflateReset reuses
+                // the existing d->eos_behavior from the original inflateInit call).
                 is.dec.reset(zlib_header);
                 is.pending.clear();
                 is.eos = false;
                 is.dict = None;
+                // eos_behavior is intentionally not reset here.
                 Ok(atom_ok())
             }
             StreamState::Uninit => Err(not_initialized()),
@@ -1903,6 +2026,105 @@ mod tests {
             Repr::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
             _ => panic!("expected not_initialized, got {:?}", err.value),
         }
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // inflateInit/3 tests
+    // -----------------------------------------------------------------------
+
+    fn int_term(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+    fn atom_term(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    /// `inflateInit/3` with EoSBehavior `cut` (the default) returns `ok`.
+    ///
+    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 15, cut)` -> `ok`.
+    /// OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/3` -> `inflateInit_nif/3`.
+    #[test]
+    fn inflate_init_3_cut_returns_ok() {
+        let z = bif_zlib_open_inner().unwrap();
+        let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "expected ok, got {:?}",
+            r
+        );
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// `inflateInit/3` with EoSBehavior `reset` returns `ok`.
+    ///
+    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 16+15, reset)` -> `ok`
+    /// (used by `zlib.erl`'s `gunzip/1` body).
+    #[test]
+    fn inflate_init_3_reset_returns_ok() {
+        let z = bif_zlib_open_inner().unwrap();
+        let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(31), atom_term("reset")).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "expected ok, got {:?}",
+            r
+        );
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// `inflateInit/3` with EoSBehavior `error` returns `ok`.
+    ///
+    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 15, error)` -> `ok`.
+    #[test]
+    fn inflate_init_3_error_returns_ok() {
+        let z = bif_zlib_open_inner().unwrap();
+        let r = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("error")).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "expected ok, got {:?}",
+            r
+        );
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// `inflateInit/3` with an invalid EoSBehavior raises `error:bad_eos_behavior`.
+    ///
+    /// OTP source: `zlib.erl:901` `arg_eos_behavior/1` -- `(_) ->
+    /// erlang:error(bad_eos_behavior)`. The validation runs in Erlang before
+    /// the NIF call; DREAM mirrors it natively.
+    #[test]
+    fn inflate_init_3_invalid_eos_behavior_raises_bad_eos_behavior() {
+        let z = bif_zlib_open_inner().unwrap();
+        let err = bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("bad_atom"))
+            .unwrap_err();
+        match &err.value.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "bad_eos_behavior",
+                "expected bad_eos_behavior, got {:?}",
+                err.value
+            ),
+            _ => panic!("expected atom reason, got {:?}", err.value),
+        }
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// `inflateInit/3` initialises the stream; inflate works normally after it.
+    ///
+    /// OTP probe (OTP 29.0.1): inflateInit(Z, 15, cut) -> inflate -> original bytes.
+    #[test]
+    fn inflate_init_3_allows_inflate_after_init() {
+        let input = b"inflate_init_3 test";
+        let compressed = bif_zlib_compress_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
+        let out = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
+        match &out.0 {
+            Repr::Binary(b) => assert_eq!(b.as_slice(), input),
+            _ => panic!("expected binary, got {:?}", out),
+        }
+        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 }
