@@ -958,9 +958,13 @@ direction already settled.
   class as the fixed init:stop ordering, but OTP halt is *meant* to
   be immediate apart from the flush, so lower priority. Surfaced by
   the 2026-06-12 q()-echo investigation.
-- **Daemon banners pollute the `dream erl` UX.** "halt requested ..."
-  / "shutdown complete" / boot-path banners print to the tty where
-  OTP prints nothing. Demote to tracing (or gate on shell mode).
+- **Daemon banners pollute the `dream erl` UX.** RESOLVED. Shell-mode
+  tracing default raised to `warn`; `daemon_note!`/`daemon_enote!`
+  already routed to `tracing::info!` in shell mode; the subscriber
+  floor was the missing piece. `DREAM_LOG=info` recovers. Residual:
+  `NodeTerminated` in `daemon_cmd.rs` drive thread uses raw `eprintln!`
+  (not `daemon_enote!`) -- crash path, acceptable for now but worth
+  gating on shell mode in a future cleanup pass.
 - **Workspace Cargo version is stale (0.4.0; v0.5 shipped).** Leaks
   into the DREAM-identity surfaces only: `system_version`, the CLI
   boot/daemon banners, and the CBOR crashdump header.
