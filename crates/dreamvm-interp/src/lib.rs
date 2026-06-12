@@ -6188,6 +6188,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // requester's trap cell; the requester resumes at its next slot.
         self.serve_pending_introspect();
 
+        // Defensive: clear any stale `pending_self_gc` one-shot at slot entry.
+        // The flag is table-global, set fresh by a self-GC BIF DURING this slot
+        // and drained on the immediate yield. The only way it could survive a
+        // slot boundary is a non-preemptible nested context that armed it and
+        // then ended the slot before the outer preemptible loop drained it; in
+        // that case the per-process `gc_requested` flag already drove the GC, so
+        // the leftover one-shot is spurious. Clearing it here keeps it from
+        // firing a no-op yield on the next process to run.
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            ctx.table.pending_self_gc = false;
+        }
+
         // Drain any exception that was stashed on the process before this slot
         // started (e.g. by `resume_completed_traps` when a trap future resolved
         // with Err). Route it through `raise_exception` so catch/try frames are
@@ -6251,7 +6263,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             let module: &DreamModule = &module_arc;
             match self.dispatch_instr(instr, module) {
-                Ok(DispatchStep::Continue) => continue,
+                Ok(DispatchStep::Continue) => {
+                    // Immediate-yield-on-self-GC: if the instruction just run was
+                    // an explicit `erlang:garbage_collect/{0,1}` (self) /
+                    // `erts_internal:garbage_collect/1`, the BIF armed the
+                    // table-level `pending_self_gc` one-shot. Yield the slot RIGHT
+                    // HERE -- before the following `deallocate` / `return` opcodes
+                    // drop the caller's Y-stack frame -- so the scheduler's
+                    // slot-boundary GC collects with the caller's live X-registers
+                    // and Y-stack intact as roots. This reproduces OTP's
+                    // synchronous `erts_garbage_collect(BIF_P, 0, NULL, 0)` from
+                    // the BIF body (`bif.c`), where frame-rooted heap data survives
+                    // because it IS a root at collection time.
+                    //
+                    // The flag read is a single bool on `ctx.table` (no per-pid
+                    // HashMap lookup), so this adds one predictable branch per
+                    // instruction. `resume_ip = self.process.ip` is the
+                    // instruction after the GC call (the BIF arm already advanced
+                    // `ip`), so on resume the process continues with the GC done.
+                    //
+                    // Gated on `self.preemptible`: a non-preemptible nested
+                    // context (e.g. a fun invoked inside a higher-order BIF that
+                    // must run to completion within the slot) must not surrender
+                    // the slot mid-flight. The `pending_self_gc` flag and the
+                    // per-process `gc_requested` flag are both left set, so the
+                    // collection still runs at the eventual slot boundary -- just
+                    // without the immediate-yield guarantee, which that rare path
+                    // does not need (its frame is not torn down by a tail
+                    // deallocate before the boundary).
+                    let self_gc = self.preemptible
+                        && self
+                            .proc_ctx
+                            .as_deref_mut()
+                            .is_some_and(|ctx| ctx.table.take_pending_self_gc());
+                    if self_gc {
+                        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                        return Err(InterpError::Yielded {
+                            resume_ip: self.process.ip,
+                        });
+                    }
+                    continue;
+                }
                 Ok(step) => return self.finalize_step(step),
                 Err(InterpError::Exception(exc)) => {
                     let cur = &*self.cur_module;

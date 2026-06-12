@@ -152,7 +152,7 @@ OTP options (`~/github/erlang/otp/erts/emulator/beam/erl_trace.c`):
 | --------------------- | ----------- | --------- |
 | `long_gc`             | LANDED      | IN        |
 | `long_schedule`       | LANDED      | IN        |
-| `large_heap`          | PARTIAL (`#[ignore]`'d) | IN |
+| `large_heap`          | LANDED      | IN        |
 | `busy_port`           | OPTION + SHAPE LANDED (O3); no live trigger | IN |
 | `busy_dist_port`      | OPTION + SHAPE LANDED (O3); no live trigger | IN |
 | `long_message_queue`  | LANDED (O3, OTP 29 new) | IN |
@@ -161,15 +161,18 @@ OTP options (`~/github/erlang/otp/erts/emulator/beam/erl_trace.c`):
 canonical production back-pressure / pathology signal; operators wire
 it into their supervision trees and `os_mon`/telemetry pipelines.
 
-`large_heap` is blocked not by missing monitor logic but by the
-`erlang:garbage_collect/0` deferred-GC bug (backlog: GC runs at the
-slot boundary *after* `deallocate` has dropped `y_top`, so the heap
-shrinks below the threshold before the monitor check; the test is
-`#[ignore]`'d for exactly this reason). **The `large_heap` fix is
-sequenced after the GC-yield fix** (which itself depends on completing
-preemption wiring so `garbage_collect/0` can yield the slot with the
-call-site frame intact). Until then `large_heap` stays `#[ignore]`'d
-with the dependency noted -- not a silent gap.
+`large_heap` was previously blocked by the `erlang:garbage_collect/0`
+deferred-GC bug (GC ran at the slot boundary *after* `deallocate` had
+dropped `y_top`, so the heap shrank below the threshold before the
+monitor check). **RESOLVED:** the self-GC BIFs (`garbage_collect/{0,1}`
+on self, `erts_internal:garbage_collect/1`) now arm a table-level
+`pending_self_gc` one-shot, and the interpreter yields the slot
+immediately after the BIF returns (via the already-wired
+`DispatchStep::Yield` suspension path -- *not* budget-based preemption,
+so it did not depend on the `erlang:yield/0` stub). The slot-boundary GC
+then collects with the caller's live X-registers and Y-stack intact as
+roots, so frame-rooted data survives and `large_heap` fires correctly.
+`system_monitor_large_heap_fires` is un-`#[ignore]`'d and green.
 
 `busy_port` / `busy_dist_port` need a back-pressure signal from the
 port + dist send paths (the busy-queue high/low watermark). DREAM has
@@ -556,11 +559,12 @@ real-`.beam`-fixture gate. Dependencies noted.
     mechanism exists. Documented as a principled no-trigger gap, not a
     deferred TODO: the message-shape work is done, and the future
     port-back-pressure chunk only wires the call site.
-  - **`large_heap` -- still `#[ignore]`'d**, blocked on the
-    `garbage_collect/0` deferred-GC bug (preemption-wiring dependency).
-    Untouched by O3; the backlog pointer in the test comment stands.
-  *Depends on (`large_heap` only): the `garbage_collect/0` GC-yield fix.
-  The busy-port *trigger* pairs with ADR-0014 dist work + a future port
+  - **`large_heap` -- LANDED.** The `garbage_collect/0` deferred-GC bug is
+    fixed: self-GC BIFs arm an immediate slot-yield (`pending_self_gc`
+    one-shot) so the slot-boundary GC collects with the caller's live
+    frame as roots. `system_monitor_large_heap_fires` is un-`#[ignore]`'d
+    and green.
+  *The busy-port *trigger* pairs with ADR-0014 dist work + a future port
   busy-queue.*
 - **O4 -- Layer-7 introspection snapshot.** The per-process snapshot
   mechanism that reaches `ProcessImpl` stack / dictionary / catch-depth

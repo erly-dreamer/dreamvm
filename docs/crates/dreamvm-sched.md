@@ -783,20 +783,28 @@ reduction-accounting cluster (see the K3 deferral below).
   threads the `live` operand through (K3 work).
 
 - **`erlang:garbage_collect/0` on self runs at the next slot boundary, not
-  synchronously** (K3, v0.6-IN). OTP performs the collection "at once" in
-  the BIF body via `erts_garbage_collect` (`bif.c` `garbage_collect_0`;
-  `erlang.erl:3045-3047`). DREAM's BIF sets `ProcessFlags::gc_requested`
-  and returns; the scheduler runs the collection at the next slot's GC
-  path. Two observable consequences: (1) if the process exits in the same
-  slot, the self-GC never runs at all; (2) by slot boundary `deallocate`
-  has dropped `y_top`, so frame-rooted Y-stack data can be reaped and a
-  GC-triggered `large_heap` monitor message may not fire. The
-  `system_monitor_large_heap_fires` integration test is `#[ignore]`d
-  against exactly this. A correct fix needs either GC inside the BIF body
-  (the BIF layer does not own the register file -- a `dreamvm-process` /
-  dispatcher change) or an immediate-yield `garbage_collect/0` (blocked on
-  `erlang:yield/0` preemption wiring). Cross-crate; tracked in the K3
-  cluster. OTP ref: `bif.c:4067-4079`, `erl_gc.c:953`.
+  synchronously** (RESOLVED). OTP performs the collection "at once" in
+  the BIF body via `erts_garbage_collect(BIF_P, 0, NULL, 0)` (`bif.c`
+  `erts_internal_garbage_collect_1`; `erlang.erl`), with the caller's
+  current live stack/registers as the root set. DREAM now reproduces this:
+  `erlang:garbage_collect/{0,1}` (self) and `erts_internal:garbage_collect/1`
+  set the caller's `ProcessFlags::gc_requested` (consumed by the
+  slot-boundary GC) AND arm the table-level `pending_self_gc` one-shot. The
+  interpreter's dispatch loop drains that flag after each instruction (a
+  single bool read on `ctx.table`, no per-pid lookup) and yields the slot
+  IMMEDIATELY -- before the trailing `deallocate`/`return` drop the caller's
+  Y-stack frame -- via the already-wired `DispatchStep::Yield` suspension
+  path. The slot-boundary GC then collects with the caller's live X-registers
+  and Y-stack intact as roots, so frame-rooted data survives and a
+  GC-triggered `large_heap` monitor fires correctly. The
+  `system_monitor_large_heap_fires` integration test is un-`#[ignore]`'d and
+  green. (The yield used explicit suspension, not budget-based preemption,
+  so it did not depend on the `erlang:yield/0` preemption-wiring stub.)
+  Residual: if the process *exits* in the same slot before the yield (it
+  cannot -- the yield fires on the instruction after the GC call, before any
+  `return`), the self-GC would not run; this case does not arise for the
+  self path. OTP ref: `bif.c::erts_internal_garbage_collect_1`,
+  `erl_gc.c:953`.
 
 - **`system_monitor` `large_heap`/`long_gc` payload fields are partly
   approximate** (v0.6-IN). OTP's monitor message carries the full heap
@@ -1042,10 +1050,11 @@ reduction-accounting cluster (see the K3 deferral below).
 - Framework invariant violations in `run_one` (task missing from map
   after dequeue) panic immediately per resilience.md.
 - 114 in-source unit tests + 29 integration/oracle binaries passing
-  (see the Tests section). One integration test,
-  `system_monitor_large_heap_fires`, is `#[ignore]`d pending the
-  `garbage_collect/0` deferred-GC fix in the K3 cluster (see the K3
-  deferral below); it does not block the gate.
+  (see the Tests section). The `system_monitor_large_heap_fires`
+  integration test is now un-`#[ignore]`'d and green: the
+  `garbage_collect/0` deferred-GC bug is fixed (self-GC BIFs arm an
+  immediate slot-yield so the GC collects with the caller's live frame --
+  see the synchronous-self-GC item above).
 - Gates: `cargo fmt -p dreamvm-sched -p dreamvm-process`,
   `cargo build -p dreamvm-sched`,
   `cargo clippy -p dreamvm-sched --all-targets -- -D warnings`,

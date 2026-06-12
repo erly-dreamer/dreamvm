@@ -1406,8 +1406,14 @@ parse + round-trip and have an OTP-probed message-shape builder
 (`build_busy_port_monitor_msg`), but no live trigger -- DREAM has no port
 output-queue back-pressure (no busy watermark, no send-suspension), so the
 condition that fires them (a process *suspended* on a busy port) cannot arise
-today. `large_heap` stays `#[ignore]`'d on the `garbage_collect/0` deferred-GC
-bug.
+today. `large_heap` fires: `garbage_collect/{0,1}` (self) and
+`erts_internal:garbage_collect/1` arm the table-level `pending_self_gc`
+one-shot, and the interpreter yields the slot immediately after the BIF
+returns (before the trailing `deallocate`/`return`), so the slot-boundary GC
+collects with the caller's live frame as roots -- frame-rooted data survives
+and the post-GC heap stays above the threshold, exactly as OTP's synchronous
+`erts_garbage_collect(BIF_P, 0, NULL, 0)` (`bif.c`). The
+`system_monitor_large_heap_fires` regression is un-`#[ignore]`'d.
 
 ### Chain B complete: event hooks landed (#obs-1)
 

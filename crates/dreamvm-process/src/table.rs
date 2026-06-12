@@ -590,6 +590,31 @@ pub struct ProcessTable {
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
 
+    /// One-shot signal that the currently-running process called an explicit
+    /// self-GC BIF (`erlang:garbage_collect/0`, `garbage_collect/1` on self,
+    /// or `erts_internal:garbage_collect/1`) during this slot.
+    ///
+    /// The BIF also sets the target's per-process `gc_requested` flag (which
+    /// the slot-boundary GC trigger consumes). This scalar exists so the
+    /// interpreter's dispatch loop can detect the request *cheaply* (a single
+    /// bool read, no per-pid `HashMap` lookup) immediately after the BIF
+    /// returns and yield the slot RIGHT THEN -- before the following
+    /// `deallocate` / `return` opcodes drop the caller's Y-stack frame.
+    ///
+    /// Yielding here makes the slot-boundary GC run with the caller's live
+    /// X-registers and Y-stack intact as roots, so frame-rooted heap data is
+    /// retained -- matching OTP's `erts_garbage_collect(BIF_P, 0, NULL, 0)`,
+    /// which collects SYNCHRONOUSLY in the BIF body with the caller's current
+    /// stack/registers as the root set (`erts/emulator/beam/bif.c`
+    /// `erts_internal_garbage_collect_1`).
+    ///
+    /// Drained by `dreamvm-interp` via [`ProcessTable::take_pending_self_gc`]
+    /// after each instruction; the interp then returns `InterpError::Yielded`.
+    /// Only the *self* case sets this -- a `garbage_collect/1` on a remote pid
+    /// sets that pid's `gc_requested` flag instead and collects when that
+    /// process next runs (its own slot boundary, its own intact roots).
+    pub pending_self_gc: bool,
+
     /// Pending outbound distribution sends accumulated by `bif_send` /
     /// `bif_send_3` when the routed target lives on a remote node.
     ///
@@ -792,6 +817,7 @@ impl ProcessTable {
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_self_gc: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
@@ -832,6 +858,7 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_self_gc: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
@@ -879,6 +906,18 @@ impl ProcessTable {
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
         std::mem::take(&mut self.pending_wakeups)
+    }
+
+    /// Consume the one-shot self-GC request flag set by an explicit
+    /// `erlang:garbage_collect/{0,1}` (self) / `erts_internal:garbage_collect/1`
+    /// BIF during this slot.
+    ///
+    /// Returns `true` exactly once per request and clears the flag. The
+    /// interpreter calls this after each instruction; on `true` it yields the
+    /// slot immediately so the slot-boundary GC collects with the caller's
+    /// live frame intact (see [`ProcessTable::pending_self_gc`]).
+    pub fn take_pending_self_gc(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_self_gc, false)
     }
 
     /// Drain pending outbound distribution sends accumulated by `bif_send`

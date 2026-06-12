@@ -5606,15 +5606,22 @@ pub const GARBAGE_COLLECT1_COST: u32 = 1;
 ///
 /// Sets `ProcessFlags::gc_requested` on the caller's process entry so the
 /// scheduler forces a heap collection at the next slot boundary (even if the
-/// young generation is otherwise below threshold).
+/// young generation is otherwise below threshold), and arms the table-level
+/// `pending_self_gc` one-shot so the interpreter yields the slot IMMEDIATELY
+/// after this BIF returns.
 ///
-/// OTP runs `erts_garbage_collect_nobump` synchronously in the BIF body.
-/// DREAM defers to the slot boundary because the BIF layer does not own the
-/// register set needed to form the root set; setting the flag achieves the
-/// same observable effect: the GC runs before the process executes any more
-/// instructions.
+/// OTP runs `erts_garbage_collect(BIF_P, 0, NULL, 0)` SYNCHRONOUSLY in the BIF
+/// body, with the caller's current live stack/registers as the root set. The
+/// BIF layer here cannot own the register file directly, so the synchronous
+/// semantics are reproduced by yielding back to the scheduler before the
+/// following `deallocate` / `return` opcodes run: the slot-boundary GC then
+/// collects with the caller's frame intact, so frame-rooted heap data
+/// survives -- exactly as in OTP. Without the immediate yield the slot runs on
+/// to `deallocate` (which drops `y_top` to 0) and the deferred GC would reap
+/// the live frame.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_0`.
+/// OTP source: `erts/emulator/beam/bif.c` `erts_internal_garbage_collect_1`
+/// (the body `erlang:garbage_collect/0` expands to via `erlang.erl`).
 #[bif(
     module = "erlang",
     name = "garbage_collect",
@@ -5626,6 +5633,9 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
     if let Some(proc) = table.get_mut(caller.inner()) {
         proc.flags.gc_requested = true;
     }
+    // Arm the immediate-yield one-shot: the caller is the running process, so
+    // the GC must collect with its current frame as roots.
+    table.pending_self_gc = true;
     Ok(cached_atom!("true"))
 }
 
@@ -5639,14 +5649,17 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
 ///
 /// Sets `ProcessFlags::gc_requested` on the target process entry so the
 /// scheduler forces a heap collection at the next slot boundary. For the
-/// calling process, the GC will run at the end of the current slot; for a
-/// different process, at the end of its next scheduled slot.
+/// calling process, the GC will run at the end of the current slot (and the
+/// caller yields immediately so the GC sees its live frame); for a different
+/// process, at the end of its next scheduled slot (where that process's own
+/// frame is the live root set).
 ///
-/// OTP `bif.c` `garbage_collect_1` sends an async GC request to the target
-/// process via `erts_proc_sig_queue` when the target differs from the caller.
-/// DREAM's `gc_requested` flag achieves the same observable effect without
-/// a separate signal pathway: the scheduler inspects the flag before running
-/// the slot and drives GC.
+/// OTP `bif.c` `garbage_collect_1` runs `erts_garbage_collect` synchronously
+/// when the target is the caller, and sends an async GC request to the target
+/// process via `erts_proc_sig_queue` when the target differs. DREAM mirrors
+/// both: the self case arms `pending_self_gc` (immediate yield, synchronous
+/// collection with intact roots); the remote case sets only the target's
+/// `gc_requested` flag, collected when that process next runs.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1`.
 #[bif(
@@ -5657,7 +5670,7 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
     wants_process = true
 )]
 fn bif_garbage_collect_1(
-    _caller: &Pid,
+    caller: &Pid,
     pid_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
@@ -5667,6 +5680,12 @@ fn bif_garbage_collect_1(
     };
     if let Some(proc) = table.get_mut(&target_erl) {
         proc.flags.gc_requested = true;
+        // Only the self case collects synchronously with the caller's live
+        // frame; a remote target collects on its own next slot (intact roots
+        // are its own), so the immediate-yield one-shot is self-only.
+        if &target_erl == caller.inner() {
+            table.pending_self_gc = true;
+        }
         Ok(cached_atom!("true"))
     } else {
         Ok(cached_atom!("false"))
@@ -5721,6 +5740,10 @@ fn bif_erts_internal_garbage_collect_1(
     if let Some(proc) = table.get_mut(caller.inner()) {
         proc.flags.gc_requested = true;
     }
+    // This BIF always targets the caller (it is the body `erlang:garbage_collect/0`
+    // and `garbage_collect/2`'s synchronous self-GC path expand to), so arm the
+    // immediate-yield one-shot: the GC must collect with the caller's live frame.
+    table.pending_self_gc = true;
     Ok(cached_atom!("true"))
 }
 

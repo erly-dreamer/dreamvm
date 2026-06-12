@@ -62,10 +62,10 @@ impl AtomLowerer for TableLowerer<'_> {
 /// `dreamvm-bif-erlang`.  All three tests in this file must share the lock.
 fn run_fixture(fixture_name: &str) -> Term {
     // Recover from a poisoned lock: when a sibling test panics inside
-    // `run_fixture` (e.g. the ignored `system_monitor_large_heap_fires` if it
-    // is re-enabled), the lock is poisoned. The shared state (`SYSTEM_MONITOR`)
-    // is just a `RwLock<Option<...>>` -- the next test overwrites it before it
-    // reads, so the poisoning is benign here. Take the inner guard either way.
+    // `run_fixture` (e.g. a fixture assertion fails), the lock is poisoned.
+    // The shared state (`SYSTEM_MONITOR`) is just a `RwLock<Option<...>>` --
+    // the next test overwrites it before it reads, so the poisoning is benign
+    // here. Take the inner guard either way.
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
@@ -135,35 +135,33 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // sm-1: large_heap GC hook
 // ---------------------------------------------------------------------------
 
-// Blocked on the deferred-GC bug in `erlang:garbage_collect/0`. The BIF sets
-// `proc.flags.gc_requested = true` and returns; the slot then runs the rest
-// of the closure (length/1, send, deallocate, return) before the run loop
-// triggers GC at the slot boundary. By that point `deallocate` has already
-// dropped y_top to 0, so the GC root scan sees no Y-stack data and reaps the
-// list -- post-GC `young + old` falls under the `large_heap` threshold and
-// the monitor message never fires. The other two system_monitor tests
-// (long_gc, long_schedule) are not affected because they only depend on GC
-// elapsed time / slot duration, not heap retention.
+// Regression guard for the `erlang:garbage_collect/0` deferred-GC bug.
 //
-// Properly fixing this requires either running GC inside the BIF body
-// (currently impractical -- the BIF layer does not own the register file) or
-// making `garbage_collect/0` yield the slot immediately so the GC runs with
-// the call-site frame intact. `erlang:yield/0` is currently a no-op stub
-// pending preemption wiring (see `bif_yield_0` docstring), so the yield-now
-// path requires that work to land first.
+// The bug: the BIF set `proc.flags.gc_requested = true` and returned, but the
+// slot ran on through the trailing `deallocate` / `return` opcodes before the
+// run loop triggered GC at the slot boundary. By then `deallocate` had dropped
+// `y_top` to 0, so the GC root scan saw no Y-stack data and reaped the
+// frame-rooted list -- post-GC `young + old` fell under the `large_heap`
+// threshold and the monitor never fired.
 //
-// Reverting `4c925046 perf(gc): narrow GC root scan to BEAM live X-registers`
-// would restore the over-conservative pre-OTP behaviour the test relied on,
-// but the commit fixes a real BEAM divergence (`process_info(Pid, binary)`
-// reporting stale dead-register refs that OTP has already reclaimed), so we
-// keep the narrowing and pay this test's price.
-#[ignore = "blocked on garbage_collect/0 deferred-GC bug -- see comment above"]
+// The fix: `garbage_collect/{0,1}` (self) arm a `pending_self_gc` one-shot;
+// the interpreter yields the slot IMMEDIATELY after the BIF returns (before
+// `deallocate`), so the slot-boundary GC collects with the caller's live
+// X-registers and Y-stack intact as roots -- the list survives and the heap
+// stays large. This reproduces OTP's synchronous `erts_garbage_collect(BIF_P,
+// 0, NULL, 0)` from the BIF body (`bif.c::erts_internal_garbage_collect_1`).
+//
+// The fixture keeps the allocated list LIVE across the `garbage_collect/0`
+// call (it is consumed by `sum_tags/1` afterwards), so the retained-heap size
+// is what fires the hook -- matching OTP 29.0.1, where the same .erl shape
+// fires `large_heap` only when the data is live across the GC (a dead `_Big`
+// does NOT fire, verified against real `erl`).
 #[test]
 fn system_monitor_large_heap_fires() {
-    // Set large_heap threshold to 50 words; spawn a process that allocates
-    // ~200-element list (>200 words); assert {monitor, Pid, large_heap, Props}
-    // arrives.  The fixture also verifies heap_size and old_heap_size keys are
-    // present in Props.
+    // large_heap threshold = 20 (DREAM heap-term units). The child keeps 60
+    // distinct live terms across the GC; post-GC `young + old` exceeds the
+    // threshold and `{monitor, Pid, large_heap, Props}` arrives. The fixture
+    // also verifies the `heap_size` and `old_heap_size` keys are in Props.
     //
     // OTP: `erl_gc.c:884-888` fires when
     //   `young + old >= erts_system_monitor_large_heap`.

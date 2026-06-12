@@ -106,9 +106,13 @@ sooner is a single-user costume per `simplicity.md`).
   DREAM stores but does not evaluate match specs today, so `:dbg`/
   `:recon` call traces currently fire unconditionally and show no
   returns. Mitigated by reusing the ETS evaluator.
-- **`large_heap` stays blocked** on the `garbage_collect/0` deferred-GC
-  bug (which itself depends on preemption wiring). Accepted with the
-  dependency noted and the test `#[ignore]`'d, not silently dropped.
+- **`large_heap`** was blocked on the `garbage_collect/0` deferred-GC
+  bug. RESOLVED: the self-GC BIFs now arm an immediate-slot-yield
+  (`pending_self_gc` one-shot) so the slot-boundary GC collects with the
+  caller's live frame as roots, matching OTP's synchronous BIF-body GC.
+  This used the already-wired `DispatchStep::Yield` suspension path, not
+  budget-based preemption (which remains a stub) -- so no dependency on
+  that work after all. `system_monitor_large_heap_fires` is un-`#[ignore]`'d.
 - **Per-scheduler `statistics` accuracy waits on multi-scheduler**
   (ADR 0014). Single-element lists are truthful at N=1; not a fix-now
   divergence.
