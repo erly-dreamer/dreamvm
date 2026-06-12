@@ -1,9 +1,13 @@
 # NodeSubstrate over ProcessTable -- the Chain-A keystone seam
 
-Status: Design accepted (ADR 0015). C1-C7 LANDED (C5 conformance hook
+Status: Design accepted (ADR 0015). C1-C8 LANDED (C5 conformance hook
 green; two name-target / incarnation gaps documented below; C7 is the
 read-only code_server query host -- the dynamic-load front door stays
-scheduler-side per ADR 0010, see the C7 entry). C8+ next.
+scheduler-side per ADR 0010, see the C7 entry; C8 is the group_leader io
+device, which lands Decision 2a's `HostOp::Send { from }` widening and the
+prim_tty device-front-door reconciliation, see the C8 entry). C9+ (Tier 2
+cluster hosts) next; C9 erpc needs the paired erly `reply_spawn_request`
+trait change (Decision 2b).
 Date: 2026-06-12
 
 ## What this is
@@ -713,14 +717,24 @@ the io host sends `{io_reply, MRef, Status}`; the receiver matches on the
 payload, never on the dist `From`. So the *trait* is correct as-is.
 
 The `From` that belongs on the wire is the **host's own pid** (the
-sender *is* the host process), which `DreamSubstrateTx` already knows --
-it is the supervisor pid the host is registered under. The fix is to
-widen `HostOp::Send` to carry an explicit `from: Pid` that
-`DreamSubstrateTx::send` fills with the host's own pid (threaded into the
-substrate at construction, alongside `pid_gen`), replacing the
+sender *is* the host process), which `DreamSubstrateTx` already knows.
+The fix is to widen `HostOp::Send` to carry an explicit `from: Pid` that
+`DreamSubstrateTx::send` fills with the host's own pid, replacing the
 node-`0,0,0,0` sentinel in `queue_host_dist_send`. No host with a *local*
 target is affected (the local arm needs no `from`). This is a pure DREAM
 change; erly is untouched.
+
+**LANDED (C8).** `HostOp::Send` now carries `from: Pid`.
+`DreamSubstrateTx` records the host's self-pid the first time the host
+`spawn_local`s (which `IoHost::with_substrate` does before it can receive
+any event), via `record_self_pid`, and `send` stamps it through
+`send_from()`. The C2 drain's `apply_host_send` takes the `from` and
+threads it into `queue_host_dist_send` for the remote arms, retiring the
+node-local sentinel for the host case; the local mailbox arm ignores it.
+A host that `send`s before any self-spawn falls back to the old sentinel
+(no v0.6 host does -- the self-spawn always precedes the first inbound
+event). Unit-anchored by `send_carries_the_host_self_pid_as_from` in
+`dreamvm-node-substrate`.
 
 **`HostOp::SpawnReply` -- the trait must change; erpc forces it.** This
 is the one that genuinely needs erly. The OTP dist control message is
@@ -896,17 +910,69 @@ registration -- no `HostOp` change, no trait change.
   runnable bytecode; a second leg drives `all_loaded` through
   `reply_gen_call`.
 
-- **C8 -- io host (`erly-io-host-core`).** Second. The `user` /
-  `standard_io` server: `'$gen_call'`-shaped `io_request`s
-  (`{io_request, From, ReplyAs, Request}`), replying `{io_reply,
-  ReplyAs, Status}`. It calls `is_local_pid(from)` + `send(target,
-  reply)` (`erly-io-host-core/src/host.rs:254,260`) -- the `from` is
-  decoded from the payload, not the trait. Unblocks the OTP group_leader
-  I/O path (`io:format` through a real `group_leader`, `user_drv`-style
-  device routing) so output goes through the OTP device protocol rather
-  than DREAM's current direct `prim_tty` shim. Seam needs: **none new**
-  (the reply target is in the payload; the host's own `from` for any
-  relayed send is covered by Decision 2's `HostOp::Send { from }`).
+- **C8 -- io host (`erly-io-host-core`). LANDED.** The `group_leader` /
+  `standard_io` device server. The io protocol is a **plain `!` message**,
+  NOT a `'$gen_call'`: peers send `{io_request, From, MRef, Request}` to
+  the device pid, and the device replies with a SEND of `{io_reply, MRef,
+  Status}` back to `From`. So unlike C3/C7 the reply does NOT route through
+  `reply_gen_call`; it routes through `send` -> `HostOp::Send`. The host
+  calls `is_local_pid(from)` + `send(target, reply)`
+  (`erly-io-host-core/src/host.rs:254,260`) -- the reply target (`From`)
+  is decoded from the payload, not the trait.
+
+  - **Wiring.** `SupervisedIoHost` mirrors `SupervisedCodeHost`: a
+    `RustProcess` supervisor whose `ProcessTable` pid is what `group_leader`
+    resolves to (the mint-then-Register window binds the name to the
+    supervisor pid, winning the race against the host's own
+    `register("group_leader", _)`). The tokio drive task owns the erly
+    `IoHost` + a `DreamSubstrateTx`, lifts each inbound mailbox term to a
+    `SubstrateEvent::Message` (no gen_call decode), and `IoHost::handle_event`
+    decodes the envelope, renders the chardata to a consumer-supplied
+    `IoSink` (the device backend), and replies via `tx.send`. The sink is a
+    `Box<dyn IoSink>` (wrapped in a small `BoxedSink` delegating newtype
+    since `Box<dyn IoSink>` does not auto-implement `IoSink`).
+
+  - **The Decision-2a `HostOp::Send { from }` widening (this chunk's one
+    seam delta).** `HostOp::Send` now carries `from: Pid` filled with the
+    host's own (group_leader) pid. The `NodeSubstrate::send(target, message)`
+    trait stays correctly senderless -- the reply target lives in the
+    payload's `From`, so **no erly change**. `DreamSubstrateTx` records the
+    host's self-pid on its first `spawn_local` (what `IoHost::with_substrate`
+    does) and stamps every `send` with it via `send_from()`. The C2 drain's
+    `apply_host_send` now takes `from`: local mailbox delivery ignores it (a
+    `!`'d message records no sender), and the remote arms thread it through
+    `queue_host_dist_send` as the dist `From` of the wire frame, **replacing
+    the node-local sentinel** the drain used before this widening (so a
+    cross-node `{io_reply, ...}` names the real sending device process).
+
+  - **prim_tty reconciliation (additive device front door).** DREAM's
+    existing `io:format` output (`dreamvm-bif-erlang::io_format`) has a fast
+    path (direct stdout/stderr for processes with no custom GL) and a
+    best-effort "custom GL path" that sends `{io_request, From, From, ...}`
+    to a custom group leader WITHOUT awaiting `{io_reply, ...}` (a documented
+    divergence in that module). The `prim_tty` NIF surface is the terminal
+    *device backend*, unchanged here. C8 makes this host the **device front
+    door for the group_leader I/O protocol**: a process whose GL resolves to
+    this device pid now has its `{io_request, ...}` decoded by the real erly
+    io host and answered with a real `{io_reply, ...}`. It is ADDITIVE -- the
+    BIF fast path for GL-less processes is untouched, so there are not two
+    conflicting output paths (fast path = no-custom-GL shortcut; this host =
+    the protocol device a custom GL routes through). Migrating the BIF
+    custom-GL send to *await* this device's `{io_reply, ...}` (the
+    synchronous round-trip the `io_format` doc defers) is a follow-on needing
+    the BIF to trap (`BifReturn::Trap`) on the reply -- the same
+    scheduler-callback shape C9/C10 sequence. C8 wires the device + records
+    the migration, exactly as C7 wired the code query host alongside the
+    existing ADR-0010 dynamic-load front door.
+
+  - **Proof.** `crates/dreamvm-host-runtime/tests/io_device_roundtrip.rs`:
+    a parked caller `!`s `{io_request, From, MRef, {put_chars, unicode,
+    "Ahoy"}}` to the device pid against a REAL `Scheduler` + REAL erly
+    `IoHost` + REAL `DreamSubstrateTx`; the test asserts the capturing
+    `IoSink` rendered "Ahoy" AND `{io_reply, MRef, ok}` round-tripped into
+    the caller's mailbox + unparked it.
+
+  - Seam needs: **none new beyond Decision 2a's `HostOp::Send { from }`**.
 
 **Tier 2 -- cluster-service hosts (force new seam capability).** These
 need the seam widenings from Decision 2 and live cross-node delivery, so
@@ -979,7 +1045,7 @@ hook guards it.
 | C5 (done) | conformance hook | none | C4 (done) |
 | C6 (done) | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
 | C7 (done) | code (read-only query host) | none | C5 |
-| C8 | io | `HostOp::Send { from }` (Decision 2a) | C5 |
+| C8 (done) | io (group_leader device) | `HostOp::Send { from }` (Decision 2a) -- LANDED | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
 | C10 | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) | C5 |
 | C11 | net_kernel | `NodeUp`/`NodeDown` forwarding | C10 |

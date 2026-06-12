@@ -169,6 +169,34 @@ fn send_pushes_local_pid_dest() {
 }
 
 #[test]
+fn send_carries_the_host_self_pid_as_from() {
+    // ADR 0015 Decision 2a: the io host replies `{io_reply, ...}` via a SEND, so
+    // `HostOp::Send` must carry the host's own pid as the dist `From`. The Tx
+    // records the host's self-pid on its first `spawn_local` (what
+    // `IoHost::with_substrate` does) and stamps every subsequent `send` with it.
+    let (mut sub, rx) = substrate();
+    let (self_pid, _mailbox) = sub
+        .spawn_local(SpawnOptions::default())
+        .expect("host spawns its self-pid");
+
+    sub.send(
+        SendTarget::RemotePid(test_pid(99)),
+        EtfTerm::Atom(atom("io_reply")),
+    )
+    .expect("send queues");
+
+    // spawn_local pushed no HostOp (the slot wiring is the drive task's job);
+    // the send is the only queued op.
+    match rx.try_recv().expect("send pushed a HostOp") {
+        HostOp::Send { from, .. } => assert_eq!(
+            from, self_pid,
+            "HostOp::Send must carry the host's own pid as the dist From"
+        ),
+        other => panic!("expected HostOp::Send, got {other:?}"),
+    }
+}
+
+#[test]
 fn spawn_local_named_pushes_register_and_resolves_via_whereis() {
     let (mut sub, rx) = substrate();
     let name = atom("file_server_2");
@@ -327,6 +355,7 @@ fn host_op_variants_are_clone_and_eq() {
     assert_eq!(reply.clone(), reply);
 
     let send = HostOp::Send {
+        from: test_pid(5),
         dest: SendDest::RemoteName {
             node: atom("n@h"),
             name: atom("svc"),

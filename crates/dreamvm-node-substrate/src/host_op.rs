@@ -81,7 +81,21 @@ pub enum HostOp {
     ///
     /// The drain routes by [`SendDest`]: local -> `send` / `deliver_send`,
     /// remote -> the `pending_dist_sends` queue.
+    ///
+    /// `from` is the host's own pid (ADR 0015 Decision 2a). The
+    /// `NodeSubstrate::send(target, message)` trait is correctly *senderless* --
+    /// a host that needs the receiver to reply embeds the reply target in the
+    /// payload (the io host's `{io_reply, MRef, Reply}` goes back to the pid the
+    /// inbound `{io_request, From, MRef, _}` named, not to a wire `From`). But
+    /// the dist `From` field of a *remote* `!` frame is load-bearing on the
+    /// wire, and DREAM mints the `HostOp` next to the host, where its own pid is
+    /// known. So the Tx fills `from` with the host's self-pid; the drain uses it
+    /// as the dist `From` for the remote arms (replacing the node-local sentinel
+    /// the C2 drain used before this widening). Local mailbox delivery ignores
+    /// `from` -- a `!`'d message carries no sender in the recipient's mailbox.
     Send {
+        /// The host's own pid -- the dist `From` for the remote send arms.
+        from: Pid,
         /// Where the message goes.
         dest: SendDest,
         /// The already-DREAM-converted message term.

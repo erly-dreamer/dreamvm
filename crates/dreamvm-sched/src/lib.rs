@@ -4163,6 +4163,7 @@ mod tests {
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::Send {
+            from: pid.clone(),
             dest: SendDest::LocalPid(pid.clone()),
             msg: DreamTerm::int(42),
         })

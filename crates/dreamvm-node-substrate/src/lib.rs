@@ -99,6 +99,13 @@ pub struct DreamSubstrateTx {
     atom_table: Arc<AtomTable>,
     /// Snapshot of the host's own registered names, for `whereis`.
     own_names: Mutex<HashMap<Atom, Pid>>,
+    /// The host's own self-pid (the first `spawn_local` / `spawn_local_named`
+    /// pid), used as the dist `From` for [`HostOp::Send`] (ADR 0015 Decision
+    /// 2a). `None` until the host spawns itself; a `send` issued before any
+    /// self-spawn falls back to a node-local sentinel `from` (no v0.6 host does
+    /// this -- every host spawns its self-pid in `with_substrate` before it can
+    /// receive an event to reply to).
+    self_pid: Mutex<Option<Pid>>,
 }
 
 /// The opaque inbound-event handle a spawned local pid owns.
@@ -118,7 +125,31 @@ impl DreamSubstrateTx {
             pid_gen,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
+            self_pid: Mutex::new(None),
         }
+    }
+
+    /// Record the host's self-pid the first time it spawns, for the
+    /// [`HostOp::Send`] dist `From` (ADR 0015 Decision 2a). Idempotent on
+    /// repeat: the first spawn is the host's own pid (`with_substrate` spawns
+    /// itself before any other `spawn_local`); later child spawns do not
+    /// reassign it.
+    fn record_self_pid(&self, pid: &Pid) {
+        let mut slot = self.self_pid.lock().expect("self_pid mutex poisoned");
+        if slot.is_none() {
+            *slot = Some(pid.clone());
+        }
+    }
+
+    /// The dist `From` for a [`HostOp::Send`]: the host's recorded self-pid, or
+    /// a node-local sentinel if the host has not spawned yet (no v0.6 host hits
+    /// the sentinel -- see the field doc).
+    fn send_from(&self) -> Pid {
+        self.self_pid
+            .lock()
+            .expect("self_pid mutex poisoned")
+            .clone()
+            .unwrap_or_else(|| Pid::new(self.pid_gen.node().clone(), 0, 0, 0))
     }
 
     /// Queue a [`HostOp`] for the scheduler drain, mapping a closed channel to
@@ -190,6 +221,9 @@ impl NodeSubstrate for DreamSubstrateTx {
         // C1 mints the pid; the actual slot allocation + mailbox wiring is the
         // drive task's job (C3). The pid is node-valid immediately.
         let pid = self.pid_gen.next();
+        // The host's first spawn is its own self-pid; record it for the
+        // HostOp::Send dist From (ADR 0015 Decision 2a).
+        self.record_self_pid(&pid);
         Ok((pid, HostMailbox))
     }
 
@@ -199,6 +233,9 @@ impl NodeSubstrate for DreamSubstrateTx {
         _options: SpawnOptions,
     ) -> Result<(Pid, Self::Mailbox), Self::Error> {
         let pid = self.pid_gen.next();
+        // The host's first spawn is its own self-pid; record it for the
+        // HostOp::Send dist From (ADR 0015 Decision 2a).
+        self.record_self_pid(&pid);
         // Record the name locally so whereis answers it, and queue the
         // table-side binding for the scheduler drain (closing the
         // disjoint-name-table gap, ADR 0015 step 2).
@@ -242,7 +279,14 @@ impl NodeSubstrate for DreamSubstrateTx {
                 alias_ref,
             },
         };
-        self.push(HostOp::Send { dest, msg })
+        // ADR 0015 Decision 2a: carry the host's own pid as the dist `From`
+        // (the drain uses it for the remote send arms; local delivery ignores
+        // it -- a `!` message carries no sender in the recipient's mailbox).
+        self.push(HostOp::Send {
+            from: self.send_from(),
+            dest,
+            msg,
+        })
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {

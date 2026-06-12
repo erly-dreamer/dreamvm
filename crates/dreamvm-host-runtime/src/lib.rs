@@ -54,6 +54,7 @@ mod command;
 mod error;
 mod file_host;
 mod handle;
+mod io_host;
 mod task;
 
 pub use code_host::{CodeHostInbound, SupervisedCodeHost};
@@ -61,6 +62,11 @@ pub use command::{HostCommand, HostEvent, PgOutbound};
 pub use error::HostRuntimeError;
 pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost};
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
+pub use io_host::{IoHostInbound, SupervisedIoHost};
+// Re-export the io sink trait + decoded request enum so consumers can supply a
+// device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
+// each decoded `IoRequest` to.
+pub use erly_io_host_core::{IoRequest, IoSink};
 
 #[cfg(test)]
 mod tests;

@@ -524,7 +524,7 @@ impl Scheduler {
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
-            HostOp::Send { dest, msg } => self.apply_host_send(dest, msg),
+            HostOp::Send { from, dest, msg } => self.apply_host_send(from, dest, msg),
 
             // Bind `name` -> `pid` in the scheduler's OWN name table (closing
             // the disjoint-name-table gap, ADR 0015 step 2). A duplicate
@@ -636,7 +636,13 @@ impl Scheduler {
     }
 
     /// Apply a [`HostOp::Send`] (local mailbox or remote dist queue).
-    fn apply_host_send(&mut self, dest: SendDest, msg: Term) {
+    ///
+    /// `from` is the host's own pid (ADR 0015 Decision 2a). Local mailbox
+    /// delivery ignores it -- a `!`'d message records no sender in the
+    /// recipient's mailbox. The remote arms thread it through as the dist
+    /// `From` of the wire frame, replacing the node-local sentinel the drain
+    /// used before this widening.
+    fn apply_host_send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
         match dest {
             SendDest::LocalPid(pid) => {
                 if self.table.send(&pid, msg) {
@@ -653,10 +659,11 @@ impl Scheduler {
                 // Unregistered name: silent drop (OTP `Name ! Msg` semantics).
             }
             SendDest::RemotePid(pid) => {
-                self.queue_host_dist_send(DistSendTarget::Pid(pid), msg);
+                self.queue_host_dist_send(from, DistSendTarget::Pid(pid), msg);
             }
             SendDest::RemoteName { node, name } => {
                 self.queue_host_dist_send(
+                    from,
                     DistSendTarget::RegName {
                         name: AtomIndex::pack(name, 0, 0),
                         node: AtomIndex::pack(node, 0, 0),
@@ -665,21 +672,19 @@ impl Scheduler {
                 );
             }
             SendDest::AliasRef { alias_ref, .. } => {
-                self.queue_host_dist_send(DistSendTarget::AliasRef { alias: alias_ref }, msg);
+                self.queue_host_dist_send(from, DistSendTarget::AliasRef { alias: alias_ref }, msg);
             }
         }
     }
 
     /// Queue a host-originated remote send onto `pending_dist_sends`.
     ///
-    /// The dist `From` field is load-bearing only for the remote wire frame.
-    /// `NodeSubstrate::send` carries no sender pid (the trait is `send(target,
-    /// message)`), and no v0.6 in-process host (file_server_2) does a remote
-    /// send, so the `from` here is the node-local sentinel pid. A host that
-    /// genuinely needs remote sends with a faithful `From` is the seam that
-    /// threads its own pid through -- the same place the N>1 routing widens.
-    fn queue_host_dist_send(&mut self, target: DistSendTarget, msg: Term) {
-        let from = ErlPid::new(self.table.local_node().clone(), 0, 0, 0);
+    /// The dist `From` field is load-bearing for the remote wire frame. Since
+    /// ADR 0015 Decision 2a, `HostOp::Send` carries the host's own pid as
+    /// `from`, so the wire frame names the real sending host process (the io
+    /// host's group_leader pid for a cross-node `{io_reply, ...}`), not the
+    /// node-local sentinel the drain used before the widening.
+    fn queue_host_dist_send(&mut self, from: ErlPid, target: DistSendTarget, msg: Term) {
         self.table.pending_dist_sends.push(PendingDistSend {
             target,
             from,

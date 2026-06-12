@@ -38,6 +38,10 @@ erly-file-host-core = { workspace = true }
 # drives directly (get_object_code / all_loaded / is_loaded), same BYO rationale
 # as the file host -- DREAM consumes erly-code-host-core, not the bridge crates.
 erly-code-host-core = { workspace = true }
+# ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
+# drives directly (the {io_request,...} -> {io_reply,...} device protocol), same
+# BYO rationale as the file / code hosts.
+erly-io-host-core = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.

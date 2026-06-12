@@ -112,6 +112,9 @@ erly-file-host-core = { path = "../erly/crates/erly-file-host-core" }
 # ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
 # drives over the NodeSubstrate seam (get_object_code / all_loaded / is_loaded).
 erly-code-host-core = { path = "../erly/crates/erly-code-host-core" }
+# ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
+# drives over the NodeSubstrate seam ({io_request,...} -> {io_reply,...}).
+erly-io-host-core = { path = "../erly/crates/erly-io-host-core" }
 # Phase 1 tempdir support for dreamvm-bif-file dev-deps.
 tempfile = "3"
 erly-beam-format = { path = "../erly/crates/erly-beam-format" }

@@ -290,6 +290,62 @@ bytecode, not an opaque blob. A second leg drives `all_loaded` through
 `reply_gen_call`. Like C3 the round-trip test takes `dreamvm-sched` (+ loader /
 ir) as dev-deps only; production never edges host-runtime -> sched.
 
+#### C8 -- `group_leader` io device host + supervisor: LANDED
+
+`SupervisedIoHost` (`src/io_host.rs`) is the C8 wiring: the third in-process
+host on the `NodeSubstrate` seam (ADR 0015 roadmap Tier 1). It mirrors
+`SupervisedCodeHost` -- a `RustProcess` supervisor whose `ProcessTable` pid
+`group_leader` binds to, a tokio drive task owning the erly
+`erly_io_host_core::IoHost` + a `DreamSubstrateTx`, and the same two-step
+`new()` / `start()` mint-then-Register construction. Re-exports `IoSink` +
+`IoRequest` so a consumer supplies the device backend (a `Box<dyn IoSink>`,
+wrapped in a `BoxedSink` delegating newtype).
+
+**What it serves -- the io_protocol (a plain message, NOT gen_call).** Unlike
+C3/C7, the io protocol is a plain `!` message: peers send `{io_request, From,
+MRef, Request}` to the device pid, and the device replies with a SEND of
+`{io_reply, MRef, Status}` back to `From` (`stdlib/src/io.erl::io_request`,
+`kernel/src/group.erl`). So inbound terms lift to `SubstrateEvent::Message`
+(no gen_call decode), `IoHost::handle_event` decodes the envelope, renders the
+chardata to the `IoSink`, and replies via `tx.send` -> `HostOp::Send` -- the
+`reply_gen_call`/`HostOp::Reply` path is NOT used. This unblocks the OTP
+group_leader I/O path: a process whose group leader resolves to this device
+pid has its `io:put_chars`/`io:format` traffic decoded + answered by the real
+device protocol.
+
+**The Decision-2a `HostOp::Send { from }` widening (C8's one seam delta).**
+Because the reply is a SEND (not a gen_call reply), `HostOp::Send` now carries
+`from: Pid` filled with the host's own (group_leader) pid -- a pure DREAM
+change, NO erly change (the trait's `send(target, message)` is correctly
+senderless; the reply target lives in the payload's `From`). `DreamSubstrateTx`
+records the host's self-pid on its first `spawn_local` (`record_self_pid`,
+which `IoHost::with_substrate` triggers) and stamps every `send` with it
+(`send_from`). The C2 drain's `apply_host_send` takes `from`: the local
+mailbox arm ignores it; the remote arms thread it into `queue_host_dist_send`
+as the dist `From`, retiring the node-local sentinel for the host case (so a
+cross-node `{io_reply, ...}` names the real device process).
+
+**prim_tty reconciliation (additive device front door).** DREAM's existing
+`io:format` output (`dreamvm-bif-erlang::io_format`) keeps its fast path
+(direct stdout/stderr for GL-less processes) and its best-effort custom-GL
+send; the `prim_tty` NIF surface is the terminal device backend, unchanged.
+This host is the **device front door for the group_leader I/O protocol** -- a
+process pointed at this device gets a real `{io_reply, ...}` round-trip. It is
+ADDITIVE: there are not two conflicting output paths (fast path = no-custom-GL
+shortcut; this host = the protocol device a custom GL routes through).
+Migrating the BIF custom-GL send to *await* this device's reply (the
+synchronous round-trip the `io_format` doc defers) is a follow-on needing the
+BIF to trap on the reply -- the same scheduler-callback shape C9/C10 sequence.
+C8 wires the device + records the migration, exactly as C7 did with ADR 0010.
+
+**Real round-trip proof.** `tests/io_device_roundtrip.rs` `!`s a raw
+`{io_request, From, MRef, {put_chars, unicode, "Ahoy"}}` to the device pid
+against a REAL `Scheduler` + REAL erly `IoHost` + REAL `DreamSubstrateTx`, and
+asserts BOTH the capturing `IoSink` rendered "Ahoy" (the device did the work)
+AND `{io_reply, MRef, ok}` round-tripped into the caller's mailbox + unparked
+it (the Decision-2a `HostOp::Send` path). Like C3/C7 it takes `dreamvm-sched`
+as a dev-dep only; production never edges host-runtime -> sched.
+
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it
