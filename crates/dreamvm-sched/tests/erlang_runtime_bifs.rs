@@ -1614,8 +1614,10 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:system_flag(backtrace_depth, N)` returns the previous value and
-/// `system_info(backtrace_depth)` reflects the new one.
+/// `erlang:system_flag(backtrace_depth, N)` returns the previous value;
+/// reading back via a second `system_flag/2` returns the value just set.
+/// `system_info(backtrace_depth)` is NOT a valid OTP key (raises badarg) --
+/// `backtrace_depth` is a system_FLAG, not a system_info key.
 ///
 /// OTP source: `bif.c::system_flag_2` `am_backtrace_depth` arm.
 #[test]
@@ -1629,6 +1631,11 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
         .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-btd");
 
+    // `backtrace_depth` is read back via a SECOND `system_flag/2` (which
+    // returns the current value while restoring the old), NOT via
+    // `system_info(backtrace_depth)` -- that is NOT a valid OTP system_info
+    // key and raises badarg on OTP 29.0.1 (confirmed live; pinned in the
+    // dreamvm-interp key-shape tests). `backtrace_depth` is a system_FLAG.
     compile(
         &erlc,
         &dir,
@@ -1637,9 +1644,8 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
          -export([run/0]).\n\
          run() ->\n\
              OldBtd = erlang:system_flag(backtrace_depth, 16),\n\
-             NewBtd = erlang:system_info(backtrace_depth),\n\
-             erlang:system_flag(backtrace_depth, OldBtd),\n\
-             {OldBtd, NewBtd}.\n",
+             ReadBack = erlang:system_flag(backtrace_depth, OldBtd),\n\
+             {OldBtd, ReadBack}.\n",
     );
 
     let value = drive_caller(&dir, "sys_flag_backtrace");
@@ -1651,12 +1657,12 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
         panic!("old backtrace_depth must be int, got {:?}", elems[0]);
     };
     assert!(*old_btd >= 0, "old backtrace_depth must be non-negative");
-    let Repr::Int(new_btd) = &elems[1].0 else {
-        panic!("new backtrace_depth must be int, got {:?}", elems[1]);
+    let Repr::Int(read_back) = &elems[1].0 else {
+        panic!("read-back backtrace_depth must be int, got {:?}", elems[1]);
     };
     assert_eq!(
-        *new_btd, 16,
-        "system_info(backtrace_depth) must reflect 16, got {new_btd}"
+        *read_back, 16,
+        "system_flag(backtrace_depth) round-trip must read back 16, got {read_back}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2262,13 +2268,13 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
         other => panic!("port_parallelism must be atom, got {other:?}"),
     }
 
-    // multi_scheduling: `disabled` atom (DREAM is single-scheduler).
+    // multi_scheduling: `enabled` atom -- OTP returns `enabled` whenever
+    // there are no active blockers (always, on a normal boot), regardless
+    // of scheduler count. (Was wrongly `disabled`; fixed to match OTP 29.)
     match &elems[1].0 {
-        Repr::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "disabled",
-            "multi_scheduling must be disabled"
-        ),
+        Repr::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "enabled", "multi_scheduling must be enabled")
+        }
         other => panic!("multi_scheduling must be atom, got {other:?}"),
     }
 
@@ -2291,10 +2297,13 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
         other => panic!("system_architecture must be a charlist, got {other:?}"),
     }
 
-    // alloc_util_allocators: [] (DREAM has no ERTS alloc_util allocators).
+    // alloc_util_allocators: a non-empty list of allocator-name atoms.
+    // DREAM has no ERTS alloc_util allocators but reports the OTP-shaped
+    // name list (10 atoms) for tool compatibility (observer_cli reads it),
+    // the same "emulated" pattern as system_info(version). (Was wrongly [].)
     match &elems[5].0 {
-        Repr::Nil => {}
-        other => panic!("alloc_util_allocators must be [], got {other:?}"),
+        Repr::Cons(_) => {}
+        other => panic!("alloc_util_allocators must be a non-empty list, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
