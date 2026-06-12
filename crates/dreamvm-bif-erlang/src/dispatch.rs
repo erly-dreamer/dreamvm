@@ -21,6 +21,8 @@ use dreamvm_error::{BifRegistration, Exception};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
+use crate::int_fast::IntFastOp;
+
 // No per-shim imports needed: shims are submitted to inventory by the #[bif]
 // macro at compile time and collected at runtime via inventory::iter().
 
@@ -219,6 +221,18 @@ pub struct BifTable {
     /// via a gc_bif opcode (OTP's `bif.tab` classifies none of them as
     /// `gcbif`; misrouting here is a latent correctness bug).
     pdict_bifs: HashSet<BifRef>,
+    /// Per-inventory-`BifRef` classification of the small-integer arithmetic /
+    /// comparison fast path (A2). Indexed by `BifRef::index()`, sized to the
+    /// inventory length; `ext` BIFs (index >= `entries.len()`) are never
+    /// arithmetic and read as `None` via the bounds check in
+    /// [`BifTable::int_fast_op`].
+    ///
+    /// Computed once at construction from each entry's MFA via
+    /// [`IntFastOp::classify`]. The interpreter's `op_gc_bif1`/`op_gc_bif2`
+    /// arms consult this to skip the slice-build + indirect call + shim
+    /// re-clone when both operands are small integers; see
+    /// [`crate::int_fast`].
+    int_fast_ops: Vec<Option<IntFastOp>>,
 }
 
 impl BifTable {
@@ -298,12 +312,22 @@ impl BifTable {
             }
         }
 
+        // Pre-compute the small-integer fast-path classification per inventory
+        // BifRef (A2). Each entry's MFA either has a trivial `Int op Int`
+        // inline form (arithmetic / comparison) or `None`. Built once here so
+        // the hot dispatch path is a single indexed read, never an MFA lookup.
+        let int_fast_ops: Vec<Option<IntFastOp>> = entries
+            .iter()
+            .map(|e| IntFastOp::classify(e.module, e.function, e.arity))
+            .collect();
+
         Self {
             by_mfa,
             entries,
             ext: Vec::new(),
             process_resolver: HashMap::new(),
             pdict_bifs,
+            int_fast_ops,
         }
     }
 
@@ -319,6 +343,23 @@ impl BifTable {
     /// classifies none of them as `gcbif`; misrouting is a correctness bug).
     pub fn is_pdict_bif(&self, bif: BifRef) -> bool {
         self.pdict_bifs.contains(&bif)
+    }
+
+    /// Classify `bif` for the small-integer arithmetic / comparison fast path
+    /// (A2), or `None` if it has no trivial `Int op Int` inline form.
+    ///
+    /// O(1) indexed read against the table computed at [`BifTable::new`].
+    /// `ext`-added BIFs (index >= inventory length) are never arithmetic and
+    /// read as `None`. The interpreter's `op_gc_bif1`/`op_gc_bif2` arms call
+    /// this, and when it returns `Some` and both operands are small integers,
+    /// evaluate inline via [`IntFastOp::eval`] -- skipping the operand slice,
+    /// the indirect dispatch call, and the `#[bif]` shim's second clone.
+    #[inline]
+    pub fn int_fast_op(&self, bif: BifRef) -> Option<IntFastOp> {
+        self.int_fast_ops
+            .get(bif.index() as usize)
+            .copied()
+            .flatten()
     }
 
     /// The number of inventory-collected entries (assigned at `new()` time).

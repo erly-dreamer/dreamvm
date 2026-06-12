@@ -63,7 +63,7 @@ fn beam_eq(a: &Term, b: &Term) -> bool {
 /// at index 0 (documented foot-gun; see `dreamvm-term` scope doc), which is
 /// safe for BIF-internal exception reason atoms that are never indexed.
 #[inline]
-fn bool_term(v: bool) -> Term {
+pub(crate) fn bool_term(v: bool) -> Term {
     static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     if v {

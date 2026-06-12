@@ -53,6 +53,7 @@ mod erts_debug;
 mod erts_internal;
 mod exc;
 pub mod export_registry;
+mod int_fast;
 pub(crate) mod io_format;
 pub mod lifecycle;
 mod math_mod;
@@ -75,6 +76,7 @@ mod zlib_mod;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
+pub use int_fast::IntFastOp;
 pub use lifecycle::{
     HaltAction, NodeFlagChange, drain_disconnect_requests, drain_node_flag_changes,
     get_default_cookie, parse_halt_options, parse_halt_status, update_node_pool,

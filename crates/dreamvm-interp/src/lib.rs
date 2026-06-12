@@ -10785,19 +10785,50 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.record_gc_live(*live);
+        // Small-integer fast path (A2). The common `Int op Int` arithmetic /
+        // comparison case is computed inline -- skipping the `[av, bv]` slice
+        // build, the indirect `bif_table.dispatch` call, and the `#[bif]`
+        // shim's second clone. `IntFastOp::eval` reproduces the matching BIF
+        // body's `(Repr::Int, Repr::Int)` arm verbatim (overflow -> bignum,
+        // div/rem zero -> badarith, i64::MIN edges), so the result is
+        // provably identical to the generic path; any non-`Int` operand
+        // (float / bignum / atom / mixed) returns `None` from
+        // `peek_int_operand` and falls through unchanged. Result/exception
+        // handling mirrors the generic-path arms below exactly.
+        if let Some(op) = self.bif_table.int_fast_op(*bif)
+            && let Some(x) = peek_int_operand(a, self.process)
+            && let Some(y) = peek_int_operand(b, self.process)
+        {
+            match op.eval(x, y) {
+                Ok(result) => {
+                    store_register(*dst, result, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+            return Ok(DispatchStep::Continue);
+        }
         // Defensive: pdict BIFs (`put/2` etc.) are NOT `gcbif` per OTP's
         // `bif.tab` -- the compiler should never lower them onto this
         // path. If a future OTP version or an IR-lowering bug ever does
         // route one here, the BifTable stub silently returns `undefined`
         // and `proc_lib:init_p`-style `put('$ancestors', ...)` becomes
         // a no-op again (the iter-43 bug). Catch the misrouting in
-        // debug builds before it silently corrupts a boot.
-        assert!(
+        // debug builds before it silently corrupts a boot. Framework
+        // invariant (loader-validated bytecode), so debug-only per
+        // resilience.md -- it ran a `bif_table` lookup on every release
+        // gc_bif2 (profile rank #3).
+        debug_assert!(
             !self.is_pdict_bif(*bif),
             "GcBif2 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_2 (iter 43)"
         );
-        assert!(
+        debug_assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(2),
             "GcBif2 dispatched a non-2-arity BIF"
         );
@@ -10851,12 +10882,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Defensive: pdict BIFs (`get/1`, `erase/1`, `get_keys/1`) are
         // NOT `gcbif` per OTP's `bif.tab`. See `op_gc_bif2` for the
         // full rationale and the iter-43 bug class this guards against.
-        assert!(
+        // Framework invariant on loader-validated bytecode -> debug-only
+        // (it ran a `bif_table` lookup on every release gc_bif1).
+        debug_assert!(
             !self.is_pdict_bif(*bif),
             "GcBif1 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_1 (iter 43)"
         );
-        assert!(
+        debug_assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(1),
             "GcBif1 dispatched a non-1-arity BIF"
         );
@@ -10905,11 +10938,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.record_gc_live(*live);
-        assert!(
+        // Framework invariant on loader-validated bytecode -> debug-only,
+        // matching op_gc_bif1/2 (these ran a `bif_table` lookup per release
+        // gc_bif3).
+        debug_assert!(
             !self.is_pdict_bif(*bif),
             "GcBif3 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab"
         );
-        assert!(
+        debug_assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(3),
             "GcBif3 dispatched a non-3-arity BIF -- the lowerer must \
              register only arity-3 BIFs as gc_bif3 targets"
@@ -10957,6 +10993,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        // Small-integer fast path (A2), shared with `op_gc_bif2`. Body-context
+        // arithmetic / comparison (sieve, general code) is emitted as `bif2`
+        // rather than `gc_bif2`; the same `Int op Int` inline form applies and
+        // is provably identical to the generic path. The fast-pathed MFAs
+        // (`+`/`-`/`*`/`div`/`rem` + comparisons) are disjoint from the pdict
+        // BIFs handled below, so checking it first is safe.
+        if let Some(op) = self.bif_table.int_fast_op(*bif)
+            && let Some(x) = peek_int_operand(a, self.process)
+            && let Some(y) = peek_int_operand(b, self.process)
+        {
+            match op.eval(x, y) {
+                Ok(result) => {
+                    store_register(*dst, result, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+            return Ok(DispatchStep::Continue);
+        }
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
         // Iter 43: pdict BIFs need process access; the BifTable stubs
@@ -15191,6 +15251,40 @@ fn eval_operand<P: SchedulingPolicy>(
                 Err(InterpError::RegisterOutOfBounds { reg: *reg })
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// peek_int_operand -- borrow an operand and extract a small integer, no clone
+// ---------------------------------------------------------------------------
+
+/// Read a source operand and return its `i64` value iff it is a small integer
+/// (`Repr::Int`), without cloning the `Term`.
+///
+/// This is the gate for the `gc_bif` small-integer fast path (A2): the common
+/// `Int op Int` case avoids `eval_operand`'s clone entirely. Returns `None`
+/// for any non-`Int` operand (float, bignum, atom, ...) and for an
+/// out-of-range register -- callers fall back to the generic
+/// `eval_operand`-then-`dispatch` path, which surfaces the bounds error and
+/// type semantics exactly as before.
+#[inline]
+fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>) -> Option<i64> {
+    let term = match op {
+        Operand::Literal(t) => t,
+        Operand::Register(Register::X(idx)) => process.x_regs.get(*idx as usize)?,
+        Operand::Register(Register::Y(idx)) => {
+            let y_top = process.y_top;
+            let idx = *idx as usize;
+            if idx < y_top {
+                &process.y_stack[y_top - 1 - idx]
+            } else {
+                return None;
+            }
+        }
+    };
+    match term.0 {
+        Repr::Int(n) => Some(n),
+        _ => None,
     }
 }
 
