@@ -1568,7 +1568,6 @@ mod tests {
     use dreamvm_process::{ProcessPriority, SpawnOpts};
     use dreamvm_resources::DistEvent;
     use dreamvm_term::{AtomIndex, Term};
-    use std::collections::HashMap;
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -1590,7 +1589,7 @@ mod tests {
         let name_idx = atom_table.intern(name).unwrap();
         let func_idx = atom_table.intern(func_name).unwrap();
 
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         for (i, instr) in instructions.iter().enumerate() {
             if let Instruction::Label { n } = instr {
                 label_offsets.insert(Label(*n), i);
@@ -2578,7 +2577,7 @@ mod tests {
                 name,
                 vec![],
                 vec![Instruction::Return],
-                HashMap::from([(Label(1), 0)]),
+                dreamvm_ir::LabelOffsets::from_iter([(Label(1), 0)]),
             )
         });
         let task = Task::new(term_pid, interp, module, entry_fn, Priority::Normal);

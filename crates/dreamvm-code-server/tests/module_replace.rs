@@ -24,7 +24,6 @@
 //! `lookup_current` must return v2. `entry.old` must hold v1 (not lost).
 //! There must be NO duplication of the HashMap key.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -59,7 +58,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
             entry: Label(1),
         }],
         vec![],
-        HashMap::new(),
+        dreamvm_ir::LabelOffsets::new(),
     ));
     let repr = Arc::new(ModuleRepr {
         name: atom,

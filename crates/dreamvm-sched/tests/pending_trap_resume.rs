@@ -14,8 +14,6 @@
 //! `trap-state-on-process` refactor; the OLD `async_bif::arm()` path is
 //! covered by `async_bif_trap.rs`.
 
-use std::collections::HashMap;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::{BifReturn, Exception};
@@ -58,7 +56,7 @@ fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
         // X[0] already holds the future result (42); Return exits cleanly.
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
 
     let module = DreamModule::with_defaults(

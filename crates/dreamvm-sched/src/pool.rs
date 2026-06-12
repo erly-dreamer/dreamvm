@@ -260,7 +260,6 @@ mod tests {
     use dreamvm_ir::{DreamModule, Instruction, Label};
     use dreamvm_term::{AtomIndex, Pid};
     use erly_symbols::Atom;
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     fn make_pid(id: u32) -> ErlPid {
@@ -288,7 +287,7 @@ mod tests {
             name,
             vec![],
             vec![Instruction::Return],
-            HashMap::from([(Label(1), 0)]),
+            dreamvm_ir::LabelOffsets::from_iter([(Label(1), 0)]),
         )
     }
 

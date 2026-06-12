@@ -17,7 +17,6 @@
 //! driver task onto a tokio worker thread (NOT the scheduler thread), which is
 //! exactly the production shape and the reason the scheduler thread stays free.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpStream as StdTcpStream;
 
@@ -94,7 +93,7 @@ fn call_bif_module(
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
         name_idx,
@@ -123,7 +122,7 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
         name_idx,

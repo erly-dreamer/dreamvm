@@ -31,7 +31,6 @@
 //! 5. `compile_function_not_found_returns_error` -- `FunctionNotFound` is
 //!    returned for a name/arity absent from the module.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -301,7 +300,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -353,7 +352,7 @@ fn is_integer_with_y_reg_src_deopts() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -406,7 +405,7 @@ fn swap_with_y_reg_operand_deopts() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -458,7 +457,7 @@ fn is_atom_with_y_reg_src_deopts() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -512,7 +511,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
         let module = DreamModule::with_defaults(
@@ -553,7 +552,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(3), 0);
         label_offsets.insert(Label(4), 2);
         let module = DreamModule::with_defaults(
@@ -609,7 +608,7 @@ fn y_reg_deopt_routes_to_interpreter_only() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -783,7 +782,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
@@ -907,7 +906,7 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(3), 4);
@@ -1028,7 +1027,7 @@ fn leaf_function_does_not_absorb_following_function() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(3), 4);
@@ -1110,7 +1109,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
             },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
         DreamModule::with_defaults(
@@ -1146,7 +1145,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
                 },
             },
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
         DreamModule::with_defaults(
@@ -1261,7 +1260,7 @@ fn heap_term_survives_register_move_chain() {
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 

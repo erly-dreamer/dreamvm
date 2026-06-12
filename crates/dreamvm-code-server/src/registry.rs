@@ -858,7 +858,6 @@ fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
@@ -884,7 +883,7 @@ mod tests {
                 entry: Label(1),
             }],
             vec![],
-            HashMap::new(),
+            dreamvm_ir::LabelOffsets::new(),
         ));
         // Build a minimal ModuleRepr. We only need `name`; other fields are
         // unused by the registry at v0.3.

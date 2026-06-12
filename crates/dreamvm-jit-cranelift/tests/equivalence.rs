@@ -44,7 +44,6 @@
 //! the Cranelift lowering of any of them would have been silent before this
 //! suite existed.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -154,7 +153,7 @@ fn branch_module(
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 6);
@@ -399,7 +398,7 @@ fn swap_equivalence() {
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     let module = DreamModule::with_defaults(
@@ -477,7 +476,7 @@ fn chained_is_integer_then_is_ge_equivalence() {
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 7);

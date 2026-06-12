@@ -43,8 +43,6 @@
 //! | Link-propagated kill -> trappable (reason stays `kill`)     | `link_propagated_kill_is_trappable`             |
 //! | Multiple monitors on same target -> all observers receive DOWN | `multiple_monitors_all_receive_down`          |
 
-use std::collections::HashMap;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
@@ -91,7 +89,7 @@ fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, At
         Instruction::Wait { start: Label(1) },
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
             label_offsets.insert(Label(*n), i);

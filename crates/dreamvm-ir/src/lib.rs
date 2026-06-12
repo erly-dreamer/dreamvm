@@ -25,8 +25,6 @@ mod lower;
 
 pub use lower::lower;
 
-use std::collections::HashMap;
-
 use dreamvm_term::{AtomIndex, BifRef, Repr, Term};
 use erly_symbols::Atom;
 
@@ -84,6 +82,104 @@ impl Label {
     /// BIF-family instructions that are not guarded (i.e. they trap on
     /// arithmetic error rather than branching to an error handler).
     pub const NO_FAIL: Label = Label(0);
+}
+
+// ---------------------------------------------------------------------------
+// LabelOffsets
+// ---------------------------------------------------------------------------
+
+/// Maps `Label` numbers to their offsets in a module's flat `instructions`
+/// vector, backed by a dense array indexed directly by label number.
+///
+/// # Why not a `HashMap`
+///
+/// BEAM labels are dense small integers assigned sequentially by the
+/// compiler (1..N per module). A `HashMap<Label, usize>` over a `u32` key
+/// runs SipHash on a 4-byte value for every jump / call / guard-branch /
+/// `select_val` -- ~3 lookups per call on a control-flow-bound workload
+/// like `fib`. SipHash on a `u32` is pure overhead when the keys are a
+/// dense, load-fixed integer range.
+///
+/// `LabelOffsets` resolves a label with a single bounds-checked array index
+/// (`dense[label.0]`) -- no hashing, cache-friendly, O(1). The mapping is
+/// fixed once the module is lowered, so the dense table is built once and
+/// read-only thereafter. This is the dispatch-loop "A3" optimization.
+///
+/// # Layout
+///
+/// `dense[n]` holds the instruction offset for `Label(n)`, or [`Self::NONE`]
+/// (`usize::MAX`) when no such label exists. `usize::MAX` is not a reachable
+/// instruction offset (a module that large cannot be loaded), so it is a
+/// safe sentinel. The vector grows to `max_label + 1` on insert; sparse gaps
+/// cost one `usize` slot each, which is negligible for the dense label
+/// numbering BEAM emits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LabelOffsets {
+    /// `dense[label_number]` -> instruction offset, or [`Self::NONE`].
+    dense: Vec<usize>,
+}
+
+impl LabelOffsets {
+    /// Sentinel stored in `dense` for label numbers with no offset.
+    const NONE: usize = usize::MAX;
+
+    /// Create an empty table.
+    pub fn new() -> Self {
+        LabelOffsets { dense: Vec::new() }
+    }
+
+    /// Record that `label` resolves to instruction `offset`.
+    ///
+    /// Grows the dense backing array as needed so `label.0` is in range.
+    /// Mirrors `HashMap::insert`: a later insert for the same label wins.
+    pub fn insert(&mut self, label: Label, offset: usize) {
+        let idx = label.0 as usize;
+        if idx >= self.dense.len() {
+            self.dense.resize(idx + 1, Self::NONE);
+        }
+        self.dense[idx] = offset;
+    }
+
+    /// Resolve `label` to its instruction offset, or `None` if absent.
+    ///
+    /// Returns `Option<&usize>` to be a drop-in for the prior
+    /// `HashMap<Label, usize>::get` at every call site (which variously
+    /// `.copied()`s, dereferences via `Some(&x)`, or `match`es the result).
+    #[inline]
+    pub fn get(&self, label: &Label) -> Option<&usize> {
+        match self.dense.get(label.0 as usize) {
+            Some(off) if *off != Self::NONE => Some(off),
+            _ => None,
+        }
+    }
+
+    /// Whether `label` has a recorded offset. Mirrors `HashMap::contains_key`.
+    #[inline]
+    pub fn contains_key(&self, label: &Label) -> bool {
+        self.get(label).is_some()
+    }
+
+    /// Iterate `(Label, offset)` pairs for every present label.
+    ///
+    /// Order is by ascending label number (the dense-array order), which
+    /// differs from `HashMap`'s arbitrary order; no caller depends on order.
+    pub fn iter(&self) -> impl Iterator<Item = (Label, usize)> + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter(|(_, off)| **off != Self::NONE)
+            .map(|(n, off)| (Label(n as u32), *off))
+    }
+}
+
+impl FromIterator<(Label, usize)> for LabelOffsets {
+    fn from_iter<I: IntoIterator<Item = (Label, usize)>>(iter: I) -> Self {
+        let mut table = LabelOffsets::new();
+        for (label, offset) in iter {
+            table.insert(label, offset);
+        }
+        table
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2551,8 +2647,10 @@ pub struct DreamModule {
     /// Maps `Label` values to offsets in `instructions`.
     ///
     /// Built during lowering. The interpreter uses this table for `jump`,
-    /// guard failure branches, and `call`/`call_only` dispatch.
-    pub label_offsets: HashMap<Label, usize>,
+    /// guard failure branches, and `call`/`call_only` dispatch. Backed by a
+    /// dense array indexed by label number (no per-lookup hashing); see
+    /// [`LabelOffsets`].
+    pub label_offsets: LabelOffsets,
     /// Reflection metadata returned by `erlang:get_module_info`. Travels
     /// with the module through every store. Default values for hand-
     /// synthesised modules (tests); real values for `.beam`-loaded ones.
@@ -2578,7 +2676,7 @@ impl DreamModule {
         name: AtomIndex,
         functions: Vec<FunctionIr>,
         instructions: Vec<Instruction>,
-        label_offsets: HashMap<Label, usize>,
+        label_offsets: LabelOffsets,
     ) -> Self {
         DreamModule {
             name,
@@ -2919,4 +3017,76 @@ pub fn opcode_name(opcode: u32) -> &'static str {
 /// Build a `Term::Nil` value.
 pub(crate) fn term_nil() -> Term {
     Term(Repr::Nil)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // LabelOffsets is the dense-array replacement for the prior
+    // `HashMap<Label, usize>`. These pin the API surface every interpreter
+    // call site relies on (get/contains_key/iter/insert/from_iter) so the
+    // swap is behaviour-preserving (A3 dispatch optimization).
+
+    #[test]
+    fn insert_then_get_returns_offset() {
+        let mut t = LabelOffsets::new();
+        t.insert(Label(3), 42);
+        assert_eq!(t.get(&Label(3)), Some(&42));
+    }
+
+    #[test]
+    fn absent_label_is_none() {
+        let mut t = LabelOffsets::new();
+        t.insert(Label(5), 1);
+        // Below, above, and inside-the-gap label numbers all resolve to None.
+        assert_eq!(t.get(&Label(0)), None);
+        assert_eq!(t.get(&Label(4)), None);
+        assert_eq!(t.get(&Label(6)), None);
+        assert!(!t.contains_key(&Label(4)));
+        assert!(t.contains_key(&Label(5)));
+    }
+
+    #[test]
+    fn later_insert_overwrites_like_hashmap() {
+        let mut t = LabelOffsets::new();
+        t.insert(Label(2), 10);
+        t.insert(Label(2), 20);
+        assert_eq!(t.get(&Label(2)), Some(&20));
+    }
+
+    #[test]
+    fn offset_zero_is_a_real_offset_not_absent() {
+        // A label that maps to instruction offset 0 must read back as present
+        // (function entries at the head of the stream do exactly this).
+        let mut t = LabelOffsets::new();
+        t.insert(Label(1), 0);
+        assert_eq!(t.get(&Label(1)), Some(&0));
+        assert!(t.contains_key(&Label(1)));
+    }
+
+    #[test]
+    fn iter_yields_present_pairs_in_label_order() {
+        let mut t = LabelOffsets::new();
+        t.insert(Label(7), 70);
+        t.insert(Label(2), 20);
+        t.insert(Label(5), 50);
+        let pairs: Vec<(Label, usize)> = t.iter().collect();
+        assert_eq!(pairs, vec![(Label(2), 20), (Label(5), 50), (Label(7), 70)]);
+    }
+
+    #[test]
+    fn from_iter_matches_repeated_insert() {
+        let built: LabelOffsets = [(Label(1), 0), (Label(4), 12), (Label(4), 99)]
+            .into_iter()
+            .collect();
+        // Last write wins, mirroring HashMap::from_iter / insert semantics.
+        assert_eq!(built.get(&Label(1)), Some(&0));
+        assert_eq!(built.get(&Label(4)), Some(&99));
+        assert_eq!(built.get(&Label(2)), None);
+    }
 }

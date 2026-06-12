@@ -4,8 +4,6 @@
 //! maps each opcode to its `Instruction` variant, validates operand shapes,
 //! and builds the flat instruction vector plus the `Label -> offset` table.
 
-use std::collections::HashMap;
-
 use dreamvm_loader::ModuleRepr;
 use dreamvm_term::{AtomIndex, BifRef, BifResolver, Repr, Term};
 use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
@@ -13,7 +11,8 @@ use erly_symbols::Atom;
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, ModuleMetadata, Operand, Register, term_nil,
+    FunctionIr, Instruction, IrError, Label, LabelOffsets, ModuleMetadata, Operand, Register,
+    term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -45,7 +44,7 @@ pub fn lower(
     let name: AtomIndex = atom_table.lower_atom(&module.name);
 
     let mut instructions: Vec<Instruction> = Vec::new();
-    let mut label_offsets: HashMap<Label, usize> = HashMap::new();
+    let mut label_offsets = LabelOffsets::new();
     let mut functions: Vec<FunctionIr> = Vec::new();
 
     for func in &module.functions {
@@ -178,7 +177,7 @@ pub fn lower(
 /// each one exists in `label_offsets`. Label::NO_FAIL (0) is always valid.
 fn check_label_refs(
     instructions: &[Instruction],
-    label_offsets: &HashMap<Label, usize>,
+    label_offsets: &LabelOffsets,
 ) -> Result<(), IrError> {
     for instr in instructions {
         let labels: &[Label] = match instr {

@@ -68,7 +68,6 @@ fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
 /// so it accepts any message once and exits.
 fn spawn_tracer_process(sched: &mut Scheduler) -> erly_symbols::Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, Register};
-    use std::collections::HashMap;
 
     let atom_table = sched.atom_table();
     let mod_name = atom_table.intern("tracer_process").expect("intern");
@@ -87,7 +86,7 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> erly_symbols::Pid {
         Instruction::Wait { start: Label(1) },
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
             label_offsets.insert(Label(*n), i);

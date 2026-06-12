@@ -259,7 +259,6 @@ impl PurgerState {
 mod tests {
     use super::*;
     use crate::registry::{CodeServer, LoadResult};
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
@@ -283,7 +282,7 @@ mod tests {
                 entry: Label(1),
             }],
             vec![],
-            HashMap::new(),
+            dreamvm_ir::LabelOffsets::new(),
         ));
         let repr = Arc::new(ModuleRepr {
             name: make_atom(name),

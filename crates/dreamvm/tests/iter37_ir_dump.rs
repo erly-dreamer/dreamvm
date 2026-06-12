@@ -130,7 +130,7 @@ fn dump_ip_in_function() {
         eprintln!("\n  labels that resolve to ip={target}:");
         let mut found = false;
         for (label, off) in m.label_offsets.iter() {
-            if *off == target {
+            if off == target {
                 eprintln!("    Label({}) -> ip={target}", label.0);
                 found = true;
             }

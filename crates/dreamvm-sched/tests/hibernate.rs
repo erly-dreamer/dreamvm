@@ -19,7 +19,6 @@
 //! `undef`-without-resume failure mode is exactly what `resumes_*` asserts is
 //! gone.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -83,7 +82,7 @@ fn hibernator_module(
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
         name_idx,
@@ -109,7 +108,7 @@ fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
         // X(0) already holds the single arg; just return it.
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     Arc::new(DreamModule::with_defaults(
         name_idx,
@@ -277,7 +276,7 @@ fn hibernate3_non_atom_module_raises_badarg() {
         },
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let hib_mod = DreamModule::with_defaults(
         name_idx,
@@ -335,7 +334,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
         // A non-receive follow-on: just return whatever hibernate/0 left in X0.
         Instruction::Return,
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let h0_mod = DreamModule::with_defaults(
         name_idx,

@@ -339,8 +339,6 @@ mod tests {
     //! correctness-wise, but these tests confirm the right values are returned
     //! and the all-or-nothing invariant is maintained.
 
-    use std::collections::HashMap;
-
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
     use dreamvm_term::{AtomIndex, Repr, Term};
 
@@ -352,7 +350,7 @@ mod tests {
     fn empty_module() -> DreamModule {
         let atom = "test".parse::<erly_symbols::Atom>().unwrap();
         let name = AtomIndex::pack(atom, 0, 0);
-        DreamModule::with_defaults(name, vec![], vec![], HashMap::new())
+        DreamModule::with_defaults(name, vec![], vec![], dreamvm_ir::LabelOffsets::new())
     }
 
     /// Build a bare `Process` with X-registers initialised to `Nil`.

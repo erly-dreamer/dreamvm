@@ -19,7 +19,6 @@
 //! - Hard purge: `erts_code_purger.erl:120` -- `do_purge/2`.
 //! - Boot-script parser: `init.erl:1317` -- `eval_script/2`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -77,7 +76,7 @@ fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
             entry: Label(1),
         }],
         vec![],
-        HashMap::new(),
+        dreamvm_ir::LabelOffsets::new(),
     ));
     let repr = Arc::new(ModuleRepr {
         name: make_atom(name),

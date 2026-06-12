@@ -1418,11 +1418,8 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
         let _ = writeln!(out, "  {i:>3}: {s}");
     }
 
-    let mut offsets: Vec<(u32, usize)> = dm
-        .label_offsets
-        .iter()
-        .map(|(l, &off)| (l.0, off))
-        .collect();
+    let mut offsets: Vec<(u32, usize)> =
+        dm.label_offsets.iter().map(|(l, off)| (l.0, off)).collect();
     offsets.sort();
     let _ = writeln!(out, "label_offsets ({}):", offsets.len());
     for (l, off) in offsets {
@@ -2806,7 +2803,6 @@ fn bs_init_writable_rejects_extra_operand() {
 fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, ModuleMetadata};
-    use std::collections::HashMap;
 
     let table = AtomTable::default();
     let mod_atom = table.intern("m").unwrap();
@@ -2831,7 +2827,7 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
         Instruction::Label { n: 2 },    // ip 6
         Instruction::Return,            // ip 7
     ];
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 2);
     label_offsets.insert(Label(2), 6);
 

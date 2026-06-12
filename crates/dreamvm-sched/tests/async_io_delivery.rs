@@ -39,7 +39,7 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
         },
         Instruction::Return,
     ];
-    let mut label_offsets = std::collections::HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
             label_offsets.insert(Label(*n), i);
@@ -67,7 +67,7 @@ fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
         Instruction::Label { n: 1 },
         Instruction::Jump { label: Label(1) },
     ];
-    let mut label_offsets = std::collections::HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
         name_idx,

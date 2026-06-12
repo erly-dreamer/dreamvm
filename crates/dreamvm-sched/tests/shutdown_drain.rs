@@ -50,8 +50,6 @@
 //! - Signal delivery: `erl_proc_sig_queue.c:handle_exit_signal` (trap_exit
 //!   gate at line 4741).
 
-use std::collections::HashMap;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
@@ -91,7 +89,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         Instruction::Wait { start: Label(1) },
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
             label_offsets.insert(Label(*n), i);
@@ -301,7 +299,7 @@ fn noop_shutdown_func_module(atom_table: &AtomTable, mod_name: &str) -> (DreamMo
         Instruction::Return,
     ];
 
-    let mut label_offsets = HashMap::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
             label_offsets.insert(Label(*n), i);

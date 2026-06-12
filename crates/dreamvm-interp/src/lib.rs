@@ -16097,7 +16097,6 @@ mod tests {
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, Repr, Term};
-    use std::collections::HashMap;
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -17316,7 +17315,7 @@ mod tests {
             name: module_idx,
             functions,
             instructions: vec![],
-            label_offsets: HashMap::new(),
+            label_offsets: dreamvm_ir::LabelOffsets::new(),
             metadata,
         };
         (module, module_atom)
@@ -17492,7 +17491,7 @@ mod tests {
     fn minimal_module(instructions: Vec<Instruction>) -> DreamModule {
         let atom_table = make_atom_table();
         let name = atom_table.intern("test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         for (i, instr) in instructions.iter().enumerate() {
             if let Instruction::Label { n } = instr {
                 label_offsets.insert(Label(*n), i);
@@ -18565,7 +18564,7 @@ mod tests {
             .iter()
             .find(|f| f.name == func_atom && f.arity == 1)
             .unwrap();
-        let entry_ip = module.label_offsets[&func_ir.entry];
+        let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap();
 
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
@@ -18628,7 +18627,7 @@ mod tests {
             .iter()
             .find(|f| f.name == func_atom && f.arity == 1)
             .expect("fact/1 must be in the factorial fixture");
-        let entry_ip = module.label_offsets[&func_ir.entry];
+        let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap();
 
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
@@ -18907,7 +18906,6 @@ mod tests {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
         use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
         use dreamvm_process::{ProcessTable, SpawnOpts};
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let atom_table = Arc::new(AtomTable::default());
@@ -18933,7 +18931,7 @@ mod tests {
             Instruction::Return,
         ];
 
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
 
         let module = DreamModule::with_defaults(
@@ -19003,7 +19001,7 @@ mod tests {
         let fn_name = atom_table.intern("f").unwrap();
 
         // One function at offset 0 so function_at_ip resolves for every frame.
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         let module = DreamModule::with_defaults(
             mod_name,
@@ -19071,7 +19069,7 @@ mod tests {
         let mod_name = atom_table.intern("err2_mod").unwrap();
         let fn_name = atom_table.intern("f").unwrap();
 
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         let module = DreamModule::with_defaults(
             mod_name,
@@ -19166,7 +19164,7 @@ mod tests {
         let mod_name = atom_table.intern("eep54_mod").unwrap();
         let fn_name = atom_table.intern("g").unwrap();
 
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         let module = DreamModule::with_defaults(
             mod_name,
@@ -19256,7 +19254,7 @@ mod tests {
         let mod_name = atom_table.intern("noei_mod").unwrap();
         let fn_name = atom_table.intern("h").unwrap();
 
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         let module = DreamModule::with_defaults(
             mod_name,
@@ -19321,7 +19319,7 @@ mod tests {
             Instruction::CallExt { arity: 2, dest },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         DreamModule::with_defaults(
             mod_name,
@@ -19637,7 +19635,7 @@ mod tests {
             Instruction::Label { n: 2 },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 2usize);
         let module = Arc::new(DreamModule::with_defaults(
@@ -19693,7 +19691,7 @@ mod tests {
         let mod_name = atom_table.intern("idmod2").unwrap();
         let fn_name = atom_table.intern("-id/0-fun-0-").unwrap();
         let instructions = vec![Instruction::Label { n: 2 }, Instruction::Return];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(2), 0usize);
         let module = Arc::new(DreamModule::with_defaults(
             mod_name.clone(),
@@ -21237,7 +21235,7 @@ mod tests {
             Instruction::Label { n: 2 },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 3usize);
         let module = DreamModule::with_defaults(
@@ -21427,7 +21425,7 @@ mod tests {
         use dreamvm_ir::FunctionIr;
         let mod_name = atom_table.intern("send_test").unwrap();
         let fn_name = atom_table.intern("do_send").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         DreamModule::with_defaults(
             mod_name,
@@ -21565,7 +21563,7 @@ mod tests {
     fn single_receive_module() -> DreamModule {
         let atom_table = make_atom_table();
         let name = atom_table.intern("recv_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize); // loop top
         label_offsets.insert(Label(2), 4usize); // wait label
         DreamModule::with_defaults(
@@ -21867,7 +21865,7 @@ mod tests {
         //   ip=9  Label(4)
         //   ip=10 Wait { start: Label(3) }                -- park on second
         let mod_name = atom_table.intern("two_recv_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 7usize);
         label_offsets.insert(Label(3), 3usize);
@@ -21990,7 +21988,7 @@ mod tests {
         //   ip=4  Label(2)
         //   ip=5  Wait { start: Label(1) }
         let mod_name = atom_table.intern("link_exit_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 4usize);
         let module = DreamModule::with_defaults(
@@ -22447,7 +22445,7 @@ mod tests {
         use dreamvm_ir::FunctionIr;
         let name = atom_table.intern("wt_test").unwrap();
         let ok = atom_table.intern("ok").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         DreamModule::with_defaults(
             name,
@@ -22715,7 +22713,7 @@ mod tests {
             },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         let module = DreamModule::with_defaults(
             mod_idx,
@@ -22805,7 +22803,7 @@ mod tests {
             },
             Instruction::Return,
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 4);
         let module = DreamModule::with_defaults(
@@ -22927,7 +22925,7 @@ mod tests {
         ];
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_set_pos_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 6usize); // index of Label{n:1}
         label_offsets.insert(Label(2), 0usize); // index of Label{n:2}
         DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
@@ -22987,7 +22985,7 @@ mod tests {
         ];
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_init_writable_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize);
         DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
@@ -23086,7 +23084,7 @@ mod tests {
 
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_skip_bits2_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 5usize);
         label_offsets.insert(Label(2), 7usize);
@@ -23183,7 +23181,7 @@ mod tests {
 
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_get_binary2_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         // Index of each Label{n} in `instructions`.
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 4usize);
@@ -23300,7 +23298,7 @@ mod tests {
         ];
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_get_utf8_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 4usize);
         label_offsets.insert(Label(2), 6usize);
@@ -23408,7 +23406,7 @@ mod tests {
         ];
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_get_utf16_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 4usize);
         label_offsets.insert(Label(2), 6usize);
@@ -23522,7 +23520,7 @@ mod tests {
         ];
         let atom_table = make_atom_table();
         let name = atom_table.intern("bs_get_utf32_test").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 4usize);
         label_offsets.insert(Label(2), 6usize);
@@ -23739,7 +23737,7 @@ mod tests {
         use dreamvm_ir::FunctionIr;
         let name = atom_table.intern("sr_test").unwrap();
         let go = atom_table.intern("go").unwrap();
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         label_offsets.insert(Label(1), 0usize); // loop top
         label_offsets.insert(Label(2), 5usize); // loop_rec_end target
         label_offsets.insert(Label(3), 7usize); // wait label
@@ -24122,7 +24120,6 @@ mod tests {
         use dreamvm_ir::{DreamModule, FunctionIr, Label};
         use dreamvm_loader::ModuleRepr;
         use erly_symbols::Atom;
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let eatom = Atom::from_utf8(name.as_bytes()).expect("ascii atom");
@@ -24136,7 +24133,7 @@ mod tests {
                 entry: Label(1),
             }],
             vec![],
-            HashMap::new(),
+            dreamvm_ir::LabelOffsets::new(),
         ));
         let repr = Arc::new(ModuleRepr {
             name: eatom,
@@ -25007,7 +25004,7 @@ mod tests {
             Instruction::Label { n: 2 },
             Instruction::NifStartBifIntercept { bif, arity: 1 },
         ];
-        let mut label_offsets = HashMap::new();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
         for (i, instr) in instructions.iter().enumerate() {
             if let Instruction::Label { n } = instr {
                 label_offsets.insert(Label(*n), i);
