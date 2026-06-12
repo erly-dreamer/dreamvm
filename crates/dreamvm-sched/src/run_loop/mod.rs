@@ -297,6 +297,13 @@ impl Scheduler {
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
         let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
+            // Snapshot the init_args for this slot. The read lock is held for
+            // the duration of the block (the same scope as `proc_ctx`) so that
+            // the `&InitArgs` borrow in `ProcessBifCtx` stays valid. On a
+            // single-scheduler build the lock is always uncontended; on a
+            // future multi-scheduler build the lock is held only for the slot,
+            // which is the finest granularity possible given the borrow in ctx.
+            let init_args_guard = self.env.init_args.read().unwrap();
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.env.bifs.process_bif_table,
@@ -314,7 +321,7 @@ impl Scheduler {
                 code_server: Some(&mut self.env.code_server),
                 code_path: Some(&mut self.env.code_path),
                 loaded_modules: Vec::new(),
-                init_args: Some(&self.env.init_args),
+                init_args: Some(&*init_args_guard),
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
                 // port_info/1,2 reach the scheduler's PortTable.
@@ -325,7 +332,10 @@ impl Scheduler {
                     scheduler_count: 1,
                     scheduler_id: 1,
                     smp_support: false,
-                    dist_buf_busy_limit: self.env.dist_buf_busy_limit,
+                    dist_buf_busy_limit: self
+                        .env
+                        .dist_buf_busy_limit
+                        .load(std::sync::atomic::Ordering::Relaxed),
                 }),
             };
             // K1: publish the running pid so a blocking-I/O BIF can attribute
@@ -1243,7 +1253,7 @@ impl Scheduler {
                 //   error to the trace stream so a
                 //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
                 //   failed: UnknownBif erlang:band/2" directly.
-                if self.env.boot_mode == BootMode::Embedded {
+                if self.env.boot_mode.get() == BootMode::Embedded {
                     // Embedded: skip disk search, arm undef immediately.
                     dreamvm_interp::trace_autoload_entry(module.atom().as_str());
                     dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");

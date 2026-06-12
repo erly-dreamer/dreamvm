@@ -1,19 +1,28 @@
 //! Per-VM `Environment` -- the shared state that all schedulers in a VM
 //! instance will eventually reference via `Arc<Environment>`.
 //!
-//! At Phase 3 of the `dreamvm-sched` god-object decomposition, `Environment`
-//! is owned directly by `Scheduler` (single-scheduler, no `Arc`). The
-//! synchronisation primitives described in the design doc (`Mutex`, `AtomicU64`,
-//! `AtomicCell`) are deferred to Phase 5 / multi-scheduler prep. Every field
-//! is conceptually "VM-wide state that should be shared across schedulers" --
-//! contrast with the fields that stay on `Scheduler` directly (run-loop state:
-//! `pool`, `table`, `controllers`, `io`).
+//! Chunk 2 of the multi-scheduler readiness series converts the three boot-time
+//! scalar fields to interior-mutable types:
 //!
-//! See `docs/design/sched-decomposition.md` for the full decomposition plan.
-//! See `docs/design/scheduler-environment-decomposition.md` for the
-//! multi-scheduler readiness series (Chunk 1: `BifDispatch` peer struct).
+//! - `boot_mode`: `AtomicBootMode` (an `AtomicU8` newtype); load/store use
+//!   `Ordering::Relaxed` because these scalars are independent config values
+//!   written once before BEAM code runs and read on the hot path. There is no
+//!   happens-before dependency between them and any other shared state, so
+//!   Relaxed is correct and avoids unnecessary memory barriers on the hot
+//!   scheduler path (per the design doc's ordering note).
+//! - `dist_buf_busy_limit`: `AtomicU64`; same Relaxed rationale.
+//! - `init_args`: `RwLock<InitArgs>`; read-mostly (set once at boot, read once
+//!   per slot to build `ProcessBifCtx`). `RwLock` is chosen over `ArcSwap`
+//!   to avoid adding a new dependency (the design doc, Open Question 1,
+//!   defaults to `RwLock<Arc<T>>` unless a benchmark shows it matters).
+//!
+//! See `docs/design/scheduler-environment-decomposition.md` Chunk 2 for the
+//! full rationale and migration sequence.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU8, AtomicU64, Ordering},
+};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -29,6 +38,43 @@ use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
+
+// ---------------------------------------------------------------------------
+// AtomicBootMode -- atomic wrapper for BootMode (Chunk 2)
+// ---------------------------------------------------------------------------
+
+/// Interior-mutable wrapper for [`BootMode`] backed by an `AtomicU8`.
+///
+/// `BootMode` is a small `Copy` enum with three variants; storing its
+/// discriminant as a `u8` is correct across the variant set and stable for
+/// the lifetime of this crate (pre-1.0, the type can change, but the
+/// three-variant discriminant layout is not exposed externally).
+///
+/// Ordering note: `Relaxed` throughout. `boot_mode` is a VM-wide config
+/// scalar written **once** at boot (before any BEAM code runs) and read on
+/// the hot scheduler path with no ordering dependency on any other shared
+/// state. `Relaxed` is correct and avoids unnecessary memory barriers on
+/// every scheduler slot entry (see `docs/design/scheduler-environment-decomposition.md`
+/// Chunk 2).
+pub struct AtomicBootMode(AtomicU8);
+
+impl AtomicBootMode {
+    pub fn new(mode: BootMode) -> Self {
+        Self(AtomicU8::new(mode as u8))
+    }
+
+    pub fn get(&self) -> BootMode {
+        match self.0.load(Ordering::Relaxed) {
+            0 => BootMode::Interactive,
+            1 => BootMode::Embedded,
+            _ => BootMode::Minimal,
+        }
+    }
+
+    pub fn set(&self, mode: BootMode) {
+        self.0.store(mode as u8, Ordering::Relaxed);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // BifDispatch -- frozen-after-build BIF dispatch tables
@@ -179,20 +225,35 @@ pub struct Environment {
     ///
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
     /// it parses the `--vm-args` file and any inline `-flag value` tokens.
-    pub init_args: dreamvm_interp::InitArgs,
+    ///
+    /// Wrapped in `RwLock` for `Arc<Environment>` readiness (Chunk 2 of
+    /// `docs/design/scheduler-environment-decomposition.md`). Written once
+    /// at boot before BEAM code runs; read once per slot at `ProcessBifCtx`
+    /// build time. A plain `RwLock` (no `ArcSwap`) is sufficient because
+    /// the read lock is held only for the duration of the `Arc::clone` /
+    /// reference snapshot at slot entry (see Open Question 1 in the design
+    /// doc: default to the dependency-free option unless benchmarks show
+    /// otherwise).
+    pub init_args: RwLock<dreamvm_interp::InitArgs>,
 
     /// Code-loading mode (`-mode interactive | embedded`), from `VmConfig::boot.boot_mode`.
     ///
     /// `Interactive` (the default) enables on-demand loading.
     /// `Embedded` disables on-demand loading.
-    pub boot_mode: BootMode,
+    ///
+    /// `AtomicBootMode` for `Arc<Environment>` readiness (Chunk 2).
+    /// Load/store use `Ordering::Relaxed`; see `AtomicBootMode` doc.
+    pub boot_mode: AtomicBootMode,
 
     /// Distribution buffer busy limit in bytes, from `+zdbbl`.
     ///
     /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
     /// `erlang:system_info(dist_buf_busy_limit)` returns the configured value.
     /// Default: 1 048 576 (OTP's `ERTS_DE_BUSY_LIMIT`, dist.h:213).
-    pub dist_buf_busy_limit: u64,
+    ///
+    /// `AtomicU64` for `Arc<Environment>` readiness (Chunk 2). Load/store
+    /// use `Ordering::Relaxed`; see module-level doc for ordering rationale.
+    pub dist_buf_busy_limit: AtomicU64,
 }
 
 impl Environment {
@@ -239,9 +300,9 @@ impl Environment {
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
-            init_args: dreamvm_interp::InitArgs::new(),
-            boot_mode: BootMode::Interactive,
-            dist_buf_busy_limit: 1_048_576,
+            init_args: RwLock::new(dreamvm_interp::InitArgs::new()),
+            boot_mode: AtomicBootMode::new(BootMode::Interactive),
+            dist_buf_busy_limit: AtomicU64::new(1_048_576),
         }
     }
 }

@@ -517,8 +517,13 @@ impl Scheduler {
     /// The `configure_vm_flags` path calls this before any BEAM code runs.
     /// The value (in bytes) is threaded into `ProcessBifCtx::scheduler_info`
     /// each slot so `erlang:system_info(dist_buf_busy_limit)` returns it.
-    pub fn set_dist_buf_busy_limit(&mut self, limit_bytes: u64) {
-        self.env.dist_buf_busy_limit = limit_bytes;
+    ///
+    /// Takes `&self` (interior mutability via `AtomicU64`) so this setter
+    /// is callable on a future `Arc<Environment>` without `&mut` (Chunk 2).
+    pub fn set_dist_buf_busy_limit(&self, limit_bytes: u64) {
+        self.env
+            .dist_buf_busy_limit
+            .store(limit_bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the configured distribution buffer busy limit (bytes).
@@ -527,7 +532,9 @@ impl Scheduler {
     /// `configure_vm_flags` unit tests can assert that `+zdbbl` is wired
     /// through to the scheduler without driving a full BIF invocation.
     pub fn dist_buf_busy_limit(&self) -> u64 {
-        self.env.dist_buf_busy_limit
+        self.env
+            .dist_buf_busy_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set the code-loading mode for this scheduler (task #109).
@@ -539,8 +546,11 @@ impl Scheduler {
     /// - `Embedded`: autoload is skipped; `ModuleNotLoaded` arms `failed_autoload`
     ///   directly so the re-run raises a catchable `undef`. OTP reference:
     ///   `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
-    pub fn set_boot_mode(&mut self, mode: BootMode) {
-        self.env.boot_mode = mode;
+    ///
+    /// Takes `&self` (interior mutability via `AtomicBootMode`) so this setter
+    /// is callable on a future `Arc<Environment>` without `&mut` (Chunk 2).
+    pub fn set_boot_mode(&self, mode: BootMode) {
+        self.env.boot_mode.set(mode);
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.
@@ -549,16 +559,21 @@ impl Scheduler {
     /// `-flag value` tokens (the same source the code-path assembly
     /// reads). Subsequent slots see the new table via the next
     /// `ProcessBifCtx` snapshot.
-    pub fn set_init_args(&mut self, init_args: dreamvm_interp::InitArgs) {
-        self.env.init_args = init_args;
+    ///
+    /// Takes `&self` (interior mutability via `RwLock`) so this setter is
+    /// callable on a future `Arc<Environment>` without `&mut` (Chunk 2).
+    pub fn set_init_args(&self, init_args: dreamvm_interp::InitArgs) {
+        *self.env.init_args.write().unwrap() = init_args;
     }
 
     /// Read back the current init args table.
     ///
     /// Exposed for CLI tests that verify `configure_init_args` seeds the
     /// expected flags (e.g. that `-progname` is always present after boot).
-    pub fn init_args(&self) -> &dreamvm_interp::InitArgs {
-        &self.env.init_args
+    ///
+    /// Returns a read guard; callers dereference through it as `&InitArgs`.
+    pub fn init_args(&self) -> std::sync::RwLockReadGuard<'_, dreamvm_interp::InitArgs> {
+        self.env.init_args.read().unwrap()
     }
 
     /// Access the per-VM persistent-term store.
