@@ -483,6 +483,18 @@ impl PeerConnection {
                             self.dist_links.insert(child, remote_parent);
                         }
 
+                        // Parallel to spawn_links: record the dist-side reverse
+                        // monitor for every SPAWN_REQUEST-with-monitor that
+                        // spawned a child. Keyed on the spawn ref, it drives the
+                        // reverse DOP_MONITOR_P_EXIT when the local child exits
+                        // (`notify_local_exit` drains `dist_monitors`). Without
+                        // it the monitor is cosmetic (child-side only). OTP:
+                        // `erts_monitor_dist_insert` on the child's DIST_PROC
+                        // monitor (`erl_process.c:13077`).
+                        for (spawn_ref, child, remote_watcher) in outcome.spawn_monitors {
+                            self.dist_monitors.insert(spawn_ref, child, remote_watcher);
+                        }
+
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
                         //

@@ -92,6 +92,16 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   peer's `dist_links` when `link_setup` is true. This also closed the prior
   divergence where this arm replied `system_limit` and the router arm replied
   `badarg` for the same `Ok(None)` rejection.
+  **Remote-watcher monitor arm:** the parallel of the link arm. The arm now
+  passes the spawn ref + `monitor` flag to `apply_dist_spawn_request`, which
+  records the requester in the child's `monitors_in` (keyed on the spawn ref) and
+  reports `monitor_setup`; the arm carries it to
+  `PendingDistSpawnReply.monitor_setup`. The daemon-side wiring that turns this
+  into the per-connection `dist_monitors` entry + reply bit 1
+  (`ERTS_DIST_SPAWN_FLAG_MONITOR`) -- the exact mirror of the `link_setup` ->
+  `dist_links` insert already in `send_spawn_reply` -- lives in `dreamvm-node` +
+  `dreamvm-cli` and is the backlog follow-up. The in-scope single-peer
+  `route_events` path (in `dreamvm-distribution`) is fully wired and tested.
   **Live-path name/alias resolution (v0.6):** `apply_dist_events` gained three
   arms that resolve a registered-name / alias target the collect path cannot
   (it has no `ProcessTable`): `DistEvent::RegExit` (op-37 ALTACT exit to a name

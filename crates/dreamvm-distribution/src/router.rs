@@ -871,6 +871,7 @@ pub fn collect_dist_events(
             match etf_to_dream(arg_list, atom_table) {
                 Ok(args_term) => {
                     let link = options.iter().any(|o| matches!(o, SpawnOption::Link));
+                    let monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
                     inbox.push(DistEvent::SpawnRequest {
                         request_id: request_id.clone().into(),
                         from: from.clone().into(),
@@ -880,6 +881,7 @@ pub fn collect_dist_events(
                         arity: *arity,
                         args: args_term,
                         link,
+                        monitor,
                     });
                     Ok(true)
                 }
@@ -1109,6 +1111,14 @@ pub struct ApplyOutcome {
     /// per-connection table). OTP analogue: `erts_link_dist_insert` on the
     /// child's `ERTS_LNK_TYPE_DIST_PROC` link (`erl_process.c:13065`).
     pub spawn_links: Vec<(erly_symbols::Pid, erly_symbols::Pid)>,
+    /// `(spawn_ref, local_child, remote_watcher)` monitor triples established
+    /// by a `SPAWN_REQUEST` carrying the monitor option. The caller inserts
+    /// each into the peer connection's `dist_monitors` so the reverse
+    /// `DOP_MONITOR_P_EXIT` fires when the local child exits
+    /// (`PeerConnection::notify_local_exit` drains `dist_monitors`). Parallel
+    /// to `spawn_links`. OTP analogue: `erts_monitor_dist_insert` on the
+    /// child's `ERTS_MON_TYPE_DIST_PROC` monitor (`erl_process.c:13077`).
+    pub spawn_monitors: Vec<(erly_symbols::Ref, erly_symbols::Pid, erly_symbols::Pid)>,
 }
 
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
@@ -1445,8 +1455,10 @@ pub fn apply_events_to_table(
                 arity: _arity,
                 args,
                 link,
+                monitor,
             } => {
                 let from_inner = from.inner().clone();
+                let request_ref = request_id.inner().clone();
 
                 // Atom-table exhaustion is the one pre-spawn failure: a
                 // flooding peer cannot mint unbounded module/function atoms.
@@ -1489,13 +1501,19 @@ pub fn apply_events_to_table(
                 // the link in the child's link set when requested.
                 let reply = match table.apply_dist_spawn_request(
                     &from_inner,
+                    &request_ref,
                     group_leader.into_inner(),
                     module_idx,
                     func_idx,
                     spawn_args,
                     link,
+                    monitor,
                 ) {
-                    DistSpawnOutcome::Spawned { child, link_setup } => {
+                    DistSpawnOutcome::Spawned {
+                        child,
+                        link_setup,
+                        monitor_setup,
+                    } => {
                         // Record the dist-side reverse-link entry so the child's
                         // death fires a DOP_EXIT back to the remote parent. The
                         // legacy single-peer path (`route_events`) owns the
@@ -1510,10 +1528,27 @@ pub fn apply_events_to_table(
                                 .spawn_links
                                 .push((child.clone(), from_inner.clone()));
                         }
+                        // Parallel reverse-monitor entry: the child's death
+                        // fires a DOP_MONITOR_P_EXIT back to the remote watcher.
+                        // The (spawn_ref, child, remote_watcher) triple is
+                        // inserted into the connection's `dist_monitors` by the
+                        // caller (`route_events`), mirroring the link path; the
+                        // ref keys the monitor exactly as OTP keys it on the
+                        // spawn ref (`erl_process.c:13073`). Bit 1
+                        // (monitor_setup) per `dist.h:186`
+                        // ERTS_DIST_SPAWN_FLAG_MONITOR.
+                        if monitor_setup {
+                            outcome.spawn_monitors.push((
+                                request_ref.clone(),
+                                child.clone(),
+                                from_inner.clone(),
+                            ));
+                        }
+                        let flags_raw = u64::from(link_setup) | (u64::from(monitor_setup) << 1);
                         DistMessage::SpawnReply {
                             request_id: request_id.into_inner(),
                             to: from.into_inner(),
-                            flags: SpawnReplyFlags::from_raw(u64::from(link_setup)),
+                            flags: SpawnReplyFlags::from_raw(flags_raw),
                             result: SpawnResult::Spawned(child),
                             trace_token: None,
                         }
@@ -5449,23 +5484,28 @@ mod tests {
             arity: 0,
             args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
             link: true,
+            monitor: false,
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
 
-        // Reply: spawned, link_setup bit (bit 0) set.
+        // Reply: spawned, link_setup bit (bit 0) set, monitor bit clear.
         assert_eq!(outcome.replies.len(), 1, "exactly one SPAWN_REPLY");
-        let (child, link_flag) = match &outcome.replies[0] {
+        let (child, flags) = match &outcome.replies[0] {
             DistMessage::SpawnReply {
                 result: SpawnResult::Spawned(child),
                 flags,
                 ..
-            } => (child.clone(), flags.link_setup),
+            } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
         assert!(
-            link_flag,
+            flags.link_setup,
             "reply flags bit 0 (ERTS_DIST_SPAWN_FLAG_LINK) must be set"
+        );
+        assert!(
+            !flags.monitor_setup,
+            "link-only request: monitor flag bit 1 must be clear"
         );
 
         // The child carries the remote parent in its local link set.
@@ -5481,6 +5521,156 @@ mod tests {
             outcome.spawn_links,
             vec![(child.clone(), remote_parent.clone())],
             "spawn_links must carry (child, remote_parent) for dist_links insert"
+        );
+    }
+
+    /// A SPAWN_REQUEST WITH the monitor option from a remote requester must
+    /// spawn the child, set the reply's monitor_setup flag (bit 1,
+    /// `ERTS_DIST_SPAWN_FLAG_MONITOR`, `dist.h:186`), record the remote
+    /// requester in the child's `monitors_in` (keyed on the spawn ref), and
+    /// surface the `(spawn_ref, child, remote_watcher)` triple in
+    /// `ApplyOutcome::spawn_monitors` so the caller records the dist-side
+    /// reverse monitor (driving the reverse DOP_MONITOR_P_EXIT on the child's
+    /// death).
+    ///
+    /// RED-BEFORE-GREEN: before this chunk the `monitor` option was dropped at
+    /// collect time, the reply flag was `from_raw(u64::from(link_setup))` (bit
+    /// 1 never set), and `spawn_monitors` did not exist.
+    ///
+    /// OTP: `erl_process.c::erl_create_process` on `SPO_MONITOR` creates an
+    /// `ERTS_MON_TYPE_DIST_PROC` monitor keyed on the spawn ref and inserts it
+    /// into the child's `ERTS_P_MONITORS` + the connection's monitor table
+    /// (~13071-13083); the reply sets `dsflags |= ERTS_DIST_SPAWN_FLAG_MONITOR`
+    /// (~13102).
+    #[test]
+    fn apply_spawn_request_with_monitor_from_remote_parent_monitors_and_flags() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+
+        let remote_watcher = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
+        let req_ref = DreamRef::new(make_erl_ref(11));
+
+        let event = DistEvent::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: DreamPid::new(remote_watcher.clone()),
+            group_leader: DreamPid::new(remote_watcher.clone()),
+            module: "erlang".to_owned(),
+            function: "apply".to_owned(),
+            arity: 0,
+            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            link: false,
+            monitor: true,
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+
+        // Reply: spawned, monitor_setup bit (bit 1) set, link bit clear.
+        assert_eq!(outcome.replies.len(), 1, "exactly one SPAWN_REPLY");
+        let (child, flags) = match &outcome.replies[0] {
+            DistMessage::SpawnReply {
+                result: SpawnResult::Spawned(child),
+                flags,
+                ..
+            } => (child.clone(), *flags),
+            other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
+        };
+        assert!(
+            flags.monitor_setup,
+            "reply flags bit 1 (ERTS_DIST_SPAWN_FLAG_MONITOR) must be set"
+        );
+        assert!(!flags.link_setup, "monitor-only: link bit must be clear");
+
+        // The child records the remote requester as a watcher keyed on the
+        // spawn ref; the child's exit walk over monitors_in emits the DOWN.
+        let proc = table.get(&child).expect("child must be in the table");
+        assert_eq!(
+            proc.monitors_in.get(req_ref.inner()),
+            Some(&remote_watcher),
+            "child's monitors_in must map the spawn ref to the remote watcher"
+        );
+        assert!(
+            proc.links.is_empty(),
+            "monitor-only spawn must leave the child's link set empty"
+        );
+
+        // The dist-side reverse-monitor triple is surfaced for the caller to
+        // record in `dist_monitors` (drives DOP_MONITOR_P_EXIT on child death).
+        assert_eq!(
+            outcome.spawn_monitors,
+            vec![(req_ref.into_inner(), child.clone(), remote_watcher.clone())],
+            "spawn_monitors must carry (spawn_ref, child, remote_watcher)"
+        );
+        assert!(
+            outcome.spawn_links.is_empty(),
+            "monitor-only spawn must surface no dist_links pair"
+        );
+    }
+
+    /// A SPAWN_REQUEST carrying BOTH link and monitor sets both reply flag bits
+    /// and surfaces both the `spawn_links` pair and the `spawn_monitors` triple.
+    /// OTP sets `SPO_LINK | SPO_MONITOR` and replies with both dsflags bits
+    /// (`erl_process.c:13099-13103`).
+    #[test]
+    fn apply_spawn_request_with_link_and_monitor_sets_both_flags() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+
+        let remote = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
+        let req_ref = DreamRef::new(make_erl_ref(12));
+
+        let event = DistEvent::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: DreamPid::new(remote.clone()),
+            group_leader: DreamPid::new(remote.clone()),
+            module: "erlang".to_owned(),
+            function: "apply".to_owned(),
+            arity: 0,
+            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            link: true,
+            monitor: true,
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+
+        let (child, flags) = match &outcome.replies[0] {
+            DistMessage::SpawnReply {
+                result: SpawnResult::Spawned(child),
+                flags,
+                ..
+            } => (child.clone(), *flags),
+            other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
+        };
+        assert!(
+            flags.link_setup && flags.monitor_setup,
+            "both reply flag bits (LINK | MONITOR) must be set"
+        );
+
+        let proc = table.get(&child).expect("child present");
+        assert!(
+            proc.links.contains(&remote),
+            "child's link set must contain the remote parent"
+        );
+        assert_eq!(
+            proc.monitors_in.get(req_ref.inner()),
+            Some(&remote),
+            "child's monitors_in must map the spawn ref to the remote watcher"
+        );
+
+        assert_eq!(
+            outcome.spawn_links,
+            vec![(child.clone(), remote.clone())],
+            "spawn_links must carry the (child, remote_parent) pair"
+        );
+        assert_eq!(
+            outcome.spawn_monitors,
+            vec![(req_ref.into_inner(), child.clone(), remote.clone())],
+            "spawn_monitors must carry the (spawn_ref, child, remote_watcher) triple"
         );
     }
 
@@ -5504,26 +5694,43 @@ mod tests {
             arity: 0,
             args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
             link: false,
+            monitor: false,
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
 
-        let (child, link_flag) = match &outcome.replies[0] {
+        let (child, flags) = match &outcome.replies[0] {
             DistMessage::SpawnReply {
                 result: SpawnResult::Spawned(child),
                 flags,
                 ..
-            } => (child.clone(), flags.link_setup),
+            } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
-        assert!(!link_flag, "no-link request: flag bit 0 must be clear");
         assert!(
-            table.get(&child).expect("child present").links.is_empty(),
+            !flags.link_setup,
+            "no-link request: flag bit 0 must be clear"
+        );
+        assert!(
+            !flags.monitor_setup,
+            "no-monitor request: flag bit 1 must be clear"
+        );
+        let proc = table.get(&child).expect("child present");
+        assert!(
+            proc.links.is_empty(),
             "no-link spawn must leave the child's link set empty"
+        );
+        assert!(
+            proc.monitors_in.is_empty(),
+            "no-monitor spawn must leave the child's monitors_in empty"
         );
         assert!(
             outcome.spawn_links.is_empty(),
             "no-link spawn must surface no dist_links pair"
+        );
+        assert!(
+            outcome.spawn_monitors.is_empty(),
+            "no-monitor spawn must surface no dist_monitors triple"
         );
     }
 

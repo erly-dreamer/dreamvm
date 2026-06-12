@@ -176,6 +176,42 @@ Per `docs/stewardship/scope-and-completeness.md`:
     `dist_links.insert` cannot fail and does not model this mid-spawn
     disconnect race. Out of scope for single-tenant resilience; note
     only.
+- **Dist `SPAWN_REQUEST` monitor arm. DONE (in-scope half).**
+  Parallel of the link arm: `spawn_request(Node, M, F, A, [monitor])`
+  from a peer records the remote requester as a watcher of the new
+  local child. `collect_dist_events` extracts `SpawnOption::Monitor`
+  into `DistEvent::SpawnRequest.monitor`; `apply_dist_spawn_request`
+  records `monitors_in[spawn_ref] = remote_watcher` and reports
+  `monitor_setup`; the reply sets bit 1
+  (`ERTS_DIST_SPAWN_FLAG_MONITOR`). The reverse `DOP_MONITOR_P_EXIT` on
+  the child's death is driven by the per-connection `dist_monitors`
+  table (`notify_local_exit` already drains it). The single-peer
+  `route_events` path is fully wired: it inserts the
+  `(spawn_ref, child, remote_watcher)` triple from
+  `ApplyOutcome::spawn_monitors`. `[link, monitor]` together work.
+  OTP: `erl_process.c:13071-13083` (`erts_monitor_create` /
+  `erts_monitor_dist_insert` on SPO_MONITOR), `:13099-13103`
+  (`ERTS_DIST_SPAWN_FLAG_MONITOR` reply), `dist.h:186`.
+  - **Follow-up (open): daemon-path monitor wiring.** The live daemon
+    uses the inbox-drain + `DreamNode::send_spawn_reply` path, NOT
+    `route_events`. The scheduler already carries `monitor_setup` to
+    `PendingDistSpawnReply.monitor_setup`; what remains is to thread it
+    through `dreamvm-node::send_spawn_reply` (insert the
+    `(spawn_ref, child, to)` triple into `dist_monitors` when
+    `monitor_setup`), its `dreamvm-cli` flush call site (pass
+    `entry.monitor_setup`), and `PeerConnection::send_spawn_reply`'s
+    flag encoding (currently `flags_raw = link_setup ? 1 : 0` -- add
+    `| (monitor_setup << 1)`). This is the exact mirror of the existing
+    `link_setup` -> `dist_links.insert` wiring already in
+    `DreamNode::send_spawn_reply`. Touches `dreamvm-node` +
+    `dreamvm-cli`, which were out of scope for the monitor-arm chunk.
+  - **Follow-up (deferred): node-level / 2-node verification.** Same
+    shape as the link arm's follow-up: a loopback-acceptor (or true
+    2-node daemon differential) test driving peer
+    `spawn_request([monitor])` -> kill child -> assert inbound
+    `DOP_MONITOR_P_EXIT`. The chain is correct by construction
+    (`notify_local_exit` already emits MONITOR_P_EXIT from
+    `dist_monitors`); this is the regression guard.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)

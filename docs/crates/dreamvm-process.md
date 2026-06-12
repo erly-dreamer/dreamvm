@@ -155,6 +155,16 @@ Exit signal semantics cited from OTP source:
 - Link / unlink: bidirectional; idempotent; self-link is no-op.
 - Monitor / demonitor: unidirectional; `demonitor(flush)` removes pending DOWN.
 - DOWN delivery: `{'DOWN', Ref, process, Pid, Reason}` to monitor observers on exit.
+- `apply_dist_spawn_request`: transport-neutral application of an inbound
+  `DOP_SPAWN_REQUEST`. Spawns the child without requiring the remote requester
+  in the local table, records the wire MFA intent + group leader, and on the
+  `link` / `monitor` options records the requester in the child's `links` /
+  `monitors_in` (the latter keyed on the spawn ref). Returns a `DistSpawnOutcome`
+  carrying `link_setup` + `monitor_setup` so the dist layer sets the SPAWN_REPLY
+  flag bits (`ERTS_DIST_SPAWN_FLAG_LINK` bit 0 / `_MONITOR` bit 1) and records
+  the parallel per-connection `dist_links` / `dist_monitors` entries that drive
+  the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` on the child's death. OTP:
+  `erl_process.c::erl_create_process` SPO_LINK ~13061 / SPO_MONITOR ~13071.
 - Hibernate (heap mechanics): full-sweep GC + shrink via `ProcessHeap::hibernate`,
   rooting the resume args. `SignalDispatch::hibernate` wraps it and sets status ->
   `Hibernated` (a direct, test-only API). The live `erlang:hibernate/3` resume path

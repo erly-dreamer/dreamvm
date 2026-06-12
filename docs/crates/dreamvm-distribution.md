@@ -200,9 +200,36 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   `ApplyOutcome::spawn_links`; the daemon path records it in `send_spawn_reply`.
   OTP: `erl_process.c:13061-13110` (`erts_link_external_create` /
   `erts_link_dist_insert` on `SPO_LINK`; reply `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK`),
-  `dist.h:185`. Option coverage is otherwise narrow: only the `link` option is
-  honoured on receive; `monitor`, arity validation, and outbound spawn options are
-  not yet wired (tracked for the full `spawn_request/5` + `erpc` surface).
+  `dist.h:185`.
+  **Remote-watcher monitor arm.** The `monitor` option is the parallel of the
+  link arm: the remote requester monitors the new local child.
+  `collect_dist_events` extracts `SpawnOption::Monitor` into
+  `DistEvent::SpawnRequest.monitor`; `apply_dist_spawn_request` records the
+  requester in the child's `monitors_in` keyed on the spawn ref (so the child's
+  exit walk emits a DOWN for the remote watcher) and reports `monitor_setup`.
+  The reply carries `monitor_setup` (bit 1, `ERTS_DIST_SPAWN_FLAG_MONITOR`). The
+  reverse `DOP_MONITOR_P_EXIT` is driven by the per-connection `dist_monitors`
+  table -- `notify_local_exit` already drains it -- so the single-peer
+  `route_events` path is fully wired end to end: it inserts the
+  `(spawn_ref, child, remote_watcher)` triple from `ApplyOutcome::spawn_monitors`
+  into `dist_monitors`. `[link, monitor]` together work (both bits set, both
+  tables populated). OTP: `erl_process.c:13071-13083` (`erts_monitor_create` /
+  `erts_monitor_dist_insert` on `SPO_MONITOR`), `:13099-13103` (reply
+  `dsflags |= ERTS_DIST_SPAWN_FLAG_MONITOR`), `dist.h:186`.
+  **Daemon-path monitor wiring is the remaining gap.** The live daemon uses the
+  inbox-drain + `DreamNode::send_spawn_reply` path (not `route_events`). The
+  scheduler now carries `monitor_setup` to `PendingDistSpawnReply.monitor_setup`,
+  but `dreamvm-node::send_spawn_reply` (+ its `dreamvm-cli` flush call site +
+  `PeerConnection::send_spawn_reply`'s flag encoding) must thread it through to
+  insert `dist_monitors` and set reply bit 1 -- the exact mirror of the existing
+  `link_setup` -> `dist_links.insert` wiring already in `DreamNode::send_spawn_reply`.
+  That node/cli wiring + a 2-node daemon differential is the backlog follow-up.
+  **Arity-vs-arglist:** OTP does NOT cross-check the spawn-request `arity` against
+  the arg-list length at the dist-receive layer (`dist.c:2918-2928` validates the
+  MFA shape + that arity is a small only); a mismatch surfaces as a runtime
+  `undef`/`badarity` in the spawned child when `apply(M, F, Args)` runs. DREAM
+  matches this: `apply_dist_spawn_request` ignores `arity` and spawns with the
+  args list. No dist-layer badarg is owed; correct as-is.
 
 - **`DOP_ALIAS_SEND` (opcodes 33-34). DONE.** Wire-level alias delivery is
   implemented: `collect_dist_events` converts `DistMessage::AliasSend` to

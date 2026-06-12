@@ -347,7 +347,18 @@ pub enum DistEvent {
         /// Argument list as a `Term` (already converted from ETF).
         args: Term,
         /// Whether a link should be established (from the Opts list).
+        ///
+        /// OTP: `SpawnOption::Link` -> `SPO_LINK`; the reply sets
+        /// `ERTS_DIST_SPAWN_FLAG_LINK` (`dist.h:185`, bit 0).
         link: bool,
+        /// Whether a monitor (remote requester watching the new local child)
+        /// should be established (from the Opts list).
+        ///
+        /// OTP: `SpawnOption::Monitor` -> `SPO_MONITOR`;
+        /// `erl_create_process` creates an `ERTS_MON_TYPE_DIST_PROC` monitor
+        /// keyed on the spawn ref (`erl_process.c:13071`) and the reply sets
+        /// `ERTS_DIST_SPAWN_FLAG_MONITOR` (`dist.h:186`, bit 1).
+        monitor: bool,
     },
 
     /// A spawn reply arrived from a remote node (`DOP_SPAWN_REPLY`, op 31/32).

@@ -635,12 +635,14 @@ impl Scheduler {
                     function,
                     args,
                     link,
+                    monitor,
                     ..
                 } => {
                     use dreamvm_process::{DistSpawnOutcome, PendingDistSpawnReply};
 
                     let peer_node = from.inner().node().as_str().to_string();
                     let from_inner = from.inner().clone();
+                    let request_ref = request_id.inner().clone();
 
                     // Atom-table exhaustion is the one pre-spawn failure: a
                     // flooding peer cannot mint unbounded module/function atoms.
@@ -660,6 +662,7 @@ impl Scheduler {
                                 result: None,
                                 error_reason: "system_limit".to_owned(),
                                 link_setup: false,
+                                monitor_setup: false,
                             });
                         continue;
                     };
@@ -667,15 +670,21 @@ impl Scheduler {
                     let spawn_args = collect_list_terms(&args);
                     let outcome = self.table.apply_dist_spawn_request(
                         &from_inner,
+                        &request_ref,
                         group_leader.into_inner(),
                         module_idx,
                         func_idx,
                         spawn_args,
                         link,
+                        monitor,
                     );
 
                     let reply = match outcome {
-                        DistSpawnOutcome::Spawned { child, link_setup } => PendingDistSpawnReply {
+                        DistSpawnOutcome::Spawned {
+                            child,
+                            link_setup,
+                            monitor_setup,
+                        } => PendingDistSpawnReply {
                             peer_node,
                             to: from_inner,
                             request_id: request_id.into_inner(),
@@ -686,6 +695,12 @@ impl Scheduler {
                             // `dist_links` when `link_setup` is true, wiring the
                             // reverse DOP_EXIT on the child's death.
                             link_setup,
+                            // Parallel to `link_setup`: when true the daemon
+                            // inserts the (spawn_ref, child, remote_watcher)
+                            // triple into `dist_monitors`, wiring the reverse
+                            // DOP_MONITOR_P_EXIT on the child's death, and sets
+                            // reply bit 1 (ERTS_DIST_SPAWN_FLAG_MONITOR).
+                            monitor_setup,
                         },
                         DistSpawnOutcome::Failed => PendingDistSpawnReply {
                             peer_node,
@@ -694,6 +709,7 @@ impl Scheduler {
                             result: None,
                             error_reason: "system_limit".to_owned(),
                             link_setup: false,
+                            monitor_setup: false,
                         },
                     };
                     self.table.pending_dist_spawn_req_replies.push(reply);

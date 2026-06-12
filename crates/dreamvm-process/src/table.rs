@@ -95,22 +95,31 @@ impl std::error::Error for SpawnLimitError {}
 /// bodies that had diverged (different error atoms for the same failure).
 ///
 /// OTP citation: `erts/emulator/beam/erl_process.c::erl_create_process` (the
-/// child-creation + `SPO_LINK` dist-link insertion at ~13061) and
+/// child-creation + `SPO_LINK` dist-link insertion at ~13061 and the
+/// `SPO_MONITOR` dist-monitor insertion at ~13071) and
 /// `dist.c case DOP_SPAWN_REQUEST` (~2898). On success OTP replies with
 /// `{DOP_SPAWN_REPLY, Ref, To, Flags, Pid}` where `Flags` bit 0
 /// (`ERTS_DIST_SPAWN_FLAG_LINK`, `dist.h:185`) is set when the link was
-/// established. The only failure the receiver can hit after option parsing is
-/// `am_system_limit` from a failed `erl_create_process` (`dist.c:3003`).
+/// established and bit 1 (`ERTS_DIST_SPAWN_FLAG_MONITOR`, `dist.h:186`) when
+/// a monitor was established (`erl_process.c:13099-13103`). The only failure
+/// the receiver can hit after option parsing is `am_system_limit` from a
+/// failed `erl_create_process` (`dist.c:3003`).
 #[derive(Debug, Clone)]
 pub enum DistSpawnOutcome {
     /// The child was created locally. `link_setup` is `true` when the request
     /// carried the link option and the remote parent was recorded in the
     /// child's link set (driving the reverse DOP_EXIT on the child's death).
+    /// `monitor_setup` is `true` when the request carried the monitor option
+    /// and the remote requester was recorded in the child's `monitors_in`
+    /// (driving the reverse DOP_MONITOR_P_EXIT on the child's death).
     Spawned {
         /// The newly spawned local child pid.
         child: ErlPid,
         /// Whether a link to the remote parent was established (reply bit 0).
         link_setup: bool,
+        /// Whether a monitor (remote requester -> new child) was established
+        /// (reply bit 1, `ERTS_DIST_SPAWN_FLAG_MONITOR`).
+        monitor_setup: bool,
     },
     /// Spawn failed: the `+P` process-table limit was hit. The reply carries
     /// `am_system_limit` (matching OTP `dist.c:3003`).
@@ -470,6 +479,11 @@ pub struct PendingDistSpawnReply {
     pub error_reason: String,
     /// Whether a link was established between the requester and the new process.
     pub link_setup: bool,
+    /// Whether a monitor (remote requester -> new child) was established. The
+    /// daemon inserts the connection-level `dist_monitors` entry (keyed on
+    /// `request_id`) when this is `true`, mirroring the `link_setup` ->
+    /// `dist_links` insert. Reply bit 1 (`ERTS_DIST_SPAWN_FLAG_MONITOR`).
+    pub monitor_setup: bool,
 }
 
 /// One pending outbound `DOP_SPAWN_REQUEST` to a remote node.
@@ -1136,14 +1150,30 @@ impl ProcessTable {
     /// then replies with `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK` (~13061-13110).
     /// `dist.c case DOP_SPAWN_REQUEST` sets `so.parent_id = from` (the remote
     /// pid) and `so.group_leader = gl` from the wire (~2983-2999).
+    ///
+    /// # Monitor option
+    ///
+    /// When the request carries the `monitor` option, the remote requester
+    /// monitors the new local child. OTP records this as an
+    /// `ERTS_MON_TYPE_DIST_PROC` monitor keyed on the spawn ref, inserted into
+    /// the child's `ERTS_P_MONITORS` (target side) AND the connection's monitor
+    /// table (`erl_process.c:13071-13083`). We mirror the target side: record
+    /// `monitors_in[request_ref] = remote_watcher` so the child's exit walk
+    /// emits a DOWN for the remote watcher. The caller inserts the parallel
+    /// connection-level `dist_monitors` entry (which the process table cannot
+    /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire --
+    /// exactly the `dist_links` parallel for the link option.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_dist_spawn_request(
         &mut self,
         remote_parent: &ErlPid,
+        request_ref: &ErlRef,
         group_leader: ErlPid,
         module: AtomIndex,
         function: AtomIndex,
         args: Vec<Term>,
         link: bool,
+        monitor: bool,
     ) -> DistSpawnOutcome {
         let child = match self.try_spawn(SpawnOpts::default()) {
             Ok(pid) => pid,
@@ -1171,6 +1201,18 @@ impl ProcessTable {
             if link {
                 proc.links.insert(remote_parent.clone());
             }
+            // Record the remote requester as a watcher of the child, keyed on
+            // the spawn ref. The child's exit walk over `monitors_in` produces
+            // a DOWN for the remote watcher; the per-connection `dist_monitors`
+            // entry the caller inserts (parallel to `dist_links`) is what fires
+            // the DOP_MONITOR_P_EXIT on the wire. OTP:
+            // `erts_monitor_create(ERTS_MON_TYPE_DIST_PROC, spawn_ref,
+            // parent_id, p->common.id, ...)` inserted into the child's
+            // `ERTS_P_MONITORS` (`erl_process.c:13071-13083`).
+            if monitor {
+                proc.monitors_in
+                    .insert(request_ref.clone(), remote_parent.clone());
+            }
         }
 
         self.pending_wakeups.push(child.clone());
@@ -1178,6 +1220,7 @@ impl ProcessTable {
         DistSpawnOutcome::Spawned {
             child,
             link_setup: link,
+            monitor_setup: monitor,
         }
     }
 
@@ -3671,19 +3714,30 @@ mod tests {
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
+            &make_ref(1),
             gl,
             module.clone(),
             function.clone(),
             vec![Term(Repr::Int(7))],
             true,
+            false,
         );
 
-        let DistSpawnOutcome::Spawned { child, link_setup } = outcome else {
+        let DistSpawnOutcome::Spawned {
+            child,
+            link_setup,
+            monitor_setup,
+        } = outcome
+        else {
             panic!("expected Spawned, got {outcome:?}");
         };
         assert!(
             link_setup,
             "link_setup must be true for a link spawn-request"
+        );
+        assert!(
+            !monitor_setup,
+            "monitor_setup must be false for a link-only spawn-request"
         );
 
         let proc = t.get(&child).expect("child must be in the table");
@@ -3713,9 +3767,23 @@ mod tests {
         let remote = remote_parent_pid();
         let gl = remote.clone();
 
-        let outcome = t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), false);
+        let outcome = t.apply_dist_spawn_request(
+            &remote,
+            &make_ref(1),
+            gl,
+            module,
+            function,
+            Vec::new(),
+            false,
+            false,
+        );
 
-        let DistSpawnOutcome::Spawned { child, link_setup } = outcome else {
+        let DistSpawnOutcome::Spawned {
+            child,
+            link_setup,
+            monitor_setup,
+        } = outcome
+        else {
             panic!("expected Spawned, got {outcome:?}");
         };
         assert!(
@@ -3723,8 +3791,123 @@ mod tests {
             "no-link request must report link_setup = false"
         );
         assert!(
+            !monitor_setup,
+            "no-monitor request must report monitor_setup = false"
+        );
+        assert!(
             t.get(&child).expect("child present").links.is_empty(),
             "no-link spawn must leave the child's link set empty"
+        );
+        assert!(
+            t.get(&child).expect("child present").monitors_in.is_empty(),
+            "no-monitor spawn must leave the child's monitors_in empty"
+        );
+    }
+
+    /// A SPAWN_REQUEST carrying the `monitor` option from a *remote* requester
+    /// must spawn the child, record the remote requester as a watcher in the
+    /// child's `monitors_in` (keyed on the spawn ref), and report
+    /// `monitor_setup = true` (reply bit 1, `ERTS_DIST_SPAWN_FLAG_MONITOR`).
+    ///
+    /// OTP: `erl_process.c::erl_create_process` on `SPO_MONITOR` creates an
+    /// `ERTS_MON_TYPE_DIST_PROC` monitor keyed on the spawn ref and inserts it
+    /// into the child's `ERTS_P_MONITORS` (~13071-13083); the reply sets
+    /// `dsflags |= ERTS_DIST_SPAWN_FLAG_MONITOR` (~13102).
+    #[test]
+    fn apply_dist_spawn_request_with_monitor_records_monitor_in() {
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+        let spawn_ref = make_ref(42);
+
+        let outcome = t.apply_dist_spawn_request(
+            &remote,
+            &spawn_ref,
+            gl,
+            module,
+            function,
+            Vec::new(),
+            false,
+            true,
+        );
+
+        let DistSpawnOutcome::Spawned {
+            child,
+            link_setup,
+            monitor_setup,
+        } = outcome
+        else {
+            panic!("expected Spawned, got {outcome:?}");
+        };
+        assert!(
+            monitor_setup,
+            "monitor_setup must be true for a monitor spawn-request"
+        );
+        assert!(
+            !link_setup,
+            "monitor-only request must report link_setup = false"
+        );
+
+        // The child records the remote requester as a watcher keyed on the
+        // spawn ref; the child's exit walk over monitors_in emits the DOWN.
+        let proc = t.get(&child).expect("child must be in the table");
+        assert_eq!(
+            proc.monitors_in.get(&spawn_ref),
+            Some(&remote),
+            "child's monitors_in must map the spawn ref to the remote watcher"
+        );
+        // monitor-only must NOT record a link.
+        assert!(
+            proc.links.is_empty(),
+            "monitor-only spawn must leave the child's link set empty"
+        );
+    }
+
+    /// A SPAWN_REQUEST carrying BOTH `link` and `monitor` records both: the
+    /// remote parent in `links` AND the remote requester in `monitors_in`, and
+    /// reports both flags set. OTP sets `SPO_LINK | SPO_MONITOR` and replies
+    /// with both bits (`erl_process.c:13099-13103`).
+    #[test]
+    fn apply_dist_spawn_request_with_link_and_monitor_records_both() {
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+        let spawn_ref = make_ref(7);
+
+        let outcome = t.apply_dist_spawn_request(
+            &remote,
+            &spawn_ref,
+            gl,
+            module,
+            function,
+            Vec::new(),
+            true,
+            true,
+        );
+
+        let DistSpawnOutcome::Spawned {
+            child,
+            link_setup,
+            monitor_setup,
+        } = outcome
+        else {
+            panic!("expected Spawned, got {outcome:?}");
+        };
+        assert!(link_setup && monitor_setup, "both flags must be set");
+
+        let proc = t.get(&child).expect("child must be in the table");
+        assert!(
+            proc.links.contains(&remote),
+            "[link, monitor] must record the remote parent in links"
+        );
+        assert_eq!(
+            proc.monitors_in.get(&spawn_ref),
+            Some(&remote),
+            "[link, monitor] must record the remote watcher in monitors_in"
         );
     }
 
@@ -3742,7 +3925,16 @@ mod tests {
         // Fill the table.
         t.try_spawn(SpawnOpts::default()).expect("fill spawn ok");
 
-        let outcome = t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), true);
+        let outcome = t.apply_dist_spawn_request(
+            &remote,
+            &make_ref(1),
+            gl,
+            module,
+            function,
+            Vec::new(),
+            true,
+            false,
+        );
         assert!(
             matches!(outcome, DistSpawnOutcome::Failed),
             "spawn at the +P limit must report Failed, got {outcome:?}"
@@ -3774,8 +3966,18 @@ mod tests {
         let remote = remote_parent_pid();
         let gl = remote.clone();
 
-        let DistSpawnOutcome::Spawned { child, link_setup } =
-            t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), true)
+        let DistSpawnOutcome::Spawned {
+            child, link_setup, ..
+        } = t.apply_dist_spawn_request(
+            &remote,
+            &make_ref(1),
+            gl,
+            module,
+            function,
+            Vec::new(),
+            true,
+            false,
+        )
         else {
             panic!("spawn must succeed");
         };
