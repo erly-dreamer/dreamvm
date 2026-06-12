@@ -24,6 +24,12 @@
 //!    `notsup` (the `rsa` crate ties MGF1 to the signing digest); `{rsa_pss_saltlen, N}`
 //!    with `N < -2` raises `badarg` (OTP's range check).
 //!
+//! 4. **MAX-salt auto-detect (`{rsa_pss_saltlen, -2}` on verify).** OTP maps
+//!    `-2` on verify to OpenSSL `RSA_PSS_SALTLEN_AUTO`, which accepts any valid
+//!    salt length embedded in the signature (probe confirmed: OTP's `-2` verify
+//!    accepts salt=0, 32, 48, 64, 100, 200, 222). KAT vectors produced with OTP
+//!    29.0.1 against a fresh RSA-2048 key.
+//!
 //! OTP source: `lib/crypto/src/crypto.erl:sign/5`, `verify/6`;
 //!             `lib/crypto/c_src/pkey.c:get_pkey_sign_options`.
 
@@ -379,6 +385,158 @@ fn pss_saltlen_below_minus_two_is_badarg() {
     assert_eq!(
         reason, "badarg",
         "rsa_pss_saltlen < -2 must raise badarg (OTP range check)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MAX-salt / auto-detect (`{rsa_pss_saltlen, -2}` on VERIFY)
+//
+// OTP probe (OTP 29.0.1, RSA-2048, sha256):
+//   -2 on verify == RSA_PSS_SALTLEN_AUTO: accepts any valid salt length.
+//   Tested: salt 0, 1, 16, 32, 48, 64, 100, 200, 222 -- all true.
+//
+// KAT vectors generated with OTP 29.0.1 against a fresh RSA-2048 key:
+//   {PubKey,PrivKey} = crypto:generate_key(rsa, {2048, 65537}),
+//   [E2,N2] = PubKey, [E2,N2,D2|_] = PrivKey,
+//   Msg = <<"DREAM PSS saltlen-auto cross-verify">>,
+//   SigM2  = crypto:sign(rsa, sha256, Msg, [E2,N2,D2], [{rsa_padding, rsa_pkcs1_pss_padding},{rsa_pss_saltlen,-2}]),
+//   Sig222 = crypto:sign(rsa, sha256, Msg, [E2,N2,D2], [{rsa_padding, rsa_pkcs1_pss_padding},{rsa_pss_saltlen,222}]),
+//   %% Both must verify true under {rsa_pss_saltlen,-2}:
+//   crypto:verify(rsa, sha256, Msg, SigM2,  [E2,N2], [{rsa_padding,rsa_pkcs1_pss_padding},{rsa_pss_saltlen,-2}]). % true
+//   crypto:verify(rsa, sha256, Msg, Sig222, [E2,N2], [{rsa_padding,rsa_pkcs1_pss_padding},{rsa_pss_saltlen,-2}]). % true
+//   %% Strict 32 must reject the 222-byte-salt sig:
+//   crypto:verify(rsa, sha256, Msg, Sig222, [E2,N2], [{rsa_padding,rsa_pkcs1_pss_padding},{rsa_pss_saltlen,32}]). % false
+// ---------------------------------------------------------------------------
+
+const E2_HEX: &str = "010001";
+const N2_HEX: &str = "8FFFB6177B9A98735078A4F6B05E0DCB710D3324A341BBFB46F23C9209F3FFED\
+FC7A1B9EE47DFBF342474B84BEAE93E29819CF27F8F937FE6B9D798BCFF8F438E\
+54F2F8A73105491DB9BC2EDD17A1BA96EAF5EED8AB2B8EABF891ECF80FE3C0C4E\
+E29A23362FC099FAC7E6B70BB1258E9CC526E14401457C7A29D4D85154323B8F7B\
+DD5EEC06C842D934B9B5CDE112C6B4E4A6774E40AEAA06081C6E9182F8921F4E99\
+1BBBE8637108CC972086D8023B1F284F701854BB3649D38CECE197DF0D591568E2\
+08AF63EAF338C50D3AF90DF0953B6E975E9124ED891DA982DDF62FB9F32FC05104\
+E43F4093E6DA36719AAFE62F9EDFEC5DEC6737439E68533B96EE19";
+// SigM2: OTP-produced PSS signature over MSG_AUTO with saltlen=-2 (resolves to digest=32)
+const SIG_M2_HEX: &str = "6479E06387DB8251486E192B98A28083CACF8B1220B0F6864D20D7681ED4BFC6\
+65F2F591E72EE9633FAD203982E308A9D61D7D2D75BE17C52593880802C0F50E3\
+3265BAA257EDA0B1E8EFA473CAD67324EC0C5887CF0B4EFAB155B407490C7F1F4\
+8A2BB1F40ECF95364426CFD4A4276A01050F7F548062C3A7C8765AA147A7B2530\
+BE97659C939DFE2B378D7ED0B5CE47512D1D9FC13D9F94F6A14FE21950081AE79\
+4E5D76CA874D494131068E26B583D2EBAA690825AA5BCEC2218325F5EB2C8474B\
+C9AB539E74DE2D357A204F321A1B05AB83D4355FE646D811F71E856F4A739474C\
+B5B39648FA535F0EEF22FD2115BE3AC9A043288401AFB6CC15E688A8D1";
+// Sig222: OTP-produced PSS signature over MSG_AUTO with saltlen=222 (max for RSA-2048+sha256)
+const SIG_222_HEX: &str = "29C7DD29F141E726A651374110986045F475F61D131CB84080DB0847B4A66BB5\
+94F988EF003DE92AE7EE859105293010B90E7F0DD0AB5A3F3C089E5B8F7C53F84\
+12EC180448E9C69DB60A81BF1B6422CEBDCC870A0F3A8DCA97A3B07EEF2B0F75A\
+86F081D887516B42DB68971613537DD3AE60BCB080A3E7B683722179B04FE914D\
+CCEF11BABCA4141EF6D6CE5C57B21DAEB8BAEBB2FE2E06C4620487E8FC45EA6E8\
+0AEF11231DECD220927CAF26DAA6B84C6041A30C0AE9C9EAB28BF22EDD714FD3D\
+C2D5D0183440571289E1B44C7CBCB43EF09243A919F2328224FEF6163CB67C87F\
+57A28F4E9B05FE80757ACBD16BC899F4E3E2BE283CF74D04D4CC707B45";
+
+fn pub_key2() -> Term {
+    list(vec![bin_term(unhex(E2_HEX)), bin_term(unhex(N2_HEX))])
+}
+
+#[test]
+fn verify6_saltlen_minus2_accepts_digest_salt_sig() {
+    // {rsa_pss_saltlen, -2} on verify = RSA_PSS_SALTLEN_AUTO: must accept a
+    // signature produced with saltlen=-2 (which resolves to digest length = 32).
+    // OTP probe: saltlen=-2 sign + saltlen=-2 verify -> true.
+    let tbl = BifTable::new();
+    let verify = tbl
+        .lookup("crypto", "verify", 6)
+        .expect("verify/6 registered");
+    let msg = b"DREAM PSS saltlen-auto cross-verify".to_vec();
+    let opts = list(vec![
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
+        tuple2(atom_term("rsa_pss_saltlen"), int_term(-2)),
+    ]);
+    let res = tbl.dispatch(
+        verify,
+        &[
+            atom_term("rsa"),
+            atom_term("sha256"),
+            bin_term(msg),
+            bin_term(unhex(SIG_M2_HEX)),
+            pub_key2(),
+            opts,
+        ],
+    );
+    let out = unwrap_term(res, "verify/6 saltlen=-2 on digest-salt sig");
+    assert!(
+        is_true(&out),
+        "verify/6 with {{rsa_pss_saltlen, -2}} must accept a digest-salt (32-byte) PSS signature \
+         (OTP RSA_PSS_SALTLEN_AUTO)"
+    );
+}
+
+#[test]
+fn verify6_saltlen_minus2_accepts_max_salt_sig() {
+    // {rsa_pss_saltlen, -2} on verify = RSA_PSS_SALTLEN_AUTO: must accept a
+    // signature produced with saltlen=222 (max for RSA-2048 + sha256: 256-32-2=222).
+    // OTP probe: saltlen=222 sign + saltlen=-2 verify -> true.
+    // This is the KEY test that was FAILING before the fix: previously DREAM mapped
+    // -2 to digest length (32), so a max-salt (222-byte) signature would fail to verify.
+    let tbl = BifTable::new();
+    let verify = tbl
+        .lookup("crypto", "verify", 6)
+        .expect("verify/6 registered");
+    let msg = b"DREAM PSS saltlen-auto cross-verify".to_vec();
+    let opts = list(vec![
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
+        tuple2(atom_term("rsa_pss_saltlen"), int_term(-2)),
+    ]);
+    let res = tbl.dispatch(
+        verify,
+        &[
+            atom_term("rsa"),
+            atom_term("sha256"),
+            bin_term(msg),
+            bin_term(unhex(SIG_222_HEX)),
+            pub_key2(),
+            opts,
+        ],
+    );
+    let out = unwrap_term(res, "verify/6 saltlen=-2 on max-salt sig");
+    assert!(
+        is_true(&out),
+        "verify/6 with {{rsa_pss_saltlen, -2}} must accept a max-salt (222-byte) PSS signature; \
+         -2 on verify is RSA_PSS_SALTLEN_AUTO, not a fixed digest-length mapping"
+    );
+}
+
+#[test]
+fn verify6_strict_saltlen_rejects_max_salt_sig() {
+    // A strict salt length of 32 must REJECT the max-salt (222-byte) signature,
+    // confirming auto-detect is distinct from a fixed-salt verifier.
+    // OTP probe: saltlen=222 sign + saltlen=32 verify -> false.
+    let tbl = BifTable::new();
+    let verify = tbl
+        .lookup("crypto", "verify", 6)
+        .expect("verify/6 registered");
+    let msg = b"DREAM PSS saltlen-auto cross-verify".to_vec();
+    let opts = list(vec![
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
+        tuple2(atom_term("rsa_pss_saltlen"), int_term(32)),
+    ]);
+    let res = tbl.dispatch(
+        verify,
+        &[
+            atom_term("rsa"),
+            atom_term("sha256"),
+            bin_term(msg),
+            bin_term(unhex(SIG_222_HEX)),
+            pub_key2(),
+            opts,
+        ],
+    );
+    let out = unwrap_term(res, "verify/6 strict-32 on max-salt sig");
+    assert!(
+        !is_true(&out),
+        "verify/6 with explicit {{rsa_pss_saltlen, 32}} must REJECT a 222-byte-salt signature"
     );
 }
 

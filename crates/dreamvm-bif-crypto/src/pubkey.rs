@@ -552,10 +552,28 @@ enum RsaSigPadding {
     /// PSS with a resolved salt length in bytes. MGF1 uses the signing digest
     /// (OTP's default: `opt->rsa_mgf1_md = md` when none is given).
     Pss {
-        /// `None` = use the digest length (OTP default / `{rsa_pss_saltlen, -1}`);
-        /// `Some(n)` = an explicit non-negative salt length.
-        salt_len: Option<usize>,
+        /// Resolved PSS salt length semantics.
+        salt_len: PssSaltLen,
     },
+}
+
+/// PSS salt length semantics, mirroring OpenSSL's three constants.
+///
+/// - `Exact(n)` -- verify/sign with exactly `n` bytes of salt. Covers the OTP
+///   default (digest length), `{rsa_pss_saltlen, -1}` (RSA_PSS_SALTLEN_DIGEST),
+///   `{rsa_pss_saltlen, -2}` on SIGN (resolves to digest length in OTP-29), and
+///   any explicit non-negative salt length.
+/// - `Auto` -- `{rsa_pss_saltlen, -2}` on VERIFY only: OpenSSL
+///   `RSA_PSS_SALTLEN_AUTO`, which accepts any valid salt length embedded in the
+///   signature. Probe-confirmed (OTP 29.0.1): salt 0/1/16/32/48/64/100/200/222
+///   all verify true under saltlen=-2. Not applicable to signing.
+#[derive(Clone, Copy)]
+enum PssSaltLen {
+    /// Fixed salt length: used for both signing and for strict verification.
+    Exact(usize),
+    /// Auto-detect salt from the EMSA-PSS structure. Verify only; meaningless
+    /// for signing (OTP resolves -2 to digest-length on sign).
+    Auto,
 }
 
 /// Parse the `sign/5` / `verify/6` `Options` proplist for RSA.
@@ -566,20 +584,27 @@ enum RsaSigPadding {
 ///   salt length = digest length by default.
 /// - `{rsa_pss_saltlen, N}` with `N >= 0` -> explicit salt length.
 /// - `{rsa_pss_saltlen, -1}` -> digest length (OpenSSL `RSA_PSS_SALTLEN_DIGEST`).
-/// - `{rsa_pss_saltlen, -2}` -> mapped to digest length: in the pinned OTP-29
-///   OpenSSL build, signing with `-2` (MAX) resolves to the digest length
-///   (verified live: a `-2`-signed PSS signature strict-verifies only under
-///   salt length 32 for sha256, not under 222). The `rsa` crate has no MAX
-///   constant; this mapping is faithful to the pinned reference.
+/// - `{rsa_pss_saltlen, -2}` on SIGN -> digest length (OTP-29 probe: -2 signed
+///   PSS strict-verifies only under salt=32 for sha256, not under 222).
+/// - `{rsa_pss_saltlen, -2}` on VERIFY -> `PssSaltLen::Auto` (OpenSSL
+///   `RSA_PSS_SALTLEN_AUTO`): accepts any valid salt embedded in the signature.
+///   OTP probe: all salt lengths 0..=222 verify true under saltlen=-2.
 ///
 /// Not supported (documented divergence -- returns `notsup`):
 /// - `{rsa_mgf1_md, X}` where X differs from the signing digest: the `rsa`
-///   crate ties the MGF1 hash to the signing digest and cannot vary it.
+///   crate ties the MGF1 hash to the signing digest and cannot vary it. OTP
+///   probe confirmed OTP DOES support distinct MGF1 md; DREAM cannot with the
+///   current backend. See scope doc: "Bounded PSS residual".
 /// - `{rsa_pss_saltlen, N}` with `N < -2`: `badarg` (matches OTP's range check
 ///   in `lib/crypto/c_src/pkey.c:462`).
 ///
+/// `for_verify` distinguishes the `-2` handling between sign and verify.
 /// OTP source: `lib/crypto/c_src/pkey.c:402-468` (`get_pkey_sign_options`).
-fn parse_rsa_sig_options(options: &Term, digest_type: &str) -> Result<RsaSigPadding, Exception> {
+fn parse_rsa_sig_options(
+    options: &Term,
+    digest_type: &str,
+    for_verify: bool,
+) -> Result<RsaSigPadding, Exception> {
     let digest_bytes = digest_len(digest_type);
     let mut is_pss = false;
     let mut explicit_saltlen: Option<i64> = None;
@@ -624,6 +649,8 @@ fn parse_rsa_sig_options(options: &Term, digest_type: &str) -> Result<RsaSigPadd
                         // The `rsa` crate ties MGF1 to the signing digest; only a
                         // matching md is supported. A distinct md is a documented
                         // divergence (notsup), not a silent wrong answer.
+                        // Note: OTP 29.0.1 probe confirmed OTP DOES support distinct
+                        // MGF1 md. DREAM cannot with the current backend.
                         match &pair[1].0 {
                             Repr::Atom(v) if v.atom().as_str() == digest_type => {}
                             Repr::Atom(_) => {
@@ -653,10 +680,11 @@ fn parse_rsa_sig_options(options: &Term, digest_type: &str) -> Result<RsaSigPadd
         Exception::error(Term::atom(atom_notsup().clone()))
     })?;
     let salt_len = match explicit_saltlen {
-        None => Some(digest_bytes),     // OTP default for PSS: digest length.
-        Some(-1) => Some(digest_bytes), // RSA_PSS_SALTLEN_DIGEST.
-        Some(-2) => Some(digest_bytes), // MAX -> digest length in pinned OTP-29 build.
-        Some(n) => Some(n as usize),    // n >= 0: explicit.
+        None => PssSaltLen::Exact(digest_bytes), // OTP default for PSS: digest length.
+        Some(-1) => PssSaltLen::Exact(digest_bytes), // RSA_PSS_SALTLEN_DIGEST.
+        Some(-2) if for_verify => PssSaltLen::Auto, // RSA_PSS_SALTLEN_AUTO on verify.
+        Some(-2) => PssSaltLen::Exact(digest_bytes), // MAX on SIGN -> digest length (OTP probe).
+        Some(n) => PssSaltLen::Exact(n as usize), // n >= 0: explicit.
     };
     Ok(RsaSigPadding::Pss { salt_len })
 }
@@ -831,6 +859,155 @@ fn rsa_pss_verify(
     Ok(ok)
 }
 
+/// PSS verify with auto-salt-length detection. Implements OTP's
+/// `{rsa_pss_saltlen, -2}` on VERIFY = OpenSSL `RSA_PSS_SALTLEN_AUTO`.
+///
+/// OTP probe (OTP 29.0.1, RSA-2048, sha256): saltlen=-2 on verify accepts
+/// any salt length that is structurally valid (0..=222 all verified true).
+///
+/// Implementation: we reconstruct the EMSA-PSS encoded message (EM) by doing
+/// the RSA public-key modular exponentiation directly (m = sig^e mod n), then
+/// unmask the DB using MGF1 to locate the 0x01 separator byte, thereby
+/// determining the actual salt length embedded in the signature. We then call
+/// `rsa_pss_verify` with the detected length.
+///
+/// This does not require the `rsa::hazmat` feature; the RSA primitive is
+/// just `BigUint::modpow(e, n)`, the same operation used in `mod_pow/3`.
+///
+/// RFC 8017 sec 9.1.2 EMSA-PSS-VERIFY defines the structure:
+///   EM = maskedDB || H || 0xBC
+///   DB (after MGF1 unmask) = 0x00...0x00 || 0x01 || salt
+/// The salt length is `em_len - h_len - 1 - (len of leading zeros)`.
+fn rsa_pss_verify_auto_salt(
+    digest_type: &str,
+    input: &SignInput,
+    sig_bytes: &[u8],
+    pub_key: rsa::RsaPublicKey,
+) -> Result<bool, Exception> {
+    use rsa::traits::PublicKeyParts;
+
+    let key_len = pub_key.size(); // bytes = ceil(modulus_bits / 8)
+    if sig_bytes.len() != key_len {
+        return Ok(false);
+    }
+
+    let h_len = match digest_len(digest_type) {
+        Some(n) => n,
+        None => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+
+    // em_bits = modulus_bits - 1 (RFC 8017 sec 8.1.2 step 2).
+    let em_bits = pub_key.n().bits() - 1;
+    let em_len = em_bits.div_ceil(8);
+
+    // RSA public-key operation: m = sig^e mod n.
+    let sig_int = rsa::BigUint::from_bytes_be(sig_bytes);
+    if &sig_int >= pub_key.n() {
+        return Ok(false);
+    }
+    let m_int = sig_int.modpow(pub_key.e(), pub_key.n());
+
+    // Pad m to key_len bytes (big-endian, left-padded with zeros).
+    let m_bytes = m_int.to_bytes_be();
+    if m_bytes.len() > key_len {
+        return Ok(false);
+    }
+    let mut em_full = vec![0u8; key_len];
+    em_full[key_len - m_bytes.len()..].copy_from_slice(&m_bytes);
+    // The em we work with is the rightmost em_len bytes of em_full.
+    let em = &mut em_full[key_len - em_len..];
+
+    // Check 0xBC trailer (RFC 8017 sec 9.1.2 step 4).
+    if em[em_len - 1] != 0xBC {
+        return Ok(false);
+    }
+
+    // Structural check: leftmost 8*em_len - em_bits bits of em[0] must be 0.
+    let top_bits = 8 * em_len - em_bits;
+    if top_bits > 0 && (em[0] & (0xFF_u8.checked_shl(8 - top_bits as u32).unwrap_or(0))) != 0 {
+        return Ok(false);
+    }
+
+    if em_len < h_len + 2 {
+        return Ok(false);
+    }
+
+    // Split: maskedDB = em[0..em_len-h_len-1], H = em[em_len-h_len-1..em_len-1].
+    let (masked_db, rest) = em.split_at_mut(em_len - h_len - 1);
+    let h = &rest[..h_len];
+
+    // Compute DB = maskedDB XOR MGF1(H, em_len-h_len-1) using the signing digest.
+    // We use the DynDigest path via a macro to dispatch on the digest type.
+    macro_rules! unmask_db {
+        ($D:ty) => {{
+            use digest::Digest;
+            // MGF1 XOR (inline, matching the `rsa` crate's mgf.rs).
+            let mut counter = [0u8; 4];
+            let mut i = 0usize;
+            // h_seed owned copy: borrow-checker split -- split_at_mut gave us
+            // &mut masked_db and &rest; h borrows from rest, but holding &mut
+            // masked_db while reading h in the loop is rejected by the borrow
+            // checker even though they're non-overlapping. Clone once upfront.
+            let h_seed = h.to_vec();
+            while i < masked_db.len() {
+                let mut buf = h_seed.clone();
+                buf.extend_from_slice(&counter);
+                let digest_out = <$D>::digest(&buf);
+                for &b in digest_out.iter() {
+                    if i >= masked_db.len() {
+                        break;
+                    }
+                    masked_db[i] ^= b;
+                    i += 1;
+                }
+                // Increment big-endian 4-byte counter.
+                let mut carry = true;
+                for b in counter.iter_mut().rev() {
+                    if carry {
+                        let (v, c) = b.overflowing_add(1);
+                        *b = v;
+                        carry = c;
+                    }
+                }
+            }
+        }};
+    }
+
+    match digest_type {
+        "sha" | "sha1" => unmask_db!(sha1::Sha1),
+        "sha256" => unmask_db!(sha2::Sha256),
+        "sha384" => unmask_db!(sha2::Sha384),
+        "sha512" => unmask_db!(sha2::Sha512),
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+    let db = masked_db; // now unmasked
+
+    // Clear top bits (RFC 8017 sec 9.1.2 step 9).
+    if top_bits > 0 {
+        db[0] &= 0xFF_u8.checked_shr(top_bits as u32).unwrap_or(0);
+    }
+
+    // Find the 0x01 separator: DB = [0...0] || 0x01 || salt.
+    // Scan from the left to find the first non-zero byte; it must be 0x01.
+    let sep_pos = match db.iter().position(|&b| b != 0x00) {
+        Some(p) => p,
+        None => return Ok(false), // no 0x01 found
+    };
+    if db[sep_pos] != 0x01 {
+        return Ok(false);
+    }
+
+    // Salt length is the number of bytes after the 0x01 separator.
+    let s_len = db.len() - sep_pos - 1;
+
+    // Delegate to the exact-length verifier with the detected salt length.
+    // This re-applies the RSA public-key operation internally (double modpow):
+    // the rsa crate's VerifyingKey does not expose an EM-injection API, so we
+    // cannot reuse the `m_int` computed above. For auto-salt verify, 2x modpow
+    // is the unavoidable cost.
+    rsa_pss_verify(digest_type, s_len, input, sig_bytes, pub_key)
+}
+
 /// `crypto:sign(Algorithm, DigestType, Data, Key, Options)` -- RSA with an
 /// explicit padding option (PKCS#1 v1.5 or PSS). ECDSA/EdDSA accept no options
 /// (OTP: `get_pkey_sign_options` rejects a non-empty list for non-RSA).
@@ -844,12 +1021,16 @@ fn rsa_sign_with_options(
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    match parse_rsa_sig_options(options, &dt)? {
+    match parse_rsa_sig_options(options, &dt, false)? {
         RsaSigPadding::Pkcs1 => rsa_sign(digest_type, data, key),
         RsaSigPadding::Pss { salt_len } => {
             let input = get_sign_input(data)?;
             let priv_key = parse_rsa_private_key(key)?;
-            let salt = salt_len.expect("PSS salt length resolved in parse");
+            // `PssSaltLen::Auto` cannot occur for sign (for_verify=false).
+            let salt = match salt_len {
+                PssSaltLen::Exact(n) => n,
+                PssSaltLen::Auto => unreachable!("Auto salt only valid for verify"),
+            };
             let sig = rsa_pss_sign(&dt, salt, &input, priv_key)?;
             Ok(Term(Repr::Binary(sig)))
         }
@@ -867,14 +1048,16 @@ fn rsa_verify_with_options(
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    match parse_rsa_sig_options(options, &dt)? {
+    match parse_rsa_sig_options(options, &dt, true)? {
         RsaSigPadding::Pkcs1 => rsa_verify(digest_type, data, signature, key),
         RsaSigPadding::Pss { salt_len } => {
             let input = get_sign_input(data)?;
             let sig_bytes = flatten_iodata(signature)?;
             let pub_key = parse_rsa_public_key(key)?;
-            let salt = salt_len.expect("PSS salt length resolved in parse");
-            rsa_pss_verify(&dt, salt, &input, &sig_bytes, pub_key)
+            match salt_len {
+                PssSaltLen::Exact(salt) => rsa_pss_verify(&dt, salt, &input, &sig_bytes, pub_key),
+                PssSaltLen::Auto => rsa_pss_verify_auto_salt(&dt, &input, &sig_bytes, pub_key),
+            }
         }
     }
 }

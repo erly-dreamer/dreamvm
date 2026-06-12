@@ -205,17 +205,27 @@ A BEAM caller that uses `supports/1` as a capability gate and then calls
 (`tls_record:sufficient_crypto_support('tlsv1.3')`) used by `ssl:versions/0`.
 
 **Bounded PSS residual (documented divergence, not a silent wrong answer).**
-The PSS subset is the common, deterministic case: MGF1 = signing digest, salt
-length = digest length by default (overridable to any explicit `N >= 0`). Two
-OTP option surfaces are NOT wired and fail loud rather than diverging silently:
-a distinct `{rsa_mgf1_md, X}` (where X != signing digest) raises `notsup`
-because the `rsa` crate ties MGF1 to the signing digest; and `{rsa_pss_saltlen,
--2}` (OpenSSL `RSA_PSS_SALTLEN_MAX`) is mapped to the digest length, which is
-what the pinned OTP-29 OpenSSL build resolves `-2` to for signing (verified
-live: a `-2`-signed sha256 PSS signature strict-verifies only under salt length
-32, not 222). A genuinely MAX-salt verifier and a varying-MGF1 surface are the
-remaining gap; promote them if a consumer (e.g. a strict RFC 8017 MAX-salt
-verifier) appears.
+The PSS subset covers: MGF1 = signing digest, salt length = digest length by
+default (overridable to any explicit `N >= 0`), `{rsa_pss_saltlen, -1}`
+(RSA_PSS_SALTLEN_DIGEST), and `{rsa_pss_saltlen, -2}` (OpenSSL semantics):
+
+- `-2` on SIGN resolves to digest length. OTP-29 probe confirmed: a `-2`-signed
+  sha256 PSS signature strict-verifies only under salt length 32, not 222. DREAM
+  matches.
+- `-2` on VERIFY is implemented as `RSA_PSS_SALTLEN_AUTO` (auto-detect any valid
+  salt from the EMSA-PSS structure). OTP probe: all salt lengths 0..=222 verify
+  true under saltlen=-2. DREAM now matches via `rsa_pss_verify_auto_salt` (inline
+  EMSA-PSS EM decode + MGF1 unmask + 0x01 separator scan). KAT vectors for both
+  digest-salt and max-salt signatures verified against OTP 29.0.1.
+
+One option surface remains NOT wired and fails loud: `{rsa_mgf1_md, X}` where
+X != the signing digest raises `notsup`. The `rsa` crate ties MGF1 to the signing
+digest and cannot vary it independently. OTP 29.0.1 probe confirmed OTP DOES
+support distinct MGF1 md (`sign` with sha256 digest + sha512 MGF1 produces a
+valid 256-byte signature); DREAM cannot match this with the current backend. This
+is the remaining divergence -- documented here, not silent. Promote if a consumer
+requires distinct MGF1 md (the forcing function is adding a PSS backend that
+accepts two independent digests).
 
 ## Out of scope
 
@@ -282,13 +292,21 @@ verifier) appears.
 - [x] `crypto:public_encrypt/4`, `crypto:private_decrypt/4` (RSA PKCS1v1.5 + OAEP).
 - [x] `crypto:sign/4` (RSA + ECDSA secp256r1/secp384r1).
 - [x] `crypto:verify/5` (RSA + ECDSA).
-- [x] `crypto:sign/5` + `crypto:verify/6` (RSA PKCS#1 v1.5 + bounded PSS subset).
+- [x] `crypto:sign/5` + `crypto:verify/6` (RSA PKCS#1 v1.5 + PSS subset).
+      PSS covers: matching MGF1, saltlen default/explicit/`-1`/`-2` on sign
+      (digest length) and saltlen `-2` on verify (RSA_PSS_SALTLEN_AUTO:
+      auto-detects any valid salt from EMSA-PSS structure). KAT vectors
+      cross-verified against OTP 29.0.1 for digest-salt and max-salt (222-byte)
+      signatures.
 - [x] `crypto:generate_key(ecdh, x25519)` + `crypto:compute_key(ecdh, ...)`
       (x25519 via `x25519-dalek`, secp256r1/secp384r1 ECDH; RFC 7748 KAT).
 - [x] `supports/*` audited; advertises only wired algorithms.
 - [x] Oracle entries for blake2b/blake2s added; old "deferred-notsup" entries replaced.
-- [x] All tests green (39 oracle test entries + constructed-input tests).
+- [x] All tests green (39 oracle test entries + constructed-input tests + 3 new PSS saltlen-auto KAT tests).
 - [x] Scope doc updated; deferred items documented with engineering reasons.
+      Remaining PSS divergence: distinct `{rsa_mgf1_md, X}` raises `notsup`
+      (rsa crate cannot vary MGF1 independently; OTP probe confirmed OTP supports
+      it -- see "Bounded PSS residual" section above).
 
 ## v0.6 `:public_key` essential surface (#pk-1 / #pk-2 / #pk-3)
 
