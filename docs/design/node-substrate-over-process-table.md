@@ -1,0 +1,463 @@
+# NodeSubstrate over ProcessTable -- the Chain-A keystone seam
+
+Status: Design accepted (ADR 0015). Implementation pending.
+Date: 2026-06-12
+
+## What this is
+
+The concrete design for DREAM's implementation of erly's
+`erly_node_substrate::NodeSubstrate` trait over DREAM's own
+`ProcessTable`. It is the seam that lets an erly OTP-service host
+(starting with `erly-file-host`'s `file_server_2`) register as a named
+DREAM process and **synchronously reply** to a DREAM BEAM caller's
+`gen_server:call` -- the exact gap the build investigation
+(`docs/process/file-server-2-host-investigation.md`) isolated.
+
+It is also DREAM's north-star convergence seam (ADR 0011 /
+`docs/stewardship/erly-boundary.md`): the same impl that serves
+`file_server_2` serves every in-process erly host (code / global / io /
+supervisor / erpc) and is the substrate on which the Rust-native OTP
+services eventually run. The crate scope doc
+(`docs/crates/dreamvm-node-substrate.md`) pre-decided the *what/why* per
+ADR 0005; this doc decides the *how*, against the real source, so it can
+be implemented as a bounded chunk sequence.
+
+The core decision (the crate, the layer, the reply mechanism, the drive
+model, the ADR-0014 reconciliation) is captured in
+`docs/decisions/0015-node-substrate-over-process-table.md`. This doc is
+the engineering detail behind that ADR.
+
+## Gap analysis (from the investigation)
+
+The investigation verified the erly side is consumable as-is
+(`erly-file-host-tokio::FileHost::with_substrate` + `handle_mailbox_event`
+decode the full `file_server_2` request set and reply via
+`NodeSubstrate::reply_gen_call`; no erly gap). Every blocker is
+DREAM-side. The five facts:
+
+1. **No DREAM `NodeSubstrate` impl exists.** `rg 'impl.*NodeSubstrate'
+   crates/` returns nothing. `erly-node-substrate` is only a transitive
+   dep via `erly-pg-host-tokio`; no DREAM crate names it directly. pg
+   runs on `erly-node-tokio`'s *own* substrate (a Mode-A `NodeCore`), not
+   on `ProcessTable`.
+
+2. **pg never crosses the synchronous-reply boundary.** `dreamvm-bif-pg`
+   intercepts `pg:*` at the **BIF layer** and calls `PgHostHandle`
+   directly over a `tokio::mpsc` command channel + per-call `oneshot`
+   reply (`crates/dreamvm-host-runtime/src/{handle,task}.rs`). The reply
+   goes back to the *BIF body*, which returns it to the caller as the BIF
+   result -- it is never a `{Tag, Reply}` message that has to land in a
+   DREAM process mailbox. `file_server_2` is the opposite: `file.erl`
+   does `gen_server:call(file_server_2, Req)`, which sends
+   `{'$gen_call', {From, Tag}, Req}` to the *registered name* and blocks
+   on `receive {Tag, Reply}`.
+
+3. **erly's `reply_gen_call` routes over a dist-peer transport.**
+   `erly-node-tokio`'s `NodeCore::reply_gen_call` builds `{Mref, Reply}`
+   (or the alias form) and dispatches via `send_to_peer_tx(from_node,
+   DistMessage::Send{...})`, resolving `from_node` from the caller pid's
+   node. A DREAM-local caller's node *is* the DREAM node; the host's
+   Mode-A erly node has no peer transport to it, so the reply is dropped
+   and the `gen_server:call` hangs.
+
+4. **`RustProcess::handle_message` has no reply target.**
+   `fn handle_message(&mut self, msg: Term) -> Vec<Term>`
+   (`crates/dreamvm-rust-process/src/trait_def.rs:52`) returns reply
+   terms with no destination and no `&mut ProcessTable`. A `'$gen_call'`
+   reply must be `{Tag, Reply}` enqueued into the *caller's* mailbox,
+   and `Tag`/`From` live inside the inbound envelope. `Vec<Term>` cannot
+   express that.
+
+5. **The scheduler does not drive `RustProcessHost`.** `rg
+   'RustProcessHost|rust_process' crates/dreamvm-sched/src/` is empty.
+   `spawn_rust_process` returns the host to the caller and documents
+   "the full Scheduler loop does not yet know how to drive a
+   `RustProcessHost`" (`crates/dreamvm-rust-process/src/spawn.rs:20-28`).
+   An inbound `'$gen_call'` sitting in the host's mailbox is never served.
+
+The corrected conclusion: a `SupervisedFileHost` clone of
+`SupervisedPgHost` cannot work, because pg's whole architecture sidesteps
+the three things `file_server_2` needs (a name in DREAM's own table, a
+reply delivered into a DREAM mailbox, a driven host loop). The seam is a
+real design chunk, not a port.
+
+## The interface DREAM must implement
+
+`erly_node_substrate::NodeSubstrate` (read at
+`~/projects/erly/crates/erly-node-substrate/src/substrate.rs`). It is
+**sans-io**: every op is a non-blocking state mutation; *all waiting is
+driver-supplied*. One synchronous trait serves the blocking, tokio, and
+cooperative-scheduler drivers alike -- the crate's own module doc names
+"a bring-your-own cooperative scheduler (DREAM)" as a target implementor
+(`erly-node-substrate/src/lib.rs:20-23`). The two associated types:
+
+- `type Mailbox` -- the inbound-event handle a spawned local pid owns;
+  the host treats it opaquely, the driver reads it to produce
+  `SubstrateEvent`s.
+- `type Error: std::error::Error + Send + Sync + 'static`.
+
+### Method-by-method mapping over `ProcessTable`
+
+The mapping below is the heart of the design. `DreamSubstrate` holds the
+state the op needs (detailed in "The two-half split" -- some ops touch
+`ProcessTable` directly, some defer across a channel). Citations are to
+`crates/dreamvm-process/src/table.rs` unless noted.
+
+| `NodeSubstrate` method | DREAM mapping |
+| --- | --- |
+| `local_pid()` | `pid_gen.next()` -- a fresh `ErlPid` from the table's `PidGenerator`. |
+| `local_ref()` | The table's ref generator (the same mint `erlang:make_ref/0` / timer refs use, carrying the live node name). |
+| `spawn_local(opts)` | `ProcessTable::spawn(SpawnOpts)` -> `ErlPid`; the `Mailbox` is a handle that reads that pid's `Process::mailbox`. `opts.trap_exit` maps onto `SpawnOpts` trap-exit. |
+| `spawn_local_named(name, opts)` | `spawn` then `register_name(name_idx, pid)` (`table.rs:2020`), atomically before the pid is observable -- so DREAM's `whereis` resolves `file_server_2`. `name_idx` is the `AtomIndex` for the erly `Atom` interned in the shared `AtomTable`. |
+| `terminate_local(pid)` | `ProcessTable::exit_process(pid, Normal)` -- unregisters the name, fires EXIT to links + DOWN to monitors, removes the slot (the table's exit sequence, `table.rs:18-28`). Idempotent on an unknown pid. |
+| `send(target, msg)` | `LocalPid`/`LocalName` -> `deliver_send` / `send` after `etf_to_dream`; `RemotePid`/`RemoteName`/`AliasRef` -> the existing `pending_dist_sends` queue (`DistSendTarget`). The dist path already exists; the substrate just routes into it. |
+| `monitor(from, target)` | The table's monitor primitive: insert into `monitors_in` keyed on a fresh ref; remote-pid target uses `pending_dist_monitors`. |
+| `demonitor(from, ref_)` | Remove the monitor; remote uses `pending_dist_demonitors`. |
+| `link(from, to)` / `unlink` | The table's link primitives (`Process::links`); remote uses the dist link path. |
+| `exit(to, reason)` | Deliver an exit signal (the `Signal::Exit` path), distinct from `terminate_local` (which reclaims the slot). |
+| `register(name, pid)` / `unregister(name)` | `register_name` (`table.rs:2020`) / `unregister_name` (`table.rs:2069`). |
+| `whereis(name)` | `whereis_name(name_idx)` -> `Some(pid)` for `RegName::Pid` (`table.rs:2086`). |
+| `is_process_alive(pid)` | `ProcessTable::is_alive(pid)` for a local pid (`table.rs:1359`); `true` for a non-local pid (the owning node is authoritative, matching the trait contract + `global:where/1`). |
+| `is_local_pid(pid)` | `pid.node() == table.local_node()` (`table.rs:1037`), with the creation-counter check the trait permits. |
+| **`reply_gen_call(envelope, reply)`** | **The crux -- see below.** Enqueue `{Tag, Reply}` (or `[alias|Mref]`-tagged) into `envelope.from_pid`'s mailbox via `ProcessTable::send`. |
+| `reply_spawn_request(ref, response)` | Maps onto the existing `pending_dist_spawn_req_replies` queue (`table.rs:483`) -- the SPAWN_REPLY dispatch DREAM already does for `erpc`. Inert for `file_server_2`; load-bearing for the erpc host. |
+
+Term-type bridge: the trait speaks `erly_etf::Term`; `ProcessTable`
+speaks `dreamvm_term::Term`. The conversion already exists --
+`dreamvm_etf::conv::{etf_to_dream, dream_to_etf}`
+(`crates/dreamvm-etf/src/conv.rs:85,272`), which `dreamvm-bif-pg` and
+`dreamvm-distribution::term_conv` already use across this exact boundary.
+The substrate interns/uninterns atoms against the same shared
+`Arc<AtomTable>` the table holds (`table.rs:868`).
+
+## `reply_gen_call` -> mailbox (the crux)
+
+OTP's `gen_server:call(Name, Req)` (`lib/stdlib/src/gen.erl:240-282`)
+sends `{'$gen_call', {From, Tag}, Req}` to the registered process and
+blocks in `receive {Tag, Reply} -> Reply`. `Tag` is a bare monitor
+`Reference` (local path) or the improper list `[alias | Mref]` (remote,
+OTP 24+). erly already decodes both into `GenCallEnvelope { from_pid,
+tag, request }` (`erly-node-substrate/src/value_types.rs:53-112`).
+
+`DreamSubstrate::reply_gen_call(envelope, reply)` does, in order:
+
+1. Convert `reply` (`erly_etf::Term`) to a `dreamvm_term::Term` via
+   `dream-side etf_to_dream` against the shared `AtomTable`.
+2. Build the wire reply term:
+   - `GenCallTag::Mref(r)` -> `{r, Reply}` (the 2-tuple OTP's
+     `gen.erl` reply path builds).
+   - `GenCallTag::Alias(r)` -> deliver to the alias: route the
+     `{r, Reply}` through the alias-ref send path so it reaches the
+     caller even if the monitor timed out (the OTP 24+ alias contract;
+     DREAM's `deliver_send` already handles `Repr::Ref` alias targets,
+     `table.rs:991`).
+3. Enqueue it into `envelope.from_pid`'s mailbox via
+   `ProcessTable::send(&from_pid, reply_term)` (`table.rs:1414`) -- the
+   local-delivery analogue of erly's peer-transport dispatch. `send`
+   pushes into the target `Process::mailbox` and returns `false` (a
+   benign no-op) if the caller already exited, matching BEAM's
+   "`gen_server:call` reply to a dead caller is dropped."
+4. Record the target pid for wakeup so the parked caller's `receive`
+   re-runs (`pending_wakeups`, the same mechanism `deliver_send` uses).
+
+That is the entire reply path: no dist transport, no peer node, no
+`Trap`. The reply is an ordinary local message into an ordinary local
+mailbox, which is exactly what the parked BEAM caller is waiting on.
+
+## The two-half split (the drive model + ADR-0014 reconciliation)
+
+The decisive constraint comes from ADR 0014: **`ProcessTable` is owned by
+the `Scheduler` by value (`crates/dreamvm-sched/src/lib.rs:338`), one per
+scheduler thread, lock-free, never shared** (mirroring OTP's
+`ErtsSchedulerData`). The erly host loop, by the proven topology, runs as
+a **tokio task** (the pg host does exactly this -- ADR 0014 keeps tokio as
+a separate async runtime for trap futures + host tasks, with scheduler
+threads `Handle::enter`'d but never running a scheduler loop on tokio).
+
+Therefore a tokio host task **cannot hold `&mut ProcessTable`**. The
+substrate splits into two halves that meet at a channel -- the same
+async-task-feeds-a-`std::mpsc` bridge A7's socket delivery and the pg
+host's `PgHostEvents` already use:
+
+```text
+  TOKIO HOST TASK (erly FileHost, !owns ProcessTable)
+    drive loop:  host.mailbox().recv().await   (driver-supplied wait)
+                   -> SubstrateEvent::GenCall { envelope }
+                   -> FileHost::handle_event(&mut tx_substrate, ev)
+                        serves the fs op, then calls:
+                        tx_substrate.reply_gen_call(envelope, reply)
+                          -> push HostReply { to: from_pid, term, tag }
+                             onto a std::sync::mpsc Sender   (no &mut table)
+       |
+       |  std::mpsc (HostReply / outbound send / register / monitor...)
+       v
+  SCHEDULER THREAD (owns ProcessTable)
+    run_one() slot boundary, new drain step:
+       for reply in host_reply_rx.drain():
+          table.send(&reply.to, reply.term)   // the actual mailbox enqueue
+          table.pending_wakeups.push(reply.to)
+```
+
+So `DreamSubstrate` is **two cooperating types**:
+
+- **`DreamSubstrateTx`** (lives in the tokio host task): implements
+  `NodeSubstrate`. Its ops that *mutate node state* (`reply_gen_call`,
+  `send`, `register`, `monitor`, `terminate_local`, ...) push a typed
+  `HostOp` onto a `std::sync::mpsc::Sender<HostOp>`. Its *pure-alloc /
+  read* ops (`local_pid`, `local_ref`, `is_local_pid`, `whereis`) are
+  served from `Send + Sync` snapshots the task owns: pid/ref generators
+  are cloneable and node-scoped; `whereis`/`is_process_alive` for the
+  host's own registered names are answerable from a small task-local map
+  the scheduler keeps in sync (the host registers exactly one name and
+  monitors a bounded set, so the snapshot is tiny). Where an op genuinely
+  needs an authoritative table read mid-turn, it is expressed as a
+  request/`oneshot` pair (the pg `PgHostHandle` shape) -- but
+  `file_server_2`'s request set needs none of these mid-turn, so the v1
+  impl is push-only and adds the request/reply channel only if a later
+  host (global / supervisor) requires it.
+
+- **`HostOp` drain** (lives in the scheduler): a new per-slot drain step
+  in `run_one` (alongside `deliver_async_io_messages` /
+  `drain_dist_inbox`, `crates/dreamvm-sched/src/run_loop/mod.rs:191-207`)
+  that applies each `HostOp` against the `&mut ProcessTable` it owns:
+  `HostOp::Reply{to, term}` -> `table.send` + wakeup; `HostOp::Send` ->
+  `deliver_send`; `HostOp::Register` -> `register_name`; etc.
+
+This is the **only** ADR-0014-safe shape: the reply crosses from the
+tokio host task to the owning scheduler's `ProcessTable` as a queued
+effect applied under that scheduler's `&mut`, exactly as ADR 0014
+specifies cross-runtime effects are applied ("an enqueue onto the
+destination scheduler's inbox, applied under that scheduler's `&mut`",
+ADR 0014 §4). It also means the multi-scheduler future needs no rework:
+if the caller lives on scheduler B and the host's drain runs on scheduler
+A, `HostOp::Reply` routes onto B's cross-scheduler inbox (ADR 0014 §3) by
+the caller pid's home id -- the same `pending_dist_sends`-style routing,
+generalised. For the v0.6 N=1 runtime the drain and the table are on the
+same thread, so it is a direct `table.send`.
+
+### Why the host task model and not "host as a schedulable BEAM entity"
+
+A `RustProcessHost` *could* be made a first-class run-queue entity driven
+inline on the scheduler thread (the `rust-first-class` vision in the
+scope doc). That is strictly more invasive: it requires the host loop to
+be re-entrant at reduction boundaries and to yield, and it forces the
+erly host (written `async`, awaiting its mailbox) to be restructured. The
+tokio-task model reuses the *proven* `SupervisedPgHost` supervision shape
+(tokio task whose lifecycle is owned by a `RustProcess`) and the *proven*
+slot-boundary drain. We take the host-task model for v0.6 and leave the
+schedulable-entity model to the `rust-first-class` axis, which is
+sequenced-later in the scope doc and needs its own trigger.
+
+### `RustProcess` / `RustProcessHost` plumbing
+
+The host-task model means the erly `FileHost` is *not* itself a
+`RustProcess`; the `RustProcess` is the **supervisor** of the host task
+(exactly `SupervisedPgHost`'s role -- it owns the tokio `JoinHandle` and
+tears it down on exit). So the investigation's "secondary gap"
+(`RustProcess::handle_message` has no reply target) is resolved not by
+widening `handle_message` but by *bypassing* it: the reply path is the
+`HostOp` channel, not a `handle_message` return value. `RustProcess`
+keeps its minimal v0.4 surface; the supervising process uses it only for
+lifecycle (start / link / monitor / shutdown).
+
+`spawn_rust_process` (`crates/dreamvm-rust-process/src/spawn.rs:66`)
+already registers a real `ErlPid` in the table; the supervised
+file-host process is spawned the same way the pg host is. The *named*
+registration of `file_server_2` is done by the host task through the
+substrate's `spawn_local_named` -> `HostOp::Register` -> the scheduler's
+`register_name`, so the name lands in the **scheduler's** `ProcessTable`
+(the disjoint-name-table bug #2 is closed by construction).
+
+## End-to-end caller park/resume trace
+
+The K1 caller-side decision (settled in the host-runtime scope doc: the
+caller parks on `receive`, no `BifReturn::Trap`) holds. The full trace
+for `file:read_file("/x")` from a BEAM process P:
+
+1. P runs `file.erl`, which calls `gen_server:call(file_server_2, {read_file, "/x"})`.
+2. `gen.erl` mints `Mref = monitor(process, file_server_2)`, sends
+   `{'$gen_call', {P, Mref}, {read_file, "/x"}}` to the registered name,
+   and executes `receive {Mref, Reply} -> ... end`. P has no matching
+   message, so it **parks** (status `Waiting`) -- ordinary `receive`
+   scheduling, no trap.
+3. The send resolves `file_server_2` via `ProcessTable::whereis_name` to
+   the host-supervisor pid and enqueues the envelope into its mailbox;
+   the host-supervisor's tokio task is reading that mailbox.
+4. The tokio host task's `recv().await` returns the envelope;
+   `handle_mailbox_event` lifts it to `SubstrateEvent::GenCall` and calls
+   `FileHost::handle_event(&mut tx_substrate, ev)`, which decodes
+   `{read_file, "/x"}`, runs `std::fs::read` against the sandbox
+   `FileRoot`, encodes the OTP wire reply `{ok, <<bytes>>}`, and calls
+   `tx_substrate.reply_gen_call(envelope, {ok, Bin})`.
+5. `reply_gen_call` pushes `HostOp::Reply { to: P, term: {Mref, {ok, Bin}} }`
+   onto the `std::mpsc` channel (no `&mut table` on the tokio side).
+6. Next scheduler slot, `run_one`'s new drain step pops the `HostOp`,
+   calls `table.send(&P, {Mref, {ok, Bin}})` (`table.rs:1414`), and
+   pushes P onto `pending_wakeups`.
+7. `drain_table_signal_wakeups` (`run_loop/mod.rs:185`) flips P
+   `Waiting -> Runnable` and enqueues it. P's `receive {Mref, Reply}`
+   now matches; `gen.erl` demonitors and returns `{ok, Bin}` up through
+   `file.erl`. P resumes normally.
+
+No step blocks the scheduler thread; the `std::fs` read happens on the
+tokio task (off the scheduler), honouring the
+`Handle::block_on`-in-a-BIF ban (`docs/stewardship/resilience.md`).
+Small boot-path reads may run inline on the tokio task; large
+positioned/streaming reads offload to the tokio blocking pool -- the same
+trade `dreamvm-bif-file` already documents.
+
+## Generality: the same seam serves every in-process host
+
+The seam is **not** file-specific. `erly-node-substrate`'s module doc
+lists the host crates it serves: "supervisor, gen_server, pg, global,
+code, io, net_kernel, erpc" (`erly-node-substrate/src/lib.rs:5-6`). Each
+is, like `file_server_2`, a named `gen_server` that receives
+`'$gen_call'` (and `'$gen_cast'`, `sys`, monitor-down) events and replies
+via `reply_gen_call`. The `SubstrateEvent` enum already covers the full
+inbound surface -- `GenCall`, `Cast`, `SysCall`, `MonitorDown`, `Exit`,
+`SpawnRequest`, `NodeUp`/`NodeDown`
+(`erly-node-substrate/src/event.rs:104-184`) -- and `DreamSubstrate`
+implements every `NodeSubstrate` op, not just `reply_gen_call`. So:
+
+- **code server** (`code_server` / `erl_prim_loader`): same `'$gen_call'`
+  reply path; unblocks dynamic code loading via the OTP path.
+- **global**: `is_process_alive` + `monitor` + `reply_gen_call`; the
+  trait's `is_process_alive` doc explicitly cites the `global:where/1`
+  liveness gate.
+- **io** (`user` / `standard_io` server): `'$gen_call'`-shaped io_requests.
+- **supervisor / gen_server hosts**: the de-risk spike the scope doc
+  names (one unmodified host loop driven from both `erly-node-blocking`
+  and DREAM's scheduler).
+- **erpc**: `SpawnRequest` -> `reply_spawn_request`, mapping onto the
+  `pending_dist_spawn_req_replies` queue DREAM already has.
+
+This is the load-bearing justification for building the generic seam
+rather than a one-off `SupervisedFileHost` adapter: the marginal cost of
+`file_server_2` over the generic substrate is the file *host
+registration + drive task*, and every subsequent host is the same
+registration + a different erly host crate. ADR-0034 (erly) built the
+trait for exactly this fan-out; DREAM's impl is the other half.
+
+## erly boundary (ADR 0004 / erly-boundary.md)
+
+- **DREAM implements the substrate and owns `ProcessTable`.** The trait,
+  the host loops, and the OTP semantics (the `file_server_2` request set,
+  the `gen_server` reply protocol) live in erly. DREAM owns the scheduler,
+  the process table, the mailbox, and the supervision wrapper. No fork:
+  identity types stay canonical in `erly-symbols` (ADR 0004); DREAM's
+  `dreamvm-term` wraps them for in-VM packing, and the substrate converts
+  at the boundary via the existing `dreamvm-etf` conv.
+- If implementing `DreamSubstrate` surfaces a genuine gap in
+  `erly-node-substrate`'s trait surface (the investigation judged it
+  sufficient), route the erly change through the erly agent-pool
+  (`~/projects/erly/.claude/agent-pool/slot-{1..4}`) per the erly-pool
+  pattern -- do not fork erly.
+
+## Crate + layer
+
+`dreamvm-node-substrate`, a **new crate** (the scope doc already exists
+per ADR 0005). Layer placement:
+
+- It adapts `dreamvm-process` (`ProcessTable`, layer 6/7) and is driven
+  from `dreamvm-sched` (layer 7) and the host-task supervision in
+  `dreamvm-host-runtime` (layer 8).
+- The `DreamSubstrateTx` half (the `NodeSubstrate` impl + the `HostOp`
+  channel + term conv) depends only on `dreamvm-term`, `dreamvm-etf`,
+  `dreamvm-process`, `erly-node-substrate`, `erly-symbols` -- it does
+  **not** name `dreamvm-sched` (the scheduler *drains* the channel, the
+  consumer-side edge, exactly as `dreamvm-host-runtime` avoids a
+  `dreamvm-sched` edge by exposing a receiver the scheduler holds).
+- That puts `dreamvm-node-substrate` at **layer 7** (alongside
+  `dreamvm-rust-process`), with the scheduler drain (layer 7) and the
+  host supervision (layer 8) as its consumers. Finalize against
+  `crates/xtask/src/main.rs::layer_map` at implementation time and update
+  the scope doc's "projected 7+" to the concrete number.
+
+The erly file host wiring (the tokio drive task + `RustProcess`
+supervisor) lives in `dreamvm-host-runtime` (layer 8), reusing the
+`SupervisedPgHost` supervision shape, and consumes `dreamvm-node-substrate`
+for the substrate impl.
+
+## Implementation chunk sequence
+
+Each chunk is one cohesive commit, preflight-green, real-`.beam` fixture
+where bytecode executes (ADR 0008). Ordered so every step compiles and
+the round-trip is provable before the file host lands.
+
+1. **C1 -- `dreamvm-node-substrate` crate + `DreamSubstrateTx` skeleton.**
+   New crate, scope-doc layer finalized. `NodeSubstrate` impl with the
+   `HostOp` enum + `std::mpsc` channel; the pure-alloc/read ops
+   (`local_pid`, `local_ref`, `is_local_pid`, `whereis` from snapshot)
+   and the push-only mutating ops. `reply_gen_call` builds the
+   `{Tag, Reply}` term (Mref + alias forms) and pushes `HostOp::Reply`.
+   Unit tests on the term construction (both tags) + the channel push.
+   No scheduler wiring yet.
+
+2. **C2 -- scheduler `HostOp` drain.** A new per-slot drain step in
+   `run_one` (`run_loop/mod.rs`, alongside the existing drains) that
+   applies `HostOp::{Reply, Send, Register, Unregister, Monitor, ...}`
+   against `&mut ProcessTable`, with `pending_wakeups` for `Reply`/`Send`.
+   The scheduler holds the `HostOp` receiver (mirroring `PgHostEvents`).
+   Test: a fabricated `HostOp::Reply` to a parked process resumes it
+   (constructed-input, no erly host yet).
+
+3. **C3 -- the file host drive task + supervisor in `dreamvm-host-runtime`.**
+   A `SupervisedFileHost` `RustProcess` that owns a tokio task running
+   `FileHost::with_substrate(&mut tx_substrate, FileRoot, cfg)` (which
+   calls `spawn_local_named("file_server_2", _)` -> `HostOp::Register`)
+   and the `host.mailbox().recv().await` + `handle_mailbox_event` loop
+   (byte-for-byte the pg loop shape). Kernel boot registers it.
+
+4. **C4 -- round-trip smoke test (real `.beam`).** A committed `.erl`
+   fixture compiled against the `mise.toml`-pinned OTP that does
+   `file:read_file/1` (and one write op) through `file_server_2`,
+   asserting the bytes round-trip. This is the differential anchor: the
+   same fixture on C BEAM produces the same result (ADR 0008). Un-ignore
+   `crates/dreamvm/tests/file_io_server_probe.rs` (it currently passes
+   only when skipped because nothing registers `file_server_2`).
+
+5. **C5 (follow-on, not a v1 blocker) -- the conformance hook.** Wire
+   `DreamSubstrateTx` into `erly-node-substrate-conformance` (the erly
+   conformance crate exists) so DREAM's impl is held to the same
+   behavioural contract as `erly-node-{blocking,tokio}`. This is the
+   generality proof and the de-risk spike the scope doc names; it gates
+   adding the next host (code / global / io).
+
+Chunks 1-4 deliver `file_server_2` and unblock Chain A; chunk 5 hardens
+the seam for the remaining hosts. Each is independently reviewable and
+green.
+
+## Top risks
+
+- **The two-half channel adds a one-slot latency to every gen_call
+  reply.** A `gen_server:call` to `file_server_2` completes one scheduler
+  slot after the host task replies, not synchronously. This is correct
+  and BEAM-faithful (the reply *is* an async message), and identical to
+  the latency the pg outbound / socket-delivery drains already accept,
+  but it must not be "optimised" into a `Handle::block_on` on the
+  scheduler thread (the stewardship ban). Documented so no one regresses
+  it.
+- **`whereis` / `is_process_alive` snapshot staleness on the tokio side.**
+  The push-only design answers a host's own-name reads from a snapshot;
+  if a future host needs an authoritative cross-process table read
+  mid-turn, it needs the request/`oneshot` channel (the `PgHostHandle`
+  shape). `file_server_2` does not, so v1 is push-only -- but the design
+  must keep the request/reply escape hatch visible so the next host adds
+  it cleanly rather than reaching for a lock.
+- **Multi-scheduler reply routing (ADR 0014).** At N>1, an `HostOp::Reply`
+  whose target caller lives on a different scheduler than the host's
+  drain must route onto the caller's cross-scheduler inbox, not the local
+  table. v0.6 N=1 makes this a direct `table.send`; the design notes the
+  routing point so the multi-scheduler chunk series generalises it the
+  same way it generalises `pending_dist_sends`.
+- **Term-conversion fidelity at the boundary.** Every reply crosses
+  `erly_etf::Term` <-> `dreamvm_term::Term`. The conv is shared and
+  already exercised by pg + dist, but the file reply set (binaries,
+  `{error, Posix}` atoms, `#file_info{}` records) must round-trip
+  exactly; the C4 differential fixture is the guard.
+- **Name-table ownership regressions.** The whole bug class #2 is "the
+  name landed in the wrong table." The design routes registration through
+  `HostOp::Register` -> the scheduler's `register_name` specifically so
+  `file_server_2` is in DREAM's table; a future shortcut that registers
+  on an erly node instead would silently reintroduce the hang. The C4
+  test (a real `gen_server:call` resolving the name) catches it.

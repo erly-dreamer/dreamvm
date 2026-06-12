@@ -130,7 +130,14 @@ gap is **DREAM-side**.
 
 So the sequence is: build the `dreamvm-node-substrate` `NodeSubstrate`-over-
 `ProcessTable` seam FIRST (the Chain-A keystone), THEN the `FileHost` (and the
-other in-process hosts) register on it. The pure `prim_file:*` BIFs in
+other in-process hosts) register on it. **The concrete design is now decided:
+`docs/design/node-substrate-over-process-table.md` + ADR 0015** -- the crate,
+the layer, the `reply_gen_call`->mailbox mechanism, the two-half (tokio-task
+push + scheduler-slot drain) drive model that reconciles with ADR 0014's
+per-scheduler lock-free `ProcessTable`, and the C1-C5 chunk sequence. Note the
+drive model lands the file host's tokio task under a `RustProcess` *supervisor*
+(reusing this crate's `SupervisedPgHost` shape); the reply path is a queued
+`HostOp` drained by the scheduler, not a widened `RustProcess::handle_message`. The pure `prim_file:*` BIFs in
 `dreamvm-bif-file` keep their direct-`fs_ops` path (no registered process);
 only the `file_server_2`-routed surface (`file:open/2`, `file:path_consult`,
 the Pid-device) needs the seam. erly-boundary doctrine holds: erly owns the

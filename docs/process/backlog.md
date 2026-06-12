@@ -550,15 +550,21 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   reply-to-a-DREAM-caller boundary `file_server_2` lives on). The real,
   GENERIC prerequisite: a DREAM `NodeSubstrate` impl over `ProcessTable`
   whose `reply_gen_call` enqueues `{Tag, Reply}` into the caller's mailbox
-  via `ProcessTable::send`, + scheduler-drives-`RustProcessHost` + a
-  reply-target on `RustProcess::handle_message`. This unblocks ALL in-process
-  erly hosts (file/code/global/io/supervisor/erpc), not just file, and is
-  DREAM's north-star convergence seam (ADR 0011). The K1 caller-side decision
-  holds (caller parks on `receive`, no `Trap`). erly side is consumable (no
-  erly gap). THEN `file_server_2` (the erly `FileHost`) registers on the
-  seam. Full detail: `docs/crates/dreamvm-host-runtime.md` (*`file_server_2`
-  host seam*) + the investigation note. Still Chain-A (needs OTP AC boot for
-  the host to register under the kernel supervisor).
+  via `ProcessTable::send`, drained from the scheduler's slot boundary (the
+  tokio host task cannot hold `&mut ProcessTable` per ADR 0014, so the reply
+  crosses as a queued `HostOp`). This unblocks ALL in-process erly hosts
+  (file/code/global/io/supervisor/erpc), not just file, and is DREAM's
+  north-star convergence seam (ADR 0011). The K1 caller-side decision holds
+  (caller parks on `receive`, no `Trap`). erly side is consumable (no erly
+  gap). THEN `file_server_2` (the erly `FileHost`) registers on the seam.
+  **Design DECIDED: `docs/design/node-substrate-over-process-table.md` +
+  ADR 0015** (the crate, the layer, the `reply_gen_call`->mailbox mechanism,
+  the two-half drive model + ADR-0014 reconciliation, the generality
+  argument, the C1-C5 chunk sequence). Also see
+  `docs/crates/dreamvm-node-substrate.md` (scope) +
+  `docs/crates/dreamvm-host-runtime.md` (*`file_server_2` host seam*) + the
+  investigation note. Still Chain-A (needs OTP AC boot for the host to
+  register under the kernel supervisor).
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via
@@ -587,7 +593,9 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
     harnesses (the probe exercises the seed-after-boot ordering
     which requires a running AC environment).
   - `file_server_2` full boot via AC (Chain A prerequisite for
-    many downstream items).
+    many downstream items). Host-seam design DECIDED:
+    `docs/design/node-substrate-over-process-table.md` + ADR 0015
+    (the `NodeSubstrate`-over-`ProcessTable` keystone the host registers on).
 - **`global` module** auto-loads and runs through interp unchanged.
   Remaining blockers for full single-node smoke: Chain A AC proper
   boot needed for auto-start through kernel supervisor. Multi-node
