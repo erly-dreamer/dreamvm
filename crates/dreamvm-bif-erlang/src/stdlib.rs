@@ -1534,71 +1534,129 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:get/1 (process-dictionary -- interp intercept is authoritative)
+// Process-dictionary BIFs (interp intercept is authoritative)
+//
+// All seven pdict BIFs from OTP's bif.tab -- erlang:get/{0,1}, put/2,
+// erase/{0,1}, get_keys/{0,1} -- are registered here even though their
+// bodies cannot run: a pure `#[bif]` body has no process handle, and the
+// pdict lives on the interpreted process. `dreamvm-interp` serves every
+// compiled-code call site (Bif0/Bif1/Bif2 via try_pdict_bif_{0,1,2};
+// call_ext / call_ext_only via dispatch_pdict_intercept) against the live
+// process state before the BIF table is consulted.
+//
+// The registrations exist for three reasons:
+//
+// 1. **`erlang:is_builtin/3` + `erlang:function_exported/3` BEAM compat.**
+//    OTP returns `true` for all seven MFAs; both BIFs consult
+//    `BIF_REGISTRY`, so every entry must exist (verified against the
+//    pinned OTP 29.0.1).
+// 2. **IR lowering.** The OTP compiler emits a `bif` opcode for
+//    `erlang:get/1`; resolving it to a `BifRef` requires an entry or
+//    lowering fails with `IrError::UnknownBif`.
+// 3. **`BifTable::is_pdict_bif` completeness.** The gc_bif assertion set
+//    is built from these registrations; a missing entry silently drops
+//    that MFA from the set (and warns at startup).
+//
+// Known gap (dreamvm-interp): the dynamic-apply sites (`Apply`/`ApplyLast`
+// opcodes, the erlang:apply/2,/3 intercepts, the call_fun external-fun
+// branch) consult `bif_table.lookup` directly without routing the pdict
+// intercept first, so `apply(erlang, get, [K])` -- including every pdict
+// call typed into the shell, which erl_eval routes through apply --
+// reaches these bodies. Until the interp routes pdict through those sites
+// (mirror the dispatch_runtime_bif_for_apply wiring), the bodies return a
+// typed `error:dream_pdict_misroute` -- loud, greppable, and catchable.
+// They MUST NOT panic: `BifTable::dispatch` runs the registry shim, which
+// does not `catch_unwind` (only the pool wrapper does), so a panic here
+// takes down the scheduler thread and the whole VM. That was a live crash:
+// `put(foo, bar).` in the dream erl REPL produced a crashdump.
 // ---------------------------------------------------------------------------
 
+/// The typed error a pdict BIF body raises when a dispatch path misroutes
+/// a pdict call into the BIF table (see the section comment above). The
+/// reason atom is deliberately DREAM-specific: any error here is a VM
+/// dispatch bug, not a user error, and `dream_pdict_misroute` points the
+/// reader at this comment instead of masquerading as `undef` or `badarg`.
+fn pdict_misroute(mfa: &str) -> Exception {
+    static MISROUTE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    tracing::error!(
+        mfa,
+        "pdict BIF body reached through the BIF table -- the dreamvm-interp \
+         pdict intercept serves every compiled-code call site, so a dispatch \
+         path (most likely a dynamic-apply site) skipped it; raising \
+         error:dream_pdict_misroute"
+    );
+    let a = MISROUTE
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"dream_pdict_misroute")
+                .expect("dream_pdict_misroute is a valid atom")
+        })
+        .clone();
+    Exception::error(Term::atom(a))
+}
+
+/// `erlang:get/0` -- the whole process dictionary as `[{Key, Val}]`.
+/// Served by `try_pdict_bif_0` / `dispatch_pdict_intercept` in
+/// `dreamvm-interp`; registered for BEAM-compat bookkeeping only (see the
+/// section comment). OTP source: `erts/emulator/beam/bif.c` `get_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 1)]
+pub fn bif_get_0() -> Result<Term, Exception> {
+    Err(pdict_misroute("erlang:get/0"))
+}
+
 /// `erlang:get/1` -- fetch a value from the process dictionary.
-///
-/// **This registration exists for two reasons; the body is unreachable at
-/// runtime:**
-///
-/// 1. **IR lowering.** The OTP compiler emits a `bif` opcode (DREAM's
-///    `Instruction::Bif1`) for `erlang:get/1`. IR lowering resolves the MFA
-///    to a `BifRef` index via `bif_resolver`; that resolution requires an
-///    entry here or lowering fails with `IrError::UnknownBif`.
-///
-/// 2. **`erlang:is_builtin/3` BEAM compat.** OTP returns `true` for
-///    `erlang:is_builtin(erlang, get, 1)`; `is_builtin_by_idx` consults
-///    `BIF_REGISTRY`, so the entry must stay.
-///
-/// The actual dispatch is handled by `Dispatcher::try_pdict_bif_1` in
-/// `dreamvm-interp`, which intercepts all `Bif1` calls to pdict BIFs
-/// **before** `bif_table.dispatch` is reached. The body below is dead code.
-///
+/// Served by `try_pdict_bif_1` / `dispatch_pdict_intercept` in
+/// `dreamvm-interp`; registered for the `Bif1` IR-lowering `BifRef` and
+/// BEAM-compat bookkeeping (see the section comment).
 /// OTP source: `erts/emulator/beam/bif.c` `get_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
 pub fn bif_get_1(_key: Term) -> Result<Term, Exception> {
-    // Interp intercept (try_pdict_bif_1) fires before bif_table.dispatch for
-    // every Bif1 opcode targeting erlang:get/1. This body is unreachable at
-    // runtime. If somehow reached, panic rather than silently returning a
-    // wrong answer.
-    unreachable!(
-        "erlang:get/1 body reached -- interp intercept (try_pdict_bif_1) \
-         should have handled this call; registration exists for IR-lowering \
-         BifRef and erlang:is_builtin/3 BEAM compat only"
-    )
+    Err(pdict_misroute("erlang:get/1"))
 }
 
-// ---------------------------------------------------------------------------
-// erlang:put/2 (process-dictionary -- interp intercept is authoritative)
-// ---------------------------------------------------------------------------
-
 /// `erlang:put/2` -- store a key-value pair in the process dictionary.
-///
-/// **This registration exists for `erlang:is_builtin/3` BEAM compat; the body
-/// is unreachable at runtime.**
-///
-/// OTP returns `true` for `erlang:is_builtin(erlang, put, 2)`;
-/// `is_builtin_by_idx` consults `BIF_REGISTRY`, so the entry must stay.
-///
-/// `erlang:put/2` compiles to `call_ext` / `call_ext_only` (never `bif2`), so
-/// no `BifRef` index is needed for IR lowering. The actual dispatch is handled
-/// by `Dispatcher::dispatch_pdict_intercept` in `dreamvm-interp`, which
-/// intercepts all `call_ext` calls to pdict BIFs **before** `bif_table.lookup`
-/// is reached. The body below is dead code.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `put_2`.
+/// Served by `try_pdict_bif_2` / `dispatch_pdict_intercept` in
+/// `dreamvm-interp`; registered for BEAM-compat bookkeeping only (see the
+/// section comment). OTP source: `erts/emulator/beam/bif.c` `put_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
 pub fn bif_put_2(_key: Term, _val: Term) -> Result<Term, Exception> {
-    // Interp intercept (dispatch_pdict_intercept) fires before bif_table.lookup
-    // for every call_ext targeting erlang:put/2. This body is unreachable at
-    // runtime. If somehow reached, panic rather than silently returning a
-    // wrong answer.
-    unreachable!(
-        "erlang:put/2 body reached -- interp intercept (dispatch_pdict_intercept) \
-         should have handled this call; registration exists for erlang:is_builtin/3 \
-         BEAM compat only"
-    )
+    Err(pdict_misroute("erlang:put/2"))
+}
+
+/// `erlang:erase/0` -- clear the process dictionary, returning the prior
+/// `[{Key, Val}]`. Served by `try_pdict_bif_0` / `dispatch_pdict_intercept`
+/// in `dreamvm-interp`; registered for BEAM-compat bookkeeping only (see
+/// the section comment). OTP source: `erts/emulator/beam/bif.c` `erase_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 1)]
+pub fn bif_erase_0() -> Result<Term, Exception> {
+    Err(pdict_misroute("erlang:erase/0"))
+}
+
+/// `erlang:erase/1` -- remove a key from the process dictionary, returning
+/// its value (or `undefined`). Served by `try_pdict_bif_1` /
+/// `dispatch_pdict_intercept` in `dreamvm-interp`; registered for
+/// BEAM-compat bookkeeping only (see the section comment).
+/// OTP source: `erts/emulator/beam/bif.c` `erase_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 1)]
+pub fn bif_erase_1(_key: Term) -> Result<Term, Exception> {
+    Err(pdict_misroute("erlang:erase/1"))
+}
+
+/// `erlang:get_keys/0` -- all keys in the process dictionary.
+/// Served by `try_pdict_bif_0` / `dispatch_pdict_intercept` in
+/// `dreamvm-interp`; registered for BEAM-compat bookkeeping only (see the
+/// section comment). OTP source: `erts/emulator/beam/bif.c` `get_keys_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 1)]
+pub fn bif_get_keys_0() -> Result<Term, Exception> {
+    Err(pdict_misroute("erlang:get_keys/0"))
+}
+
+/// `erlang:get_keys/1` -- all keys whose value `==` the argument.
+/// Served by `try_pdict_bif_1` / `dispatch_pdict_intercept` in
+/// `dreamvm-interp`; registered for BEAM-compat bookkeeping only (see the
+/// section comment). OTP source: `erts/emulator/beam/bif.c` `get_keys_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 1)]
+pub fn bif_get_keys_1(_value: Term) -> Result<Term, Exception> {
+    Err(pdict_misroute("erlang:get_keys/1"))
 }
 
 // ---------------------------------------------------------------------------
@@ -6959,5 +7017,37 @@ mod phase4_iter_tests {
             table.lookup("os", "set_signal", 2).is_some(),
             "os:set_signal/2 must be registered in the BIF dispatch table"
         );
+    }
+
+    // ---- pdict registration stubs ----
+
+    #[test]
+    fn pdict_bif_bodies_raise_typed_misroute_error_not_panic() {
+        // The pdict bodies are registration stubs; the interp intercept
+        // serves the real calls. A dispatch path that misroutes a pdict
+        // call into the BIF table (the dynamic-apply sites do today) must
+        // get a catchable typed error -- BifTable::dispatch runs the shim
+        // WITHOUT catch_unwind, so a panicking body kills the scheduler
+        // thread and the VM. `put(foo, bar).` in the dream erl REPL was
+        // exactly that crash before these bodies stopped panicking.
+        let k = atom("k");
+        let v = atom("v");
+        let results = [
+            bif_get_0_inner(),
+            bif_get_1_inner(k.clone()),
+            bif_put_2_inner(k.clone(), v.clone()),
+            bif_erase_0_inner(),
+            bif_erase_1_inner(k),
+            bif_get_keys_0_inner(),
+            bif_get_keys_1_inner(v),
+        ];
+        for (i, r) in results.iter().enumerate() {
+            let exc = r.as_ref().expect_err("pdict stub body must raise");
+            let reason = format!("{exc:?}");
+            assert!(
+                reason.contains("dream_pdict_misroute"),
+                "pdict stub #{i} must raise error:dream_pdict_misroute, got {reason}"
+            );
+        }
     }
 }

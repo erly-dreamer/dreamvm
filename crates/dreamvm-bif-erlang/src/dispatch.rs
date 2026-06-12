@@ -208,10 +208,11 @@ pub struct BifTable {
     ///
     /// Populated at construction time from the inventory-registered pdict
     /// MFAs: `erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
-    /// `erlang:get_keys/{0,1}`. Only arities that appear in the BIF registry
-    /// (i.e. have a `#[bif]` registration) are included; unregistered arities
-    /// are skipped with a `tracing::warn!` at startup so a future OTP bump
-    /// that adds a registration surfaces immediately.
+    /// `erlang:get_keys/{0,1}`. All seven have `#[bif]` registrations (see
+    /// the pdict section in `stdlib.rs`), so the set is complete; an MFA
+    /// missing from the registry is skipped with a `tracing::warn!` at
+    /// startup so a registration regression or a future OTP bump that adds
+    /// a pdict BIF surfaces immediately.
     ///
     /// Used by [`BifTable::is_pdict_bif`], which the interpreter's
     /// `gc_bif{1,2,3}` paths query to assert that no pdict op ever arrives
@@ -232,10 +233,11 @@ impl BifTable {
     /// inventory: a duplicate registration is a build-time invariant violation.
     ///
     /// Also pre-computes [`BifTable::pdict_bifs`] by looking up each of the
-    /// known pdict MFAs. Arities not present in the registry are skipped with a
-    /// `tracing::warn!` so a future OTP bump that adds a new pdict BIF
-    /// registration surfaces at startup rather than silently passing the
-    /// `is_pdict_bif` check as false.
+    /// known pdict MFAs. All seven are registered, so the lookups always
+    /// succeed; an MFA missing from the registry is skipped with a
+    /// `tracing::warn!` so a registration regression or a future OTP bump
+    /// that adds a new pdict BIF surfaces at startup rather than silently
+    /// passing the `is_pdict_bif` check as false.
     pub fn new() -> Self {
         let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
         let mut by_mfa = HashMap::with_capacity(raw.len());
@@ -262,9 +264,11 @@ impl BifTable {
         // interpreter intercepts via its pdict path; gc_bif{1,2,3} assert
         // none of them arrive via a gc_bif opcode.
         //
-        // Not every arity has a #[bif] registration (some arities are
-        // handled entirely by the interp intercept with no BIF-table stub).
-        // Warn for any missing registration so a future OTP bump is visible.
+        // All seven pdict MFAs have #[bif] registrations (stdlib.rs pdict
+        // section), so the warn arm below is dead on a healthy build. It
+        // stays as a guard: a registration regression or a future OTP bump
+        // that adds a pdict BIF must be visible, not silently absent from
+        // the is_pdict_bif set.
         let pdict_mfas: &[(&str, &str, u32)] = &[
             ("erlang", "get", 0),
             ("erlang", "get", 1),
@@ -307,8 +311,8 @@ impl BifTable {
     ///
     /// The set is computed once at [`BifTable::new`] from the known pdict MFAs
     /// (`erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
-    /// `erlang:get_keys/{0,1}`). Only BIF-table-registered arities are
-    /// included; unregistered arities emit a startup warning.
+    /// `erlang:get_keys/{0,1}`), all of which carry `#[bif]` registrations;
+    /// an MFA missing from the registry emits a startup warning.
     ///
     /// Used by the interpreter's `gc_bif{1,2,3}` paths to assert that no
     /// pdict operation arrives via a `gc_bif` opcode (OTP's `bif.tab`
@@ -911,9 +915,9 @@ mod tests {
     // is_pdict_bif: HashSet membership check replaces per-call string compare.
     //
     // The set is pre-computed at BifTable::new() from the registered pdict
-    // MFAs. Only BIF-table-registered arities are included; arities handled
-    // purely by the interp intercept with no #[bif] stub are absent (and
-    // produce a startup tracing::warn!).
+    // MFAs. All seven pdict MFAs carry #[bif] registrations; one missing
+    // from the registry produces a startup tracing::warn! and is absent
+    // from the set.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -955,6 +959,33 @@ mod tests {
             !table.is_pdict_bif(bif_ref),
             "is_pdict_bif must return false for erlang:+/2"
         );
+    }
+
+    #[test]
+    fn all_seven_pdict_mfas_are_registered_and_in_the_pdict_set() {
+        // Every pdict MFA in OTP's bif.tab must have a #[bif] registration
+        // (is_builtin/3 + function_exported/3 BEAM compat) and be in the
+        // pre-computed pdict set. A missing registration is the exact
+        // condition the startup tracing::warn! in BifTable::new flags;
+        // this test makes the gap a hard failure instead of log noise.
+        let table = BifTable::new();
+        for &(f, a) in &[
+            ("get", 0),
+            ("get", 1),
+            ("put", 2),
+            ("erase", 0),
+            ("erase", 1),
+            ("get_keys", 0),
+            ("get_keys", 1),
+        ] {
+            let bif_ref = table
+                .lookup("erlang", f, a)
+                .unwrap_or_else(|| panic!("erlang:{f}/{a} must be registered"));
+            assert!(
+                table.is_pdict_bif(bif_ref),
+                "is_pdict_bif must return true for erlang:{f}/{a}"
+            );
+        }
     }
 
     #[test]

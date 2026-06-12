@@ -825,4 +825,30 @@ mod tests {
         let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
         assert_eq!(atom_name(&result).as_str(), "true");
     }
+
+    #[test]
+    fn is_builtin_true_for_every_pdict_bif() {
+        // OTP 29 returns true for all seven pdict BIFs (verified live
+        // against the mise.toml-pinned 29.0.1). The pdict ops are served
+        // by the interp intercept, but they are still BIFs in OTP's
+        // bif.tab -- each needs a #[bif] registration for is_builtin/3
+        // and function_exported/3 BEAM compat.
+        for &(f, a) in &[
+            ("get", 0),
+            ("get", 1),
+            ("put", 2),
+            ("erase", 0),
+            ("erase", 1),
+            ("get_keys", 0),
+            ("get_keys", 1),
+        ] {
+            let result = bif_erlang_is_builtin_3_inner(atom_term("erlang"), atom_term(f), int(a))
+                .expect("ok");
+            assert_eq!(
+                atom_name(&result).as_str(),
+                "true",
+                "erlang:is_builtin(erlang, {f}, {a}) must be true (OTP 29 parity)"
+            );
+        }
+    }
 }
