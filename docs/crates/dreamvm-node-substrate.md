@@ -30,8 +30,20 @@ Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
   crate, so the tags cannot drift); the scheduler's dist `NodeUp`/`NodeDown`
   drain forwards a `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel
   into the registered `net_kernel` host mailbox, additive to the existing
-  emulator `monitor_nodes` fan-out. C9 (erpc) + C12 (supervisor/gen_server)
-  remain.
+  emulator `monitor_nodes` fan-out.
+  **C12 (supervisor/gen_server) LANDED as a convergence-VALIDATION chunk, not a
+  host on this seam:** the scope determination is that `supervisor`/`gen_server`
+  are pure-Erlang OTP *behaviours* that already run as loaded `.beam` on DREAM's
+  interpreter (via spawn_link / monitor / link / trap_exit), so the seam is for
+  the SERVICE hosts (file / code / io / global / net_kernel / erpc), NOT these
+  user-facing behaviours. The payoff is the real-`.beam` proof that DREAM runs
+  them faithfully -- `c12_sup_gen_server_driver` (supervisor + child gen_server,
+  start -> call -> kill -> restart -> call, green vs OTP 29.0.1; the
+  `c12_supervisor_gen_server_convergence_end_to_end` test in
+  `crates/dreamvm/src/lib.rs`). A future Rust-native supervised service would
+  link erly's `erly-supervisor-host-core` / `erly-genserver-core` onto
+  `DreamSubstrateTx` with no new seam capability, consumer-gated. C9 (erpc)
+  remains, gated on the erly `reply_spawn_request(requester)` merge.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate

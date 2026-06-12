@@ -8,8 +8,15 @@ widening and the prim_tty device-front-door reconciliation, see the C8 entry;
 **C10 is the global name-registry host, which lands the `SubstrateQuery`
 authoritative-read hatch and RESOLVES the C5 GAP 2 name-target monitor DOWN
 object + noproc**, see the C10 entry). C9 (erpc) needs the paired erly
-`reply_spawn_request` trait change (Decision 2b); C11 (net_kernel) + C12
-(supervisor/gen_server) remain.
+`reply_spawn_request` trait change (Decision 2b); C11 (net_kernel) remains.
+**C12 (supervisor + gen_server) LANDED as a convergence-VALIDATION chunk, not a
+host-wiring chunk** -- the scope determination (C12 entry below) is that
+`supervisor`/`gen_server` are pure-Erlang OTP *behaviours* that already run as
+loaded `.beam` on DREAM's interpreter, so the seam is for the SERVICE hosts, not
+these user-facing behaviours; the convergence payoff is the real-`.beam` proof
+that DREAM runs them faithfully (`c12_sup_gen_server_driver`, green vs OTP
+29.0.1). With C12 done, the C-series is closed except C9 (erpc, gated on the
+erly `reply_spawn_request` merge) and C11 (net_kernel).
 Date: 2026-06-12
 
 ## What this is
@@ -1132,18 +1139,62 @@ hook guards it.
 
 **Tier 3 -- the host-loop convergence (post-Tier-1 proof).**
 
-- **C12 -- supervisor + gen_server hosts
-  (`erly-supervisor-host-core`, the gen_server host).** The
-  scope-doc-named de-risk spike, now de-risked by C5's conformance hook
-  and Tier 1's two proven hosts. The supervisor consumes the full
-  lifecycle surface (`spawn_local`/`terminate_local`/`monitor`/`exit`/
-  `link`, `erly-supervisor-host-core/src/host.rs`) -- all built, all
-  exercised by Decision 1's shared generator. This is the deepest
-  convergence (DREAM's *supervision* running on the erly host loop) and
-  is sequenced last because it is the highest-blast-radius change and
-  benefits most from the conformance guard and the operational
-  confidence the earlier hosts build. Seam needs: **none new** beyond
-  Decisions 1+2; it is the payoff, not a new capability.
+- **C12 -- supervisor + gen_server (the convergence payoff). LANDED as a
+  convergence-VALIDATION chunk.** Scope determination (the decisive C12
+  question, resolved against the erly source + OTP source):
+
+  `supervisor` and `gen_server` are **not** `NodeSubstrate` service hosts.
+  They are pure-Erlang OTP *behaviours* -- `supervisor.erl` / `gen_server.erl`
+  -- that run as loaded `.beam` on DREAM's interpreter, using the
+  `spawn_link` / `monitor` / `link` / `trap_exit` BIFs. DREAM already runs
+  them: that is what a BEAM VM does. erly's `erly-supervisor-host-core` /
+  `erly-genserver-core` host crates are a *different* thing: a Rust API for
+  writing **Rust-native** supervised processes (a Rust author implements
+  `impl GenServer` / supplies a `SupervisorHost` `start_fn` closure). They
+  exist so that Rust SERVICE processes can be structured/supervised in Rust;
+  they do not, and are not meant to, replace the pure-BEAM behaviours a user's
+  `.beam` invokes.
+
+  Critically, **there is no DREAM consumer for a Rust-native erly-supervised
+  gen_server.** Every DREAM service host (file / code / io / global /
+  net_kernel) is its own bespoke `SupervisedXHost` `RustProcess`; none consume
+  erly's `SupervisorHost` or `GenServer`. Wiring those host crates with no
+  consumer would be a single-user costume (the simplicity-stewardship
+  anti-pattern: "single-user abstraction = costume"; "we might need this
+  someday = reason not to extract"). Additionally, the tokio bridge
+  (`erly-supervisor-host-tokio`) is bound to a concrete `erly_node_tokio::Node`
+  (`with_node`, closures take `&Node`), not generic over `NodeSubstrate`; only
+  the `-core` crates are substrate-generic. So even the wiring would require a
+  net-new DREAM bridge with nothing to drive.
+
+  Therefore C12 is the **validation** of the convergence claim, not new host
+  wiring: the real-`.beam` proof that DREAM faithfully runs the OTP
+  `supervisor` + child `gen_server` behaviours end-to-end. The proof is
+  `c12_sup_gen_server_driver` (the `c12_supervisor_gen_server_convergence_end_to_end`
+  test in `crates/dreamvm/src/lib.rs`): an `one_for_one` supervisor
+  (`g1_supervisor_drv`) supervises a child `gen_server` (`g1_counter`) through
+  a full **start -> call -> kill -> restart -> call** cycle -- `gen_server:call`
+  to the child before the kill (increment x2 -> `get_count` 2), `exit(Pid, kill)`,
+  the supervisor restarts it, then `gen_server:call` to the restarted child
+  (`get_count` 0 = fresh init state -> increment -> `get_count` 1, with
+  `Pid2 =/= Pid1`). It returns `pass`, matching OTP 29.0.1 verbatim (the same
+  scenario on real `erl` returns `pass` after the expected
+  child_terminated/killed SUPERVISOR REPORT). This extends the pre-existing
+  `g1d_supervisor_restart_end_to_end` (restart via pid inequality only) with
+  the call-across-restart legs that prove the restarted child is a *working*
+  gen_server, not just a new pid.
+
+  **The seam is for the SERVICE hosts, not the user-facing behaviours.** When
+  DREAM eventually needs a *Rust-native* supervised service (an erly host that
+  is itself structured as a supervised gen_server), erly's
+  `erly-supervisor-host-core` / `erly-genserver-core` link directly onto
+  `DreamSubstrateTx` with **no new seam capability** (Decision 5's
+  generic-by-construction guarantee + C5's conformance hook already cover the
+  full lifecycle surface). That revival is consumer-gated: it lands when a
+  concrete Rust service needs it, with the bespoke `SupervisedXHost` shape (the
+  `RustProcess`-owns-a-tokio-task topology) the natural starting point. Until
+  then, faking a consumerless host would be costume, and the honest C12
+  deliverable is the validation proof above.
 
 **Roadmap summary (sequence + seam delta):**
 
@@ -1156,11 +1207,14 @@ hook guards it.
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
 | C10 (done) | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) -- LANDED | C5 |
 | C11 (done) | net_kernel | `NodeUp`/`NodeDown` forwarding -- LANDED | C10 |
-| C12 | supervisor + gen_server | none | C5, C7, C8 |
+| C12 (done) | supervisor + gen_server (validation -- not a host; pure-BEAM behaviours) | none | C5, C7, C8 |
 
 C6 (pidgen) is independent of the conformance hook and can land in
 parallel with C5. C7/C8 prove generality at zero seam cost. C9-C11 each
-build exactly one new seam capability. C12 is the convergence payoff. pg
+build exactly one new seam capability. C12 is the convergence payoff -- which
+the scope determination resolved to a real-`.beam` VALIDATION proof (the OTP
+`supervisor`/`gen_server` behaviours run faithfully on DREAM as loaded `.beam`),
+not consumerless host wiring; the seam is for the SERVICE hosts. pg
 stays at the BIF layer and is not in this roadmap.
 
 **C5 follow-on gaps:** the conformance run surfaced two divergences, both now

@@ -142,6 +142,12 @@ static G1D_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_driver.b
 static G1_SUPERVISOR_DRV_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor_drv.beam");
 static G1D_SUP_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_smoke.beam");
 static G1D_SUP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_probe.beam");
+// ADR 0015 C12 convergence proof: an OTP supervisor supervises a child
+// gen_server end-to-end -- start, call the child, kill it, the supervisor
+// restarts it, then call the restarted child (fresh state). Reuses the
+// committed g1_supervisor_drv + g1_counter callbacks; only the driver is new.
+static C12_SUP_GEN_SERVER_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/c12_sup_gen_server_driver.beam");
 // G1d gen_statem two-state on/off FSM callback (priority 2).
 static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
 // v0.5 B1 application boot driver: load + start an OTP application through
@@ -858,6 +864,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g1_supervisor_drv" => G1_SUPERVISOR_DRV_BEAM,
         "g1d_sup_smoke" => G1D_SUP_SMOKE_BEAM,
         "g1d_sup_probe" => G1D_SUP_PROBE_BEAM,
+        // ADR 0015 C12: supervisor + child gen_server call-across-restart proof.
+        "c12_sup_gen_server_driver" => C12_SUP_GEN_SERVER_DRIVER_BEAM,
         "g1d_statem" => G1D_STATEM_BEAM,
         // v0.5 B1 application boot driver + minimal callback.
         "b1_app_driver" => B1_APP_DRIVER_BEAM,
@@ -1087,6 +1095,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bitstring_predicates",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
+        "c12_sup_gen_server_driver",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
         "cfg_reload_driver",

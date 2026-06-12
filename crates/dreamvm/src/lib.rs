@@ -1837,6 +1837,21 @@ mod tests {
         vm
     }
 
+    /// Load the module set for the ADR 0015 C12 convergence proof.
+    ///
+    /// Extends [`build_supervisor_vm`] with the C12 driver, which reuses the
+    /// already-loaded `g1_supervisor_drv` (one_for_one supervisor) +
+    /// `g1_counter` (child gen_server) callbacks. No new callback modules: the
+    /// C12 driver only adds the call-across-restart lifecycle.
+    fn build_c12_supervisor_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "c12_sup_gen_server_driver",
+        ))
+        .expect("c12_sup_gen_server_driver.beam must load");
+        vm
+    }
+
     /// Smoke driver: just call `supervisor:start_link/2` and return `pass`.
     /// Used to isolate whether the supervisor reaches enter_loop, independent
     /// of which_children / restart machinery.
@@ -1939,6 +1954,50 @@ mod tests {
             assert_eq!(
                 name, "pass",
                 "g1d_sup_driver:run/0 must return `pass`, got atom `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn c12_supervisor_gen_server_convergence_end_to_end() {
+        // ADR 0015 C12 -- the convergence payoff, as a real-`.beam` differential
+        // proof against OTP 29.0.1.
+        //
+        // C12's scope determination (docs/design/node-substrate-over-process-table.md):
+        // `supervisor` and `gen_server` are pure-Erlang OTP *behaviours* that run
+        // as loaded `.beam` on DREAM's interpreter (via spawn_link / monitor /
+        // link / trap_exit BIFs), NOT erly `NodeSubstrate` service hosts. The
+        // `NodeSubstrate` seam serves the Rust-native SERVICE hosts (file / code /
+        // io / global / net_kernel / erpc); the convergence payoff is that DREAM
+        // runs the OTP behaviours faithfully. This test is the proof of that
+        // faithfulness for the deepest case: a supervisor supervising a child
+        // gen_server through a full start / call / kill / restart / call cycle.
+        //
+        // Distinct from g1d_supervisor_restart_end_to_end (restart via pid
+        // inequality only): this driver `gen_server:call`s the supervised child
+        // BOTH before the kill (increment x2 -> get_count 2) AND after the restart
+        // (get_count 0 = fresh init state -> increment -> get_count 1), proving the
+        // restarted child is a working gen_server, not just a new pid.
+        //
+        // Differential anchor (ADR 0008): the identical scenario run on real OTP
+        // 29.0.1 `erl` returns `pass` (after emitting the expected
+        // child_terminated/killed SUPERVISOR REPORT). DREAM must match.
+        let vm = build_c12_supervisor_vm();
+        let result = vm
+            .run_scheduled("c12_sup_gen_server_driver", "run", &[])
+            .expect("c12_sup_gen_server_driver:run/0 must complete without error");
+
+        if let ReprView::Atom(idx) = result.view() {
+            let name = idx.atom().as_str();
+            assert_eq!(
+                name, "pass",
+                "C12: supervisor + child gen_server call-across-restart must return \
+                 `pass` (matching OTP 29.0.1), got atom `{name}`"
+            );
+        } else {
+            panic!(
+                "C12: c12_sup_gen_server_driver:run/0 must return the atom `pass`, \
+                 got: {result:?}"
             );
         }
     }
