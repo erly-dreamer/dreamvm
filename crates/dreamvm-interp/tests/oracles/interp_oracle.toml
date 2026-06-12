@@ -1392,6 +1392,91 @@ args = ["<<1,2,3>>"]
 expected_value = "{<<2,3>>, true}"
 
 # ---------------------------------------------------------------------------
+# bin_construct_bits fixture: bit-binary chunk 3 -- the CONSTRUCT side returns
+# sub-byte BitBinary results (the mirror of chunk 2).
+#
+# Each clause constructs a genuinely non-byte-aligned bitstring via
+# bs_create_bin. Before chunk 3 these hit BuildError::Unaligned ->
+# UnsupportedInstruction ("bitstring Repr deferred") at BinaryBuilder::finish;
+# after chunk 3 finish returns Term::bitstring(bytes, 0, bit_len), demoting a
+# byte-aligned result to Repr::Binary and keeping a sub-byte result as
+# Repr::BitBinary. BuildError::Unaligned is deleted. Every clause re-matches
+# the constructed value back into the integers it was built from (no
+# bit_size/byte_size on a BitBinary -- those size BIFs are chunk 4), so the
+# harness parser can express every expected value.
+#
+# Verified against OTP 29.0.1 (the pinned toolchain), running the committed
+# bin_construct_bits.beam:
+#   bin_construct_bits:mk3(5)                         = 5
+#   bin_construct_bits:one_six(1, 2)                  = {1, 2}
+#   bin_construct_bits:three_fields(5, 17, 3)         = {5, 17, 3}
+#   bin_construct_bits:concat(5, 2)                   = {5, 2}
+#   bin_construct_bits:append_bit(<<255>>, 1)         = {255, 1}
+#   bin_construct_bits:pad_to_byte(5)                 = 160
+#   bin_construct_bits:pad_is_binary(5)               = true
+#
+# Opcodes driven directly: bs_create_bin with sub-byte integer segments (mk3,
+# one_six, three_fields), a binary/bitstring segment over a sub-byte BitBinary
+# source (concat -- OTP lowers the first segment to append/unit 1 over a
+# sub-byte accumulator, the second to a binary/unit 1 segment), appending a
+# sub-byte field to a whole binary (append_bit). pad_to_byte + pad_is_binary
+# are the canonical-demote control: a byte-multiple construction comes back as
+# Repr::Binary (is_binary true), proving byte-aligned construction is unchanged.
+#
+# OTP source: erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer),
+# erl_bits.c:1271 (erts_bs_put_binary -- accepts any is_bitstring source),
+# erl_bits.c:1297 (erts_bs_put_binary_all -- size % unit != 0 -> badarg).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bin_construct_bits_mk3"
+fixture = "bin_construct_bits"
+function = "mk3"
+args = ["5"]
+expected_value = "5"
+
+[[entries]]
+name = "bin_construct_bits_one_six"
+fixture = "bin_construct_bits"
+function = "one_six"
+args = ["1", "2"]
+expected_value = "{1, 2}"
+
+[[entries]]
+name = "bin_construct_bits_three_fields"
+fixture = "bin_construct_bits"
+function = "three_fields"
+args = ["5", "17", "3"]
+expected_value = "{5, 17, 3}"
+
+[[entries]]
+name = "bin_construct_bits_concat"
+fixture = "bin_construct_bits"
+function = "concat"
+args = ["5", "2"]
+expected_value = "{5, 2}"
+
+[[entries]]
+name = "bin_construct_bits_append_bit"
+fixture = "bin_construct_bits"
+function = "append_bit"
+args = ["<<255>>", "1"]
+expected_value = "{255, 1}"
+
+[[entries]]
+name = "bin_construct_bits_pad_to_byte"
+fixture = "bin_construct_bits"
+function = "pad_to_byte"
+args = ["5"]
+expected_value = "160"
+
+[[entries]]
+name = "bin_construct_bits_pad_is_binary"
+fixture = "bin_construct_bits"
+function = "pad_is_binary"
+args = ["5"]
+expected_value = "true"
+
+# ---------------------------------------------------------------------------
 # bs_test_tail2_fixture: opcode 121 (bs_test_tail2) -- standalone tail-size
 # assertion (v0.6 opcode coverage).
 #

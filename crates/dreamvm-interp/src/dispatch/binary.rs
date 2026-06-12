@@ -455,9 +455,9 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
 /// Segments are appended left-to-right into a [`BinaryBuilder`]. A bad segment
 /// value (`badarg`) or an over-large size (`system_limit`) branches to `fail`
 /// or, when `fail == Label::NO_FAIL`, raises the corresponding exception. A
-/// genuinely non-byte-aligned result (a sub-byte bitstring `Repr::Binary`
-/// cannot hold) surfaces as `UnsupportedInstruction` -- a documented deferral
-/// pending the bit-level bitstring representation (see [`BinaryBuilder`]).
+/// genuinely non-byte-aligned result (e.g. `<<1:1>>`) now materialises as a
+/// `Repr::BitBinary`; a byte-aligned result demotes to `Repr::Binary`
+/// (chunk 3 -- see [`BinaryBuilder::finish`]).
 ///
 /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_integer:1019`,
 /// `erts_new_bs_put_binary`, `erts_bs_put_utf8:1330`, `erts_bs_put_utf16`,
@@ -480,14 +480,12 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
         }
     }
 
-    match builder.finish() {
-        Ok(term) => {
-            store_register(dst, term, process)?;
-            process.ip += 1;
-            Ok(())
-        }
-        Err(build_err) => finish_build_error(process, module, fail, build_err),
-    }
+    // `finish` is infallible now: a sub-byte result becomes a Repr::BitBinary,
+    // a byte-aligned result demotes to Repr::Binary (chunk 3).
+    let term = builder.finish();
+    store_register(dst, term, process)?;
+    process.ip += 1;
+    Ok(())
 }
 
 /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract a
@@ -1166,7 +1164,7 @@ fn apply_segment<P: SchedulingPolicy>(
                 },
             };
             let value = eval_operand(value, process)?;
-            builder.push_binary(&value, size_bits)
+            builder.push_binary(&value, size_bits, *unit)
         }
         BsConstructSegment::Utf8 { value } => {
             let value = eval_operand(value, process)?;
@@ -1205,8 +1203,10 @@ fn apply_segment<P: SchedulingPolicy>(
             // placeholder (`<<>>`) until create_bin writes the result back.
             //
             // Slow path (`append`, or `private_append` on a literal): clone
-            // the bytes with from_prefix. Literals are always non-binary, so
-            // the clone path will return Badarg in that edge case.
+            // the bytes with from_prefix. A sub-byte accumulator
+            // (`<<Acc/bitstring, ...>>`, where Acc is a Repr::BitBinary) seeds
+            // via from_bitstring. Literals are always non-bitstring, so the
+            // clone path returns Badarg in that edge case.
             if *private && let Operand::Register(reg) = value {
                 let taken = take_register(*reg, process)?;
                 match taken.into_repr() {
@@ -1214,16 +1214,24 @@ fn apply_segment<P: SchedulingPolicy>(
                         *builder = BinaryBuilder::from_vec(bytes);
                         return Ok(None);
                     }
+                    Repr::BitBinary(bb) => {
+                        *builder = BinaryBuilder::from_bitstring(&bb);
+                        return Ok(None);
+                    }
                     _ => return Ok(Some(BuildError::Badarg)),
                 }
             }
             let value = eval_operand(value, process)?;
-            match value.as_binary() {
-                Some(bytes) => {
+            match &value.0 {
+                Repr::Binary(bytes) => {
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(())
                 }
-                None => Err(BuildError::Badarg),
+                Repr::BitBinary(bb) => {
+                    *builder = BinaryBuilder::from_bitstring(bb);
+                    Ok(())
+                }
+                _ => Err(BuildError::Badarg),
             }
         }
     };
@@ -1257,8 +1265,8 @@ fn segment_bits<P: SchedulingPolicy>(
 /// Convert a [`BuildError`] into the right control-flow outcome.
 ///
 /// `Badarg` / `SystemLimit` branch to `fail` or, when `fail == NO_FAIL`, raise
-/// the matching exception. `Unaligned` is the documented sub-byte-result
-/// deferral and surfaces as an `UnsupportedInstruction`.
+/// the matching exception. There is no longer an unaligned variant: a sub-byte
+/// result is representable as `Repr::BitBinary` (chunk 3).
 fn finish_build_error<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -1266,10 +1274,6 @@ fn finish_build_error<P: SchedulingPolicy>(
     err: BuildError,
 ) -> Result<(), InterpError> {
     match err {
-        BuildError::Unaligned => Err(InterpError::UnsupportedInstruction {
-            opcode: 177, // bs_create_bin
-            name: "bs_create_bin: non-byte-aligned bitstring result (bitstring Repr deferred)",
-        }),
         BuildError::Badarg => raise_or_branch(
             process,
             module,

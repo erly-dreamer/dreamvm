@@ -340,6 +340,21 @@ static BS_TEST_TAIL2_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/bs_test_t
 static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 bit-binary chunk 3: sub-byte binary CONSTRUCTION results.
+// Mirror of bin_match_bits (chunk 2). Each clause constructs a genuinely
+// non-byte-aligned bitstring via bs_create_bin (BinaryBuilder::finish now
+// returns Term::bitstring, demoting byte-aligned results to Repr::Binary and
+// keeping sub-byte results as Repr::BitBinary; BuildError::Unaligned deleted).
+// Exercises sub-byte integer segments, a binary/bitstring segment over a
+// sub-byte BitBinary source (concat), appending a sub-byte field to a whole
+// binary, and the canonical-demote control (a byte-multiple construction comes
+// back as Repr::Binary). Each function re-matches the constructed value back
+// into the integers it was built from -- no bit_size/byte_size on a BitBinary
+// (those size BIFs are chunk 4).
+// ---------------------------------------------------------------------------
+static BIN_CONSTRUCT_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct_bits.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode-coverage: bs_skip_utf16 (opcode 141) + bs_skip_utf32 (opcode 143).
 // Exercises the skip (discard-without-binding) forms of the UTF-16 and UTF-32
 // match opcodes across big-endian and little-endian variants, BMP and
@@ -821,6 +836,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
         // v0.5 A2 binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
+        // v0.6 bit-binary chunk 3: sub-byte BitBinary construction results.
+        "bin_construct_bits" => BIN_CONSTRUCT_BITS_BEAM,
         // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
         "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
         // v0.6 maps:iterator/2 fun-comparator Order (HO routing).
@@ -977,6 +994,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bignum_inline",
         "bignum_literal",
         "bin_construct",
+        "bin_construct_bits",
         "bin_match",
         "bin_match_bits",
         "bs_skip_utf_test",

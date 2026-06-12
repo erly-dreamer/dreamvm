@@ -7,23 +7,21 @@
 //! `erts_new_bs_put_binary`, `erts_bs_put_utf8`, ...). DREAM mirrors it with
 //! [`BinaryBuilder`]: a growable bit buffer that each segment pushes into.
 //!
-//! # Bit-granular accumulation, byte-granular result
+//! # Bit-granular accumulation, bit-granular result
 //!
-//! Unlike the *match* side (A1), which reads from an externally-owned binary
-//! and so is constrained by the byte-granular `Repr::Binary`, the construct
-//! side owns its buffer. It can therefore accumulate sub-byte fields exactly
-//! as BEAM does -- a 1-bit flag here, a 7-bit length there -- packing them
-//! MSB-first across byte boundaries. This is what WebSocket frame-header
+//! The construct side owns its buffer, so it accumulates sub-byte fields
+//! exactly as BEAM does -- a 1-bit flag here, a 7-bit length there -- packing
+//! them MSB-first across byte boundaries. This is what WebSocket frame-header
 //! construction (`<<Fin:1, Op:4, Mask:1, Len:7, ...>>`) needs.
 //!
-//! The *result* is still subject to `Repr::Binary`'s byte granularity: when
-//! the accumulated length is a whole number of bytes the builder produces a
-//! `Term::binary`. When it is not (a genuine sub-byte bitstring like
-//! `<<1:1>>`), [`BinaryBuilder::finish`] returns [`BuildError::Unaligned`].
-//! This is the same deferral A1 documented for sub-byte *match* results: the
-//! bit-level bitstring `Repr` lands with the GC binary rework. The common
+//! [`BinaryBuilder::finish`] hands the accumulated bits to [`Term::bitstring`],
+//! which demotes a byte-aligned result to the `Repr::Binary` fast path (so
+//! every byte-aligned construction is byte-for-byte unchanged) and keeps a
+//! genuine sub-byte result like `<<1:1>>` as a `Repr::BitBinary`. The common
 //! acceptance-path shapes (HTTP responses, JSON, WS headers whose fields sum
-//! to a byte multiple) are all byte-aligned and unaffected.
+//! to a byte multiple) are all byte-aligned and unaffected; sub-byte
+//! constructions and bitstring concatenation that produces a sub-byte result
+//! now succeed instead of surfacing `UnsupportedInstruction`.
 //!
 //! OTP source: `erts/emulator/beam/erl_bits.c` (`erts_bs_put_integer:1019`,
 //! `erts_new_bs_put_binary:1209`, `erts_bs_put_utf8:1330`,
@@ -31,15 +29,13 @@
 
 use num_bigint::{BigInt as NumBigInt, Sign};
 
-use crate::{Repr, Term};
+use crate::{BitBinary, Repr, Term};
 
 /// Why a binary-construction segment or the final result could not be built.
 ///
 /// `Badarg` maps to an `error:badarg` exception (a segment value of the wrong
 /// type, a bad UTF codepoint, a negative size). `SystemLimit` maps to
 /// `error:system_limit` (a size that exceeds what a binary can hold).
-/// `Unaligned` is the documented deferral: a non-byte-aligned bitstring
-/// result that `Repr::Binary` cannot represent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildError {
     /// The segment value had the wrong type, the size was negative, or a
@@ -48,11 +44,6 @@ pub enum BuildError {
     /// The requested size exceeds the maximum a binary can hold. OTP raises
     /// `error:system_limit` (`erl_bits.c` `ERTS_SYS_BUILD_BINARY` checks).
     SystemLimit,
-    /// The accumulated result is not a whole number of bytes, so it cannot be
-    /// represented by DREAM's byte-granular `Repr::Binary`. Tracked as a
-    /// deferral pending the bit-level bitstring representation (the GC binary
-    /// rework); see the module docs.
-    Unaligned,
 }
 
 /// Endianness for an integer/float/utf16/utf32 construction segment.
@@ -152,6 +143,26 @@ impl BinaryBuilder {
         }
     }
 
+    /// A builder seeded from an existing [`BitBinary`] view's significant bits,
+    /// for a `/bitstring` append whose accumulator is sub-byte
+    /// (`<<Acc/bitstring, ...>>`). The bits are re-packed offset-0 (MSB-first)
+    /// so subsequent segments append seamlessly. Unlike [`from_vec`] this is
+    /// O(bit_len) -- a sub-byte accumulator cannot be moved by Vec header.
+    ///
+    /// [`from_vec`]: BinaryBuilder::from_vec
+    pub fn from_bitstring(source: &BitBinary) -> Self {
+        let mut builder = BinaryBuilder::new();
+        let offset = source.bit_offset();
+        let data = source.data();
+        for i in 0..source.bit_len() {
+            let abs = offset + i;
+            let byte = data[(abs / 8) as usize];
+            let bit = (byte >> (7 - (abs % 8))) & 1;
+            builder.push_bit(bit);
+        }
+        builder
+    }
+
     /// The number of significant bits accumulated so far.
     #[inline]
     pub fn bit_len(&self) -> usize {
@@ -240,23 +251,48 @@ impl BinaryBuilder {
         Ok(())
     }
 
-    /// Append a whole binary segment's bytes. The source must be a binary
-    /// term; `size_bits` is `None` for the `all` case (the whole binary) or
-    /// `Some(n)` for a fixed `n`-bit prefix.
+    /// Append a (bit)string segment's bits. The source may be a byte-aligned
+    /// binary (`Repr::Binary`) or a sub-byte bitstring (`Repr::BitBinary`);
+    /// `size_bits` is `None` for the `all` case (the whole source) or `Some(n)`
+    /// for a fixed `n`-bit prefix. `unit` is the segment's unit (8 for
+    /// `/binary`, 1 for `/bitstring`): in the `all` case the source bit length
+    /// must be a multiple of `unit` or OTP raises `badarg` (a sub-byte source in
+    /// a `/binary` segment).
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_new_bs_put_binary`.
+    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_binary:1271`
+    /// (fixed size: `num_bits > size` -> badarg) and `erts_bs_put_binary_all`
+    /// (the `all` case: `size % unit != 0` -> badarg). Both read the source via
+    /// `ERTS_GET_BITSTRING(base, offset, size)`, so a sub-byte bitstring source
+    /// copies from its bit offset exactly like DREAM's `BitBinary` view.
     pub fn push_binary(
         &mut self,
         value: &Term,
         size_bits: Option<usize>,
+        unit: u32,
     ) -> Result<(), BuildError> {
-        let bytes = match &value.0 {
-            Repr::Binary(b) => b.as_slice(),
+        // Source bits: (backing bytes, first significant bit, significant len).
+        // A `Repr::Binary` is offset 0; a `Repr::BitBinary` carries its own
+        // bit offset (and is never byte-aligned, per the canonical-repr
+        // invariant). Anything else is a type error.
+        let (bytes, src_offset, avail_bits) = match &value.0 {
+            Repr::Binary(b) => (b.as_slice(), 0usize, b.len() * 8),
+            Repr::BitBinary(bb) => (
+                bb.data().as_ref(),
+                bb.bit_offset() as usize,
+                bb.bit_len() as usize,
+            ),
             _ => return Err(BuildError::Badarg),
         };
-        let avail_bits = bytes.len() * 8;
         let take_bits = match size_bits {
-            None => avail_bits,
+            None => {
+                // `all`: the whole source. OTP's put_binary_all rejects a
+                // source whose bit length is not a multiple of the segment
+                // unit (a sub-byte source in a `/binary` (unit 8) segment).
+                if unit > 1 && !avail_bits.is_multiple_of(unit as usize) {
+                    return Err(BuildError::Badarg);
+                }
+                avail_bits
+            }
             Some(n) => {
                 if n > avail_bits {
                     // Requesting more bits than the source holds: badarg, as
@@ -267,17 +303,24 @@ impl BinaryBuilder {
             }
         };
         self.check_capacity(take_bits as u64)?;
-        // Fast path: byte-aligned destination + whole-byte source slice.
-        if self.bit_len.is_multiple_of(8) && take_bits.is_multiple_of(8) {
+        // Fast path: byte-aligned destination + byte-aligned whole-byte source
+        // slice (the common `Repr::Binary` case).
+        if self.bit_len.is_multiple_of(8)
+            && src_offset.is_multiple_of(8)
+            && take_bits.is_multiple_of(8)
+        {
+            let start = src_offset / 8;
             let n = take_bits / 8;
-            self.bytes.extend_from_slice(&bytes[..n]);
+            self.bytes.extend_from_slice(&bytes[start..start + n]);
             self.bit_len += take_bits;
             return Ok(());
         }
-        // Slow path: copy bit by bit (sub-byte source or unaligned dest).
+        // Slow path: copy bit by bit (sub-byte source, sub-byte offset, or
+        // unaligned destination).
         for i in 0..take_bits {
-            let byte = bytes[i / 8];
-            let bit = (byte >> (7 - (i % 8))) & 1;
+            let abs = src_offset + i;
+            let byte = bytes[abs / 8];
+            let bit = (byte >> (7 - (abs % 8))) & 1;
             self.push_bit(bit);
         }
         Ok(())
@@ -291,7 +334,7 @@ impl BinaryBuilder {
         let cp = codepoint(value)?;
         let mut buf = [0u8; 4];
         let s = cp.encode_utf8(&mut buf);
-        self.push_binary(&Term::binary(s.as_bytes().to_vec()), None)
+        self.push_binary(&Term::binary(s.as_bytes().to_vec()), None, 1)
     }
 
     /// Append a UTF-16 encoded codepoint in the requested byte order.
@@ -310,7 +353,7 @@ impl BinaryBuilder {
                 bytes.extend_from_slice(&unit.to_be_bytes());
             }
         }
-        self.push_binary(&Term::binary(bytes), None)
+        self.push_binary(&Term::binary(bytes), None, 1)
     }
 
     /// Append a UTF-32 encoded codepoint (a single 32-bit code unit) in the
@@ -327,7 +370,7 @@ impl BinaryBuilder {
         } else {
             word.to_be_bytes()
         };
-        self.push_binary(&Term::binary(bytes.to_vec()), None)
+        self.push_binary(&Term::binary(bytes.to_vec()), None, 1)
     }
 
     /// Append an IEEE-754 float segment of `num_bits` bits (16, 32, or 64).
@@ -375,7 +418,7 @@ impl BinaryBuilder {
             }
             _ => return Err(BuildError::Badarg),
         };
-        self.push_binary(&Term::binary(bytes), None)
+        self.push_binary(&Term::binary(bytes), None, 1)
     }
 
     /// Append a literal string segment's raw bytes (the `string` segment type,
@@ -383,7 +426,7 @@ impl BinaryBuilder {
     ///
     /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_string`.
     pub fn push_string(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
-        self.push_binary(&Term::binary(bytes.to_vec()), None)
+        self.push_binary(&Term::binary(bytes.to_vec()), None, 1)
     }
 
     /// Reject a cumulative or per-segment size that exceeds [`MAX_BITS`].
@@ -397,16 +440,16 @@ impl BinaryBuilder {
         Ok(())
     }
 
-    /// Finish construction, producing a binary term.
+    /// Finish construction, producing the canonical bitstring term.
     ///
-    /// Returns [`BuildError::Unaligned`] if the accumulated length is not a
-    /// whole number of bytes -- the sub-byte bitstring result `Repr::Binary`
-    /// cannot represent (a documented deferral; see the module docs).
-    pub fn finish(self) -> Result<Term, BuildError> {
-        if !self.bit_len.is_multiple_of(8) {
-            return Err(BuildError::Unaligned);
-        }
-        Ok(Term::binary(self.bytes))
+    /// The accumulated bits live offset-0 within `self.bytes`, so this hands
+    /// them to [`Term::bitstring`], which demotes a byte-aligned result back to
+    /// the `Repr::Binary` fast path (so every byte-aligned construction is
+    /// unchanged) and keeps a genuine sub-byte result (e.g. `<<1:1>>`) as a
+    /// `Repr::BitBinary`. There is no longer any unaligned error path: a
+    /// sub-byte result is now representable.
+    pub fn finish(self) -> Term {
+        Term::bitstring(self.bytes.into(), 0, self.bit_len as u64)
     }
 }
 
@@ -577,7 +620,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(258), 16, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![1, 2]));
+        assert_eq!(b.finish(), Term::binary(vec![1, 2]));
     }
 
     #[test]
@@ -593,7 +636,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![2, 1]));
+        assert_eq!(b.finish(), Term::binary(vec![2, 1]));
     }
 
     #[test]
@@ -602,7 +645,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(-1), 8, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![255]));
+        assert_eq!(b.finish(), Term::binary(vec![255]));
     }
 
     #[test]
@@ -611,7 +654,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(256), 8, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0]));
+        assert_eq!(b.finish(), Term::binary(vec![0]));
     }
 
     #[test]
@@ -628,25 +671,25 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(7), 8, BuildFlags::default())
             .unwrap();
-        b.push_binary(&Term::binary(vec![0xAA, 0xBB]), None)
+        b.push_binary(&Term::binary(vec![0xAA, 0xBB]), None, 8)
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![7, 0xAA, 0xBB]));
+        assert_eq!(b.finish(), Term::binary(vec![7, 0xAA, 0xBB]));
     }
 
     #[test]
     fn binary_fixed_prefix() {
         // take 8 bits (1 byte) of a 2-byte binary.
         let mut b = BinaryBuilder::new();
-        b.push_binary(&Term::binary(vec![0xDE, 0xAD]), Some(8))
+        b.push_binary(&Term::binary(vec![0xDE, 0xAD]), Some(8), 8)
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0xDE]));
+        assert_eq!(b.finish(), Term::binary(vec![0xDE]));
     }
 
     #[test]
     fn binary_fixed_more_than_available_is_badarg() {
         let mut b = BinaryBuilder::new();
         assert_eq!(
-            b.push_binary(&Term::binary(vec![0xDE]), Some(16)),
+            b.push_binary(&Term::binary(vec![0xDE]), Some(16), 8),
             Err(BuildError::Badarg)
         );
     }
@@ -667,16 +710,93 @@ mod tests {
         b.push_integer(&Term::int(5), 7, BuildFlags::default())
             .unwrap();
         assert_eq!(b.bit_len(), 16);
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0x81, 0x05]));
+        assert_eq!(b.finish(), Term::binary(vec![0x81, 0x05]));
     }
 
     #[test]
-    fn sub_byte_result_is_unaligned() {
-        // <<1:1>> -- a single bit cannot be a byte-granular binary.
+    fn sub_byte_result_is_bitbinary() {
+        // <<1:1>> -- a single bit is a genuine sub-byte bitstring, now kept as
+        // a Repr::BitBinary (1 significant bit, the value 1 in the MSB).
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(1), 1, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish(), Err(BuildError::Unaligned));
+        let term = b.finish();
+        let bb = term
+            .as_bit_binary()
+            .expect("a 1-bit result is a sub-byte BitBinary, not a Binary");
+        assert_eq!(bb.bit_len(), 1);
+        assert_eq!(bb.bit_offset(), 0);
+        // The single significant bit is set: data[0] high bit == 1 (0x80).
+        assert_eq!(bb.data()[0] & 0x80, 0x80);
+    }
+
+    #[test]
+    fn ten_bit_result_round_trips_as_bitbinary() {
+        // <<5:3, 17:5, 3:2>> -- 10 significant bits, matching OTP 29.0.1.
+        let mut b = BinaryBuilder::new();
+        b.push_integer(&Term::int(5), 3, BuildFlags::default())
+            .unwrap();
+        b.push_integer(&Term::int(17), 5, BuildFlags::default())
+            .unwrap();
+        b.push_integer(&Term::int(3), 2, BuildFlags::default())
+            .unwrap();
+        let term = b.finish();
+        let bb = term.as_bit_binary().expect("10 bits is sub-byte");
+        assert_eq!(bb.bit_len(), 10);
+        // bits MSB-first: 101 10001 11 -> bytes 0b1011_0001, 0b11xxxxxx.
+        assert_eq!(bb.data()[0], 0b1011_0001);
+        assert_eq!(bb.data()[1] & 0b1100_0000, 0b1100_0000);
+    }
+
+    #[test]
+    fn concat_two_sub_byte_bitstrings() {
+        // <<A/bitstring, B/bitstring>> with A = <<5:3>>, B = <<2:6>>.
+        // Build the two sub-byte sources, then concat. OTP 29.0.1: 9 bits,
+        // re-matching as <<5:3, 2:6>>.
+        let mut ba = BinaryBuilder::new();
+        ba.push_integer(&Term::int(5), 3, BuildFlags::default())
+            .unwrap();
+        let a = ba.finish();
+        let mut bb = BinaryBuilder::new();
+        bb.push_integer(&Term::int(2), 6, BuildFlags::default())
+            .unwrap();
+        let b = bb.finish();
+
+        let mut cat = BinaryBuilder::new();
+        // unit 1 = /bitstring: a sub-byte source is allowed.
+        cat.push_binary(&a, None, 1).unwrap();
+        cat.push_binary(&b, None, 1).unwrap();
+        let term = cat.finish();
+        let cbb = term.as_bit_binary().expect("9 bits is sub-byte");
+        assert_eq!(cbb.bit_len(), 9);
+        // bits MSB-first: 101 (5:3) then 000010 (2:6) -> 1010_0001 0xxxxxxx.
+        assert_eq!(cbb.data()[0], 0b1010_0001);
+        assert_eq!(cbb.data()[1] & 0b1000_0000, 0);
+    }
+
+    #[test]
+    fn binary_segment_rejects_sub_byte_source() {
+        // <<X/binary>> with X = <<5:3>> -- /binary is unit 8, a sub-byte
+        // source is badarg (OTP erts_bs_put_binary_all: size % unit != 0).
+        let mut bx = BinaryBuilder::new();
+        bx.push_integer(&Term::int(5), 3, BuildFlags::default())
+            .unwrap();
+        let x = bx.finish();
+        let mut b = BinaryBuilder::new();
+        assert_eq!(b.push_binary(&x, None, 8), Err(BuildError::Badarg));
+    }
+
+    #[test]
+    fn append_bit_to_binary() {
+        // <<Bin/binary, 1:1>> with Bin = <<255>> -- 9 bits.
+        let mut b = BinaryBuilder::from_prefix(&[255]);
+        b.push_integer(&Term::int(1), 1, BuildFlags::default())
+            .unwrap();
+        let term = b.finish();
+        let bb = term.as_bit_binary().expect("9 bits is sub-byte");
+        assert_eq!(bb.bit_len(), 9);
+        assert_eq!(bb.data()[0], 0xFF);
+        assert_eq!(bb.data()[1] & 0x80, 0x80);
     }
 
     #[test]
@@ -684,7 +804,7 @@ mod tests {
         // <<16#20AC/utf8>> (euro sign) = <<0xE2, 0x82, 0xAC>>.
         let mut b = BinaryBuilder::new();
         b.push_utf8(&Term::int(0x20AC)).unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0xE2, 0x82, 0xAC]));
+        assert_eq!(b.finish(), Term::binary(vec![0xE2, 0x82, 0xAC]));
     }
 
     #[test]
@@ -699,7 +819,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_utf16(&Term::int(0x20AC), BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0x20, 0xAC]));
+        assert_eq!(b.finish(), Term::binary(vec![0x20, 0xAC]));
     }
 
     #[test]
@@ -714,7 +834,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0x41, 0, 0, 0]));
+        assert_eq!(b.finish(), Term::binary(vec![0x41, 0, 0, 0]));
     }
 
     #[test]
@@ -723,10 +843,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_float(&Term(Repr::Float(1.0)), 64, BuildFlags::default())
             .unwrap();
-        assert_eq!(
-            b.finish().unwrap(),
-            Term::binary(1.0f64.to_be_bytes().to_vec())
-        );
+        assert_eq!(b.finish(), Term::binary(1.0f64.to_be_bytes().to_vec()));
     }
 
     #[test]
@@ -734,10 +851,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_float(&Term::int(2), 64, BuildFlags::default())
             .unwrap();
-        assert_eq!(
-            b.finish().unwrap(),
-            Term::binary(2.0f64.to_be_bytes().to_vec())
-        );
+        assert_eq!(b.finish(), Term::binary(2.0f64.to_be_bytes().to_vec()));
     }
 
     /// `<<F:16/float>>` round-to-nearest, ties-to-even, matching C BEAM.
@@ -764,7 +878,7 @@ mod tests {
             b.push_float(&Term(Repr::Float(value)), 16, BuildFlags::default())
                 .unwrap();
             assert_eq!(
-                b.finish().unwrap(),
+                b.finish(),
                 Term::binary(want.to_vec()),
                 "f16 RNE for N={n} (value {value})"
             );
@@ -852,7 +966,7 @@ mod tests {
         let mut b = BinaryBuilder::from_prefix(&[1, 2]);
         b.push_integer(&Term::int(8), 8, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![1, 2, 8]));
+        assert_eq!(b.finish(), Term::binary(vec![1, 2, 8]));
     }
 
     #[test]
@@ -862,7 +976,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::bigint_or_int(big), 72, BuildFlags::default())
             .unwrap();
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![0xFF; 9]));
+        assert_eq!(b.finish(), Term::binary(vec![0xFF; 9]));
     }
 
     /// `from_vec` takes ownership without copying.
@@ -885,7 +999,7 @@ mod tests {
         // The bit_len and bytes are correct.
         assert_eq!(b.bit_len(), 24); // 3 bytes * 8
         // Finish to get the term; content is preserved.
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![1, 2, 3]));
+        assert_eq!(b.finish(), Term::binary(vec![1, 2, 3]));
 
         // Separately verify that capacity is preserved through the builder:
         let mut bytes2 = Vec::with_capacity(hint);
@@ -897,7 +1011,7 @@ mod tests {
         bytes2.extend_from_slice(&[42u8; 10]);
         let mut b2 = BinaryBuilder::from_vec(bytes2);
         // Appending bytes up to the hint should not reallocate (the capacity is there).
-        b2.push_binary(&Term::binary(vec![0xFFu8; 50]), None)
+        b2.push_binary(&Term::binary(vec![0xFFu8; 50]), None, 8)
             .unwrap();
         assert_eq!(b2.bit_len(), (10 + 50) * 8);
         // Capacity persisted across the move (no realloc needed for small appends).
@@ -913,7 +1027,7 @@ mod tests {
     fn with_capacity_starts_empty_has_reserved_space() {
         let b = BinaryBuilder::with_capacity(128);
         assert_eq!(b.bit_len(), 0);
-        assert_eq!(b.finish().unwrap(), Term::binary(vec![]));
+        assert_eq!(b.finish(), Term::binary(vec![]));
     }
 
     /// Simulated `<<Acc/binary, B:8>>` loop using `from_vec` (the fast path).
@@ -934,7 +1048,7 @@ mod tests {
             let mut b = BinaryBuilder::from_vec(vec);
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
-            vec = match b.finish().unwrap().into_repr() {
+            vec = match b.finish().into_repr() {
                 crate::Repr::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };
@@ -949,7 +1063,7 @@ mod tests {
             );
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
-            slow_acc = match b.finish().unwrap().into_repr() {
+            slow_acc = match b.finish().into_repr() {
                 crate::Repr::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };

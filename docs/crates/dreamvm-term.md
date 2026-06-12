@@ -193,26 +193,35 @@ identity remains in erly.
 - **`pub struct BinaryBuilder`** (module `binary_builder`) -- the
   construct/produce side: a growable bit buffer that `bs_create_bin`
   segments push into MSB-first. Methods: `new`, `from_prefix` (the
-  `<<Acc/binary, ...>>` append case), `push_integer`, `push_binary`,
-  `push_utf8`/`push_utf16`/`push_utf32`, `push_float`, `push_string`,
-  `bit_len`, and `finish`. Mirrors OTP's `erl_bits.c` put primitives
-  (`erts_bs_put_integer:1019`, `erts_new_bs_put_binary`,
-  `erts_bs_put_utf8:1330`, `erts_bs_put_utf16:1378`, `erts_bs_put_float`).
+  `<<Acc/binary, ...>>` append case), `from_bitstring` (the
+  `<<Acc/bitstring, ...>>` append over a sub-byte accumulator),
+  `push_integer`, `push_binary`, `push_utf8`/`push_utf16`/`push_utf32`,
+  `push_float`, `push_string`, `bit_len`, and `finish`. Mirrors OTP's
+  `erl_bits.c` put primitives (`erts_bs_put_integer:1019`,
+  `erts_bs_put_binary:1271`, `erts_bs_put_utf8:1330`,
+  `erts_bs_put_utf16:1378`, `erts_bs_put_float`).
 - **`pub struct BuildFlags`** -- construction endianness
   (`little`/`native`). `signed` is intentionally absent: it does not
   affect the two's-complement bit layout and the compiler drops it from
   `bs_create_bin` segments (`beam_ssa_codegen.erl` `bs_args`).
 - **`pub enum BuildError`** -- `Badarg` (bad segment value type, negative
-  size, bad UTF codepoint), `SystemLimit` (size exceeds the binary cap),
-  and `Unaligned` (a non-byte-aligned bitstring *result*; see Deferred).
+  size, bad UTF codepoint, or a sub-byte source in a `/binary` (unit 8)
+  segment) and `SystemLimit` (size exceeds the binary cap). The former
+  `Unaligned` variant was removed in bit-binary chunk 3: a non-byte-
+  aligned *result* is now a representable `Repr::BitBinary`, not an error.
 
   The builder accumulates *bit-granularly* (sub-byte fields pack across
   byte boundaries, so a WS-frame header `<<Fin:1, Op:4, Mask:1, Len:7>>`
-  builds correctly), but `finish` materialises a byte-granular
-  `Repr::Binary`, so a result that is not a whole number of bytes returns
-  `Unaligned`. Integer construction is bit-exact against
-  `erts_bs_put_integer` (`erl_bits.c:1019`): MSB-first layout, big/little
-  byte order, two's-complement truncation to the field width.
+  builds correctly). `finish` hands the bits to `Term::bitstring`, which
+  demotes a byte-aligned result to the `Repr::Binary` fast path and keeps
+  a sub-byte result (e.g. `<<1:1>>`) as a `Repr::BitBinary`. `push_binary`
+  accepts both a `Repr::Binary` and a sub-byte `Repr::BitBinary` source
+  (the latter for bitstring concatenation, `<<A/bitstring, B/bitstring>>`),
+  reading from the source's bit offset; the `all`-case `unit` alignment
+  check mirrors `erts_bs_put_binary_all` (`size % unit != 0` -> badarg).
+  Integer construction is bit-exact against `erts_bs_put_integer`
+  (`erl_bits.c:1019`): MSB-first layout, big/little byte order,
+  two's-complement truncation to the field width.
 
 ## Out of scope
 
@@ -300,23 +309,20 @@ identity remains in erly.
   `compare_flatmap_atom_keys` (~line 1536); comment at line 1999: "All keys
   are sorted in term order except atoms which are sorted by atom index."
 
-- **Bit-level binaries (bitstrings / non-byte-aligned *results*).**
-  `Repr::Binary` is still byte-granular (`Vec<u8>`). Both the match side
-  (v0.5 A1, `BinaryMatchContext`) and the construct side (v0.5 A2,
-  `BinaryBuilder`) track bit offsets *internally* so the bit math is
-  exact -- a sub-byte construction like a WS-frame header packs correctly
-  across byte boundaries -- but they can only materialise a *result* that
-  is byte-aligned and a whole number of bytes. A non-byte-aligned
-  `binary`/`get_tail` match result returns `BitExtractError::Unaligned`,
-  and a non-byte-aligned construction result returns
-  `BuildError::Unaligned`; the interpreter surfaces both as
-  `UnsupportedInstruction` rather than wrong bytes. *Engineering reason:*
-  the bit-level heap-binary / refc-binary / sub-binary representation is
-  owned by the GC binary rework. The common HTTP/header/proc_lib/logger
-  and HTTP-response/JSON/WS-encode shapes are byte-aligned and fully
-  supported; only a genuine sub-byte bitstring *value* (`<<1:1>>` as a
-  standalone term) is a deliberate, documented deferral, and it is not on
-  the v0.5 acceptance path.
+- **Bit-level binaries (bitstrings / non-byte-aligned values).** A
+  genuine sub-byte bitstring value is now represented as
+  `Repr::BitBinary` (`bit_binary` module), a bit-offset/bit-length view
+  over shared `Arc<[u8]>` backing bytes (the bit-binary chunks; see
+  `docs/design/bit-level-binary-representation.md`). The canonical-repr
+  invariant keeps a byte-aligned, whole-byte value as `Repr::Binary`:
+  `Term::bitstring` demotes any byte-aligned view back to the fast path.
+  Both the match side (`BinaryMatchContext::slice_bits`, chunk 2) and the
+  construct side (`BinaryBuilder::finish`, chunk 3) return the canonical
+  repr -- a sub-byte `binary`/`get_tail`/`bs_create_bin` result is a real
+  `BitBinary`, no longer an `Unaligned` error. The remaining bit-binary
+  work is the type-test/size BIFs over a `BitBinary` (`is_binary`,
+  `bit_size`, `byte_size`; chunk 4) and the `Repr::Binary`-consumer audit
+  (ETF, ETS keys, `binary_to_list`; chunk 5) -- tracked in the design doc.
 
 ## Definition of done
 

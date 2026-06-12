@@ -762,10 +762,10 @@ Opcodes implemented:
   codepoint/int/float reads in a clause that also binds a sub-byte tail
   (`bs_get_integer2` unaligned, `bs_get_utf8`/`utf16`, `bs_get_float2`) now
   succeed because the clause as a whole is representable. Fixture:
-  `bin_match_bits.beam`. The construct side (`bs_create_bin` sub-byte result,
-  `BuildError::Unaligned`) remains deferred to chunk 3, and the
-  `is_binary`/`is_bitstring`/`bit_size`/`byte_size` BIFs over a `BitBinary` to
-  chunk 4 (see `docs/design/bit-level-binary-representation.md`).
+  `bin_match_bits.beam`. The construct side (`bs_create_bin` sub-byte result)
+  landed in chunk 3 (see the construct section below); the
+  `is_binary`/`is_bitstring`/`bit_size`/`byte_size` BIFs over a `BitBinary`
+  remain chunk 4 (see `docs/design/bit-level-binary-representation.md`).
 - **`utf8`/`utf16`/`utf32` match segments.** These do *not* appear in the
   OTP 28 `bs_match` command set -- the compiler emits separate
   `bs_get_utf8`/`bs_get_utf16`/`bs_get_utf32` opcodes for them. Those
@@ -784,7 +784,9 @@ backed by `dreamvm_term::BinaryBuilder`. The single opcode is
 `bs_create_bin`, the OTP 25+ combined construction instruction; its
 segment list is decoded in `dreamvm-ir` into typed `BsConstructSegment`s
 and appended left-to-right into a `BinaryBuilder`, which is `finish`ed into
-a `Repr::Binary` written to the destination register.
+the canonical bitstring term written to the destination register -- a
+`Repr::Binary` for a byte-aligned result, a `Repr::BitBinary` for a genuine
+sub-byte result (bit-binary chunk 3).
 
 **Verified against OTP 29.0.1:** binary construction emits *only*
 `bs_create_bin`. The legacy `bs_init*` / `bs_put_integer` / `bs_put_binary`
@@ -797,24 +799,23 @@ Segment types landed: `integer` (big/little/native, size, unit;
 two's-complement truncation per `erts_bs_put_integer`, `erl_bits.c:1019`),
 `binary`/`bytes` (`all` + fixed prefix), `utf8`/`utf16`/`utf32`, `float`
 (16/32/64-bit, big/little), `string` (literal bytes), and
-`append`/`private_append` (`<<Acc/binary, ...>>` -- seeds the builder from
-the source binary's bytes). A bad segment value raises `badarg`; an
-over-large size raises `system_limit`; both branch to the opcode's `fail`
-label or raise directly when `fail == NO_FAIL`.
+`append`/`private_append` (`<<Acc/binary, ...>>` and
+`<<Acc/bitstring, ...>>` -- seeds the builder from the source's bits, via
+`from_vec`/`from_prefix` for a byte-aligned accumulator and `from_bitstring`
+for a sub-byte one). A bad segment value raises `badarg` -- including a
+sub-byte source in a `/binary` (unit 8) segment, per
+`erts_bs_put_binary_all` (`erl_bits.c:1297`); an over-large size raises
+`system_limit`; both branch to the opcode's `fail` label or raise directly
+when `fail == NO_FAIL`.
 
-The builder accumulates **bit-granularly**, so a sub-byte WebSocket frame
-header (`<<Fin:1, 0:3, Op:4, 0:1, Len:7>>` = 16 bits) packs correctly across
-byte boundaries and yields a normal byte-aligned binary.
-
-**Deferred (with engineering reason) -- v0.6-IN:**
-- **Non-byte-aligned construction *result*.** When the accumulated segments
-  do not sum to a whole number of bytes (a genuine sub-byte bitstring like
-  `<<1:1>>` as a standalone value), `BinaryBuilder::finish` returns
-  `BuildError::Unaligned` and the handler raises `UnsupportedInstruction`
-  rather than fabricating bytes. v0.6-IN. *Engineering reason:* same as
-  the match side -- the bit-level bitstring `Repr` is owned by the GC
-  binary rework. The acceptance path (HTTP responses, JSON via jason, WS
-  frame encoding) is byte-aligned and fully supported.
+The builder accumulates **bit-granularly**. `BinaryBuilder::finish` returns
+`Term::bitstring`, which demotes a byte-aligned result (a sub-byte WebSocket
+frame header `<<Fin:1, 0:3, Op:4, 0:1, Len:7>>` = 16 bits) to `Repr::Binary`
+and keeps a genuine sub-byte result (`<<1:1>>`, `<<A/bitstring, B/bitstring>>`
+summing to a non-byte total) as a `Repr::BitBinary` (bit-binary chunk 3).
+There is no longer an unaligned error path -- a sub-byte construction result
+is representable, no longer `UnsupportedInstruction`. Fixture:
+`bin_construct_bits.beam`.
 
 ### v0.5 A3: float-arithmetic opcode family
 
