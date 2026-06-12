@@ -28,6 +28,21 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
     a function body, the `CallExt`/`Apply` sites, never as a bare top-level tail
     call), so per `resilience.md` it fails fast rather than fabricating a
     synthetic continuation. A future need can add a top-level resume frame.
+  - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
+    intercept (`op_nif_start_bif_intercept`, the local-call arm for a
+    `-nifs`-declared function whose MFA resolves to a native BIF) threads
+    `BifReturn::Trap` and `BifReturn::ApplyFunCall` the same way the
+    `CallExtOnly` tail-BIF arms do: the opcode is a tail-return shape (the
+    function entry stands in for the BIF), so on a trap it pops the caller
+    frame, sets `resume_ip` to the caller's return address, and returns
+    `InterpError::Trapped { resume_ip, future }` (or `ApplyFunRequested`).
+    Pre-fix the Trap arm dropped the future and raised a synthetic
+    `nif_intercept_trap_unsupported` exception -- a latent VM-crash for any
+    async NIF-intercepted BIF reached via a local call (`prim_tty:read_nif/3`
+    had this shape before its 2026-06-11 sync-read reshape). The bare
+    top-level tail-call edge fails fast with
+    `nif_intercept_trap_from_top_level_tail_call`, same rationale as the
+    `CallExtOnly` case above.
 - **Reduction charging (K3).** The BIF-dispatch sites now charge the BIF's
   declared `cost` (policy-scaled, the `#[bif]`-macro formula) -- previously a
   direct-dispatch BIF cost only its `CallExt` opcode's 1 reduction. The ETS

@@ -6700,42 +6700,77 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.tail_return_step()
             }
             Ok(BifReturn::Trap(future)) => {
-                // A `-nifs([...])` body invoked via local call cannot
-                // park the process the way a Trap-returning BIF expects
-                // because there is no `CallExt` follow-on instruction
-                // whose IP can act as the resume point: the function
-                // entry IS the resume point, and re-entering it would
-                // re-dispatch the BIF in a loop. The trap shape is
-                // designed for the `CallExt`/`CallExtOnly` paths where
-                // `ip + 1` is a real post-call instruction.
-                //
-                // None of the currently-registered `-nifs` BIFs trap
-                // (prim_tty's surface is synchronous; prim_file uses
-                // dedicated CallExt-routed BIFs for the async paths).
-                // If a future `-nifs([...])` BIF needs to trap, the
-                // intercept needs a synthetic resume IP -- a follow-up
-                // when that requirement actually surfaces. For now,
-                // failing loud here is safer than silently losing the
-                // future.
-                std::mem::drop(future);
-                Err(InterpError::Exception(dreamvm_error::Exception::error(
-                    Term::atom(
-                        erly_symbols::Atom::from_utf8(b"nif_intercept_trap_unsupported")
-                            .expect("valid ASCII atom"),
-                    ),
-                )))
+                // An async NIF-intercepted BIF reached via a LOCAL call
+                // (`call`/`call_only` to the `-nifs([...])` function entry)
+                // must suspend+resume like any trapping BIF, not crash and
+                // not lose the future. The resume point is the *caller's*
+                // return address -- exactly where the synchronous `Term`
+                // arm resumes via `tail_return_step` (the intercept is a
+                // tail-return shape: the function entry stands in for the
+                // BIF, so control returns to the caller, never re-enters the
+                // entry). This mirrors the `CallExtOnly` tail-BIF Trap arm
+                // (`op_call_ext_only`), which pops the caller frame and
+                // returns `InterpError::Trapped { resume_ip }`.
+                match self.process.call_stack.pop() {
+                    Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                        std::mem::drop(future);
+                        Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
+                            name: "nif_intercept_trap_from_top_level_tail_call",
+                        })
+                    }
+                    Some(frame) => {
+                        self.process.y_top = frame.caller_y_top;
+                        self.process.ip = frame.return_ip;
+                        if let Some(cm) = frame.return_module {
+                            self.cur_module = cm;
+                        }
+                        Err(InterpError::Trapped {
+                            resume_ip: self.process.ip,
+                            future: DebugFuture(future),
+                        })
+                    }
+                    None => {
+                        std::mem::drop(future);
+                        Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
+                            name: "nif_intercept_trap_from_top_level_tail_call",
+                        })
+                    }
+                }
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
-                // Similar to `Trap`: an `ApplyFunCall` continuation
-                // expects a `CallExt` outer frame to resume into.
-                // No `-nifs([...])` BIF currently returns this shape;
-                // surface it as a hard fault if it ever does.
-                Err(InterpError::Exception(dreamvm_error::Exception::error(
-                    Term::atom(
-                        erly_symbols::Atom::from_utf8(b"nif_intercept_apply_fun_unsupported")
-                            .expect("valid ASCII atom"),
-                    ),
-                )))
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                // A higher-order NIF-intercepted BIF reached via a local
+                // call: pop the caller frame and request the closure run,
+                // mirroring the `CallExtOnly` tail-HO-BIF arm. No
+                // `-nifs([...])` BIF currently emits this shape (the NIF
+                // surface is sync I/O, not HO), but threading it keeps the
+                // arm honest rather than asserting unreachability on a path
+                // the type system permits.
+                match self.process.call_stack.pop() {
+                    Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                        Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
+                            name: "nif_intercept_apply_fun_from_top_level_tail_call",
+                        })
+                    }
+                    Some(frame) => {
+                        self.process.y_top = frame.caller_y_top;
+                        self.process.ip = frame.return_ip;
+                        if let Some(cm) = frame.return_module {
+                            self.cur_module = cm;
+                        }
+                        Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
+                            resume_ip: self.process.ip,
+                            cont: Box::new(cont),
+                        })
+                    }
+                    None => Err(InterpError::UnsupportedInstruction {
+                        opcode: 0,
+                        name: "nif_intercept_apply_fun_from_top_level_tail_call",
+                    }),
+                }
             }
             Err(exc) => Err(InterpError::Exception(exc)),
         }
@@ -24502,6 +24537,122 @@ mod tests {
             "after tail_uniform/0, rand_seed must be a state tuple; \
              got {seed_after_uniform:?} (pre-fix: `undefined` if drain was missing at CallExtOnly)"
         );
+    }
+
+    /// A `BifFn` that traps -- the shape `prim_tty:read_nif/3` had before the
+    /// 2026-06-11 sync-read reshape, and the shape any future async
+    /// NIF-intercepted BIF reached via a LOCAL call will hit. The future
+    /// resolves to a sentinel integer so the test can confirm it survived the
+    /// trap rather than being dropped.
+    fn trapping_test_bif(_args: &[Term]) -> Result<BifReturn, dreamvm_error::Exception> {
+        Ok(BifReturn::Trap(Box::pin(async { Ok(Term::from(4242i64)) })))
+    }
+
+    /// A trap-returning BIF reached via the `-nifs([...])` LOCAL-call intercept
+    /// (`Instruction::NifStartBifIntercept`) must suspend+resume like any
+    /// trapping BIF -- returning `InterpError::Trapped` with the caller's resume
+    /// IP -- rather than crashing or silently dropping the future.
+    ///
+    /// This is the latent VM-crash the fix removes. Pre-fix the `Trap` arm of
+    /// `op_nif_start_bif_intercept` dropped the future and raised
+    /// `error:nif_intercept_trap_unsupported`; post-fix it mirrors the
+    /// `op_call_ext_only` tail-BIF `Trap` arm (pop the caller frame, set the
+    /// resume IP, hand the future to the scheduler).
+    ///
+    /// The dispatch shape is real: a non-tail `Call` pushes the caller's return
+    /// frame, then jumps to the callee whose entry instruction is
+    /// `NifStartBifIntercept` -- exactly what `dreamvm-ir::lower` emits at the
+    /// head of a `-nifs([...])` function reached via a local `call`.
+    #[test]
+    fn nif_start_bif_intercept_traps_instead_of_crashing() {
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("nif_trap_test").unwrap();
+
+        // Register a trapping BIF and grab its BifRef (the index lower() would
+        // bake into the NifStartBifIntercept instruction at IR-lowering time).
+        let mut bif_table = BifTable::new();
+        bif_table.extend([(
+            "nif_trap_test",
+            "read_nif",
+            1u32,
+            1u32,
+            trapping_test_bif as dreamvm_error::BifFn,
+        )]);
+        let bif = bif_table
+            .lookup("nif_trap_test", "read_nif", 1)
+            .expect("the extended trapping BIF must resolve");
+
+        // caller/0 (entry Label(1)):
+        //   ip 0: Label(1)
+        //   ip 1: Call/1 -> Label(2)   (pushes ReturnFrame { return_ip: 2 })
+        //   ip 2: Return               (the caller continuation = resume target)
+        // read_nif/1 (entry Label(2)):
+        //   ip 3: Label(2)
+        //   ip 4: NifStartBifIntercept { bif, arity: 1 }
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Call {
+                arity: 1,
+                label: Label(2),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::NifStartBifIntercept { bif, arity: 1 },
+        ];
+        let mut label_offsets = HashMap::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets);
+
+        let mut process = make_process();
+        // Caller entry is the Call at offset 1 (offset 0 is its Label).
+        process.ip = 1;
+        // One argument for the NIF-intercepted BIF.
+        process.x_regs[0] = Term::from(7i64);
+
+        let result = dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, None, false);
+
+        // Pre-fix: Err(InterpError::Exception(nif_intercept_trap_unsupported))
+        //          (or a panic, depending on the arm) -- the future is lost.
+        // Post-fix: Err(InterpError::Trapped { resume_ip, future }) with the
+        //           resume IP pointing at the caller's continuation (the
+        //           `Return` at offset 2), and the future intact.
+        match result {
+            Err(InterpError::Trapped { resume_ip, future }) => {
+                assert_eq!(
+                    resume_ip, 2,
+                    "resume IP must be the caller's return address (the Return at \
+                     offset 2 that op_call's frame recorded as return_ip), not the \
+                     NIF entry"
+                );
+                // The IP must have been advanced to the resume point, and the
+                // caller's frame popped, exactly as the synchronous Term arm
+                // does via tail_return_step.
+                assert_eq!(process.ip, 2, "process IP must be set to the resume point");
+                assert!(
+                    process.call_stack.is_empty(),
+                    "the caller frame must be popped before parking the trap"
+                );
+                // The future must survive the trap (pre-fix it was dropped):
+                // resolve it and confirm it yields our sentinel value.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("build current-thread runtime");
+                let resolved = rt.block_on(future.0);
+                assert_eq!(
+                    resolved,
+                    Ok(Term::from(4242i64)),
+                    "the trapped future must be threaded through intact, not dropped"
+                );
+            }
+            other => panic!(
+                "a trap-returning NIF-intercepted BIF reached via a local call must \
+                 return InterpError::Trapped; got {other:?}"
+            ),
+        }
     }
 
     /// Stale `pending_pdict_writes` left from a previous dispatch cycle must NOT
