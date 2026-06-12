@@ -199,6 +199,37 @@ pub struct PendingIntrospect {
     pub reply: dreamvm_resources::cross_sched::IntrospectReply,
 }
 
+/// The in-flight fan-out state of a `soft_purge` / `purge` orchestration
+/// (observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+///
+/// `soft_purge` / `purge` cannot answer "does any process hold a live frame in
+/// the old instance of M?" synchronously: each candidate's live frames live in
+/// its own layer-7 `ProcessImpl`, reachable only when that process runs its own
+/// slot. So the purge BIF parks a `CheckProcessCode` request onto every
+/// candidate (the per-process `is_CP` frame scan), traps, and lets each target
+/// self-serve at its next slot. This struct -- parked on the orchestrator's
+/// `Process` -- holds the per-candidate reply cells so the trapped BIF can read
+/// the collected boolean verdicts when it resumes, then act (refuse / remove /
+/// kill) with the scheduler context back in hand.
+///
+/// The DREAM analogue of OTP's purge fan-out: OTP's `erts_code_purger` schedules
+/// an `ERTS_PSTT_CPC` system task on every process and collects the per-process
+/// verdicts before deciding (`erts_code_purger.erl::check_proc_code/4`).
+#[derive(Debug)]
+pub struct PendingPurgeScan {
+    /// The module being purged (name atom). Re-read on resume to drive the
+    /// code-server mutation / kills.
+    pub module: dreamvm_term::Term,
+    /// `true` for a hard `purge` (kills processes with live old frames); `false`
+    /// for a `soft_purge` (refuses if any live old frame exists).
+    pub is_hard: bool,
+    /// One `(pid, reply-cell)` per candidate process the scan was fanned out to.
+    /// Each cell is filled with a boolean `Term` by the target's serve point.
+    /// The trapped purge BIF resumes once every cell is filled and reads the
+    /// verdicts here.
+    pub replies: Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)>,
+}
+
 /// A point-in-time snapshot of the layer-6 GC counters
 /// `process_info(Pid, garbage_collection_info)` reports (observability O4c).
 ///
@@ -1451,6 +1482,15 @@ pub struct Process {
     /// interpreter drains it inline at slot entry.
     pub pending_introspect: Vec<PendingIntrospect>,
 
+    /// In-flight `soft_purge` / `purge` fan-out state (observability O4d).
+    ///
+    /// `Some` only while THIS process is trapped mid-purge awaiting the
+    /// per-candidate `check_process_code` replies. The purge BIF parks it on the
+    /// first call (fan-out), traps, and re-reads + clears it on resume to decide
+    /// the verdict. `None` for every process not currently driving a purge (the
+    /// universal common case). See [`PendingPurgeScan`].
+    pub pending_purge_scan: Option<PendingPurgeScan>,
+
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
     /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
@@ -1626,6 +1666,7 @@ impl Process {
             rand_state: None,
             pending_pdict_writes: Vec::new(),
             pending_introspect: Vec::new(),
+            pending_purge_scan: None,
             initial_call: None,
             reductions: 0,
             last_calls: VecDeque::new(),

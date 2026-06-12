@@ -178,6 +178,37 @@ pub enum CrossSchedSignal {
         /// Which snapshot keys to compute.
         items: IntrospectItems,
     },
+    /// A `check_process_code` live-frame request (`soft_purge` / `purge`,
+    /// observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+    ///
+    /// The same self-serve-at-next-slot shape as [`Self::IntrospectRequest`],
+    /// but the target's per-process op is a BOOLEAN frame scan, not a key-term
+    /// build: "does this process have a live frame (continuation pointer / return
+    /// address) into the OLD instance of `module`?" The DREAM analogue of OTP's
+    /// `ERTS_PSTT_CPC` system task (`erl_process.c`, `beam_bif_load.c`
+    /// `check_process_code`). The purge orchestrator fans these out across every
+    /// process and collects: `soft_purge` refuses iff any process answers `true`.
+    ///
+    /// `module` is the layer-4 module-name atom (a `Term`); the OLD-instance
+    /// identity itself (the `Arc<DreamModule>` generation) lives at the interp
+    /// layer and is resolved at the serve point from the code server, so it
+    /// cannot ride this layer-5 envelope -- only the name does. The reply rides
+    /// the same [`IntrospectReply`] cell (a boolean `Term`).
+    ///
+    /// Dormant at N=1 (the purge orchestrator elides the inbox hop and parks the
+    /// request directly onto each local target); the cross-scheduler fan-out is
+    /// the R6 pickup, co-designed with the N>1 quiesce barrier (the one
+    /// genuinely-new N>1 primitive O4d needs -- see the O4 design doc section 6).
+    CheckProcessCode {
+        /// The process to scan (owning-scheduler-local).
+        target: Pid,
+        /// The purge orchestrator that gets the boolean verdict.
+        requester: Pid,
+        /// Correlates the reply to the trapped purge BIF.
+        req_ref: Ref,
+        /// The module whose OLD instance the scan looks for (name atom).
+        module: Term,
+    },
 }
 
 /// Which execution-state snapshot keys an [`CrossSchedSignal::IntrospectRequest`]
@@ -241,9 +272,21 @@ pub enum IntrospectItems {
     /// plus the interp's `y_top`; allocator-dependent counts are pinned
     /// structurally, not byte-exact -- the O4 design's section-8 rule).
     GcInfo,
+    /// `check_process_code` live-frame scan (`soft_purge` / `purge`, O4d). NOT a
+    /// `process_info` key-term build: the per-process op is a BOOLEAN -- "does
+    /// this process hold a live frame (continuation pointer / return address)
+    /// into the OLD instance of the carried module?" -- the DREAM analogue of
+    /// OTP's `check_process_code` `is_CP` stack scan (`beam_bif_load.c:1175`).
+    /// The carried `Term` is the module-name atom; the serve point resolves the
+    /// OLD-instance `Arc<DreamModule>` (the generation identity, layer 6/7) from
+    /// the code server and scans this process's `cur_module` / `dispatch_module`
+    /// / `call_stack` frame modules by `Arc::ptr_eq`. The reply is a boolean
+    /// `Term` (`true` / `false`) on the shared [`IntrospectReply`] cell. Unlike
+    /// the `process_info` snapshot keys, this one fans out to EVERY process and
+    /// the orchestrator collects (a barrier over N replies), not a single-target
+    /// request/reply (O4 design section 3).
+    CheckProcessCode(Term),
 }
-
-/// The on-scheduler-thread reply transport for an introspection request
 /// (observability O4a).
 ///
 /// At N=1 the requester and target share one scheduler thread. The requester's
@@ -300,6 +343,19 @@ impl IntrospectReply {
             .expect("introspect reply cell poisoned")
             .take()
     }
+
+    /// `true` once the serve point has filled the cell, WITHOUT consuming it.
+    ///
+    /// The O4d purge fan-out (observability O4d) polls many cells to decide
+    /// when every candidate has replied; the trapped orchestrator then `take`s
+    /// each verdict exactly once on resume. A non-consuming peek is needed so
+    /// the readiness check and the verdict read are separate steps.
+    pub fn is_delivered(&self) -> bool {
+        self.cell
+            .lock()
+            .expect("introspect reply cell poisoned")
+            .is_some()
+    }
 }
 
 impl Default for IntrospectReply {
@@ -332,7 +388,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::MonitorDown { target, .. }
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
-            | CrossSchedSignal::IntrospectRequest { target, .. } => target,
+            | CrossSchedSignal::IntrospectRequest { target, .. }
+            | CrossSchedSignal::CheckProcessCode { target, .. } => target,
         }
     }
 }
@@ -489,6 +546,47 @@ mod tests {
         // A different key is a different item (PartialEq is structural).
         let other = Term::atom(erly_symbols::Atom::from_utf8(b"count").expect("valid"));
         assert_ne!(item, IntrospectItems::DictionaryKey(other));
+    }
+
+    #[test]
+    fn check_process_code_target_matches_constructed_pid() {
+        // O4d: the purge orchestrator fans out a CheckProcessCode per process;
+        // the router still picks the SCANNED target's home scheduler, never the
+        // orchestrator's (same `target()` contract as every other variant).
+        let target = test_pid(11);
+        let requester = test_pid(12);
+        let req_ref = Ref::new(
+            erly_symbols::Ref::new(
+                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
+                0,
+                &[2, 0, 0],
+            )
+            .expect("valid ref"),
+        );
+        let module = Term::atom(erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"));
+        let sig = CrossSchedSignal::CheckProcessCode {
+            target: target.clone(),
+            requester,
+            req_ref,
+            module,
+        };
+        assert_eq!(sig.target(), &target);
+    }
+
+    #[test]
+    fn check_process_code_item_carries_module_name() {
+        // The boolean op carries only the layer-4 module-name atom; the
+        // OLD-instance Arc identity is resolved at the interp serve point.
+        let m = Term::atom(erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"));
+        let item = IntrospectItems::CheckProcessCode(m.clone());
+        assert_eq!(item.clone(), IntrospectItems::CheckProcessCode(m));
+        let other = Term::atom(erly_symbols::Atom::from_utf8(b"other_mod").expect("valid"));
+        assert_ne!(
+            IntrospectItems::CheckProcessCode(Term::atom(
+                erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid")
+            )),
+            IntrospectItems::CheckProcessCode(other)
+        );
     }
 
     #[test]

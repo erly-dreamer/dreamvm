@@ -545,6 +545,15 @@ static PROCESS_INFO_CROSS_O4B_BEAM: &[u8] =
 static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4c.beam");
 
+/// `soft_purge` / `check_process_code` live-frame correctness oracle
+/// (observability O4d, ADR 0016): a worker parked WITH a live frame in the OLD
+/// instance of a module across a hot reload must keep `code:soft_purge/1` from
+/// succeeding (`false`); once the worker exits, soft_purge succeeds (`true`).
+/// The Phoenix-rolling-reload proof. Driven by
+/// `dreamvm-sched/tests/purge_live_frame_oracle.rs`, which stages the two
+/// generations.
+static PURGE_LIVE_FRAME_BEAM: &[u8] = include_bytes!("../fixtures/purge_live_frame.beam");
+
 /// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
@@ -929,6 +938,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
+        "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         // v0.6 system_monitor production hooks.
@@ -1173,6 +1183,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",
+        "purge_live_frame",
         "put_record_test",
         "rand_pdict_drain",
         "recv_marker_test",

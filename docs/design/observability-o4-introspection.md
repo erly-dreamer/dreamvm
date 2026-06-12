@@ -19,8 +19,8 @@ substrate chunk, because **one mechanism closes four backlog clusters**:
    (`caller`, `process_dump`) -- `beam-observability-surface.md` O1
    follow-on.
 3. `soft_purge` / `check_process_code` live-frame correctness (the
-   audit's FALSE-NEGATIVE proxy scan, which silently breaks the Phoenix
-   rolling-reload headline workload).
+   audit's FALSE-NEGATIVE proxy scan, which silently broke the Phoenix
+   rolling-reload headline workload) -- **RESOLVED by O4d**.
 4. O5's `:dbg` smoke (`process_dump` action).
 
 The governing constraint is **ADR 0014**: `ProcessTable` is owned by the
@@ -303,21 +303,27 @@ oracle (a running-old-code purge test). But it reuses O4's frame-reach
 substrate -- the parked-request-served-in-dispatch shape and the
 home-scheduler routing -- so it lives in the O4 family.
 
-### The bug O4d fixes (audit FALSE NEGATIVE)
+### The bug O4d fixes (audit FALSE NEGATIVE -- RESOLVED)
 
-Current DREAM (`dreamvm-code-server/src/registry.rs`):
-`has_processes_in_old` (`:780`) / `kill_processes_in_old` (`:813`) scan
-only `process.spawn_intent.module_atom()` -- a proxy the scheduler
-*clears* once a process starts running (the in-code note at `:764`
-flags this KNOWN-INCORRECT). A process that called into module M past
-its spawn frame, or that holds an M continuation on its stack after a
-cross-module call/return, is invisible. soft_purge returns "safe to
-purge," the old generation is dropped, the process later returns into
-freed code -> crash. This breaks Phoenix rolling reload (the headline
+Old DREAM (`dreamvm-code-server/src/registry.rs`):
+`has_processes_in_old` / `kill_processes_in_old` scanned only
+`process.spawn_intent.module_atom()` -- a proxy the scheduler *cleared*
+once a process started running. A process that called into module M past
+its spawn frame, or that held an M continuation on its stack after a
+cross-module call/return, was invisible. soft_purge returned "safe to
+purge," the old generation was dropped, the process later returned into
+freed code -> crash. This broke Phoenix rolling reload (the headline
 workload), where supervisors and gen_servers hold live frames across the
-hot-swap. O4d replaces the proxy with a real per-process stack scan
-(`is_CP` continuation pointers + the catch/exception frames into the old
-module instance), self-served exactly like OTP's CPC.
+hot-swap. **O4d replaced the proxy** with a real per-process stack scan
+(`process_has_live_frame_in_old`: the `is_CP` continuation-pointer
+analogue over `cur_module` / `dispatch_module` / `call_stack` by
+`Arc::ptr_eq` against `entry.old`), self-served exactly like OTP's CPC,
+fanned out and collected by the interpreter-layer purge orchestrator.
+The proxy functions and the proxy-backed `CodeServer::soft_purge` /
+`hard_purge` / `PurgerState::purge` / `soft_purge` are deleted; the
+registry now exposes only the decision-free `remove_old` /
+`kill_pids_in_old` primitives the orchestrator drives. The
+Phoenix-rolling-reload correctness proof is `purge_live_frame_oracle.rs`.
 
 ## 4. The process_info key inventory
 
@@ -560,20 +566,52 @@ substrate (O4a) lands first and the keys hang off it.
   layer-6 heap snapshot too (one builder, two entry points).
   *Depends on:* O4a. N=1.
 
-- **O4d -- live-frame purge scan (soft_purge / check_process_code).**
-  Replace the `spawn_intent` proxy
-  (`dreamvm-code-server/src/registry.rs:780/813`) with a real
-  per-process frame scan, self-served via the O4a substrate (a
-  `CheckProcessCode` request whose per-process op is the `is_CP`
-  continuation-pointer scan over the target's `call_stack` / `y_stack`
-  + catch/exception frames into the old module instance, the DREAM
-  analogue of `beam_bif_load.c:1175-1214`); the purge orchestrator
-  fans out and collects (proceed only if all-clear). *Gate:* a
-  running-old-code purge differential -- spawn a process holding a live
-  frame in module M across a hot reload, assert `soft_purge` returns
-  `false` (matching OTP), and assert `purge` (hard) kills/handles it
-  with OTP's exit semantics. This is the **Phoenix-rolling-reload
-  correctness** fixture.
+- **O4d -- live-frame purge scan (soft_purge / check_process_code).
+  LANDED. The audit FALSE NEGATIVE is RESOLVED.** Replaced the
+  `spawn_intent` proxy (`dreamvm-code-server/src/registry.rs`
+  `has_processes_in_old` / `kill_processes_in_old`, now deleted) with a
+  real per-process frame scan, self-served via the O4a substrate.
+  Added `IntrospectItems::CheckProcessCode(Term)` +
+  `CrossSchedSignal::CheckProcessCode` (the first request/reply variant
+  whose per-process op is a BOOLEAN, not a key-term build) in
+  `dreamvm-resources`; the per-process op is `process_has_live_frame_in_old`
+  in `dreamvm-interp` -- the DREAM analogue of `beam_bif_load.c:1175`'s
+  `is_CP` continuation-pointer loop -- which scans the target's
+  `cur_module` (OTP's `rp->i` current PC), `dispatch_module`, and every
+  `call_stack[].return_module` (OTP's on-stack CPs) by `Arc::ptr_eq`
+  against the code server's `entry.old` generation. A frame that names
+  the same module but is a clone of the CURRENT generation's Arc is NOT
+  a match -- exactly OTP's "into the OLD instance" semantics (a process
+  merely running the current version, or linked/registered, does not
+  count). DREAM has no separate `ftrace` exception-stackdump scan
+  (OTP `:1191-1214`): DREAM's caught stacktrace is a materialised BEAM
+  term, not raw code pointers, so it holds no CP into the old instance.
+  The orchestrator (`try_purge_orchestrate`, `dreamvm-interp`) fans the
+  scan out to every other live process (the calling process scans its
+  own frames in-hand), parks the in-flight state on the layer-6
+  `Process.pending_purge_scan` field, TRAPS the calling process,
+  collects the per-process boolean verdicts at resume, and acts:
+  `soft_purge` refuses (`false`) iff any process holds a live old frame,
+  else removes the old generation (`CodeServer::remove_old`) and returns
+  `true`; `purge` (hard) signals the holders (`kill_pids_in_old`) and
+  removes the old generation. *N=1 quiesce note:* a task-less process
+  (the application_controller placeholder) never runs a slot to serve
+  its parked request, so the scheduler reaps its `CheckProcessCode`
+  request as `false` (`reap_taskless_introspect`) -- a task-less
+  process holds no BEAM frame -- so the trapped orchestrator never
+  deadlocks on a cell that would never be filled. The N>1 fan-out
+  barrier (wait for every scheduler to drain its parked
+  check-process-code requests once) co-designs with R6 (sec 6); the
+  single-scheduler scan is complete and correct on its own.
+  *Gate (green):* `purge_live_frame.beam` +
+  `dreamvm-sched/tests/purge_live_frame_oracle.rs` -- a worker parked
+  WITH a live frame in the OLD instance (staged by a BEAM `spawn/3` so
+  its frames hold the exact Arc demoted to `entry.old`); `code:soft_purge`
+  returns `false` (refuse, old generation RETAINED); after the worker is
+  released and exits, `code:soft_purge` returns `true` (old generation
+  DROPPED). Behavioural differential against OTP 29.0.1's documented
+  `soft_purge` contract. This is the **Phoenix-rolling-reload
+  correctness** proof.
   *Depends on:* O4a. N=1 correct now; the N>1 fan-out barrier
   co-designs with R6 (sec 6).
 

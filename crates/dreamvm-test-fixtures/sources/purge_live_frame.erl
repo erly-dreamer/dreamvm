@@ -1,0 +1,61 @@
+%% purge_live_frame: soft_purge / check_process_code live-frame correctness
+%% oracle (observability O4d, ADR 0016 /
+%% docs/design/observability-o4-introspection.md).
+%%
+%% This is the Phoenix-rolling-reload correctness proof. After a hot reload
+%% (the current generation demoted to `old`), a process still parked WITH a
+%% live frame in the old instance must keep `code:soft_purge/1` from succeeding:
+%% OTP's contract (verified on OTP 29.0.1) is
+%%
+%%   code:soft_purge(Mod) -> false   while any process holds a live old frame
+%%   code:soft_purge(Mod) -> true    once no process does (old generation dropped)
+%%
+%% The old `spawn_intent` proxy was a FALSE NEGATIVE -- it returned `true` while
+%% a long-running process (a supervisor / gen_server across a hot swap) still
+%% held old-code frames, dropping the old generation under live code and
+%% crashing the process when it returned into freed code. O4d replaces that
+%% proxy with a real per-process `is_CP` frame scan (the DREAM analogue of OTP's
+%% `check_process_code`), so soft_purge now refuses correctly.
+%%
+%% The scenario is staged by the Rust oracle
+%% (`crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`), which has the
+%% scheduler + code-server handles to load the two generations deterministically.
+%% This module supplies:
+%%
+%%   - `bootstrap/0`: spawns `worker/0` via the BEAM `spawn/3` so the worker
+%%     resolves THIS module from the scheduler's dispatch table (the same `Arc`
+%%     the code server holds as `curr`, demoted to `old` on the later reload);
+%%     a worker spawned this way holds frames into that exact generation, which
+%%     is what makes the `Arc::ptr_eq` "into the OLD instance" scan meaningful.
+%%     `bootstrap/0` then exits normally (its own frames go away), leaving the
+%%     worker as the sole holder of old-instance frames after the reload. The
+%%     worker registers itself as `purge_live_frame_worker` so the Rust harness
+%%     can find + release it.
+%%   - `worker/0` -> `park/0`: the parked process; while suspended it holds two
+%%     live continuation pointers into this module (`worker/0` + `park/0`).
+%%   - `check/1`: calls `code:soft_purge(Mod)` and exits with the boolean
+%%     verdict, exercising the real BIF dispatch + the O4d purge orchestrator.
+-module(purge_live_frame).
+-export([bootstrap/0, worker/0, park/0, check/1]).
+
+%% Spawn the parked worker through the BEAM spawn path, then exit normally.
+bootstrap() ->
+    _Worker = spawn(?MODULE, worker, []),
+    ok.
+
+%% Register so the harness can find + release us, then descend a (non-tail)
+%% frame and park. The live `worker/0` continuation plus the parked `park/0`
+%% frame are both into this module's instance.
+worker() ->
+    register(purge_live_frame_worker, self()),
+    _ = park(),
+    ok.
+
+park() ->
+    receive
+        stop -> stopped
+    end.
+
+%% Run `code:soft_purge/1` and exit with its boolean verdict.
+check(Mod) ->
+    code:soft_purge(Mod).

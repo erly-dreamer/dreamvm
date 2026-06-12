@@ -25,7 +25,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{BootInstruction, CodeServer, LoadResult, parse_boot_script};
 use dreamvm_ir::{DreamModule, FunctionIr, Label};
 use dreamvm_loader::ModuleRepr;
-use dreamvm_process::ProcessTable;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};
 use erly_symbols::Atom;
 
@@ -303,13 +302,18 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             }
         }
 
-        // ----- Purge -----
+        // ----- Purge (registry decision-free legs; observability O4d) -----
+        // The live-frame DECISION lives in the interpreter-layer orchestrator
+        // and is proven by the `purge_live_frame` differential oracle. Here the
+        // registry's `remove_old` is exercised for the "nothing live in old"
+        // cases (absent module, empty process table), where the orchestrator's
+        // verdict is unconditionally "purge".
         "soft_purge_absent" => {
             let mut cs = CodeServer::new();
-            let at = Arc::new(AtomTable::default());
-            let pt = ProcessTable::new(at);
-            let r = cs.soft_purge(&make_atom("ghost"), &pt);
-            if r { "true" } else { "false" }.to_string()
+            // No old generation -> nothing to remove (no-op); OTP `soft_purge`
+            // returns `true` for an unknown module.
+            cs.remove_old(&make_atom("ghost"));
+            "true".to_string()
         }
 
         "soft_purge_no_consumers" => {
@@ -318,10 +322,11 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
                 let (dm, repr) = make_module("m");
                 cs.load_module(dm, repr);
             }
-            let at = Arc::new(AtomTable::default());
-            let pt = ProcessTable::new(at); // empty table
-            let r = cs.soft_purge(&make_atom("m"), &pt);
-            if r { "true" } else { "false" }.to_string()
+            // No consumers -> the orchestrator's verdict is "purge"; the registry
+            // removes the old generation.
+            cs.remove_old(&make_atom("m"));
+            let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
+            if old_gone { "true" } else { "false" }.to_string()
         }
 
         "hard_purge_clears_old" => {
@@ -330,9 +335,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
                 let (dm, repr) = make_module("m");
                 cs.load_module(dm, repr);
             }
-            let at = Arc::new(AtomTable::default());
-            let mut pt = ProcessTable::new(at);
-            cs.hard_purge(&make_atom("m"), &mut pt);
+            cs.remove_old(&make_atom("m"));
             // Verify old is gone.
             let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
             if old_gone { "true" } else { "false" }.to_string()

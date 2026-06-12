@@ -288,6 +288,45 @@ impl Scheduler {
         }
     }
 
+    /// Reap parked `check_process_code` introspection requests on a task-less
+    /// process by delivering `false` (observability O4d).
+    ///
+    /// A process with no BEAM `Task` (the `application_controller` placeholder,
+    /// or any Rust-side process) never runs a dispatch slot, so it never serves
+    /// its parked `pending_introspect` requests. For the O4d purge fan-out the
+    /// orchestrator traps until EVERY candidate replies, so an unservable cell
+    /// would deadlock the collect. A task-less process holds no BEAM frame in
+    /// any module instance, so its `check_process_code` verdict is
+    /// unconditionally `false`; delivering it here lets the trapped purge
+    /// resolve. Called from `run_one` when a dequeued pid turns out to be a
+    /// ghost (no task).
+    ///
+    /// Only `CheckProcessCode` requests are reaped: the term-build `process_info`
+    /// snapshot keys (O4a-c) are never fanned out to task-less processes (a
+    /// `process_info(Other, Key)` requester targets one live pid that the cross
+    /// intercept already gated on `is_alive` + frame-bearing), so leaving them
+    /// parked is inert.
+    pub(super) fn reap_taskless_introspect(&mut self, pid: &ErlPid) {
+        use dreamvm_resources::cross_sched::IntrospectItems;
+        let Some(proc) = self.table.get_mut(pid) else {
+            return;
+        };
+        if proc.pending_introspect.is_empty() {
+            return;
+        }
+        let false_atom = Term::atom(
+            erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
+        );
+        proc.pending_introspect.retain(|req| {
+            if matches!(req.items, IntrospectItems::CheckProcessCode(_)) {
+                req.reply.deliver(false_atom.clone());
+                false // remove the reaped request
+            } else {
+                true // leave non-purge introspect requests parked (inert)
+            }
+        });
+    }
+
     /// Apply a single [`CrossSchedSignal`] under `&mut ProcessTable`.
     ///
     /// Split out of [`Self::drain_scheduler_inbox`] so the per-variant mapping
@@ -428,6 +467,37 @@ impl Scheduler {
                             requester,
                             req_ref,
                             items,
+                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                        });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            // Observability O4d (ADR 0016): a cross-process `check_process_code`
+            // live-frame request (`soft_purge` / `purge`). Same park-not-apply
+            // shape as `IntrospectRequest` -- the per-process op is a frame scan
+            // that needs the layer-7 `ProcessImpl`, served at the target's next
+            // slot. The carried `module` becomes a `CheckProcessCode` introspect
+            // item; the boolean verdict rides the same reply cell.
+            //
+            // Dormant at N=1 (the purge orchestrator parks onto the local target
+            // directly); live at N>1 (R6) under the purge quiesce barrier.
+            CrossSchedSignal::CheckProcessCode {
+                target,
+                requester,
+                req_ref,
+                module,
+            } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.pending_introspect
+                        .push(dreamvm_process::PendingIntrospect {
+                            requester,
+                            req_ref,
+                            items:
+                                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(
+                                    module,
+                                ),
                             reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                         });
                     self.table.pending_wakeups.push(key);

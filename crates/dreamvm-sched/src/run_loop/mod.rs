@@ -308,7 +308,14 @@ impl Scheduler {
                     .expect("just verified task present");
                 break (candidate, task);
             }
-            // Ghost pid: skip and pull the next one.
+            // Ghost pid (no BEAM task -- e.g. the application_controller
+            // placeholder): it will never run a slot, so it can never serve a
+            // parked introspection request. Reap any O4d `check_process_code`
+            // requests on it as `false` -- a task-less process holds no BEAM
+            // frame in any module instance -- so the trapped purge orchestrator
+            // does not wait forever on a cell that will never be filled
+            // (observability O4d). Then skip and pull the next one.
+            self.reap_taskless_introspect(&candidate);
         };
 
         // Mark process as Running in the lifecycle table.
@@ -774,6 +781,16 @@ impl Scheduler {
                 }
                 self.sync_task_priority(&wake_pid);
                 self.pool.wake(wake_pid);
+            } else if self.pool.get_task(&wake_pid).is_none() {
+                // O4d: the wake target has no BEAM `Task` (the
+                // application_controller placeholder, or any Rust-side process)
+                // and is not parked in a receive, so it will never run a slot to
+                // serve a parked introspection request. The O4d purge fan-out
+                // wakes EVERY process to serve its `check_process_code` scan; a
+                // task-less one must be reaped here (verdict `false` -- it holds
+                // no BEAM frame) or the trapped purge orchestrator deadlocks
+                // waiting on a cell that will never be filled.
+                self.reap_taskless_introspect(&wake_pid);
             }
         }
 

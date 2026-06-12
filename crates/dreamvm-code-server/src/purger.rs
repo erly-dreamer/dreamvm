@@ -43,7 +43,6 @@
 use erly_symbols::Atom;
 
 use crate::registry::CodeServer;
-use dreamvm_process::ProcessTable;
 
 // ---------------------------------------------------------------------------
 // PurgeOutcome
@@ -139,49 +138,15 @@ impl PurgerState {
         Self
     }
 
-    /// Hard purge: kill processes running old code, then remove old generation.
-    ///
-    /// This is the `{purge, Mod, From, Ref}` protocol handler from
-    /// `erts_code_purger.erl:109` -- `do_purge/2`.
-    ///
-    /// OTP return: `{WasOld, DidKill}` where:
-    /// - `{false, false}`: no old module.
-    /// - `{true, false}`:  old purged, no processes killed.
-    /// - `{true, true}`:   old purged, at least one process killed.
-    pub fn purge(
-        &self,
-        module_name: &Atom,
-        code_server: &mut CodeServer,
-        processes: &mut ProcessTable,
-    ) -> PurgeOutcome {
-        let entry = code_server.entry(module_name);
-        let has_old = entry.map(|e| e.old.is_some()).unwrap_or(false);
-        if !has_old {
-            return PurgeOutcome::nothing();
-        }
-
-        let did_kill = code_server.hard_purge(module_name, processes);
-        if did_kill {
-            PurgeOutcome::purged_with_kills()
-        } else {
-            PurgeOutcome::purged_clean()
-        }
-    }
-
-    /// Soft purge: remove old generation only if no process is running it.
-    ///
-    /// This is the `{soft_purge, Mod, From, Ref}` protocol handler from
-    /// `erts_code_purger.erl:136` -- `do_soft_purge/2`.
-    ///
-    /// OTP return: `true` if purged; `false` if consumers exist.
-    pub fn soft_purge(
-        &self,
-        module_name: &Atom,
-        code_server: &mut CodeServer,
-        processes: &ProcessTable,
-    ) -> bool {
-        code_server.soft_purge(module_name, processes)
-    }
+    // `purge` / `soft_purge` are NOT served here any more. The live-frame scan
+    // that decides them needs each process's layer-7 frames (reachable only at
+    // the interpreter layer), so the orchestration lives in `dreamvm-interp`'s
+    // `try_purge_orchestrate` (observability O4d): it fans a real
+    // `check_process_code` scan out to every process, collects the verdicts,
+    // and drives the registry's decision-free primitives
+    // (`CodeServer::remove_old` / `kill_pids_in_old`). The old `PurgerState`
+    // arms here delegated to a `spawn_intent` proxy that was a FALSE NEGATIVE.
+    // `PurgerState` retains only the on_load-finish protocol below.
 
     /// Finish an on_load transaction.
     ///
@@ -264,7 +229,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{DreamModule, FunctionIr, Label};
     use dreamvm_loader::ModuleRepr;
-    use dreamvm_process::{ProcessTable, SpawnIntent, SpawnOpts};
+    use dreamvm_process::{ProcessTable, SpawnOpts};
     use erly_symbols::Atom;
 
     fn make_atom(s: &str) -> Atom {
@@ -323,75 +288,58 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // PurgerState::purge (hard purge)
+    // Registry purge primitives (the O4d decision-free legs)
     // -----------------------------------------------------------------------
+    //
+    // The purge DECISION (which processes hold a live frame in the old
+    // instance) is now made by the interpreter-layer orchestrator
+    // (`dreamvm-interp`'s `try_purge_orchestrate`) over a real `is_CP` frame
+    // scan, and exercised end-to-end by the `purge_live_frame` differential
+    // oracle. The registry only provides `remove_old` (drop the old generation)
+    // and `kill_pids_in_old` (signal a real, already-decided holder set).
 
     #[test]
-    fn purger_purge_nothing_when_no_old() {
-        let purger = PurgerState::new();
+    fn remove_old_drops_the_old_generation() {
         let mut cs = CodeServer::new();
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let outcome = purger.purge(&make_atom("m"), &mut cs, &mut pt);
-        assert_eq!(outcome, PurgeOutcome::nothing());
-    }
-
-    #[test]
-    fn purger_purge_with_old_no_processes_returns_purged_clean() {
-        let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
+        // Two loads -> v1 promoted to old, v2 curr.
         for _ in 0..2 {
             let (dm, repr) = make_module("m");
             cs.load_module(dm, repr);
         }
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let outcome = purger.purge(&make_atom("m"), &mut cs, &mut pt);
-        assert_eq!(outcome, PurgeOutcome::purged_clean());
-        assert!(cs.entry(&make_atom("m")).unwrap().old.is_none());
+        assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
+        cs.remove_old(&make_atom("m"));
+        assert!(
+            cs.entry(&make_atom("m")).unwrap().old.is_none(),
+            "remove_old must clear the old generation"
+        );
+        // Idempotent: a second remove (and an absent module) is a no-op.
+        cs.remove_old(&make_atom("m"));
+        cs.remove_old(&make_atom("ghost"));
     }
 
     #[test]
-    fn purger_purge_with_old_and_process_returns_purged_with_kills() {
-        let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
+    fn kill_pids_in_old_signals_exactly_the_named_set() {
+        use crate::registry::kill_pids_in_old;
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(at);
-        let pid = pt.spawn(SpawnOpts::default());
-        let at2 = AtomTable::default();
-        let idx = at2.intern("m").expect("intern");
-        let fn_idx = at2.intern("f").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(SpawnIntent::Mfa {
-            module: idx,
-            function: fn_idx,
-            args: vec![],
-        });
-        let outcome = purger.purge(&make_atom("m"), &mut cs, &mut pt);
-        assert_eq!(outcome, PurgeOutcome::purged_with_kills());
-    }
+        let victim = pt.spawn(SpawnOpts::default());
+        let bystander = pt.spawn(SpawnOpts::default());
 
-    // -----------------------------------------------------------------------
-    // PurgerState::soft_purge
-    // -----------------------------------------------------------------------
+        // Only `victim` is in the decided holder set.
+        kill_pids_in_old(&mut pt, std::slice::from_ref(&victim));
 
-    #[test]
-    fn purger_soft_purge_returns_true_on_empty_table() {
-        let purger = PurgerState::new();
-        let mut cs = CodeServer::new();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
-        let at = Arc::new(AtomTable::default());
-        let pt = ProcessTable::new(at);
-        let result = purger.soft_purge(&make_atom("m"), &mut cs, &pt);
-        assert!(result);
+        assert!(
+            pt.get(&victim)
+                .map(|p| p.has_pending_signals())
+                .unwrap_or(false),
+            "the named victim must have a kill signal queued"
+        );
+        assert!(
+            pt.get(&bystander)
+                .map(|p| !p.has_pending_signals())
+                .unwrap_or(true),
+            "a bystander not in the set must be untouched"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -16,29 +16,35 @@
 //! `prepare_old/2`. The "not_purged" failure is returned by `code:load_file/1`
 //! when the old generation is still occupied.
 //!
-//! # Process-stack scanning (KNOWN-INCORRECT proxy -- cross-crate fix needed)
+//! # Process-stack scanning (real live-frame scan -- observability O4d)
 //!
-//! The `CodeServer` inspects `ProcessTable` to decide which processes have
-//! frames in old code. The process table does not expose a per-frame "which
-//! module am I in" query, so this uses the `spawn_intent` module atom on each
-//! process as a stand-in for "is this process running code from module M?".
+//! Deciding which processes hold live frames in the OLD instance of a module
+//! is the load-bearing step of `soft_purge` / `purge`. It cannot be answered
+//! from `ProcessTable` alone: a process's live frames (`call_stack`,
+//! `cur_module`) are part of its layer-7 `ProcessImpl`, reachable only when the
+//! interpreter runs that process's own slot. So the scan is **self-served at
+//! the interpreter layer**: the purge orchestrator in `dreamvm-interp`
+//! (`try_purge_orchestrate`) fans a `check_process_code` `is_CP` frame scan out
+//! to every process (the O4d introspection-substrate request -- a per-process
+//! BOOLEAN op), traps, and collects the verdicts. A frame is "in the old
+//! instance" iff its module `Arc<DreamModule>` is `Arc::ptr_eq` to the code
+//! server's `entry.old` generation -- the DREAM analogue of OTP's
+//! `ErtsInArea(cp_val(*sp), mod_start, mod_size)` (`beam_bif_load.c:1175`).
 //!
-//! This proxy is **not conservative** -- it produces FALSE NEGATIVES, the
-//! dangerous direction. The scheduler `take()`s `spawn_intent` the moment it
-//! materializes the spawned task (`dreamvm-sched::drain::drain_spawn_intents`
-//! -> `spawn_intent.take()`), so any process that has actually *started*
-//! running has `spawn_intent == None`. A long-running process executing old
-//! code is therefore invisible to the scan: `soft_purge` returns `true` and
-//! drops the old generation while live old-code frames still exist, and
-//! `purge` can miss the kills it owes. OTP's contract (verified on OTP 29.0.1)
-//! is `soft_purge -> false` while any process still refers to old code.
+//! Once the orchestrator has the real set, it drives the registry's
+//! decision-free primitives: [`CodeServer::remove_old`] (drop the old
+//! generation) and [`kill_pids_in_old`] (signal the holders for a hard purge).
+//! `soft_purge` refuses (`false`) iff any process holds a live old frame --
+//! OTP's contract (verified on OTP 29.0.1).
 //!
-//! The real fix is cross-crate and out of this crate's scope: `dreamvm-process`
-//! / `dreamvm-interp` must track which modules each process holds live frames
-//! in (the `check_proc_code` / `erlang:check_process_code/2,3` machinery), and
-//! this scan must query that. OTP source: `erts_code_purger.erl::check_proc_code/4`
-//! (`:186-245`). Until that lands, soft/hard purge are unsafe for processes
-//! that outlive their spawn frame.
+//! This RESOLVES the prior FALSE NEGATIVE: the registry used to proxy the scan
+//! with each process's `spawn_intent` module atom, but the scheduler clears
+//! `spawn_intent` the moment a process starts running, so a long-running
+//! process executing old code was invisible -- `soft_purge` wrongly returned
+//! `true` and dropped the old generation while live old-code frames still
+//! existed (silently breaking Phoenix rolling reload). OTP source:
+//! `erts_code_purger.erl::check_proc_code/4` (`:186-245`) + the CPC system task
+//! (`erl_process.c` / `beam_bif_load.c::check_process_code`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -661,62 +667,28 @@ impl CodeServer {
     }
 
     // -----------------------------------------------------------------------
-    // Purge operations (delegate to PurgerState)
+    // Purge operations (real live-frame scan driven by O4d)
     // -----------------------------------------------------------------------
 
-    /// Soft purge: remove the old generation if no process has frames in it.
+    /// Remove the old generation of `name` (and its retained repr / path).
     ///
-    /// Returns `true` if the old generation was removed (or was absent);
-    /// `false` if running processes prevent purge.
+    /// This is the registry leg of a purge once the *decision* has been made --
+    /// `soft_purge` cleared (no live old frames) or `purge` killed the holders.
+    /// The live-frame scan that drives that decision is the O4d
+    /// `check_process_code` per-process op, run at the interpreter layer where
+    /// each process's frames are reachable (`dreamvm-interp`'s purge
+    /// orchestrator); the registry no longer scans the process table itself (the
+    /// old `spawn_intent` proxy was a FALSE NEGATIVE -- see the module note).
     ///
-    /// OTP source: `erts_code_purger.erl:144` -- `do_soft_purge/2`:
-    /// calls `check_proc_code` with `Hard = false`.
-    pub fn soft_purge(&mut self, name: &Atom, processes: &ProcessTable) -> bool {
-        let entry = match self.modules.get_mut(name) {
-            Some(e) => e,
-            None => return true, // nothing to purge
-        };
-        if entry.old.is_none() {
-            return true; // no old generation
+    /// Idempotent: a `name` with no old generation (or not registered) is a
+    /// no-op. OTP source: the old-generation slot clear in
+    /// `erts_code_purger.erl::do_purge/2` after the scan.
+    pub fn remove_old(&mut self, name: &Atom) {
+        if let Some(entry) = self.modules.get_mut(name) {
+            entry.old = None;
+            entry.repr_old = None;
+            entry.source_path_old = None;
         }
-
-        let old_name = name.clone();
-        if has_processes_in_old(processes, &old_name) {
-            // At least one process is still in old code -- cannot purge.
-            return false;
-        }
-
-        entry.old = None;
-        entry.repr_old = None;
-        entry.source_path_old = None;
-        true
-    }
-
-    /// Hard purge: kill processes running old code, then remove old generation.
-    ///
-    /// Returns `true` if any processes were killed; `false` if old was absent
-    /// or no processes needed killing.
-    ///
-    /// OTP source: `erts_code_purger.erl:120` -- `do_purge/2`:
-    /// calls `check_proc_code` with `Hard = true`, which sends kill signals.
-    pub fn hard_purge(&mut self, name: &Atom, processes: &mut ProcessTable) -> bool {
-        let entry = match self.modules.get_mut(name) {
-            Some(e) => e,
-            None => return false,
-        };
-        if entry.old.is_none() {
-            return false;
-        }
-
-        let old_name = name.clone();
-        let killed = kill_processes_in_old(processes, &old_name);
-        // After signaling, remove old generation and its repr.
-        if let Some(e) = self.modules.get_mut(name) {
-            e.old = None;
-            e.repr_old = None;
-            e.source_path_old = None;
-        }
-        killed
     }
 
     // -----------------------------------------------------------------------
@@ -755,100 +727,51 @@ impl Default for CodeServer {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers: process scanning
+// Hard-purge kill primitive (real-set; driven by the O4d live-frame scan)
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if any process in the table has its `spawn_intent` pointing
-/// at module `name`.
+/// Send a `kill` exit signal to each pid in `pids_in_old` -- the processes the
+/// O4d live-frame scan found holding a live frame in the OLD instance of the
+/// module being hard-purged.
 ///
-/// KNOWN-INCORRECT proxy (see the module-level "Process-stack scanning" note):
-/// `spawn_intent` is cleared by the scheduler once a process starts running,
-/// so a process executing old code past its spawn frame is invisible here.
-/// This yields FALSE NEGATIVES -- the dangerous direction for soft_purge -- not
-/// the false positives a conservative proxy would. The correct fix is real
-/// frame-level tracking in `dreamvm-process` / `dreamvm-interp`; this scan is a
-/// placeholder until that cross-crate work lands.
+/// This replaces the old `spawn_intent`-proxy `kill_processes_in_old`, which
+/// was a FALSE NEGATIVE: `spawn_intent` is cleared once a process starts
+/// running, so a process executing old code past its spawn frame was invisible
+/// and silently survived a `purge`. The real set is now computed by the
+/// interpreter-layer purge orchestrator
+/// (`dreamvm-interp`'s `try_purge_orchestrate`), which fans a
+/// `check_process_code` `is_CP` frame scan out to every process and collects
+/// the verdicts (observability O4d). This function takes that already-decided
+/// set and only delivers the signals.
 ///
-/// The comparison uses `AtomIndex::atom().as_str()` against `module_name.as_str()`.
-/// `AtomIndex` identity delegates to its wrapped `erly_symbols::Atom`, so
-/// this comparison is equivalent to an atom equality check without threading
-/// an `AtomTable` reference (ADR 0004).
+/// Each kill is `Signal::Exit { reason: ExitReason::Kill, link_exit: false }`,
+/// pushed via `Process::push_signal`; the interpreter converts `kill` to reason
+/// `killed` when it drains the signal queue. Bystander processes (not in the
+/// set) are untouched.
 ///
-/// OTP source: `erts_code_purger.erl:186-245` -- `check_proc_code/4` iterates
-/// all processes asking each whether it directly refers to `Mod`, returning
-/// `abort` (soft) when any still does.
-fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
-    let target = module_name.as_str();
-    for pid in processes.iter_pids() {
-        if let Some(proc) = processes.get(&pid)
-            && let Some(intent) = &proc.spawn_intent
-            && intent
-                .module_atom()
-                .is_some_and(|m| m.atom().as_str() == target)
-        {
-            return true;
+/// OTP source: `erts_code_purger.erl::do_purge/2` -- after the per-process CPC
+/// scan flags the holders, the hard path sends each an exit signal.
+pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[ErlPid]) {
+    for pid in pids_in_old {
+        // Local nonode `from`: hard purge originates from the code server, not a
+        // user process.
+        use dreamvm_term::Pid;
+        let from_atom =
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom is valid");
+        let from_pid = Pid::new(ErlPid::new(from_atom, 0, 0, 0));
+
+        let signal = Signal::Exit {
+            from: from_pid,
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+        };
+
+        if let Some(proc) = processes.get_mut(pid) {
+            proc.push_signal(signal);
         }
     }
-    false
-}
-
-/// Kill all processes in the table that have a `spawn_intent` pointing at
-/// `module_name`.
-///
-/// Sends `Signal::Exit { reason: ExitReason::Kill, link_exit: false }` into
-/// each matching process's signal queue via `Process::push_signal`. Only
-/// processes whose `spawn_intent.module` names the target module are
-/// signalled; bystander processes in other modules are unaffected.
-///
-/// The comparison uses `AtomIndex::atom().as_str()` against `module_name.as_str()`
-/// per the same approach as `has_processes_in_old` (no AtomTable threading
-/// required; identity delegates to the wrapped `erly_symbols::Atom`).
-///
-/// OTP source: `erts_code_purger.erl:120` -- `do_purge/2` iterates processes
-/// with `Hard = true`, causing processes with old frames to be killed.
-/// The kill signal maps to `ExitReason::Kill` (reason `kill`), which the
-/// interpreter converts to reason `killed` when draining the signal queue.
-///
-/// Returns `true` if at least one signal was sent.
-fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bool {
-    let target = module_name.as_str().to_string();
-    let pids: Vec<ErlPid> = processes.iter_pids().collect();
-    let mut killed = false;
-
-    for pid in &pids {
-        let targets_module = processes
-            .get(pid)
-            .and_then(|p| p.spawn_intent.as_ref())
-            .and_then(|intent| intent.module_atom())
-            .map(|m| m.atom().as_str() == target)
-            .unwrap_or(false);
-
-        if targets_module {
-            // Build a synthetic "killed" pid. We use a local nonode pid for the
-            // signal `from` field; hard purge originates from the code server,
-            // not from a user process.
-            use dreamvm_term::Pid;
-            let from_atom =
-                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom is valid");
-            let from_erl = ErlPid::new(from_atom, 0, 0, 0);
-            let from_pid = Pid::new(from_erl);
-
-            let signal = Signal::Exit {
-                from: from_pid,
-                reason: ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-            };
-
-            if let Some(proc) = processes.get_mut(pid) {
-                proc.push_signal(signal);
-                killed = true;
-            }
-        }
-    }
-
-    killed
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,181 +1020,71 @@ mod tests {
     // Soft purge
     // -----------------------------------------------------------------------
 
+    // The DECISION (which processes hold a live frame in the old instance) is
+    // made by the interpreter-layer orchestrator over a real `is_CP` frame scan
+    // (observability O4d) and proven end-to-end by the `purge_live_frame`
+    // differential oracle. These unit tests cover only the registry's
+    // decision-free legs: `remove_old` and `kill_pids_in_old`. The prior
+    // `spawn_intent`-proxy `soft_purge` / `hard_purge` (a FALSE NEGATIVE) are
+    // gone.
+
     #[test]
-    fn soft_purge_on_absent_module_returns_true() {
+    fn remove_old_on_absent_module_is_a_noop() {
         let mut cs = CodeServer::new();
-        let at = Arc::new(AtomTable::default());
-        let pt = ProcessTable::new(at);
-        let result = cs.soft_purge(&make_atom("ghost"), &pt);
-        assert!(result, "soft_purge on unknown module must return true");
+        // No panic, no entry created.
+        cs.remove_old(&make_atom("ghost"));
+        assert!(cs.entry(&make_atom("ghost")).is_none());
     }
 
     #[test]
-    fn soft_purge_when_no_old_returns_true() {
-        let mut cs = CodeServer::new();
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        let at = Arc::new(AtomTable::default());
-        let pt = ProcessTable::new(at);
-        let result = cs.soft_purge(&make_atom("m"), &pt);
-        assert!(result, "soft_purge with no old generation must return true");
-    }
-
-    #[test]
-    fn soft_purge_with_old_and_no_processes_removes_old() {
+    fn remove_old_clears_the_old_generation() {
         let mut cs = CodeServer::new();
         // Load twice to create curr + old.
         for _ in 0..2 {
             let (dm, repr) = make_module("m");
             cs.load_module(dm, repr);
         }
-        let at = Arc::new(AtomTable::default());
-        // Empty process table -- no processes running old code.
-        let pt = ProcessTable::new(at);
-        let result = cs.soft_purge(&make_atom("m"), &pt);
-        assert!(result, "soft_purge must succeed with empty process table");
+        assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
+        cs.remove_old(&make_atom("m"));
         let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(entry.old.is_none(), "old must be cleared after remove_old");
+        assert!(entry.curr.is_some(), "curr must be untouched by remove_old");
+    }
+
+    #[test]
+    fn kill_pids_in_old_signals_only_the_named_set() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+        let victim = pt.spawn(SpawnOpts::default());
+        let bystander = pt.spawn(SpawnOpts::default());
+
+        // The orchestrator decided `victim` holds a live old frame; `bystander`
+        // does not. Only `victim` is in the set.
+        kill_pids_in_old(&mut pt, std::slice::from_ref(&victim));
+
         assert!(
-            entry.old.is_none(),
-            "old must be cleared after successful soft_purge"
+            pt.get(&victim)
+                .expect("victim in table")
+                .has_pending_signals(),
+            "the named victim must have a kill signal queued"
+        );
+        assert!(
+            !pt.get(&bystander)
+                .expect("bystander in table")
+                .has_pending_signals(),
+            "a bystander not in the decided set must be untouched"
         );
     }
 
     #[test]
-    fn soft_purge_with_old_and_running_process_returns_false() {
-        let mut cs = CodeServer::new();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
+    fn kill_pids_in_old_with_empty_set_is_a_noop() {
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(at);
-        // Manually set spawn_intent to exercise the proxy's positive branch.
-        // NOTE: this asserts the proxy logic, NOT real runtime correctness --
-        // at runtime the scheduler clears spawn_intent once the process starts,
-        // so this branch does not fire for a process running old code. The real
-        // false-negative bug needs the cross-crate live-frame fix (see the
-        // module-level Process-stack scanning note).
-        let pid = pt.spawn(SpawnOpts::default());
-        let at2 = AtomTable::default();
-        let idx = at2.intern("m").expect("intern");
-        let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
-            module: idx,
-            function: fn_idx,
-            args: vec![],
-        });
-        let result = cs.soft_purge(&make_atom("m"), &pt);
+        let p = pt.spawn(SpawnOpts::default());
+        kill_pids_in_old(&mut pt, &[]);
         assert!(
-            !result,
-            "soft_purge must return false when processes are present"
-        );
-        let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(
-            entry.old.is_some(),
-            "old must be retained on failed soft_purge"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Hard purge
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn hard_purge_on_absent_module_returns_false() {
-        let mut cs = CodeServer::new();
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let result = cs.hard_purge(&make_atom("ghost"), &mut pt);
-        assert!(!result);
-    }
-
-    #[test]
-    fn hard_purge_removes_old_generation() {
-        let mut cs = CodeServer::new();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        cs.hard_purge(&make_atom("m"), &mut pt);
-        let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(entry.old.is_none(), "old must be cleared after hard_purge");
-    }
-
-    #[test]
-    fn hard_purge_sends_kill_signal_to_running_processes() {
-        let mut cs = CodeServer::new();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let pid = pt.spawn(SpawnOpts::default());
-        let at2 = AtomTable::default();
-        let idx = at2.intern("m").expect("intern");
-        let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
-            module: idx,
-            function: fn_idx,
-            args: vec![],
-        });
-
-        let killed = cs.hard_purge(&make_atom("m"), &mut pt);
-        assert!(
-            killed,
-            "hard_purge must return true when it killed processes"
-        );
-
-        // Verify the signal queue has an Exit(Kill) signal.
-        let proc = pt.get(&pid).expect("process still in table");
-        assert!(
-            proc.has_pending_signals(),
-            "killed process must have a pending signal"
-        );
-    }
-
-    /// OTP hard_purge contract: only processes running code from the *target*
-    /// module are killed. Bystander processes in other modules must not receive
-    /// an exit signal.
-    ///
-    /// OTP source: `erts_code_purger.erl:120` -- `do_purge/2` passes the
-    /// module name to `check_proc_code` which filters by module.
-    #[test]
-    fn hard_purge_of_module_a_does_not_signal_process_in_module_b() {
-        let mut cs = CodeServer::new();
-        // Load module_a twice so it has an old generation.
-        for _ in 0..2 {
-            let (dm, repr) = make_module("module_a");
-            cs.load_module(dm, repr);
-        }
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-
-        // Spawn a bystander process with spawn_intent pointing at module_b.
-        let bystander_pid = pt.spawn(SpawnOpts::default());
-        let at2 = AtomTable::default();
-        let mod_b_idx = at2.intern("module_b").expect("intern");
-        let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&bystander_pid).unwrap().spawn_intent =
-            Some(dreamvm_process::SpawnIntent::Mfa {
-                module: mod_b_idx,
-                function: fn_idx,
-                args: vec![],
-            });
-
-        // Hard purge module_a -- bystander in module_b must NOT be signalled.
-        let killed = cs.hard_purge(&make_atom("module_a"), &mut pt);
-        assert!(
-            !killed,
-            "hard_purge of module_a must not kill bystander in module_b"
-        );
-        let bystander = pt.get(&bystander_pid).expect("bystander still in table");
-        assert!(
-            !bystander.has_pending_signals(),
-            "bystander in module_b must have no signals after purge of module_a"
+            !pt.get(&p).expect("process in table").has_pending_signals(),
+            "an empty holder set must signal nobody"
         );
     }
 

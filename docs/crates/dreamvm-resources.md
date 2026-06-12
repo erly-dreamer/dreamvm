@@ -94,7 +94,12 @@ becomes a priority.
   `DictionaryKey(Term)` [the `{dictionary, Key}` form, carrying the lookup
   key as a layer-4 `Term` in the envelope], `StackSize`, `CatchLevel`,
   `Label`, `Backtrace`; O4c added `CurrentFunction`, `CurrentLocation`,
-  `GcInfo` [`garbage_collection_info`]; grows additively) and
+  `GcInfo` [`garbage_collection_info`]; O4d added `CheckProcessCode(Term)`
+  -- a BOOLEAN frame-scan op, not a key-term build, carrying the module
+  name for the `soft_purge` / `check_process_code` live-frame scan; grows
+  additively) and the companion fire-and-forget
+  `CrossSchedSignal::CheckProcessCode { target, requester, req_ref,
+  module }` (the N>1 envelope for the O4d fan-out, dormant at N=1) and
   `IntrospectReply` (the on-scheduler-thread reply cell, an
   `Arc<Mutex<Option<Term>>>` the trapped requester's future polls and the
   target's serve point fills -- a hand-rolled cell, not tokio oneshot, to stay

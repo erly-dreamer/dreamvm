@@ -65,7 +65,18 @@ redefine it.
   through the `IntrospectReply` cell. The cross-process sibling of
   `pending_pdict_writes` / `pending_apply_fun` -- a layer-6 field the layer-7
   interpreter drains. New processes start empty (`Vec::new`, no allocation until
-  the first request). See `docs/design/observability-o4-introspection.md`.
+  the first request). O4d rides this same field for its `CheckProcessCode`
+  BOOLEAN frame-scan op (a `soft_purge` / `purge` fan-out parks one per
+  candidate; the serve point delivers `true` / `false`). See
+  `docs/design/observability-o4-introspection.md`.
+- **pending_purge_scan** (`Option<PendingPurgeScan>`, observability O4d / ADR
+  0016): the in-flight `soft_purge` / `purge` fan-out state parked on the
+  orchestrating process (the one that called `code:soft_purge`). It holds the
+  per-candidate `(pid, IntrospectReply)` cells, the module name, and the
+  hard/soft flag, so the trapped purge BIF can read the collected boolean
+  verdicts when it resumes and then act (refuse / `remove_old` / kill). `Some`
+  only while that process is trapped mid-purge; `None` for every other process.
+  See `PendingPurgeScan` and `docs/design/observability-o4-introspection.md`.
 - **`Process::gc_info_snapshot()` -> `GcInfoSnapshot`** (observability O4c /
   ADR 0016): the layer-6 GC counters
   `process_info(Pid, garbage_collection_info)` reports (heap/old block sizes,

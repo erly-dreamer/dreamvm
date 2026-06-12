@@ -44,10 +44,15 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 
 - Module registry: maps `AtomIndex` (module name) -> current `CodePtr`.
 - Two-version model: current generation and old generation per module.
-- Soft purge: waits for all processes to clear old-generation frames.
-- Hard purge: kills processes with old-generation frames via exit signal.
-- Process-stack scanning interface: asks `dreamvm-interp` / `dreamvm-process`
-  for "does this process have a frame in old code?"
+- Soft purge: refuses (`false`) while any process holds a live frame in
+  the old generation; drops the old generation (`remove_old`) otherwise.
+- Hard purge: kills the processes the scan flags (`kill_pids_in_old`),
+  then drops the old generation.
+- Process-stack scanning: the live-frame decision is made by the
+  interpreter-layer orchestrator (observability O4d), which fans a
+  `check_process_code` `is_CP` frame scan out to every process and
+  collects; the registry exposes only the decision-free `remove_old` /
+  `kill_pids_in_old` primitives.
 - `on_load` hook: detect the `on_load` function in a loaded module and expose
   `finish_after_on_load` for callers to commit or roll back the load. Detection
   reads the Code chunk, not the Attr chunk: OTP's compiler deletes the `on_load`
@@ -174,14 +179,22 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 ## Definition of done
 
 - [x] Module registry with two-version model functional.
-- [x] Soft purge implemented (registry-level swap). NOTE: the process-stack
-  scan it relies on is a known-incorrect `spawn_intent` proxy (false negatives;
-  see the Process-stack scanning Open Question) pending a cross-crate
-  live-frame-tracking fix.
-- [x] Hard purge (exit signal to old-code processes) implemented.
+- [x] Soft purge correct via a REAL per-process live-frame scan
+  (observability O4d): the prior `spawn_intent` proxy (a FALSE NEGATIVE)
+  is deleted. The live-frame decision is self-served at the interpreter
+  layer (`dreamvm-interp`'s `try_purge_orchestrate` fans a
+  `check_process_code` `is_CP` frame scan out to every process and
+  collects); the registry exposes only the decision-free `remove_old`
+  primitive. `soft_purge` refuses (`false`) iff any process holds a live
+  frame in the old instance -- proven by `purge_live_frame_oracle.rs`
+  (the Phoenix-rolling-reload correctness fixture).
+- [x] Hard purge: the orchestrator drives `kill_pids_in_old` over the
+  REAL holder set the scan returns (exit signal to old-code processes).
 - [x] `on_load` hook detection and on_load failure/rollback semantics documented.
 - [x] Boot-script interpreter: parse + interpret all instruction types.
-- [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
+- [x] `PurgerState` sub-module: retains the `erts_code_purger`
+  on_load-finish protocol (`finish_after_on_load`); `purge` / `soft_purge`
+  moved to the interpreter-layer orchestrator (O4d).
 - [x] Differential oracle (16 entries in code_server_oracle.toml, OTP 29.0.1).
 - [x] `gen-code-server-oracle` xtask wired in.
 - [x] 65 lib unit tests + 2 oracle tests, all green (G3 adds 7 async_loader
@@ -332,9 +345,10 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 
 ## Runtime stance
 
-Sync core (module registry, two-version tracking). Process-stack scanning
-interfaces with `dreamvm-process` and `dreamvm-interp` via trait hooks. Layer-7
-crate.
+Sync core (module registry, two-version tracking). The purge live-frame
+scan is self-served at the interpreter layer (observability O4d); the
+registry exposes the decision-free `remove_old` / `kill_pids_in_old`
+primitives the orchestrator drives. Layer-7 crate.
 
 Async module loading is provided by `async_loader::load_beam_file` (G3):
 `tokio::fs::read` wraps the `dreamvm-loader::parse_beam` call so the
@@ -373,21 +387,21 @@ applies to foundation layers 4-6, not layer 7).
   swap. Prerequisites all landed at v0.5: `DreamNode::broadcast` / `send_reg`
   (C3), nodedown abort (C4).
 
-- **Process-stack scanning precision** (KNOWN-INCORRECT proxy -- cross-crate
-  fix needed): purge uses `spawn_intent.module` as a stand-in for "is this
-  process running M's code?". This is NOT conservative -- it produces FALSE
-  NEGATIVES. The scheduler `take()`s `spawn_intent` once it materializes the
-  task (`dreamvm-sched::drain_spawn_intents`), so a process that has actually
-  started running has `spawn_intent == None` and is invisible to the scan. A
-  long-running process executing old code is missed: `code:soft_purge/1` can
-  return `true` and drop the old generation while live old-code frames remain,
-  and `code:purge/1` can miss the kills it owes. OTP's contract (verified on
-  OTP 29.0.1) is `soft_purge -> false` while any process still refers to old
-  code (`erts_code_purger.erl::check_proc_code/4`, `:186-245`). The fix is
-  cross-crate: `dreamvm-process` / `dreamvm-interp` must expose per-process
-  live-frame module tracking (the `check_process_code` machinery -- DREAM's
-  `erlang:check_process_code/2,3` is itself a hard-coded `false` today for the
-  same reason), which this scan then queries. Out of this crate's scope.
+- **Process-stack scanning precision** (RESOLVED -- observability O4d):
+  the FALSE NEGATIVE `spawn_intent` proxy is deleted. The live-frame
+  decision is now a REAL per-process `is_CP` frame scan, self-served at
+  the interpreter layer where each process's frames are reachable
+  (`dreamvm-interp`'s `try_purge_orchestrate` fans a `check_process_code`
+  request out to every process via the O4a introspection substrate and
+  collects the boolean verdicts; the per-process op
+  `process_has_live_frame_in_old` compares `cur_module` /
+  `dispatch_module` / `call_stack[].return_module` by `Arc::ptr_eq`
+  against `entry.old`). `code:soft_purge/1` now returns `false` while any
+  process holds a live frame in the old instance -- OTP's contract
+  (verified on OTP 29.0.1, `erts_code_purger.erl::check_proc_code/4`),
+  proven by `dreamvm-sched/tests/purge_live_frame_oracle.rs` (the
+  Phoenix-rolling-reload correctness fixture). The registry's role is the
+  decision-free `remove_old` + `kill_pids_in_old` primitives.
 
 - **Core BIF surface** (resolved -- D1b + v0.6 extension):
   The full core BIF set is now wired in `dispatch_code_bif`:
@@ -412,11 +426,13 @@ applies to foundation layers 4-6, not layer 7).
     `on_load_not_allowed` (OTP raises this when a module in the batch has an
     `on_load` function, since atomic_load cannot satisfy the on_load protocol
     atomically). The on_load dispatch path is deferred to Phase G1.
-  - `code:purge/1` / `code:soft_purge/1` use a known-incorrect `spawn_intent`
-    proxy for process-stack scanning that produces FALSE NEGATIVES (see the
-    Process-stack scanning precision note above). The frame-level fix is
-    cross-crate (`dreamvm-process` / `dreamvm-interp`), not a v0.6 deferral by
-    choice -- it is a real BEAM-compat gap surfaced for the loader/interp track.
+  - ~~`code:purge/1` / `code:soft_purge/1` use a known-incorrect
+    `spawn_intent` proxy.~~ CLOSED (observability O4d): both now route
+    through the interpreter-layer purge orchestrator over a REAL
+    `check_process_code` `is_CP` frame scan (see the Process-stack
+    scanning precision note above). The registry's `soft_purge` /
+    `hard_purge` proxy methods are deleted; only `remove_old` /
+    `kill_pids_in_old` remain.
 
 - **Boot-script format confirmation** (resolved):
   `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`

@@ -3603,54 +3603,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             Some(Ok(charlist_from_str(&lib)))
         }
 
-        // code:purge(Module) -> boolean()
+        // code:purge(Module) / code:soft_purge(Module) -> boolean()
         //
-        // OTP: hard purge -- kill processes running old code, then remove old
-        // generation. Returns `true` if any processes were killed; `false` if
-        // old was absent or no processes needed killing.
-        //
-        // OTP source: `lib/kernel/src/code.erl:purge/1` -> `code_server` ->
-        // `erts_code_purger.erl:do_purge/2`.
-        //
-        // Two-version registry: the `CodeServer` already tracks current + old
-        // generations. `PurgerState::purge` drives `hard_purge` via the same
-        // process table we have in `ctx.table`.
-        ("purge", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
-            };
-            let purger = dreamvm_code_server::PurgerState::new();
-            let killed = {
-                let server_arc = ctx.code_server.clone();
-                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-                let server = server_guard.as_deref_mut().unwrap();
-                let outcome = purger.purge(&m, server, ctx.table);
-                outcome.did_kill
-            };
-            Some(Ok(if killed { atom("true") } else { atom("false") }))
-        }
-
-        // code:soft_purge(Module) -> boolean()
-        //
-        // OTP: soft purge -- remove old generation ONLY if no process is running
-        // it. Returns `true` if old was purged (or absent); `false` if consumers
-        // exist.
-        //
-        // OTP source: `lib/kernel/src/code.erl:soft_purge/1` -> `code_server` ->
-        // `erts_code_purger.erl:do_soft_purge/2`.
-        ("soft_purge", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
-            };
-            let purger = dreamvm_code_server::PurgerState::new();
-            let ok = {
-                let server_arc = ctx.code_server.clone();
-                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-                let server = server_guard.as_deref_mut().unwrap();
-                purger.soft_purge(&m, server, ctx.table)
-            };
-            Some(Ok(if ok { atom("true") } else { atom("false") }))
-        }
+        // NOT handled here: `try_intercept_code` intercepts both BEFORE
+        // `dispatch_code_bif` and routes them through the O4d live-frame purge
+        // orchestrator (`try_purge_orchestrate`), which fans a real
+        // `check_process_code` `is_CP` frame scan out to every process, traps,
+        // collects the verdicts, and then drives the registry's decision-free
+        // primitives (`remove_old` / `kill_pids_in_old`). The old synchronous
+        // arms here used a `spawn_intent` proxy that was a FALSE NEGATIVE
+        // (silently broke Phoenix rolling reload); they are gone.
 
         // code:delete(Module) -> boolean()
         //
@@ -7551,6 +7513,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "code" {
             return None;
         }
+        // O4d: `soft_purge/1` and `purge/1` cannot answer synchronously whether
+        // any process holds a live frame in the OLD instance of the module --
+        // every candidate's frames live in its own layer-7 `ProcessImpl`,
+        // reachable only at that process's next slot. The orchestrator fans out
+        // a per-process `check_process_code` scan, traps, collects, and acts. It
+        // intercepts BEFORE the synchronous `dispatch_code_bif` (whose
+        // `spawn_intent`-proxy purge is the audit FALSE NEGATIVE this replaces).
+        if (func_name == "soft_purge" || func_name == "purge")
+            && arity == 1
+            && let Some(res) = self.try_purge_orchestrate(func_name == "purge", is_tail)
+        {
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(res);
+        }
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
         })?;
@@ -7565,6 +7547,284 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
+    }
+
+    /// Orchestrate a `soft_purge/1` / `purge/1` over a real per-process
+    /// live-frame scan (observability O4d -- the Phoenix rolling-reload
+    /// correctness fix). Replaces the `spawn_intent`-proxy FALSE NEGATIVE.
+    ///
+    /// `is_hard` selects hard `purge` (kill processes with live old frames) vs
+    /// soft `soft_purge` (refuse if any live old frame exists). Returns:
+    /// - `None` -- not orchestratable here (non-atom arg, or no code server);
+    ///   the caller falls through to the legacy synchronous path.
+    /// - `Some(Ok(DispatchStep))` -- consumed: either a synchronous answer
+    ///   (no old generation -> nothing to scan) or a TRAP that fans the scan
+    ///   out and resumes to collect.
+    ///
+    /// # Two passes
+    ///
+    /// **Pass 1 (fan-out)** -- `pending_purge_scan` is `None`. Resolve the old
+    /// generation; if absent, answer synchronously (`soft_purge` -> `true`,
+    /// `purge` -> `false`, matching OTP "nothing to purge"). Otherwise park a
+    /// `CheckProcessCode` request onto every OTHER live process (self is scanned
+    /// in-hand), record the `(pid, reply)` cells in `pending_purge_scan`, wake
+    /// the candidates, and TRAP on a future that resolves once every cell is
+    /// filled. The trap re-dispatches the SAME `code:soft_purge` call
+    /// instruction (`resume_ip = ip`), so pass 2 re-enters here.
+    ///
+    /// **Pass 2 (collect + act)** -- `pending_purge_scan` is `Some` (all cells
+    /// filled). Aggregate the verdicts (self + every candidate), then act with
+    /// the scheduler context in hand: `soft_purge` refuses (`false`) iff any
+    /// process holds a live old frame, else removes the old generation
+    /// (`true`); `purge` kills the processes that hold old frames and removes
+    /// the old generation. Mirrors OTP's `erts_code_purger` fan-out: schedule a
+    /// CPC system task on every process, collect verdicts, then decide
+    /// (`erts_code_purger.erl::check_proc_code/4`).
+    fn try_purge_orchestrate(
+        &mut self,
+        is_hard: bool,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let atom = |s: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
+        };
+
+        // Pass 2: resuming with collected verdicts. The in-flight scan state is
+        // parked on the layer-6 `Process` (this process's own table entry).
+        let self_erl_probe = self.process.pid.inner().clone();
+        let resuming = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.table.get(&self_erl_probe))
+            .is_some_and(|p| p.pending_purge_scan.is_some());
+        if resuming {
+            return Some(self.finish_purge_orchestrate(is_tail));
+        }
+
+        // Pass 1: validate the module argument and the code server.
+        let module_term = self.process.x_regs[0].clone();
+        let ReprView::Atom(name_idx) = module_term.view() else {
+            // Non-atom argument: fall through to the legacy path, which returns
+            // OTP's `badarg`.
+            return None;
+        };
+        let module_name = name_idx.atom().clone();
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let Some(server_arc) = ctx.code_server.clone() else {
+            return None; // no code server wired -> legacy path
+        };
+
+        // Is there an old generation to scan for? If not, answer synchronously
+        // (OTP "nothing to purge").
+        let has_old = {
+            let guard = server_arc.lock().expect("code server lock poisoned");
+            guard.entry(&module_name).is_some_and(|e| e.old.is_some())
+        };
+        if !has_old {
+            let value = if is_hard { atom("false") } else { atom("true") };
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
+
+        // Fan out a `CheckProcessCode` scan to every OTHER live process; the
+        // calling process scans its own frames in-hand at collect time. Each
+        // request carries the module-name atom; the target's serve point
+        // resolves the old-instance Arc and runs the `is_CP` frame scan.
+        let self_erl = self.process.pid.inner().clone();
+        let requester = self.process.pid.clone();
+        let candidate_pids: Vec<erly_symbols::Pid> = ctx
+            .table
+            .iter_pids()
+            .filter(|pid| *pid != self_erl)
+            .collect();
+
+        let mut replies: Vec<(dreamvm_term::Pid, IntrospectReply)> = Vec::new();
+        for pid in candidate_pids {
+            let reply = IntrospectReply::new();
+            // Mint a correlation ref (3-word shape, same as make_ref/0).
+            let req_ref = {
+                let counter = dreamvm_term::next_ref_counter();
+                let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+                let node = self.process.pid.inner().node().clone();
+                let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+                    .expect("3-word ids array is a valid ref");
+                dreamvm_term::Ref::new(r)
+            };
+            if let Some(target_proc) = ctx.table.get_mut(&pid) {
+                target_proc
+                    .pending_introspect
+                    .push(dreamvm_process::PendingIntrospect {
+                        requester: requester.clone(),
+                        req_ref,
+                        items: IntrospectItems::CheckProcessCode(module_term.clone()),
+                        reply: reply.clone(),
+                    });
+                ctx.wakeups.push(pid.clone());
+                replies.push((dreamvm_term::Pid::new(pid), reply));
+            }
+        }
+
+        // Record the in-flight scan on this process so pass 2 can read the
+        // verdicts, and build the trap future that resolves once every cell is
+        // filled. With no other candidates the future resolves immediately
+        // (self-only scan) at the next poll.
+        let poll_cells: Vec<IntrospectReply> = replies.iter().map(|(_, r)| r.clone()).collect();
+        if let Some(proc) = ctx.table.get_mut(&self_erl) {
+            proc.pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
+                module: module_term,
+                is_hard,
+                replies,
+            });
+        }
+
+        // The trap future polls the snapshot reply cells WITHOUT consuming them
+        // (peek via clone-and-restore is not available; instead each candidate's
+        // serve point fills its own distinct cell exactly once, and pass 2 is
+        // the sole reader). The future returns Pending until all cells are
+        // filled, then `ok` -- pass 2 reads the verdicts from
+        // `pending_purge_scan`.
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            std::future::poll_fn(move |_cx| {
+                if poll_cells.iter().all(IntrospectReply::is_delivered) {
+                    // The resolved value is a placeholder: pass 2 reads the real
+                    // verdicts from `pending_purge_scan`, not from `x_regs[0]`.
+                    std::task::Poll::Ready(Ok(Term::atom(
+                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        });
+
+        // Resume by RE-DISPATCHING the same call instruction (resume_ip = ip):
+        // pass 2 re-enters `try_purge_orchestrate`, finds `pending_purge_scan`
+        // Some, and collects. The tail/non-tail distinction does not matter for
+        // the resume IP (we re-run the call either way); it is threaded only so
+        // pass 2's `finish_intercept_value` returns correctly.
+        let resume_ip = self.process.ip;
+        Some(Err(InterpError::Trapped {
+            resume_ip,
+            future: dreamvm_process::DebugFuture(trap_future),
+        }))
+    }
+
+    /// Pass 2 of the purge orchestration: collect the per-process verdicts and
+    /// act (observability O4d). See [`Self::try_purge_orchestrate`].
+    fn finish_purge_orchestrate(&mut self, is_tail: bool) -> Result<DispatchStep, InterpError> {
+        let atom = |s: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
+        };
+        let self_erl = self.process.pid.inner().clone();
+
+        // Take the parked scan state off this process.
+        let scan = match self
+            .proc_ctx
+            .as_deref_mut()
+            .and_then(|ctx| ctx.table.get_mut(&self_erl))
+            .and_then(|p| p.pending_purge_scan.take())
+        {
+            Some(s) => s,
+            // Defensive: lost the state (should not happen). Degrade to the safe
+            // answer rather than panic on user-facing infrastructure.
+            None => {
+                let value = atom("false");
+                return self.finish_intercept_value(value, is_tail);
+            }
+        };
+
+        // Resolve the old-instance Arc once for the self scan.
+        let server_arc = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.code_server.clone());
+        // The module name comes from the PARKED scan, NOT `x_regs[0]`: on trap
+        // resume `x_regs[0]` holds the trap future's placeholder result (`ok`),
+        // not the original `soft_purge(Mod)` argument. `scan.module` was captured
+        // at fan-out time.
+        let module_name = match scan.module.view() {
+            ReprView::Atom(a) => Some(a.atom().clone()),
+            _ => None,
+        };
+        let old_arc = match (&server_arc, &module_name) {
+            (Some(server), Some(name)) => {
+                let guard = server.lock().expect("code server lock poisoned");
+                guard.entry(name).and_then(|e| e.old.clone())
+            }
+            _ => None,
+        };
+
+        // Does the CALLING process itself hold a live old frame? (OTP includes
+        // the caller; its frames are in hand here.)
+        let self_in_old = old_arc
+            .as_ref()
+            .is_some_and(|old| process_has_live_frame_in_old(self.process, &self.cur_module, old));
+
+        // Aggregate the candidate verdicts.
+        let true_atom_str = "true";
+        let mut pids_in_old: Vec<erly_symbols::Pid> = Vec::new();
+        for (pid, reply) in &scan.replies {
+            let verdict = reply.take();
+            let is_true = matches!(
+                verdict.as_ref().map(Term::view),
+                Some(ReprView::Atom(a)) if a.atom().as_str() == true_atom_str
+            );
+            if is_true {
+                pids_in_old.push(pid.inner().clone());
+            }
+        }
+
+        let any_in_old = self_in_old || !pids_in_old.is_empty();
+
+        // Act with the scheduler context in hand.
+        let name = match &module_name {
+            Some(n) => n.clone(),
+            None => {
+                // No resolvable name: nothing to remove; safe answer.
+                let value = if scan.is_hard {
+                    atom("false")
+                } else {
+                    atom("true")
+                };
+                return self.finish_intercept_value(value, is_tail);
+            }
+        };
+
+        let value = if scan.is_hard {
+            // Hard purge: kill the processes holding live old frames, then
+            // remove the old generation. Returns `true` if any process was
+            // killed (OTP `{true, true}` -> `true`).
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                dreamvm_code_server::kill_pids_in_old(ctx.table, &pids_in_old);
+                for pid in &pids_in_old {
+                    ctx.signal_wakeups.push(pid.clone());
+                }
+            }
+            if let Some(server) = &server_arc {
+                let mut guard = server.lock().expect("code server lock poisoned");
+                guard.remove_old(&name);
+            }
+            if pids_in_old.is_empty() {
+                atom("false")
+            } else {
+                atom("true")
+            }
+        } else {
+            // Soft purge: refuse (`false`) iff any process holds a live old
+            // frame; otherwise remove the old generation and return `true`.
+            if any_in_old {
+                atom("false")
+            } else {
+                if let Some(server) = &server_arc {
+                    let mut guard = server.lock().expect("code server lock poisoned");
+                    guard.remove_old(&name);
+                }
+                atom("true")
+            }
+        };
+        self.finish_intercept_value(value, is_tail)
     }
 
     /// Try the `init:*` intercept (iter 18). DREAM has no init process so the
@@ -9198,10 +9458,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `Process`, no allocation, no work -- so this is byte-identical for every
     /// process that is not being introspected.
     fn serve_pending_introspect(&mut self) {
+        let self_erl = self.process.pid.inner();
+        // Clone the code-server handle up front: the O4d `CheckProcessCode` op
+        // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
+        // `Arc` releases the `ctx` borrow before the per-request loop reborrows
+        // `ctx.table`. Cheap refcount bump; `None` when no code server is wired
+        // (constructed-unit dispatch -- the scan then degrades to `false`).
+        let code_server = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.code_server.clone());
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
             return;
         };
-        let self_erl = self.process.pid.inner();
         // Drain the parked requests and, in the same borrow, snapshot the layer-6
         // GC counters (`garbage_collection_info` needs the heap; the rest of the
         // exec-state keys ignore it). The interp threads `y_top` for the one
@@ -9224,7 +9493,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             gc_info: Some(&gc_info),
         };
         for req in parked {
-            let result = serve_introspect_items(&req.items, &state);
+            // O4d: the `check_process_code` live-frame scan is a BOOLEAN op, not
+            // a `process_info` key-term build, and needs the OLD-instance Arc
+            // (resolved from the code server) plus this process's running module
+            // -- so it is served here rather than in the term-only
+            // `serve_introspect_items` builder.
+            let result =
+                if let dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(module) =
+                    &req.items
+                {
+                    self.serve_check_process_code(module, code_server.as_ref())
+                } else {
+                    serve_introspect_items(&req.items, &state)
+                };
             // Deliver to the requester's trap cell (N=1 on-thread transport).
             // No explicit wakeup needed: `resume_completed_traps` polls EVERY
             // TrapWaiting process with a pending_trap at every slot boundary
@@ -9235,6 +9516,51 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `resume_completed_traps` exits `TrapWaiting`). `req.requester` is
             // carried for the N>1 mailbox reply route (R6); unused on this path.
             req.reply.deliver(result);
+        }
+    }
+
+    /// Serve a `check_process_code` live-frame request against THIS process's
+    /// own frames (observability O4d). Resolves the OLD-instance
+    /// `Arc<DreamModule>` for `module` from the code server, scans this
+    /// process's continuation-pointer surface via
+    /// [`process_has_live_frame_in_old`], and returns `true` / `false` as a
+    /// boolean atom `Term` for the orchestrator to collect.
+    ///
+    /// Returns `false` when there is no old generation for `module` (nothing to
+    /// be in), when the module name is not an atom, or when no code server is
+    /// wired -- in every "cannot determine" case the answer is the SAFE
+    /// direction for the orchestrator's aggregate (a `false` from one process
+    /// never causes a refuse; a real old frame elsewhere still does).
+    fn serve_check_process_code(
+        &self,
+        module: &Term,
+        code_server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) -> Term {
+        let false_atom =
+            || Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("false is a valid atom"));
+        let true_atom =
+            || Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true is a valid atom"));
+
+        let ReprView::Atom(name_idx) = module.view() else {
+            return false_atom();
+        };
+        let Some(server) = code_server else {
+            return false_atom();
+        };
+        // Resolve the OLD-instance Arc under a short lock. A clone (refcount
+        // bump) releases the lock before the scan walks this process's frames.
+        let old = {
+            let guard = server.lock().expect("code server lock poisoned");
+            guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
+        };
+        let Some(old) = old else {
+            // No old generation -> no old frames possible.
+            return false_atom();
+        };
+        if process_has_live_frame_in_old(self.process, &self.cur_module, &old) {
+            true_atom()
+        } else {
+            false_atom()
         }
     }
 
@@ -16518,6 +16844,57 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
     }
 }
 
+/// Scan a process's live frames for a continuation pointer into the OLD
+/// instance of a module (observability O4d -- `soft_purge` / `check_process_code`).
+///
+/// This is the DREAM analogue of OTP's `check_process_code`
+/// (`beam_bif_load.c:1149-1217`): it answers "does this process hold a live
+/// frame into `old`?" by walking the same continuation-pointer surface OTP's
+/// `is_CP` loop walks. OTP compares each on-stack CP against the old module's
+/// code area (`mod_start` / `mod_size`); DREAM has no flat code area, so the
+/// generation-identity test is `Arc::ptr_eq` against the OLD-generation
+/// `Arc<DreamModule>` the code server holds in `entry.old`. A frame that names
+/// the same module but is a clone of the CURRENT generation's Arc is NOT a
+/// match -- exactly OTP's "into the OLD instance" semantics (a process merely
+/// running the current version, or linked/registered, does not count).
+///
+/// The CP surface scanned, mapped onto OTP's `check_process_code`:
+/// - `cur_module` -- the running module the dispatch loop is executing
+///   (OTP's `rp->i`, the current PC: `beam_bif_load.c:1166`).
+/// - `dispatch_module` -- the redirected execution target when a process was
+///   re-pointed mid-call (also a live PC into that module).
+/// - every `call_stack[i].return_module` -- the cross-module return addresses
+///   (OTP's on-stack CPs: the `for (sp = rp->stop; ...)` loop, `:1180-1184`).
+///   Intra-module frames carry `return_module == None` (the resume module is
+///   the caller's `cur_module`, already covered) so they need no per-frame
+///   comparison.
+///
+/// DREAM has no separate `ftrace` exception stackdump scan (OTP `:1191-1214`):
+/// DREAM's caught stacktrace is a materialised BEAM term (`caught_stacktrace`),
+/// not raw code pointers, so it holds no CP into the old instance to clear.
+///
+/// Returns `true` the moment a live old-instance frame is found.
+fn process_has_live_frame_in_old<P: SchedulingPolicy>(
+    process: &ProcessImpl<P>,
+    cur_module: &Arc<DreamModule>,
+    old: &Arc<DreamModule>,
+) -> bool {
+    if Arc::ptr_eq(cur_module, old) {
+        return true;
+    }
+    if let Some(dm) = process.dispatch_module.as_ref()
+        && Arc::ptr_eq(dm, old)
+    {
+        return true;
+    }
+    process.call_stack.iter().any(|frame| {
+        frame
+            .return_module
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m, old))
+    })
+}
+
 /// Serve one [`IntrospectItems`] request against the *target's own* live
 /// execution state (observability O4a).
 ///
@@ -16590,6 +16967,16 @@ fn serve_introspect_items(
             erly_symbols::Atom::from_utf8(b"garbage_collection_info")
                 .expect("garbage_collection_info is a valid ASCII atom"),
         ),
+        // O4d `check_process_code` is a BOOLEAN frame scan, not a `process_info`
+        // key-term build: it is served by `serve_check_process_code` BEFORE this
+        // term-builder is reached (see `serve_pending_introspect`), so it never
+        // arrives here. Degrade to `false` rather than panic on user-facing
+        // infrastructure (resilience.md) if a future path ever routes it here.
+        IntrospectItems::CheckProcessCode(_) => {
+            return Term::atom(
+                erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
+            );
+        }
     };
     process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
 }
@@ -24966,15 +25353,12 @@ mod tests {
         {
             let stale_md5 = [0u8; 16];
             let (dm2, repr2) = make_code_module("factorial", stale_md5);
-            let process_table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
-                dreamvm_atom_table::AtomTable::default(),
-            ));
             let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
             // After case 1 there is only one generation (curr). Load again
             // to promote it to old, then purge old before loading the stale.
             let (dm_tmp, repr_tmp) = make_code_module("factorial", disk_md5);
             cs.load_module(dm_tmp, repr_tmp); // curr -> old; stale is now curr's successor
-            cs.soft_purge(&name, &process_table); // clear old
+            cs.remove_old(&name); // clear old (no live frames in this single-shot test)
             cs.load_module(dm2, repr2); // load stale MD5 as curr
             cs.set_source_path(&name, beam_path.clone());
             assert_eq!(

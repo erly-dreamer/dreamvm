@@ -1111,6 +1111,30 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   (atom form + the `{dictionary, Key}` tuple) to `IntrospectItems`;
   local keys still fall through to the layer-6 BIF. See
   `docs/design/observability-o4-introspection.md`.
+- **`soft_purge` / `check_process_code` live-frame correctness** (the
+  audit FALSE NEGATIVE -- RESOLVED by observability O4d, ADR 0016).
+  `code:soft_purge/1` and `code:purge/1` are intercepted in
+  `try_intercept_code` BEFORE the synchronous `dispatch_code_bif` and
+  routed through `try_purge_orchestrate`. Pass 1: resolve the old
+  generation; if absent, answer synchronously; otherwise fan a
+  `CheckProcessCode` request out to every other live process (parked on
+  each `pending_introspect`), record the per-candidate reply cells on the
+  caller's `pending_purge_scan` field, and TRAP. Each target self-serves
+  at its next slot via `serve_check_process_code`, which resolves the
+  old-instance `Arc<DreamModule>` from the code server and runs
+  `process_has_live_frame_in_old` -- the DREAM analogue of OTP's
+  `beam_bif_load.c:1175` `is_CP` loop: scan `cur_module` (OTP's `rp->i`),
+  `dispatch_module`, and every `call_stack[].return_module` by
+  `Arc::ptr_eq` against `entry.old`. Pass 2 (resume): collect the
+  verdicts (caller scans its own frames in-hand), then `soft_purge`
+  refuses (`false`) iff any process holds a live old frame, else
+  `remove_old` + `true`; `purge` drives `kill_pids_in_old` over the real
+  holder set + `remove_old`. A task-less process (the AC placeholder)
+  never runs a slot, so the scheduler reaps its parked `CheckProcessCode`
+  request as `false` so the trapped orchestrator never deadlocks. Proven
+  by `dreamvm-sched/tests/purge_live_frame_oracle.rs` (the
+  Phoenix-rolling-reload correctness fixture). See
+  `docs/design/observability-o4-introspection.md`.
 - **Long HO BIFs unyieldable + shallow closure-recursion cap** (A.18
   residual). Nested `apply_fun` is non-preemptible (correct per BIF) and
   re-entry is capped at 256, so (a) `lists:foreach`/`foldl` over a huge
