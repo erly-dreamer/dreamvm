@@ -1,11 +1,17 @@
 # dreamvm-node-substrate
 
-Status: documented / erly-side ready (scope doc precedes the crate per
-  ADR 0005; erly's `erly-node-substrate` seam exists; DREAM impl is the gap)
+Status: in progress (ADR 0015). C1 landed: the crate exists with the
+  push-only `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp`
+  wire enum + the `reply_gen_call` term construction. C2 (scheduler drain),
+  C3 (file-host drive task), C4 (real-`.beam` round-trip) pending.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
-Layer: projected 7+ (it adapts DREAM's scheduler/process-table, both layer 7,
-  to erly's host-tier trait; finalized against the `layer_map` when it lands)
+Layer: 7 (finalized against the `layer_map`). It is the process-substrate
+  adapter, pinned alongside `dreamvm-rust-process` by placement; its Cargo
+  deps top out at `dreamvm-process` (6) downward, so it does NOT name
+  `dreamvm-sched` (7) -- the scheduler DRAINS its `HostOp` channel (the
+  consumer-side edge, the same way `dreamvm-host-runtime` avoids a
+  `dreamvm-sched` edge by exposing a receiver the scheduler holds).
 
 ## What this crate is (and why it is documented now, not built now)
 
@@ -131,19 +137,39 @@ seam now exists and host logic is generic over it; DREAM's impl is the
 remaining gap. This is a v0.6 deliverable. The pre-1.0 no-backcompat posture
 means it can land cleanly when sequenced rather than retrofitted.
 
-## Dependencies (projected)
+## Dependencies (C1, concrete)
 
-- `dreamvm-sched`, `dreamvm-process` (layer 7) -- the scheduler/process-table
-  this crate adapts.
-- The erly host-tier crate that defines `NodeSubstrate` (erly workspace) --
-  the trait being implemented (the erly-prep dependency; confirm the seam has
-  landed in erly before building this impl).
-- `erly-symbols` -- canonical identity (ADR 0004).
+The two-half split (ADR 0015) keeps the impl half (`DreamSubstrateTx`) off
+`dreamvm-sched`: the scheduler is the `HostOp` channel's consumer, not a
+dependency. The C1 Cargo deps are:
+
+- `dreamvm-process` (layer 6) -- the `PidGenerator` that backs `local_pid`
+  and the `is_local_pid` node comparison.
+- `dreamvm-etf` (layer 5) -- the `etf_to_dream` term conversion for reply /
+  message payloads across the `erly_etf` <-> `dreamvm_term` boundary.
+- `dreamvm-atom-table` (layer 5) -- the shared node `AtomTable` the
+  conversion interns atoms into.
+- `dreamvm-term` (layer 4) -- the in-VM `Term` / `Ref` / `Repr` the reply
+  shapes are built from.
+- `erly-node-substrate` -- the `NodeSubstrate` trait being implemented plus
+  its value types (`GenCallEnvelope`, `SendTarget`, `SpawnResponse`, ...).
+- `erly-symbols` -- canonical identity (`Pid` / `Ref` / `Atom`; ADR 0004).
+- `erly-etf` -- the `erly_etf::Term` the trait ops speak.
+
+The scheduler-side `HostOp` drain (C2) lives in `dreamvm-sched` (layer 7),
+which depends *downward* on this crate to name the `HostOp` enum; the host
+supervision (C3) lives in `dreamvm-host-runtime` (layer 8). Neither edge is
+a dependency *of* this crate.
 
 ## Open questions
 
-- The exact `NodeSubstrate` operation surface -- finalized by reading the real
-  `erly-node` API at implementation time (brief §3 gives the sketch).
+- ~~The exact `NodeSubstrate` operation surface.~~ Resolved in C1: the
+  full trait is implemented against `erly-node-substrate`'s real surface
+  (the `local_pid` / `local_ref` / `spawn_local{,_named}` / `terminate_local`
+  / `send` / `monitor` / `demonitor` / `link` / `unlink` / `exit` /
+  `register` / `unregister` / `whereis` / `is_process_alive` /
+  `is_local_pid` / `reply_gen_call` / `reply_spawn_request` ops). No erly
+  trait-surface gap surfaced.
 - Whether DREAM's `MailboxEvent` delivery can reuse the existing per-slot drain
   registries (A7 socket delivery / ERLY-4 pg outbound) wholesale or needs a
   dedicated host-event channel -- decide against the spike.

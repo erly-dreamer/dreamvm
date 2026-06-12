@@ -51,6 +51,9 @@ members = [
     "crates/dreamvm-config",
     "crates/dreamvm-logging",
     "crates/dreamvm-host-runtime",
+    # v0.6 ADR 0015 C1: DREAM-side push-only NodeSubstrate impl (DreamSubstrateTx)
+    # + the HostOp wire enum drained by the scheduler in C2.
+    "crates/dreamvm-node-substrate",
     # v0.5 D2: cross-node hot reload 2PC coordinator (layer-9 sans-io state machine).
     "crates/dreamvm-code-server-cluster",
     # v0.5 G1: whole-system acceptance harness (test-infra; spawns the dreamvm-cli

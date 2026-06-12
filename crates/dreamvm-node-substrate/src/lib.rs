@@ -1,0 +1,374 @@
+//! DREAM's push-only implementation of erly's [`NodeSubstrate`] trait
+//! (ADR 0015, chunk C1).
+//!
+//! erly's OTP-service host crates (file, code, global, io, supervisor, erpc)
+//! target the sans-io [`erly_node_substrate::NodeSubstrate`] trait instead of a
+//! concrete erly node (erly ADR 0034). This crate is DREAM's half of that seam:
+//! a [`DreamSubstrateTx`] that an erly host task drives, presenting DREAM's
+//! `ProcessTable` as the host's process substrate.
+//!
+//! # The two-half split (ADR 0014 / ADR 0015)
+//!
+//! `ProcessTable` is owned by the `Scheduler` by value, one per scheduler
+//! thread, lock-free, never shared (ADR 0014). The erly host loop runs as a
+//! **tokio task** (the proven `SupervisedPgHost` topology), so it cannot hold
+//! `&mut ProcessTable`. The substrate therefore splits in two:
+//!
+//! - **`DreamSubstrateTx`** (this crate, C1): lives in the tokio host task,
+//!   implements [`NodeSubstrate`] **push-only**. Its *state-mutating* ops
+//!   ([`reply_gen_call`](NodeSubstrate::reply_gen_call), `send`, `register`,
+//!   `monitor`, ...) build a typed [`HostOp`] and push it onto a
+//!   `std::sync::mpsc::Sender<HostOp>`. Its *pure-alloc / read* ops
+//!   (`local_pid`, `local_ref`, `whereis`, `is_process_alive`, `is_local_pid`)
+//!   answer from `Send + Sync` snapshots the task owns -- no table access.
+//! - **The `HostOp` drain** (the scheduler, C2 -- not in this crate): holds the
+//!   channel receiver and, at the slot boundary, applies each [`HostOp`] under
+//!   its `&mut ProcessTable`.
+//!
+//! C1 builds the Tx half and the [`HostOp`] enum; it does **not** wire the
+//! scheduler drain (C2), the file-host drive task (C3), or a real-`.beam`
+//! round-trip (C4). Crucially it does not name `dreamvm-sched`: the scheduler
+//! is the channel's *consumer*, exactly as `dreamvm-host-runtime` avoids a
+//! `dreamvm-sched` edge by exposing a receiver the scheduler holds.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod host_op;
+
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_etf::etf_to_dream;
+use dreamvm_process::PidGenerator;
+use dreamvm_term::{Repr, Term as DreamTerm, next_ref_counter, ref_counter_words};
+use erly_etf::Term as EtfTerm;
+use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+
+pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
+
+/// The error a [`DreamSubstrateTx`] op can fail with.
+///
+/// The push-only ops have exactly one failure mode: the scheduler-side drain
+/// has dropped the `HostOp` receiver (the scheduler is shutting down), so the
+/// effect cannot be queued. A term that cannot cross the `erly_etf` <->
+/// `dreamvm_term` boundary is the other -- it indicates a host produced a
+/// reply shape DREAM has no analogue for (a fail-loud bug, not a runtime
+/// condition).
+#[derive(Debug, thiserror::Error)]
+pub enum SubstrateError {
+    /// The scheduler-side `HostOp` receiver was dropped; the effect is
+    /// undeliverable.
+    #[error("scheduler HostOp channel closed; effect dropped")]
+    ChannelClosed,
+
+    /// A term could not be converted across the `erly_etf` <-> `dreamvm_term`
+    /// boundary (a shape with no DREAM analogue).
+    #[error("term conversion across the etf boundary failed: {0}")]
+    TermConversion(String),
+}
+
+/// The push-only DREAM-side [`NodeSubstrate`]: a tokio host task's handle onto
+/// DREAM's process substrate.
+///
+/// Holds the channel to the scheduler drain plus the `Send + Sync` snapshots
+/// that answer the read/alloc ops without touching `ProcessTable`:
+///
+/// - `pid_gen` -- the node's `PidGenerator` (shared `Arc`), for `local_pid`
+///   and the `is_local_pid` node comparison. Node-scoped and interior-mutable,
+///   so it is safe to allocate from off the scheduler thread.
+/// - `atom_table` -- the shared node `AtomTable`, for interning atoms when
+///   converting reply / message terms across the etf boundary (the same
+///   `Arc<AtomTable>` the `ProcessTable` holds).
+/// - `own_names` -- the host's own registered names, kept in step as the host
+///   registers/unregisters, so `whereis` answers the host's self-lookups from
+///   a snapshot (push-only: a host needing an authoritative cross-process read
+///   mid-turn adds a request/`oneshot` channel, the `PgHostHandle` shape -- the
+///   v1 file host needs none).
+pub struct DreamSubstrateTx {
+    /// The channel to the scheduler-side `HostOp` drain (C2).
+    tx: Sender<HostOp>,
+    /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
+    pid_gen: Arc<PidGenerator>,
+    /// The shared node atom table, for etf -> DREAM term conversion.
+    atom_table: Arc<AtomTable>,
+    /// Snapshot of the host's own registered names, for `whereis`.
+    own_names: Mutex<HashMap<Atom, Pid>>,
+}
+
+/// The opaque inbound-event handle a spawned local pid owns.
+///
+/// At C1 the drive task (C3) is not built, so the mailbox is a placeholder: the
+/// associated type the trait requires, with no inbound surface yet. C3 replaces
+/// it with the real mailbox reader the tokio drive loop polls.
+#[derive(Debug, Clone, Copy)]
+pub struct HostMailbox;
+
+impl DreamSubstrateTx {
+    /// Build a push-only substrate handle around the scheduler's `HostOp`
+    /// channel, the node pid generator, and the shared atom table.
+    pub fn new(tx: Sender<HostOp>, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
+        Self {
+            tx,
+            pid_gen,
+            atom_table,
+            own_names: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Queue a [`HostOp`] for the scheduler drain, mapping a closed channel to
+    /// [`SubstrateError::ChannelClosed`].
+    fn push(&self, op: HostOp) -> Result<(), SubstrateError> {
+        self.tx.send(op).map_err(|_| SubstrateError::ChannelClosed)
+    }
+
+    /// Convert an `erly_etf::Term` into a `dreamvm_term::Term`, interning atoms
+    /// into the shared node table (the same conversion pg + dist already use
+    /// across this exact mailbox-delivery boundary).
+    fn to_dream(&self, term: &EtfTerm) -> Result<DreamTerm, SubstrateError> {
+        etf_to_dream(term, &self.atom_table)
+            .map_err(|e| SubstrateError::TermConversion(e.to_string()))
+    }
+
+    /// Build the `'$gen_call'` wire reply term for a decoded tag.
+    ///
+    /// Matches OTP `gen.erl:240-282` and erly's own `reply_gen_call` byte for
+    /// byte:
+    ///
+    /// - [`GenCallTag::Mref`] -> `{Mref, Reply}` (a bare reference as the first
+    ///   tuple element), matching the local caller's `receive {Mref, Reply}`.
+    /// - [`GenCallTag::Alias`] -> `{[alias | Mref], Reply}` (the improper-list
+    ///   alias tag as the first element), matching the OTP 24+ caller's
+    ///   `receive {[alias | Mref], Reply}`.
+    ///
+    /// In DREAM both forms deliver to a *local* mailbox (the caller is
+    /// DREAM-local): there is no dist transport, no peer node, no `Trap`. The
+    /// alias tag is preserved verbatim because the caller pattern-matches the
+    /// whole `[alias | Mref]` cons, not the bare ref.
+    fn build_gen_reply(tag: &GenCallTag, reply: DreamTerm) -> DreamTerm {
+        match tag {
+            GenCallTag::Mref(mref) => {
+                let tag_term = DreamTerm(Repr::Ref(dreamvm_term::Ref::new(mref.clone())));
+                DreamTerm(Repr::Tuple(vec![tag_term, reply]))
+            }
+            GenCallTag::Alias(alias_ref) => {
+                let alias_atom = "alias".parse::<Atom>().expect("'alias' is a valid atom");
+                // [alias | Mref] -- an improper list (Cons with a ref tail).
+                let alias_tag = DreamTerm(Repr::Cons(Box::new((
+                    DreamTerm(Repr::Atom(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0))),
+                    DreamTerm(Repr::Ref(dreamvm_term::Ref::new(alias_ref.clone()))),
+                ))));
+                DreamTerm(Repr::Tuple(vec![alias_tag, reply]))
+            }
+        }
+    }
+}
+
+impl NodeSubstrate for DreamSubstrateTx {
+    type Mailbox = HostMailbox;
+    type Error = SubstrateError;
+
+    fn local_pid(&mut self) -> Pid {
+        self.pid_gen.next()
+    }
+
+    fn local_ref(&mut self) -> Ref {
+        let counter = next_ref_counter();
+        let (lo, hi) = ref_counter_words(counter);
+        // Creation 0 matches the local-node refs the table mints (it carries
+        // the live node name on the same node the pid generator stamps).
+        Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
+            .expect("3-word local ref is always constructible")
+    }
+
+    fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        // C1 mints the pid; the actual slot allocation + mailbox wiring is the
+        // drive task's job (C3). The pid is node-valid immediately.
+        let pid = self.pid_gen.next();
+        Ok((pid, HostMailbox))
+    }
+
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        _options: SpawnOptions,
+    ) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        let pid = self.pid_gen.next();
+        // Record the name locally so whereis answers it, and queue the
+        // table-side binding for the scheduler drain (closing the
+        // disjoint-name-table gap, ADR 0015 step 2).
+        self.own_names
+            .lock()
+            .expect("own_names mutex poisoned")
+            .insert(name.clone(), pid.clone());
+        self.push(HostOp::Register {
+            name,
+            pid: pid.clone(),
+        })?;
+        Ok((pid, HostMailbox))
+    }
+
+    fn terminate_local(&mut self, pid: &Pid) {
+        // Drop any name this pid held from the snapshot, then queue the
+        // table-side teardown. Infallible per the trait: a closed channel on
+        // shutdown is a no-op (nothing left to reclaim).
+        self.own_names
+            .lock()
+            .expect("own_names mutex poisoned")
+            .retain(|_, p| p != pid);
+        let _ = self.push(HostOp::TerminateLocal { pid: pid.clone() });
+    }
+
+    fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
+        let msg = self.to_dream(&message)?;
+        let dest = match target {
+            SendTarget::LocalPid(pid) => SendDest::LocalPid(pid),
+            SendTarget::LocalName(name) => SendDest::LocalName(name),
+            SendTarget::RemotePid(pid) => SendDest::RemotePid(pid),
+            SendTarget::RemoteName { node, name } => SendDest::RemoteName {
+                node: node_atom(&node),
+                name,
+            },
+            SendTarget::AliasRef {
+                peer_node,
+                alias_ref,
+            } => SendDest::AliasRef {
+                peer_node: node_atom(&peer_node),
+                alias_ref,
+            },
+        };
+        self.push(HostOp::Send { dest, msg })
+    }
+
+    fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+        // Mint the monitor ref here so the host has it synchronously; the
+        // table-side bookkeeping is queued.
+        let counter = next_ref_counter();
+        let (lo, hi) = ref_counter_words(counter);
+        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
+            .expect("3-word monitor ref is always constructible");
+        let host_target = match target {
+            MonitorTarget::Pid(pid) => HostMonitorTarget::Pid(pid),
+            MonitorTarget::Name(name) => HostMonitorTarget::Name(name),
+        };
+        self.push(HostOp::Monitor {
+            from,
+            target: host_target,
+            ref_: ref_.clone(),
+        })?;
+        Ok(ref_)
+    }
+
+    fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error> {
+        self.push(HostOp::Demonitor { from, ref_ })
+    }
+
+    fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        let to = match to {
+            LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
+        };
+        self.push(HostOp::Link { from, to })
+    }
+
+    fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        let to = match to {
+            LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
+        };
+        self.push(HostOp::Unlink { from, to })
+    }
+
+    fn exit(&mut self, to: Pid, reason: EtfTerm) -> Result<(), Self::Error> {
+        let reason = self.to_dream(&reason)?;
+        self.push(HostOp::Exit { to, reason })
+    }
+
+    fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+        self.own_names
+            .lock()
+            .expect("own_names mutex poisoned")
+            .insert(name.clone(), pid.clone());
+        self.push(HostOp::Register { name, pid })
+    }
+
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+        self.own_names
+            .lock()
+            .expect("own_names mutex poisoned")
+            .remove(&name);
+        self.push(HostOp::Unregister { name })
+    }
+
+    fn whereis(&self, name: &Atom) -> Option<Pid> {
+        self.own_names
+            .lock()
+            .expect("own_names mutex poisoned")
+            .get(name)
+            .cloned()
+    }
+
+    fn is_process_alive(&self, _pid: &Pid) -> bool {
+        // Push-only snapshot read (ADR 0015 risk note). Two cases, both `true`
+        // in the v1 push-only impl:
+        //
+        // - A non-local pid: the owning node is authoritative for remote
+        //   liveness, so the substrate does not claim it dead (the
+        //   `global:where/1` contract the trait doc cites).
+        // - A local pid: an authoritative local-liveness read needs the
+        //   `&mut ProcessTable`, which the tokio side cannot hold. A host that
+        //   needs it adds the request/oneshot escape hatch (the `PgHostHandle`
+        //   shape) the design keeps visible; the conservative `true` is correct
+        //   for `file_server_2`, which never queries liveness.
+        //
+        // Both arms returning `true`, this is an unconditional `true` until a
+        // host forces the escape hatch -- written so without a dead branch.
+        true
+    }
+
+    fn is_local_pid(&self, pid: &Pid) -> bool {
+        pid.node() == self.pid_gen.node()
+    }
+
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: EtfTerm,
+    ) -> Result<(), Self::Error> {
+        let reply = self.to_dream(&reply)?;
+        let msg = Self::build_gen_reply(&envelope.tag, reply);
+        self.push(HostOp::Reply {
+            to: envelope.from_pid.clone(),
+            msg,
+        })
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        let response = match response {
+            SpawnResponse::Accepted { pid } => SpawnReplyResponse::Accepted { pid },
+            SpawnResponse::Refused { reason } => SpawnReplyResponse::Refused { reason },
+        };
+        self.push(HostOp::SpawnReply {
+            request_ref: request_ref.clone(),
+            response,
+        })
+    }
+}
+
+/// Re-stamp a `NodeName` as the canonical node `Atom` the `HostOp` dist-routing
+/// variants carry. `NodeName` is always a valid atom, so this never fails.
+fn node_atom(node: &erly_symbols::NodeName) -> Atom {
+    node.as_str()
+        .parse::<Atom>()
+        .expect("node name is always a valid atom")
+}
+
+#[cfg(test)]
+mod tests;

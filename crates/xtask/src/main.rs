@@ -460,6 +460,17 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 7: BIF crates that compose layer-6 BIFs.
         ("dreamvm-rust-process", 7),
         ("dreamvm-bif-ssl", 7),
+        // v0.6 ADR 0015 C1: the push-only NodeSubstrate impl (DreamSubstrateTx)
+        // + the HostOp wire enum. Cargo deps top out at dreamvm-process (6)
+        // downward (PidGenerator for local_pid) plus dreamvm-etf (5) /
+        // dreamvm-atom-table (5) for the reply term conversion. It does NOT
+        // name dreamvm-sched: the scheduler DRAINS its HostOp channel (the
+        // consumer-side edge, exactly as dreamvm-host-runtime avoids a
+        // dreamvm-sched edge by exposing a receiver the scheduler holds).
+        // Pinned at 7 by PLACEMENT alongside dreamvm-rust-process: it is the
+        // process-substrate adapter, consumed by the scheduler drain (7, C2)
+        // and the host supervision (8, C3).
+        ("dreamvm-node-substrate", 7),
         // v0.5 new crates (W0 stub burst; not workspace members until W0).
         // Layer 7: boot/config/logging atop the runtime + process/scheduler tier.
         // config + env BIFs and the logging backend all depend downward on

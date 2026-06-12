@@ -1,0 +1,20 @@
+[package]
+name = "dreamvm-node-substrate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "DREAM-side push-only impl of erly's NodeSubstrate trait: the tokio-side DreamSubstrateTx that queues typed HostOps for the scheduler drain (ADR 0015 C1)"
+
+[dependencies]
+dreamvm-term       = { path = "../dreamvm-term" }
+dreamvm-etf        = { path = "../dreamvm-etf" }
+dreamvm-process    = { path = "../dreamvm-process" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+erly-node-substrate = { workspace = true }
+erly-symbols        = { workspace = true }
+erly-etf            = { workspace = true }
+thiserror           = { workspace = true }
+
+[lints]
+workspace = true

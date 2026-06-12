@@ -1,0 +1,213 @@
+//! The `HostOp` wire enum: the typed effect a tokio host task queues for the
+//! scheduler to apply under its `&mut ProcessTable`.
+//!
+//! ADR 0015's decisive constraint (ADR 0014): `ProcessTable` is owned by the
+//! `Scheduler` by value, one per scheduler thread, lock-free, never shared. A
+//! tokio host task therefore cannot hold `&mut ProcessTable`; every
+//! state-mutating `NodeSubstrate` op becomes a `HostOp` pushed onto a
+//! `std::sync::mpsc::Sender<HostOp>`. The scheduler holds the receiver and
+//! drains it at the slot boundary (C2), applying each op against the
+//! `ProcessTable` it owns.
+//!
+//! This enum is the *wire* between the two halves. It is deliberately built
+//! from canonical `erly_symbols` identity types (`Pid`, `Ref`, `Atom`) and
+//! already-converted `dreamvm_term::Term` payloads, so the C2 drain consumes
+//! it with no further conversion: each variant maps one-to-one onto an
+//! existing `ProcessTable` primitive (see the per-variant docs).
+
+use dreamvm_term::Term as DreamTerm;
+use erly_symbols::{Atom, Pid, Ref};
+
+/// The target of a [`HostOp::Send`].
+///
+/// Mirrors the routing distinction `erly_node_substrate::SendTarget` makes
+/// (local pid / local name / remote), but pre-resolved to the C2-drainable
+/// shape: a local pid goes to its mailbox via `ProcessTable::send`, a local
+/// name resolves via `whereis_name` first, and a remote target routes onto the
+/// existing `pending_dist_sends` queue. The remote forms carry the canonical
+/// `Pid` / `(node, name)` so the drain reuses the dist send path unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendDest {
+    /// A local pid -- `ProcessTable::send(&pid, msg)`.
+    LocalPid(Pid),
+    /// A local registered name -- `whereis_name(name)` then `send`.
+    LocalName(Atom),
+    /// A remote pid -- routes onto the dist send queue.
+    RemotePid(Pid),
+    /// A remote registered name -- `{name, node}` over the dist send queue.
+    RemoteName {
+        /// The remote node name (as the canonical node atom).
+        node: Atom,
+        /// The registered name on that node.
+        name: Atom,
+    },
+    /// A peer process alias (OTP 24+) -- routes onto the dist alias-send path.
+    AliasRef {
+        /// The peer node that owns the alias.
+        peer_node: Atom,
+        /// The alias reference.
+        alias_ref: Ref,
+    },
+}
+
+/// A typed effect a tokio host task queues for the scheduler's slot-boundary
+/// drain (ADR 0015 C2).
+///
+/// Every state-*mutating* `NodeSubstrate` op produces exactly one of these.
+/// Pure-alloc / read ops (`local_pid`, `local_ref`, `whereis`,
+/// `is_process_alive`, `is_local_pid`) never reach this channel -- they are
+/// answered from the Tx's own `Send + Sync` snapshots. The variants are
+/// ordered to match the trait's op list so the C2 drain's `match` reads as a
+/// direct mapping onto `ProcessTable` primitives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostOp {
+    /// The crux: deliver a `'$gen_call'` reply into the caller's mailbox.
+    ///
+    /// `msg` is the fully-built, already-DREAM-converted wire term
+    /// (`{Mref, Reply}` for the bare-tag path, `{[alias|Mref], Reply}` for the
+    /// alias-routed path -- see [`crate::DreamSubstrateTx::reply_gen_call`]).
+    /// The drain does `ProcessTable::send(&to, msg)` + a `pending_wakeups`
+    /// entry so the parked `receive {Tag, Reply}` re-runs. `send` returning
+    /// `false` for an already-exited caller is the benign no-op BEAM's "reply
+    /// to a dead caller is dropped" prescribes.
+    Reply {
+        /// The caller pid (`envelope.from_pid`) to enqueue into.
+        to: Pid,
+        /// The pre-built `{Tag, Reply}` reply term.
+        msg: DreamTerm,
+    },
+
+    /// Fire-and-forget `send` (OTP `!`).
+    ///
+    /// The drain routes by [`SendDest`]: local -> `send` / `deliver_send`,
+    /// remote -> the `pending_dist_sends` queue.
+    Send {
+        /// Where the message goes.
+        dest: SendDest,
+        /// The already-DREAM-converted message term.
+        msg: DreamTerm,
+    },
+
+    /// Register `pid` under `name` (`ProcessTable::register_name`).
+    ///
+    /// This is how `spawn_local_named` lands `file_server_2` in DREAM's own
+    /// table (closing the disjoint-name-table gap, ADR 0015 §2). The spawn
+    /// itself (slot allocation) is a separate concern handled at the
+    /// supervisor / drive-task tier; `HostOp::Register` carries only the
+    /// name binding.
+    Register {
+        /// The name to bind.
+        name: Atom,
+        /// The pid to bind it to.
+        pid: Pid,
+    },
+
+    /// Unregister `name` (`ProcessTable::unregister_name`).
+    Unregister {
+        /// The name to release.
+        name: Atom,
+    },
+
+    /// Terminate a locally-spawned process and reclaim its slot
+    /// (`ProcessTable::exit_process(pid, Normal)`): unregister its name, fire
+    /// EXIT to links + DOWN to monitors, free the slot. Idempotent on an
+    /// unknown pid. Distinct from [`HostOp::Exit`], which only *delivers* a
+    /// signal.
+    TerminateLocal {
+        /// The local pid to terminate.
+        pid: Pid,
+    },
+
+    /// Establish a monitor from `from` to `target`, recorded under `ref_`.
+    ///
+    /// The Tx mints `ref_` via `local_ref` (so the host knows the monitor ref
+    /// synchronously) and queues the table-side bookkeeping here. A remote
+    /// target routes onto the dist monitor path in the drain.
+    Monitor {
+        /// The monitoring process.
+        from: Pid,
+        /// The monitored target (pid or local name).
+        target: MonitorTarget,
+        /// The monitor ref the Tx already returned to the host.
+        ref_: Ref,
+    },
+
+    /// Remove a monitor (`from`'s monitor identified by `ref_`).
+    Demonitor {
+        /// The process that holds the monitor.
+        from: Pid,
+        /// The monitor ref to drop.
+        ref_: Ref,
+    },
+
+    /// Establish a link from `from` to `to`.
+    Link {
+        /// One end of the link.
+        from: Pid,
+        /// The other end (local or remote pid).
+        to: Pid,
+    },
+
+    /// Remove a link from `from` to `to`.
+    Unlink {
+        /// One end of the link.
+        from: Pid,
+        /// The other end (local or remote pid).
+        to: Pid,
+    },
+
+    /// Deliver an exit signal to `to` with `reason` (the `Signal::Exit` path).
+    ///
+    /// Distinct from [`HostOp::TerminateLocal`]: this *sends* a signal (which a
+    /// trap_exit process may catch); it does not unconditionally reclaim a
+    /// slot.
+    Exit {
+        /// The pid to signal.
+        to: Pid,
+        /// The exit reason term (already DREAM-converted).
+        reason: DreamTerm,
+    },
+
+    /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the existing
+    /// `pending_dist_spawn_req_replies` queue in the drain. Inert for
+    /// `file_server_2`; load-bearing for the erpc host.
+    SpawnReply {
+        /// The request ref the reply correlates to.
+        request_ref: Ref,
+        /// The accept/refuse response.
+        response: SpawnReplyResponse,
+    },
+}
+
+/// The target of a [`HostOp::Monitor`]: a pid or a local registered name.
+///
+/// Mirrors `erly_symbols::MonitorTarget` (which is intentionally local-only --
+/// remote named monitoring is a distribution-layer concern off the seam), kept
+/// as its own enum here so the C2 drain matches on a `HostOp`-local type rather
+/// than reaching into `erly-symbols` at the drain site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorTarget {
+    /// A pid (local or remote -- the pid carries its node).
+    Pid(Pid),
+    /// A local registered name.
+    Name(Atom),
+}
+
+/// The accept/refuse decision for a [`HostOp::SpawnReply`].
+///
+/// Mirrors `erly_node_substrate::SpawnResponse` in a `HostOp`-local shape (the
+/// canonical identity types only, no erly-side wrapper), so the C2 drain maps
+/// it onto the SPAWN_REPLY dispatch DREAM already does for erpc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnReplyResponse {
+    /// Accepted: here is the freshly-spawned local pid.
+    Accepted {
+        /// The spawned pid.
+        pid: Pid,
+    },
+    /// Refused with this reason atom (e.g. `system_limit`, `badopt`).
+    Refused {
+        /// The refuse reason atom.
+        reason: Atom,
+    },
+}

@@ -1734,6 +1734,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-node-substrate"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-etf",
+ "dreamvm-process",
+ "dreamvm-term",
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-persistent-term"
 version = "0.4.0"
 dependencies = [
