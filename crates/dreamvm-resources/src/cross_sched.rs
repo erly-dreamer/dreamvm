@@ -219,6 +219,28 @@ pub enum IntrospectItems {
     /// `process_info(Pid, backtrace)` -- the text stack dump as a binary
     /// (O4b). OTP `ERTS_PI_IX_BACKTRACE` (`erts_stack_dump`).
     Backtrace,
+    /// `process_info(Pid, current_function)` -- the target's currently-executing
+    /// `{M, F, A}` (or `undefined`) (O4c). OTP `ERTS_PI_IX_CURRENT_FUNCTION`
+    /// (`current_function`, `erl_bif_info.c:2341`); the MFA is derived from the
+    /// target's live `ip` + `call_stack`, which live in the layer-7
+    /// `ProcessImpl`, so it routes via the snapshot.
+    CurrentFunction,
+    /// `process_info(Pid, current_location)` -- the target's current
+    /// `{M, F, A, Loc}` with location info (O4c). OTP
+    /// `ERTS_PI_IX_CURRENT_LOCATION` (the `full_info` arm of
+    /// `current_function`). DREAM has no source locations at v0.6, so `Loc` is
+    /// `[]` (the additive structural difference O4a documented for
+    /// `current_stacktrace` frames); the observable 4-tuple shape is identical.
+    CurrentLocation,
+    /// `process_info(Pid, garbage_collection_info)` -- the 11-key GC-counter
+    /// proplist in OTP's fixed order (O4c). OTP
+    /// `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` (`erts_process_gc_info`,
+    /// `erl_gc.c:3627-3695`). One element (`stack_size`) needs the layer-7
+    /// Y-stack, so the whole key routes via the snapshot for a consistent
+    /// point-in-time view (the values come from `Process::gc_info_snapshot`
+    /// plus the interp's `y_top`; allocator-dependent counts are pinned
+    /// structurally, not byte-exact -- the O4 design's section-8 rule).
+    GcInfo,
 }
 
 /// The on-scheduler-thread reply transport for an introspection request

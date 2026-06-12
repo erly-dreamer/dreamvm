@@ -93,7 +93,8 @@ becomes a priority.
   `CurrentStacktrace` at O4a; O4b added `Dictionary`,
   `DictionaryKey(Term)` [the `{dictionary, Key}` form, carrying the lookup
   key as a layer-4 `Term` in the envelope], `StackSize`, `CatchLevel`,
-  `Label`, `Backtrace`; grows additively for O4c) and
+  `Label`, `Backtrace`; O4c added `CurrentFunction`, `CurrentLocation`,
+  `GcInfo` [`garbage_collection_info`]; grows additively) and
   `IntrospectReply` (the on-scheduler-thread reply cell, an
   `Arc<Mutex<Option<Term>>>` the trapped requester's future polls and the
   target's serve point fills -- a hand-rolled cell, not tokio oneshot, to stay

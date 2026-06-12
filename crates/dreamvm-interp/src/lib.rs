@@ -9159,14 +9159,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
             return None;
         }
+        // `garbage_collection_info` needs the layer-6 heap counters; gather them
+        // from this process's own `Process` (reachable via `proc_ctx.table`). The
+        // other exec-state keys ignore the snapshot. `None` when no proc-ctx is
+        // present (constructed-unit dispatch): the builder degrades that key to
+        // `undefined` rather than fabricating counts (resilience.md).
+        let gc_info = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .map(|p| p.gc_info_snapshot());
         process_info_self_exec_state(
             &self.process.x_regs[1],
-            &self.cur_module,
-            self.process.ip,
-            &self.process.call_stack,
-            &self.process.pdict,
-            self.process.y_top,
-            self.process.catch_stack.len(),
+            &ExecStateSnapshot {
+                cur_module: &self.cur_module,
+                cur_ip: self.process.ip,
+                call_stack: &self.process.call_stack,
+                pdict: &self.process.pdict,
+                y_top: self.process.y_top,
+                catch_depth: self.process.catch_stack.len(),
+                gc_info: gc_info.as_ref(),
+            },
         )
     }
 
@@ -9189,20 +9202,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return;
         };
         let self_erl = self.process.pid.inner();
-        let parked: Vec<dreamvm_process::PendingIntrospect> = match ctx.table.get_mut(self_erl) {
-            Some(p) if !p.pending_introspect.is_empty() => p.pending_introspect.drain(..).collect(),
-            _ => return,
+        // Drain the parked requests and, in the same borrow, snapshot the layer-6
+        // GC counters (`garbage_collection_info` needs the heap; the rest of the
+        // exec-state keys ignore it). The interp threads `y_top` for the one
+        // layer-7 element (`stack_size`).
+        let (parked, gc_info): (Vec<dreamvm_process::PendingIntrospect>, _) =
+            match ctx.table.get_mut(self_erl) {
+                Some(p) if !p.pending_introspect.is_empty() => {
+                    let gc = p.gc_info_snapshot();
+                    (p.pending_introspect.drain(..).collect(), gc)
+                }
+                _ => return,
+            };
+        let state = ExecStateSnapshot {
+            cur_module: &self.cur_module,
+            cur_ip: self.process.ip,
+            call_stack: &self.process.call_stack,
+            pdict: &self.process.pdict,
+            y_top: self.process.y_top,
+            catch_depth: self.process.catch_stack.len(),
+            gc_info: Some(&gc_info),
         };
         for req in parked {
-            let result = serve_introspect_items(
-                &req.items,
-                &self.cur_module,
-                self.process.ip,
-                &self.process.call_stack,
-                &self.process.pdict,
-                self.process.y_top,
-                self.process.catch_stack.len(),
-            );
+            let result = serve_introspect_items(&req.items, &state);
             // Deliver to the requester's trap cell (N=1 on-thread transport).
             // No explicit wakeup needed: `resume_completed_traps` polls EVERY
             // TrapWaiting process with a pending_trap at every slot boundary
@@ -9272,6 +9294,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 "catchlevel" => IntrospectItems::CatchLevel,
                 "label" => IntrospectItems::Label,
                 "backtrace" => IntrospectItems::Backtrace,
+                // O4c: function / location / GC keys. current_function and
+                // current_location derive the top frame's MFA from the target's
+                // live `ip` + `call_stack`; garbage_collection_info reads the
+                // layer-6 heap counters + the layer-7 `y_top` (stack_size element)
+                // -- both layer-7-reachable only, hence routed via the snapshot.
+                "current_function" => IntrospectItems::CurrentFunction,
+                "current_location" => IntrospectItems::CurrentLocation,
+                "garbage_collection_info" => IntrospectItems::GcInfo,
                 _ => return None,
             },
             // `{dictionary, Key}` tuple-key form -- carry the lookup key in the
@@ -16171,15 +16201,43 @@ fn build_stacktrace_term(
 ///
 /// Returns `None` when `key` is not one of the three execution-state keys, so
 /// the caller falls through to ordinary process-BIF dispatch.
-fn process_info_self_exec_state(
-    key: &Term,
-    cur_module: &DreamModule,
+///
+/// The target's live execution-state fields the `process_info` snapshot builder
+/// reads -- a cohesive bundle that always travels together (the
+/// self-intercept's `&self.process` reads and the cross-process serve point's
+/// drained-target reads), so they ride one borrow rather than seven positional
+/// args (the O4c grouping that keeps both entry points and the builder under
+/// clippy's arg cap).
+struct ExecStateSnapshot<'a> {
+    /// The running module (the function that *called* `process_info`).
+    cur_module: &'a DreamModule,
+    /// The running instruction pointer within `cur_module`.
     cur_ip: usize,
-    call_stack: &[ReturnFrame],
-    pdict: &[(Term, Term)],
+    /// The target's return-frame call stack (most-recent last).
+    call_stack: &'a [ReturnFrame],
+    /// The target's live process dictionary (`[(Key, Value)]`).
+    pdict: &'a [(Term, Term)],
+    /// The Y-stack word watermark (OTP's used-stack-word `STACK_START - stop`
+    /// analogue; the `stack_size` element + key).
     y_top: usize,
+    /// The active catch/try frame depth (`catchlevel`).
     catch_depth: usize,
-) -> Option<Term> {
+    /// The layer-6 GC counters for `garbage_collection_info`, gathered from the
+    /// target `Process` at the entry point. `None` when no GC reach is available
+    /// (constructed-unit dispatch); the GC key degrades to `undefined` then.
+    gc_info: Option<&'a dreamvm_process::GcInfoSnapshot>,
+}
+
+fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Option<Term> {
+    let ExecStateSnapshot {
+        cur_module,
+        cur_ip,
+        call_stack,
+        pdict,
+        y_top,
+        catch_depth,
+        gc_info,
+    } = *state;
     // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
     // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
     // OTP source: `erl_bif_info.c:852` pi_args entry for `{dictionary, _}` --
@@ -16399,6 +16457,63 @@ fn process_info_self_exec_state(
                 });
             Some(Term::tuple(vec![key.clone(), val]))
         }
+        "garbage_collection_info" => {
+            // `{garbage_collection_info, [{K, V} x 11]}` -- the detailed GC-counter
+            // proplist in OTP's EXACT fixed order (`erl_gc.c:3627-3695`,
+            // `erts_process_gc_info`). OTP computes the whole proplist in one pass;
+            // DREAM does too, here, so the point-in-time view is consistent (no
+            // split across a lock boundary -- the O4 design's section-4 `**` note).
+            //
+            // One element (`stack_size`) is the layer-7 Y-stack watermark `y_top`
+            // (OTP `STACK_START - stop`); the rest come from the layer-6
+            // `GcInfoSnapshot` the serve point / self-intercept gathered from the
+            // `Process` heap. When no snapshot was threaded (only possible if a
+            // caller invokes the builder without GC reach), degrade to `undefined`
+            // rather than fabricate counts (resilience.md: never silently wrong).
+            //
+            // The 11 keys, in OTP's order: old_heap_block_size, heap_block_size,
+            // mbuf_size, recent_size, stack_size, old_heap_size, heap_size,
+            // bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
+            // bin_old_vheap_block_size. DREAM-specific approximations (mbuf_size,
+            // recent_size, the bin-vheap quartet) are documented on
+            // `GcInfoSnapshot`; the oracle pins KEYS + ORDER + integer types, not
+            // the allocator-dependent byte counts (section-8 rule).
+            let Some(gc) = gc_info else {
+                return Some(Term::tuple(vec![
+                    key.clone(),
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"undefined")
+                            .expect("undefined is a valid ASCII atom"),
+                    ),
+                ]));
+            };
+            let entry = |name: &[u8], v: usize| {
+                Term::tuple(vec![
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(name).expect("gc_info key is a valid atom"),
+                    ),
+                    Term::int(v as i64),
+                ])
+            };
+            let items = [
+                entry(b"old_heap_block_size", gc.old_heap_block_size),
+                entry(b"heap_block_size", gc.heap_block_size),
+                entry(b"mbuf_size", 0),
+                entry(b"recent_size", gc.recent_size),
+                entry(b"stack_size", y_top),
+                entry(b"old_heap_size", gc.old_heap_size),
+                entry(b"heap_size", gc.heap_size),
+                entry(b"bin_vheap_size", 0),
+                entry(b"bin_vheap_block_size", gc.min_bin_vheap_size),
+                entry(b"bin_old_vheap_size", 0),
+                entry(b"bin_old_vheap_block_size", 0),
+            ];
+            let mut list = Term::nil();
+            for item in items.into_iter().rev() {
+                list = Term::cons(item, list);
+            }
+            Some(Term::tuple(vec![key.clone(), list]))
+        }
         _ => None,
     }
 }
@@ -16421,12 +16536,7 @@ fn process_info_self_exec_state(
 /// `process_info_self_exec_state` (the one builder, two entry points).
 fn serve_introspect_items(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
-    cur_module: &DreamModule,
-    cur_ip: usize,
-    call_stack: &[ReturnFrame],
-    pdict: &[(Term, Term)],
-    y_top: usize,
-    catch_depth: usize,
+    state: &ExecStateSnapshot<'_>,
 ) -> Term {
     use dreamvm_resources::cross_sched::IntrospectItems;
     // Each item maps to the atom (or `{dictionary, Key}` tuple) key the shared
@@ -16468,17 +16578,20 @@ fn serve_introspect_items(
         IntrospectItems::Backtrace => Term::atom(
             erly_symbols::Atom::from_utf8(b"backtrace").expect("backtrace is a valid ASCII atom"),
         ),
+        IntrospectItems::CurrentFunction => Term::atom(
+            erly_symbols::Atom::from_utf8(b"current_function")
+                .expect("current_function is a valid ASCII atom"),
+        ),
+        IntrospectItems::CurrentLocation => Term::atom(
+            erly_symbols::Atom::from_utf8(b"current_location")
+                .expect("current_location is a valid ASCII atom"),
+        ),
+        IntrospectItems::GcInfo => Term::atom(
+            erly_symbols::Atom::from_utf8(b"garbage_collection_info")
+                .expect("garbage_collection_info is a valid ASCII atom"),
+        ),
     };
-    process_info_self_exec_state(
-        &key,
-        cur_module,
-        cur_ip,
-        call_stack,
-        pdict,
-        y_top,
-        catch_depth,
-    )
-    .unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
+    process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
 }
 
 /// Whether `pid_term` refers to the running process `self_pid` -- the gate for

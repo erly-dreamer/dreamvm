@@ -439,3 +439,153 @@ fn process_info_cross_o4b_keys_match_otp() {
         other => panic!("expected {{{{dictionary, run_marker}}, found}}, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// O4c: current_function / current_location / garbage_collection_info -- the
+// function/location/GC snapshot keys.
+// ---------------------------------------------------------------------------
+
+/// Pull `{M, F, A}` out of a 3-tuple MFA term. Panics on the wrong shape.
+fn mfa_3tuple(term: &Term, what: &str) -> (String, String, i64) {
+    match &term.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => (
+            atom_str(&elems[0], &format!("{what} module")),
+            atom_str(&elems[1], &format!("{what} function")),
+            match &elems[2].0 {
+                Repr::Int(n) => *n,
+                other => panic!("{what} arity must be an integer, got {other:?}"),
+            },
+        ),
+        other => panic!("{what} must be a {{M, F, A}} 3-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_info_cross_o4c_keys_match_otp() {
+    // The fixture returns `{ok, B, Proplist}` where Proplist carries the reply of
+    // `process_info(B, Key)` for each O4c key (B parked in a `receive` at the
+    // innermost frame of the worker -> middle -> inner tail chain), plus a self
+    // garbage_collection_info probe. Reference values captured live from OTP
+    // 29.0.1:
+    //
+    //   {current_function, {process_info_cross_o4c, inner, 1}}
+    //   {current_location, {process_info_cross_o4c, inner, 1, [{file,_},{line,_}]}}
+    //   {garbage_collection_info, [{old_heap_block_size,_}, {heap_block_size,_},
+    //     {mbuf_size,_}, {recent_size,_}, {stack_size,_}, {old_heap_size,_},
+    //     {heap_size,_}, {bin_vheap_size,_}, {bin_vheap_block_size,_},
+    //     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]}  (11 keys, fixed order)
+    let result = run_fixture("process_info_cross_o4c");
+
+    let top = match &result.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => elems,
+        other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
+    };
+    assert_eq!(atom_str(&top[0], "leading tag"), "ok");
+    // B pinned by position: a live pid (pid/ref structural pinning, section-7).
+    assert!(
+        matches!(&top[1].0, Repr::Pid(_)),
+        "expected B to be a pid, got {:?}",
+        top[1].0
+    );
+    let pl = &top[2];
+
+    // current_function: {current_function, {process_info_cross_o4c, inner, 1}}.
+    // The MFA is a BEAM-SEMANTIC value -- pinned EXACTLY. B's worker/middle/inner
+    // chain is all tail calls, so the live function is `inner/1` (OTP 29.0.1).
+    let (k, cf_val) = key_value(
+        &proplist_get(pl, "current_function"),
+        "current_function reply",
+    );
+    assert_eq!(k, "current_function");
+    assert_eq!(
+        mfa_3tuple(&cf_val, "current_function MFA"),
+        ("process_info_cross_o4c".to_owned(), "inner".to_owned(), 1),
+        "cross-process current_function MFA must match OTP 29.0.1"
+    );
+
+    // current_location: {current_location, {M, F, A, Loc}}. The MFA is pinned
+    // exactly; Loc is a LIST (DREAM emits `[]`, OTP emits `[{file,_},{line,_}]` --
+    // the documented additive structural difference: DREAM has no source
+    // locations at v0.6; the oracle pins the MFA + that Loc is a list, not the
+    // layout-dependent location contents, per section-7 normalisation).
+    let (k, cl_val) = key_value(
+        &proplist_get(pl, "current_location"),
+        "current_location reply",
+    );
+    assert_eq!(k, "current_location");
+    match &cl_val.0 {
+        Repr::Tuple(elems) if elems.len() == 4 => {
+            let m = atom_str(&elems[0], "current_location module");
+            let f = atom_str(&elems[1], "current_location function");
+            let a = match &elems[2].0 {
+                Repr::Int(n) => *n,
+                other => panic!("current_location arity must be an integer, got {other:?}"),
+            };
+            assert_eq!(
+                (m, f, a),
+                ("process_info_cross_o4c".to_owned(), "inner".to_owned(), 1),
+                "cross-process current_location MFA must match OTP 29.0.1"
+            );
+            assert!(
+                matches!(&elems[3].0, Repr::Nil | Repr::Cons(_)),
+                "current_location Loc must be a list (DREAM: [], OTP: [{{file,_}},{{line,_}}]); \
+                 got {:?}",
+                elems[3].0
+            );
+        }
+        other => panic!("current_location value must be a {{M,F,A,Loc}} 4-tuple, got {other:?}"),
+    }
+
+    // garbage_collection_info: {garbage_collection_info, [{K, V} x 11]}. Per the
+    // section-8 normalisation, pin the 11 KEYS in OTP's FIXED order with integer
+    // values present -- NOT the exact byte counts (allocator-dependent; DREAM's
+    // generational-Vec heap legitimately differs, and several values are
+    // documented DREAM-specific approximations -- mbuf_size/recent_size/the
+    // bin-vheap quartet). This is the same rule the O4 design applies to
+    // `large_heap`.
+    let expected_gc_keys = [
+        "old_heap_block_size",
+        "heap_block_size",
+        "mbuf_size",
+        "recent_size",
+        "stack_size",
+        "old_heap_size",
+        "heap_size",
+        "bin_vheap_size",
+        "bin_vheap_block_size",
+        "bin_old_vheap_size",
+        "bin_old_vheap_block_size",
+    ];
+    let assert_gc_proplist = |reply: &Term, what: &str| {
+        let (k, gc_val) = key_value(reply, what);
+        assert_eq!(k, "garbage_collection_info");
+        let entries = list_elems(&gc_val);
+        assert_eq!(
+            entries.len(),
+            expected_gc_keys.len(),
+            "{what}: garbage_collection_info must have exactly 11 entries (OTP)"
+        );
+        for (entry, expected_key) in entries.iter().zip(expected_gc_keys.iter()) {
+            let (key, value) = key_value(entry, &format!("{what} gc entry"));
+            assert_eq!(
+                &key, expected_key,
+                "{what}: garbage_collection_info key order must match OTP's fixed order"
+            );
+            assert!(
+                matches!(&value.0, Repr::Int(n) if *n >= 0),
+                "{what}: garbage_collection_info `{key}` value must be a non-negative \
+                 integer, got {:?}",
+                value.0
+            );
+        }
+    };
+
+    // Cross-process B (served via the O4a snapshot signal + shared builder).
+    assert_gc_proplist(
+        &proplist_get(pl, "garbage_collection_info"),
+        "cross gc_info",
+    );
+    // Self A (served via the self-intercept path -- proves the self route gathers
+    // the layer-6 heap snapshot too; ONE builder, two entry points).
+    assert_gc_proplist(&proplist_get(pl, "self_gc_info"), "self gc_info");
+}

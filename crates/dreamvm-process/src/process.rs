@@ -199,6 +199,62 @@ pub struct PendingIntrospect {
     pub reply: dreamvm_resources::cross_sched::IntrospectReply,
 }
 
+/// A point-in-time snapshot of the layer-6 GC counters
+/// `process_info(Pid, garbage_collection_info)` reports (observability O4c).
+///
+/// OTP serves `garbage_collection_info` as an 11-key proplist computed in one
+/// `erts_process_gc_info` pass (`erl_gc.c:3627-3695`). Five of the eleven keys
+/// (`heap_block_size`, `old_heap_block_size`, `recent_size`, `old_heap_size`,
+/// `heap_size`) read the layer-6 [`ProcessHeap`]; one (`stack_size`) reads the
+/// layer-7 interp Y-stack; the remaining five are binary-vheap / message-buffer
+/// counters DREAM does not separately track. Because one element (`stack_size`)
+/// is only reachable from the target's own dispatch context, the whole key is
+/// served via the O4a introspection snapshot for a consistent point-in-time view
+/// (the O4 design's section-4 `**` note: "do not split it across a lock
+/// boundary"). This struct carries the heap-derived values gathered at the serve
+/// point (where the layer-6 `Process` is in hand); the interp threads `y_top`
+/// alongside for the `stack_size` element.
+///
+/// # Necessarily-approximate values (flagged, never silently wrong)
+///
+/// DREAM's `ProcessHeap` is a generational `Vec` model, not OTP's contiguous
+/// word arena, so several OTP counters have no exact DREAM analogue. Each maps to
+/// the closest faithful DREAM value; the differential oracle pins the 11 KEYS +
+/// fixed ORDER + integer types, NOT the exact counts (allocator-dependent, the
+/// same rule the O4 design applies to `large_heap`). The approximations:
+///
+/// - `mbuf_size` -> `0`: DREAM has no off-heap message-buffer (`MBUF`) chain.
+/// - `recent_size` -> `young_len`: DREAM has no `HIGH_WATER` mark; the young
+///   generation is the "recently allocated" set by construction.
+/// - `bin_vheap_size` -> `0`, `bin_old_vheap_size` -> `0`,
+///   `bin_old_vheap_block_size` -> `0`: DREAM does not track a separate binary
+///   virtual heap; refc-binary accounting is not split into vheap generations.
+/// - `bin_vheap_block_size` -> `min_bin_vheap_size`: the configured floor is the
+///   closest faithful "block size" DREAM can report.
+///
+/// The exact-analogue values: `heap_block_size` = young capacity,
+/// `old_heap_block_size` = old capacity, `heap_size` = young length,
+/// `old_heap_size` = old length, `stack_size` = `y_top` (threaded by the interp).
+#[derive(Debug, Clone, Copy)]
+pub struct GcInfoSnapshot {
+    /// Old-generation capacity (OTP `OLD_HEND - OLD_HEAP`): `heap.old_limit()`.
+    pub old_heap_block_size: usize,
+    /// Young-generation capacity (OTP `HEAP_SIZE`): `heap.young_limit()`.
+    pub heap_block_size: usize,
+    /// Recently-allocated word count (OTP `HIGH_WATER - HEAP_START`); DREAM has
+    /// no high-water mark, so the young-generation length is the analogue.
+    pub recent_size: usize,
+    /// Old-generation live word count (OTP `OLD_HTOP - OLD_HEAP`):
+    /// `heap.old_len()`.
+    pub old_heap_size: usize,
+    /// Young-generation live word count (OTP `HEAP_TOP - HEAP_START`):
+    /// `heap.young_len()`.
+    pub heap_size: usize,
+    /// Configured minimum binary virtual-heap size, the closest faithful
+    /// "block size" DREAM reports for `bin_vheap_block_size`.
+    pub min_bin_vheap_size: usize,
+}
+
 // ---------------------------------------------------------------------------
 // ProcessStatus
 // ---------------------------------------------------------------------------
@@ -1626,6 +1682,25 @@ impl Process {
     /// empty check.
     pub fn has_pending_signals(&self) -> bool {
         !self.signal_queue.is_empty()
+    }
+
+    /// Snapshot the layer-6 GC counters for
+    /// `process_info(Pid, garbage_collection_info)` (observability O4c).
+    ///
+    /// Gathers the heap-derived values from this process's [`ProcessHeap`] plus
+    /// the configured `min_bin_vheap_size`. The interp threads `y_top` alongside
+    /// for the one element (`stack_size`) that lives at layer 7, then builds the
+    /// OTP-ordered 11-key proplist. See [`GcInfoSnapshot`] for the per-key OTP
+    /// mapping and the documented approximations.
+    pub fn gc_info_snapshot(&self) -> GcInfoSnapshot {
+        GcInfoSnapshot {
+            old_heap_block_size: self.heap.old_limit(),
+            heap_block_size: self.heap.young_limit(),
+            recent_size: self.heap.young_len(),
+            old_heap_size: self.heap.old_len(),
+            heap_size: self.heap.young_len(),
+            min_bin_vheap_size: self.flags.min_bin_vheap_size,
+        }
     }
 
     /// Push an external call entry onto the `last_calls` ring buffer.

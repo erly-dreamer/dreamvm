@@ -536,6 +536,15 @@ static PROCESS_INFO_CROSS_STACKTRACE_BEAM: &[u8] =
 static PROCESS_INFO_CROSS_O4B_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4b.beam");
 
+/// Cross-process `process_info/2` snapshot oracle for the O4c key set
+/// (observability O4c, ADR 0016): `current_function`, `current_location`,
+/// `garbage_collection_info`. A introspects B (parked in a `receive` at the
+/// innermost frame of a known call chain) for each O4c key, plus a self
+/// garbage_collection_info probe; the replies are served via the O4a
+/// introspection signal + shared builder.
+static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_cross_o4c.beam");
+
 /// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
@@ -919,6 +928,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
+        "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         // v0.6 system_monitor production hooks.
@@ -1161,6 +1171,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/sys",
         "ping_pong_bench",
         "process_info_cross_o4b",
+        "process_info_cross_o4c",
         "process_info_cross_stacktrace",
         "put_record_test",
         "rand_pdict_drain",

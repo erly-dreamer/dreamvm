@@ -1079,7 +1079,8 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   "v0.5 A1: real binary pattern matching" section above for what landed
   and what is deferred (non-byte-aligned results, UTF segments).
 - **Cross-process `process_info` snapshot keys** (A.9 residual --
-  RESOLVED for the O4a + O4b key set by observability O4a/O4b, ADR 0016).
+  RESOLVED for the O4a + O4b + O4c key set by observability
+  O4a/O4b/O4c, ADR 0016).
   `process_info(Pid, Key)` for a *non-self* live pid now serves real
   values via the O4a introspection-signal substrate: the requester
   intercept (`try_process_info_cross_intercept`) parks the request onto
@@ -1094,12 +1095,22 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   used-stack-word analogue of OTP's `STACK_START - stop`) and
   `catch_depth` (`catch_stack.len()`, the DREAM analogue of `p->catches`)
   args, threaded at both entry points; `label` reads `'$process_label'`
-  from the live pdict. The cross-intercept maps the six O4b keys (atom
-  form + the `{dictionary, Key}` tuple) to `IntrospectItems`; local keys
-  still fall through to the layer-6 BIF. The remaining snapshot keys
-  (`current_function`/`current_location`, `garbage_collection_info`) ride
-  the SAME substrate -- they are O4c (extend `IntrospectItems` + the
-  shared builder). See `docs/design/observability-o4-introspection.md`.
+  from the live pdict. **O4c added `current_function`,
+  `current_location`, `garbage_collection_info`** -- the function/location
+  arms derive the top frame's MFA from the live `ip` + `call_stack`
+  (`current_location`'s `Loc` slot is `[]`, the additive
+  no-source-locations structural difference); `garbage_collection_info`
+  routes via the snapshot (its `stack_size` element is the layer-7
+  `y_top`) and reads the layer-6 heap counters from a
+  `dreamvm_process::GcInfoSnapshot` gathered at each entry point,
+  emitting the 11-key proplist in OTP's fixed order (allocator-dependent
+  counts + DREAM-specific approximations documented on `GcInfoSnapshot`;
+  the oracle pins keys + order + types). The builder's exec-state args
+  were bundled into an `ExecStateSnapshot` struct (one cohesive borrow,
+  under clippy's arg cap). The cross-intercept maps the O4b + O4c keys
+  (atom form + the `{dictionary, Key}` tuple) to `IntrospectItems`;
+  local keys still fall through to the layer-6 BIF. See
+  `docs/design/observability-o4-introspection.md`.
 - **Long HO BIFs unyieldable + shallow closure-recursion cap** (A.18
   residual). Nested `apply_fun` is non-preemptible (correct per BIF) and
   re-entry is capped at 256, so (a) `lists:foreach`/`foldl` over a huge

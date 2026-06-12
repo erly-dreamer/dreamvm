@@ -66,6 +66,19 @@ redefine it.
   `pending_pdict_writes` / `pending_apply_fun` -- a layer-6 field the layer-7
   interpreter drains. New processes start empty (`Vec::new`, no allocation until
   the first request). See `docs/design/observability-o4-introspection.md`.
+- **`Process::gc_info_snapshot()` -> `GcInfoSnapshot`** (observability O4c /
+  ADR 0016): the layer-6 GC counters
+  `process_info(Pid, garbage_collection_info)` reports (heap/old block sizes,
+  young/old lengths, `min_bin_vheap_size`), read from this process's
+  `ProcessHeap` + flags. The interp gathers it at the introspection serve point
+  / self-intercept (both reach the target `Process`) and threads it -- plus the
+  layer-7 `y_top` for the `stack_size` element -- into the shared
+  `process_info_self_exec_state` builder, which emits the 11-key proplist in
+  OTP's fixed order. DREAM's generational-`Vec` heap has no exact analogue for
+  several OTP counters (`mbuf_size`, `recent_size`, the binary-vheap quartet);
+  the documented approximations live on `GcInfoSnapshot` (flagged, never
+  silently wrong; the oracle pins keys + order + types, not byte counts). See
+  `docs/design/observability-o4-introspection.md`.
 
 `ProcessImpl<P>` in `dreamvm-interp` (layer 7) holds execution state (registers, instruction pointer, `fcalls`). The scheduler (B2, layer 7) composes both. This keeps `dreamvm-process` at layer 6 without a layer violation.
 

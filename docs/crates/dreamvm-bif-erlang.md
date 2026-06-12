@@ -2165,9 +2165,19 @@ introspection surfaces. This is the per-surface check mandated by
   DREAM's process dictionary is in `ProcessImpl` (layer 7). Same cross-layer gap.
   Backlog: `process_info label cross-process`.
 
-- **`process_info(Pid, garbage_collection_info)` returns `not_implemented`.**
-  OTP: `[{old_heap_block_size, N}, ...]` detailed GC counters. DREAM's `ProcessHeap`
-  does not track the full OTP counter set. Backlog: `garbage_collection_info`.
+- **`process_info(Pid, garbage_collection_info)` -- served by the O4c
+  snapshot, not this layer-6 BIF.** The live path (`process_info(Pid,
+  garbage_collection_info)` for self or a non-self live pid) is now served
+  via the observability O4c introspection snapshot in `dreamvm-interp`
+  (the 11-key `[{old_heap_block_size, N}, ...]` proplist in OTP's fixed
+  order; counts gathered from `Process::gc_info_snapshot()` + the layer-7
+  `y_top`, with DREAM-specific approximations documented on
+  `GcInfoSnapshot`). This layer-6 BIF arm retains the honest
+  `not_implemented` only as the BIF-direct fallback (constructed-table
+  unit calls where no interp intercept runs) -- it genuinely cannot reach
+  the layer-7 `stack_size` element consistently, the same fast/slow split
+  OTP uses for the FORCE_SIG_SEND items. See
+  `docs/design/observability-o4-introspection.md`.
 
 - **`sequential_trace_token` live 5-tuple path.**
   The fixed `[]` path (absent token) is correct. The live 5-tuple

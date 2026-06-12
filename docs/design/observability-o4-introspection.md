@@ -513,13 +513,51 @@ substrate (O4a) lands first and the keys hang off it.
   `found` proving the self-intercept path shares the same builder.
   *Depends on:* O4a. N=1.
 
-- **O4c -- function/location/GC keys.** Route `current_function`,
-  `current_location`, `garbage_collection_info` (and confirm whether
-  `garbage_collection_info` can be served local or needs the snapshot,
-  sec 4 note). *Gate:* cross-process differential; the 11-key
-  `garbage_collection_info` proplist in OTP's fixed order
-  (`erl_gc.c:3627-3695`); `current_location`'s `{M,F,A,[{file,_},
-  {line,_}]}` 4-tuple.
+- **O4c -- function/location/GC keys. LANDED.** Routed
+  `current_function`, `current_location`, `garbage_collection_info`
+  through the O4a substrate. Extended `IntrospectItems` additively
+  (`CurrentFunction`, `CurrentLocation`, `GcInfo`); the
+  `current_function`/`current_location` builder arms already existed
+  from O4a (self path) and now ride the cross route via the
+  cross-intercept's key->item map. **Reachability decision
+  (`garbage_collection_info`): SNAPSHOT.** Per the sec-4 `**` note, one
+  of the 11 elements (`stack_size` = OTP `STACK_START - stop`) is the
+  layer-7 Y-stack watermark (`y_top`), so the whole key routes via the
+  snapshot for a consistent point-in-time view (OTP computes the whole
+  proplist in one `erts_process_gc_info` pass; DREAM does not split it
+  across a lock boundary). The other 10 elements read the layer-6
+  `Process` heap, gathered into a `dreamvm_process::GcInfoSnapshot` at
+  the serve point / self-intercept (both reach the target `Process`)
+  and threaded into the shared builder alongside `y_top`. The builder's
+  exec-state fields were bundled into an `ExecStateSnapshot` struct so
+  both entry points + the builder stay under clippy's arg cap (one
+  cohesive borrow). *Necessarily-approximate `garbage_collection_info`
+  values (flagged, never silently wrong; documented on
+  `GcInfoSnapshot`):* DREAM's generational-`Vec` heap has no exact
+  analogue for `mbuf_size` (-> `0`, no off-heap message-buffer chain),
+  `recent_size` (-> `young_len`, no `HIGH_WATER` mark), and the binary
+  virtual-heap quartet (`bin_vheap_size`/`bin_old_vheap_size`/
+  `bin_old_vheap_block_size` -> `0`; `bin_vheap_block_size` ->
+  `min_bin_vheap_size`, the closest faithful floor). The exact-analogue
+  values: `heap_block_size`/`old_heap_block_size` = young/old capacity,
+  `heap_size`/`old_heap_size` = young/old length, `stack_size` =
+  `y_top`. *current_location source-location handling:* DREAM has no
+  source locations at v0.6, so the `Loc` slot is `[]` (the same
+  additive structural difference O4a documented for `current_stacktrace`
+  frames); the observable `{M,F,A,Loc}` 4-tuple shape is identical to
+  OTP. *Gate (green):* `process_info_cross_o4c.beam` -- A introspects B
+  (parked in a `receive` at the innermost frame of a `worker -> middle
+  -> inner` tail chain) for all three keys, plus a self
+  `garbage_collection_info` probe; differential against OTP 29.0.1
+  (live reference captured): `current_function` -> `{process_info_cross_o4c,
+  inner, 1}` (MFA exact -- the chain is all tail calls so `inner/1` is
+  live); `current_location` -> `{process_info_cross_o4c, inner, 1, Loc}`
+  (MFA exact, `Loc` a list -- DREAM `[]`, OTP `[{file,_},{line,_}]`);
+  `garbage_collection_info` -> the 11 keys in OTP's FIXED order with
+  non-negative-integer values (KEYS + ORDER + types pinned, NOT the
+  allocator-dependent byte counts -- the section-8 rule, same as
+  `large_heap`); the self probe proves the self-intercept gathers the
+  layer-6 heap snapshot too (one builder, two entry points).
   *Depends on:* O4a. N=1.
 
 - **O4d -- live-frame purge scan (soft_purge / check_process_code).**
