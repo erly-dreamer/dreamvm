@@ -594,44 +594,32 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(list)
         }
 
-        // `cpu_topology` -- detected CPU topology, READ shape.
+        // `cpu_topology` -- the atom `undefined`.
         //
-        // OTP source: `erts/emulator/beam/erl_cpu_topology.c::bld_topology_term`
-        // (lines 1516-1543). The READ shape is a flat list of 8-element tuples,
-        // one per logical CPU:
-        //   `[{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}, ...]`
-        // where `Node`/`ProcessorNode` are `-1` when not represented, and the
-        // others are 0-based ids.
+        // OTP external shape (live probe, OTP 29.0.1, this host):
+        //   `[{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
+        //                 {core,[{thread,{logical,1}},{thread,{logical,17}}]},
+        //                 ...]}]`
+        // The external read shape is ALWAYS the nested
+        //   `[{processor,[{core,[{thread,{logical,N}},...]},...]}]`
+        // form -- NEVER the flat `[{cpu,Node,Processor,ProcessorNode,Core,Thread,Logical}]`
+        // C-internal representation.  OTP's `system_info_1` cpu_topology arm
+        // (erl_bif_info.c:3111-3113) calls `erts_get_cpu_topology_term` which builds
+        // the flat `erts_cpu_topology_t` struct list, then TRAPS to
+        // `erlang:format_cpu_topology/1` (erts/preloaded/src/erlang.erl:12782) which
+        // converts the flat C form to the nested external form via `cput_i2e`.  The
+        // flat `{cpu,...}` tuple is never exposed to Erlang code.
         //
-        // (Note: the WRITE shape accepted by `system_flag(cpu_topology, ...)`
-        // IS the `[{processor, [{core, [{thread, {logical, N}}]}]}]` nested
-        // proplist -- DREAM's earlier read-side reply used that shape by
-        // mistake. v6 F6 corrected to the flat OTP READ shape.)
+        // OTP returns `undefined` when it cannot detect physical topology
+        // (e.g. containers / VMs where hwloc / cpuid is unavailable).  DREAM has no
+        // hwloc integration and therefore genuinely cannot detect topology; returning
+        // `undefined` is the honest, OTP-faithful answer.
         //
-        // DREAM has no hwloc/cpuid integration. We synthesise a flat
-        // single-NUMA, single-processor, single-core-per-thread shape from
-        // `std::thread::available_parallelism()`. Node and ProcessorNode are
-        // `-1` (not represented).
-        "cpu_topology" => {
-            let logical_count = std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1);
-            let neg_one = || Term::from(-1_i64);
-            let mut cpus = Term(Repr::Nil);
-            for i in (0..logical_count).rev() {
-                let cpu_entry = tuple(vec![
-                    atom("cpu"),
-                    neg_one(),            // Node
-                    Term::from(0_i64),    // Processor (single processor)
-                    neg_one(),            // ProcessorNode
-                    Term::from(i as i64), // Core (one per logical CPU)
-                    Term::from(0_i64),    // Thread (one per core)
-                    Term::from(i as i64), // Logical
-                ]);
-                cpus = Term(Repr::Cons(Box::new((cpu_entry, cpus))));
-            }
-            Some(cpus)
-        }
+        // OTP source: erts/preloaded/src/erlang.erl:12788 --
+        //   `cput_i2e(undefined) -> undefined`.
+        // erl_cpu_topology.c:1564-1566 -- returns `am_undefined` when
+        //   `system_cpudata == NULL`.
+        "cpu_topology" => Some(atom("undefined")),
 
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
@@ -1120,6 +1108,47 @@ mod tests {
             "system_info(memory) must return None (-> badarg); \
              use erlang:memory/0 instead (not a system_info_1 key in OTP)"
         );
+    }
+
+    // WS-9: cpu_topology must return the atom `undefined`.
+    //
+    // OTP 29.0.1 probe (live, this host):
+    //   erlang:system_info(cpu_topology) ->
+    //     [{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
+    //                  {core,[{thread,{logical,1}},{thread,{logical,17}}]},
+    //                  ...]}]
+    // The external shape is ALWAYS the nested `[{processor,[{core,[{thread,{logical,N}},...]},...]}]`
+    // form -- never the flat `[{cpu,...}]` C-internal representation. OTP's
+    // `system_info/1` cpu_topology arm (erl_bif_info.c:3111-3113) traps to
+    // `erlang:format_cpu_topology/1` (erts/preloaded/src/erlang.erl:12782) which
+    // converts the flat C struct via `cput_i2e` before returning it to the caller.
+    // The flat `{cpu, Node, Processor, ...}` tuple is the internal erts_cpu_topology_t
+    // representation, never the read-side API value.
+    //
+    // DREAM has no hwloc/cpuid integration and cannot detect real physical topology.
+    // OTP returns `undefined` when it cannot detect topology (e.g. containers).
+    // Returning `undefined` is the honest, OTP-faithful answer for DREAM.
+    // The prior flat-list form was doubly wrong: wrong shape AND non-nil when
+    // DREAM has no real topology information.
+    //
+    // OTP source: erts/preloaded/src/erlang.erl:12788 -- `cput_i2e(undefined) -> undefined`.
+    #[test]
+    fn cpu_topology_returns_undefined_atom() {
+        let t = si("cpu_topology").expect("cpu_topology must return Some (the atom `undefined`)");
+        match &t.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "undefined",
+                "system_info(cpu_topology) must be the atom `undefined` -- \
+                 DREAM has no hwloc integration so topology is unknown; \
+                 OTP returns `undefined` when it cannot detect physical topology \
+                 (erl_bif_info.c:3111 + erlang.erl:12788 cput_i2e/1)"
+            ),
+            other => panic!(
+                "system_info(cpu_topology) must be atom `undefined`, got {:?}",
+                other
+            ),
+        }
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
