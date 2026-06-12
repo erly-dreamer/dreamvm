@@ -17,7 +17,8 @@ substrate chunk, because **one mechanism closes four backlog clusters**:
    `current_stacktrace`, live `sequential_trace_token`).
 2. The O1-deferred trace match-spec actions that need frame reach
    (`caller`, `process_dump`) -- `beam-observability-surface.md` O1
-   follow-on.
+   follow-on. **RESOLVED by O4e** (both are self-reads at the trace
+   dispatch site, resolved in-context without the O4a signal).
 3. `soft_purge` / `check_process_code` live-frame correctness (the
    audit's FALSE-NEGATIVE proxy scan, which silently broke the Phoenix
    rolling-reload headline workload) -- **RESOLVED by O4d**.
@@ -615,17 +616,50 @@ substrate (O4a) lands first and the keys hang off it.
   *Depends on:* O4a. N=1 correct now; the N>1 fan-out barrier
   co-designs with R6 (sec 6).
 
-- **O4e -- trace-action frame reach (O1 follow-on).** Wire the
-  O1-deferred match-spec actions that need the snapshot: `caller`
-  (the calling MFA, from the target's top frame -- but note `caller`
-  in a *trace* match-spec runs in the traced process's own context at
-  the call site, so it reads the *running* frame directly, no signal;
-  confirm this is a self-read, not a cross-process snapshot) and
-  `process_dump` (the `{process_dump}` action emits the same text
-  backtrace as `process_info(P, backtrace)`, reusing O4b's builder).
-  *Gate:* extend the O1 `trace_matchspec_oracle` with `caller` /
-  `process_dump` scenarios. Unblocks O5's `:dbg` smoke.
-  *Depends on:* O4a, O4b (backtrace text). N=1.
+- **O4e -- trace-action frame reach (O1 follow-on). LANDED.** Wired
+  the O1-deferred match-spec actions that need frame reach: `caller`
+  and `process_dump`. **Both are SELF-reads, not cross-process
+  snapshots** (confirmed against OTP source): in a *trace* match-spec
+  they run in the traced process's OWN context at the call site, so
+  they read the running frame directly and need no O4a introspection
+  signal. Added the `Expr::Caller` / `Expr::ProcessDump` trace-dialect
+  forms to the shared `dreamvm-ets` match-spec engine (the same
+  evaluator O1 built), compiled only under `DCOMP_TRACE` (the table
+  dialect rejects them, mirroring OTP's `DCOMP_ALLOW_TRACE_OPS` gate).
+  Both are VALUE-producing forms (like `{self}`): they push a term onto
+  the body result, so `{message, {caller}}` / `{message,
+  {process_dump}}` carry the value as the appended `match_spec_result`.
+  - `caller` -- the `{M, F, Arity}` of the function that CALLED the
+    traced function, or the atom `undefined`. DREAM cannot reach the
+    interpreter's call stack from `dreamvm-ets` (layer boundary), so
+    the interpreter resolves the MFA term at the trace dispatch site --
+    where it holds the live call stack -- and threads it through a new
+    `MatchEnv::with_trace_context`, exactly as `caller_pid` is
+    pre-resolved for `{self}`/`{node}`. The caller frame is the running
+    `(cur_module, ip)` making the traced call, the DREAM analogue of
+    OTP's `c_p->stop[0]` return-address CP (`erl_db_util.c:2879`).
+  - `process_dump` -- the text backtrace binary, built via the SAME
+    builder `process_info(P, backtrace)` uses (O4b). The backtrace
+    text-formatting was extracted into the free function
+    `build_backtrace_text` (`dreamvm-interp`) so the self-intercept and
+    the trace action share ONE builder, mirroring OTP's single
+    stack-dump printer. OTP: `matchProcessDump` (`erl_db_util.c:2756`)
+    dumps `c_p` itself via `print_process_info`.
+  *Gate (green):* extended the O1 `trace_matchspec_oracle`
+  (`dreamvm-sched/tests/trace_matchspec_oracle.rs`) with `{caller}` and
+  `{process_dump}` scenarios on the committed `trace_matchspec.beam`
+  fixture; differential against OTP 29.0.1 (live probe): `caller` ->
+  `{trace_matchspec, run_classify, 0}` (MFA exact -- the caller of the
+  traced `classify/1`); `process_dump` -> a non-empty binary CONTAINING
+  the live-frame MFA names (pinned by content per section-8
+  normalisation -- the dump is a layout/allocator-flavoured debug blob,
+  the same rule O4b applies to `backtrace`). Plus `dreamvm-ets` unit
+  tests for the new forms (trace-dialect compile + eval, table-dialect
+  rejection). **Unblocks O5's `:dbg` smoke** (the `process_dump` action
+  the `dbg`/`recon` trace handlers emit).
+  *Depends on:* O4b (backtrace text). N=1. **No O4a signal needed**
+  (both actions are self-reads, resolved in-context at the dispatch
+  site).
 
 `current_stacktrace`/`current_function`/`current_location` for **self**
 already work via the interp intercept; O4 adds only the *cross-process*

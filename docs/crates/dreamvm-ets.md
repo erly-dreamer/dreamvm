@@ -19,12 +19,25 @@ mirroring OTP's single `db_prog_match` serving both ETS `select` and
 ETS (table) dialect; `compile_trace_match_spec` / `MatchSpec::run_trace`
 (returning a `TraceMatchResult` + `TraceActions`) is the trace dialect.
 The trace dialect adds the body special forms (`{message, X}`,
-`{return_trace}`, `{exception_trace}`, `{silent, Bool}`) behind a
-thread-local dialect flag (OTP's `DCOMP_TRACE` gate), and the engine gained
-list (cons) match-head patterns + an empty-body `[]` form (the
-`dbg:tp(M,F,A,[])` default, pam_result = `true`) that ETS heads never
-exercised. The interpreter (L7, sees both ETS and the L6 trace registry)
-drives `run_trace` at the traced call site; see `docs/crates/dreamvm-interp.md`.
+`{return_trace}`, `{exception_trace}`, `{silent, Bool}`, and -- O4e --
+`{caller}` / `{process_dump}`) behind a thread-local dialect flag (OTP's
+`DCOMP_TRACE` gate), and the engine gained list (cons) match-head patterns +
+an empty-body `[]` form (the `dbg:tp(M,F,A,[])` default, pam_result = `true`)
+that ETS heads never exercised. The interpreter (L7, sees both ETS and the L6
+trace registry) drives `run_trace` at the traced call site; see
+`docs/crates/dreamvm-interp.md`.
+
+**O4e -- `{caller}` / `{process_dump}` (self-context value forms).** Both are
+VALUE-producing trace-dialect forms (like `{self}`): they push a term that
+becomes the body result. Their values cannot be computed in `dreamvm-ets`
+(the caller MFA and the live backtrace live in the interpreter's call stack,
+across the layer boundary), so the interpreter pre-resolves them and threads
+them through `MatchEnv::with_trace_context` -- the trace analogue of the
+`caller_pid` the env already threads for `{self}`/`{node}`. `Expr::Caller`
+reads `env.caller_mfa()`; `Expr::ProcessDump` reads `env.process_dump()`.
+Both are trace-dialect ONLY (the table dialect rejects them at compile, OTP's
+`DCOMP_ALLOW_TRACE_OPS` gate). OTP: `matchCaller` / `matchProcessDump`
+(`erl_db_util.c:2879`/`:2756`).
 
 ### Design background
 

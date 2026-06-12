@@ -46,6 +46,61 @@ pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autol
 // Chain B -- call trace emission helper (part f)
 // ---------------------------------------------------------------------------
 
+/// The running process's own caller-frame context, threaded into
+/// [`maybe_emit_call_trace`] so the `{caller}` and `{process_dump}` trace
+/// match-spec actions (O4e) can resolve against the live call stack.
+///
+/// Both actions are SELF-reads at the trace dispatch site (mid-`op_call`), not
+/// cross-process snapshots: `{caller}` yields the `{M, F, Arity}` of the frame
+/// making the traced call, and `{process_dump}` yields that frame's live
+/// backtrace. The interpreter holds these in hand here but `dreamvm-ets`
+/// cannot, so this context is the bridge -- the trace analogue of the
+/// `caller_pid` the env already threads for `{self}` / `{node}`.
+///
+/// OTP: `matchCaller` reads `c_p->stop[0]` and `matchProcessDump` dumps `c_p`,
+/// both off the running process's own stack (`erl_db_util.c:2756`/`:2879`).
+struct TraceCallerContext<'a> {
+    /// The module of the frame making the traced call (OTP's running `c_p` PC).
+    cur_module: &'a DreamModule,
+    /// The instruction pointer of the call site within `cur_module`.
+    cur_ip: usize,
+    /// The return-frame call stack below the caller frame (most-recent last).
+    call_stack: &'a [ReturnFrame],
+}
+
+impl TraceCallerContext<'_> {
+    /// Resolve the `{caller}` action's value: the `{M, F, Arity}` of the frame
+    /// making the traced call, or the atom `undefined` when the call site
+    /// resolves to no function.
+    ///
+    /// OTP: `matchCaller` (`erl_db_util.c:2879`) reads the caller's
+    /// return-address CP off the stack and resolves it via
+    /// `erts_find_function_from_pc`, pushing `{Module, Function, Arity}` or
+    /// `am_undefined`. DREAM's running `(cur_module, cur_ip)` IS that caller
+    /// frame at the trace dispatch site, so `function_at_ip` is the analogue of
+    /// `erts_find_function_from_pc`.
+    fn caller_mfa(&self) -> Term {
+        match self.cur_module.function_at_ip(self.cur_ip) {
+            Some(func) => Term::tuple(vec![
+                Term::atom_indexed(self.cur_module.name.clone()),
+                Term::atom_indexed(func.name.clone()),
+                Term::int(func.arity as i64),
+            ]),
+            None => Term::atom(
+                erly_symbols::Atom::from_utf8(b"undefined")
+                    .expect("undefined is a valid ASCII atom"),
+            ),
+        }
+    }
+
+    /// Build the `{process_dump}` action's value: the live backtrace binary,
+    /// via the same builder `process_info(P, backtrace)` uses (O4b). One
+    /// builder, two callers.
+    fn backtrace(&self) -> Term {
+        build_backtrace_text(self.cur_module, self.cur_ip, self.call_stack)
+    }
+}
+
 /// Emit a `{trace, Tracee, call, {M, F, Args}}` event if the process has
 /// `TRACE_CALLS` set and a matching trace_pattern exists.
 ///
@@ -61,6 +116,7 @@ fn maybe_emit_call_trace(
     function: &str,
     arity: u32,
     args: &[Term],
+    trace_ctx: TraceCallerContext<'_>,
 ) -> dreamvm_bif_erlang::trace::CallTraceDecision {
     use dreamvm_bif_erlang::trace::{
         CallTraceDecision, call_trace_active, emit_call_event_ms_silent,
@@ -116,8 +172,22 @@ fn maybe_emit_call_trace(
     // `dreamvm-ets` engine (OTP shares `db_prog_match` between ETS + trace).
     // The interpreter is the only layer that can see `dreamvm-ets` (L7) AND
     // the L6 trace registry, so the evaluation closure lives here.
+    // Attach the trace-only context the `{caller}` / `{process_dump}` actions
+    // read (O4e). Both are SELF-reads of the running (traced) process at the
+    // call site: `{caller}` is the MFA of the frame making this call, and
+    // `{process_dump}` is that process's live backtrace. The interpreter holds
+    // the call stack here (the trace dispatch site, mid-`op_call`), so it
+    // resolves both terms now and threads them through `MatchEnv` -- `dreamvm-
+    // ets` cannot reach the interpreter's call stack across the layer boundary.
+    //
+    // The caller frame is the currently-executing position `(cur_module,
+    // cur_ip)`: the function that called the traced function, the DREAM analogue
+    // of OTP's `c_p->stop[0]` return-address CP (`erl_db_util.c:2879`).
+    let caller_mfa = trace_ctx.caller_mfa();
+    let process_dump = trace_ctx.backtrace();
     let env =
-        dreamvm_ets::MatchEnv::for_caller(Term::pid(dreamvm_term::Pid::new(current_pid.clone())));
+        dreamvm_ets::MatchEnv::for_caller(Term::pid(dreamvm_term::Pid::new(current_pid.clone())))
+            .with_trace_context(caller_mfa, process_dump);
     let eval_ms = |ms_term: &Term, args_list: &Term| -> CallTraceDecision {
         let compiled = match dreamvm_ets::compile_trace_match_spec(ms_term) {
             Ok(c) => c,
@@ -7422,6 +7492,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
                     let cur_pid = self.process.pid.inner().clone();
+                    // The caller frame is the running position `(cur_module,
+                    // ip)`: the function making this traced call. O4e `{caller}`
+                    // / `{process_dump}` self-read it here.
+                    let trace_ctx = TraceCallerContext {
+                        cur_module: &self.cur_module,
+                        cur_ip: self.process.ip,
+                        call_stack: &self.process.call_stack,
+                    };
                     let decision = maybe_emit_call_trace(
                         ctx.table,
                         &cur_pid,
@@ -7429,6 +7507,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         &func_name,
                         callee_arity,
                         &call_args,
+                        trace_ctx,
                     );
                     if decision.return_trace {
                         let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
@@ -10039,6 +10118,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // here -- the call gating + `{message}` + `silent`
                         // actions still apply. (return_from for traced BIFs is
                         // a follow-on; O1 covers Erlang-function returns.)
+                        let trace_ctx = TraceCallerContext {
+                            cur_module: &self.cur_module,
+                            cur_ip: self.process.ip,
+                            call_stack: &self.process.call_stack,
+                        };
                         let _ = maybe_emit_call_trace(
                             ctx.table,
                             &cur_pid,
@@ -10046,6 +10130,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             func_name,
                             dest_arity,
                             &args,
+                            trace_ctx,
                         );
                     }
                     // K3: charge the BIF's declared reduction cost,
@@ -10488,6 +10573,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         .map(|i| self.process.x_regs[i].clone())
                                                         .collect();
                                                     let cur_pid = self.process.pid.inner().clone();
+                                                    // The caller frame is the
+                                                    // running `(cur_module, ip)`
+                                                    // making this cross-module
+                                                    // call -- O4e `{caller}` /
+                                                    // `{process_dump}` self-read.
+                                                    let trace_ctx = TraceCallerContext {
+                                                        cur_module: &self.cur_module,
+                                                        cur_ip: self.process.ip,
+                                                        call_stack: &self.process.call_stack,
+                                                    };
                                                     let decision = maybe_emit_call_trace(
                                                         ctx.table,
                                                         &cur_pid,
@@ -10495,6 +10590,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         func_name,
                                                         dest_arity,
                                                         &call_args,
+                                                        trace_ctx,
                                                     );
                                                     if decision.return_trace {
                                                         let tracer = ctx
@@ -16374,6 +16470,82 @@ fn find_function_entry_ip(
 }
 
 // ---------------------------------------------------------------------------
+// build_backtrace_text
+// ---------------------------------------------------------------------------
+
+/// Build the human-readable text backtrace binary for a live process: one
+/// `Mod:Fun/Arity\n` line per frame, most-recent first, capped at the default
+/// backtrace depth.
+///
+/// One builder, two callers: the `process_info(P, backtrace)` self-intercept
+/// (O4b) and the `{process_dump}` trace match-spec action (O4e). Both reach the
+/// running process's live call stack at a yield-safe / call-dispatch point and
+/// want the same dump shape, so the formatting lives here -- mirroring OTP,
+/// where `process_info`'s `backtrace` item and the `process_dump` match-spec
+/// action both funnel through the same stack-dump printer.
+///
+/// DREAM emits `Mod:Fun/Arity` lines (no source locations -- DREAM has none at
+/// v0.6); OTP's dump is a richer crash-dump block, but the observable contract
+/// the oracle pins is "a non-empty binary containing the live frames' MFA
+/// names" (the backtrace text is a debug dump, allocator/layout-flavoured, so
+/// it is matched by content not byte-for-byte -- the same normalisation O4b
+/// applies, design section 8).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
+/// (`erts_print_stack`) and `erts/emulator/beam/erl_db_util.c:2756`
+/// `matchProcessDump` (`print_process_info`).
+fn build_backtrace_text(
+    cur_module: &DreamModule,
+    cur_ip: usize,
+    call_stack: &[ReturnFrame],
+) -> Term {
+    let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+    let mut buf = String::new();
+    let mut frames_written = 0usize;
+
+    let push_line = |m: &DreamModule, ip: usize, buf: &mut String, written: &mut usize| {
+        if *written >= cap {
+            return;
+        }
+        if let Some(func) = m.function_at_ip(ip) {
+            buf.push_str(m.name.atom().as_str());
+            buf.push(':');
+            buf.push_str(func.name.atom().as_str());
+            buf.push('/');
+            buf.push_str(&func.arity.to_string());
+            buf.push('\n');
+            *written += 1;
+        }
+    };
+
+    // Top frame: cur_module at cur_ip.
+    push_line(cur_module, cur_ip, &mut buf, &mut frames_written);
+
+    // Call stack: most-recent (top) first, so iterate in reverse. Intra-module
+    // frames (`return_module: None`) inherit the last cross-module module, the
+    // same walk `build_stacktrace_term` uses.
+    let mut active_module: Option<Arc<DreamModule>> = None;
+    for ret_frame in call_stack.iter().rev() {
+        if frames_written >= cap {
+            break;
+        }
+        let m: &DreamModule = match &ret_frame.return_module {
+            Some(arc) => {
+                active_module = Some(Arc::clone(arc));
+                arc
+            }
+            None => match &active_module {
+                Some(arc) => arc,
+                None => cur_module,
+            },
+        };
+        push_line(m, ret_frame.return_ip, &mut buf, &mut frames_written);
+    }
+
+    Term::binary(buf.into_bytes())
+}
+
+// ---------------------------------------------------------------------------
 // raise_exception + build_stacktrace_term
 // ---------------------------------------------------------------------------
 
@@ -16742,48 +16914,12 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // OTP source: `erts/emulator/beam/erl_bif_info.c`
             // `process_info_aux` `ERTS_PI_IX_BACKTRACE` calls
             // `erts_print_stack` which iterates `rp->stop` upward.
-            let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
-            let mut buf = String::new();
-            let mut frames_written = 0usize;
-            // Top frame: cur_module at cur_ip.
-            if let Some(func) = cur_module.function_at_ip(cur_ip)
-                && frames_written < cap
-            {
-                buf.push_str(cur_module.name.atom().as_str());
-                buf.push(':');
-                buf.push_str(func.name.atom().as_str());
-                buf.push('/');
-                buf.push_str(&func.arity.to_string());
-                buf.push('\n');
-                frames_written += 1;
-            }
-            // Call stack: most-recent (top) first, so iterate in reverse.
-            let mut active_module: Option<Arc<DreamModule>> = None;
-            for ret_frame in call_stack.iter().rev() {
-                if frames_written >= cap {
-                    break;
-                }
-                let m: &DreamModule = match &ret_frame.return_module {
-                    Some(arc) => {
-                        active_module = Some(Arc::clone(arc));
-                        arc
-                    }
-                    None => match &active_module {
-                        Some(arc) => arc,
-                        None => cur_module,
-                    },
-                };
-                if let Some(func) = m.function_at_ip(ret_frame.return_ip) {
-                    buf.push_str(m.name.atom().as_str());
-                    buf.push(':');
-                    buf.push_str(func.name.atom().as_str());
-                    buf.push('/');
-                    buf.push_str(&func.arity.to_string());
-                    buf.push('\n');
-                    frames_written += 1;
-                }
-            }
-            let bin = Term::binary(buf.into_bytes());
+            //
+            // The text-building logic lives in `build_backtrace_text` so the
+            // `{process_dump}` trace action (O4e) reuses the exact same builder
+            // -- one backtrace builder, two callers (this self-intercept and the
+            // trace dispatch site), mirroring OTP's shared `erts_stack_dump`.
+            let bin = build_backtrace_text(cur_module, cur_ip, call_stack);
             Some(Term::tuple(vec![key.clone(), bin]))
         }
         "stack_size" => {

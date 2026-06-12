@@ -629,6 +629,40 @@ pub enum Expr {
     /// on the calling process, and leaves `am_true` on the stack.
     Silent(Box<Expr>),
 
+    /// `{caller}` -- the `{M, F, Arity}` of the function that CALLED the traced
+    /// function, or the atom `undefined` when the caller is unknown. A
+    /// VALUE-producing form (like `{self}`): it pushes the caller MFA tuple onto
+    /// the value stack, which then flows on as the body's result (the
+    /// `pam_result` / `{message, {caller}}` payload).
+    ///
+    /// Runs in the TRACED process's OWN context at the call site -- a self-read
+    /// of the running caller frame, not a cross-process snapshot. DREAM
+    /// pre-resolves the MFA term at the trace dispatch site (where the
+    /// interpreter holds the live call stack) and threads it via [`MatchEnv`],
+    /// because `dreamvm-ets` cannot reach the interpreter's call stack across
+    /// the layer boundary.
+    ///
+    /// OTP: `dmc_caller` (`erl_db_util.c:5327`) -> `matchCaller`
+    /// (`erl_db_util.c:2879`): reads `c_p->stop[0]` (the caller's return-address
+    /// CP), resolves it to `{Module, Function, Arity}` via
+    /// `erts_find_function_from_pc`, or pushes `am_undefined` when the slot is
+    /// not a CP or the PC resolves to no function.
+    Caller,
+
+    /// `{process_dump}` -- a binary holding the text backtrace of the traced
+    /// process, the same dump `process_info(P, backtrace)` produces (O4b). A
+    /// VALUE-producing form: it pushes the binary onto the value stack.
+    ///
+    /// Runs in the traced process's own context (the running process dumping
+    /// itself). DREAM pre-builds the backtrace binary at the trace dispatch
+    /// site via the same builder `process_info(P, backtrace)` uses and threads
+    /// it via [`MatchEnv`].
+    ///
+    /// OTP: `dmc_process_dump` (`erl_db_util.c:5133`) -> `matchProcessDump`
+    /// (`erl_db_util.c:2756`): calls `print_process_info` on `c_p` and pushes
+    /// the resulting binary.
+    ProcessDump,
+
     /// A body sequence `[E1, E2, ..., EN]` that evaluates every element in
     /// order and returns the LAST value. DREAM-internal; emitted only for a
     /// multi-element TRACE body so the side effects of intermediate trace
@@ -761,17 +795,60 @@ pub struct MatchEnv {
     /// The pid of the process running the match, as a `Term`. `None` when the
     /// match runs detached from any process (internal `match_delete` callers).
     caller_pid: Option<Term>,
+    /// The `{M, F, Arity}` of the function that CALLED the traced function, or
+    /// the atom `undefined` -- pre-resolved by the interpreter at the trace
+    /// dispatch site for the `{caller}` trace action (O4e). `None` here means
+    /// "no trace context" (an ETS `select`, a detached run): `{caller}` then
+    /// guard-fails, but `{caller}` is a trace-dialect-only form so it never
+    /// reaches an ETS run.
+    ///
+    /// OTP threads this implicitly: `matchCaller` reads `c_p->stop[0]` (the
+    /// caller's return-address CP) live off the running process's own stack
+    /// (`erl_db_util.c:2879`). DREAM cannot reach the interpreter's call stack
+    /// from `dreamvm-ets` (layer boundary), so the interpreter resolves the
+    /// caller MFA term in-hand and threads it here -- a pre-resolved value,
+    /// exactly as `caller_pid` is pre-resolved for `self/0`.
+    caller_mfa: Option<Term>,
+    /// The text backtrace binary for the `{process_dump}` trace action (O4e),
+    /// pre-built by the interpreter from the running process's live call stack
+    /// via the same builder `process_info(P, backtrace)` uses (O4b). `None`
+    /// when there is no trace context.
+    ///
+    /// OTP's `matchProcessDump` (`erl_db_util.c:2756`) calls
+    /// `print_process_info` on `c_p` (the running process dumping itself) and
+    /// pushes the resulting binary. DREAM builds the equivalent text off the
+    /// interpreter's call stack and threads it here, same layer-boundary reason
+    /// as `caller_mfa`.
+    process_dump: Option<Term>,
 }
 
 impl MatchEnv {
     /// Context for a match run driven by a specific calling process.
     ///
     /// `caller_pid` is the running process's pid term, used by `self/0` and as
-    /// the source of the local node atom for `node/0`.
+    /// the source of the local node atom for `node/0`. The trace-only context
+    /// (`{caller}` / `{process_dump}`) is absent; attach it with
+    /// [`MatchEnv::with_trace_context`] for a traced call.
     pub fn for_caller(caller_pid: Term) -> Self {
         Self {
             caller_pid: Some(caller_pid),
+            caller_mfa: None,
+            process_dump: None,
         }
+    }
+
+    /// Attach the trace-only context the `{caller}` / `{process_dump}` actions
+    /// read (O4e). The interpreter pre-resolves both terms off the running
+    /// process's live call stack at the trace dispatch site and threads them
+    /// here, because `dreamvm-ets` cannot reach the interpreter's call stack
+    /// across the layer boundary.
+    ///
+    /// `caller_mfa` is the `{M, F, Arity}` (or atom `undefined`) of the caller
+    /// frame; `process_dump` is the text backtrace binary.
+    pub fn with_trace_context(mut self, caller_mfa: Term, process_dump: Term) -> Self {
+        self.caller_mfa = Some(caller_mfa);
+        self.process_dump = Some(process_dump);
+        self
     }
 
     /// Context for a match run with no associated process.
@@ -794,6 +871,20 @@ impl MatchEnv {
             Some(ReprView::Pid(p)) => Some(Term::atom(p.inner().node().clone())),
             _ => None,
         }
+    }
+
+    /// The caller frame's `{M, F, Arity}` (or atom `undefined`) for the
+    /// `{caller}` trace action (O4e). `None` when no trace context was
+    /// attached -- the action then guard-fails, but `{caller}` is a
+    /// trace-dialect-only form so it never reaches a non-trace run.
+    fn caller_mfa(&self) -> Option<Term> {
+        self.caller_mfa.clone()
+    }
+
+    /// The text backtrace binary for the `{process_dump}` trace action (O4e).
+    /// `None` when no trace context was attached.
+    fn process_dump(&self) -> Option<Term> {
+        self.process_dump.clone()
     }
 }
 
@@ -1564,6 +1655,16 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // OTP: `dmc_silent` (`erl_db_util.c:5430`) compiles the operand then
         // emits `matchSilent`.
         ("silent", 1) if trace_dialect() => Ok(Expr::Silent(Box::new(compile_expr(&args[0])?))),
+        // `{caller}` -- the caller frame's `{M, F, Arity}` (O4e). Zero-arg
+        // value-producing form, trace dialect only.
+        // OTP: `dmc_caller` (`erl_db_util.c:5327`) requires exactly the 1-tuple
+        // `{caller}` (`p[0] != make_arityval(1)` errors, `:5341`).
+        ("caller", 0) if trace_dialect() => Ok(Expr::Caller),
+        // `{process_dump}` -- the text backtrace binary (O4e). Zero-arg
+        // value-producing form, trace dialect only.
+        // OTP: `dmc_process_dump` (`erl_db_util.c:5133`) requires exactly the
+        // 1-tuple `{process_dump}` (`p[0] != make_arityval(1)` errors, `:5146`).
+        ("process_dump", 0) if trace_dialect() => Ok(Expr::ProcessDump),
 
         _ => Err(format!(
             "{:?} is neither a supported function call nor a tuple in expr position \
@@ -1808,9 +1909,9 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
             }
             Ok(())
         }
-        // Trace special forms: `return_trace`/`exception_trace` take no
-        // operand; `{silent, Bool}` checks its operand.
-        Expr::ReturnTrace | Expr::ExceptionTrace => Ok(()),
+        // Trace special forms: `return_trace`/`exception_trace`/`caller`/
+        // `process_dump` take no operand; `{silent, Bool}` checks its operand.
+        Expr::ReturnTrace | Expr::ExceptionTrace | Expr::Caller | Expr::ProcessDump => Ok(()),
         Expr::Silent(a) => check_expr_vars(a, bound),
         Expr::Seq(exprs) => {
             for e in exprs {
@@ -2374,6 +2475,18 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // `{self}` -- self/0: the running process's pid. None (guard-fail)
         // when detached. OTP: dmc_self / matchSelf (erl_db_util.c:2747).
         Expr::SelfPid => env.self_pid(),
+        // `{caller}` -- the caller frame's `{M, F, Arity}` (or `undefined`),
+        // pre-resolved by the interpreter and threaded via the env (O4e). None
+        // (guard-fail) when no trace context is attached -- `{caller}` is a
+        // trace-only form so this only happens in a misuse path.
+        // OTP: matchCaller reads `c_p->stop[0]` live (erl_db_util.c:2879);
+        // DREAM threads the resolved term instead (layer boundary).
+        Expr::Caller => env.caller_mfa(),
+        // `{process_dump}` -- the text backtrace binary, pre-built by the
+        // interpreter via the O4b backtrace builder and threaded via the env
+        // (O4e). None (guard-fail) when no trace context is attached.
+        // OTP: matchProcessDump dumps `c_p` itself (erl_db_util.c:2756).
+        Expr::ProcessDump => env.process_dump(),
         // `{min, A, B}` -- `CMP_GT(A,B) ? B : A` (returns A on tie / A < B).
         // `{max, A, B}` -- `CMP_LT(A,B) ? B : A` (returns A on tie, B on A < B).
         //
@@ -5395,6 +5508,65 @@ mod tests {
             compile_match_spec(&spec_term).is_err(),
             "trace-only message/1 must stay body-illegal in the table dialect"
         );
+    }
+
+    // --- O4e: {caller} / {process_dump} trace actions -----------------------
+
+    /// `{caller}` (O4e) returns the caller MFA the interpreter pre-resolved into
+    /// the trace context. The body `[{message, {caller}}]` yields the caller MFA
+    /// as the pam_result; with a trace context attached, that is the threaded
+    /// `{m, f, 0}`.
+    #[test]
+    fn body_caller_returns_threaded_caller_mfa() {
+        let body = list(vec![tuple(vec![
+            atom("message"),
+            tuple(vec![atom("caller")]),
+        ])]);
+        let spec_term = build_spec(atom("_"), vec![], body);
+        let spec = compile_trace_match_spec(&spec_term).unwrap();
+
+        let caller_mfa = tuple(vec![atom("trace_matchspec"), atom("run_classify"), int(0)]);
+        let dump = Term::binary(b"trace_matchspec:run_classify/0\n".to_vec());
+        let env = MatchEnv::for_caller(pid_on("nonode@nohost", 7))
+            .with_trace_context(caller_mfa.clone(), dump);
+
+        let res = spec.run_trace(&list(vec![int(5)]), &env);
+        assert_eq!(res.message, Some(caller_mfa));
+    }
+
+    /// `{process_dump}` (O4e) returns the backtrace binary the interpreter
+    /// pre-built into the trace context.
+    #[test]
+    fn body_process_dump_returns_threaded_binary() {
+        let body = list(vec![tuple(vec![
+            atom("message"),
+            tuple(vec![atom("process_dump")]),
+        ])]);
+        let spec_term = build_spec(atom("_"), vec![], body);
+        let spec = compile_trace_match_spec(&spec_term).unwrap();
+
+        let caller_mfa = tuple(vec![atom("m"), atom("f"), int(1)]);
+        let dump = Term::binary(b"m:f/1\nm:g/0\n".to_vec());
+        let env = MatchEnv::for_caller(pid_on("nonode@nohost", 7))
+            .with_trace_context(caller_mfa, dump.clone());
+
+        let res = spec.run_trace(&list(vec![int(5)]), &env);
+        assert_eq!(res.message, Some(dump));
+    }
+
+    /// `{caller}` / `{process_dump}` are trace-dialect ONLY: in the table
+    /// dialect they are body-illegal, mirroring OTP's DCOMP_ALLOW_TRACE_OPS
+    /// gate (`dmc_caller`/`dmc_process_dump`, `erl_db_util.c:5327`/`:5133`).
+    #[test]
+    fn caller_and_process_dump_stay_table_illegal() {
+        for form in ["caller", "process_dump"] {
+            let body = list(vec![tuple(vec![atom("message"), tuple(vec![atom(form)])])]);
+            let spec_term = build_spec(atom("$1"), vec![], body);
+            assert!(
+                compile_match_spec(&spec_term).is_err(),
+                "trace-only {form} must stay body-illegal in the table dialect"
+            );
+        }
     }
 
     /// Unbound-variable checking covers the lifted boolean forms in body

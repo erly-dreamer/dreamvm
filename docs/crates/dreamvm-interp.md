@@ -102,6 +102,26 @@ follow-on (hooks the catch-search unwind path). The differential oracle is
 `dreamvm-sched/tests/trace_matchspec_oracle.rs` (real `trace_matchspec.beam`
 run, OTP-29.0.1-probed sequences).
 
+**v0.6 observability O4e -- `{caller}` + `{process_dump}` trace actions.**
+The two O1-deferred trace match-spec actions, wired as SELF-reads at the
+trace dispatch site (NOT cross-process snapshots -- confirmed against OTP
+source). `maybe_emit_call_trace` takes a `TraceCallerContext` borrowing the
+running `(cur_module, ip, call_stack)` and threads two pre-resolved terms
+into `MatchEnv::with_trace_context`: `{caller}` -> the `{M,F,Arity}` of the
+frame making the traced call (the running position, the DREAM analogue of
+OTP's `c_p->stop[0]` return-address CP, `erl_db_util.c:2879`), or
+`undefined`; `{process_dump}` -> the live backtrace binary built via
+`build_backtrace_text`, the free function the `process_info(P, backtrace)`
+self-intercept (O4b) now also calls -- ONE backtrace builder, two callers
+(mirrors OTP's single stack-dump printer). The MFA + binary are pre-resolved
+in the interpreter because `dreamvm-ets` cannot reach the call stack across
+the layer boundary (the same reason `caller_pid` is pre-resolved for
+`{self}`/`{node}`). Both forms are VALUE-producing (push a term, become the
+`{message, _}` payload). Oracle: the O1 `trace_matchspec_oracle` gains
+`{caller}` -> `{trace_matchspec, run_classify, 0}` (MFA exact) and
+`{process_dump}` -> a non-empty binary naming the live frames (content-pinned
+per the design's section-8 normalisation). Unblocks O5's `:dbg` smoke.
+
 **Deferred call-event sites (with engineering reasons):**
 
 - **`return_to` events**: hook at `Return` opcode; deferred (no forcing

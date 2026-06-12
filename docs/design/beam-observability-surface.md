@@ -391,8 +391,11 @@ ADR-0008 regeneration-is-audited rule.
    unblocks correct `:dbg`/`:recon` call tracing.* **LANDED (O1):
    guards + `{message}` + `{return_trace}` + `{exception_trace}` (normal-
    return half) + `{silent}` via the shared TRACE-dialect ETS engine.
-   `caller`/`enable_trace`/`disable_trace`/`process_dump` +
-   `exception_from`-on-raise sequenced with O4's layer-7 snapshot.**
+   `{caller}` + `{process_dump}` LANDED (O4e) as self-reads at the trace
+   dispatch site (the interpreter resolves the caller MFA + backtrace
+   binary in-context and threads them through `MatchEnv` -- no layer-7
+   snapshot signal needed). `enable_trace`/`disable_trace` +
+   `exception_from`-on-raise still to sequence.**
 2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
    `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
    **LANDED (O2).**
@@ -486,11 +489,15 @@ real-`.beam`-fixture gate. Dependencies noted.
   traced run of the committed `trace_matchspec.beam` fixture and asserts the
   exact message sequence OTP 29.0.1 produces for the guard-gate /
   return_trace / message / message-false scenarios (pids pinned
-  structurally). *Follow-on (sequenced, not deferred): the
-  `exception_from`-on-raise half of `{exception_trace}` hooks the catch-
-  search unwind path; the `caller`, `enable_trace`/`disable_trace`, and
-  `process_dump` actions need the O4 layer-7 snapshot (frame/stack reach)
-  and land with it. Unblocks O5's `:dbg` smoke.*
+  structurally), plus the O4e `{caller}` / `{process_dump}` scenarios.
+  *Follow-on (sequenced, not deferred): the `exception_from`-on-raise
+  half of `{exception_trace}` hooks the catch-search unwind path; the
+  `enable_trace`/`disable_trace` actions toggle per-process trace flags.
+  The `{caller}` and `{process_dump}` actions LANDED (O4e) -- they are
+  self-reads at the trace dispatch site (the interpreter resolves the
+  caller MFA + the backtrace binary, reusing O4b's builder, and threads
+  them through `MatchEnv`), so they did NOT need the O4 layer-7 snapshot
+  signal after all. `{process_dump}` unblocks O5's `:dbg` smoke.*
 - **O2 -- Trace event completeness. LANDED.** Three trace-surface gaps
   closed on top of O1's match-spec evaluation:
   - **Timestamp flags** -- `timestamp` / `monotonic_timestamp` /
@@ -578,7 +585,8 @@ real-`.beam`-fixture gate. Dependencies noted.
   backend as a `Repr::Resource` port serializing OTP binary trace
   format (consume `erly-trace-events`/`erly-tracer-client`). Full
   `dbg_tracer_probe` smoke (all steps), `recon` smoke. *Depends on:
-  O1 (match specs), O4 (process_dump action needs the snapshot).*
+  O1 (match specs), O4e (the `{process_dump}` action -- LANDED; it turned
+  out a self-read at the trace dispatch site, not a layer-7 snapshot).*
 - **O6 -- `seq_trace` cross-node.** `DOP_SEQ_TRACE_TOKEN` on the dist
   wire (send-side emit + receive-side reconstruct). Gate: a 2-node
   differential bouncing a token through a peer.

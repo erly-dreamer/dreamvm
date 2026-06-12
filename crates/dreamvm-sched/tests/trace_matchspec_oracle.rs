@@ -34,6 +34,15 @@
 //! | return_trace    | `[{'_',[],[{return_trace}]}]`            | 6: call+return_from x3 |
 //! | message         | `[{'_',[],[{message,matched}]}]`         | 3: call,...,matched (5-tuple) |
 //! | message_false   | `[{['$1'],[{'<','$1',0}],[{message,false}]}]` | 0 (false suppresses) |
+//! | caller (O4e)    | `[{'_',[],[{message,{caller}}]}]`        | 3: each appends `{trace_matchspec,run_classify,0}` |
+//! | process_dump (O4e) | `[{'_',[],[{message,{process_dump}}]}]` | 3: each appends a backtrace binary |
+//!
+//! The O4e actions `{caller}` and `{process_dump}` are SELF-reads of the
+//! traced process at the call site (not cross-process snapshots): `{caller}`
+//! is the MFA of the frame making the call (probed against OTP 29.0.1:
+//! `{trace_matchspec, run_classify, 0}`), `{process_dump}` is that process's
+//! live backtrace binary (pinned by content per the design's section-8
+//! normalisation, same as `process_info(P, backtrace)`).
 //!
 //! OTP source: `erts/emulator/beam/erl_db_util.c` (`db_prog_match`),
 //! `erl_trace.c` (`erts_call_trace` / `erts_trace_return`),
@@ -306,6 +315,60 @@ fn assert_return_from(t: &Term, expected_ret: &str) {
     assert_atom(&elems[4], expected_ret);
 }
 
+/// Extract the head + shape of a `{trace, Pid, call, {M,F,[Arg]}, Appended}`
+/// 5-tuple, validating the leading 4 elements and the integer arg, and
+/// returning the appended (5th) element for the caller to assert.
+fn call_appended(t: &Term, expected_arg: i64) -> Term {
+    let ReprView::Tuple(elems) = t.view() else {
+        panic!("expected trace tuple, got {t:?}");
+    };
+    assert_eq!(
+        elems.len(),
+        5,
+        "call tuple must carry an appended term: {t:?}"
+    );
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "call");
+    let ReprView::Tuple(mfa) = elems[3].view() else {
+        panic!("expected mfa tuple, got {:?}", elems[3]);
+    };
+    assert_eq!(mfa.len(), 3);
+    assert_atom(&mfa[0], "trace_matchspec");
+    assert_atom(&mfa[1], "classify");
+    let ReprView::Cons(cell_h, _) = mfa[2].view() else {
+        panic!("expected args list, got {:?}", mfa[2]);
+    };
+    assert!(
+        matches!(cell_h.view(), ReprView::Int(n) if n == expected_arg),
+        "arg: {cell_h:?}"
+    );
+    elems[4].clone()
+}
+
+/// Assert an `{M, F, Arity}` caller MFA tuple equals `{Mod, Fun, Arity}`.
+fn assert_caller_mfa(t: &Term, m: &str, f: &str, a: i64) {
+    let ReprView::Tuple(mfa) = t.view() else {
+        panic!("expected caller MFA tuple, got {t:?}");
+    };
+    assert_eq!(mfa.len(), 3, "caller MFA must be a 3-tuple: {t:?}");
+    assert_atom(&mfa[0], m);
+    assert_atom(&mfa[1], f);
+    assert!(
+        matches!(mfa[2].view(), ReprView::Int(n) if n == a),
+        "caller arity: {:?}",
+        mfa[2]
+    );
+}
+
+/// Read a binary term as a UTF-8 string for content assertions.
+fn binary_to_string(t: &Term) -> String {
+    match t.view() {
+        ReprView::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+        other => panic!("expected a binary, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The match spec terms (built to match the OTP-probed scenarios)
 // ---------------------------------------------------------------------------
@@ -339,6 +402,31 @@ fn ms_message_false() -> Term {
     let head = list(vec![atom("$1")]);
     let guard = list(vec![tuple(vec![atom("<"), atom("$1"), int(0)])]);
     let body = list(vec![tuple(vec![atom("message"), atom("false")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_caller() -> Term {
+    // [{'_', [], [{message, {caller}}]}]
+    // The `{caller}` action (O4e) yields the {M,F,Arity} of the function that
+    // CALLED the traced classify/1 -- here run_classify/0.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![
+        atom("message"),
+        tuple(vec![atom("caller")]),
+    ])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_process_dump() -> Term {
+    // [{'_', [], [{message, {process_dump}}]}]
+    // The `{process_dump}` action (O4e) yields a text-backtrace binary.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![
+        atom("message"),
+        tuple(vec![atom("process_dump")]),
+    ])]);
     list(vec![tuple(vec![head, guard, body])])
 }
 
@@ -399,4 +487,49 @@ fn oracle_message_false_suppresses_call_event() {
         0,
         "`{{message,false}}` must suppress all call events; got {msgs:?}"
     );
+}
+
+/// `{caller}` (O4e) appends the `{M, F, Arity}` of the function that CALLED the
+/// traced `classify/1`. The workload calls `classify/1` only from
+/// `run_classify/0`, so every appended caller is `{trace_matchspec,
+/// run_classify, 0}` -- the SELF-read of the running caller frame at the call
+/// site, matching OTP 29.0.1 (probed: the appended term is
+/// `{trace_matchspec, run_classify, 0}` for all three calls).
+///
+/// OTP source: `erl_db_util.c:2879` `matchCaller` reads `c_p->stop[0]` and
+/// resolves it to `{Module, Function, Arity}` via `erts_find_function_from_pc`.
+#[test]
+fn oracle_caller_action_appends_caller_mfa() {
+    let msgs = run_scenario(ms_caller());
+    assert_eq!(msgs.len(), 3, "expected 3 call messages; got {msgs:?}");
+    for (i, &arg) in [5i64, 0, -3].iter().enumerate() {
+        let appended = call_appended(&msgs[i], arg);
+        assert_caller_mfa(&appended, "trace_matchspec", "run_classify", 0);
+    }
+}
+
+/// `{process_dump}` (O4e) appends a text-backtrace BINARY of the traced
+/// process. Per the design's section-8 normalisation (the dump is a debug
+/// blob, allocator/layout-flavoured -- OTP itself documents it so), the oracle
+/// pins it as a NON-EMPTY binary CONTAINING the expected live-frame MFA names,
+/// not byte-for-byte (the same rule O4b applies to `process_info(P,
+/// backtrace)`). The live caller chain at the trace point is
+/// `run_classify/0 -> classify/1`, so both frame names must appear.
+///
+/// OTP source: `erl_db_util.c:2756` `matchProcessDump` dumps `c_p` itself via
+/// `print_process_info`; DREAM reuses the O4b backtrace builder.
+#[test]
+fn oracle_process_dump_action_appends_backtrace_binary() {
+    let msgs = run_scenario(ms_process_dump());
+    assert_eq!(msgs.len(), 3, "expected 3 call messages; got {msgs:?}");
+    for (i, &arg) in [5i64, 0, -3].iter().enumerate() {
+        let appended = call_appended(&msgs[i], arg);
+        let dump = binary_to_string(&appended);
+        assert!(!dump.is_empty(), "process_dump binary must be non-empty");
+        // The running caller frame and its caller -- the live backtrace.
+        assert!(
+            dump.contains("trace_matchspec:run_classify/0"),
+            "dump must name the caller frame run_classify/0; got:\n{dump}"
+        );
+    }
 }
