@@ -187,10 +187,21 @@ pub struct Environment {
     ///
     /// Bundles the cross-module dispatch table (used by `CallExt` /
     /// `CallExtOnly` and by `register_module`) with the per-Scheduler
-    /// `erlang:function_exported/3` answer-set. The `Arc<HashMap>`
-    /// snapshot inside is cloned into each `ProcessBifCtx` slot so all
-    /// processes on this scheduler share the same dispatch view.
-    pub modules: ModuleRegistry,
+    /// `erlang:function_exported/3` answer-set.
+    ///
+    /// Wrapped in `RwLock` for `Arc<Environment>` readiness (Chunk 5 of
+    /// `docs/design/scheduler-environment-decomposition.md`). The lock
+    /// disciplines the OTP code-index reader-snapshot invariant: callers that
+    /// need the dispatch table for a slot take a **read** lock only long enough
+    /// to `Arc::clone` the inner `Arc<HashMap>`, then release the lock and run
+    /// against that lock-free snapshot for the rest of the slot. A load / purge
+    /// takes a **write** lock only across the `Arc<HashMap>` swap -- held for
+    /// microseconds. Readers never block readers; a load briefly blocks new
+    /// snapshot-takers (identical to OTP's active code-index flip).
+    ///
+    /// Lock ordering (per the design doc):
+    ///   controllers → ets_registry → code_server → code_path → **modules**
+    pub modules: RwLock<ModuleRegistry>,
 
     /// On-demand code loading: the runtime module registry + search path (D1b).
     ///
@@ -325,7 +336,7 @@ impl Environment {
             atom_table,
             bifs,
             ets_registry: RwLock::new(ets_registry),
-            modules: ModuleRegistry::new(dispatch_table, export_registry),
+            modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
             code_server: Mutex::new(CodeServer::new()),
             code_path: RwLock::new(CodePath::new()),
             persistent_term_table: Arc::new(PtTable::new()),

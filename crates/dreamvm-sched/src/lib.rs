@@ -621,19 +621,25 @@ impl Scheduler {
     ///
     /// Replaces the entire `Arc` with a new one containing the added entry so
     /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
+    /// Acquires the `modules` write lock for the duration of the swap (Chunk 5
+    /// of `docs/design/scheduler-environment-decomposition.md`).
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
-        self.env.modules.register(module);
+        self.env.modules.write().unwrap().register(module);
     }
 
-    /// Read-only access to the current cross-module dispatch table.
+    /// Snapshot of the current cross-module dispatch table.
     ///
-    /// The Arc snapshot is cheap to clone; consumers that need to keep a
-    /// reference past a borrow checkpoint should clone it. The
-    /// [`BootExecutor`] uses this to look up its embedded `dreamvm_boot_driver`
-    /// fixture, which `Scheduler::new` registers directly into the dispatch
-    /// table (bypassing the code server) so it is reachable without disk I/O.
-    pub fn module_table(&self) -> &Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        self.env.modules.dispatch_table()
+    /// Takes a read lock on `modules`, clones the `Arc<HashMap>` (a cheap
+    /// reference-count bump), then releases the lock immediately. The returned
+    /// `Arc` is the caller's private snapshot: a concurrent `register_module`
+    /// that swaps the inner `Arc` does not affect it (Chunk 5 of
+    /// `docs/design/scheduler-environment-decomposition.md`).
+    ///
+    /// The [`BootExecutor`] uses this to look up its embedded
+    /// `dreamvm_boot_driver` fixture, which `Scheduler::new` registers
+    /// directly into the dispatch table (bypassing the code server).
+    pub fn module_table(&self) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
+        Arc::clone(self.env.modules.read().unwrap().dispatch_table())
     }
 
     /// Render a one-line-per-process snapshot of every live process in the
@@ -1221,7 +1227,11 @@ impl Scheduler {
 
             // Supplement from the interpreter dispatch table: modules loaded
             // via `register_module` that did not go through `code_server`.
-            for (_, dm) in self.env.modules.iter() {
+            // Snapshot the dispatch table (read lock, then release) rather than
+            // holding the lock across the loop body -- the body only reads the
+            // cloned Arc and does no further module-registry access.
+            let modules_snapshot = Arc::clone(self.env.modules.read().unwrap().dispatch_table());
+            for (_, dm) in modules_snapshot.iter() {
                 let name = dm.name.atom().as_str().to_owned();
                 if !covered.contains(&name) {
                     let size_bytes = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
@@ -1465,8 +1475,16 @@ impl Scheduler {
         // Resolve the module from the dispatch table.  If it is not loaded we
         // skip the call (mirrors OTP `catch` semantics on an undefined module:
         // the error is swallowed, shutdown proceeds normally).
-        let dm = match self.env.modules.get(&mod_idx) {
-            Some(m) => (**m).clone(),
+        // Read lock: released after the Option<Arc> is cloned out.
+        let dm_opt = self
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .get(&mod_idx)
+            .map(Arc::clone);
+        let dm = match dm_opt {
+            Some(m) => (*m).clone(),
             None => {
                 tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
                 return;

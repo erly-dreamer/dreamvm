@@ -317,7 +317,13 @@ impl Scheduler {
                 ets_registry: Some(&self.env.ets_registry),
                 ets_ho_bif_table: Some(&self.env.bifs.ets_ho_bif_table),
                 ssl_ho_bif_table: Some(&self.env.bifs.ssl_ho_bif_table),
-                module_table: Some(Arc::clone(self.env.modules.dispatch_table())),
+                // Snapshot the dispatch table: read lock held only for the
+                // Arc::clone, then released.  The slot runs against this
+                // snapshot lock-free (OTP code-index reader-snapshot model,
+                // Chunk 5 of scheduler-environment-decomposition.md).
+                module_table: Some(Arc::clone(
+                    self.env.modules.read().unwrap().dispatch_table(),
+                )),
                 code_server: Some(&self.env.code_server),
                 code_path: Some(&self.env.code_path),
                 loaded_modules: Vec::new(),

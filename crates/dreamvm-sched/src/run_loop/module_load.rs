@@ -38,7 +38,8 @@ impl Scheduler {
         // Authoritative check: the dispatch table. A module registered via
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
-        if self.env.modules.contains(module) {
+        // Read lock: held only for the boolean check, released immediately.
+        if self.env.modules.read().unwrap().contains(module) {
             return Ok(true);
         }
 
@@ -65,8 +66,11 @@ impl Scheduler {
                     .lock()
                     .unwrap()
                     .lookup_current(&erl_atom);
+                // Read lock: held only for the boolean check, released before
+                // `register_module` acquires the write lock.
+                let not_in_dispatch = !self.env.modules.read().unwrap().contains(module);
                 if let Some(dm) = already_dm
-                    && !self.env.modules.contains(module)
+                    && not_in_dispatch
                 {
                     self.register_module(dm);
                 }

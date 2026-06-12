@@ -1189,18 +1189,27 @@ impl Scheduler {
                     // 2. `pool.any_module()` -- single-module-test fallback
                     //    (v0.2 legacy).
                     let arity = intent_args.len() as u32;
-                    let module: Arc<DreamModule> =
-                        if let Some(m) = self.env.modules.get(&intent_module) {
-                            Arc::clone(m)
-                        } else {
-                            match self.pool.any_module() {
-                                // `any_module()` now returns `&Arc<DreamModule>`;
-                                // clone the Arc (cheap refcount bump) rather than
-                                // deep-copying the module.
-                                Some(m) => Arc::clone(m),
-                                None => continue, // No tasks yet; will retry.
-                            }
-                        };
+                    // Read lock: held only for the Arc::clone, released before
+                    // any subsequent module-registry access (Chunk 5 snapshot
+                    // discipline).
+                    let module_arc_opt = self
+                        .env
+                        .modules
+                        .read()
+                        .unwrap()
+                        .get(&intent_module)
+                        .map(Arc::clone);
+                    let module: Arc<DreamModule> = if let Some(m) = module_arc_opt {
+                        m
+                    } else {
+                        match self.pool.any_module() {
+                            // `any_module()` now returns `&Arc<DreamModule>`;
+                            // clone the Arc (cheap refcount bump) rather than
+                            // deep-copying the module.
+                            Some(m) => Arc::clone(m),
+                            None => continue, // No tasks yet; will retry.
+                        }
+                    };
 
                     // Resolve the entry IP by function name + arity.
                     let entry_ip = module

@@ -505,20 +505,35 @@ DoD: code server/path are interior-locked; the on-demand load path and
 
 Commit: `refactor(sched): lock the code server and code path`.
 
-### Chunk 5: `modules` (`ModuleRegistry`) snapshot discipline
+### Chunk 5: `modules` (`ModuleRegistry`) snapshot discipline -- LANDED
 
 `modules: RwLock<ModuleRegistry>`. The per-slot ctx takes a read lock,
-`Arc::clone`s the dispatch table (as today, `run_loop/mod.rs:303`), drops
-the lock -- the process runs against its lock-free `Arc` snapshot.
-`register_module` / on-demand load take the write lock to swap the `Arc`.
-This codifies the OTP code-index reader-snapshot invariant (H2) in the
-lock structure.
+`Arc::clone`s the dispatch table, drops the lock -- the process runs
+against its lock-free `Arc` snapshot for the entire slot. `register_module`
+/ on-demand load take the write lock only across the `Arc<HashMap>` swap
+(held for microseconds). All reads (`contains`, `get`, `iter`) hold the
+read lock for the duration of the check / clone, then release before any
+further work. This codifies the OTP code-index reader-snapshot invariant
+(H2) in the lock structure.
 
-DoD: dispatch reads are snapshot-based; `register` swaps under the write
-lock; the in-flight-snapshot invariant holds (a load mid-slot does not
-perturb the running process); tests green.
+`Scheduler::module_table()` now returns `Arc<HashMap<...>>` (owned clone)
+instead of `&Arc<...>` (borrow) -- callers use `Arc::deref` transparently.
+The lock ordering document on `Environment` is updated to include `modules`
+as the terminal lock in the chain.
 
-Commit: `refactor(sched): snapshot-read the module dispatch registry`.
+Two snapshot-consistency tests in `dreamvm-sched/tests/module_registry_snapshot.rs`
+verify the invariant directly:
+
+- `dispatch_snapshot_stable_across_register` -- a snapshot taken before
+  `register_module` does not see the new module; a snapshot taken after does.
+- `dispatch_snapshot_consistent_between_consecutive_registers` -- a snapshot
+  between two consecutive registers sees exactly the first but not the second.
+
+DoD met: dispatch reads are snapshot-based; `register` swaps under the write
+lock; in-flight-snapshot invariant tested and green; all `dreamvm-sched` and
+`dreamvm-interp` tests green; `just gate` clean.
+
+Commit: `refactor(sched): module-registry snapshot discipline (decomposition chunk 5)`.
 
 ### Chunk 6: `ControllerSet` behind a mutex + lock ordering
 
