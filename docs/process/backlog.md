@@ -1202,11 +1202,34 @@ Lower-priority modules classified but not swept at per-BIF resolution:
   a differential-oracle parity sweep flags them. Curve coverage beyond
   secp256r1/secp384r1 (secp521r1 is actually built in OTP-29) tracks under the
   existing "ECDSA with curves beyond secp256r1/secp384r1" deferred item.
-- **`PrivateKeyInfo` (PKCS#8) `der_decode` gap.** `pem_decode/1`
-  tags PKCS#8 entries correctly; `der_decode('PrivateKeyInfo', Der)`
-  returns unknown-type. Phoenix mTLS with PKCS#8-provisioned keys
-  may need this. Chunk: ASN.1 decode -> inner key + recurse to
-  `RSAPrivateKey` or `ECPrivateKey`.
+- ~~**`PrivateKeyInfo` (PKCS#8) `der_decode` gap.**~~ RESOLVED
+  (2026-06-12). Unencrypted PKCS#8 decodes (RSA inner with `'two-prime'`
+  version + EC inner); the RSA `version` field was an integer-0 silent
+  divergence (OTP returns the named-integer atom `'two-prime'`) -- fixed
+  + tests pin OTP-probed shapes.
+- ~~**Encrypted PKCS#8 (`EncryptedPrivateKeyInfo`, PBES2).**~~ RESOLVED
+  (2026-06-12). `pem_entry_decode/2` with a password decrypts
+  `BEGIN ENCRYPTED PRIVATE KEY` via PBKDF2-HMAC(SHA1/224/256/384/512) +
+  AES-128/256-CBC (reusing the crate's existing pbkdf2/cbc primitives,
+  no new deps), then recurses into the unencrypted PKCS#8 decode. Wrong
+  password -> `badarg` (never silent-wrong). PBES1, AES-192, DES-EDE3,
+  unknown KDF/PRF -> loud `notsup`/`badarg`. RESIDUALS (deferred):
+  - **Documented divergence (loud): intermediate cipher-info shape.**
+    DREAM's `pem_decode/1` returns the encrypted entry's cipher-info as
+    `{<<CipherName>>, <<FullEncPkiDer>>}` and re-parses the DER at
+    decrypt time, where OTP returns `{CipherName, #'PBES2-params'{Salt,
+    IterationCount, KeyDerivationFunc, EncryptionScheme}}`. The common
+    `pem_entry_decode(Entry, Password)` path is OTP-correct (DREAM
+    re-parses internally); ONLY pure-BEAM code that manually destructures
+    the PBES2-params record from the intermediate entry observes a
+    divergence (niche). Reproduce OTP's ASN.1-generated record shape if a
+    consumer needs it.
+  - AES-128-CBC path implemented but lacks a dedicated test (AES-256 +
+    SHA-family covered); add an AES-128 fixture test.
+  - `pem_entry_decode/2` on an ALREADY-decoded key tuple falls through to
+    `badarg`; OTP returns the tuple unchanged. Minor edge.
+  - Legacy PBES1 + DES-EDE3 + AES-192: honest-`notsup`, implement per
+    consumer demand.
 - **PKCS#12 parsing** (#75) -- `.p12` / `.pfx` cert bundle loading.
   v0.6-CONTINGENT (trigger: operator with PKCS#12 provisioning).
 
