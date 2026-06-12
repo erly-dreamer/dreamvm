@@ -901,10 +901,17 @@ Companion landings:
   process-BIF / user-module / autoload / undef decision emits a
   `tracing::trace!` event at target `dreamvm_interp::dispatch` with
   site + `M:F/A`. Enable with `DREAM_LOG=dreamvm_interp::dispatch=trace`.
-  Zero-cost when the filter is off (tracing callsite interest check).
+  Zero-cost when the filter is off (tracing callsite interest check;
+  the CURRENT_PID thread-local is read only after the gate passes).
   Migrated from the old `DREAMVM_TRACE_DISPATCH=1` env-gated eprintln!
   approach (#73 chunk 1). This is the Phase 3-5 empirical-boot-loop
-  instrument.
+  instrument. The 2026-06-12 blind-spot closure made the coverage
+  real: `op_call_ext`/`op_call_ext_only` (the hot sites) and `Bif0`
+  now emit `process_bif` outcomes, `CallFun2` traces (the historical
+  `trace: bool` silence was deleted), and message sends have their
+  own separately-gated target `dreamvm_interp::send` (from-pid,
+  to-summary, cheap payload tag -- never full-term formatting).
+  Residual gaps are in `backlog.md` ("Dispatch-trace residuals").
 - Regression matrix: `crates/dreamvm-sched/tests/
   bif_precedence_over_stub.rs` registers a synthetic `d1c_stub:stub_fn/1`
   native BIF, places a real `.beam` whose body is

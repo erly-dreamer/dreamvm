@@ -223,6 +223,26 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## BIF surface gap-fill (erlang module)
 
+- **`BifTable::dispatch`'s registry shim has no `catch_unwind`.**
+  Only the pool wrapper (`bif_X_bif`) contains panics; a panicking
+  BIF body reached via the registry shim kills the VM -- the exact
+  class of the pdict REPL crash (2026-06-12). Needs a deliberate
+  decision: catch at dispatch vs ban panicking bodies (the pdict fix
+  chose typed errors; the next "unreachable" stub is a latent
+  crash). resilience.md says degrade gracefully on the BIF path.
+- **Three stale interp comments lie about pdict dispatch**
+  (post-registration): `dreamvm-interp/src/lib.rs:7002-7007` ("/0
+  forms have no BIF-table entries"), `:8637-8642` (+ ~9441 mirror),
+  `:10674-10680` ("stubs return `undefined`" -- they panicked, now
+  they raise misroute). Comment-only resync; fold into the
+  dynamic-apply pdict wiring chunk (same files).
+- **gc_bif pdict guards are hard `assert!` in release** while their
+  comments and `docs/crates/dreamvm-interp.md` (~:1040) claim
+  `debug_assert!`. A hand-crafted `.beam` mapping gc_bif onto a
+  now-resolvable pdict BifRef would panic at runtime. Tolerable
+  under the single-tenant trust model but contradicts resilience.md;
+  reconcile assert-vs-typed-error and fix the doc claim.
+
 
 - **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
   `erts_internal`, anything implemented from a C NIF reading).** Two

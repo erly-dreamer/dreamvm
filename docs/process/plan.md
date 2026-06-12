@@ -52,33 +52,21 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Parallel backlog batch -- dispatch, supervise, integrate** (per
-`orchestration.md`). Concurrency cap: **2 agents** (maintainer
-directive after the 6-way experiment; ENOSPC + supervision load).
-
-Wave 1 INTEGRATED (preflight green): timer cross-node refs,
-`DREAM_LOG_FILE`, d1c precedence-test reshape, `demonitor [flush]`
-fired-monitor fix (boot clean of the DOWN report), init:stop
-halt-drain (`q().` prints `ok` + prompt, OTP-identical).
-
-Wave 2 INTEGRATED (preflight green): ETS match-spec `is_record/3`
-guard (+ the finding that is_record/2 does NOT exist in guard_tab),
-shell-mode banner hygiene (boot OTP-shaped to the byte),
-`system_info(version)` -> emulated ERTS version ("Eshell V17.0.1"),
-the default-tracing-filter fix (bare "notice" used to drop ALL
-events), dispatch-trace process-BIF + send streams (469 + 74 events
-where boot showed zero), and the DBIF_ALL body-position lift for
-match-spec guard BIFs.
-
-Wave 3 IN FLIGHT (2 of 2 under the cap):
-- slot-1: match-spec truth semantics (Guard::Truthy must require
-  exactly `true`; and/or evaluate-all + eval-time boolean check;
-  keep andalso/orelse short-circuit) -- all probed divergences
-- slot-2: pdict BIF inventory warnings triage + fix
-
-DoD per wave: every slot branch reviewed, integrated
-ff-only/cherry-pick, `just preflight` green on main, slots reset,
-findings routed.
+**Dynamic-apply pdict intercept wiring** (NOT started -- the named
+next item after the 2026-06-12 parallel batch paused). The pdict
+registration fix made all seven pdict BIFs visible to the BifTable,
+so the five dynamic-apply sites (`Apply`/`ApplyLast` opcodes,
+call_fun external-fun branch, erlang:apply/2 + /3 intercepts) now
+run the stub bodies -- a typed `error:dream_pdict_misroute` instead
+of the pre-fix VM panic, but still a BEAM divergence: `put(foo,
+bar).` in the REPL raises where OTP serves the pdict. DoD: route the
+pdict intercept at the same five sites `dispatch_runtime_bif_for_apply`
+covers (sibling helper -- the pdict intercept needs `&mut
+self.process`); failing tests first per dispatch site (the
+`erlang_runtime_bifs.rs` dynamic-apply fixtures are the template);
+REPL `put/get/erase` round-trip works; re-check the evaluator-death
+shell wedge afterward. Full detail in `backlog.md` ("interp-level
+intercepts unreachable via dynamic apply").
 
 ## Up next
 
@@ -87,22 +75,28 @@ findings routed.
    pty's master-to-slave forwarding limit. Documented; un-ignore once
    the substrate change is sound.
 
-3. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
+2. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
    + `Scheduler::run_one` autoload gate wired. Verify with a real
    `mix release --mode embedded` flow once Chain A AC lands.
 
 ## Last completed
 
-**`code:atomic_load/1` OTP-faithful.** Already implemented in
-substance; this chunk closed the semantic gaps against the OTP
-reference: five short-circuiting error stages (shape/function_clause,
-duplicated-before-loading with n-1 descending entries, nofile/badfile
-with binary-form-first ordering, on_load_not_allowed only on a clean
-load pass, not_purged at finish), plus module_table mirroring so
-freshly-loaded modules dispatch in the same slot. Every stage
-interaction probed on real OTP 29 before being pinned by twelve
-real-fixture tests. Review-driven: the fresh-eyes pass caught the
-two-stage shape being wrong (duplicated ran after loading).
+**Parallel backlog batch (3 waves, 2026-06-12), all integrated,
+preflight green.** Concurrency cap now **2 agents** (maintainer
+directive after the 6-way experiment). Landed: `code:atomic_load/1`
+OTP-staged error semantics; timer cross-node refs (creation-stamp
+normalization); `DREAM_LOG_FILE`; d1c precedence-test reshape;
+`demonitor [flush]` fired-monitor fix (boot clean of the DOWN
+report); init:stop halt-drain (`q().` prints `ok` + prompt,
+OTP-identical); ETS match-spec `is_record/3` guard + DBIF_ALL
+body-position lift + truth semantics (matchTrue exactness, strict
+and/or, andalso/orelse raw-value passthrough); shell-mode banner
+hygiene (boot OTP-shaped to the byte); `system_info(version)` ->
+emulated ERTS version ("Eshell V17.0.1"); default-tracing-filter fix
+(bare "notice" dropped ALL events); dispatch-trace process-BIF +
+send streams; all 7 pdict BIFs registered (REPL `put` was a VM
+panic, now a typed error pending the *Now* item). Every chunk
+review-gated; findings routed to `backlog.md` per the loop.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
