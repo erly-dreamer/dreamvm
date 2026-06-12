@@ -173,20 +173,45 @@ pub struct ProcessHeap {
 }
 
 impl ProcessHeap {
-    /// Create a new `ProcessHeap` with BEAM-default initial sizes.
+    /// Create a new `ProcessHeap` with BEAM-default initial limits.
     ///
-    /// Young-generation initial capacity: `INITIAL_HEAP_SIZE` (233 slots).
-    /// Old-generation initial capacity: `INITIAL_HEAP_SIZE * 2` (466 slots).
+    /// Young-generation limit: `INITIAL_HEAP_SIZE` (233 slots). The young
+    /// backing `Vec` itself starts empty and grows on demand (see
+    /// [`with_capacity`][ProcessHeap::with_capacity]). Old-generation limit:
+    /// `INITIAL_HEAP_SIZE * 2` (466 slots); the old backing `Vec` likewise
+    /// starts empty.
     pub fn new() -> Self {
         Self::with_capacity(INITIAL_HEAP_SIZE)
     }
 
     /// Create a new `ProcessHeap` with a given initial young-generation
-    /// capacity (in term slots). Old-generation capacity is set to
+    /// *limit* (in term slots). Old-generation limit is set to
     /// `initial_young * 2`.
+    ///
+    /// ## Grow-on-demand backing store
+    ///
+    /// The `young` generation's backing `Vec` starts at capacity 0 and grows
+    /// on demand as terms are allocated, rather than eagerly reserving
+    /// `initial_young` slots up front. The `young_limit` (the GC trigger,
+    /// observed by `process_info(heap_size)`) is still set to `initial_young`,
+    /// so GC fires at exactly the same occupancy as an eager allocation would.
+    /// The only thing that changes is *when* the backing memory is faulted in:
+    /// an idle process that allocates nothing holds a zero-capacity heap
+    /// instead of `initial_young` term slots (~13 kB at the BEAM default).
+    ///
+    /// This diverges from OTP's eager `H_DEFAULT_SIZE`-word allocation
+    /// (`erl_process.c:12587-12593`) but is observationally identical for
+    /// valid bytecode: the limit still gates GC at `initial_young`, and
+    /// `process_info(heap_size)` reads `young_limit`, not the `Vec`'s backing
+    /// capacity. `Vec::push` grows geometrically (amortised O(1)), so an
+    /// active process that fills the heap pays a handful of reallocs, not one
+    /// per term. The heap `Vec` is accessed only by value (`alloc`) and by
+    /// length (`young_len`); no borrow or pointer into the backing store is
+    /// ever held across an `alloc`, so growth-induced reallocation cannot
+    /// invalidate anything.
     pub fn with_capacity(initial_young: usize) -> Self {
         Self {
-            young: Vec::with_capacity(initial_young),
+            young: Vec::new(),
             old: Vec::new(),
             young_limit: initial_young,
             old_limit: initial_young * 2,
@@ -610,6 +635,44 @@ mod tests {
     fn new_heap_has_beam_default_capacity() {
         let heap = ProcessHeap::new();
         assert_eq!(heap.young_limit, INITIAL_HEAP_SIZE);
+    }
+
+    #[test]
+    fn young_backing_store_grows_on_demand() {
+        // An idle process allocates nothing, so its young backing `Vec` must
+        // hold zero capacity -- not the eager 233 slots (~13 kB) that the
+        // GC trigger limit would imply. The limit is the GC threshold, NOT a
+        // preallocation.
+        let mut heap = ProcessHeap::new();
+        assert_eq!(
+            heap.young.capacity(),
+            0,
+            "fresh young backing store must start empty (grow-on-demand)"
+        );
+        assert_eq!(
+            heap.young_limit, INITIAL_HEAP_SIZE,
+            "GC trigger limit stays at the BEAM default regardless of backing capacity"
+        );
+        // The old generation likewise starts empty.
+        assert_eq!(heap.old.capacity(), 0, "old backing store starts empty");
+
+        // Allocating grows the backing store but never moves the GC limit:
+        // the trigger still fires at INITIAL_HEAP_SIZE occupancy.
+        for n in 0..INITIAL_HEAP_SIZE as i64 {
+            heap.alloc(int(n));
+        }
+        assert!(
+            heap.young.capacity() >= INITIAL_HEAP_SIZE,
+            "backing store grew to hold the allocated terms"
+        );
+        assert_eq!(
+            heap.young_limit, INITIAL_HEAP_SIZE,
+            "young_limit (process_info heap_size) is unchanged by backing growth"
+        );
+        assert!(
+            heap.young_full(),
+            "young_full() fires at the limit, occupancy-driven not capacity-driven"
+        );
     }
 
     // ------------------------------------------------------------------
