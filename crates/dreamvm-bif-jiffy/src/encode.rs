@@ -95,10 +95,16 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         // Fun: not JSON-serialisable (no representation for a closure).
         Repr::Fun(f) => Err(jiffy_error::invalid_ejson(Term(Repr::Fun(f)))),
         // Ref, Port, Pid, Resource, NonValue, MatchContext: no JSON representation.
+        // A sub-byte bitstring is likewise invalid EJSON (only whole-byte,
+        // UTF-8 binaries encode as JSON strings; OTP jiffy rejects a bitstring).
+        // The canonical-repr invariant means no sub-byte BitBinary can exist as
+        // of bit-binary chunk 1, so this is currently unreachable; the arm is
+        // forward-correct for when chunks 2-3 construct sub-byte values.
         other @ (Repr::Ref(_)
         | Repr::Port(_)
         | Repr::Resource(_)
         | Repr::Pid(_)
+        | Repr::BitBinary(_)
         | Repr::NonValue
         | Repr::MatchContext(_)) => Err(jiffy_error::invalid_ejson(Term(other))),
     }

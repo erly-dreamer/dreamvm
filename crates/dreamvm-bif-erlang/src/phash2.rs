@@ -593,6 +593,35 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 let _ = HCONST_15;
             }
         }
+        Repr::BitBinary(bb) => {
+            // OTP `make_hash2` bitstring path (`erl_term_hashing.c` ~line 1270):
+            // hash the full bytes with `block_hash`, then -- if there is a
+            // sub-byte tail -- fold `(tail_bits, last_byte >> (8 - tail_bits))`
+            // with HCONST_15. `to_canonical_bytes` returns the bits normalised
+            // to offset 0 (OTP's `bitoffs == 0` case), so the byte buffer and
+            // tail align with OTP's storage layout. The byte count is truncated
+            // to 32 bits for compatibility with older OTP, matching the
+            // `BYTE_SIZE(size) & 0xFFFFFFFF` in OTP.
+            //
+            // No sub-byte BitBinary exists as of bit-binary chunk 1 (canonical-
+            // repr invariant), so this arm is currently unreachable; it is
+            // implemented bit-accurately now so the value is correct the moment
+            // chunks 2-3 construct sub-byte bitstrings (avoiding a silent
+            // divergence window before the BIF-surface chunk).
+            let (bytes, tail_bits) = bb.to_canonical_bytes();
+            let full_len = (bb.bit_len() / 8) as usize & 0xFFFF_FFFF;
+            let con = HCONST_13.wrapping_add(h.hash);
+            if full_len == 0 && tail_bits == 0 {
+                h.hash = con;
+            } else {
+                // block_hash over the full bytes (excludes the tail byte).
+                h.hash = block_hash(&bytes[..full_len], con);
+                if tail_bits > 0 {
+                    let last = bytes[full_len] >> (8 - tail_bits);
+                    h.uint32_hash_2(u32::from(tail_bits), u32::from(last), HCONST_15);
+                }
+            }
+        }
         Repr::Fun(closure) => {
             use dreamvm_term::FunKind;
             match closure.kind {

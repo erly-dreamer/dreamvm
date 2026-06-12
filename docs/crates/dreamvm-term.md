@@ -41,8 +41,21 @@ identity remains in erly.
   - `Tuple(Vec<Term>)`
   - `Map(...)` -- representation per the map-representation
     follow-on
-  - `Binary(...)` -- representation per the binary-representation
-    follow-on
+  - `Binary(Vec<u8>)` -- the byte-aligned, owned binary fast path.
+  - `BitBinary(BitBinary)` -- a bit-granular bitstring: a `bit_len`-bit
+    view at `bit_offset` over shared `Arc<[u8]>` backing bytes (OTP's
+    `ErlSubBits` + `BinRef` fused; `erl_bits.h:60`/`:135`). Ranks with
+    `Binary` (rank 10) and compares against it by bits then bit length
+    (`utils.c` `compare_terms` BITSTRING case). **Canonical-repr
+    invariant:** a byte-aligned, whole-byte value is *always* `Binary`,
+    never `BitBinary` -- the `Term::bitstring(data, bit_offset, bit_len)`
+    constructor eagerly demotes byte-aligned views to the `Binary` fast
+    path, exactly as `Term::bigint` demotes an in-range bignum to `Int`.
+    This keeps `Eq`/`Ord`/`Hash` sound and every byte-aligned consumer
+    byte-for-byte unchanged. Added in bit-binary chunk 1
+    (`docs/design/bit-level-binary-representation.md`); the match /
+    construct sites that *produce* sub-byte values land in chunks 2-3, so
+    as of chunk 1 no sub-byte `BitBinary` flows through the term layer.
   - `NonValue` -- internal sentinel; not a BEAM term. Used by
     `#[bif]`-generated wrappers to signal that the BIF raised an
     exception (via `process.set_exception`) and the caller must

@@ -123,6 +123,17 @@ fn term_heap_words(term: &Term) -> usize {
                 words += 3 + bytes.len().div_ceil(word_bytes);
             }
 
+            // Sub-byte bitstring: same heap shape as a binary -- 3-word header
+            // + data words for ceil(bit_len / 8) bytes (OTP `NBYTES`). No
+            // sub-byte BitBinary can exist as of bit-binary chunk 1 (canonical-
+            // repr invariant), so this is currently unreachable; the estimate
+            // is forward-correct for when chunks 2-3 land.
+            Repr::BitBinary(bb) => {
+                let word_bytes = std::mem::size_of::<usize>();
+                let byte_len = bb.bit_len().div_ceil(8) as usize;
+                words += 3 + byte_len.div_ceil(word_bytes);
+            }
+
             // Resource: opaque handle; no heap decomposition.
             Repr::Resource(_) => {}
 

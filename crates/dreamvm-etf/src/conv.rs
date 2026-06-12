@@ -344,6 +344,20 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
 
         Repr::Binary(bytes) => Ok(EtfTerm::Binary(bytes.clone())),
 
+        // A sub-byte bitstring encodes to BIT_BINARY_EXT (tag 77;
+        // `EtfTerm::BitBinary`). Wiring that round-trip is bit-binary chunk 5
+        // (the consumer-surface sweep, per
+        // `docs/design/bit-level-binary-representation.md` Section 5). As of
+        // chunk 1 the canonical-repr invariant means no sub-byte BitBinary can
+        // exist (a byte-aligned view is demoted to `Repr::Binary` by
+        // `Term::bitstring`, and nothing constructs a sub-byte value yet), so
+        // this arm is unreachable; it returns the same shaped error as the
+        // other non-encodable internal variants until chunk 5 lands the real
+        // BIT_BINARY_EXT path.
+        Repr::BitBinary(_) => Err(EtfError::UnsupportedTermShape {
+            reason: "sub-byte bitstring ETF encoding lands in bit-binary chunk 5",
+        }),
+
         // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
         // stores map pairs in term-sorted key order; OTP does not guarantee a
         // particular order, so the pair order DREAM emits is a documented

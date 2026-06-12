@@ -222,6 +222,14 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // A binary match context is a transient internal interpreter value and
         // must never be serialised.
         Repr::MatchContext(_) => Err(PgBifError::UnsupportedGroupShape("MatchContext")),
+
+        // A sub-byte bitstring group name is encodable as BIT_BINARY_EXT
+        // (tag 77); wiring that path is bit-binary chunk 5 (the ETF consumer-
+        // surface sweep). The canonical-repr invariant means no sub-byte
+        // BitBinary can exist as of chunk 1, so this is unreachable; it returns
+        // the same shaped error as the other not-yet-encoded shapes until
+        // chunk 5 lands.
+        Repr::BitBinary(_) => Err(PgBifError::UnsupportedGroupShape("BitBinary")),
     }
 }
 

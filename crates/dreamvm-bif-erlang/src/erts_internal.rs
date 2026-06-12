@@ -822,6 +822,12 @@ pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
         // most common internal form in OTP as well, and the only form that has
         // any callers).
         Repr::Binary(_) => "sub_binary",
+        // A sub-byte bitstring is a bitstring shape; DREAM reports it as
+        // `sub_binary` like every other binary form (OTP's box-header
+        // distinctions -- heap_bits / sub_bits -- are not modelled). No
+        // sub-byte BitBinary exists as of bit-binary chunk 1 (canonical-repr
+        // invariant), so this is currently unreachable.
+        Repr::BitBinary(_) => "sub_binary",
         Repr::Pid(_) => "pid",
         Repr::Resource(_) => "reference",
         // BigInt is DREAM's arbitrary-precision integer (OTP calls it `bignum`).

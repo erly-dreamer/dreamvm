@@ -212,6 +212,12 @@ pub fn classify(term: &Term) -> Type {
         Repr::Nil => Type::List,
         Repr::Cons(_) => Type::List,
         Repr::Binary(_) => Type::Binary,
+        // A sub-byte bitstring classifies as Binary in this lattice (there is
+        // no separate Bitstring type; the JIT type inference treats both as
+        // the binary shape). The canonical-repr invariant means no sub-byte
+        // BitBinary can exist as of bit-binary chunk 1, so this arm is
+        // currently unreachable; it lands now so the lattice is total.
+        Repr::BitBinary(_) => Type::Binary,
         // NonValue is not a BEAM value; map to None (the empty type).
         Repr::NonValue => Type::None,
         // A binary match context is an internal interpreter value, never a
@@ -462,7 +468,10 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
         },
         Type::List => matches!(&term.0, Repr::Nil | Repr::Cons(_)),
         Type::Map => matches!(&term.0, Repr::Map(_) | Repr::HamtMap(_)),
-        Type::Binary => matches!(&term.0, Repr::Binary(_)),
+        // Consistent with `classify`: a sub-byte bitstring is a member of
+        // `Type::Binary` (no separate Bitstring type in this lattice). No
+        // sub-byte BitBinary exists as of bit-binary chunk 1.
+        Type::Binary => matches!(&term.0, Repr::Binary(_) | Repr::BitBinary(_)),
         Type::Pid => matches!(&term.0, Repr::Pid(_)),
         Type::Reference => matches!(&term.0, Repr::Ref(_)),
         Type::Port => matches!(&term.0, Repr::Port(_)),
