@@ -431,6 +431,57 @@ follow-up if exit-time scans appear in profiles.
   available bytes (OTP semantics); the v0.4 stub raised badarg on a zero
   length argument.
 
+## NIF-surface shape sweep (v0.6)
+
+A systematic sweep of all 30 registered BIFs compared against OTP 29.0.1
+`erts/preloaded/src/prim_inet.erl`, `lib/kernel/src/gen_tcp.erl`,
+`lib/kernel/src/inet.erl`, and live OTP probes.
+
+### `prim_inet:async_accept/2` -- shape bug fixed
+
+**Bug**: DREAM returned `{ok, ErlangRef}` (a 3-word Erlang reference) where OTP
+returns `{ok, Integer}` (a u16 counter).
+
+**Root cause**: `mint_async_ref()` created a full `erly_symbols::Ref` term.
+
+**Fix**: replaced with `mint_async_accept_ref()` using `AtomicU16::fetch_add`.
+The return is now `Term::from(async_ref as i64)`.  The `{inet_async, LSock, Ref,
+Result}` completion message uses the same integer as the correlation id -- matching
+OTP's `prim_inet.erl:async_accept/2` wire decode: `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`.
+
+**Why peer.erl was silent**: `peer.erl` uses `{inet_async, LSock, _Ref, {ok, Socket}}`
+with a wildcard `_Ref`, so the shape mismatch did not break anything at runtime,
+but violated the OTP contract.
+
+**OTP 29.0.1 probe**:
+```
+{ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
+prim_inet:async_accept(L,0) -> {ok,1}   % increments per call
+```
+
+### Verified-correct BIFs (no divergence found)
+
+| BIF | OTP return shape | DREAM return shape | Status |
+|-----|------------------|--------------------|--------|
+| `gen_tcp:listen/2` | `{ok, #Port}` | `{ok, Resource}` | Resource instead of Port (intentional; see `prim_inet:open` rationale above) |
+| `gen_tcp:accept/1,2` | `{ok, #Port} \| {error, Reason}` | `{ok, Resource} \| {error, Reason}` | correct |
+| `gen_tcp:connect/3,4` | `{ok, #Port} \| {error, Reason}` | `{ok, Resource} \| {error, Reason}` | correct |
+| `gen_tcp:send/2` | `ok` (bare atom) | `ok` | correct |
+| `gen_tcp:recv/2,3` | `{ok, Binary} \| {error, Reason}` | `{ok, Binary} \| {error, Reason}` | correct |
+| `gen_tcp:close/1` | `ok` (bare atom) | `ok` | correct |
+| `inet:setopts/2` | `ok \| {error, einval}` | `ok \| {error, einval}` | correct |
+| `inet:getopts/2` | `{ok, [{Name,Val},...]} \| {error, Reason}` | same | correct |
+| `inet:peername/1` | `{ok, {{A,B,C,D}, Port}}` | same | correct |
+| `inet:sockname/1` | `{ok, {{A,B,C,D}, Port}}` | same | correct |
+| `prim_inet:async_accept/2` | `{ok, Integer}` | `{ok, Integer}` | **fixed** (was `{ok, Ref}`) |
+
+Shape-pinning tests added for all priority BIFs in `tcp.rs`
+(`shape_listen_returns_ok_resource`, `shape_close_returns_bare_ok_atom`,
+`shape_send_returns_bare_ok_atom`, `shape_recv_returns_ok_binary`,
+`shape_peername_returns_ok_addr_port_tuple`,
+`shape_sockname_returns_ok_addr_port_tuple`,
+`shape_async_accept_returns_ok_integer_not_ref`).
+
 ## Active-mode owner-check (v0.6 Task D -- landed in dreamvm-sched)
 
 `deliver_async_io_messages` in `dreamvm-sched/src/lib.rs` now checks that the

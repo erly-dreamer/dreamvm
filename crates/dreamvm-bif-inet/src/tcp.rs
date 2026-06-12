@@ -606,39 +606,56 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
 // prim_inet:async_accept/2
 // ---------------------------------------------------------------------------
 
-/// Mint a fresh `erly_symbols::Ref` using the node-wide counter in
-/// `dreamvm_term`.
+/// Mint the next `prim_inet` async-operation reference.
 ///
-/// Follows the same convention as `fresh_ref` in `dreamvm-bif-erlang`:
-/// - `nonode@nohost` sentinel when no live node name is set (pre-distribution);
-/// - 3-word ref: `[lo, hi, 0]`, matching `NEWER_REFERENCE_EXT`.
+/// OTP's `prim_inet:async_accept/2` (and `async_recv/3`) return `{ok, Integer}`
+/// where `Integer` is a u16 counter assigned by the C inet driver's internal
+/// `async_ref` field.  The same integer appears in the subsequent
+/// `{inet_async, Socket, Integer, Result}` message so the caller can correlate
+/// the two.
 ///
-/// The node name is read from a module-local `OnceLock` so the first
-/// call parses the atom once; subsequent calls clone the cached value.
+/// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`:
+///   `case ctl_cmd(L, ?INET_REQ_ACCEPT, [enc_time(Time)]) of {ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`
 ///
-/// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
-fn mint_async_ref() -> erly_symbols::Ref {
-    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let node = NONODE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom")
-        })
-        .clone();
-    let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
-        .expect("mint_async_ref: erly_symbols::Ref::new must succeed with 3 ids")
+/// The counter wraps at 2^16 (u16 overflow), matching OTP's 2-byte wire encoding.
+/// Each call increments the global counter and returns the new value as an integer
+/// term.  This is a process-global (not per-socket) counter -- OTP's driver has one
+/// `async_ref` per driver instance, and DREAM uses one global atomic for
+/// simplicity (there is only one driver instance conceptually).
+///
+/// OTP probe (OTP 29.0.1):
+///   {ok, L} = gen_tcp:listen(0, []),
+///   prim_inet:async_accept(L, 0) -> {ok, 0}      % first call
+///   prim_inet:async_accept(L, 0) -> {ok, 1}      % second call
+fn mint_async_accept_ref() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static COUNTER: AtomicU16 = AtomicU16::new(0);
+    // fetch_add wraps at u16::MAX naturally (OTP's wire protocol is 2 bytes).
+    COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(0)
+    // We return the pre-increment value to match OTP: first call returns 0.
+    // fetch_add returns the OLD value, so the first call (0 -> 1) returns 0. Correct.
 }
 
-/// `prim_inet:async_accept(ListenSocket, Timeout) -> {ok, Ref} | {error, Reason}`
+// Note: the Erlang-ref `mint_async_ref` function and the `dreamvm_term::next_ref_counter`
+// call it used have been removed.  DREAM no longer uses Erlang-reference terms for
+// prim_inet async operations -- they must be plain integers.
+
+/// `prim_inet:async_accept(ListenSocket, Timeout) -> {ok, Integer} | {error, Reason}`
 ///
-/// Begin an asynchronous accept on `ListenSocket`. Returns `{ok, Ref}`
+/// Begin an asynchronous accept on `ListenSocket`. Returns `{ok, Integer}`
 /// immediately; the caller will later receive
 ///
-///   `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket}}`
-///   `{inet_async, ListenSocket, Ref, {error, Reason}}`
+///   `{inet_async, ListenSocket, Integer, {ok, AcceptedSocket}}`
+///   `{inet_async, ListenSocket, Integer, {error, Reason}}`
 ///
 /// in its mailbox when the accept completes (or times out / fails).
+///
+/// The `Integer` is a u16 counter token assigned by the driver (not an Erlang
+/// reference).  OTP's `prim_inet:async_accept/2` returns `{ok, u16()}` per
+/// `prim_inet.erl:async_accept/2`:
+///   `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`
+/// The same integer appears in the `{inet_async, ...}` message so the caller
+/// can correlate the accept result with its pending call.
 ///
 /// `Timeout` is in milliseconds (`-1` = infinity in the original C driver
 /// encoding; DREAM accepts any non-negative integer for finite timeouts and
@@ -655,13 +672,14 @@ fn mint_async_ref() -> erly_symbols::Ref {
 /// `dreamvm_resources::inet_async_inbox`.  The scheduler drains the inbox
 /// at slot entry and delivers the term to the caller's mailbox.
 ///
-/// The `Ref` is minted on the scheduler thread (inside the BIF body) so the
-/// caller gets it synchronously, exactly as OTP's driver does.
+/// The integer ref is minted on the scheduler thread (inside the BIF body) so
+/// the caller gets it synchronously, exactly as OTP's driver does.
 ///
 /// ## peer.erl call site
 ///
 /// `peer.erl` calls `prim_inet:async_accept(ListenSocket, 60_000)` and
-/// waits for `{inet_async, LSock, _Ref, {ok, CliSocket}}` to arrive.
+/// waits for `{inet_async, LSock, _Ref, {ok, CliSocket}}` to arrive (using
+/// a wildcard `_Ref`, so the ref type does not matter to peer.erl).
 /// With this BIF implemented, that receive completes as soon as a peer
 /// connects, letting `peer.erl`'s listener loop run without blocking the
 /// scheduler.
@@ -670,6 +688,10 @@ fn mint_async_ref() -> erly_symbols::Ref {
 /// - `erts/preloaded/src/prim_inet.erl` `async_accept/2`
 /// - `erts/emulator/drivers/common/inet_drv.c` `tcp_inet_async_accept`
 /// - `erts/emulator/drivers/common/inet_drv.c` `async_reply`
+///
+/// OTP 29.0.1 probe:
+///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
+///   prim_inet:async_accept(L,0) -> {ok,1}  (increments per call)
 #[dreamvm_bif_macro::bif(module = "prim_inet", name = "async_accept", arity = 2, cost = 10)]
 pub fn bif_prim_inet_async_accept_2(
     listener_term: Term,
@@ -706,7 +728,7 @@ pub fn bif_prim_inet_async_accept_2(
     let handle = tokio_handle()?;
 
     // Capture caller pid for mailbox delivery. `async_accept/2` is not a
-    // trapping BIF (it returns {ok, Ref} synchronously), so the caller
+    // trapping BIF (it returns {ok, Integer} synchronously), so the caller
     // continues; the message arrives asynchronously.
     //
     // When called off-slot (unit tests with no scheduler), `caller_pid` is
@@ -715,13 +737,13 @@ pub fn bif_prim_inet_async_accept_2(
     // exercise the full delivery path drive a live scheduler.
     let caller_pid: Option<dreamvm_term::Pid> = async_bif::owning_pid_attribution();
 
-    // Mint a fresh ref: this is the correlation token between the {ok, Ref}
-    // return and the later {inet_async, ...} message.
-    let erl_ref = mint_async_ref();
-    let ref_term = Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref)));
+    // Mint the async ref: a u16 integer counter, matching OTP's 2-byte wire
+    // encoding in `prim_inet.erl:async_accept/2` (`{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`).
+    let async_ref: u16 = mint_async_accept_ref();
+    let ref_term = Term::from(async_ref as i64);
 
     // Snapshot the listener_term (resource handle) for inclusion in the
-    // {inet_async, ListenSocket, Ref, ...} message.  `listener_term` is
+    // {inet_async, ListenSocket, Integer, ...} message.  `listener_term` is
     // `Repr::Resource(rref)` -- already validated above.
     let listener_term_snap = listener_term.clone();
     let ref_term_snap = ref_term.clone();
@@ -4479,11 +4501,19 @@ mod tests {
         assert!(result.is_err(), "non-listener must raise badarg");
     }
 
-    /// `prim_inet:async_accept/2` returns `{ok, Ref}` synchronously.
+    /// `prim_inet:async_accept/2` returns `{ok, Integer}` synchronously.
     ///
-    /// The returned Ref is a BEAM reference (`Repr::Ref`).
+    /// OTP's `prim_inet:async_accept/2` returns `{ok, u16()}` -- a plain integer
+    /// counter, NOT an Erlang reference.  The same integer appears in the later
+    /// `{inet_async, ListenSocket, Integer, Result}` message.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
+    ///
+    /// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`:
+    ///   `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}`
     #[test]
-    fn async_accept_returns_ok_ref_immediately() {
+    fn async_accept_returns_ok_integer_immediately() {
         let rt = rt();
         let _g = rt.enter();
 
@@ -4492,21 +4522,24 @@ mod tests {
         let port =
             expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
 
-        // Call async_accept with infinity timeout -- returns {ok, Ref}.
+        // Call async_accept with infinity timeout -- must return {ok, Integer}.
         let result = bif_prim_inet_async_accept_2_inner(lrref.clone(), atom_term("infinity"))
             .expect("async_accept with valid listener must not raise");
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
-                    "async_accept must return {{ok, Ref}}, got {result:?}"
+                    "async_accept must return {{ok, Integer}}, got {result:?}"
                 );
+                // OTP contract: the ref is a plain integer (u16 counter), not an
+                // Erlang reference.
                 assert!(
-                    matches!(&elems[1].0, Repr::Ref(_)),
-                    "second element must be a Ref, got {result:?}"
+                    matches!(&elems[1].0, Repr::Int(_)),
+                    "second element must be an integer (u16 counter), not a Ref -- \
+                     OTP prim_inet:async_accept/2 returns {{ok, u16()}}, got {result:?}"
                 );
             }
-            _ => panic!("expected 2-tuple {{ok, Ref}}, got {result:?}"),
+            _ => panic!("expected 2-tuple {{ok, Integer}}, got {result:?}"),
         }
 
         // Drain the inbox before it fills from our spawned task.
@@ -4521,7 +4554,17 @@ mod tests {
         let _ = port; // suppress unused warning
     }
 
-    /// Two successive calls to `async_accept/2` return distinct Refs.
+    /// Two successive calls to `async_accept/2` return distinct integer refs.
+    ///
+    /// OTP's `prim_inet` driver increments a per-instance `async_ref` counter on
+    /// each `INET_REQ_ACCEPT` call.  Successive calls must return different integers
+    /// so the caller can distinguish which `{inet_async, ...}` message corresponds
+    /// to which `async_accept/2` call.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]),
+    ///   prim_inet:async_accept(L,0) -> {ok,0},
+    ///   prim_inet:async_accept(L,0) -> {ok,1}
     #[test]
     fn async_accept_mints_distinct_refs() {
         let rt = rt();
@@ -4536,16 +4579,30 @@ mod tests {
             .expect("second async_accept must succeed");
 
         let ref1 = match &r1.0 {
-            Repr::Tuple(e) => e[1].clone(),
+            Repr::Tuple(e) => {
+                assert!(
+                    matches!(&e[1].0, Repr::Int(_)),
+                    "first async_accept ref must be an integer, got {:?}",
+                    e[1]
+                );
+                e[1].clone()
+            }
             _ => panic!("expected tuple"),
         };
         let ref2 = match &r2.0 {
-            Repr::Tuple(e) => e[1].clone(),
+            Repr::Tuple(e) => {
+                assert!(
+                    matches!(&e[1].0, Repr::Int(_)),
+                    "second async_accept ref must be an integer, got {:?}",
+                    e[1]
+                );
+                e[1].clone()
+            }
             _ => panic!("expected tuple"),
         };
         assert_ne!(
             ref1, ref2,
-            "successive async_accept calls must mint distinct refs"
+            "successive async_accept calls must mint distinct integer refs"
         );
 
         let _ = bif_close_1_inner(lrref);
@@ -5251,5 +5308,306 @@ mod tests {
             }
             _ => false,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // OTP shape-pinning tests (NIF-surface sweep)
+    // -----------------------------------------------------------------------
+    //
+    // The tests below pin the EXACT return shape of each priority BIF at the
+    // registered-BIF level (called via _inner with the wrapper's literal arg
+    // shape).  They document the OTP 29.0.1 probe result for each BIF and
+    // explicitly assert the structural decomposition of the return term so that
+    // a future shape regression cannot slip past with green tests.
+    //
+    // OTP sources consulted:
+    //   - erts/preloaded/src/prim_inet.erl
+    //   - lib/kernel/src/gen_tcp.erl
+    //   - lib/kernel/src/inet.erl
+
+    /// `gen_tcp:listen/2` returns `{ok, Resource}`.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:listen(0, []) -> {ok, #Port<0.N>}`
+    /// DREAM returns a Resource handle instead of a Port (intentional; see scope
+    /// doc).  The second element must be `Repr::Resource(_)`.
+    ///
+    /// OTP source: `lib/kernel/src/gen_tcp.erl` `listen/2`.
+    #[test]
+    fn shape_listen_returns_ok_resource() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let result = bif_listen_2_inner(int(0), nil()).expect("listen/2 must succeed");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "gen_tcp:listen/2 must return {{ok, _}}, first elem not ok: {result:?}"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Resource(_)),
+                    "gen_tcp:listen/2 must return {{ok, Resource}}, second elem wrong: {result:?}"
+                );
+            }
+            _ => panic!("gen_tcp:listen/2 must return a 2-tuple, got {result:?}"),
+        }
+    }
+
+    /// `gen_tcp:close/1` returns the bare atom `ok`, not a tuple.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:close(S) -> ok`
+    /// OTP source: `lib/kernel/src/gen_tcp.erl` `close/1`.
+    #[test]
+    fn shape_close_returns_bare_ok_atom() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        let result = bif_close_1_inner(lrref).expect("close/1 must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "gen_tcp:close/1 must return the bare atom ok (not a tuple), got {result:?}"
+        );
+    }
+
+    /// `gen_tcp:send/2` returns the bare atom `ok`, not `{ok, N}`.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:send(S, <<"hi">>) -> ok`
+    /// OTP source: `lib/kernel/src/gen_tcp.erl` `send/2` ->
+    ///   `prim_inet:send(S, Data) -> ok | {error, Reason}`.
+    #[test]
+    fn shape_send_returns_bare_ok_atom() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let _ = t_accept_1(lrref.clone()).expect("accept must succeed");
+
+        let result =
+            t_send_2(client_rref.clone(), binary(b"hello")).expect("send/2 must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "gen_tcp:send/2 must return the bare atom ok (not a tuple), got {result:?}"
+        );
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `gen_tcp:recv/2` returns `{ok, Binary}` -- the second element is a binary.
+    ///
+    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}`
+    /// OTP source: `lib/kernel/src/gen_tcp.erl` `recv/2` ->
+    ///   `prim_inet:recv(S, 0, infinity) -> {ok, Data}`.
+    #[test]
+    fn shape_recv_returns_ok_binary() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        let _ = t_send_2(client_rref.clone(), binary(b"world")).expect("send must succeed");
+        // Give bytes time to arrive.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let result = t_recv_2(server_rref.clone(), int(0)).expect("recv/2 must not raise");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "gen_tcp:recv/2 must return {{ok, _}}, first elem not ok: {result:?}"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Binary(_)),
+                    "gen_tcp:recv/2 must return {{ok, Binary}}, second elem not binary: {result:?}"
+                );
+            }
+            _ => panic!("gen_tcp:recv/2 must return a 2-tuple, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `inet:peername/1` returns `{ok, {{A,B,C,D}, Port}}` -- a nested
+    /// 2-tuple whose second element is a 4-tuple IP address and a port integer.
+    ///
+    /// OTP 29.0.1 probe: `inet:peername(S) -> {ok, {{127,0,0,1}, N}}`
+    /// OTP source: `lib/kernel/src/inet.erl` `peername/1`.
+    #[test]
+    fn shape_peername_returns_ok_addr_port_tuple() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port must succeed")) as u16;
+
+        let _client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        let result =
+            bif_peername_1_inner(server_rref.clone()).expect("inet:peername/1 must not raise");
+
+        // Assert: {ok, {AddrTuple, Port}}
+        match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "inet:peername/1 must return {{ok, _}}: {result:?}"
+                );
+                match &outer[1].0 {
+                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
+                        // First element: 4-tuple IPv4 address {A, B, C, D}.
+                        assert!(
+                            matches!(&addr_port[0].0, Repr::Tuple(ip) if ip.len() == 4),
+                            "inet:peername/1 addr must be a 4-tuple IPv4, got {:?}",
+                            addr_port[0]
+                        );
+                        // Second element: integer port.
+                        assert!(
+                            matches!(&addr_port[1].0, Repr::Int(_)),
+                            "inet:peername/1 port must be an integer, got {:?}",
+                            addr_port[1]
+                        );
+                    }
+                    _ => panic!(
+                        "inet:peername/1 second elem must be {{Addr, Port}}, got {:?}",
+                        outer[1]
+                    ),
+                }
+            }
+            _ => panic!("inet:peername/1 must return a 2-tuple, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `inet:sockname/1` returns `{ok, {{A,B,C,D}, Port}}` -- same structure as
+    /// `peername/1` but for the local end of the socket.
+    ///
+    /// OTP 29.0.1 probe: `inet:sockname(S) -> {ok, {{0,0,0,0}, N}}`
+    ///   (or `{127,0,0,1}` depending on bind address).
+    /// OTP source: `lib/kernel/src/inet.erl` `sockname/1`.
+    #[test]
+    fn shape_sockname_returns_ok_addr_port_tuple() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        let result = bif_sockname_1_inner(lrref.clone())
+            .expect("inet:sockname/1 on listener must not raise");
+
+        // Assert: {ok, {AddrTuple, Port}}
+        match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "inet:sockname/1 must return {{ok, _}}: {result:?}"
+                );
+                match &outer[1].0 {
+                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
+                        assert!(
+                            matches!(&addr_port[0].0, Repr::Tuple(ip) if ip.len() == 4),
+                            "inet:sockname/1 addr must be a 4-tuple IPv4, got {:?}",
+                            addr_port[0]
+                        );
+                        assert!(
+                            matches!(&addr_port[1].0, Repr::Int(_)),
+                            "inet:sockname/1 port must be an integer, got {:?}",
+                            addr_port[1]
+                        );
+                    }
+                    _ => panic!(
+                        "inet:sockname/1 second elem must be {{Addr, Port}}, got {:?}",
+                        outer[1]
+                    ),
+                }
+            }
+            _ => panic!("inet:sockname/1 must return a 2-tuple, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `prim_inet:async_accept/2` returns `{ok, Integer}` where the integer is a
+    /// u16 counter -- NOT an Erlang reference.
+    ///
+    /// This is the dispatch-level pinning test: it calls the function with the
+    /// wrapper's literal argument shape (Resource + integer timeout) and asserts
+    /// the exact structural return shape.
+    ///
+    /// Bug history: DREAM previously returned `{ok, ErlangRef}` (a 3-word Erlang
+    /// reference term).  OTP's `prim_inet.erl:async_accept/2` decodes the driver
+    /// reply as `{ok, [R1,R0]} -> {ok, ?u16(R1,R0)}` -- a plain integer.  The
+    /// `{inet_async, LSock, _Ref, Result}` completion message uses the same
+    /// integer as the correlation id.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
+    ///
+    /// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
+    #[test]
+    fn shape_async_accept_returns_ok_integer_not_ref() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        // arg0: Resource (the listener socket), arg1: integer timeout (ms).
+        // This is the exact shape peer.erl uses:
+        //   prim_inet:async_accept(ListenSocket, 60_000)
+        let result = bif_prim_inet_async_accept_2_inner(lrref.clone(), int(60_000))
+            .expect("prim_inet:async_accept/2 must not raise with a valid listener");
+
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "prim_inet:async_accept/2 must return {{ok, _}}: {result:?}"
+                );
+                // CRITICAL: second element must be Int, never Ref.
+                assert!(
+                    matches!(&elems[1].0, Repr::Int(_)),
+                    "prim_inet:async_accept/2 must return {{ok, Integer}} (u16 counter); \
+                     got a non-integer -- OTP contract violation: {result:?}"
+                );
+                // The integer must fit in u16 (OTP wire protocol uses 2-byte encoding).
+                if let Repr::Int(n) = &elems[1].0 {
+                    assert!(
+                        *n >= 0 && *n <= u16::MAX as i64,
+                        "async_accept ref must be a u16 (0..=65535), got {n}"
+                    );
+                }
+            }
+            _ => panic!(
+                "prim_inet:async_accept/2 must return a 2-tuple {{ok, Integer}}, got {result:?}"
+            ),
+        }
+
+        let _ = bif_close_1_inner(lrref);
+        rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
+        let _ = dreamvm_resources::inet_async_inbox::drain();
     }
 }
