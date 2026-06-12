@@ -190,9 +190,10 @@ section. This amendment is the binding record.
    six in-process hosts by unblocking-value-per-seam-cost: C5 conformance
    hook (gate) -> C6 pidgen fix -> Tier 1 pure-`'$gen_call'` hosts that
    need no new seam (C7 code, C8 io) -> Tier 2 cluster hosts that each
-   force exactly one new capability (C9 erpc forces 2b; C10 global forces
-   the `SubstrateQuery` request/reply escape hatch for authoritative
-   `is_process_alive`; C11 net_kernel forces nodeup/nodedown forwarding)
+   force exactly one new capability (C9 erpc forces 2b; **C10 global -- LANDED
+   -- forced the `SubstrateQuery` request/reply escape hatch for authoritative
+   `is_process_alive`/`whereis` and resolved the C5 GAP 2 name-target monitor
+   DOWN object + noproc**; C11 net_kernel forces nodeup/nodedown forwarding)
    -> Tier 3 C12 supervisor + gen_server, the convergence payoff. **pg
    stays at the BIF layer and is not on this seam** (it never crosses the
    mailbox-reply boundary). Full table + per-host seam delta in the design

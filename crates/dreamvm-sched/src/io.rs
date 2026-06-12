@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
-use dreamvm_node_substrate::HostOp;
+use dreamvm_node_substrate::{HostOp, SubstrateQuery};
 use dreamvm_port::PortTable;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
@@ -98,6 +98,33 @@ pub struct SchedulerIo {
     /// the channel is empty, which is every current test (no host drives it
     /// until C3), so behaviour is byte-identical at N=1.
     pub host_op_rx: MpscReceiver<HostOp>,
+
+    /// Authoritative-read query channel -- producer half (ADR 0015 C10).
+    ///
+    /// The mirror of `host_op_tx` for the request/reply direction: a host that
+    /// needs an authoritative `is_process_alive` / `whereis` for an arbitrary
+    /// pid/name (the global host) builds its
+    /// [`dreamvm_node_substrate::DreamSubstrateTx`] with a clone of this sender
+    /// (via `Scheduler::substrate_query_sender`), pushes a [`SubstrateQuery`]
+    /// carrying a one-shot reply, and blocks on the reply. The scheduler drains
+    /// the receiver at slot entry via `drain_substrate_queries`, answering each
+    /// under its `&mut ProcessTable`. The file / code / io hosts never use it
+    /// (they answer reads from the Tx snapshot), so the channel stays empty for
+    /// them and the drain is a no-op.
+    ///
+    /// Held here so the receiver outlives every host task; a host querying after
+    /// scheduler shutdown gets the closed-channel error and degrades to the
+    /// conservative answer (alive / unresolved).
+    pub query_tx: MpscSender<SubstrateQuery>,
+
+    /// Authoritative-read query channel -- consumer half (ADR 0015 C10).
+    ///
+    /// Drained at slot entry by `drain_substrate_queries`, ordered alongside
+    /// `drain_host_ops`. Non-blocking: `try_recv` returns immediately on an
+    /// empty channel (every slot until a query host drives it). Each query is
+    /// answered by reading the `ProcessTable` and replying over the query's
+    /// one-shot `Sender`.
+    pub query_rx: MpscReceiver<SubstrateQuery>,
 
     /// Cross-scheduler signal inbox -- producer half (multi-scheduler R2).
     ///
@@ -183,6 +210,7 @@ impl SchedulerIo {
     pub fn new() -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
+        let (query_tx, query_rx) = std::sync::mpsc::channel();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
             port_table: PortTable::new(),
@@ -191,6 +219,8 @@ impl SchedulerIo {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             host_op_tx,
             host_op_rx,
+            query_tx,
+            query_rx,
             sched_inbox_tx,
             sched_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),

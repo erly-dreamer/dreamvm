@@ -1,13 +1,15 @@
 # NodeSubstrate over ProcessTable -- the Chain-A keystone seam
 
-Status: Design accepted (ADR 0015). C1-C8 LANDED (C5 conformance hook
-green; two name-target / incarnation gaps documented below; C7 is the
-read-only code_server query host -- the dynamic-load front door stays
-scheduler-side per ADR 0010, see the C7 entry; C8 is the group_leader io
-device, which lands Decision 2a's `HostOp::Send { from }` widening and the
-prim_tty device-front-door reconciliation, see the C8 entry). C9+ (Tier 2
-cluster hosts) next; C9 erpc needs the paired erly `reply_spawn_request`
-trait change (Decision 2b).
+Status: Design accepted (ADR 0015). C1-C8 + C10 LANDED (C5 conformance hook
+green; C7 is the read-only code_server query host -- the dynamic-load front
+door stays scheduler-side per ADR 0010, see the C7 entry; C8 is the
+group_leader io device, which lands Decision 2a's `HostOp::Send { from }`
+widening and the prim_tty device-front-door reconciliation, see the C8 entry;
+**C10 is the global name-registry host, which lands the `SubstrateQuery`
+authoritative-read hatch and RESOLVES the C5 GAP 2 name-target monitor DOWN
+object + noproc**, see the C10 entry). C9 (erpc) needs the paired erly
+`reply_spawn_request` trait change (Decision 2b); C11 (net_kernel) + C12
+(supervisor/gen_server) remain.
 Date: 2026-06-12
 
 ## What this is
@@ -548,14 +550,20 @@ the round-trip is provable before the file host lands.
      deleted). The creation-`0` default leaves the distribution ETF
      encoder's wire-time creation-stamp path
      (`dreamvm-distribution::local_identity`) unchanged.
-   - *Name-target monitor DOWN object + noproc.* `HostOp::Monitor { Name }`
-     resolves the name to a pid in `drain_host_ops` and records a
-     pid-keyed monitor, so the DOWN that fires carries a pid object, never
-     the OTP `{Name, node()}` 2-tuple; and an unregistered-name monitor is
-     a silent no-op rather than an immediate `DOWN(noproc)`. Inert for
-     `file_server_2` (never monitors by name). Fix widens `HostOp::Monitor`
-     to carry the name through; owned by C10 (global), the first host that
-     needs name-target DOWNs.
+   - *Name-target monitor DOWN object + noproc.* **RESOLVED (C10).** The
+     original gap: `HostOp::Monitor { Name }` resolved the name to a pid in
+     `drain_host_ops` and recorded a pid-keyed monitor, so the DOWN carried a
+     pid object (not the OTP `{Name, node()}` 2-tuple), and an
+     unregistered-name monitor was a silent no-op (no immediate
+     `DOWN(noproc)`). The fix (owned by C10, the first host that monitors by
+     name) records the registered name on the target
+     (`Process::name_monitors_in`) via `ProcessTable::monitor_by_name`, so the
+     exit-walk delivers `{Name, node()}` as the DOWN object (a direct mailbox
+     message, leaving the pid-target `Signal::Down` shape untouched), and an
+     unregistered name fires the synchronous `DOWN(noproc)` via
+     `ProcessTable::deliver_immediate_named_down`. The conformance battery's two
+     name-target scenarios are re-enabled and the `*_is_a_known_gap` test is
+     flipped to assert the resolved behaviour.
 
    Neither gap blocks C7/C8 (Tier 1 pure-`'$gen_call'` hosts never monitor
    by name and run single-incarnation), so the gate is GREEN for the next
@@ -1001,21 +1009,76 @@ hook guards it.
   dist delivery working (it does, the dist queues exist), so it is
   gated on a functioning two-node test, not just the local seam.
 
-- **C10 -- global host (`erly-global-host-core`).** The global name
-  registry. It is a pure registry consumer: `is_process_alive` (the
-  liveness gate the trait doc explicitly cites for `global:where/1`,
-  `host.rs:130,143`), `is_local_pid`, `monitor`/`demonitor` (to watch
-  registered pids), and `send` (route to a registered name,
-  `host.rs:242`). Crucially it needs **authoritative cross-process
-  `is_process_alive` mid-turn** -- not the push-only snapshot the v1
-  file host uses. This is the host that forces the
-  **request/`oneshot` escape hatch** the design kept visible (the
-  `PgHostHandle` shape): `is_process_alive(remote_or_arbitrary_pid)`
-  cannot be answered from the host's own-names snapshot. Seam needs: **a
-  `SubstrateQuery` request/reply channel** (a `std::mpsc` of query +
-  `oneshot` reply the scheduler answers under `&mut ProcessTable` at the
-  slot boundary, the mirror of the `HostOp` drain). Build this hatch
-  here, once, generically.
+- **C10 -- global host (`erly-global-host-core`). LANDED**
+  (`dreamvm-host-runtime/src/global_host.rs`, `SupervisedGlobalHost`). The
+  local `global` name registry, the first host that forces the
+  authoritative-read query hatch. It is a pure registry consumer:
+  `register_name` / `unregister_name` / `whereis_name` / `send`, all gating on
+  `is_process_alive` (OTP's `global:where/1` liveness gate,
+  `global.erl:2070-2082`: a name registered to a since-dead pid reads as free)
+  and `is_local_pid` for routing.
+
+  **The `SubstrateQuery` authoritative-read hatch (the one new seam
+  capability, built generically here).** The push-only `HostOp` channel
+  cannot answer a host's `is_process_alive` / `whereis` for an arbitrary
+  pid/name -- those need a *read* of the authoritative `ProcessTable` the
+  tokio host task cannot hold (ADR 0014). So the hatch is a **request/reply
+  channel, the mirror of the `HostOp` effect drain**:
+  `dreamvm_node_substrate::SubstrateQuery` (`IsProcessAlive { pid, reply }` /
+  `Whereis { name, reply }`) carries a `std::sync::mpsc` one-shot reply
+  `Sender`. `DreamSubstrateTx::with_query` wires the Tx with a
+  `Sender<SubstrateQuery>`; its `is_process_alive` / `whereis` send a query and
+  **block the drive-task thread** on the reply. The scheduler holds the
+  receiver (`SchedulerIo::query_rx`, exposed via
+  `Scheduler::substrate_query_sender`) and answers each in a new slot-boundary
+  drain `drain_substrate_queries` (ordered right after `drain_host_ops`),
+  reading the table under `&mut` and filling the reply. Because the answerer
+  (the scheduler thread) is distinct from the blocked host (the tokio thread),
+  there is no deadlock -- the same cross-thread handshake the `HostOp` channel
+  uses, just bidirectional. A push-only host (file / code / io) passes
+  `query_tx: None` and keeps the snapshot path; only the global host wires the
+  hatch. Proven by `dreamvm-node-substrate/tests/substrate_query.rs` (the
+  hatch returns liveness/whereis the snapshot would get *wrong*) and
+  `dreamvm-host-runtime/tests/global_name_server_roundtrip.rs` (the
+  re-register-a-live-name `no` reply drives the `where/1` gate over the hatch
+  end to end).
+
+  **Why this host owns the gen_server-protocol decode.** Unlike the file /
+  code / io hosts (which expose a `with_substrate` + `handle_event` loop),
+  erly's `GlobalHost` is a pure registry *struct* with direct methods
+  (`register_name` etc.). So the C10 drive task decodes the `global`
+  gen_server `'$gen_call'` protocol itself (`{register, Name, Pid}` -> `yes` /
+  `no`; `{unregister, Name}` -> `ok`; `{whereis_name, Name}` -> pid |
+  `undefined`; `{send, Name, Msg}`), dispatches to the core (passing the
+  query-wired Tx as the substrate the core consults for liveness/routing), and
+  replies via `reply_gen_call`. **Deferred (documented, not faked):** erly's
+  core is local-node only, so the cluster-wide distributed-lock protocol
+  (`{registrar, Fun}` / `trans_all_known` / `lock_set` / name-collision
+  resolution, `global.erl:1058-1075`) and the cluster-state introspection
+  calls (`get_known` / `get_synced` / `sync` / high-level-trace) are NOT
+  served -- they are an erly-side extension gated on the erly cluster-global
+  work. An unsupported request replies `{error, not_supported}` (loud, never a
+  silent drop or hang).
+
+  **C5 GAP 2 RESOLVED (the name-target monitor DOWN object + noproc).** A
+  host-driven monitor-by-name now records the registered name beside the
+  monitor (`Process::name_monitors_in`, ref -> name) via the new
+  `ProcessTable::monitor_by_name`, so the exit-walk delivers
+  `{'DOWN', Ref, process, {Name, node()}, Reason}` (the OTP name-target
+  object) rather than the resolved pid -- built as a direct mailbox message in
+  the exit-walk (keeping the pid-target `Signal::Down` shape unchanged, no
+  cross-crate ripple through every Down producer/consumer). An unregistered
+  name takes the miss arm and the drain calls
+  `ProcessTable::deliver_immediate_named_down`, which fires the synchronous
+  `DOWN(noproc)` with the same `{Name, node()}` object. The C5 conformance
+  battery's two held-out name-target scenarios
+  (`monitor_by_unregistered_name_fires_noproc`,
+  `monitor_by_registered_name_fires_down_on_target_exit`) are re-enabled in
+  `dream_substrate_passes_signal_tier`, and the old
+  `name_target_down_object_is_a_known_gap` test is flipped to
+  `name_target_down_object_carries_name_node` (asserting the resolved
+  behaviour). Seam needs: **the `SubstrateQuery` hatch + the monitor-by-name
+  DOWN fix** -- both landed here.
 
 - **C11 -- net_kernel host (`erly-net-kernel`).** The connection-setup /
   `nodeup`/`nodedown` / tick service. It consumes
@@ -1055,7 +1118,7 @@ hook guards it.
 | C7 (done) | code (read-only query host) | none | C5 |
 | C8 (done) | io (group_leader device) | `HostOp::Send { from }` (Decision 2a) -- LANDED | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
-| C10 | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) | C5 |
+| C10 (done) | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) -- LANDED | C5 |
 | C11 | net_kernel | `NodeUp`/`NodeDown` forwarding | C10 |
 | C12 | supervisor + gen_server | none | C5, C7, C8 |
 
@@ -1064,13 +1127,14 @@ parallel with C5. C7/C8 prove generality at zero seam cost. C9-C11 each
 build exactly one new seam capability. C12 is the convergence payoff. pg
 stays at the BIF layer and is not in this roadmap.
 
-**C5 follow-on gaps (out of the C5 lane, no v1 blocker):** the conformance
-run surfaced two divergences. (1) The **name-target monitor DOWN object +
-noproc** gap folds into **C10** (global) -- the first host that monitors by
-name -- which already owns the name-resolution surface; the widening carries
-the name through `HostOp::Monitor` so the DOWN object is `{Name, node()}` and
-fires the synchronous noproc DOWN. (2) The **creation-blind `is_local_pid`**
-gap is a standalone `dreamvm-process` plumbing item (thread the node creation
-into `PidGenerator` + the Tx comparison); inert at N=1 single-incarnation, it
-sequences whenever multi-incarnation identity matters. Both are pinned by a
-`*_is_a_known_gap` test in `tests/conformance.rs` that flips green when fixed.
+**C5 follow-on gaps:** the conformance run surfaced two divergences, both now
+RESOLVED. (1) The **name-target monitor DOWN object + noproc** gap was closed
+by **C10** (global). Rather than widen `HostOp::Monitor`'s wire shape, the fix
+records the registered name on the target (`Process::name_monitors_in`) via
+`ProcessTable::monitor_by_name` so the exit-walk delivers the `{Name, node()}`
+object as a direct mailbox message, and an unregistered name fires the
+synchronous `DOWN(noproc)` via `ProcessTable::deliver_immediate_named_down`.
+The `*_is_a_known_gap` test flipped to assert the resolved behaviour and the
+battery's two name-target scenarios are re-enabled. (2) The **creation-blind
+`is_local_pid`** gap was resolved earlier by threading the node creation into
+`PidGenerator` + the Tx comparison (see the C5 gap note above).

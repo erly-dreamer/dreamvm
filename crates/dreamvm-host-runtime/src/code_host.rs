@@ -205,6 +205,8 @@ impl SupervisedCodeHost {
             host_op_tx,
             pid_gen,
             atom_table,
+            // The code query host is push-only (ADR 0015 C10 query hatch unused).
+            query_tx: _,
         } = wiring;
 
         // Bind code_server -> the supervisor's (real, mailbox-backed) pid FIRST,

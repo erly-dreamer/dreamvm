@@ -37,18 +37,20 @@
 //! # Gaps the battery surfaces (documented, not worked around)
 //!
 //! The full gap list lives in `docs/design/node-substrate-over-process-table.md`
-//! (the C5 entry). The battery surfaces one remaining divergence, pinned by an
-//! explicit "known gap" test so a future fix flips it (the test starts failing
-//! -- the trigger to delete it and re-enable the battery scenario):
+//! (the C5 entry). Both C5 gaps are now RESOLVED:
 //!
-//! - **Name-target monitor DOWN object + noproc**
-//!   ([`name_target_down_object_is_a_known_gap`]). `HostOp::Monitor { Name }`
-//!   resolves the name to a pid in the drain, so the DOWN that fires carries a
-//!   pid object, never the OTP `{Name, node()}` 2-tuple; and an
-//!   unregistered-name monitor is a silent no-op instead of an immediate
-//!   `DOWN(noproc)`. Inert for `file_server_2` (never monitors by name); the
-//!   first host that needs it is C10 (global). Closing it widens
-//!   `HostOp::Monitor` to carry the name through.
+//! - **Name-target monitor DOWN object + noproc** (ADR 0015 C10). RESOLVED: a
+//!   host-driven monitor-by-name now records the registered name on the target
+//!   (`ProcessTable::monitor_by_name` -> `Process::name_monitors_in`), so the
+//!   exit-walk delivers `{'DOWN', Ref, process, {Name, node()}, Reason}` (the
+//!   OTP name-target object), and an unregistered name fires the synchronous
+//!   `DOWN(noproc)` via `ProcessTable::deliver_immediate_named_down`. The two
+//!   battery name-target scenarios
+//!   (`monitor_by_unregistered_name_fires_noproc`,
+//!   `monitor_by_registered_name_fires_down_on_target_exit`) are re-enabled in
+//!   `dream_substrate_passes_signal_tier`, and the old gap test is flipped to
+//!   [`name_target_down_object_carries_name_node`] (asserting the resolved
+//!   behaviour).
 //!
 //! Everything else -- the full identity / registry / reply tiers and the whole
 //! pid-target signal surface (exit, link, monitor, kill, send in every routing
@@ -315,9 +317,12 @@ impl DreamConformance {
         }
         // The DOWN is now a mailbox message; `collect_mailbox_messages` folds it
         // into the sink as `Observed::Down` (classify recognizes the
-        // `{'DOWN', Ref, process, Object, Reason}` shape). DREAM's monitor
-        // records only the pid target (the name is resolved at drain time), so
-        // every DOWN object is pid-target -- see the module-level gap note.
+        // `{'DOWN', Ref, process, Object, Reason}` shape). This arm handles the
+        // pid-target `Signal::Down` only -- a NAME-target monitor's DOWN
+        // (`{Name, node()}` object) is delivered directly as a mailbox message
+        // by the exit-walk (ADR 0015 C10), not as a `Signal::Down`, so it is
+        // folded by `collect_mailbox_messages` and classified by its object
+        // shape.
         self.collect_mailbox_messages();
     }
 
@@ -613,9 +618,11 @@ fn clone_reason(reason: &ExitReason, at: &AtomTable) -> ExitReason {
 /// Classify a delivered mailbox term into the battery's `Observed` vocabulary:
 ///
 /// - `{'EXIT', From, Reason}` (a trapped exit message) -> [`Observed::Exit`];
-/// - `{'DOWN', Ref, process, Object, Reason}` (a monitor down) -> [`Observed::Down`]
-///   with a pid-target object (DREAM monitors only ever carry the pid -- the
-///   name-target DOWN is the documented gap);
+/// - `{'DOWN', Ref, process, Object, Reason}` (a monitor down) -> [`Observed::Down`].
+///   `Object` is the monitored pid for a pid-target monitor ([`DownTarget::Pid`])
+///   or the `{Name, node()}` 2-tuple for a name-target monitor
+///   ([`DownTarget::Name`], ADR 0015 C10 / C5 GAP 2 -- the name atom is
+///   preserved, the node half dropped since it is the subject's own node);
 /// - anything else -> a plain [`Observed::Message`].
 fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
     if let Repr::Tuple(elems) = &msg.0 {
@@ -631,10 +638,19 @@ fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
             && tag.atom().as_str() == "DOWN"
         {
             let reason = dream_to_etf(&elems[4], at).expect("down reason converts to etf");
-            return Observed::Down {
-                reason,
-                target: DownTarget::Pid,
+            // Classify the DOWN object's shape: a `{Name, Node}` 2-tuple is a
+            // name-target monitor (the registered name preserved, atom-stable);
+            // anything else (a pid) is pid-target.
+            let target = match &elems[3].0 {
+                Repr::Tuple(obj) if obj.len() == 2 => match (&obj[0].0, &obj[1].0) {
+                    (Repr::Atom(name), Repr::Atom(_node)) => DownTarget::Name {
+                        name: name.atom().clone(),
+                    },
+                    _ => DownTarget::Pid,
+                },
+                _ => DownTarget::Pid,
             };
+            return Observed::Down { reason, target };
         }
     }
     let term = dream_to_etf(msg, at).expect("message converts to etf");
@@ -686,31 +702,29 @@ fn dream_substrate_passes_reply_tier() {
 /// send round-trip (Tx -> `HostOp` -> `drain_host_ops` -> the harness signal
 /// pump that mirrors the interpreter's `LoopRec` drain).
 ///
-/// Runs every signal scenario the seam serves today -- the full pid-target
-/// exit / link / monitor / kill / send surface (the file / code / io host
-/// shape), plus the name-RESOLUTION paths that work (`send` by name,
-/// `demonitor` by name). The two scenarios that pin a name-target DOWN *object*
+/// Runs every signal scenario the seam serves -- the full pid-target exit /
+/// link / monitor / kill / send surface (the file / code / io host shape), the
+/// name-RESOLUTION paths (`send` by name, `demonitor` by name), AND the two
+/// name-target DOWN *object* scenarios
 /// (`monitor_by_unregistered_name_fires_noproc`,
-/// `monitor_by_registered_name_fires_down_on_target_exit`) are held out and
-/// pinned as a gap in [`name_target_down_object_is_a_known_gap`], because
-/// DREAM's `HostOp::Monitor { Name }` resolves the name to a pid at drain time,
-/// so the resulting DOWN carries a pid object, never the OTP `{Name, node()}`
-/// 2-tuple -- and an unregistered-name monitor is a silent no-op rather than an
-/// immediate `DOWN(noproc)`. Closing both is a `HostOp::Monitor` widening (carry
-/// the name through so the DOWN object preserves it + fire the synchronous
-/// noproc DOWN), flagged for C10 (global), the first host that needs
-/// name-target DOWNs.
+/// `monitor_by_registered_name_fires_down_on_target_exit`), re-enabled now that
+/// ADR 0015 C10 resolved the gap: a host-driven monitor-by-name records the
+/// registered name on the target (`ProcessTable::monitor_by_name`), so the DOWN
+/// carries the OTP `{Name, node()}` object, and an unregistered name fires the
+/// synchronous `DOWN(noproc)` (`ProcessTable::deliver_immediate_named_down`).
 #[test]
 fn dream_substrate_passes_signal_tier() {
     use erly_node_substrate_conformance::{
         demonitor_by_name_stops_down, demonitor_stops_down, exit_kill_rewrites_reason_to_killed,
         exit_normal_to_non_trapping_is_ignored, kill_is_untrappable, link_nonnormal_kills,
-        link_normal_does_not_propagate, link_to_trapping_delivers_exit, monitor_down_on_exit,
-        monitor_down_on_terminate, send_to_alias_ref_records_attempt,
-        send_to_local_pid_delivers_message, send_to_registered_name_delivers_to_pid,
-        send_to_remote_name_records_attempt, send_to_remote_pid_records_attempt,
-        send_to_unregistered_name_fails, spawn_local_named_name_collision_returns_error,
-        trap_exit_delivers_signal, unlink_stops_propagation,
+        link_normal_does_not_propagate, link_to_trapping_delivers_exit,
+        monitor_by_registered_name_fires_down_on_target_exit,
+        monitor_by_unregistered_name_fires_noproc, monitor_down_on_exit, monitor_down_on_terminate,
+        send_to_alias_ref_records_attempt, send_to_local_pid_delivers_message,
+        send_to_registered_name_delivers_to_pid, send_to_remote_name_records_attempt,
+        send_to_remote_pid_records_attempt, send_to_unregistered_name_fails,
+        spawn_local_named_name_collision_returns_error, trap_exit_delivers_signal,
+        unlink_stops_propagation,
     };
 
     // Each scenario gets a fresh subject: the battery's scenarios assume a
@@ -728,6 +742,11 @@ fn dream_substrate_passes_signal_tier() {
     unlink_stops_propagation(&mut DreamConformance::new());
     demonitor_stops_down(&mut DreamConformance::new());
     demonitor_by_name_stops_down(&mut DreamConformance::new());
+    // ADR 0015 C10 / C5 GAP 2 (now RESOLVED): name-target monitor DOWNs carry
+    // the OTP `{Name, node()}` object, and an unregistered-name monitor fires a
+    // synchronous DOWN(noproc). Re-enabled from the held-out gap set.
+    monitor_by_unregistered_name_fires_noproc(&mut DreamConformance::new());
+    monitor_by_registered_name_fires_down_on_target_exit(&mut DreamConformance::new());
     send_to_local_pid_delivers_message(&mut DreamConformance::new());
     send_to_registered_name_delivers_to_pid(&mut DreamConformance::new());
     send_to_unregistered_name_fails(&mut DreamConformance::new());
@@ -737,41 +756,45 @@ fn dream_substrate_passes_signal_tier() {
     spawn_local_named_name_collision_returns_error(&mut DreamConformance::new());
 }
 
-/// GAP (ADR 0015 C5): DREAM's monitor-by-name fires a DOWN with a *pid* object,
-/// not the OTP `{Name, node()}` object, and an unregistered-name monitor fires
-/// NO immediate `DOWN(noproc)` at all.
+/// RESOLVED (ADR 0015 C10 / C5 GAP 2): a name-target monitor's DOWN now carries
+/// the OTP `{Name, node()}` object (not the resolved pid), and an
+/// unregistered-name monitor fires a synchronous `DOWN(noproc)`.
 ///
-/// Root cause: `HostOp::Monitor { target: Name(_) }` resolves the name to a pid
-/// in `drain_host_ops` (`dreamvm-sched` `apply_host_monitor`) and records a
-/// pid-keyed monitor; the name is discarded, so the DOWN that later fires
-/// carries the resolved pid as its object. And the unresolved-name arm is a
-/// silent no-op (no noproc DOWN). Both are inert for `file_server_2` (it never
-/// monitors by name), so v1 left them; the first host that needs name-target
-/// DOWNs is C10 (global). Closing the gap widens `HostOp::Monitor` to carry the
-/// name through and fires the synchronous noproc DOWN.
-///
-/// This test asserts the CURRENT (divergent) behaviour for both arms so the gap
-/// is visible; a future widening flips both assertions (the trigger to delete
-/// this test and re-enable the battery's name-target monitor scenarios).
+/// The fix: the host-driven monitor-by-name path
+/// (`dreamvm-sched::apply_host_monitor`) calls `ProcessTable::monitor_by_name`,
+/// which records the registered name beside the monitor (`name_monitors_in`) so
+/// the exit-walk delivers `{'DOWN', Ref, process, {Name, node()}, Reason}`; an
+/// unregistered name takes the `Err` arm and the drain calls
+/// `deliver_immediate_named_down`, which pushes the synchronous noproc DOWN with
+/// the same `{Name, node()}` object. The battery's two name-target scenarios
+/// (`monitor_by_unregistered_name_fires_noproc`,
+/// `monitor_by_registered_name_fires_down_on_target_exit`) are re-enabled in
+/// `dream_substrate_passes_signal_tier`; this test pins the same two arms
+/// directly so the resolution is visible at the gap's old site.
 #[test]
-fn name_target_down_object_is_a_known_gap() {
-    // Arm 1: an unregistered-name monitor fires no immediate DOWN (OTP fires
-    // DOWN(noproc) synchronously).
+fn name_target_down_object_carries_name_node() {
+    // Arm 1: an unregistered-name monitor fires an immediate DOWN(noproc) whose
+    // object is `{Name, node()}` (DownTarget::Name preserves the name atom).
     let mut subject = DreamConformance::new();
     let (watcher, mut wb) = subject
         .spawn_local(SpawnOptions::default())
         .expect("spawn watcher");
+    let unregistered = Atom::known("no_such_name");
     subject
-        .monitor(watcher, MonitorTarget::Name(Atom::known("no_such_name")))
+        .monitor(watcher, MonitorTarget::Name(unregistered.clone()))
         .expect("monitor unregistered name");
-    assert!(
-        DreamConformance::observe(&mut wb).is_empty(),
-        "KNOWN GAP: DREAM fires no immediate DOWN(noproc) for an \
-         unregistered-name monitor; OTP fires one synchronously"
+    assert_eq!(
+        DreamConformance::observe(&mut wb),
+        vec![Observed::Down {
+            reason: EtfTerm::Atom(Atom::known("noproc")),
+            target: DownTarget::Name { name: unregistered },
+        }],
+        "an unregistered-name monitor must fire a synchronous DOWN(noproc) with \
+         a `{{Name, node()}}` object"
     );
 
-    // Arm 2: a registered-name monitor fires a DOWN whose object is the
-    // resolved PID, not the OTP `{Name, node()}` name-target object.
+    // Arm 2: a registered-name monitor fires, on the resolved pid's exit, a DOWN
+    // whose object is `{Name, node()}` -- not the resolved pid.
     let mut subject = DreamConformance::new();
     let (target, _tb) = subject
         .spawn_local(SpawnOptions::default())
@@ -784,7 +807,7 @@ fn name_target_down_object_is_a_known_gap() {
         .register(name.clone(), target.clone())
         .expect("register");
     subject
-        .monitor(watcher, MonitorTarget::Name(name))
+        .monitor(watcher, MonitorTarget::Name(name.clone()))
         .expect("monitor by name");
     subject
         .exit(target, EtfTerm::Atom(Atom::known("shutdown")))
@@ -793,10 +816,9 @@ fn name_target_down_object_is_a_known_gap() {
         DreamConformance::observe(&mut wb),
         vec![Observed::Down {
             reason: EtfTerm::Atom(Atom::known("shutdown")),
-            target: DownTarget::Pid,
+            target: DownTarget::Name { name },
         }],
-        "KNOWN GAP: a name-target monitor's DOWN carries a pid object in DREAM, \
-         not the OTP `{{Name, node()}}` name object -- see the C5 gap note in \
-         docs/design/node-substrate-over-process-table.md"
+        "a name-target monitor's DOWN must carry the OTP `{{Name, node()}}` \
+         object, not the resolved pid"
     );
 }

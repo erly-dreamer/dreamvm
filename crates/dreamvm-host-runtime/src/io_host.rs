@@ -184,6 +184,8 @@ impl SupervisedIoHost {
             host_op_tx,
             pid_gen,
             atom_table,
+            // The io device host is push-only (ADR 0015 C10 query hatch unused).
+            query_tx: _,
         } = wiring;
 
         // Bind group_leader -> the supervisor's (real, mailbox-backed) pid

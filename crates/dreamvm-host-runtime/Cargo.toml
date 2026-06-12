@@ -42,6 +42,9 @@ erly-code-host-core = { workspace = true }
 # drives directly (the {io_request,...} -> {io_reply,...} device protocol), same
 # BYO rationale as the file / code hosts.
 erly-io-host-core = { workspace = true }
+# ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
+# directly over the seam, the first host that needs the authoritative-read hatch.
+erly-global-host-core = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.

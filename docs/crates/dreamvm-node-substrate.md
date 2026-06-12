@@ -1,21 +1,30 @@
 # dreamvm-node-substrate
 
-Status: in progress (ADR 0015). C1-C6 landed: the push-only
+Status: in progress (ADR 0015). C1-C8 + C10 landed: the push-only
   `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp` wire enum +
   `reply_gen_call` term construction (C1); the scheduler `drain_host_ops`
   (C2); the file-host drive task + `file_server_2` (C3); the real-`.beam`
-  round-trip (C4); the shared `Arc<PidGenerator>` (C6). **C5 (the
-  conformance hook) landed:** `tests/conformance.rs` runs `DreamSubstrateTx`
-  against erly's `erly-node-substrate-conformance` battery end to end (a
-  real `Scheduler` + Tx, every op round-tripping through the real
-  `drain_host_ops`, read-back from the authoritative `ProcessTable`, and a
-  signal pump mirroring the interpreter's `drain_signals`). Identity / reply
-  / full pid-target signal tiers pass; two gaps (creation-blind
-  `is_local_pid`; name-target monitor DOWN object + noproc) are documented +
-  pinned and routed to follow-on chunks (see the design doc's C5 entry).
-  `dreamvm-sched` + `erly-node-substrate-conformance` are dev-dependencies
-  (the consumer-side `sched` edge is dev-only, check-layers-exempt, exactly
-  as C3's host-runtime -> sched dev edge). C7+ (code / io / ...) next.
+  round-trip (C4); the shared `Arc<PidGenerator>` (C6); the io host's
+  `HostOp::Send { from }` widening (C8). **C5 (the conformance hook)
+  landed:** `tests/conformance.rs` runs `DreamSubstrateTx` against erly's
+  `erly-node-substrate-conformance` battery end to end (a real `Scheduler` +
+  Tx, every op round-tripping through the real `drain_host_ops`, read-back
+  from the authoritative `ProcessTable`, and a signal pump mirroring the
+  interpreter's `drain_signals`). **C10 (the global host) landed the
+  `SubstrateQuery` authoritative-read hatch** -- a request/reply channel
+  (`SubstrateQuery::{IsProcessAlive, Whereis}` + a `std::mpsc` one-shot
+  reply) the scheduler answers under `&mut ProcessTable` in a new
+  `drain_substrate_queries` step; `DreamSubstrateTx::with_query` wires it so
+  `is_process_alive` / `whereis` round-trip the authoritative table instead of
+  the push-only snapshot (proven by `tests/substrate_query.rs`, which returns
+  liveness/whereis the snapshot would get wrong). Both C5 gaps are now
+  RESOLVED (creation-blind `is_local_pid` earlier; name-target monitor DOWN
+  object + noproc by C10's `monitor_by_name` /
+  `deliver_immediate_named_down`); the conformance battery's two name-target
+  scenarios are re-enabled. `dreamvm-sched` + `erly-node-substrate-conformance`
+  are dev-dependencies (the consumer-side `sched` edge is dev-only,
+  check-layers-exempt, exactly as C3's host-runtime -> sched dev edge). C9
+  (erpc) + C11 (net_kernel) + C12 (supervisor/gen_server) remain.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate

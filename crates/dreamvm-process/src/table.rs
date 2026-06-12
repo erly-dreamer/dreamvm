@@ -1870,6 +1870,93 @@ impl ProcessTable {
     // Monitor / Demonitor
     // -----------------------------------------------------------------------
 
+    /// Place a monitor on a *registered name*, recording the name so the DOWN
+    /// object is `{Name, node()}` (ADR 0015 C10 / C5 GAP 2).
+    ///
+    /// Resolves `name` to a live local pid and records a normal pid-keyed
+    /// monitor (so demonitor + the exit-walk both work unchanged), PLUS a
+    /// `name_monitors_in[ref] = name` override on the target so the DOWN it
+    /// fires on exit carries `{Name, node()}` rather than the resolved pid.
+    ///
+    /// Returns:
+    /// - `true` -- the name resolved to a live pid and the monitor is in place;
+    ///   the DOWN fires on the target's exit.
+    /// - `false` -- the name is unregistered (or registered to a non-pid, or the
+    ///   target raced to exit). The caller delivers a synchronous `DOWN(noproc)`
+    ///   via [`Self::deliver_immediate_named_down`] (OTP fires the noproc DOWN at
+    ///   monitor-creation time for a dead/absent name target). No table state is
+    ///   recorded in this arm.
+    ///
+    /// OTP: `erts_monitor` resolves the atom name via `erts_whereis_name_to_id`;
+    /// a miss delivers an immediate noproc DOWN, a hit records the monitor and
+    /// keeps the name on the target-side monitor data
+    /// (`ErtsMonitorData::u.name`).
+    pub fn monitor_by_name(
+        &mut self,
+        observer_pid: &ErlPid,
+        name: &AtomIndex,
+        monitor_ref: ErlRef,
+    ) -> bool {
+        let target_pid = match self.whereis_name(name) {
+            Some(RegName::Pid(p)) => p,
+            _ => return false, // unregistered / non-pid: caller fires noproc DOWN
+        };
+        if self
+            .monitor(observer_pid, &target_pid, monitor_ref.clone())
+            .is_none()
+        {
+            // Target raced to exit between resolve and record: treat as noproc.
+            return false;
+        }
+        // Record the name override on the target so its exit-walk delivers the
+        // `{Name, node()}` DOWN object.
+        if let Some(target_proc) = self.processes.get_mut(&target_pid) {
+            target_proc
+                .name_monitors_in
+                .insert(monitor_ref, name.clone());
+        }
+        true
+    }
+
+    /// Deliver a synchronous `{'DOWN', Ref, process, {Name, node()}, noproc}`
+    /// into `observer_pid`'s mailbox (ADR 0015 C10 / C5 GAP 2).
+    ///
+    /// The immediate-DOWN arm of a name-target monitor whose name does not
+    /// resolve to a live pid: OTP delivers the noproc DOWN at monitor-creation
+    /// time so the watcher's `receive` resolves instead of hanging. The object
+    /// is the `{Name, node()}` 2-tuple. Mirrors `deliver_immediate_down_term`
+    /// in `dreamvm-bif-erlang`'s `monitor/2`, but built here so the host-driven
+    /// drain (which has no BIF context) can fire it.
+    ///
+    /// A `Waiting` observer is flipped to `Runnable` and pushed onto
+    /// `pending_wakeups` so it re-runs its `receive` and sees the DOWN.
+    pub fn deliver_immediate_named_down(
+        &mut self,
+        observer_pid: &ErlPid,
+        monitor_ref: &ErlRef,
+        name: &AtomIndex,
+        reason: &str,
+    ) {
+        let local_node = self.local_node().clone();
+        let reason_atom =
+            erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
+        let reason_term = Term::atom_indexed(AtomIndex::pack(reason_atom, 0, 0));
+        let object = crate::signal_queue::name_node_object(name, &local_node);
+        let down = crate::signal_queue::down_message_with_object(
+            monitor_ref,
+            object,
+            reason_term,
+            &self.atom_table,
+        );
+        if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+            observer_proc.push_with_token(down, None);
+            if observer_proc.status == ProcessStatus::Waiting {
+                observer_proc.status = ProcessStatus::Runnable;
+                self.pending_wakeups.push(observer_pid.clone());
+            }
+        }
+    }
+
     /// Place a monitor from `observer_pid` onto `target_pid`.
     ///
     /// Returns `None` if either PID is not in the table.
@@ -1999,7 +2086,7 @@ impl ProcessTable {
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
         // Collect links and monitors before mutating other processes.
-        let (links, monitors_in, monitors_out, exit_pid_term, is_normal) = {
+        let (links, monitors_in, name_monitors_in, monitors_out, exit_pid_term, is_normal) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
                 None => return, // already gone
@@ -2012,6 +2099,10 @@ impl ProcessTable {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref here
+            // delivers `{Name, node()}` as the DOWN object instead of the pid.
+            // Empty for every pid-target monitor, so the common path is inert.
+            let name_monitors_in: HashMap<ErlRef, AtomIndex> = proc.name_monitors_in.clone();
             // monitors_out is keyed by ref (value = target PID). Captured so
             // we can remove the symmetric `monitors_in` entry from each
             // target before the dying watcher's record is dropped -- without
@@ -2033,7 +2124,14 @@ impl ProcessTable {
                 .collect();
             let exit_pid_term = proc.pid.clone();
             let is_normal = reason.is_normal();
-            (links, monitors_in, monitors_out, exit_pid_term, is_normal)
+            (
+                links,
+                monitors_in,
+                name_monitors_in,
+                monitors_out,
+                exit_pid_term,
+                is_normal,
+            )
         };
 
         // Symmetric cleanup of monitors_out: the dying process was the
@@ -2184,7 +2282,44 @@ impl ProcessTable {
         // the OTP analogue). The observer re-drains at `LoopRec` on its next
         // slot.
         let reason_term = reason.term_clone(&self.atom_table);
+        let local_node = self.local_node().clone();
         for (monitor_ref, observer_pid) in &monitors_in {
+            // Name-target monitor (ADR 0015 C10 / C5 GAP 2): a ref placed on a
+            // *registered name* delivers `{Name, node()}` as the DOWN object,
+            // not the resolved pid -- the monitor is conceptually on the name.
+            // The name -> object resolution needs the registered name, which the
+            // pid-target `Signal::Down` does not carry; rather than widen that
+            // signal (a cross-crate ripple through every Down producer +
+            // consumer), the name-target DOWN is built here and delivered as a
+            // direct mailbox message. This is BEAM-faithful for the substrate's
+            // usage: a name-target monitor's DOWN is the only signal the host
+            // delivers to that observer on this exit, so the
+            // signal-queue-ordering interleave the pid path needs does not
+            // apply. The common pid-target path (`name_monitors_in` empty) is
+            // untouched.
+            if let Some(name_idx) = name_monitors_in.get(monitor_ref) {
+                let object = crate::signal_queue::name_node_object(name_idx, &local_node);
+                let down = crate::signal_queue::down_message_with_object(
+                    monitor_ref,
+                    object,
+                    reason_term.clone(),
+                    &self.atom_table,
+                );
+                if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+                    // Gate on the monitor still being live (the observer may have
+                    // demonitored), mirroring the interp B1 `still_subscribed`
+                    // check the pid path applies at LoopRec.
+                    if observer_proc.monitors_out.contains_key(monitor_ref) {
+                        observer_proc.push_with_token(down, None);
+                        observer_proc.monitors_out.remove(monitor_ref);
+                        if observer_proc.status == ProcessStatus::Waiting {
+                            observer_proc.status = ProcessStatus::Runnable;
+                            self.pending_wakeups.push(observer_pid.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                 observer_proc.push_signal(Signal::Down {
                     ref_id: monitor_ref.clone(),

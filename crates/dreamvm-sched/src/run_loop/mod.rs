@@ -242,6 +242,15 @@ impl Scheduler {
         // check -- same slot-boundary contract as drain_dist_inbox above.
         self.drain_host_ops();
 
+        // Drain the authoritative-read query channel (ADR 0015 C10): answer
+        // each host `is_process_alive` / `whereis` query against the
+        // ProcessTable and reply over its one-shot. The request/reply mirror of
+        // drain_host_ops; ordered right after it so a query reads the table
+        // state any preceding effect in the same turn produced. Non-blocking
+        // (try_recv on an empty channel) and empty for every host but global,
+        // so byte-identical until a query host drives it.
+        self.drain_substrate_queries();
+
         // Drain the cross-scheduler signal inbox (ADR 0014 R2) and apply every
         // queued CrossSchedSignal to the ProcessTable. A sibling scheduler whose
         // process sends/signals a pid this scheduler owns enqueues onto

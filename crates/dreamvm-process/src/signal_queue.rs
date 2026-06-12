@@ -76,7 +76,7 @@
 
 use std::collections::VecDeque;
 
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref, Term};
 use erly_symbols::Ref as ErlRef;
 
 use crate::process::SeqTraceToken;
@@ -183,6 +183,14 @@ pub enum Signal {
     ///
     /// Always converts to `{'DOWN', Ref, process, Pid, Reason}` in the
     /// message mailbox regardless of `trap_exit`.
+    ///
+    /// A monitor placed on a *registered name* delivers `{Name, node()}` as the
+    /// DOWN object rather than the pid (ADR 0015 C10 / C5 GAP 2). That case does
+    /// NOT travel through this signal: the exit-walk delivers the name-target
+    /// DOWN as a pre-built mailbox message directly (see
+    /// `ProcessTable::exit_process`'s name-monitor arm), because the name->object
+    /// resolution needs the registered name the signal does not carry. This
+    /// variant stays the pid-target shape, untouched.
     ///
     /// OTP: `erl_proc_sig_queue.h:178` -- `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
     Down {
@@ -421,6 +429,27 @@ pub fn down_message(
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Term {
+    down_message_with_object(ref_id, Term::pid(pid.clone()), reason, atom_table)
+}
+
+/// Build a `{'DOWN', Ref, process, Object, Reason}` message with an explicit
+/// `Object` term.
+///
+/// The general form behind [`down_message`] (which passes the monitored pid as
+/// the object). A name-target monitor passes `{Name, node()}` as `object` so
+/// the DOWN names the registered name rather than the resolved pid (ADR 0015
+/// C10 / C5 GAP 2). Use [`name_node_object`] to build the `{Name, node()}`
+/// tuple.
+///
+/// OTP: `erl_proc_sig_queue.c:1767` `TUPLE5(am_DOWN, s_ref, am_process, object,
+/// s_reason)` -- `object` is the pid for a pid-target monitor or `{Name, Node}`
+/// for a name-target one.
+pub fn down_message_with_object(
+    ref_id: &ErlRef,
+    object: Term,
+    reason: Term,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Term {
     let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
     let process_idx = atom_table
         .intern("process")
@@ -429,8 +458,25 @@ pub fn down_message(
         Term::atom_indexed(down_idx),
         Term::reference(Ref::new(ref_id.clone())),
         Term::atom_indexed(process_idx),
-        Term::pid(pid.clone()),
+        object,
         reason,
+    ])
+}
+
+/// Build the `{Name, node()}` 2-tuple a name-target monitor's DOWN carries as
+/// its `Object` (ADR 0015 C10 / C5 GAP 2).
+///
+/// `name` is the registered name atom (already interned, as an `AtomIndex`);
+/// `node` is the live node name atom. OTP delivers this exact 2-tuple as the
+/// DOWN object for `monitor(process, RegisteredName)`
+/// (`erl_proc_sig_queue.c::handle_monitor_down`, the `mdp->u.name` branch),
+/// both on the synchronous noproc DOWN (unregistered name) and on the DOWN
+/// fired when the resolved pid later exits.
+pub fn name_node_object(name: &AtomIndex, node: &erly_symbols::Atom) -> Term {
+    let node_idx = AtomIndex::pack(node.clone(), 0, 0);
+    Term::tuple(vec![
+        Term::atom_indexed(name.clone()),
+        Term::atom_indexed(node_idx),
     ])
 }
 

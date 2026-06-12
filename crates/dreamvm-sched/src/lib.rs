@@ -1041,6 +1041,23 @@ impl Scheduler {
         self.io.host_op_tx.clone()
     }
 
+    /// Clone this scheduler's authoritative-read query sender (ADR 0015 C10).
+    ///
+    /// The request/reply mirror of [`Self::host_op_sender`]: a host needing an
+    /// authoritative `is_process_alive` / `whereis` for an arbitrary pid/name
+    /// (the global host) builds its
+    /// [`dreamvm_node_substrate::DreamSubstrateTx`] with `with_query` around a
+    /// clone of this sender, pushes a
+    /// [`dreamvm_node_substrate::SubstrateQuery`] carrying a one-shot reply, and
+    /// blocks on the reply. The scheduler answers it under `&mut ProcessTable`
+    /// in `drain_substrate_queries`. Hosts that answer reads from their own
+    /// snapshot (file / code / io) never clone this.
+    pub fn substrate_query_sender(
+        &self,
+    ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery> {
+        self.io.query_tx.clone()
+    }
+
     /// Clone this scheduler's cross-scheduler inbox sender (multi-scheduler R2).
     ///
     /// A *sibling* scheduler holds the clone and pushes a

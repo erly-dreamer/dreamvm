@@ -1234,6 +1234,22 @@ pub struct Process {
     /// `{'DOWN', Ref, process, Pid, Reason}` in its mailbox.
     pub monitors_in: HashMap<ErlRef, ErlPid>,
 
+    /// Registered-name override for the DOWN `Object` of a name-target monitor
+    /// (ADR 0015 C10 / C5 GAP 2).
+    ///
+    /// Key: the monitor ref (a subset of `monitors_in`'s keys -- only the refs
+    /// whose monitor was placed on a *registered name*). Value: the registered
+    /// name atom the monitor was placed on.
+    ///
+    /// When this process exits, the exit-walk over `monitors_in` consults this
+    /// map: a ref present here delivers `{'DOWN', Ref, process, {Name, node()},
+    /// Reason}` (the OTP name-target object) instead of the default pid object.
+    /// An absent ref is a plain pid-target monitor. OTP keeps the monitored
+    /// name on the target-side monitor (`ErtsMonitorData::u.name`); this map is
+    /// DREAM's equivalent, kept beside `monitors_in` so the common pid-target
+    /// path (an empty map) is untouched.
+    pub name_monitors_in: HashMap<ErlRef, AtomIndex>,
+
     /// Process behavioural flags.
     pub flags: ProcessFlags,
 
@@ -1638,6 +1654,7 @@ impl Process {
             unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
+            name_monitors_in: HashMap::new(),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
                 min_bin_vheap_size: defaults.min_bin_vheap_size,

@@ -118,7 +118,9 @@ pub struct FileHostInbound {
 ///
 /// Construct from a `Scheduler`:
 /// `SubstrateWiring { host_op_tx: sched.host_op_sender(), pid_gen, atom_table:
-/// sched.arc_atom_table() }` (the `pid_gen` is the node's `Arc<PidGenerator>`).
+/// sched.arc_atom_table(), query_tx: None }` (the `pid_gen` is the node's
+/// `Arc<PidGenerator>`). A host that needs authoritative reads (global) sets
+/// `query_tx: Some(sched.substrate_query_sender())`.
 pub struct SubstrateWiring {
     /// The scheduler's `HostOp` effect sender (`Scheduler::host_op_sender`).
     pub host_op_tx: StdSender<HostOp>,
@@ -126,6 +128,15 @@ pub struct SubstrateWiring {
     pub pid_gen: Arc<PidGenerator>,
     /// The shared node atom table (for etf <-> DREAM term conversion).
     pub atom_table: Arc<AtomTable>,
+    /// The scheduler's authoritative-read query sender (ADR 0015 C10), or `None`
+    /// for a push-only host.
+    ///
+    /// `Some(sched.substrate_query_sender())` for the global host: its
+    /// `DreamSubstrateTx` is built with `with_query` so `is_process_alive` /
+    /// `whereis` round-trip to the scheduler drain for an authoritative answer.
+    /// `None` for the file / code / io hosts, which answer reads from the Tx's
+    /// own-name snapshot (the push-only path).
+    pub query_tx: Option<StdSender<dreamvm_node_substrate::SubstrateQuery>>,
 }
 
 impl SupervisedFileHost {
@@ -168,6 +179,9 @@ impl SupervisedFileHost {
             host_op_tx,
             pid_gen,
             atom_table,
+            // The file host is push-only: it answers reads from the Tx snapshot,
+            // so the authoritative-read query channel (ADR 0015 C10) is ignored.
+            query_tx: _,
         } = wiring;
 
         // Bind file_server_2 -> the supervisor's (real, mailbox-backed) pid

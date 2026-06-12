@@ -90,6 +90,8 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            // Push-only host: no authoritative-read query channel (ADR 0015 C10).
+            query_tx: None,
         },
         Box::new(captured.clone()),
         rt.handle(),

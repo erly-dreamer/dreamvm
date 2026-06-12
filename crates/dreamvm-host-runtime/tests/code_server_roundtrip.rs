@@ -144,6 +144,8 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            // Push-only host: no authoritative-read query channel (ADR 0015 C10).
+            query_tx: None,
         },
         modules,
         rt.handle(),
@@ -285,6 +287,8 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            // Push-only host: no authoritative-read query channel (ADR 0015 C10).
+            query_tx: None,
         },
         modules,
         rt.handle(),

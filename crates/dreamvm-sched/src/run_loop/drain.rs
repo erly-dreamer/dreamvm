@@ -566,6 +566,73 @@ impl Scheduler {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // drain_substrate_queries -- authoritative-read hatch (ADR 0015 C10)
+    // -----------------------------------------------------------------------
+
+    /// Drain the [`SubstrateQuery`] request channel and answer each query under
+    /// the scheduler's `&mut ProcessTable`, replying over the query's one-shot.
+    ///
+    /// This is the scheduler-side half of the authoritative-read hatch (ADR
+    /// 0015 C10): the request/reply mirror of [`Self::drain_host_ops`]. The
+    /// push-only `HostOp` channel cannot answer a host's `is_process_alive` /
+    /// `whereis` for an arbitrary pid/name -- those need a *read* of the
+    /// authoritative table the tokio host task cannot hold (ADR 0014). The
+    /// global host therefore sends a [`SubstrateQuery`] carrying a one-shot
+    /// reply `Sender` and blocks its drive-task thread on the receiver; this
+    /// drain reads the table here, on the scheduler thread, and fills the
+    /// reply. Because the answerer (this thread) is distinct from the blocked
+    /// host thread, there is no deadlock -- the same cross-thread handshake the
+    /// `HostOp` effect channel uses, just bidirectional.
+    ///
+    /// Called at slot entry from [`Self::run_one`], ordered immediately after
+    /// `drain_host_ops` so a query issued in the same logical turn as a
+    /// preceding effect (e.g. `register` then a liveness gate) reads the table
+    /// state the effect produced. Non-blocking: `try_recv` returns immediately
+    /// on an empty channel, which is every slot until a query host drives it,
+    /// so N=1 behaviour is byte-identical.
+    ///
+    /// # The query -> primitive mapping
+    ///
+    /// - [`SubstrateQuery::IsProcessAlive`] -> `ProcessTable::is_alive(pid)` for
+    ///   a local pid; `true` for a non-local pid (the owning node is
+    ///   authoritative for remote liveness, the `global:where/1` contract). A
+    ///   dropped reply receiver (the host gave up / shut down) is a benign
+    ///   no-op.
+    /// - [`SubstrateQuery::Whereis`] -> `ProcessTable::whereis_name(name)`,
+    ///   resolved to a pid (or `None` for an unregistered / non-pid name).
+    ///
+    /// # Cross-scheduler note (N>1, ADR 0014)
+    ///
+    /// At N=1 the answer reads this scheduler's table directly. At N>1 a query
+    /// for a pid this scheduler does not own would need to route to that pid's
+    /// home scheduler (the same generalisation `HostOp::Reply` gets); the v0.6
+    /// global host runs single-scheduler, so the direct read is faithful. The
+    /// routing point is this method, marked for the multi-scheduler series.
+    pub(super) fn drain_substrate_queries(&mut self) {
+        while let Ok(query) = self.io.query_rx.try_recv() {
+            match query {
+                dreamvm_node_substrate::SubstrateQuery::IsProcessAlive { pid, reply } => {
+                    let alive = if pid.node() == self.table.local_node() {
+                        self.table.is_alive(&pid)
+                    } else {
+                        // Non-local pid: owning node authoritative -> alive.
+                        true
+                    };
+                    // A dropped receiver means the host stopped waiting; ignore.
+                    let _ = reply.send(alive);
+                }
+                dreamvm_node_substrate::SubstrateQuery::Whereis { name, reply } => {
+                    let resolved = match self.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
+                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                        _ => None,
+                    };
+                    let _ = reply.send(resolved);
+                }
+            }
+        }
+    }
+
     /// Apply a single [`HostOp`] under `&mut ProcessTable`.
     ///
     /// Split out of [`Self::drain_host_ops`] so the per-op mapping reads as a
@@ -785,14 +852,19 @@ impl Scheduler {
             }
             HostMonitorTarget::Name(name) => {
                 // Local registered name (the seam's MonitorTarget::Name is
-                // always local -- remote named monitoring is a distribution
-                // op, not a substrate op). Resolve and monitor; an unresolved
-                // name is a no-op here (the host's own DOWN-on-noproc path is
-                // not exercised by file_server_2).
-                if let Some(dreamvm_process::RegName::Pid(target_pid)) =
-                    self.table.whereis_name(&AtomIndex::pack(name, 0, 0))
-                {
-                    self.table.monitor(&from, &target_pid, ref_);
+                // always local -- remote named monitoring is a distribution op,
+                // not a substrate op). ADR 0015 C10 / C5 GAP 2: the DOWN object
+                // for a name-target monitor is `{Name, node()}`, not the
+                // resolved pid, and an unregistered name fires a synchronous
+                // `DOWN(noproc)` (OTP `erts_monitor` resolves the name at
+                // monitor-creation time and delivers the noproc DOWN on a miss).
+                let name_idx = AtomIndex::pack(name, 0, 0);
+                if !self.table.monitor_by_name(&from, &name_idx, ref_.clone()) {
+                    // Unregistered (or raced-to-exit) name: deliver the
+                    // synchronous noproc DOWN carrying the `{Name, node()}`
+                    // object + wake the watcher.
+                    self.table
+                        .deliver_immediate_named_down(&from, &ref_, &name_idx, "noproc");
                 }
             }
         }

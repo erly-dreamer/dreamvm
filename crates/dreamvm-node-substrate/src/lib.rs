@@ -35,6 +35,7 @@
 #![warn(missing_docs)]
 
 mod host_op;
+mod query;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -51,6 +52,7 @@ use erly_node_substrate::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
+pub use query::SubstrateQuery;
 
 /// The error a [`DreamSubstrateTx`] op can fail with.
 ///
@@ -106,6 +108,16 @@ pub struct DreamSubstrateTx {
     /// this -- every host spawns its self-pid in `with_substrate` before it can
     /// receive an event to reply to).
     self_pid: Mutex<Option<Pid>>,
+    /// The authoritative-read query channel (ADR 0015 C10), or `None` for a
+    /// push-only host.
+    ///
+    /// `Some` for a host (global) that needs an authoritative
+    /// `is_process_alive` / `whereis` for an arbitrary pid/name mid-turn: those
+    /// ops round-trip a [`SubstrateQuery`] to the scheduler drain and block on
+    /// the reply, reading the real `ProcessTable` instead of the `own_names`
+    /// snapshot. `None` for the file / code / io hosts, which answer from the
+    /// snapshot (the push-only path the v1 seam shipped). See [`query`].
+    query_tx: Option<Sender<SubstrateQuery>>,
 }
 
 /// The opaque inbound-event handle a spawned local pid owns.
@@ -119,6 +131,10 @@ pub struct HostMailbox;
 impl DreamSubstrateTx {
     /// Build a push-only substrate handle around the scheduler's `HostOp`
     /// channel, the node pid generator, and the shared atom table.
+    ///
+    /// The file / code / io hosts use this: their `is_process_alive` / `whereis`
+    /// answer from the `own_names` snapshot. A host needing authoritative reads
+    /// (global) uses [`Self::with_query`] instead.
     pub fn new(tx: Sender<HostOp>, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         Self {
             tx,
@@ -126,6 +142,34 @@ impl DreamSubstrateTx {
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
+            query_tx: None,
+        }
+    }
+
+    /// Build a substrate handle wired to the authoritative-read query channel
+    /// (ADR 0015 C10).
+    ///
+    /// Identical to [`Self::new`] plus a [`SubstrateQuery`] sender: the
+    /// `is_process_alive` / `whereis` ops round-trip a query to the scheduler
+    /// drain and block on the reply, reading the real `ProcessTable` instead of
+    /// the `own_names` snapshot. The global host uses this so
+    /// `global:where/1`'s liveness gate sees an authoritative answer for an
+    /// arbitrary registered pid (one a snapshot of the host's own names cannot
+    /// give). The scheduler holds the matching receiver and answers it in its
+    /// `drain_substrate_queries` step.
+    pub fn with_query(
+        tx: Sender<HostOp>,
+        query_tx: Sender<SubstrateQuery>,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+    ) -> Self {
+        Self {
+            tx,
+            pid_gen,
+            atom_table,
+            own_names: Mutex::new(HashMap::new()),
+            self_pid: Mutex::new(None),
+            query_tx: Some(query_tx),
         }
     }
 
@@ -348,6 +392,13 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn whereis(&self, name: &Atom) -> Option<Pid> {
+        // Authoritative path (ADR 0015 C10): a host wired with the query channel
+        // (global) round-trips to the scheduler drain so `whereis` sees names
+        // registered by ANY host / BEAM process, not just this host's own. The
+        // snapshot-only path (file / code / io) answers from `own_names`.
+        if let Some(query_tx) = &self.query_tx {
+            return query::query_whereis(query_tx, name);
+        }
         self.own_names
             .lock()
             .expect("own_names mutex poisoned")
@@ -355,21 +406,33 @@ impl NodeSubstrate for DreamSubstrateTx {
             .cloned()
     }
 
-    fn is_process_alive(&self, _pid: &Pid) -> bool {
-        // Push-only snapshot read (ADR 0015 risk note). Two cases, both `true`
-        // in the v1 push-only impl:
+    fn is_process_alive(&self, pid: &Pid) -> bool {
+        // Authoritative path (ADR 0015 C10): a host wired with the query channel
+        // (global) round-trips a `SubstrateQuery::IsProcessAlive` to the
+        // scheduler drain and blocks on the reply, reading the real
+        // `ProcessTable`. This is `global:where/1`'s liveness gate
+        // (`global.erl:2070-2082`): a name registered to a since-dead pid must
+        // read as free, which the snapshot cannot detect.
+        if let Some(query_tx) = &self.query_tx {
+            // A non-local pid is the owning node's responsibility (the
+            // `global:where/1` remote-pid contract); only a local pid is asked
+            // of OUR table. Defer the local/remote split to the scheduler drain,
+            // which returns `true` for a non-local pid -- keeping the routing in
+            // one place.
+            return query::query_is_process_alive(query_tx, pid);
+        }
+        // Push-only snapshot fallback (ADR 0015 risk note), for the file / code
+        // / io hosts that never query arbitrary liveness:
         //
         // - A non-local pid: the owning node is authoritative for remote
-        //   liveness, so the substrate does not claim it dead (the
-        //   `global:where/1` contract the trait doc cites).
-        // - A local pid: an authoritative local-liveness read needs the
-        //   `&mut ProcessTable`, which the tokio side cannot hold. A host that
-        //   needs it adds the request/oneshot escape hatch (the `PgHostHandle`
-        //   shape) the design keeps visible; the conservative `true` is correct
-        //   for `file_server_2`, which never queries liveness.
+        //   liveness, so the substrate does not claim it dead.
+        // - A local pid: an authoritative read needs the `&mut ProcessTable`
+        //   the tokio side cannot hold; the conservative `true` is correct for a
+        //   host that never gates on liveness.
         //
-        // Both arms returning `true`, this is an unconditional `true` until a
-        // host forces the escape hatch -- written so without a dead branch.
+        // Both arms returning `true`, this is an unconditional `true` -- written
+        // so without a dead branch.
+        let _ = pid;
         true
     }
 

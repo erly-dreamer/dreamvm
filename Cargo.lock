@@ -1592,6 +1592,7 @@ dependencies = [
  "erly-code-host-core",
  "erly-etf",
  "erly-file-host-core",
+ "erly-global-host-core",
  "erly-io-host-core",
  "erly-node-substrate",
  "erly-node-tokio",
@@ -2244,6 +2245,16 @@ dependencies = [
  "erly-node-substrate",
  "erly-symbols",
  "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
  "thiserror",
 ]
 

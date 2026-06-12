@@ -101,6 +101,8 @@ fn local_gen_call_to_file_server_2_round_trips() {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            // Push-only host: no authoritative-read query channel (ADR 0015 C10).
+            query_tx: None,
         },
         FileRoot::new(dir.path().to_path_buf()),
         FileHostConfig::default(),

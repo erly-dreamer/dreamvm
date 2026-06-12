@@ -346,6 +346,42 @@ AND `{io_reply, MRef, ok}` round-tripped into the caller's mailbox + unparked
 it (the Decision-2a `HostOp::Send` path). Like C3/C7 it takes `dreamvm-sched`
 as a dev-dep only; production never edges host-runtime -> sched.
 
+#### C10 -- `global_name_server` registry host + supervisor: LANDED
+
+`SupervisedGlobalHost` (`src/global_host.rs`) is the C10 wiring: the local
+`global` name registry served over the seam, the first host that forces the
+authoritative-read query hatch. The supervisor + drive-task topology mirrors
+the code / io hosts (a `RustProcess` whose pid `global_name_server` binds to, a
+tokio drive task owning the erly `GlobalHost` + a `DreamSubstrateTx`). Two C10
+specifics:
+
+- **The drive task owns the gen_server-protocol decode.** Unlike file / code /
+  io (whose erly hosts expose `with_substrate` + `handle_event`), erly's
+  `GlobalHost` is a pure registry *struct* with direct methods. So the C10
+  drive task decodes the `global` `'$gen_call'` protocol itself (`{register,
+  Name, Pid}` -> `yes`/`no`; `{unregister, Name}` -> `ok`; `{whereis_name,
+  Name}` -> pid|`undefined`; `{send, Name, Msg}`) and dispatches to the core,
+  passing the query-wired Tx as the substrate the core consults for liveness +
+  routing. An unsupported request (the cluster-protocol calls erly's local-node
+  core defers) replies `{error, not_supported}` -- loud, never a silent hang.
+
+- **The `SubstrateWiring.query_tx` is `Some` for this host.** The drive task
+  builds its Tx with `DreamSubstrateTx::with_query(sched.substrate_query_sender())`
+  so the registry's `global:where/1` liveness gate reads the authoritative
+  `ProcessTable` over the `SubstrateQuery` hatch (the request/reply mirror of
+  the `HostOp` drain), not the push-only snapshot. The file / code / io hosts
+  pass `query_tx: None` and keep the snapshot path.
+
+**Real round-trip proof.** `tests/global_name_server_roundtrip.rs` drives a
+`{register, my_service, Pid}` -> `yes`, a `{whereis_name, my_service}` -> the
+pid, and a re-register of the same name to a LIVE pid -> `no` (the decisive
+leg: the `no` is produced by `register_name`'s `where/1` gate calling
+`is_process_alive` over the `SubstrateQuery` hatch, reading the real table) --
+all against a REAL `Scheduler` + REAL erly `GlobalHost` + REAL query-wired
+`DreamSubstrateTx`. The hatch round-trip itself is unit-proven in
+`dreamvm-node-substrate/tests/substrate_query.rs`. Dev-dep on `dreamvm-sched`
+only, as C3/C7/C8.
+
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it
