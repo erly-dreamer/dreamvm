@@ -169,6 +169,15 @@ fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketStat
         .cloned()
 }
 
+/// Return `true` if `rref` identifies a live (open) UDP socket.
+///
+/// Used by `bif_setopts_2` and `bif_getopts_2` in `tcp.rs` to distinguish
+/// a closed UDP socket (absent from the table) from an open one when detecting
+/// stale closed-socket handles.
+pub(crate) fn is_live_udp_socket(rref: &dreamvm_term::ResourceRef) -> bool {
+    lookup_udp(rref).is_some()
+}
+
 // ---------------------------------------------------------------------------
 // pub(crate) helpers for inet:getopts/port/sockname UDP dispatch (#if-1)
 // ---------------------------------------------------------------------------
@@ -2247,5 +2256,76 @@ mod tests {
 
         // Clean up.
         let _ = bif_udp_close_1_inner(open_b);
+    }
+
+    // -----------------------------------------------------------------------
+    // Closed-socket strictness: setopts/getopts on a closed UDP socket
+    //
+    // OTP 29.0.1 probe:
+    //   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
+    //   inet:setopts(U,[{active,true}]) -> {error,einval}
+    //   inet:getopts(U,[active])       -> {error,einval}
+    // -----------------------------------------------------------------------
+
+    fn assert_is_einval(t: &Term, context: &str) {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "{context}: first element must be 'error', got {t:?}"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    "{context}: second element must be 'einval', got {t:?}"
+                );
+            }
+            _ => panic!("{context}: expected {{error, einval}}, got {t:?}"),
+        }
+    }
+
+    /// `inet:setopts/2` on a closed UDP socket returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
+    ///   inet:setopts(U,[{active,true}]) -> {error,einval}
+    #[test]
+    fn setopts_on_closed_udp_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open must succeed");
+        let socket_term = rref_of(&open_result);
+
+        // Close the UDP socket.
+        let _ = bif_udp_close_1_inner(socket_term.clone()).expect("close must not raise");
+
+        // setopts on the now-closed UDP socket must return {error, einval}.
+        let opts = list(vec![tuple(vec![atom_term("active"), atom_term("true")])]);
+        let r = crate::tcp::bif_setopts_2_inner(socket_term.clone(), opts)
+            .expect("setopts must not raise");
+        assert_is_einval(&r, "setopts on closed UDP socket");
+    }
+
+    /// `inet:getopts/2` on a closed UDP socket returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
+    ///   inet:getopts(U,[active]) -> {error,einval}
+    #[test]
+    fn getopts_on_closed_udp_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open must succeed");
+        let socket_term = rref_of(&open_result);
+
+        // Close the UDP socket.
+        let _ = bif_udp_close_1_inner(socket_term.clone()).expect("close must not raise");
+
+        // getopts on the now-closed UDP socket must return {error, einval}.
+        let names = list(vec![atom_term("active")]);
+        let r =
+            crate::tcp::bif_getopts_2_inner(socket_term, names).expect("getopts must not raise");
+        assert_is_einval(&r, "getopts on closed UDP socket");
     }
 }

@@ -1681,6 +1681,35 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     } else {
         None
     };
+
+    // Closed-socket guard: a resource ref absent from all live tables
+    // (TCP socket, TCP listener, UDP socket) is a stale handle after close.
+    // OTP returns `{error, einval}` in that case.
+    //
+    // OTP source: `erts/preloaded/src/prim_inet.erl` `setopts/2` ->
+    // `prim_inet:ctl/3` -> driver -> `INET_REQ_SETOPTS`; when the inet
+    // driver is closed the port is gone and `{error, einval}` is returned.
+    // Probed against OTP 29.0.1:
+    //   TCP listener (closed): setopts -> {error, einval}
+    //   TCP connected+closed:  setopts -> {error, einval}
+    //   UDP closed:            setopts -> {error, einval}
+    //
+    // Note: for a live UDP socket `try_udp_setopts` already returned
+    // `Ok(Some(result))` and we exited early above. We only reach here
+    // for a closed UDP socket (not in UDP_TABLE, try_udp_setopts returned
+    // Ok(None)) or a non-UDP resource. Checking all three tables explicitly
+    // makes the intent clear and guards against any future refactor of
+    // try_udp_setopts.
+    if socket_res_opt.is_none() {
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r,
+            _ => unreachable!("validated above"),
+        };
+        if lookup_listener(rref).is_none() && !crate::udp::is_live_udp_socket(rref) {
+            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+        }
+    }
+
     let socket_fd_opt = socket_res_opt
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
@@ -2052,6 +2081,27 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     match &socket_term.0 {
         Repr::Resource(_) => {}
         _ => return Err(badarg()),
+    }
+
+    // Closed-socket guard: a resource ref that is absent from all live tables
+    // (TCP socket, TCP listener, UDP socket) is a stale handle after close.
+    // OTP returns `{error, einval}` in that case.
+    //
+    // OTP 29.0.1 probe:
+    //   TCP listener (closed): getopts -> {error, einval}
+    //   TCP connected+closed:  getopts -> {error, einval}
+    //   UDP closed:            getopts -> {error, einval}
+    {
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r,
+            _ => unreachable!("validated above"),
+        };
+        let in_tcp_socket = lookup_socket(rref).is_some();
+        let in_tcp_listener = !in_tcp_socket && lookup_listener(rref).is_some();
+        let in_udp = !in_tcp_socket && !in_tcp_listener && crate::udp::is_live_udp_socket(rref);
+        if !in_tcp_socket && !in_tcp_listener && !in_udp {
+            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+        }
     }
 
     // Resolve the live active-mode state so `{active, _}` reports reality.
@@ -2774,6 +2824,139 @@ mod tests {
             matches!(result.0, Repr::Tuple(_)),
             "getopts must return {{ok, List}}: {result:?}"
         );
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // Closed-socket strictness: setopts/getopts on a closed socket (OTP 29.0.1)
+    //
+    // OTP probe results:
+    //   TCP listener (closed): setopts -> {error,einval}, getopts -> {error,einval}
+    //   TCP connected+closed:  setopts -> {error,einval}, getopts -> {error,einval}
+    //   (UDP covered in udp.rs tests)
+    // -----------------------------------------------------------------------
+
+    fn assert_is_einval(t: &Term, context: &str) {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "{context}: first element must be 'error', got {t:?}"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    "{context}: second element must be 'einval', got {t:?}"
+                );
+            }
+            _ => panic!("{context}: expected {{error, einval}}, got {t:?}"),
+        }
+    }
+
+    /// `inet:setopts/2` on a closed TCP listener returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:close(L),
+    ///   inet:setopts(L,[{active,true}]) -> {error,einval}
+    #[test]
+    fn setopts_on_closed_tcp_listener_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // Close the listener.
+        let _ = bif_close_1_inner(listener_rref_t.clone()).expect("close must not raise");
+
+        // setopts on the now-closed listener must return {error, einval}.
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("active"),
+            atom_term("true"),
+        ]))]);
+        let r = bif_setopts_2_inner(listener_rref_t, opts).expect("setopts must not raise");
+        assert_is_einval(&r, "setopts on closed TCP listener");
+    }
+
+    /// `inet:getopts/2` on a closed TCP listener returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:close(L),
+    ///   inet:getopts(L,[active]) -> {error,einval}
+    #[test]
+    fn getopts_on_closed_tcp_listener_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // Close the listener.
+        let _ = bif_close_1_inner(listener_rref_t.clone()).expect("close must not raise");
+
+        // getopts on the now-closed listener must return {error, einval}.
+        let names = list(vec![atom_term("active")]);
+        let r = bif_getopts_2_inner(listener_rref_t, names).expect("getopts must not raise");
+        assert_is_einval(&r, "getopts on closed TCP listener");
+    }
+
+    /// `inet:setopts/2` on a closed TCP connected socket returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
+    ///   gen_tcp:close(C), inet:setopts(C,[{active,true}]) -> {error,einval}
+    #[test]
+    fn setopts_on_closed_tcp_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let client_rref_t = raw_connect_and_register(port);
+
+        // Close the connected socket.
+        let _ = bif_close_1_inner(client_rref_t.clone()).expect("close must not raise");
+
+        // setopts on the now-closed connected socket must return {error, einval}.
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("active"),
+            atom_term("true"),
+        ]))]);
+        let r = bif_setopts_2_inner(client_rref_t, opts).expect("setopts must not raise");
+        assert_is_einval(&r, "setopts on closed TCP connected socket");
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// `inet:getopts/2` on a closed TCP connected socket returns `{error, einval}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
+    ///   gen_tcp:close(C), inet:getopts(C,[active]) -> {error,einval}
+    #[test]
+    fn getopts_on_closed_tcp_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let client_rref_t = raw_connect_and_register(port);
+
+        // Close the connected socket.
+        let _ = bif_close_1_inner(client_rref_t.clone()).expect("close must not raise");
+
+        // getopts on the now-closed connected socket must return {error, einval}.
+        let names = list(vec![atom_term("active")]);
+        let r = bif_getopts_2_inner(client_rref_t, names).expect("getopts must not raise");
+        assert_is_einval(&r, "getopts on closed TCP connected socket");
 
         let _ = bif_close_1_inner(listener_rref_t);
     }

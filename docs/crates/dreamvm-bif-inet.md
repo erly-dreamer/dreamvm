@@ -139,6 +139,13 @@ caller-supplied hostname as a `string()` (char list), matching OTP's
   scheduler above this crate's layer (a cross-crate item, not fixable in
   `dreamvm-bif-inet` alone). The acceptance path (`accept` ->
   `controlling_process/2` before `setopts({active, once})`) works correctly.
+- **`inet:setopts/2` and `inet:getopts/2` on a closed socket (CLOSED)** --
+  both BIFs now return `{error, einval}` when called on a closed TCP listener,
+  closed TCP connected socket, or closed UDP socket, matching OTP 29.0.1
+  behavior (probed directly). Previously DREAM returned `ok` / `{ok, [...]}`.
+  The closed-socket guard checks all three live tables (TCP socket, TCP
+  listener, UDP socket) explicitly. Backlog item: inet-option-strictness
+  part (a). Parts (b) and (c) remain deferred.
 
 ### `prim_inet:open/{3,4}` -- permanent stub rationale
 
