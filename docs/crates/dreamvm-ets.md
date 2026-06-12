@@ -160,7 +160,8 @@ is deferred.
   The `{{ ... }}` ctor is what Phoenix.Tracker.State's `not_in/2` guard relies
   on: `{rep}` where `rep` is a `{name, vsn}` replica ref compiles to the
   constant `{name, vsn}`. Boolean guard forms (type tests, comparisons,
-  `not`/`and`/`or`/`andalso`/`orelse`/`xor`, `is_record/3`, `is_map_key`)
+  `not`/`and`/`or`/`andalso` (and its OTP synonym `andthen`,
+  `erl_db_util.c` line 5482)/`orelse`/`xor`, `is_record/3`, `is_map_key`)
   are legal in BODY/operand position too and evaluate to `true`/`false`
   terms, mirroring OTP's `DBIF_ALL`: every `guard_tab[]` entry carries
   `DBIF_ALL` (`erl_db_util.c` lines 572-975; only the trace-control-word

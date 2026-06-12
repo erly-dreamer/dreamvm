@@ -3918,7 +3918,7 @@ mod tests {
     /// OTP 29.0.1 probe: [false,false,true] over {bar,1}, {baz}, {foo,1,2}.
     #[test]
     fn body_is_record_returns_boolean_per_row() {
-        let guard = |t: &Term| {
+        let run_body = |t: &Term| {
             let body = list(vec![tuple(vec![
                 atom("is_record"),
                 atom("$1"),
@@ -3930,14 +3930,14 @@ mod tests {
             spec.run(t)
         };
         assert_eq!(
-            guard(&tuple(vec![atom("foo"), int(1), int(2)])),
+            run_body(&tuple(vec![atom("foo"), int(1), int(2)])),
             Some(atom("true"))
         );
         assert_eq!(
-            guard(&tuple(vec![atom("bar"), int(1)])),
+            run_body(&tuple(vec![atom("bar"), int(1)])),
             Some(atom("false"))
         );
-        assert_eq!(guard(&tuple(vec![atom("baz")])), Some(atom("false")));
+        assert_eq!(run_body(&tuple(vec![atom("baz")])), Some(atom("false")));
     }
 
     /// Type tests in body position return booleans.
