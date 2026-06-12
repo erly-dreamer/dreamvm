@@ -67,7 +67,7 @@ star, not on the critical path.
 | dreamvm-logging        | 7     | --     | --     | --     | --     | ready  | grow   |
 | dreamvm-host-runtime   | 8     | --     | --     | --     | --     | ready  | grow   |
 | dreamvm-bif-file       | 6-7   | --     | --     | --     | --     | ready  | grow   |
-| dreamvm-node-substrate | 7+    | --     | --     | --     | --     | (post) | (post) |
+| dreamvm-node-substrate | 7+    | --     | --     | --     | --     | (post) | new    |
 | dreamvm-acceptance     | n/a   | --     | --     | --     | --     | ready  | grow   |
 | dreamvm-bench          | n/a   | --     | --     | --     | --     | ready  | grow   |
 | dreamvm-code-server-cluster | 10 | --   | --     | --     | --     | ready  | grow   |
@@ -167,23 +167,52 @@ The 1.0-eligible milestone. Three gates, all hard:
    out-of-scope (multi-tenant, WASM, embedded -- documented as
    such, not as deferred).
 
+### Substrate-buildout progress (against the perf bar)
+
+The substrate-buildout session landed the four programs the perf
+numbers pointed at. Status against the v0.6 perf gate:
+
+- **Narrow-`Term` (ADR 0013).** N0-N3 step 3 LANDED (shrink-the-enum,
+  constructor-wrapping pre-pass, dense node-index table + immediate
+  pid/port packing, golden-vector oracle + `ReprView` projection +
+  match-site migration). **N3 step 4 -- the tagged-word flip taking
+  `Term` 56 -> 8 bytes -- is the single biggest remaining perf lever**
+  (the boxed `Term` is the measured root cause of the 17x-1500x
+  throughput gap and the 248 kB/proc memory floor). N4/N5 follow.
+- **Multi-scheduler runtime (ADR 0014): R1-R6 COMPLETE.** The N-thread
+  runtime over `Arc<Environment>` with work-stealing + per-scheduler
+  MPSC inbox + `fcalls` carry-forward is in.
+- **NodeSubstrate-over-ProcessTable (ADR 0015): C1-C8 LANDED.** The
+  Chain-A host seam; the file surface is OTP-faithful and closed; code
+  + io hosts wired. C9-C12 (cluster hosts) remain.
+- **BEAM observability surface (ADR 0016): O1-O4c LANDED.** Trace
+  match-spec evaluation, trace timestamps + scheduler/proc events,
+  `system_monitor` busy/long_message_queue, and the cross-process
+  `process_info` introspection-signal substrate. O4d-O8 remain.
+
+After N3 step 4 lands, the bar is RE-MEASURED under the multi-scheduler
+daemon; only then does any JIT Tier 2 trigger get evaluated (ADR 0017).
+
 ### v0.6 work clusters
 
 Detailed entries live in `docs/process/backlog.md`. The clusters:
 
 - **Substrate / scheduler readiness.** Multi-scheduler / threaded
-  pool execution. Mid-run preemption. `fcalls` carry-forward.
-  Idle scheduler work-stealing. Per-VM isolation of global state
-  (persistent_term store, socket_delivery registry, async_bif
-  CURRENT_PID).
-- **GC + reduction model (K3 cluster).** GC reduction-cost
-  charging, allocation-pressure trigger, live-tagged x_reg root
-  subset, `Deallocate` zero-cost convergence, per-pool GC
-  variation, reduction-count differential oracle.
-- **Term representation.** Map HAMT for >32 entries with OTP-
-  faithful sorted-key comparison; bit-level binary / sub-binary
-  representation; X-register file scale (NaN-boxing / tagged
-  pointer rep -- contingent on perf bar).
+  pool execution, mid-run preemption, `fcalls` carry-forward, idle
+  scheduler work-stealing -- the N-thread runtime (ADR 0014 R1-R6) is
+  LANDED; the residuals are cross-table process migration mid-flight
+  and the remaining per-seam loom harnesses.
+- **GC + reduction model (K3 cluster).** The heap-pressure minor-GC
+  trigger and the reduction-count differential oracle LANDED;
+  remaining: GC reduction-cost charging, the inline allocate-path
+  trigger, live-tagged x_reg root subset, per-pool GC variation, and
+  the `erlang:garbage_collect/0` deferred-GC bug (gated on preemption
+  wiring).
+- **Term representation.** Bit-level binary / sub-binary
+  representation LANDED (chunks 1-5); the narrow-`Term` tagged-word
+  flip (ADR 0013 N3 step 4) is the headline remaining lever; Map HAMT
+  for >32 entries with OTP-faithful sorted-key comparison and X-register
+  file scale are perf-bar CONTINGENT.
 - **Distribution.** `rpc:call/4` end-to-end; fragmentation
   (`DOP_*_FRAG`); group leader and I/O routing; remote spawn
   (`DOP_SPAWN_REQUEST/REPLY`); alias send; OTP-28 unified signal;
@@ -251,11 +280,16 @@ Detailed entries live in `docs/process/backlog.md`. The clusters:
   startup flags (`+P`, `+Q`, `+S`, `+K`, `+M*`). Boot config
   files (`vm.args`, `.erlang`, `.erlang.cookie`, `-config`).
   FHS layout decision. asdf / mise / kerl plugin.
-- **Observability / introspection.** `:dbg`, `:fprof`, `:eprof`,
-  `:lcnt`, `:msacc`, `observer_cli`, `erlang:trace/3`,
-  `erlang:system_profile/2`, `erlang:system_monitor`,
-  `erl_crash.dump`, SASL error reports, `logger_olp` overload
-  protection, logger metadata propagation.
+- **Observability / introspection (ADR 0016, O1-O8 roadmap).** O1-O4c
+  LANDED: trace match-spec evaluation, trace timestamps +
+  scheduler/proc events, `system_monitor` busy/long_message_queue, the
+  cross-process `process_info` introspection-signal substrate.
+  Remaining: O4d (`soft_purge`/`check_process_code` frame scan), O5
+  (IP-tracer port + `:dbg`), O6 (`seq_trace` cross-node), O7 (trace
+  differential oracle), O8 (`dreamvm-trace` extraction). Adjacent
+  surfaces still owed: `erl_crash.dump`, SASL error reports,
+  `logger_olp` overload protection, logger metadata propagation,
+  `:fprof`/`:eprof`/`:msacc` (ERLY-OWNED). `:lcnt` is OUT.
 - **Test discipline / oracles.** HO BIF differential oracles
   (lists + maps `fold` / `map` / `filter` / `foreach` and 16
   others are documentation-only today); atom-table oracle;
