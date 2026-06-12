@@ -1,9 +1,21 @@
 # dreamvm-node-substrate
 
-Status: in progress (ADR 0015). C1 landed: the crate exists with the
-  push-only `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp`
-  wire enum + the `reply_gen_call` term construction. C2 (scheduler drain),
-  C3 (file-host drive task), C4 (real-`.beam` round-trip) pending.
+Status: in progress (ADR 0015). C1-C6 landed: the push-only
+  `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp` wire enum +
+  `reply_gen_call` term construction (C1); the scheduler `drain_host_ops`
+  (C2); the file-host drive task + `file_server_2` (C3); the real-`.beam`
+  round-trip (C4); the shared `Arc<PidGenerator>` (C6). **C5 (the
+  conformance hook) landed:** `tests/conformance.rs` runs `DreamSubstrateTx`
+  against erly's `erly-node-substrate-conformance` battery end to end (a
+  real `Scheduler` + Tx, every op round-tripping through the real
+  `drain_host_ops`, read-back from the authoritative `ProcessTable`, and a
+  signal pump mirroring the interpreter's `drain_signals`). Identity / reply
+  / full pid-target signal tiers pass; two gaps (creation-blind
+  `is_local_pid`; name-target monitor DOWN object + noproc) are documented +
+  pinned and routed to follow-on chunks (see the design doc's C5 entry).
+  `dreamvm-sched` + `erly-node-substrate-conformance` are dev-dependencies
+  (the consumer-side `sched` edge is dev-only, check-layers-exempt, exactly
+  as C3's host-runtime -> sched dev edge). C7+ (code / io / ...) next.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate
@@ -96,7 +108,10 @@ scheduler implement the trait; the host logic targets the trait.
 - Provide the wiring for an erly host (starting with the supervisor / gen_server
   hosts) to run unmodified on DREAM's substrate -- the de-risk spike (brief §3):
   one unmodified host loop driven from both erly-node-blocking and DREAM's
-  scheduler proves the abstraction.
+  scheduler proves the abstraction. (C5 landed the executable form of this
+  proof: erly's `erly-node-substrate-conformance` battery -- the same one the
+  erly nodes run -- runs against `DreamSubstrateTx` + the real scheduler drain
+  in `tests/conformance.rs`.)
 
 ## Out of scope
 

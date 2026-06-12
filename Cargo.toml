@@ -175,6 +175,9 @@ erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc = { path = "../erly/crates/erly-rpc" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
+# ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
+# dreamvm-node-substrate runs DreamSubstrateTx against it as a dev-dependency.
+erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-conformance" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }
 # v0.4 C3: pg client-side BIFs (dreamvm-bif-pg).
 erly-pg-tokio = { path = "../erly/crates/erly-pg-tokio" }

@@ -1746,11 +1746,15 @@ name = "dreamvm-node-substrate"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-etf",
+ "dreamvm-mailbox",
  "dreamvm-process",
+ "dreamvm-sched",
  "dreamvm-term",
  "erly-etf",
  "erly-node-substrate",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
 ]
@@ -2244,6 +2248,15 @@ version = "0.0.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-node-substrate-conformance"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
  "erly-symbols",
 ]
 

@@ -1,7 +1,7 @@
 # NodeSubstrate over ProcessTable -- the Chain-A keystone seam
 
-Status: Design accepted (ADR 0015). C1-C4 LANDED; C5 (conformance hook)
-follow-on.
+Status: Design accepted (ADR 0015). C1-C6 LANDED (C5 conformance hook
+green; two name-target / incarnation gaps documented below). C7+ next.
 Date: 2026-06-12
 
 ## What this is
@@ -502,12 +502,52 @@ the round-trip is provable before the file host lands.
      deliberate sequenced swap). C4 does not perform that swap; it proves the
      file foundation is OTP-faithful on the path real code takes today.
 
-5. **C5 (follow-on, not a v1 blocker) -- the conformance hook.** Wire
-   `DreamSubstrateTx` into `erly-node-substrate-conformance` (the erly
-   conformance crate exists) so DREAM's impl is held to the same
-   behavioural contract as `erly-node-{blocking,tokio}`. This is the
-   generality proof and the de-risk spike the scope doc names; it gates
-   adding the next host (code / global / io).
+5. **C5 (LANDED) -- the conformance hook.** Wired `DreamSubstrateTx`
+   into `erly-node-substrate-conformance` so DREAM's impl is held to the
+   same behavioural contract as `erly-node-{blocking,tokio}`. The
+   conformance subject (`dreamvm-node-substrate/tests/conformance.rs`,
+   `DreamConformance`) drives the seam END TO END: it owns a real
+   `Scheduler` + a real `DreamSubstrateTx`, every mutating op goes
+   through the Tx -> `HostOp` -> the real `drain_host_ops` (C2), read-back
+   comes from the authoritative `ProcessTable`, and the signal pump
+   mirrors the interpreter's `LoopRec` `drain_signals` so a substrate
+   process (which runs no bytecode) gets its queued signals turned into
+   mailbox messages the battery can observe. `dreamvm-sched` +
+   `erly-node-substrate-conformance` are dev-dependencies of
+   `dreamvm-node-substrate` (the consumer-side `sched` edge is dev-only,
+   exempt from check-layers exactly as C3's host-runtime -> sched edge).
+
+   **Tiers proven green:** identity / liveness / registry, the reply tier
+   (`reply_gen_call` Mref + Alias, `reply_spawn_request` Accepted +
+   Refused), and the full pid-target signal surface -- exit (normal /
+   abnormal / kill->killed rewrite), kill-is-untrappable, link
+   (normal-no-propagate, nonnormal-kills, to-trapping-delivers-EXIT),
+   unlink, monitor DOWN (on terminate + on exit), demonitor (pid AND the
+   name-resolution path), and send in every routing form (local pid,
+   local name, unregistered-name-fails, remote pid / remote name / alias).
+
+   **Two gaps surfaced (documented, each pinned by a `*_is_a_known_gap`
+   test that flips when the gap closes):**
+
+   - *Creation-blind `is_local_pid`.* DREAM's `PidGenerator` stamps
+     creation `0` on every local pid and carries no node-creation value,
+     so the Tx classifies a same-node-name pid from a *different*
+     incarnation as local where OTP says not-local. Inert at N=1
+     single-incarnation. Fix is a `dreamvm-process` plumbing change
+     (thread the node creation into `PidGenerator` + the Tx comparison);
+     a follow-on chunk, out of the C5 lane.
+   - *Name-target monitor DOWN object + noproc.* `HostOp::Monitor { Name }`
+     resolves the name to a pid in `drain_host_ops` and records a
+     pid-keyed monitor, so the DOWN that fires carries a pid object, never
+     the OTP `{Name, node()}` 2-tuple; and an unregistered-name monitor is
+     a silent no-op rather than an immediate `DOWN(noproc)`. Inert for
+     `file_server_2` (never monitors by name). Fix widens `HostOp::Monitor`
+     to carry the name through; owned by C10 (global), the first host that
+     needs name-target DOWNs.
+
+   Neither gap blocks C7/C8 (Tier 1 pure-`'$gen_call'` hosts never monitor
+   by name and run single-incarnation), so the gate is GREEN for the next
+   host.
 
 Chunks 1-4 deliver `file_server_2` and unblock Chain A; chunk 5 hardens
 the seam for the remaining hosts. Each is independently reviewable and
@@ -768,14 +808,16 @@ capability they force is the next thing worth building.
 
 **Tier 0 -- the conformance spike (gates everything below).**
 
-- **C5 -- `erly-node-substrate-conformance` hook.** (Already named as
-  C5 in the chunk sequence; restated here as the gate.) Wire
+- **C5 (LANDED) -- `erly-node-substrate-conformance` hook.** (Already
+  named as C5 in the chunk sequence; restated here as the gate.) Wired
   `DreamSubstrateTx` into the erly conformance crate so DREAM's impl is
   held to the same behavioural contract as `erly-node-{blocking,tokio}`.
-  This is the de-risk spike for the supervisor/gen_server host loops (one
-  unmodified host loop driven from both erly's drivers and DREAM's
-  scheduler) and the regression guard for every host below. No new seam
-  capability; pure proof. **Must land before C7.**
+  The de-risk spike for the supervisor/gen_server host loops and the
+  regression guard for every host below. No new seam capability; pure
+  proof. **Gate is GREEN for C7** -- identity / reply / full pid-target
+  signal tiers pass; the two gaps it surfaced (creation-blind
+  `is_local_pid`; name-target monitor DOWN object + noproc) are inert for
+  the Tier 1 pure-`'$gen_call'` hosts and are documented + pinned above.
 
 **Tier 1 -- pure `'$gen_call'` hosts (no new seam capability).** These
 are exactly `file_server_2`'s shape: a named `gen_server` that receives
@@ -877,12 +919,12 @@ hook guards it.
 
 | Chunk | Host | New seam capability | Gated on |
 | --- | --- | --- | --- |
-| C5 | conformance hook | none | C4 (done) |
+| C5 (done) | conformance hook | none | C4 (done) |
 | C6 (done) | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
 | C7 | code | none | C5 |
 | C8 | io | `HostOp::Send { from }` (Decision 2a) | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
-| C10 | global | `SubstrateQuery` request/reply hatch | C5 |
+| C10 | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) | C5 |
 | C11 | net_kernel | `NodeUp`/`NodeDown` forwarding | C10 |
 | C12 | supervisor + gen_server | none | C5, C7, C8 |
 
@@ -890,3 +932,14 @@ C6 (pidgen) is independent of the conformance hook and can land in
 parallel with C5. C7/C8 prove generality at zero seam cost. C9-C11 each
 build exactly one new seam capability. C12 is the convergence payoff. pg
 stays at the BIF layer and is not in this roadmap.
+
+**C5 follow-on gaps (out of the C5 lane, no v1 blocker):** the conformance
+run surfaced two divergences. (1) The **name-target monitor DOWN object +
+noproc** gap folds into **C10** (global) -- the first host that monitors by
+name -- which already owns the name-resolution surface; the widening carries
+the name through `HostOp::Monitor` so the DOWN object is `{Name, node()}` and
+fires the synchronous noproc DOWN. (2) The **creation-blind `is_local_pid`**
+gap is a standalone `dreamvm-process` plumbing item (thread the node creation
+into `PidGenerator` + the Tx comparison); inert at N=1 single-incarnation, it
+sequences whenever multi-incarnation identity matters. Both are pinned by a
+`*_is_a_known_gap` test in `tests/conformance.rs` that flips green when fixed.

@@ -16,5 +16,22 @@ erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 thiserror           = { workspace = true }
 
+[dev-dependencies]
+# ADR 0015 C5: run DreamSubstrateTx against erly's NodeSubstrate conformance
+# battery. The battery is generic over a `ConformanceSubject`; DREAM's subject
+# (`tests/conformance.rs`) drives the REAL scheduler `drain_host_ops` (C2) so
+# every op round-trips through the real ProcessTable, not a stub.
+erly-node-substrate-conformance = { workspace = true }
+# The scheduler that owns the ProcessTable + runs `drain_host_ops`. A dev-dep
+# only (exempt from check-layers per ADR 0001; the edge is downward regardless
+# and never present in the production graph -- the scheduler is the HostOp
+# channel's CONSUMER, exactly the host-runtime -> sched dev-only edge C3 added).
+dreamvm-sched      = { path = "../dreamvm-sched" }
+# The Scheduler::with_node constructor needs a BifTable input.
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Reading delivered messages out of a process mailbox (RecvResult) when
+# normalizing the signal-tier observations.
+dreamvm-mailbox    = { path = "../dreamvm-mailbox" }
+
 [lints]
 workspace = true
