@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{Repr, Term, format_float_scientific};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -2892,42 +2892,6 @@ pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Except
 // erlang:float_to_binary/{1,2} + erlang:float_to_list/{1,2}
 // ---------------------------------------------------------------------------
 
-/// Render an `f64` as OTP's C `printf("%.<dec>e", f)` would.
-///
-/// Used by the legacy and `{scientific, N}` arms of the float family. C's
-/// `%e` always emits a signed two-or-more-digit exponent (`e+00`, `e+09`,
-/// `e+123`) and always emits the decimal point; we cannot use Rust's
-/// `{:.Ne}` directly because it omits the `+` sign and the two-digit
-/// minimum exponent width.
-///
-/// OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
-/// (`erts_snprintf(buffer, ..., "%.*e", decimals, fp)`).
-fn format_scientific_otp(f: f64, decimals: usize) -> String {
-    // NaN / inf are not representable BEAM floats; format_float in
-    // dreamvm_term::float_fmt covers them defensively, but the OTP
-    // emitters here only ever see finite values from the BIF entrypoints
-    // because the type guard checked `Repr::Float` upstream.
-    let rust = format!("{f:.decimals$e}", decimals = decimals);
-    // Rust gives e.g. "1.000e0" or "-3e0" or "1.5e-5".
-    let (mantissa, exp_str) = rust
-        .split_once('e')
-        .expect("Rust's {:e} formatter always emits an 'e'");
-    let exp: i32 = exp_str
-        .parse()
-        .expect("Rust emits a signed integer exponent");
-
-    // Rust's `{:.Ne}` collapses "1.0" to "1" when decimals == 0; OTP's
-    // `%.0e` does the same (`1e+00`). Keep mantissa as-is; only fix up
-    // the exponent shape.
-    let (sign_char, abs_exp) = if exp < 0 {
-        ('-', (-exp) as u32)
-    } else {
-        ('+', exp as u32)
-    };
-    // OTP / C printf min exponent width = 2 digits.
-    format!("{mantissa}e{sign_char}{abs_exp:02}")
-}
-
 /// Render an `f64` as OTP's `sys_double_to_chars_fast(f, ..., decimals, compact)`
 /// would: a fixed-notation `[-]int.frac` form with `decimals` fractional
 /// digits, optionally trimming trailing zeroes when `compact` is set.
@@ -3024,10 +2988,10 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
     Ok(match fmt {
         // OTP `bif.c:3372`: SYS_DEFAULT_FLOAT_DECIMALS == 20, and the
         // legacy path calls `sys_double_to_chars_ext`, which is %.20e.
-        Fmt::Legacy => format_scientific_otp(f, 20),
+        Fmt::Legacy => format_float_scientific(f, 20),
         Fmt::Short => format_float(f),
         Fmt::Fixed(n) => format_fixed_otp(f, n, compact),
-        Fmt::Scientific(n) => format_scientific_otp(f, n),
+        Fmt::Scientific(n) => format_float_scientific(f, n),
     })
 }
 

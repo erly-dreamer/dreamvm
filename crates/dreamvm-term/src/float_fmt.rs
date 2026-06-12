@@ -182,9 +182,57 @@ fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_ex
     }
 }
 
+/// Render an `f64` as OTP's C `printf("%.<decimals>e", f)` would.
+///
+/// This is the shared implementation behind `erlang:float_to_list/1,2` (the
+/// `{scientific, N}` and legacy `[]` paths) and `lists:concat/1` (which uses
+/// the fixed `decimals = 20` form). C's `%e` always emits a signed,
+/// two-or-more-digit exponent (`e+00`, `e+09`, `e+123`) and always emits the
+/// decimal point; Rust's `{:.Ne}` omits the `+` sign and the two-digit
+/// minimum exponent width, so this function applies the same fix-up.
+///
+/// Examples (OTP 29.0.1 verified):
+/// - `format_float_scientific(1.0, 20)` -> `"1.00000000000000000000e+00"`
+/// - `format_float_scientific(-0.25, 20)` -> `"-2.50000000000000000000e-01"`
+/// - `format_float_scientific(1.5, 4)` -> `"1.5000e+00"`
+/// - `format_float_scientific(1.5e99, 4)` -> `"1.5000e+99"`
+/// - `format_float_scientific(0.0, 0)` -> `"0e+00"`
+///
+/// OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
+/// (`erts_snprintf(buffer, ..., "%.*e", decimals, fp)`).
+///
+/// # Panics
+///
+/// Panics if `f` is NaN or infinite: the BIF entrypoints check `Repr::Float`
+/// which only holds finite values produced by BEAM bytecode. A NaN/inf in a
+/// `Repr::Float` is a VM invariant violation; panic is the correct response.
+pub fn format_float_scientific(f: f64, decimals: usize) -> String {
+    assert!(
+        f.is_finite(),
+        "format_float_scientific: NaN/inf is not a valid BEAM float"
+    );
+    let rust = format!("{f:.decimals$e}", decimals = decimals);
+    // Rust gives e.g. "1.000e0" or "-3e0" or "1.5e-5".
+    let (mantissa, exp_str) = rust
+        .split_once('e')
+        .expect("Rust's {:e} formatter always emits an 'e'");
+    let exp: i32 = exp_str
+        .parse()
+        .expect("Rust emits a signed integer exponent");
+    // Rust's `{:.Ne}` collapses the mantissa when decimals == 0 (e.g. "1e0").
+    // Keep mantissa as-is; fix up the exponent shape only.
+    let (sign_char, abs_exp) = if exp < 0 {
+        ('-', (-exp) as u32)
+    } else {
+        ('+', exp as u32)
+    };
+    // OTP / C printf min exponent width = 2 digits (e+00, e+09, e+123).
+    format!("{mantissa}e{sign_char}{abs_exp:02}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_float;
+    use super::{format_float, format_float_scientific};
 
     /// Golden values captured from the mise-pinned OTP 29.0.1 via
     /// `erl -noshell -eval 'io:format("~w~n",[F]), halt().'`.
@@ -299,5 +347,109 @@ mod tests {
         assert_eq!(format_float(f64::NAN), "nan");
         assert_eq!(format_float(f64::INFINITY), "inf");
         assert_eq!(format_float(f64::NEG_INFINITY), "-inf");
+    }
+
+    // Characterisation tests for `format_float_scientific`.
+    //
+    // All expected values captured from the mise-pinned OTP 29.0.1 via
+    // `erl -noshell -eval 'io:format("~s~n",[float_to_list(F,[{scientific,N}])]),halt().'`.
+    //
+    // OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
+    // (`erts_snprintf(buffer, ..., "%.*e", decimals, fp)`).
+    //
+    // These tests guard the hoist: they pass on both the pre-hoist duplicates
+    // and the shared helper, so a divergence between the two copies would have
+    // been caught here.
+
+    /// `decimals = 20` -- the legacy `float_to_list/1` path and
+    /// `lists:concat/1` float element path. All from OTP 29.0.1.
+    const SCIENTIFIC_20: &[(f64, &str)] = &[
+        (1.0, "1.00000000000000000000e+00"),
+        (-0.25, "-2.50000000000000000000e-01"),
+        (1.5, "1.50000000000000000000e+00"),
+        // Single-digit OTP exponent is padded to two: e-05, not e-5.
+        (1.0e-5, "1.00000000000000008180e-05"),
+        (1.0e10, "1.00000000000000000000e+10"),
+        // Three-digit exponents work.
+        (1.0e100, "1.00000000000000001590e+100"),
+        (1.0e-100, "1.00000000000000001999e-100"),
+        // Positive single-digit exponent padded to two: Rust emits e9, fixed to e+09.
+        (9.9e9, "9.90000000000000000000e+09"),
+        (0.0, "0.00000000000000000000e+00"),
+    ];
+
+    /// `decimals = 4` -- spot-checks OTP exponent boundary cases.
+    const SCIENTIFIC_4: &[(f64, &str)] = &[
+        (1.0, "1.0000e+00"),
+        (1.5, "1.5000e+00"),
+        // Single-digit exponent padded to two digits.
+        (1.5e9, "1.5000e+09"),
+        (1.5e-9, "1.5000e-09"),
+        // Double-digit exponent unchanged.
+        (1.5e99, "1.5000e+99"),
+        (1.5e-99, "1.5000e-99"),
+        (0.0, "0.0000e+00"),
+        (-2.718e5, "-2.7180e+05"),
+    ];
+
+    /// `decimals = 0` -- OTP omits the decimal point when no fractional digits.
+    const SCIENTIFIC_0: &[(f64, &str)] = &[
+        (1.0, "1e+00"),
+        (0.0, "0e+00"),
+        (-1.5, "-2e+00"),
+        (1.0e10, "1e+10"),
+    ];
+
+    #[test]
+    fn format_float_scientific_20_matches_otp() {
+        for (input, expected) in SCIENTIFIC_20 {
+            let got = format_float_scientific(*input, 20);
+            assert_eq!(
+                &got, expected,
+                "format_float_scientific({input:?}, 20) = {got:?}, OTP 29.0.1 expects {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_float_scientific_4_matches_otp() {
+        for (input, expected) in SCIENTIFIC_4 {
+            let got = format_float_scientific(*input, 4);
+            assert_eq!(
+                &got, expected,
+                "format_float_scientific({input:?}, 4) = {got:?}, OTP 29.0.1 expects {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_float_scientific_0_matches_otp() {
+        for (input, expected) in SCIENTIFIC_0 {
+            let got = format_float_scientific(*input, 0);
+            assert_eq!(
+                &got, expected,
+                "format_float_scientific({input:?}, 0) = {got:?}, OTP 29.0.1 expects {expected:?}"
+            );
+        }
+    }
+
+    /// Guard test: single-digit exponent (raw Rust `e5`, `e-5`) is padded to two
+    /// digits (`e+05`, `e-05`). This value would have caught a divergence between
+    /// the `construction.rs` copy (hardcoded decimals=20) and any variant that
+    /// accidentally dropped the `:02` padding.
+    #[test]
+    fn single_digit_exponent_is_padded_to_two_digits() {
+        // OTP: "1.00000000000000008180e-05" -- exponent is "-05", not "-5".
+        let got = format_float_scientific(1.0e-5, 20);
+        assert!(
+            got.contains("e-05"),
+            "expected two-digit exponent 'e-05' in {got:?}"
+        );
+        // Positive single-digit exponent: "1.5000e+09".
+        let got2 = format_float_scientific(1.5e9, 4);
+        assert!(
+            got2.contains("e+09"),
+            "expected two-digit exponent 'e+09' in {got2:?}"
+        );
     }
 }

@@ -321,7 +321,10 @@ The crate is `Status: ready`. The shipped surface as of v0.5:
   algebraic property suite (`tests/term_ordering_property.rs`).
 - Binary match (`BinaryMatchContext`) and construct (`BinaryBuilder`)
   surfaces with bit-exact integer/float/UTF handling against OTP's
-  `erl_bits.c`; `format_float` matching OTP's Ryu `to_chars` layout.
+  `erl_bits.c`; `format_float` matching OTP's Ryu `to_chars` layout;
+  `format_float_scientific` for OTP-faithful C `printf("%.*e")` output
+  (the shared implementation behind `erlang:float_to_list/1,2`'s scientific
+  path and `lists:concat/1`'s float element path).
 - Constructed-input conversion round-trips and the property suite cover
   the term surface. ETF round-trip real-fixture tests via `erly-etf`
   remain a v0.6-IN follow-on (no conversion consumer yet; see Open
@@ -357,7 +360,10 @@ to certify against.
   `=:=`/`==` semantics, the Hash/Eq contract, fun local-vs-external
   rules, map comparison, and bit-exact binary match/construct paths.
   The float / f16 golden values are pinned against the mise-pinned OTP
-  (`float_fmt.rs`, `binary_builder.rs`).
+  (`float_fmt.rs`, `binary_builder.rs`). `float_fmt.rs` also covers
+  `format_float_scientific` with OTP-verified golden tables at three
+  precision levels (decimals 0, 4, 20), including exponent-padding
+  boundary cases.
 - **Property tests**: `tests/term_ordering_property.rs` checks the
   algebraic order invariants (reflexivity, antisymmetry, transitivity,
   totality) over generated terms, plus deep-cons-chain regression tests

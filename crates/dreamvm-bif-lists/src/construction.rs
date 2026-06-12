@@ -4,7 +4,7 @@
 //! `subtract/2`, `delete/2`, `droplast/1`, `duplicate/2`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{Repr, Term, format_float_scientific};
 use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
@@ -368,7 +368,7 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             // float_to_list/1 semantics: C `%.20e` scientific form.
             // OTP source: `lib/stdlib/src/lists.erl:1285`
             // `thing_to_list(X) when is_float(X) -> float_to_list(X)`.
-            let s = float_to_list_scientific20(f);
+            let s = format_float_scientific(f, 20);
             for byte in s.bytes() {
                 out.push(Term::from(byte as i64));
             }
@@ -388,35 +388,6 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
-}
-
-/// Format a finite `f64` as `erlang:float_to_list/1` does: C `%.20e`
-/// scientific notation with a signed, two-or-more-digit exponent.
-///
-/// `1.5` -> `"1.50000000000000000000e+00"`, `-0.25` ->
-/// `"-2.50000000000000000000e-01"`. Rust's `{:.20e}` omits the exponent
-/// sign and the two-digit minimum width, so we fix up the exponent shape.
-///
-/// OTP source: `erts/emulator/beam/bif.c::float_to_list_1` ->
-/// `sys_double_to_chars_ext` (`erts_snprintf(..., "%.*e", 20, fp)`).
-///
-/// NOTE: `dreamvm-bif-erlang::stdlib::format_scientific_otp` carries the
-/// identical exponent fix-up. Hoisting one copy into `dreamvm-term`
-/// (a shared dep of both crates) is a cross-crate cleanup for a follow-up.
-fn float_to_list_scientific20(f: f64) -> String {
-    let rust = format!("{f:.20e}");
-    let (mantissa, exp_str) = rust
-        .split_once('e')
-        .expect("Rust's {:e} formatter always emits an 'e'");
-    let exp: i32 = exp_str
-        .parse()
-        .expect("Rust emits a signed integer exponent");
-    let (sign_char, abs_exp) = if exp < 0 {
-        ('-', (-exp) as u32)
-    } else {
-        ('+', exp as u32)
-    };
-    format!("{mantissa}e{sign_char}{abs_exp:02}")
 }
 
 // ---------------------------------------------------------------------------
