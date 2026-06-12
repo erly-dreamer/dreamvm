@@ -91,6 +91,8 @@ pub enum StubSubstrateOp {
     SpawnReply {
         /// The request ref replied to.
         request_ref: Ref,
+        /// The requester pid the reply was routed to (OTP `DOP_SPAWN_REPLY` `To`).
+        requester: Pid,
         /// `true` for `Accepted`, `false` for `Refused`.
         accepted: bool,
     },
@@ -349,12 +351,17 @@ impl NodeSubstrate for StubSubstrate {
     fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
+        requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
-        // The stub does no wire dispatch; it records the host's accept/refuse
-        // decision so a cross-substrate test can assert the routing.
+        // The stub does no wire dispatch and keeps no out-of-band reply slot, so
+        // the requester it routes the reply to is exactly the host-supplied
+        // `requester` (OTP `DOP_SPAWN_REPLY` `To`) -- the DREAM stash-free shape.
+        // It records the host's accept/refuse decision and the requester so a
+        // cross-substrate test can assert the routing.
         self.log.record(StubSubstrateOp::SpawnReply {
             request_ref: request_ref.clone(),
+            requester: requester.clone(),
             accepted: matches!(response, SpawnResponse::Accepted { .. }),
         });
         Ok(())

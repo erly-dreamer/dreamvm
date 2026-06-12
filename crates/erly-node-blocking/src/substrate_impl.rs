@@ -114,8 +114,14 @@ impl NodeSubstrate for Node {
     fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
+        _requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
+        // `Node` stashes the requester (`to`) in its keyed reply context, which
+        // it must keep for the deferred-reply timeout sweep that fires with no
+        // host call to supply a requester; that stashed copy is authoritative and
+        // equals the host-supplied `_requester` (OTP `DOP_SPAWN_REPLY` `To`). The
+        // param exists for stash-free substrates (DREAM); here it is redundant.
         Node::reply_spawn_request(self, request_ref, response)
     }
 }

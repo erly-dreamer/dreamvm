@@ -195,7 +195,11 @@ impl<S: NodeSubstrate> EchoHost<S> {
                 // host must reply by `request.ref_` or the requester's spawn
                 // monitor times out.
                 let (pid, _mailbox) = substrate.spawn_local(SpawnOptions::default())?;
-                substrate.reply_spawn_request(&request.ref_, SpawnResponse::Accepted { pid })?;
+                substrate.reply_spawn_request(
+                    &request.ref_,
+                    &request.from,
+                    SpawnResponse::Accepted { pid },
+                )?;
                 self.observations
                     .push(EchoObservation::SpawnRequestReplied { accepted: true });
             }

@@ -837,13 +837,18 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
 pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
 
+    // The requester pid (OTP `DOP_SPAWN_REPLY` `To`) the host threads through
+    // from `request.from`. A synthetic pid stands in here -- the ref is unknown
+    // to every substrate's stash, so the call is a no-op regardless of routing.
+    let requester: Pid = s.local_pid();
+
     // Accepted path: a freshly-spawned pid as the reply payload.
     let request_ref = s.local_ref();
     let (pid, _mb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn for spawn reply");
     assert!(
-        s.reply_spawn_request(&request_ref, SpawnResponse::Accepted { pid })
+        s.reply_spawn_request(&request_ref, &requester, SpawnResponse::Accepted { pid })
             .is_ok(),
         "reply_spawn_request(Accepted) must return Ok even for an unknown ref \
          (no pending stash entry -- no-op, not an error)"
@@ -853,7 +858,7 @@ pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let request_ref2 = s.local_ref();
     let reason = Atom::known("system_limit");
     assert!(
-        s.reply_spawn_request(&request_ref2, SpawnResponse::Refused { reason })
+        s.reply_spawn_request(&request_ref2, &requester, SpawnResponse::Refused { reason })
             .is_ok(),
         "reply_spawn_request(Refused) must return Ok even for an unknown ref"
     );

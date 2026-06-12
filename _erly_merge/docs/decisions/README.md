@@ -208,7 +208,10 @@ one that links the old.
   `erly-node-blocking`'s synchronous `SpawnHandler` install
   replaced by the event model (public `SpawnHandler` /
   `SpawnDecision` / `NodeConfig::spawn_handler` removed).
-  Retrofits `erly-erpc-host-blocking`.
+  Retrofits `erly-erpc-host-blocking`. **Amended 2026-06-12:**
+  `reply_spawn_request` carries a `requester: &Pid` (OTP
+  `DOP_SPAWN_REPLY` `To`, `request.from`), unrecoverable from the
+  ref alone, so a stash-free foreign substrate can route the reply.
 - [0036](0036-host-crate-oracle-carve-out.md) -- Amends ADR 0008
   for host crates (parallel to ADR 0010 for view crates and ADR
   0016 for adapter crates). Host crates that answer OTP wire

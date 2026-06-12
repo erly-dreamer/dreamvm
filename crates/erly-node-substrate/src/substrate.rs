@@ -159,7 +159,7 @@ pub trait NodeSubstrate {
     ) -> Result<(), Self::Error>;
 
     /// Reply to an inbound [`SpawnRequest`](crate::SpawnRequest), identified by
-    /// its request ref.
+    /// its request ref, delivering the reply to `requester`.
     ///
     /// The substrate stashed a reply slot when it surfaced
     /// [`SubstrateEvent::SpawnRequest`](crate::SubstrateEvent::SpawnRequest); this
@@ -167,9 +167,27 @@ pub trait NodeSubstrate {
     /// consumes the slot. Replying to an unknown ref (already replied, or never
     /// requested) is a no-op. The host owns the accept/refuse decision; the
     /// substrate owns the wire dispatch.
+    ///
+    /// `requester` is the pid that issued the `spawn_request` -- the value the
+    /// host already holds as `request.from` from the surfaced
+    /// [`SpawnRequest`](crate::SpawnRequest). OTP's reply control frame is
+    /// `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` (`erts/emulator/beam/dist.c`
+    /// `erts_dsig_send_spawn_reply`, sourced from `parent_id` in
+    /// `erl_process.c`'s `erts_send_local_spawn_reply`), where `To` is the
+    /// requester pid the reply must be routed back to. That `To` is **not**
+    /// recoverable from `request_ref` alone, so the host threads it here: a
+    /// stash-free substrate (one that surfaces the event without keeping an
+    /// out-of-band slot keyed by ref -- e.g. a foreign scheduler) needs it to
+    /// build the frame and route the reply, otherwise the requester's
+    /// `receive {spawn_reply, Ref, ...}` would hang. A substrate that *does*
+    /// stash the requester alongside the ref (the native `Node` drivers stash a
+    /// reply context keyed by ref, which they also need for the deferred-reply
+    /// timeout sweep that has no host call to supply a requester) may treat its
+    /// own stashed copy as authoritative; the two are the same pid.
     fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
+        requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error>;
 }

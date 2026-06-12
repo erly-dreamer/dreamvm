@@ -615,10 +615,14 @@ impl Node {
     /// a reason atom -- to the requesting peer and consumes the
     /// stashed reply slot. Replying to an unknown ref (already
     /// replied, or never requested) is a no-op. The send is
-    /// best-effort: a disconnected peer drops silently. Mirrors the
-    /// `NodeSubstrate::reply_spawn_request` trait method (ADR 0035);
-    /// the `Result` matches that signature and is presently always
-    /// `Ok`.
+    /// best-effort: a disconnected peer drops silently. The
+    /// `NodeSubstrate::reply_spawn_request` trait impl delegates here
+    /// (ADR 0035, amended 2026-06-12); the trait carries an extra
+    /// `requester: &Pid` for stash-free substrates, which this inherent
+    /// method does not need -- it recovers the requester from its
+    /// ref-keyed `SpawnRequestHandle` stash (also used by the deferred-
+    /// reply timeout sweep, which has no host-supplied requester). The
+    /// `Result` is presently always `Ok`.
     pub fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,

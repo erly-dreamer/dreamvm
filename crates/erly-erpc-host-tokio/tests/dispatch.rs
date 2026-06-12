@@ -125,6 +125,7 @@ fn find_reply(stub: &StubSubstrate) -> Option<bool> {
         StubSubstrateOp::SpawnReply {
             request_ref,
             accepted,
+            ..
         } if request_ref == test_ref() => Some(accepted),
         _ => None,
     })

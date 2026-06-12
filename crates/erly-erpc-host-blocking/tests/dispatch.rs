@@ -136,6 +136,7 @@ fn reply_for(request: SpawnRequest) -> Option<bool> {
         StubSubstrateOp::SpawnReply {
             request_ref,
             accepted,
+            ..
         } if request_ref == test_ref() => Some(accepted),
         _ => None,
     })
@@ -153,6 +154,36 @@ fn non_erpc_mfa_is_refused() {
 #[test]
 fn erpc_execute_call_is_accepted() {
     assert_eq!(reply_for(erpc_spawn_request()), Some(true));
+}
+
+/// The host threads `request.from` into `reply_spawn_request` as the requester
+/// (OTP `DOP_SPAWN_REPLY` `To`). A stash-free substrate cannot recover `To` from
+/// the request ref alone, so without this routing the requester's
+/// `receive {spawn_reply, Ref, ...}` would hang. Pins that the recorded reply's
+/// requester is exactly the original `SpawnRequest::from`.
+#[test]
+fn reply_routes_to_request_from_as_requester() {
+    let request = erpc_spawn_request();
+    let expected_requester = request.from.clone();
+
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("ok")), 1);
+    host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request })
+        .expect("handle_event");
+
+    let routed = stub.ops().into_iter().find_map(|op| match op {
+        StubSubstrateOp::SpawnReply {
+            request_ref,
+            requester,
+            ..
+        } if request_ref == test_ref() => Some(requester),
+        _ => None,
+    });
+    assert_eq!(
+        routed.as_ref(),
+        Some(&expected_requester),
+        "reply_spawn_request must be routed to request.from (the OTP DOP_SPAWN_REPLY To)"
+    );
 }
 
 #[test]
@@ -286,6 +317,7 @@ fn reply_for_in(stub: &StubSubstrate) -> Option<bool> {
         StubSubstrateOp::SpawnReply {
             request_ref,
             accepted,
+            ..
         } if request_ref == test_ref() => Some(accepted),
         _ => None,
     })

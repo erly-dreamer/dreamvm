@@ -578,9 +578,11 @@ impl NodeSubstrate for CapturingSubstrate {
     fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
+        requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
-        self.inner.reply_spawn_request(request_ref, response)
+        self.inner
+            .reply_spawn_request(request_ref, requester, response)
     }
 }
 

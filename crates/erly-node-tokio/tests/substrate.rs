@@ -222,10 +222,14 @@ async fn reply_spawn_request_for_unknown_ref_is_noop_ok() {
         &[99, 0, 0],
     )
     .unwrap();
+    // The requester (OTP `DOP_SPAWN_REPLY` `To`) the host threads through; the
+    // ref is unknown to the stash so the call is a no-op regardless.
+    let requester = Pid::new(Atom::known("peer@127.0.0.1"), 7, 0, 1);
     let mut sub = node.substrate().await;
     NodeSubstrate::reply_spawn_request(
         &mut sub,
         &unknown_ref,
+        &requester,
         erly_node_substrate::SpawnResponse::default_refused(),
     )
     .expect("reply to unknown ref must be a no-op Ok");

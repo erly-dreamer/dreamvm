@@ -53,8 +53,9 @@ host implementation.
   by ref.
 - `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
 - `NodeSubstrate::reply_spawn_request(&mut self, request_ref: &Ref,
-  response: SpawnResponse) -> Result<(), Self::Error>`, keyed by the
-  request ref.
+  requester: &Pid, response: SpawnResponse) -> Result<(), Self::Error>`,
+  keyed by the request ref, routing the reply to `requester` (see the
+  2026-06-12 amendment below).
 
 **`erly-node-blocking` architecture change:** the synchronous
 `SpawnHandler` install is removed. Every inbound `SPAWN_REQUEST`
@@ -152,3 +153,54 @@ blocking/tokio asymmetry the original Consequences section flagged.
   are generic over `S: NodeSubstrate`; the `ErpcEvent` type is dropped (no
   tokio-runtime shutdown-event analog of the blocking `PoolShutdown`).
 - Contract test: `crates/erly-node-tokio/tests/substrate.rs`.
+
+## Amended 2026-06-12: `reply_spawn_request` carries the requester pid
+
+`reply_spawn_request` gains a `requester: &Pid` parameter:
+
+```
+fn reply_spawn_request(&mut self, request_ref: &Ref, requester: &Pid,
+                       response: SpawnResponse) -> Result<(), Self::Error>;
+```
+
+**Why.** OTP's distributed spawn-reply control frame is
+`{DOP_SPAWN_REPLY, Ref, To, Flags, From}` (`erts/emulator/beam/dist.c`
+`erts_dsig_send_spawn_reply` lines 1881-1899; `To` sourced from `parent_id` in
+`erl_process.c` `erts_send_local_spawn_reply` lines 13104-13108). `To` is the
+pid that issued the `spawn_request` -- the process whose
+`receive {spawn_reply, Ref, ...}` is blocked. It is a distinct datum from the
+spawn ref and is **not** recoverable from `request_ref` alone.
+
+The original seam keyed the reply purely by `request_ref`, leaving each
+substrate to recover the requester from its own out-of-band stash. That works
+for the native `Node` drivers (`erly-node-{blocking,tokio}`), which stash a
+`SpawnRequestHandle` keyed by ref carrying `to: Pid` -- a stash they must keep
+anyway for the deferred-reply timeout sweep, which fires with no host call to
+supply a requester. It does **not** work for a **stash-free** substrate: a
+foreign scheduler (DREAM's `NodeSubstrate` shape) that surfaces
+`SubstrateEvent::SpawnRequest` and replies by ref without retaining a per-ref
+slot has no way to reconstruct `To`, so the requester hangs.
+
+The host always holds the requester: it is `request.from` from the surfaced
+`SpawnRequest` (already a field; **no value-type change is needed**). Threading
+it through the reply op makes the seam contract self-sufficient -- a substrate
+need not duplicate the ref-keyed stash to answer a reply -- and is faithful to
+OTP's frame, which carries `To` explicitly rather than deriving it.
+
+**Implementor guidance.** A stash-free substrate uses `requester` directly as
+the `To` of the reply frame. A substrate that already stashes the requester
+keyed by ref (the native `Node` drivers) may treat its stashed copy as
+authoritative and ignore the param; the two are the same pid. The native
+drivers' inherent `Node::reply_spawn_request` / `NodeCore::reply_spawn_request`
+keep their 2-arg shape (the stale-request sweep shares that path and has no
+host-supplied requester); only the `NodeSubstrate` trait impl gains the param.
+
+Call sites updated: `erly-erpc-host-{blocking,tokio}` pass `&request.from`. The
+conformance `StubSubstrate` records the routed requester
+(`StubSubstrateOp::SpawnReply { requester, .. }`); a new
+`erly-erpc-host-blocking` dispatch test
+(`reply_routes_to_request_from_as_requester`) pins that the host routes the
+reply to `request.from`.
+
+This unblocks DREAM's cluster-path erpc host (DREAM ADR 0015 amendment,
+Decision 2b), whose foreign-scheduler substrate is stash-free.

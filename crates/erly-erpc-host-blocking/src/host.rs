@@ -247,7 +247,11 @@ impl ErpcHost {
             Ok(c) => c,
             Err(reason) => {
                 substrate
-                    .reply_spawn_request(&request.ref_, SpawnResponse::Refused { reason })
+                    .reply_spawn_request(
+                        &request.ref_,
+                        &request.from,
+                        SpawnResponse::Refused { reason },
+                    )
                     .map_err(ErpcHostError::Substrate)?;
                 return Ok(());
             }
@@ -266,12 +270,20 @@ impl ErpcHost {
         // `erpc:call` fails fast (erpc.erl result/4 line 1387).
         if self.work_tx.send(item).is_err() {
             substrate
-                .reply_spawn_request(&request.ref_, SpawnResponse::default_refused())
+                .reply_spawn_request(
+                    &request.ref_,
+                    &request.from,
+                    SpawnResponse::default_refused(),
+                )
                 .map_err(ErpcHostError::Substrate)?;
             events.push(ErpcEvent::PoolShutdown);
         } else {
             substrate
-                .reply_spawn_request(&request.ref_, SpawnResponse::Accepted { pid })
+                .reply_spawn_request(
+                    &request.ref_,
+                    &request.from,
+                    SpawnResponse::Accepted { pid },
+                )
                 .map_err(ErpcHostError::Substrate)?;
         }
         Ok(())

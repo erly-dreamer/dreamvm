@@ -155,12 +155,23 @@ API in `docs/crates/erly-node-blocking.md`):
 
 - **Inbound spawn-request reply** (non-blocking; added by the
   `erly-erpc-host-blocking` retrofit, ADR 0035):
-  - `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse)
-    -> Result<(), Self::Error>` -- answer an inbound
+  - `reply_spawn_request(&mut self, request_ref: &Ref, requester: &Pid,
+    response: SpawnResponse) -> Result<(), Self::Error>` -- answer an inbound
     `SubstrateEvent::SpawnRequest` by ref (accept with the spawned pid, or
-    refuse). The substrate owns the stashed reply context; the host owns the
-    accept/refuse decision. The inbound counterpart of `reply_gen_call`'s
-    outbound reply.
+    refuse), routing the reply to `requester`. The substrate owns the stashed
+    reply context; the host owns the accept/refuse decision. The inbound
+    counterpart of `reply_gen_call`'s outbound reply. `requester` is the pid the
+    host already holds as `request.from`: OTP's reply control frame is
+    `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` (`erts/emulator/beam/dist.c`
+    `erts_dsig_send_spawn_reply`, `To` sourced from `parent_id` in
+    `erl_process.c` `erts_send_local_spawn_reply`), and `To` -- the requester the
+    reply routes back to -- is **not** recoverable from `request_ref` alone. A
+    stash-free substrate (a foreign scheduler that surfaces the event without an
+    out-of-band slot keyed by ref) needs it to build the frame, or the
+    requester's `receive {spawn_reply, Ref, ...}` hangs; a substrate that stashes
+    the requester alongside the ref (the native `Node` drivers, which must keep
+    it for the deferred-reply timeout sweep that has no host call) may treat its
+    own copy as authoritative -- the two are the same pid.
 
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
@@ -255,8 +266,10 @@ API in `docs/crates/erly-node-blocking.md`):
   `SPAWN_REQUEST` path -- decode the request, decide accept/refuse, reply -- none
   of which was on the seam. It crosses now as an **event**:
   `SubstrateEvent::SpawnRequest { request: SpawnRequest }` carries the
-  fully-decoded request, and `reply_spawn_request(&Ref, SpawnResponse)` answers
-  it by ref (the substrate owns the stashed reply context). The value types
+  fully-decoded request, and `reply_spawn_request(&Ref, &Pid, SpawnResponse)`
+  answers it by ref, routing the reply to the requester pid (`request.from`,
+  OTP's `DOP_SPAWN_REPLY` `To`, unrecoverable from the ref alone so a stash-free
+  foreign substrate can build the reply frame). The value types
   `SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` were lifted here
   (the `SendTarget` precedent). This replaced `erly-node-blocking`'s synchronous
   `SpawnHandler` install with the event model; the public `SpawnHandler` /

@@ -404,9 +404,11 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
         fn reply_spawn_request(
             &mut self,
             request_ref: &erly_symbols::Ref,
+            requester: &erly_symbols::Pid,
             response: erly_node_substrate::SpawnResponse,
         ) -> Result<(), Self::Error> {
-            self.inner.reply_spawn_request(request_ref, response)
+            self.inner
+                .reply_spawn_request(request_ref, requester, response)
         }
     }
 

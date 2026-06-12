@@ -44,7 +44,8 @@ for the protocol contract.
   - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
     the request args); a non-erpc MFA refuses with reason `system_limit`,
     a malformed argument list refuses with `argument_list_decode_failure`
-    via `substrate.reply_spawn_request(&request.ref_, SpawnResponse::Refused { reason })`.
+    via `substrate.reply_spawn_request(&request.ref_, &request.from, SpawnResponse::Refused { reason })`
+    (the `&request.from` requester is OTP's `DOP_SPAWN_REPLY` `To`).
   - Else allocates `substrate.local_pid()`, replies `Accepted { pid }`, and
     spawns the handler future on a tokio task.
   - There is no shared pending map: decode + decide + reply all happen in one
