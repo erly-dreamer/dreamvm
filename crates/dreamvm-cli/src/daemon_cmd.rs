@@ -2712,11 +2712,12 @@ fn configure_vm_flags(
         scheduler.process_table_mut().set_max_processes(limit);
         tracing::info!(max_processes = limit, "+P: process-table limit set");
     }
+    // +Q: wire into the PortTable limit.
+    // OTP source: `io.c::erts_init_io` sets `port_tab_size` from the +Q value.
     if let Some(n) = vm_flags.max_ports {
-        tracing::info!(
-            max_ports = n,
-            "+Q flag accepted; port-table capacity is fixed at v0.5 (subsystem not yet exposed)"
-        );
+        let limit = n.min(u32::MAX as u64) as u32;
+        scheduler.port_table_mut().set_max_ports(limit);
+        tracing::info!(max_ports = limit, "+Q: port-table limit set");
     }
     if let Some(n) = vm_flags.atom_table_size {
         tracing::info!(

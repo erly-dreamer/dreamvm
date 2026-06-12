@@ -64,16 +64,54 @@ pub struct PortTable {
     /// Exposed via [`Self::data_notify`] so the scheduler can await it when
     /// parked with no runnable processes but open ports exist.
     data_notify: Arc<Notify>,
+    /// Maximum number of simultaneously open ports (`+Q`).
+    ///
+    /// OTP mirrors `sys_max_files()` (the process' `RLIMIT_NOFILE`, i.e.
+    /// `ulimit -n`) when that exceeds `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)`:
+    /// `erts/emulator/beam/io.c::erts_init_io` starts at
+    /// `ERTS_DEFAULT_MAX_PORTS` and raises to `sys_max_files()` when
+    /// `port_tab_size_ignore_files` is false (the no-`+Q` default). On Linux
+    /// with `ulimit -n = 524288`, OTP probes at 524288, so `DEFAULT_MAX_PORTS`
+    /// mirrors that value.
+    ///
+    /// `system_info(port_limit)` reads this field directly so that `+Q` wiring
+    /// and future enforcement share a single source of truth.
+    max_ports: u32,
 }
 
 impl PortTable {
+    /// The default port limit: matches OTP's `sys_max_files()` baseline on
+    /// Linux with `ulimit -n = 524288`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_port.h::ERTS_DEFAULT_MAX_PORTS`
+    /// (`1<<16 = 65536`), raised to `sys_max_files()` in
+    /// `io.c::erts_init_io` when no `+Q` flag is given.
+    ///
+    /// OTP probe (29.0.1, `ulimit -n` = 524288):
+    ///   `erlang:system_info(port_limit)` -> `524288`.
+    pub const DEFAULT_MAX_PORTS: u32 = 524_288;
+
     /// Create an empty port table with a fresh ID generator.
     pub fn new() -> Self {
         Self {
             ports: HashMap::new(),
             id_gen: PortIdGenerator::local(),
             data_notify: Arc::new(Notify::new()),
+            max_ports: Self::DEFAULT_MAX_PORTS,
         }
+    }
+
+    /// The configured port limit (reported by `system_info(port_limit)`).
+    pub fn max_ports(&self) -> u32 {
+        self.max_ports
+    }
+
+    /// Set the maximum port count (from `+Q` / `configure_vm_flags`).
+    ///
+    /// Must be called before any `open_port`; changing it after ports exist
+    /// is safe -- the limit takes effect on the next open attempt.
+    pub fn set_max_ports(&mut self, limit: u32) {
+        self.max_ports = limit;
     }
 
     /// Return the shared port-data wakeup notify.

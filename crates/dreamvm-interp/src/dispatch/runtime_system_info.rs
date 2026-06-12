@@ -75,7 +75,20 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             let count = ctx.table.len() as i64;
             Some(Term::from(count))
         }
-        "process_limit" => Some(Term::from(262_144_i64)),
+        // `process_limit` -- the CONFIGURED `+P` ceiling, not a cosmetic constant.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_process_limit` ->
+        //   `erts_ptab_max(&erts_proc)` (the live table's configured maximum).
+        //
+        // OTP default: `ERTS_DEFAULT_MAX_PROCESSES = 1 << 20 = 1048576`
+        //   (`erts/emulator/beam/erl_process.h`).
+        //
+        // OTP probe (29.0.1): `erlang:system_info(process_limit)` -> `1048576`.
+        //
+        // `ProcessTable::DEFAULT_MAX_PROCESSES` is already 1048576 and the table
+        // enforces it at spawn time. Reading the live value here means `+P` wiring
+        // and `system_info` stay in sync automatically.
+        "process_limit" => Some(Term::from(ctx.table.max_processes() as i64)),
         "schedulers" | "schedulers_online" => {
             let n = ctx
                 .scheduler_info
@@ -185,10 +198,27 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(count))
         }
 
-        // `port_limit` -- maximum open ports. OTP default: 65536
-        // (`port_tab_size` in `erl_init.c`).
-        // OTP source: `erl_bif_info.c::system_info_1` `am_port_limit`.
-        "port_limit" => Some(Term::from(65_536_i64)),
+        // `port_limit` -- the CONFIGURED `+Q` ceiling, read from the live
+        // `PortTable`. Falls back to `PortTable::DEFAULT_MAX_PORTS` (524288)
+        // when no port table is wired into this ctx (unit-test paths).
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_port_limit` ->
+        //   `erts_ptab_max(&erts_port)` (the live table's configured maximum).
+        //
+        // OTP init: starts at `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)` and
+        // raises to `sys_max_files()` (`RLIMIT_NOFILE`, i.e. `ulimit -n`) in
+        // `io.c::erts_init_io` when no `+Q` flag is given.
+        //
+        // OTP probe (29.0.1, Linux `ulimit -n` = 524288):
+        //   `erlang:system_info(port_limit)` -> `524288`.
+        "port_limit" => {
+            let limit = ctx
+                .port_table
+                .as_ref()
+                .map(|t| t.max_ports() as i64)
+                .unwrap_or(dreamvm_port::PortTable::DEFAULT_MAX_PORTS as i64);
+            Some(Term::from(limit))
+        }
 
         // `memory` -- delegates to erlang:memory/0 (returns proplist).
         // OTP source: `erl_bif_info.c::system_info_1` `am_memory`.
@@ -834,6 +864,123 @@ mod tests {
             Some(Term::from(0_i64)),
             "system_info(max_heap_size) size key must be 0 (no limit)"
         );
+    }
+
+    /// `system_info(process_limit)` reports the CONFIGURED maximum, not a
+    /// cosmetic constant.
+    ///
+    /// OTP source: `erl_bif_info.c::system_info_1` `am_process_limit` ->
+    ///   `erts_ptab_max(&erts_proc)`.
+    ///
+    /// OTP default: `ERTS_DEFAULT_MAX_PROCESSES = 1 << 20 = 1048576`
+    ///   (`erts/emulator/beam/erl_process.h`).
+    ///
+    /// OTP probe (29.0.1):
+    ///   `erlang:system_info(process_limit)` -> `1048576`.
+    ///
+    /// The prior hardcoded 262144 was wrong: `ProcessTable::DEFAULT_MAX_PROCESSES`
+    /// is already 1048576, so the BIF must read it from the live table rather
+    /// than carrying a stale constant.
+    #[test]
+    fn process_limit_matches_otp_default_and_reflects_configured_cap() {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        // Default: must match OTP's ERTS_DEFAULT_MAX_PROCESSES = 1 048 576.
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let t =
+            super::system_info_value("process_limit", &ctx).expect("process_limit must be Some");
+        match &t.0 {
+            Repr::Int(n) => assert_eq!(
+                *n, 1_048_576_i64,
+                "process_limit must be 1048576 (OTP ERTS_DEFAULT_MAX_PROCESSES); \
+                 was hardcoded 262144 before the fix"
+            ),
+            other => panic!("process_limit must be Repr::Int, got {other:?}"),
+        }
+    }
+
+    /// `system_info(process_limit)` must reflect a custom cap set via
+    /// `set_max_processes` (mirrors OTP's `+P` flag wiring into `erts_ptab_max`).
+    #[test]
+    fn process_limit_reflects_set_max_processes() {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        process_table.set_max_processes(131_072);
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let t =
+            super::system_info_value("process_limit", &ctx).expect("process_limit must be Some");
+        match &t.0 {
+            Repr::Int(n) => assert_eq!(
+                *n, 131_072_i64,
+                "process_limit must reflect custom set_max_processes(131072)"
+            ),
+            other => panic!("process_limit must be Repr::Int, got {other:?}"),
+        }
+    }
+
+    /// `system_info(port_limit)` reports the CONFIGURED maximum from the live
+    /// `PortTable`. With no port table wired (unit-test ctx), falls back to
+    /// `PortTable::DEFAULT_MAX_PORTS` (524288 on Linux -- the `sys_max_files()`
+    /// value OTP uses when no `+Q` is given, matching `ulimit -n` = 524288 on
+    /// this system).
+    ///
+    /// OTP source: `erl_bif_info.c::system_info_1` `am_port_limit` ->
+    ///   `erts_ptab_max(&erts_port)`.
+    ///
+    /// OTP probe (29.0.1, Linux, `ulimit -n` = 524288):
+    ///   `erlang:system_info(port_limit)` -> `524288`.
+    ///
+    /// `erts/emulator/beam/io.c::erts_init_io`: starts from
+    /// `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)` and raises to `sys_max_files()`
+    /// (the process' `RLIMIT_NOFILE`) if larger -- hence 524288 on this system.
+    ///
+    /// The prior hardcoded 65536 was wrong on two counts:
+    ///   (a) Nothing in DREAM enforces 65536 -- `PortTable` had no cap field at all.
+    ///   (b) The BIF was not reading the live table, so `+Q` had no effect on the
+    ///       reported value.
+    #[test]
+    fn port_limit_matches_otp_default() {
+        // With no port table wired into ctx, system_info(port_limit) falls back
+        // to PortTable::DEFAULT_MAX_PORTS.
+        let t = si("port_limit").expect("port_limit must be Some");
+        match &t.0 {
+            Repr::Int(n) => assert_eq!(
+                *n,
+                dreamvm_port::PortTable::DEFAULT_MAX_PORTS as i64,
+                "port_limit fallback must be PortTable::DEFAULT_MAX_PORTS = {}",
+                dreamvm_port::PortTable::DEFAULT_MAX_PORTS,
+            ),
+            other => panic!("port_limit must be Repr::Int, got {other:?}"),
+        }
+    }
+
+    /// `system_info(port_limit)` reflects `set_max_ports` on the live table
+    /// (mirrors `+Q` wiring).
+    #[test]
+    fn port_limit_reflects_set_max_ports() {
+        use dreamvm_port::PortTable;
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut port_table = PortTable::new();
+        port_table.set_max_ports(32_768);
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.port_table = Some(&mut port_table);
+
+        let t = super::system_info_value("port_limit", &ctx).expect("port_limit must be Some");
+        match &t.0 {
+            Repr::Int(n) => assert_eq!(
+                *n, 32_768_i64,
+                "port_limit must reflect custom set_max_ports(32768)"
+            ),
+            other => panic!("port_limit must be Repr::Int, got {other:?}"),
+        }
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
