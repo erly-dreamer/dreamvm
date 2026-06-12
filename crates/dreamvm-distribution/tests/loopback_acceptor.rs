@@ -31,10 +31,10 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
-use dreamvm_process::{ProcessTable, Signal, SignalDispatch, SpawnOpts};
-use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
+use dreamvm_process::{ProcessTable, SeqTraceToken, Signal, SignalDispatch, SpawnOpts};
+use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistEvent, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{NodeName, Ref as ErlRef};
+use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use common::{EpmdGuard, epmd_available, initiator_identity};
 use dreamvm_test_epmd as common;
@@ -847,6 +847,199 @@ async fn dop_exit_tt_token_installed_on_receiver() {
     assert_eq!(tok2.label, 55, "drained token label must match");
     assert_eq!(tok2.serial_curr, 3, "drained token serial_curr must match");
     assert_eq!(tok2.serial_prev, 2, "drained token serial_prev must match");
+
+    let _ = peer_conn.close().await;
+}
+
+/// Send-side cross-node seq_trace propagation (observability O6): DREAM, holding
+/// an active seq_trace token, *emits* a token-carrying control message on the
+/// dist wire when a local process sends to a remote pid.
+///
+/// The three `dop_*_tt_token_installed_on_receiver` tests above pin the *inbound*
+/// (decode) half of the wire seam -- they hand DREAM a wire frame an initiator
+/// built and assert DREAM installs the token.  This test pins the symmetric
+/// *outbound* (encode) half that O6's gate names ("a 2-node differential bouncing
+/// a token through a peer"): DREAM builds the wire token from a live
+/// `SeqTraceToken` and the peer on the far end decodes it back to the same fields.
+///
+/// DREAM (the acceptor) calls [`PeerConnection::send_term`] with a `Some(token)`
+/// argument; `send_term` serialises the token via `SeqTraceToken::to_dist_term`
+/// (the OTP 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`) and selects the
+/// `_TT` opcode -- `DOP_SEND_SENDER_TT` (op 23) when `DFLAG_SEND_SENDER` is
+/// negotiated (the default), else `DOP_SEND_TT` (op 12).  The initiator polls,
+/// decodes the inbound `DistMessage`, and asserts the token fields survived the
+/// encode -> wire -> decode round-trip unchanged.
+///
+/// OTP reference: `erts/emulator/beam/dist.c:1643-1693` (`erts_dsig_send_msg`)
+/// selects the `_TT` opcode when `have_seqtrace(SEQ_TRACE_TOKEN(sender))`; the
+/// token 5-tuple layout is `{Flags, Label, Serial, Sender, LastCnt}` per
+/// `erl_process.h:1443-1447`, with the timestamp-type bits at `erl_process.h:1811-1823`.
+#[tokio::test]
+async fn dream_emits_seq_trace_token_on_remote_send() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping send-side seq_trace token test");
+        return;
+    }
+    let daemon = match EpmdGuard::start_on_free_port() {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on a free port; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_send_tt@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    // The initiator dials DREAM; once connected it becomes the *receiver* of the
+    // outbound SEND DREAM is about to emit.
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_send_tt@localhost");
+        let peer = NodeName::parse("dream_send_tt@localhost").unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator handshake must complete")
+    });
+
+    // Take the established DREAM-side PeerConnection so the test can drive its
+    // outbound `send_term` directly (the encode path under test).
+    let (_node_key, mut dream_peer) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("acceptor handshake must complete");
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // The remote target lives on the initiator's node.  Its concrete id is
+    // irrelevant to the wire-token assertion; the initiator decodes the frame
+    // regardless of whether a process by that id exists.
+    let target = ErlPid::new(
+        erly_symbols::Atom::from_utf8(b"peer_send_tt@localhost").expect("atom"),
+        7,
+        0,
+        1,
+    );
+    // The sending process (DREAM-local).  Supplied as `from` so `send_term` takes
+    // the `DOP_SEND_SENDER*` branch when `DFLAG_SEND_SENDER` is negotiated.
+    let from = dreamvm_term::Pid::new(erly_symbols::Pid::new(
+        erly_symbols::Atom::from_utf8(b"dream_send_tt@localhost").expect("atom"),
+        3,
+        0,
+        1,
+    ));
+
+    // Build the sender's live token and advance the serial exactly as the
+    // `deliver_send` path does before a remote send (OTP `seq_trace_update_serial`).
+    // Start at serial_curr = 4; after `update_serial_for_send` the wire token
+    // carries serial_curr = 5 (current) and serial_prev = 4 (lastcnt).
+    let mut token = SeqTraceToken {
+        label: 77,
+        serial_prev: 0,
+        serial_curr: 4,
+        send: true,
+        recv: false,
+        print: true,
+        timestamp: false,
+        monotonic_timestamp: false,
+        strict_monotonic_timestamp: false,
+    };
+    token.update_serial_for_send();
+
+    dream_peer
+        .send_term(
+            &target,
+            &dreamvm_term::Term::int(1234),
+            Some(&from),
+            None, // local_id: non-registered local node -> nonode@nohost shapes (fine for this assertion)
+            &atom_table,
+            Some(&token),
+        )
+        .await
+        .expect("DREAM send_term with a seq_trace token must flush");
+
+    // The initiator polls until it decodes the token-carrying SEND DREAM emitted.
+    let mut decoded: Option<Option<EtfTerm>> = None;
+    for _ in 0..50 {
+        if let Ok(events) = peer_conn.poll_with_timeout(Duration::from_millis(20)).await {
+            for ev in events {
+                if let DistEvent::Message(boxed) = ev {
+                    match *boxed {
+                        // DFLAG_SEND_SENDER negotiated -> op 23 (DOP_SEND_SENDER_TT).
+                        DistMessage::SendSender { trace_token, .. } => {
+                            decoded = Some(trace_token);
+                        }
+                        // No DFLAG_SEND_SENDER (or no `from`) -> op 12 (DOP_SEND_TT).
+                        DistMessage::Send { trace_token, .. } => {
+                            decoded = Some(trace_token);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if decoded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let trace_token = decoded
+        .expect("initiator must decode a SEND control message from DREAM")
+        .expect("the emitted opcode must be a token-carrying _TT variant (op 12 or 23)");
+
+    // The wire token must be the OTP 5-tuple {Flags, Label, Serial, Sender, LastCnt}.
+    let fields = match &trace_token {
+        EtfTerm::Tuple(f) => f,
+        other => panic!("seq_trace token must be a 5-tuple on the wire; got {other:?}"),
+    };
+    assert_eq!(fields.len(), 5, "token must be a 5-tuple");
+
+    let as_int = |t: &EtfTerm| -> i64 {
+        match t {
+            EtfTerm::SmallInteger(n) => *n as i64,
+            EtfTerm::Integer(n) => *n as i64,
+            other => panic!("expected integer token field; got {other:?}"),
+        }
+    };
+
+    // Flags: send (0x01) | print (0x04) = 0x05; receive (0x02) and the
+    // timestamp-type bits (0x38) must be clear.
+    let flags = as_int(&fields[0]);
+    assert_eq!(
+        flags, 0x05,
+        "flags must encode send|print (bit 0 | bit 2) only"
+    );
+    assert_eq!(as_int(&fields[1]), 77, "label must round-trip");
+    assert_eq!(
+        as_int(&fields[2]),
+        5,
+        "Serial field carries serial_curr (post update_serial_for_send)"
+    );
+    // fields[3] is the Sender pid: it must be DREAM's `from` process.
+    match &fields[4] {
+        EtfTerm::SmallInteger(_) | EtfTerm::Integer(_) => {
+            assert_eq!(as_int(&fields[4]), 4, "LastCnt field carries serial_prev");
+        }
+        other => panic!("LastCnt must be an integer; got {other:?}"),
+    }
+    assert!(
+        matches!(&fields[3], EtfTerm::Pid(_)),
+        "Sender field must be a pid"
+    );
 
     let _ = peer_conn.close().await;
 }

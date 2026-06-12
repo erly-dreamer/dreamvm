@@ -132,8 +132,12 @@ adjacent slice.
    `check_process_code` via the introspection-signal frame scan -- the
    audit false-negative fix; unblocks Phoenix rolling-reload purge
    safety), O4e (remaining cross-process snapshot keys), then O5
-   (IP-tracer port + `:dbg` smoke), O6 (`seq_trace` cross-node), O7
-   (trace differential oracle), O8 (`dreamvm-trace` crate extraction).
+   (IP-tracer port + `:dbg` smoke), O7 (trace differential oracle), O8
+   (`dreamvm-trace` crate extraction). **O6 (`seq_trace` cross-node
+   token propagation) LANDED** -- the token rides the dist `_TT`
+   opcodes, gated by 2-node wire round-trips in both directions. The
+   `seq_trace` *event* surface (system seq tracer + `{seq_trace, ...}`
+   messages, local + cross-node) remains a distinct unbuilt chunk.
 4. **NodeSubstrate C9-C12 (cluster hosts).** **C9 erpc is the next and
    needs an ATOMIC erly+DREAM landing -- see the flagged backlog item.**
    Then C10 (global -- forces the `SubstrateQuery` request/reply escape

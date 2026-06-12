@@ -44,8 +44,9 @@ backlog entries suggested. Verified against the tree on
 | `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
 | `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
 | `erlang:system_profile/2`                 | STUB (config stored, no emission) |
-| `seq_trace` (local set/get/print/serial propagation) | LANDED  |
-| `seq_trace` cross-node token on the dist wire | ABSENT  |
+| `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
+| `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
+| `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | ABSENT (distinct unbuilt chunk -- needs a system-seq-tracer registry + event builder; local AND cross-node alike) |
 | `process_info/1,2` (~40 keys real)        | LANDED  |
 | `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
 | `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
@@ -204,23 +205,47 @@ processes (`~/github/erlang/otp/lib/kernel/src/seq_trace.erl`,
 trace a single request through a gen_server call chain; OTP's
 `seq_trace` + `Phoenix.Tracer`-style causality tools use it.
 
-DREAM has it LANDED locally: `set_token`, `get_token`, `print`,
-`reset_trace`, label/serial/send/receive/timestamp components, with the
-token propagating through local sends (serial increments, sender's
-`serial_curr` becomes receiver's `serial_prev`) and `seq_trace:print`
-firing when `print=true`. The one gap is **cross-node token
-propagation**: a remote send carries no token (the `DOP_SEQ_TRACE_TOKEN`
-control-message augmentation on the dist wire is not emitted).
+DREAM has the **token-propagation** half LANDED, local AND cross-node:
+`set_token`, `get_token`, `print`, `reset_trace`,
+label/serial/send/receive/timestamp components, with the token
+propagating through sends (serial increments, sender's `serial_curr`
+becomes receiver's `serial_prev`) and `seq_trace:print` reporting
+whether it *would* fire. Cross-node, the token rides the dist wire on
+the `_TT` control-message opcodes (O6 -- see below).
+
+A note on the OTP wire mechanism: OTP does **not** ship a standalone
+`DOP_SEQ_TRACE_TOKEN` (op 6) control message in the modern protocol --
+that opcode is unused in the emulator. The token rides as the trailing
+element of the `_TT` control tuples (`DOP_SEND_TT` op 12,
+`DOP_REG_SEND_TT` op 16, `DOP_SEND_SENDER_TT` op 23, and the exit
+variants), which is exactly what DREAM emits. The earlier "wire
+`DOP_SEQ_TRACE_TOKEN` preceding the payload" framing was imprecise; the
+`_TT`-opcode mechanism is the BEAM-faithful one.
+
+The remaining gap is **`seq_trace` event emission** -- the
+`{seq_trace, Label, {send|receive|print, Serial, From, To, Msg}}`
+messages OTP delivers to a *system seq tracer*
+(`seq_trace:set_system_tracer/1`, `erts_get_system_seq_tracer`). DREAM
+emits no such events today, **local or cross-node** -- the token threads
+through the mailbox correctly, but nothing observes it. This is a
+distinct unbuilt chunk (a system-seq-tracer registry plus the event
+builder); it is not a cross-node-specific gap and was never landed
+locally.
 
 **Decision: `seq_trace` is v0.6-IN, including cross-node token
-propagation.** Sequential tracing whose causality silently breaks the
-moment a message crosses a node boundary is a real divergence for a
-*clustered* drop-in BEAM (DREAM's headline workload is clustered
-Phoenix). The cross-node piece is bounded: wire `DOP_SEQ_TRACE_TOKEN`
-(control message `{?DOP_SEQ_TRACE_TOKEN, Token}` preceding the payload)
-on send and reconstruct on receive, mirroring the local
-`apply_inbound_seq_trace_token` path. Sequenced after the local surface
-(done) and gated by a 2-node differential.
+propagation (LANDED, O6).** Sequential tracing whose causality silently
+breaks the moment a message crosses a node boundary is a real
+divergence for a *clustered* drop-in BEAM (DREAM's headline workload is
+clustered Phoenix). The cross-node piece is bounded and done: the token
+5-tuple `{Flags, Label, Serial, Sender, LastCnt}` is encoded on send
+(`SeqTraceToken::to_dist_term`) and reconstructed on receive
+(`SeqTraceToken::try_from_dist_term` -> `apply_inbound_seq_trace_token`),
+gated by 2-node wire round-trips in both directions (inbound decode +
+outbound encode). The **event-emission** surface (the system seq tracer
++ `{seq_trace, ...}` messages) is a separate v0.6-IN chunk, sequenced
+after O6 -- it lands the *local* events first (the substrate is
+node-agnostic), then the cross-node events fall out of the already-wired
+token plumbing.
 
 ## 4. `process_info/1,2`, `statistics/1`, `scheduler_wall_time`
 
@@ -421,7 +446,11 @@ ADR-0008 regeneration-is-audited rule.
    O3); `busy_port`/`busy_dist_port` (option + message shape LANDED, O3;
    trigger waits on a port busy-queue mechanism); `large_heap` (still
    blocked on the GC-yield fix).
-6. **`seq_trace` cross-node** (`DOP_SEQ_TRACE_TOKEN` on the dist wire).
+6. **`seq_trace` cross-node token propagation** (the token 5-tuple rides
+   the `_TT` dist opcodes; encode + decode + re-establish). **LANDED
+   (O6).** The `seq_trace` *event* emission (system seq tracer +
+   `{seq_trace, ...}` messages, local + cross-node) is a distinct
+   v0.6-IN chunk sequenced after O6.
 7. **Cross-process `process_info` completeness** (`backtrace`,
    `stack_size`, `dictionary`, `catchlevel`, `label`,
    `garbage_collection_info`, live `sequential_trace_token` 5-tuple) --
@@ -639,9 +668,41 @@ real-`.beam`-fixture gate. Dependencies noted.
   port-substrate chunk (out of the interp/bif-erlang trace lane) with no
   message-shape work owed -- the trace tuples it serializes are the same
   ones this chunk delivers to a local tracer process. Tracked as IN item 9.*
-- **O6 -- `seq_trace` cross-node.** `DOP_SEQ_TRACE_TOKEN` on the dist
-  wire (send-side emit + receive-side reconstruct). Gate: a 2-node
-  differential bouncing a token through a peer.
+- **O6 -- `seq_trace` cross-node token propagation. LANDED.** The
+  sender's active `seq_trace` token rides the dist wire on the `_TT`
+  control-message opcodes (`DOP_SEND_TT` op 12, `DOP_REG_SEND_TT` op 16,
+  `DOP_SEND_SENDER_TT` op 23, and the `DOP_EXIT_TT` op 13 exit variant),
+  carried as the trailing 5-tuple `{Flags, Label, Serial, Sender,
+  LastCnt}` (the BEAM-faithful mechanism -- OTP's standalone
+  `DOP_SEQ_TRACE_TOKEN` op 6 is unused in the modern protocol). The
+  flag-bit layout matches OTP exactly: send `0x01`, receive `0x02`,
+  print `0x04`, and the mutually-exclusive timestamp-type field in bits
+  3-5 (`SEQ_TRACE_NOW_TS` `0x08`, `SEQ_TRACE_STRICT_MON_TS` `0x10`,
+  `SEQ_TRACE_MON_TS` `0x20` -- `erl_process.h:1811-1823`,
+  `erl_trace.h:32-34`). Encode: `deliver_send` extracts the sender's
+  token, applies `SeqTraceToken::update_serial_for_send`
+  (`serial_prev <- serial_curr`, `++serial_curr`), and forwards it via
+  `PendingDistSend::trace_token` to `PeerConnection::send_term` /
+  `send_reg`, which serialise it with `SeqTraceToken::to_dist_term` and
+  let the erly encoder pick the `_TT` opcode. Decode: the router threads
+  the inbound token into `ProcessTable::deliver_external_with_token`,
+  which calls `SeqTraceToken::try_from_dist_term` and installs it on the
+  message envelope; on `remove_message` the receiver runs
+  `apply_inbound_seq_trace_token` (OTP `msg_instrs.tab:179`). Gate
+  (2-node, both directions): the `loopback_acceptor.rs` suite pins the
+  inbound decode for all three carrier opcodes
+  (`dop_send_sender_tt_token_installed_on_receiver`,
+  `dop_reg_send_tt_token_installed_on_receiver`,
+  `dop_exit_tt_token_installed_on_receiver`) and the outbound encode
+  (`dream_emits_seq_trace_token_on_remote_send` -- DREAM builds the wire
+  token from a live `SeqTraceToken` and a peer decodes it back to the
+  same fields). *Follow-on (sequenced, not deferred): the `seq_trace`
+  **event** surface -- a system-seq-tracer registry
+  (`seq_trace:set_system_tracer/1`) plus the `{seq_trace, Label,
+  {send|receive|print, ...}}` event builder
+  (`seq_trace_output_generic`, `erl_trace.c:968`). It is node-agnostic:
+  the local events land first, then the cross-node events fall out of
+  the token plumbing this chunk already wired.*
 - **O7 -- Trace differential oracle.** `xtask gen-trace-oracle` +
   committed fixtures (section 7). Promotes the hand-asserted
   trace_hooks / system_monitor tests to a generated, regenerate-audited

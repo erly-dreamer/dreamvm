@@ -13,8 +13,16 @@
 //! BEAM-faithfully, and `seq_trace_print/{1,2}` returns `false` when no
 //! token is set (matching OTP's behaviour for an inactive print flag).
 //!
-//! Cross-node propagation (DOP_SEQ_TRACE_TOKEN augmentation on the dist
-//! wire) is a follow-on backlog entry; remote sends carry no token.
+//! Cross-node propagation is wired (observability O6): a remote send carries
+//! the token as the trailing 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`
+//! on the dist `_TT` opcodes (`DOP_SEND_TT` / `DOP_REG_SEND_TT` /
+//! `DOP_SEND_SENDER_TT` / `DOP_EXIT_TT`), encoded via
+//! `SeqTraceToken::to_dist_term` and decoded via
+//! `SeqTraceToken::try_from_dist_term` (see `dreamvm-distribution`). OTP's
+//! standalone `DOP_SEQ_TRACE_TOKEN` op 6 is unused in the modern protocol; the
+//! `_TT`-opcode carrier is the BEAM-faithful mechanism. What remains unbuilt is
+//! the `seq_trace` *event* surface (`{seq_trace, Label, {send|receive|print,
+//! ...}}` messages to a system seq tracer) -- absent local and cross-node alike.
 //!
 //! OTP source:
 //! - `erts/preloaded/src/erlang.erl::seq_trace/2`, `seq_trace_print/1,2`,

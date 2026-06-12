@@ -90,6 +90,20 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   noproc reply naming the watched name (see the ALTACT_SIG_SEND and MONITOR_P
   entries below).
 - Outgoing control message encode: SEND, REG_SEND.
+- `seq_trace` cross-node token propagation (observability O6): when a local
+  process with an active `seq_trace` token sends to a remote pid / registered
+  name, the token rides the dist wire as the trailing 5-tuple `{Flags, Label,
+  Serial, Sender, LastCnt}` on the `_TT` control-message opcodes
+  (`DOP_SEND_TT` op 12, `DOP_REG_SEND_TT` op 16, `DOP_SEND_SENDER_TT` op 23,
+  `DOP_EXIT_TT` op 13). Encode via `SeqTraceToken::to_dist_term` in
+  `PeerConnection::send_term` / `send_reg`; decode via
+  `SeqTraceToken::try_from_dist_term` on the inbound router path
+  (`deliver_external_with_token`). Flag bits and field layout are OTP-exact
+  (`erl_process.h:1443-1447` + `1811-1823`). The `_TT`-opcode mechanism is the
+  BEAM-faithful carrier; OTP's standalone `DOP_SEQ_TRACE_TOKEN` (op 6) is unused
+  in the modern protocol. The `seq_trace` *event* surface (`{seq_trace, ...}`
+  messages to a system seq tracer) is out of this crate -- it lives in the trace
+  BIF layer and is a distinct unbuilt chunk.
 - Encode-time local-node resolution (v0.5 C4c): a locally-minted pid/port/ref
   (node `nonode@nohost`, the `PidGenerator` boot sentinel) is rewritten to the
   registered node atom + EPMD-assigned creation before erly serialises an
