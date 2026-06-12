@@ -109,16 +109,39 @@ So the v0.6 perf priorities are now CONFIRMED + MEASURED:
    instruction-dispatch + call path, not just cons handling. sieve's
    1513x says the list/cons path ALSO needs a dedicated profiling pass
    within this work (it is far worse than plain call/recursion).
-3. **Substrate (single-stream) is now the phase.** multi-scheduler,
-   GC reduction model, bit-level binaries, Chain A `file_server_2`,
-   the interpreter dispatch-loop perf work, and the `dreamvm-process`
-   per-proc memory floor -- these do NOT parallelize cleanly. The
-   2026-06-12 sessions swept the bounded, crate-disjoint parity /
-   gap-fill / perf-harness backlog ~4-wide to near-exhaustion (the
-   queue is drained: several "open" backlog entries turned out already
-   done, see `docs/process/backlog-stale-audit-2026-06-12.md`). The
-   next phase is a FOCUSED SINGLE STREAM on substrate, not continued
-   fan-out.
+3. **Substrate phase is ACTIVELY EXECUTING 4-wide (2026-06-12).** The
+   parity/gap-fill backlog drained (the stale audit found several "open"
+   entries already done, see `backlog-stale-audit-2026-06-12.md`), so the
+   work pivoted to substrate -- and contrary to the earlier "single
+   stream" expectation, the substrate program DOES parallelize once
+   decomposed. Five analysis/design docs (dispatch, memory, GC/list,
+   scheduler-decomposition, bit-binary) + the master
+   `docs/design/substrate-optimization-roadmap.md` chunk it into
+   crate-disjoint lanes. **Convergent root cause: `Term` is a 56-byte
+   boxed enum (manual Clone/Drop, not immediate)** -- this explains fib
+   125x (boxed Int clones), sieve 1513x (Box-per-cons), AND 248kB/proc
+   (7x OTP's word). LANDED this session (all measured + workspace-green):
+   - Dispatch: A1 (cur_module hoist) + A2 (inline Int arith) -> **fib
+     ~halved** (125x -> ~95x end-to-end, A2 adds ~33% more); A3 (label
+     table) in flight.
+   - Memory: `Task.module`->Arc (-30kB/proc) + young-heap-grow-on-demand
+     (-4kB/proc).
+   - GC: reduction-count differential oracle + **K3 heap-pressure trigger
+     (sieve GC fires 123->8, 15.4x fewer, no contention spikes)**.
+   - Multi-scheduler decomposition: chunks 1-4 of 8 (Arc BifDispatch,
+     scalars->atomics, ETS registry &self, code-server &self) -> the
+     `Arc<Environment>` that closes ring 98x.
+   - Bit-binary: chunks 1-3 of 5 (Repr::BitBinary + match + construct;
+     **9 bs_* opcodes unblocked**); chunks 4-5 (BIFs, ETF) in flight.
+   - ADR 0013 (narrow `Term`) PROPOSED -- the deepest lever (Term 56->8
+     bytes), needs maintainer sign-off (first foundation-tier unsafe +
+     Strict-Provenance + ADR-0008 differential bill). Safe stepping-stone
+     flagged (Alternative B: box large Repr variants 56->16, no unsafe).
+   ROADMAP REMAINING: A4-A5 (toward narrow-Term), decomp 5-8 +
+   multi-scheduler runtime (ring), bit-binary 4-5, GC root-narrowing,
+   the narrow-Term work (gated on the ADR). The orchestration insight:
+   serialize interp/sched-touching chunks (the contention ceiling),
+   branch-stack dependent chunks, split features across disjoint files.
 
 Perf-harness follow-ups: ALL landed this session -- `fib` fixture,
 peak-RSS measurement, the `gen_server` workload (lazy code-server on
