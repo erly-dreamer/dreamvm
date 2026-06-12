@@ -52,23 +52,36 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**v0.6 parallel backlog sweep (ongoing, 2026-06-12).** A 4-agent
-worktree-parallel session is working the BEAM-shaped backlog:
-bounded, crate-disjoint parity / gap-fill chunks integrated
-continuously on `main`, each crate-tested + orchestrator-reviewed,
-with `just preflight` gating wave boundaries. ~26 chunks landed this
-session (git log is the record). The refill queue is the stdlib
-coverage sweep's classified v0.6-IN gaps (`backlog.md` "Stdlib
-coverage sweep (2026-06-12)": `erlang:binary_to_list/3`,
-`list_to_pid/1`, `term_to_iovec/1,2`, binary helpers, ETS paginated
-match / select_reverse -- os env triad + ETS `delete_all_objects` +
-`*_lookup` were in flight at this write) plus per-subsystem parity
-residuals (distributed-spawn monitor option; dense channel-number
-index; the HO-BIF `apply_fun` external-fun gap the pdict fix
-surfaced). Orchestration mechanics (disk-route heavy builds;
-orchestrator reviews since worktree agents can't self-dispatch one)
-are captured in the `feedback_four_agent_disk_routing_orchestration`
-memory.
+**Phase shift: the BEAM-shaped parallel-friendly backlog is largely
+cleared (2026-06-12, ~40 chunks).** A 4-agent worktree-parallel
+session swept the bounded, crate-disjoint parity / gap-fill backlog
+to near-exhaustion (git log is the record): the match-spec parity
+ladder, the full distributed-spawn arc (link+monitor, single-peer +
+daemon, 2-node-acceptance-verified), the entire ETS stdlib family,
+two stdlib coverage sweeps + their gap-fill (os:env, the bif-erlang
+BIF batches, prim_file, the zlib family, EdDSA, mTLS, port-exit,
+jiffy, re/unicode), and daemon/shell UX hygiene -- fixing a long run
+of real BEAM divergences along the way.
+
+**What remains is NOT 4-way-parallel-shaped.** The perf-bar
+measurement (2026-06-12, `docs/process/perf-bar-measurement-2026-06-12.md`)
+found NO CONTINGENT item hard-triggers -- every gate needs a C-BEAM
+comparison or multi-scheduler contention the criterion suite can't
+produce. So the next concrete work is:
+1. **`scripts/perf-throughput.sh` (DREAM-vs-`erl` wall-clock oracle)**
+   -- highest leverage: without it the "within 1.5x C BEAM" bar is
+   unadjudicable. Bounded, parallel-friendly.
+2. **Substrate (single-stream):** multi-scheduler, GC reduction
+   model, bit-level binaries, Chain A `file_server_2`. These don't
+   parallelize cleanly -- reassess whether to keep 4 agents or drop
+   to a focused single stream.
+3. Remaining research threads (Phoenix-under-load, soak, persona
+   loops) -- most need an installed DREAM + Phoenix rig.
+
+Orchestration mechanics (disk-route heavy builds; orchestrator
+reviews since worktree agents can't self-dispatch one; verify each
+slot branch committed before integrating; watch for `rust_out`) are
+in the `feedback_four_agent_disk_routing_orchestration` memory.
 
 ## Up next
 
