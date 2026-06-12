@@ -626,7 +626,18 @@ pub fn collect_dist_events(
                 });
                 Ok(true)
             }
-            MonitorTarget::Name(_) => Ok(false),
+            MonitorTarget::Name(name) => {
+                // The collect path has no ProcessTable; pass the name through as
+                // DemonitorPName for the scheduler's drain to resolve + remove.
+                //
+                // OTP: dist.c:2440-2456 -- `is_atom(watched)` looks up the
+                // name-keyed monitor by ref and deletes it.
+                inbox.push(DistEvent::DemonitorPName {
+                    name: name.as_str().to_owned(),
+                    ref_: ref_.clone().into(),
+                });
+                Ok(true)
+            }
         },
 
         // -------------------------------------------------------------------
@@ -947,17 +958,43 @@ pub fn collect_dist_events(
                     });
                     Ok(true)
                 }
-                // Name- and alias-targeted exits need a ProcessTable to resolve
-                // the target, which the collect path does not have. There is no
-                // `DistEvent::RegExit` / `AliasExit` variant, so these cannot be
-                // represented on the inbox-driven (live node) path and return
-                // `false` here. The synchronous `route_message` path (used by
-                // the single-peer client/server drivers) DOES resolve and
-                // deliver both -- see the `(true, AltactTarget::Name | Alias)`
-                // arms there. Delivering these on the inbox path is a tracked
-                // cross-crate follow-up (new resources `DistEvent` variants +
-                // scheduler drain arms). OTP resolves both and dispatches the
-                // exit (`dist.c:2649-2683`).
+                // Name-targeted exit: the collect path has no ProcessTable, so
+                // it cannot resolve the name. Push DistEvent::RegExit; the
+                // scheduler drain resolves `name` via whereis and pushes the
+                // exit (or drops if the name names no live local pid -- OTP
+                // drops, no noproc reply). EXIT2 semantics (not link-propagated).
+                //
+                // OTP: dist.c:2654-2683 (NAME flag -> whereis; drop if not an
+                // internal pid; EXIT flag -> erts_proc_sig_send_dist_exit).
+                (true, AltactTarget::Name(name)) => {
+                    let reason_term = etf_to_dream(payload, atom_table)
+                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    inbox.push(DistEvent::RegExit {
+                        name: name.as_str().to_owned(),
+                        from: from.clone().into(),
+                        reason: reason_term,
+                    });
+                    Ok(true)
+                }
+                // Alias-targeted exit: carry the alias ref through as
+                // DistEvent::AliasExit; the scheduler drain resolves it in the
+                // alias_table to the owning pid and pushes the exit (or no-op if
+                // the alias is deregistered). EXIT2 semantics.
+                //
+                // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
+                // -> erts_proc_sig_send_dist_exit resolves the alias owner).
+                (true, AltactTarget::Alias(alias)) => {
+                    let reason_term = etf_to_dream(payload, atom_table)
+                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    inbox.push(DistEvent::AliasExit {
+                        alias: alias.clone().into(),
+                        from: from.clone().into(),
+                        reason: reason_term,
+                    });
+                    Ok(true)
+                }
+                // Future AltactTarget variant (the enum is #[non_exhaustive]):
+                // silently drop until DREAM learns to route it.
                 _ => Ok(false),
             }
         }
@@ -1494,6 +1531,77 @@ pub fn apply_events_to_table(
                     table,
                     atom_table,
                 );
+            }
+
+            // RegExit -- ALTACT_SIG_SEND exit (op 37) to a registered name.
+            // Resolve the name; push a direct (not link-propagated) exit if it
+            // names a live local pid. Unresolved name: drop (no noproc reply --
+            // OTP drops the message; `dist.c:2654-2683`).
+            DistEvent::RegExit {
+                name,
+                from,
+                reason: reason_term,
+            } => {
+                let Some(name_idx) = atom_table.by_name(&name) else {
+                    continue;
+                };
+                let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                    continue;
+                };
+                let exit_reason = term_to_exit_reason(reason_term);
+                let signal = Signal::Exit {
+                    from,
+                    reason: exit_reason,
+                    link_exit: false,
+                    normal_kills: false,
+                };
+                if let Some(proc) = table.get_mut(&target) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(target);
+                    outcome.delivered += 1;
+                }
+            }
+
+            // AliasExit -- ALTACT_SIG_SEND exit (op 37) to a process alias.
+            // Resolve the alias owner; push a direct exit. Deregistered alias:
+            // no-op (`dist.c:2649-2683`).
+            DistEvent::AliasExit {
+                alias,
+                from,
+                reason: reason_term,
+            } => {
+                let alias_inner = alias.into_inner();
+                let Some(owner) = table.alias_table.get(&alias_inner).cloned() else {
+                    continue;
+                };
+                let exit_reason = term_to_exit_reason(reason_term);
+                let signal = Signal::Exit {
+                    from,
+                    reason: exit_reason,
+                    link_exit: false,
+                    normal_kills: false,
+                };
+                if let Some(proc) = table.get_mut(&owner) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(owner);
+                    outcome.delivered += 1;
+                }
+            }
+
+            // DemonitorPName -- DOP_DEMONITOR_P to a registered name. Resolve
+            // the name; remove the matching `monitors_in` entry on the named
+            // process. Unresolved name: no-op (`dist.c:2440-2456`).
+            DistEvent::DemonitorPName { name, ref_ } => {
+                let Some(name_idx) = atom_table.by_name(&name) else {
+                    continue;
+                };
+                let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                    continue;
+                };
+                if let Some(proc) = table.get_mut(&target) {
+                    proc.monitors_in.remove(ref_.inner());
+                    outcome.delivered += 1;
+                }
             }
         }
     }
@@ -4353,14 +4461,15 @@ mod tests {
         }
     }
 
-    /// `DEMONITOR_P` with a name target returns `false` (deferred, nothing
-    /// pushed) -- symmetric with the `MONITOR_P` name-target path.
+    /// `DEMONITOR_P` with a name target pushes a `DistEvent::DemonitorPName`
+    /// carrying the name + ref for the scheduler drain to resolve and remove --
+    /// symmetric with the `MONITOR_P` name-target -> `MonitorPName` path.
     ///
-    /// OTP `dist.c case DOP_DEMONITOR_P` likewise routes through the registered-
-    /// name path; DREAM defers it the same way MonitorP name targets defer.
+    /// OTP `dist.c:2440-2456`: `is_atom(watched)` looks up the name-keyed
+    /// monitor by ref and deletes it.
     #[test]
-    fn collect_demonitor_p_name_target_returns_false() {
-        use dreamvm_resources::DistInbox;
+    fn collect_demonitor_p_name_target_pushes_demonitor_p_name_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
 
         let at = atom_table();
         let watcher = make_erl_pid("watcher@host");
@@ -4369,21 +4478,111 @@ mod tests {
         let msg = DistMessage::DemonitorP {
             from: watcher,
             to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
-            ref_,
+            ref_: ref_.clone(),
         };
 
         let (tx, rx) = DistInbox::new();
         let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
-        assert!(
-            !pushed,
-            "DEMONITOR_P with name target must return false (deferred)"
-        );
-        assert!(
-            rx.drain().is_empty(),
-            "no event must be pushed for name target"
-        );
+        assert!(pushed, "DEMONITOR_P with name target must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::DemonitorPName { name, ref_: r } => {
+                assert_eq!(name, "some_name", "name string preserved");
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+            }
+            other => panic!("expected DistEvent::DemonitorPName; got {other:?}"),
+        }
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=true + Name target pushes a
+    /// `DistEvent::RegExit` carrying the name + sender + reason for the
+    /// scheduler drain to resolve (no ProcessTable in the collect path).
+    ///
+    /// OTP: dist.c:2654-2683 (NAME flag -> whereis; EXIT flag ->
+    /// erts_proc_sig_send_dist_exit).
+    #[test]
+    fn collect_altact_name_exit_pushes_reg_exit_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+
+        let msg = DistMessage::AltactSigSend {
+            from: sender.clone(),
+            to: AltactTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        drop(tx);
+
+        assert!(pushed, "ALTACT name-exit must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::RegExit { name, from, reason } => {
+                assert_eq!(name, "myserver", "name preserved");
+                assert_eq!(from.inner(), &sender, "sender pid preserved");
+                assert!(
+                    matches!(&reason.0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "shutdown"),
+                    "reason term preserved as the shutdown atom"
+                );
+            }
+            other => panic!("expected DistEvent::RegExit; got {other:?}"),
+        }
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=true + Alias target pushes a
+    /// `DistEvent::AliasExit` carrying the alias ref + sender + reason.
+    ///
+    /// OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag ->
+    /// erts_proc_sig_send_dist_exit resolves the alias owner).
+    #[test]
+    fn collect_altact_alias_exit_pushes_alias_exit_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+        let alias_ref = make_erl_ref(55);
+
+        let msg = DistMessage::AltactSigSend {
+            from: sender.clone(),
+            to: AltactTarget::Alias(alias_ref.clone()),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        drop(tx);
+
+        assert!(pushed, "ALTACT alias-exit must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::AliasExit {
+                alias,
+                from,
+                reason,
+            } => {
+                assert_eq!(alias.inner(), &alias_ref, "alias ref preserved");
+                assert_eq!(from.inner(), &sender, "sender pid preserved");
+                assert!(
+                    matches!(&reason.0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "kill"),
+                    "reason term preserved as the kill atom"
+                );
+            }
+            other => panic!("expected DistEvent::AliasExit; got {other:?}"),
+        }
     }
 
     /// `MONITOR_P_EXIT` on the wire pushes a `DistEvent::MonitorPExit` with

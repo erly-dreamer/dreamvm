@@ -869,27 +869,42 @@ impl PeerConnection {
     ///
     /// # Wire shape
     ///
-    /// `{DOP_MONITOR_P_EXIT, to_local_pid, watcher, ref, noproc}`:
-    /// `from = to_local_pid` (the non-existent watched process),
-    /// `to = watcher` (the remote pid that sent the original `MONITOR_P`).
+    /// `{DOP_MONITOR_P_EXIT, Watched, watcher, ref, noproc}`:
+    /// `from = Watched`, `to = watcher` (the remote pid that sent the original
+    /// `MONITOR_P`). `Watched` is the *watched name atom* when `watched_name`
+    /// is `Some` (a registered-name monitor) so the watcher delivers the
+    /// immediate `DOWN` as `{Name, Node}`; otherwise it is `to_local_pid` (the
+    /// non-existent watched process) for a pid-target monitor.
     ///
-    /// OTP citation: `dist.c:2379-2412` -- when the target is dead/missing,
-    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` fires.
-    /// `local_id` resolves `to_local_pid` (a `nonode@nohost` sentinel) to
-    /// the registered node + creation before the frame goes out.
+    /// OTP citation: `dist.c:2407` -- when the target is dead/missing,
+    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` fires;
+    /// `watched` is the original target (the name atom for the
+    /// `is_atom(watched)` branch, `dist.c:2367-2371`). `local_id` resolves a
+    /// pid-shaped `to_local_pid` (`nonode@nohost` sentinel) to the registered
+    /// node + creation before the frame goes out (a name atom is unaffected).
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         to_local_pid: &ErlPid,
         watcher: &ErlPid,
         ref_: &ErlRef,
+        watched_name: Option<&str>,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         let noproc = erly_etf::Term::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
+        // For a name-target monitor the `Watched` slot must be the name atom;
+        // for a pid-target monitor it is the non-existent local pid.
+        let watched = match watched_name {
+            Some(name) => MonitorTarget::Name(
+                erly_symbols::Atom::from_utf8(name.as_bytes())
+                    .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"undefined").unwrap()),
+            ),
+            None => MonitorTarget::Pid(to_local_pid.clone()),
+        };
         let msg = resolve_local_from(
             DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(to_local_pid.clone()),
+                from: watched,
                 to: watcher.clone(),
                 ref_: ref_.clone(),
                 reason: noproc,

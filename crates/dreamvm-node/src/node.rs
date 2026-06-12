@@ -1730,11 +1730,15 @@ impl DreamNode {
         }
     }
 
-    /// Reply to a `DOP_MONITOR_P` for a non-existent local pid.
+    /// Reply to a `DOP_MONITOR_P` whose target (pid or registered name) does
+    /// not resolve to a live local process.
     ///
-    /// Sends `DOP_MONITOR_P_EXIT reason=noproc` to the peer that owns
-    /// `watcher` and removes the connection-level `dist_monitors` entry that
+    /// Sends `DOP_MONITOR_P_EXIT reason=noproc` to the peer that owns `watcher`
+    /// and removes the connection-level `dist_monitors` entry that
     /// `route_events_to_inbox` inserted optimistically (Q1, chunk 4a).
+    /// `watched_name` is `Some(name)` for a registered-name monitor -- the wire
+    /// `Watched` slot then carries the name atom (so the watcher's immediate
+    /// `DOWN` is `{Name, Node}`); `None` for a pid-target monitor.
     ///
     /// Returns `false` if there is no open connection to the peer (the reply
     /// is silently dropped -- the peer will time out the monitor via its own
@@ -1742,19 +1746,28 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `dist.c:2379-2412`: dead/missing target -> `erts_dsig_send_m_exit(ctx,
-    /// watcher, watched, ref, am_noproc)`.
+    /// `dist.c:2407`: dead/missing target -> `erts_dsig_send_m_exit(ctx,
+    /// watcher, watched, ref, am_noproc)`, where `watched` is the original
+    /// target -- the name atom for the `is_atom(watched)` branch
+    /// (`dist.c:2367-2371`), else the pid.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         peer_node: &str,
         to_local_pid: &ErlPid,
         watcher: &ErlPid,
         ref_: &erly_symbols::Ref,
+        watched_name: Option<&str>,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(peer_node) {
             peer.conn
-                .send_monitor_p_exit_noproc(to_local_pid, watcher, ref_, local_id.as_ref())
+                .send_monitor_p_exit_noproc(
+                    to_local_pid,
+                    watcher,
+                    ref_,
+                    watched_name,
+                    local_id.as_ref(),
+                )
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)

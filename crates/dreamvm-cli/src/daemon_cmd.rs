@@ -4379,7 +4379,13 @@ async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut
     }
     for reply in pending {
         let res = node
-            .send_monitor_p_exit_noproc(&reply.peer_node, &reply.to, &reply.watcher, &reply.ref_)
+            .send_monitor_p_exit_noproc(
+                &reply.peer_node,
+                &reply.to,
+                &reply.watcher,
+                &reply.ref_,
+                reply.watched_name.as_deref(),
+            )
             .await;
         match res {
             Ok(true) => {}

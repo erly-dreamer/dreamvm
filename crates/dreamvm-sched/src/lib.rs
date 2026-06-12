@@ -295,10 +295,21 @@ pub struct NoprocReply {
     pub peer_node: String,
     /// The remote watcher pid (the `to` in `DOP_MONITOR_P_EXIT`).
     pub watcher: ErlPid,
-    /// The non-existent local target pid (the `from` in `DOP_MONITOR_P_EXIT`).
+    /// The non-existent local target pid (the `from` in `DOP_MONITOR_P_EXIT`)
+    /// for a *pid-target* monitor. Ignored when `watched_name` is set.
     pub to: ErlPid,
     /// The monitor reference.
     pub ref_: ErlRef,
+    /// For a *registered-name* monitor (`DOP_MONITOR_P` with an atom target),
+    /// the watched name. When `Some(name)`, the wire reply's `Watched` slot
+    /// (`from` in `DOP_MONITOR_P_EXIT`) must be the *name atom*, not a pid, so
+    /// the remote watcher delivers the immediate `DOWN` as `{Name, Node}`.
+    /// `None` for a pid-target monitor (the `to` pid is the watched slot).
+    ///
+    /// OTP citation: `dist.c:2407` -- `erts_dsig_send_m_exit(&ctx, watcher,
+    /// watched, ref, am_noproc)` where `watched` is the original target (the
+    /// name atom for the `is_atom(watched)` branch, lines 2367-2371).
+    pub watched_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2862,6 +2873,315 @@ mod tests {
             reply.ref_, ref_,
             "NoprocReply::ref_ must match the monitor reference"
         );
+        assert_eq!(
+            reply.watched_name, None,
+            "a pid-target monitor's noproc reply must carry no watched name \
+             (the watched slot is the pid)"
+        );
+    }
+
+    /// `apply_dist_events` with a name-target `DistEvent::MonitorPName` to a
+    /// dead/unregistered name pushes a `NoprocReply` carrying the *watched
+    /// name* (not a pid), so the daemon's wire reply names the name in the
+    /// `Watched` slot (OTP `{Name, Node}` DOWN).
+    ///
+    /// OTP citation: `dist.c:2407` -- `erts_dsig_send_m_exit(ctx, watcher,
+    /// watched, ref, am_noproc)` where `watched` is the name atom for the
+    /// `is_atom(watched)` branch (`dist.c:2367-2371`).
+    #[test]
+    fn apply_monitor_p_name_unregistered_noproc_reply_names_the_name() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(71);
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+            name: "no_such_name".to_string(),
+            ref_: DreamRef::new(ref_.clone()),
+            by: DreamPid::new(watcher.clone()),
+        }]);
+
+        let replies = sched.take_pending_dist_replies();
+        assert_eq!(
+            replies.len(),
+            1,
+            "unregistered name must push one NoprocReply"
+        );
+        assert_eq!(
+            replies[0].watched_name.as_deref(),
+            Some("no_such_name"),
+            "name-target noproc reply must carry the watched name, not a pid"
+        );
+        assert_eq!(
+            replies[0].watcher, watcher,
+            "reply watcher must be the remote monitoring pid"
+        );
+    }
+
+    /// `apply_dist_events` with a name-target `DistEvent::MonitorPName` to a
+    /// LIVE registered name delivers `Signal::Monitor` to the resolved pid and
+    /// pushes NO noproc reply.
+    #[test]
+    fn apply_monitor_p_name_live_name_delivers_monitor_signal() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let name_idx = atom_table.intern("live_server").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let target = spawn_waiting_pid(&mut sched);
+        sched
+            .process_table_mut()
+            .register_name(name_idx, target.clone())
+            .unwrap();
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(72);
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+            name: "live_server".to_string(),
+            ref_: DreamRef::new(ref_),
+            by: DreamPid::new(watcher),
+        }]);
+
+        assert!(
+            sched.take_pending_dist_replies().is_empty(),
+            "a live name-target monitor must NOT push a noproc reply"
+        );
+        let proc = sched.process_table_mut().get_mut(&target).unwrap();
+        let sig = proc.next_signal().expect("Monitor signal must be queued");
+        assert!(
+            matches!(sig, Signal::Monitor { .. }),
+            "MonitorPName to a live name must push Signal::Monitor; got {sig:?}"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::RegExit` to a LIVE registered name
+    /// pushes a direct (NOT link-propagated) `Signal::Exit` to the resolved pid.
+    ///
+    /// OTP: dist.c:2654-2683 (NAME flag -> whereis; EXIT flag ->
+    /// erts_proc_sig_send_dist_exit, a direct exit).
+    #[test]
+    fn apply_reg_exit_live_name_pushes_direct_exit() {
+        use dreamvm_process::ExitReason;
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let name_idx = atom_table.intern("exit_target").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let target = spawn_waiting_pid(&mut sched);
+        sched
+            .process_table_mut()
+            .register_name(name_idx, target.clone())
+            .unwrap();
+        let from = make_erl_pid_remote("remote@host");
+        let reason_term = Term(Repr::Atom(
+            sched.env.atom_table().intern("shutdown").unwrap(),
+        ));
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::RegExit {
+            name: "exit_target".to_string(),
+            from: DreamPid::new(from),
+            reason: reason_term,
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&target).unwrap();
+        let sig = proc.next_signal().expect("Exit signal must be queued");
+        match sig {
+            Signal::Exit {
+                link_exit, reason, ..
+            } => {
+                assert!(
+                    !link_exit,
+                    "ALTACT name-exit must be a direct exit/2 (not linked)"
+                );
+                assert!(
+                    matches!(reason, ExitReason::Abnormal(_)),
+                    "shutdown reason must be Abnormal; got {reason:?}"
+                );
+            }
+            other => panic!("expected Signal::Exit; got {other:?}"),
+        }
+    }
+
+    /// `apply_dist_events` with `DistEvent::RegExit` to an unregistered name is
+    /// a silent no-op -- OTP drops an ALTACT name-exit when whereis does not
+    /// resolve to an internal pid (NO noproc reply, unlike a monitor).
+    ///
+    /// OTP: dist.c:2658-2666 ("No such process registered; drop message").
+    #[test]
+    fn apply_reg_exit_unregistered_name_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let from = make_erl_pid_remote("remote@host");
+        let reason_term = Term(Repr::Atom(
+            sched.env.atom_table().intern("shutdown").unwrap(),
+        ));
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::RegExit {
+            name: "nobody".to_string(),
+            from: DreamPid::new(from),
+            reason: reason_term,
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "RegExit to an unregistered name must not record a wakeup"
+        );
+        assert!(
+            sched.take_pending_dist_replies().is_empty(),
+            "RegExit must NOT push a noproc reply (OTP drops the message)"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::AliasExit` to a live alias resolves
+    /// the alias to its owning pid and pushes a direct (not link-propagated)
+    /// `Signal::Exit`.
+    ///
+    /// OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag ->
+    /// erts_proc_sig_send_dist_exit resolves the alias owner).
+    #[test]
+    fn apply_alias_exit_live_alias_pushes_direct_exit_to_owner() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let owner = spawn_waiting_pid(&mut sched);
+        let alias_ref = make_erl_ref_sched(81);
+        sched
+            .process_table_mut()
+            .alias_table
+            .insert(alias_ref.clone(), owner.clone());
+        let from = make_erl_pid_remote("remote@host");
+        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::AliasExit {
+            alias: DreamRef::new(alias_ref),
+            from: DreamPid::new(from),
+            reason: reason_term,
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&owner).unwrap();
+        let sig = proc.next_signal().expect("Exit signal must be queued");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "ALTACT alias-exit must push a direct (not linked) exit; got {sig:?}"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::AliasExit` for a deregistered alias
+    /// is a silent no-op.
+    #[test]
+    fn apply_alias_exit_absent_alias_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let from = make_erl_pid_remote("remote@host");
+        let alias_ref = make_erl_ref_sched(82); // never inserted into alias_table
+        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::AliasExit {
+            alias: DreamRef::new(alias_ref),
+            from: DreamPid::new(from),
+            reason: reason_term,
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "AliasExit to an absent alias must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::DemonitorPName` to a live registered
+    /// name removes the matching `monitors_in` entry on the named process.
+    ///
+    /// OTP: dist.c:2440-2456 (`is_atom(watched)` -> delete the name-keyed
+    /// monitor by ref).
+    #[test]
+    fn apply_demonitor_p_name_live_name_removes_entry() {
+        use dreamvm_term::Ref as DreamRef;
+
+        let atom_table = AtomTable::default();
+        let name_idx = atom_table.intern("mon_target").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let target = spawn_waiting_pid(&mut sched);
+        sched
+            .process_table_mut()
+            .register_name(name_idx, target.clone())
+            .unwrap();
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(83);
+
+        // Pre-populate monitors_in as the MonitorPName drain path would.
+        sched
+            .process_table_mut()
+            .get_mut(&target)
+            .unwrap()
+            .monitors_in
+            .insert(ref_.clone(), watcher);
+
+        sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+            name: "mon_target".to_string(),
+            ref_: DreamRef::new(ref_.clone()),
+        }]);
+
+        assert!(
+            !sched
+                .process_table()
+                .get(&target)
+                .unwrap()
+                .monitors_in
+                .contains_key(&ref_),
+            "DemonitorPName must remove the name-resolved monitors_in entry"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::DemonitorPName` for an unregistered
+    /// name is a silent no-op (nothing to resolve, nothing to remove).
+    #[test]
+    fn apply_demonitor_p_name_unknown_name_is_noop() {
+        use dreamvm_term::Ref as DreamRef;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let ref_ = make_erl_ref_sched(84);
+        // Must not panic, must not touch any table state.
+        sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+            name: "ghost_name".to_string(),
+            ref_: DreamRef::new(ref_),
+        }]);
     }
 
     /// `apply_dist_events` with `DistEvent::DemonitorP` removes the `monitors_in`

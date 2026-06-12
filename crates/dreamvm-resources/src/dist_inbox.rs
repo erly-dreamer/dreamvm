@@ -234,6 +234,76 @@ pub enum DistEvent {
         by: ErlPid,
     },
 
+    /// An exit signal targeting a *registered name* on the local node, carried
+    /// over `DOP_ALTACT_SIG_SEND` (opcode 37) with the `EXIT` + `NAME` flag bits
+    /// (OTP 28+, `DFLAG_ALTACT_SIG`).
+    ///
+    /// `collect_dist_events` cannot resolve the name because it has no access to
+    /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
+    /// and, if it names a live local pid, pushes a direct (`exit/2`-style, not
+    /// link-propagated) `Signal::Exit`.  If the name does not resolve to a live
+    /// local pid the signal is silently dropped -- matching OTP, which resolves
+    /// the name with `erts_whereis_name_to_id` and drops the message when the
+    /// result is not an internal pid (no noproc reply for an ALTACT name exit).
+    ///
+    /// `reason` is a raw `Term` (already converted from ETF at collect time);
+    /// the scheduler converts it to `ExitReason` before applying.
+    ///
+    /// OTP citation: `dist.c:2654-2683` (`DOP_ALTACT_SIG_SEND`,
+    /// `ERTS_DOP_ALTACT_SIG_FLG_NAME` -> `erts_whereis_name_to_id`, then the
+    /// `ERTS_DOP_ALTACT_SIG_FLG_EXIT` branch -> `erts_proc_sig_send_dist_exit`).
+    RegExit {
+        /// The registered name to resolve (atom string).
+        name: String,
+        /// The remote sender pid (the `from` of the exit).
+        from: ErlPid,
+        /// Raw exit reason term; the scheduler converts to `ExitReason`.
+        reason: Term,
+    },
+
+    /// An exit signal targeting a *process alias* on the local node, carried over
+    /// `DOP_ALTACT_SIG_SEND` (opcode 37) with the `EXIT` + `ALIAS` flag bits
+    /// (OTP 28+, `DFLAG_ALTACT_SIG`).
+    ///
+    /// `collect_dist_events` carries the alias `ErlRef` through; the scheduler
+    /// drain resolves it in `ProcessTable::alias_table` to the owning pid and
+    /// pushes a direct (not link-propagated) `Signal::Exit`.  A deregistered /
+    /// unaliased ref is a no-op, matching OTP -- which passes the ref to
+    /// `erts_proc_sig_send_dist_exit` and resolves the owner at delivery time.
+    ///
+    /// `reason` is a raw `Term` (already converted from ETF at collect time);
+    /// the scheduler converts it to `ExitReason` before applying.
+    ///
+    /// OTP citation: `dist.c:2649-2683` (`DOP_ALTACT_SIG_SEND`,
+    /// `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` keeps `to` a ref; the `EXIT` branch ->
+    /// `erts_proc_sig_send_dist_exit`, which resolves the alias owner).
+    AliasExit {
+        /// The process alias reference on the local node.
+        alias: ErlRef,
+        /// The remote sender pid (the `from` of the exit).
+        from: ErlPid,
+        /// Raw exit reason term; the scheduler converts to `ExitReason`.
+        reason: Term,
+    },
+
+    /// A `DOP_DEMONITOR_P` control message targeting a *registered name* on the
+    /// local node (rather than a pid).
+    ///
+    /// `collect_dist_events` cannot resolve the name because it has no access to
+    /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
+    /// and, if it names a live local pid, removes the matching `monitors_in`
+    /// entry (keyed by `ref`) on that process -- the same removal the pid-target
+    /// [`DistEvent::DemonitorP`] performs.  An unresolved name is a no-op.
+    ///
+    /// OTP citation: `dist.c:2440-2456` (`DOP_DEMONITOR_P`, the `is_atom(watched)`
+    /// branch -- looks up the name-keyed monitor by ref and deletes it).
+    DemonitorPName {
+        /// The registered name to resolve (atom string).
+        name: String,
+        /// The monitor reference to remove.
+        ref_: ErlRef,
+    },
+
     /// A message sent to a local process via its process alias (`DOP_ALIAS_SEND`,
     /// opcode 33 / `DOP_ALIAS_SEND_TT`, opcode 34).
     ///

@@ -340,6 +340,9 @@ impl Scheduler {
                             watcher: by.into_inner(),
                             to: key,
                             ref_: ref_.into_inner(),
+                            // Pid-target monitor: the watched slot is the `to`
+                            // pid, not a name.
+                            watched_name: None,
                         });
                     }
                 }
@@ -349,6 +352,26 @@ impl Scheduler {
                     let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         // `monitors_in` keyed by `erly_symbols::Ref`.
+                        proc.monitors_in.remove(ref_.inner());
+                    }
+                }
+
+                // DemonitorPName -- DOP_DEMONITOR_P targeting a registered name.
+                // Resolve the name; remove the matching `monitors_in` entry on
+                // the named process. Unresolved name is a no-op.
+                //
+                // OTP: dist.c:2440-2456 (`is_atom(watched)` branch -- look up
+                // the name-keyed monitor by ref and delete it).
+                DistEvent::DemonitorPName { name, ref_ } => {
+                    let Some(name_idx) = self.env.atom_table.by_name(&name) else {
+                        continue; // name never interned: cannot be registered
+                    };
+                    let Some(dreamvm_process::RegName::Pid(target)) =
+                        self.table.whereis_name(&name_idx)
+                    else {
+                        continue; // unregistered name or port target: no-op
+                    };
+                    if let Some(proc) = self.table.get_mut(&target) {
                         proc.monitors_in.remove(ref_.inner());
                     }
                 }
@@ -415,12 +438,13 @@ impl Scheduler {
                 //
                 // OTP: dist.c:2375-2412 (`is_atom(watched)` branch).
                 DistEvent::MonitorPName { name, ref_, by } => {
-                    // Sentinel pid used in NoprocReply.to when the name has no
-                    // associated local pid (unregistered or port target). The
-                    // actual wire noproc reply uses the name atom as `from` in
-                    // OTP; NoprocReply.to is informational only and carries a
-                    // null pid here since no real pid was ever allocated.
-                    let null_pid = || {
+                    // For a name-target monitor the wire noproc reply must name
+                    // the *watched name* in the `Watched` slot (OTP `dist.c:2407`
+                    // -- `watched` is the atom from the `is_atom(watched)` branch
+                    // at 2367-2371), so the remote watcher delivers the immediate
+                    // DOWN as `{Name, Node}`. `NoprocReply.to` is unused once
+                    // `watched_name` is set; pass a sentinel pid for the field.
+                    let sentinel_pid = || {
                         erly_symbols::Pid::new(
                             "nonode@nohost"
                                 .parse::<erly_symbols::Atom>()
@@ -432,14 +456,18 @@ impl Scheduler {
                     };
                     let peer_node = by.inner().node().as_str().to_owned();
                     let watcher_erl = by.inner().clone();
+                    let noproc_reply = |to: erly_symbols::Pid| crate::NoprocReply {
+                        peer_node: peer_node.clone(),
+                        watcher: watcher_erl.clone(),
+                        to,
+                        ref_: ref_.clone().into_inner(),
+                        watched_name: Some(name.clone()),
+                    };
                     let Some(name_idx) = self.env.atom_table.by_name(&name) else {
-                        // Name not interned: noproc.
-                        self.io.pending_dist_replies.push(crate::NoprocReply {
-                            peer_node,
-                            watcher: watcher_erl,
-                            to: null_pid(),
-                            ref_: ref_.into_inner(),
-                        });
+                        // Name not interned: cannot be registered -> noproc.
+                        self.io
+                            .pending_dist_replies
+                            .push(noproc_reply(sentinel_pid()));
                         continue;
                     };
                     let target_pid_opt = match self.table.whereis_name(&name_idx) {
@@ -457,23 +485,80 @@ impl Scheduler {
                                 self.table.pending_wakeups.push(target);
                             } else {
                                 // Name resolved but process gone: noproc.
-                                self.io.pending_dist_replies.push(crate::NoprocReply {
-                                    peer_node,
-                                    watcher: watcher_erl,
-                                    to: target,
-                                    ref_: ref_.into_inner(),
-                                });
+                                self.io.pending_dist_replies.push(noproc_reply(target));
                             }
                         }
                         None => {
                             // Unregistered name or port target: noproc.
-                            self.io.pending_dist_replies.push(crate::NoprocReply {
-                                peer_node,
-                                watcher: watcher_erl,
-                                to: null_pid(),
-                                ref_: ref_.into_inner(),
-                            });
+                            self.io
+                                .pending_dist_replies
+                                .push(noproc_reply(sentinel_pid()));
                         }
+                    }
+                }
+
+                // RegExit -- ALTACT_SIG_SEND exit (op 37) targeting a registered
+                // name. Resolve the name; if it names a live local pid, push a
+                // direct (exit/2-style, NOT link-propagated) exit. An unresolved
+                // name is silently dropped -- OTP resolves the name with
+                // `erts_whereis_name_to_id` and drops the message when the result
+                // is not an internal pid (NO noproc reply for an ALTACT name exit).
+                //
+                // OTP: dist.c:2654-2683 (NAME flag -> whereis; drop if not an
+                // internal pid; EXIT flag -> erts_proc_sig_send_dist_exit).
+                DistEvent::RegExit {
+                    name,
+                    from,
+                    reason: reason_term,
+                } => {
+                    let Some(name_idx) = self.env.atom_table.by_name(&name) else {
+                        continue; // name never interned: drop
+                    };
+                    let Some(dreamvm_process::RegName::Pid(target)) =
+                        self.table.whereis_name(&name_idx)
+                    else {
+                        continue; // unregistered name or port target: drop
+                    };
+                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    let signal = Signal::Exit {
+                        from,
+                        reason: exit_reason,
+                        link_exit: false, // ALTACT exit is a direct exit/2
+                        normal_kills: false,
+                    };
+                    if let Some(proc) = self.table.get_mut(&target) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(target);
+                    }
+                }
+
+                // AliasExit -- ALTACT_SIG_SEND exit (op 37) targeting a process
+                // alias. Resolve the alias to its owning pid; push a direct (NOT
+                // link-propagated) exit. A deregistered / unaliased ref is a
+                // no-op, matching OTP (which passes the ref to
+                // `erts_proc_sig_send_dist_exit` and resolves the owner there).
+                //
+                // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
+                // -> erts_proc_sig_send_dist_exit resolves the alias owner).
+                DistEvent::AliasExit {
+                    alias,
+                    from,
+                    reason: reason_term,
+                } => {
+                    let alias_inner = alias.into_inner();
+                    let Some(owner) = self.table.alias_table.get(&alias_inner).cloned() else {
+                        continue; // alias deregistered / unaliased: no-op
+                    };
+                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    let signal = Signal::Exit {
+                        from,
+                        reason: exit_reason,
+                        link_exit: false, // ALTACT exit is a direct exit/2
+                        normal_kills: false,
+                    };
+                    if let Some(proc) = self.table.get_mut(&owner) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(owner);
                     }
                 }
 

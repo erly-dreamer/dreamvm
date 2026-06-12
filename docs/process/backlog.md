@@ -1118,14 +1118,37 @@ direction already settled.
   where OTP uses `reference()`) -- treat as ONE cross-cutting work item.
   FIX: magic-ref support in `dreamvm-term` + a ref allocator threaded into
   the ETS BIF dispatch convention + a session `Ref -> compiled program` store.
-- **Distribution live-path name/alias resolution.** Single-peer legacy path
-  fixed; the live daemon path (`route_events_to_inbox -> collect_dist_events
-  -> sched drain.rs::apply_dist_events`) has no `ProcessTable`, so name/alias
-  resolution needs new `DistEvent` variants (`DistEvent` in `dreamvm-resources`,
-  drain in `dreamvm-sched`): `RegExit{name,from,reason}`, `AliasExit{alias,from,reason}`,
-  `DemonitorPName{name,ref}`, plus `NoprocReply` carrying the watched NAME for
-  name-target `MONITOR_P` noproc, plus distributed-spawn options (monitor-on-spawn,
-  group-leader threading, arity-vs-arglist badarg). OTP `dist.c:2367-2683`.
+- **Distribution live-path name/alias resolution. DONE (core).** The live
+  daemon path (`route_events_to_inbox -> collect_dist_events ->
+  sched drain.rs::apply_dist_events`) now resolves registered-name / alias
+  targets via new `DistEvent` variants (`dreamvm-resources`) + scheduler drain
+  arms (`dreamvm-sched`) + symmetric legacy `apply_events_to_table`
+  (`dreamvm-distribution`): `RegExit{name,from,reason}` (op-37 ALTACT exit to a
+  name), `AliasExit{alias,from,reason}` (op-37 ALTACT exit to an alias),
+  `DemonitorPName{name,ref}` (`DOP_DEMONITOR_P` name target). `NoprocReply`
+  gained `watched_name: Option<String>` so a name-target `MONITOR_P` noproc DOWN
+  names the watched NAME (`{Name, Node}`), threaded through
+  `DreamNode::send_monitor_p_exit_noproc` + `PeerConnection::send_monitor_p_exit_noproc`.
+  OTP `dist.c:2367-2683` cited per variant. Red-before-green verified at the
+  drain + collect level.
+  REMAINING (deferred, separate engineering reasons):
+  - **Distributed-spawn options: monitor-on-spawn + arity-vs-arglist badarg.**
+    `collect_dist_events` only honours the `link` `SpawnOption`; `monitor`
+    needs a parallel arm to the link work (a `dist_monitors` insert on the
+    connection + a `ERTS_DIST_SPAWN_FLAG_MONITOR` reply bit + monitor-setup
+    threaded through `apply_dist_spawn_request`) -- not trivially adjacent to
+    name/alias exit. Arity-vs-arglist mismatch should reply
+    `{error, badarg}` rather than spawning. OTP `erl_process.c` SPO_MONITOR +
+    `dist.c` arg-list arity check. Group-leader threading already DONE by the
+    SPAWN_REQUEST convergence.
+  - **2-node differential verification.** The new variants are verified by
+    drain-level + collect-level unit tests (synthesised `DistMessage` /
+    `DistEvent` + ProcessTable/reply assertions), not a full 2-node daemon
+    differential against C BEAM. A live `erl -name` peer doing
+    `exit({global,Name}, R)` / `exit(Alias, R)` / `demonitor` of a name monitor
+    into a DREAM daemon, asserting the resolved local effect + the
+    noproc-DOWN-names-the-name wire shape, is the missing oracle (needs the
+    `TEST_ERL_SNAME`-gated harness shape, like `live_node.rs`).
 - **Dense channel-number index space.** OTP's remote-node channel number is the
   dense `atom_val(sysname)` (0..MAX_ATOM_INDEX, 0=local); DREAM packs
   `(shard_id<<20)|local`, so `ref_to_list/1`/`pid_to_list/1`/`port_to_list/1`
@@ -1151,9 +1174,11 @@ direction already settled.
   the mailbox-flush is part of the shared "scheduler mailbox-manipulation from a
   BIF" capability below.
 - **Scheduler mailbox-manipulation capability** (unblocks several): pg
-  `demonitor/2` flush, `controlling_process/2` flush, dist `DemonitorPName`.
-  All need a way for a BIF to drain/rewrite another process's mailbox via the
-  scheduler. Design it once.
+  `demonitor/2` flush, `controlling_process/2` flush. All need a way for a BIF
+  to drain/rewrite another process's mailbox via the scheduler. Design it once.
+  (Dist `DemonitorPName` does NOT need this -- it only removes a `monitors_in`
+  entry on the named process; done in the live-path name/alias resolution
+  chunk above.)
 - **`Signal::PortExit` on natural child EOF.** A plain spawned port hitting EOF
   without soft-EOF should deliver `{'EXIT', Port, normal}` to a trapping owner
   (OTP `io.c` `driver_failure_term` -> `erts_deliver_port_exit(am_normal)`);

@@ -80,11 +80,15 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   authentication handshake.
 - Distribution handshake using the DREAM node cookie (BEAM-compatible shared secret).
 - Incoming control message decode: SEND, REG_SEND, MONITOR_P (pid + name targets),
-  DEMONITOR_P, EXIT2, LINK, UNLINK, GROUP_LEADER (the subset required for
-  v0.3-v0.6 OTP distribution). v0.6 Chain D batch adds: GROUP_LEADER wired to
-  `Signal::SetGroupLeader`; MONITOR_P name-target resolved via `whereis_name`;
-  exit-reason validation substituting `{error, malformed_reason}` for
-  undecipherable peer reasons.
+  DEMONITOR_P (pid + name targets), EXIT2, LINK, UNLINK, GROUP_LEADER, and the
+  op-37 `ALTACT_SIG_SEND` exit signals to pid / name / alias targets (the subset
+  required for v0.3-v0.6 OTP distribution). v0.6 Chain D batch adds: GROUP_LEADER
+  wired to `Signal::SetGroupLeader`; MONITOR_P name-target resolved via
+  `whereis_name`; exit-reason validation substituting `{error, malformed_reason}`
+  for undecipherable peer reasons. v0.6 live-path name/alias resolution adds the
+  `DistEvent::{RegExit, AliasExit, DemonitorPName}` variants + the name-target
+  noproc reply naming the watched name (see the ALTACT_SIG_SEND and MONITOR_P
+  entries below).
 - Outgoing control message encode: SEND, REG_SEND.
 - Encode-time local-node resolution (v0.5 C4c): a locally-minted pid/port/ref
   (node `nonode@nohost`, the `PidGenerator` boot sentinel) is rewritten to the
@@ -209,21 +213,49 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   registry itself (`erlang:alias/1`, `monitor/3` alias option) lives in the
   process-model; this crate consumes it read-only via the table lookup.
 
-- **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37). DONE (partial).** DREAM
+- **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37). DONE.** DREAM
   advertises `DFLAG_ALTACT_SIG` in `default_dflags()` (asserted by the
   handshake-flag unit tests), and the router decomposes op 37 into the existing
   `DistEvent` paths: message signals to a pid / name / alias map to `Send` /
-  `RegSend` / `AliasSend`, and exit signals to a pid map to `Exit` (EXIT2
-  semantics). `collect_dist_events` + `apply_events_to_table` and the legacy
-  `route_message` path both handle these. Known gaps: name-targeted and
-  alias-targeted *exit* signals over op 37 are not yet delivered on the
-  inbox-driven (live node) path -- there is no `DistEvent` variant for a
-  name/alias-resolved exit, so `collect_dist_events` returns `false` and the
-  scheduler drain drops them (the legacy `route_message` path resolves
-  name-targeted exits but also drops alias-targeted exits). OTP resolves both
-  and dispatches the exit (`dist.c:2649-2683`). Tracked as a cross-crate
-  follow-up (new `DistEvent::RegExit` / `AliasExit` variants in
-  `dreamvm-resources` + scheduler drain arms).
+  `RegSend` / `AliasSend`, and exit signals to a pid / name / alias map to
+  `Exit` / `RegExit` / `AliasExit` (all EXIT2 semantics, `link_exit: false`).
+  Both the inbox-driven (live node) path (`collect_dist_events` +
+  `Scheduler::apply_dist_events`) and the legacy single-peer `route_message` /
+  `apply_events_to_table` path resolve and deliver all three exit targets.
+  The name/alias resolution for the inbox path is deferred to the scheduler
+  drain (it owns the `ProcessTable`): `collect_dist_events` pushes
+  `DistEvent::RegExit { name, from, reason }` / `AliasExit { alias, from,
+  reason }` carrying the raw reason `Term`; the scheduler resolves `name` via
+  `whereis_name` (drops if no live local pid -- OTP drops an ALTACT name-exit,
+  NO noproc reply, `dist.c:2658-2666`) or the alias via `alias_table` (no-op
+  if deregistered) and pushes a direct `Signal::Exit`. OTP:
+  `dist.c:2649-2683` (`ERTS_DOP_ALTACT_SIG_FLG_NAME` -> `erts_whereis_name_to_id`
+  then drop-if-not-internal-pid; `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` keeps `to` a
+  ref; `ERTS_DOP_ALTACT_SIG_FLG_EXIT` -> `erts_proc_sig_send_dist_exit`).
+
+- **`DEMONITOR_P` name target on the live path. DONE.** `collect_dist_events`
+  now pushes `DistEvent::DemonitorPName { name, ref }` for an atom-target
+  `DEMONITOR_P` (previously returned `false` and dropped it); the scheduler
+  drain resolves the name via `whereis_name` and removes the matching
+  `monitors_in` entry on the named process (a no-op if the name does not
+  resolve). The legacy `apply_events_to_table` path resolves it identically.
+  OTP: `dist.c:2440-2456` (`is_atom(watched)` -> look up the name-keyed
+  monitor by ref and delete it).
+
+- **Name-target `MONITOR_P` noproc reply names the watched NAME on the live
+  path. DONE (BEAM-compat fix).** A registered-name monitor from a peer to a
+  non-existent name must reply `DOP_MONITOR_P_EXIT` whose `Watched` slot is the
+  *name atom* (so the watcher's immediate `DOWN` is `{Name, Node}`), not a
+  pid. The inbox-driven path previously parked a `NoprocReply` with a null
+  sentinel pid and the daemon sent `MonitorTarget::Pid(null)` -- a wire
+  divergence. `NoprocReply` now carries `watched_name: Option<String>`; the
+  sched `MonitorPName` drain sets it for a name-target monitor, and
+  `PeerConnection::send_monitor_p_exit_noproc` emits `MonitorTarget::Name(name)`
+  in the `Watched` slot when present (pid for `None`). The legacy single-peer
+  `route_message` path already did this; the live path now matches.
+  OTP: `dist.c:2407` (`erts_dsig_send_m_exit(ctx, watcher, watched, ref,
+  am_noproc)`, `watched` = the name atom from the `is_atom(watched)` branch at
+  `dist.c:2367-2371`).
 
 - **Auto-reconnect after `net_tick_timeout`. DONE.** `DreamNode::nodedown_fanout`
   records dropped nodes in `DreamNode::dropped_peers`. The daemon's periodic

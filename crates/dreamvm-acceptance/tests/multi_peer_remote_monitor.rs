@@ -850,7 +850,8 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
     // and pushes a NoprocReply; the daemon then calls this method.
     let replied = n1
         .node
-        .send_monitor_p_exit_noproc(NODE_NAMES[1], &dead_on_n1, &watcher, &ref_)
+        // Pid-target monitor: watched_name = None (the watched slot is the pid).
+        .send_monitor_p_exit_noproc(NODE_NAMES[1], &dead_on_n1, &watcher, &ref_, None)
         .await
         .expect("send_monitor_p_exit_noproc must not error");
     assert!(

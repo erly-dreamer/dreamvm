@@ -92,6 +92,17 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   peer's `dist_links` when `link_setup` is true. This also closed the prior
   divergence where this arm replied `system_limit` and the router arm replied
   `badarg` for the same `Ok(None)` rejection.
+  **Live-path name/alias resolution (v0.6):** `apply_dist_events` gained three
+  arms that resolve a registered-name / alias target the collect path cannot
+  (it has no `ProcessTable`): `DistEvent::RegExit` (op-37 ALTACT exit to a name
+  -> `whereis_name` -> direct `Signal::Exit`, drop if unresolved -- no noproc
+  reply, matching OTP `dist.c:2658-2666`); `DistEvent::AliasExit` (op-37 ALTACT
+  exit to an alias -> `alias_table` -> direct `Signal::Exit`, no-op if
+  deregistered); `DistEvent::DemonitorPName` (`DOP_DEMONITOR_P` to a name ->
+  `whereis_name` -> remove the `monitors_in` entry). The `MonitorPName` noproc
+  reply now carries the watched NAME: `NoprocReply` gained
+  `watched_name: Option<String>` so the daemon's wire reply names the monitored
+  name in the `Watched` slot (`{Name, Node}` DOWN), matching OTP `dist.c:2407`.
 - Reduction-budget preemption: `fcalls` is reset to `SLOT_BUDGET` at
   the start of each slot; the result of `Dispatcher::run()` determines
   whether the process exits, raises, or (at v0.3+) yields mid-run.
