@@ -1860,6 +1860,46 @@ says it does. "We might need this someday" is not a trigger.
   benchmarks.
 - **`SelectVal` Box<[...]>** vs Vec. Trigger: criterion data.
 
+## Perf-bar measurement status (2026-06-12 sweep)
+
+See `docs/process/perf-bar-measurement-2026-06-12.md`. Second
+criterion sweep against `main`. Outcome for the CONTINGENT gates:
+
+- **No CONTINGENT item hard-triggered.** Each gate needs either a
+  C BEAM comparison or a multi-scheduler contention measurement;
+  the criterion suite produces neither.
+- **X-register file scale -- SOFT SIGNAL, prerequisite measurement
+  pending.** The `ring` bench shows spawn-dominated cost:
+  `ring/n1000_k100` (1000 live procs) is ~7x slower per hop than
+  `ring/n100_k1000` at identical 100k total hops (117ms vs 16.7ms).
+  Consistent with the 32KB register-file floor mattering at process
+  scale, but it is a *time* signal inferred from spawn, not the
+  *memory-footprint* the trigger names. **Before X-reg scale triggers,
+  add a peak-RSS-at-10k-idle-processes measurement** (the actual
+  footprint the floor estimate is about). That measurement is the
+  prerequisite, not the trigger.
+- **Blocked-on-harness (cannot trigger or clear yet):** JIT Tier 2,
+  CATree ETS, decentralized_counters, lock-free atom-table, HAMT
+  large-map -- all need harnesses that still do not exist (C BEAM
+  throughput oracle `scripts/perf-throughput.sh`, an ETS criterion
+  bench, multi-scheduler contention, Phoenix-under-load load rig).
+- **Cleared / deferred-correctly:** `unsafe-gc` arena stays
+  unevidenced (safe GC clears budget by wide margin); `unsafe-mailbox`
+  stays unevidenced (back_match/1000 = 2.8us, far under the 1ms
+  trigger).
+
+**Highest-leverage next perf task:** `scripts/perf-throughput.sh`
+(the DREAM-vs-`erl` wall-clock oracle). Until it exists, the bar
+("within 1.5x C BEAM") cannot be adjudicated for *any* workload --
+every Class-2 number to date is DREAM-only.
+
+**Missing benches blocking gates:** ETS criterion bench (blocks
+CATree / decentralized_counters triggers); fibonacci fixture+bench;
+spawn peak-RSS measurement (blocks X-reg scale trigger).
+
+**Doc drift:** `performance-bar.md` + `perf-bar-baseline-2026-06-06.md`
+say "OTP 28.3"; `mise.toml` pins **29.0.1**. Sync in next grooming.
+
 ---
 
 # ERLY-OWNED -- route to erly
