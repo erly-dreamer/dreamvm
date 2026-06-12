@@ -430,6 +430,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-bif-jiffy", 6),
         // v0.5 Phase 1: prim_file:* + erl_prim_loader:read_file/1 BIFs.
         ("dreamvm-bif-file", 6),
+        // v0.6 native password-hashing surface (no-C-NIF-ABI strategy).
+        // Argon2id + bcrypt + scrypt with PHC/$2b$ output format.
+        // Layer 6: pure BIF computation, no async, no I/O beyond OS entropy.
+        ("dreamvm-bif-password", 6),
         // Layer 7: interpreter + top-level library facade; v0.2 scheduler; v0.3 ETS + code-server + port.
         ("dreamvm-interp", 7),
         ("dreamvm", 7),

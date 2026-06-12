@@ -1,0 +1,33 @@
+[package]
+name = "dreamvm-bif-password"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Native Argon2id/bcrypt/scrypt password hashing with PHC/$2b$ round-trip fidelity"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+# Argon2id via the RustCrypto password-hash PHC trait family.
+# argon2 0.5 uses password-hash 0.5 + blake2 0.10 (already a workspace dep).
+# OTP community reference: :argon2_elixir (Argon2.Base -> argon2 NIF).
+argon2 = { workspace = true }
+# scrypt via the RustCrypto password-hash PHC trait family.
+# scrypt 0.11 uses password-hash 0.5 + sha2 (already a workspace dep).
+# OTP community reference: :ex_bcrypt / scrypt tooling.
+scrypt = { workspace = true }
+# PHC string type + random salt generation (shared by argon2 + scrypt).
+# Features: rand_core for random-salt PasswordHasher::hash_password.
+password-hash = { workspace = true }
+# bcrypt $2b$/$2a$ hash + verify. Standalone (no password-hash dep).
+# OTP community reference: :bcrypt_elixir (the phx.gen.auth default).
+bcrypt = { workspace = true }
+
+[dev-dependencies]
+# hex decoding for test vector comparison
+hex = "0.4"
+
+[lints]
+workspace = true

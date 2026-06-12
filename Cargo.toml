@@ -59,6 +59,11 @@ members = [
     # v0.5 Phase 1: prim_file:* / erl_prim_loader:read_file/1 BIFs (file I/O,
     # erly-first; consumes erly-file-host-core's fs_ops + posix directly).
     "crates/dreamvm-bif-file",
+    # v0.6 native password-hashing surface (no-C-NIF-ABI strategy for Phoenix auth).
+    # Argon2id + bcrypt + scrypt with standard PHC/$2b$ output formats.
+    # BIF interception wiring (community-NIF MFA dispatch) is a follow-up chunk
+    # in dreamvm-interp (layer 7); this crate (layer 6) provides the primitives.
+    "crates/dreamvm-bif-password",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -315,6 +320,16 @@ aho-corasick = "1"
 # SocketDeliveryRegistry concurrent slot installs, PortTable, etc.).
 # See docs/stewardship/resilience.md for the model-checking discipline.
 loom = "0.7"
+# v0.6 password-hashing surface (dreamvm-bif-password).
+# argon2 0.5 + scrypt 0.11 use the RustCrypto password-hash 0.5 PHC trait family.
+# bcrypt 0.16 is standalone ($2b$/$2a$ format; no password-hash dep).
+# password-hash 0.5: PHC string type + rand_core random-salt generation.
+# All three backends produce/parse the standard formats that :bcrypt_elixir /
+# :argon2_elixir produce, satisfying the cross-VM credential round-trip contract.
+argon2 = "0.5"
+scrypt = "0.11"
+password-hash = { version = "0.5", features = ["rand_core"] }
+bcrypt = "0.16"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
