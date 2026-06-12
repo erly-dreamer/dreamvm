@@ -11,19 +11,30 @@
 //!
 //! # Spot-checks
 //!
-//! Runs representative ETS operations against `erl -noshell -eval`:
+//! Runs representative ETS operations against `erl -noshell -eval`. These are
+//! curated samples -- one per significant semantic area -- not a 1:1 mapping
+//! to every oracle entry. When new oracle entries are added (new guard BIFs,
+//! new table operations, new match-spec forms), review this list and add a
+//! spot-check for the new area if it is not already covered.
 //!
-//! - new/member, insert/lookup, ordered_set first, bag multi-entry.
-//! - select/2 guard filter, select/3 batched fold + select/1 continuation.
-//! - select_delete/2 + match_delete/2, the Tracker `{rep}` ctor guard.
-//! - guard `==` (arithmetic) vs `=:=` (exact): `1 == 1.0` matches while
-//!   `1 =:= 1.0` does not.
-//! - cross-type term order in guards (number < atom < tuple).
-//! - a bare tuple in expr position is rejected; the `{{...}}` ctor is accepted.
-//! - `is_integer` / `is_number` guards match a stored bignum (`1 bsl 65`):
-//!   DREAM stores it as `Repr::BigInt`, so the guards must accept BigInt.
+//! Current coverage (spot-check number -> oracle area):
 //!
-//! These correspond to the oracle entries in `ets_oracle.toml`.
+//! - 1:  new/member (fresh table)
+//! - 2:  insert/lookup roundtrip
+//! - 3:  ordered_set first/1 returns smallest key
+//! - 4:  bag multi-entry per key
+//! - 5:  select/2 guard filter
+//! - 6:  select/3 batched fold + select/1 continuation
+//! - 7:  select_delete/2 count + deletion (body=true rule)
+//! - 8:  match_delete/2 on duplicate_bag
+//! - 9:  Tracker `{rep}` constant-tuple constructor in guard
+//! - 10: guard `==` (arithmetic) vs `=:=` (exact): `1 == 1.0` / `1 =:= 1.0`
+//! - 11: cross-type term order in guards (number < atom < tuple)
+//! - 12: bare tuple in expr position rejected; `{{...}}` ctor accepted
+//! - 13: `is_integer` / `is_number` guards match a stored bignum (`1 bsl 65`)
+//! - 14: `is_record/3` guard -- exact arity + tag test; 2-arity form is badarg
+//! - 15: `dmc_list` -- list construction in body/guard: `'$N'` substituted,
+//!   improper-list tail substituted, call forms evaluated
 
 use std::process::Command;
 
@@ -163,6 +174,38 @@ pub fn gen_ets_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(13, spot13, "ok", &otp_version)?;
 
+    // Spot-check 14: is_record/3 guard -- exact arity + first-element tag.
+    // guard_tab[] carries ONLY the arity-3 entry (erl_db_util.c line 671,
+    // am_is_record); the 2-arity form raises badarg. Verified against OTP
+    // 29.0.1: see oracle entry `select_is_record_guard_matches_tag_and_size`
+    // and `select_is_record_2arity_guard_raises_badarg`.
+    let spot14 = "T = ets:new(t,[set,public]), \
+                  ets:insert(T, {foo,1,2}), \
+                  ets:insert(T, {bar,1}), \
+                  ets:insert(T, {baz}), \
+                  [{foo,1,2}] = ets:select(T, [{'$1',[{is_record,'$1',foo,3}],['$1']}]), \
+                  [] = ets:select(T, [{'$1',[{is_record,'$1',foo,2}],['$1']}]), \
+                  [{baz}] = ets:select(T, [{'$1',[{is_record,'$1',baz,1}],['$1']}]), \
+                  {'EXIT',{badarg,_}} = \
+                      (catch ets:select(T, [{'$1',[{is_record,'$1',foo}],['$1']}])), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(14, spot14, "ok", &otp_version)?;
+
+    // Spot-check 15: dmc_list -- list construction in body and guard position.
+    // OTP routes a LIST in a match-spec body through dmc_list
+    // (erl_db_util.c:4269): '$N' elements are substituted, call forms are
+    // evaluated, and improper-list tails are substituted. Verified against OTP
+    // 29.0.1: see oracle entries `select_body_list_substitutes_bound_vars`,
+    // `select_body_improper_list_substitutes_both_ends`, and
+    // `select_guard_list_construction_compares_values`.
+    let spot15 = "T = ets:new(t,[set,public]), \
+                  ets:insert(T, {a,1,2}), \
+                  [[1,2]] = ets:select(T, [{{'$1','$2','$3'},[],[['$2','$3']]}]), \
+                  [[1|2]] = ets:select(T, [{{'$1','$2','$3'},[],[['$2'|'$3']]}]), \
+                  [a] = ets:select(T, [{{'$1','$2','$3'},[{'==',['$2'],[1]}],['$1']}]), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(15, spot15, "ok", &otp_version)?;
+
     eprintln!(
         "gen-ets-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - member/2 returns false on fresh table\n\
@@ -177,7 +220,9 @@ pub fn gen_ets_oracle() -> Result<(), String> {
          - guard == (arithmetic) vs =:= (exact): 1 == 1.0 / 1 =:= 1.0\n\
          - cross-type term order in guards (number < atom < tuple)\n\
          - bare tuple in expr position rejected; {{...}} ctor accepted\n\
-         - is_integer/is_number guards match a stored bignum (1 bsl 65)"
+         - is_integer/is_number guards match a stored bignum (1 bsl 65)\n\
+         - is_record/3 guard: exact arity + tag; 2-arity form is badarg\n\
+         - dmc_list: list ctor in body/guard; '$N' substituted; improper list"
     );
     eprintln!("gen-ets-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(
