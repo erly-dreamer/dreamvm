@@ -722,12 +722,12 @@ impl MatchSpec {
                              Some(v) if term_as_bool(&v) == Some(true))
                 });
                 if all_guards_pass {
-                    // eval_expr returns Option<Term>; a None result body is
-                    // treated as a guard-fail (the row is excluded). This
-                    // mirrors OTP's matchCatch semantics for body expressions.
-                    if let Some(result) = eval_expr(&clause.result, obj, &bindings, env) {
-                        return Some(result);
-                    }
+                    // eval_expr_body applies OTP's matchCatch semantics: once
+                    // guard evaluation passes, body evaluation runs with
+                    // do_catch=1 (erl_db_util.c:3098-3105). Any sub-expression
+                    // failure substitutes the atom 'EXIT' rather than dropping
+                    // the row. The row is always included in the result.
+                    return Some(eval_expr_body(&clause.result, obj, &bindings, env));
                 }
             }
         }
@@ -2178,6 +2178,68 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
             }
             eval_expr(last, obj, bindings, env)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body-position expression evaluation (OTP matchCatch / do_catch semantics)
+// ---------------------------------------------------------------------------
+
+/// The 'EXIT' atom substituted for a failing body sub-expression.
+///
+/// OTP: `FAIL_TERM = am_EXIT` (`erl_db_util.c` line 2241). Set as the stack
+/// result whenever a BIF call fails and `do_catch != 0` (i.e. inside body
+/// evaluation).
+#[inline]
+fn exit_atom() -> Term {
+    crate::table::atom_term("EXIT")
+}
+
+/// Evaluate a match-spec expression in BODY position.
+///
+/// Differs from [`eval_expr`] (guard mode) in one key way: per OTP's
+/// `matchCatch` semantics (`erl_db_util.c` lines 3098-3105), once the body
+/// is entered `do_catch` is set to 1, and any subsequent BIF call failure
+/// substitutes `FAIL_TERM` (= `am_EXIT`) on the evaluation stack rather than
+/// jumping to `fail:`. The row is still included in the result; `'EXIT'`
+/// appears where the failing sub-expression's value would have been.
+///
+/// Compound forms (`Tuple`, `List`) are handled explicitly so that their
+/// elements also get `'EXIT'` substitution on failure, matching OTP's
+/// per-instruction `do_catch` behaviour. All other forms delegate to
+/// [`eval_expr`] and substitute `'EXIT'` if that returns `None`.
+///
+/// Guard evaluation is UNCHANGED: failing guards drop the row (`do_catch`
+/// is 0 during guard evaluation in OTP; `eval_guard` is not called from
+/// here). The `BoolGuard` form below calls `eval_guard` exactly as
+/// [`eval_expr`] does; if the guard form raises, 'EXIT' is the body result.
+fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) -> Term {
+    match e {
+        // Tuple constructor `{{E1, E2, ...}}`: build the tuple even when some
+        // elements fail. Each element is evaluated with body-catch mode so
+        // that 'EXIT' appears in the slot where a failing expression would have
+        // produced a value. OTP: matchCons/matchTuple instructions proceed
+        // through all elements after do_catch is set.
+        Expr::Tuple(exprs) => {
+            let elems: Vec<Term> = exprs
+                .iter()
+                .map(|ex| eval_expr_body(ex, obj, bindings, env))
+                .collect();
+            Term(Repr::Tuple(elems))
+        }
+        // Cons cell `[Head | Tail]`: build the cons even when head or tail
+        // fails. OTP: matchConsA/matchConsB proceed through both sides with
+        // do_catch set.
+        Expr::List(head, tail) => {
+            let h = eval_expr_body(head, obj, bindings, env);
+            let t = eval_expr_body(tail, obj, bindings, env);
+            Term(Repr::Cons(Box::new((h, t))))
+        }
+        // All other forms: delegate to guard-mode eval_expr and substitute
+        // 'EXIT' on failure. This covers BIF calls (Hd, Tl, Add, ...), BoolGuard
+        // forms (not/and/or/is_record/... in body position), AndAlso/OrElse, and
+        // the infallible forms (Var, Literal, MatchedObject, etc.).
+        _ => eval_expr(e, obj, bindings, env).unwrap_or_else(exit_atom),
     }
 }
 
@@ -4920,13 +4982,14 @@ mod tests {
 
     /// KNOWN DIVERGENCE (documented, not silent): a runtime failure in body
     /// position currently excludes the row in DREAM; OTP substitutes the
-    /// atom 'EXIT' for the failing instruction's result and keeps the row
-    /// (do_catch model: matchCatch at erl_db_util.c:5677 sets do_catch=1 at
-    /// line 3098; FAIL_TERM = am_EXIT at line 2241).
-    /// OTP 29.0.1 probe: [{'$1', [], [{is_record, '$1', 42, 3}]}] ->
-    /// ['EXIT','EXIT','EXIT']; DREAM returns []. The body-wide do_catch
-    /// model (which predates this lift: [{hd,'$1'}] bodies diverge the same
-    /// way) is tracked as a follow-on chunk.
+    /// body `[{is_record,'$1',42,3}]` with non-atom tag substitutes 'EXIT'.
+    ///
+    /// OTP matchCatch semantics: any body sub-expression failure produces
+    /// 'EXIT' (not a dropped row). This was previously tracked as a divergence;
+    /// it is now fixed.
+    ///
+    /// OTP 29.0.1 probe: `[{'$1', [], [{is_record,'$1',42,3}]}]` over
+    /// `{foo,1,2}` -> `['EXIT']`.
     #[test]
     fn body_runtime_failure_currently_excludes_row_otp_returns_exit() {
         let body = list(vec![tuple(vec![
@@ -4938,8 +5001,7 @@ mod tests {
         let spec_term = build_spec(atom("$1"), vec![], body);
         let spec = compile_match_spec(&spec_term).unwrap();
         let obj = tuple(vec![atom("foo"), int(1), int(2)]);
-        // OTP would return Some('EXIT') here.
-        assert_eq!(spec.run(&obj), None);
+        assert_eq!(spec.run(&obj), Some(atom("EXIT")));
     }
 
     /// Trace-only guard_tab[] entries and trace special forms stay rejected
@@ -5236,19 +5298,16 @@ mod tests {
         );
     }
 
-    /// Body-position non-boolean inside strict and/or currently EXCLUDES the
-    /// row; OTP yields 'EXIT' per failing instruction (do_catch model,
-    /// queued as its own chunk -- same divergence class as
-    /// `body_runtime_failure_currently_excludes_row_otp_returns_exit`).
-    /// OTP 29.0.1 probe: body [{'and',true,5}] -> ['EXIT' x4].
+    /// Body-position non-boolean inside strict and/or substitutes 'EXIT' per
+    /// OTP matchCatch. Previously tracked as a divergence; now fixed.
+    ///
+    /// OTP 29.0.1 probe: body `[{'and',true,5}]` -> `['EXIT' x4]`.
     #[test]
     fn body_strict_and_failure_currently_excludes_row_otp_returns_exit() {
         let and_body = tuple(vec![atom("and"), atom("true"), int(5)]);
-        // OTP would return Some('EXIT') here.
-        assert_eq!(run_kv_body(and_body, int(0)), None);
+        assert_eq!(run_kv_body(and_body, int(0)), Some(atom("EXIT")));
 
-        // The all-boolean case agrees with OTP: body {'and',true,false} ->
-        // false per row.
+        // The all-boolean case produces a boolean result normally.
         let and_ok = tuple(vec![atom("and"), atom("true"), atom("false")]);
         assert_eq!(run_kv_body(and_ok, int(0)), Some(atom("false")));
     }
@@ -5407,12 +5466,16 @@ mod tests {
 
     #[test]
     fn body_node0_guardfails_when_detached() {
-        // No process context -> node/0 guard-fails (honest gap, not a fake).
+        // No process context -> node/0 returns None internally (honest gap).
+        // Under body matchCatch semantics, this substitutes 'EXIT' rather than
+        // dropping the row. In OTP, ets:select always has a calling process so
+        // node/0 can't fail there; DREAM's detached mode (used for match_delete
+        // internal calls) follows the same do_catch model.
         let body = tuple(vec![atom("node")]);
         let head = tuple(vec![atom("$1")]);
         let spec_term = build_spec(head, vec![], list(vec![body]));
         let spec = compile_match_spec(&spec_term).unwrap();
-        assert_eq!(spec.run(&tuple(vec![int(1)])), None);
+        assert_eq!(spec.run(&tuple(vec![int(1)])), Some(atom("EXIT")));
     }
 
     #[test]
@@ -5472,11 +5535,14 @@ mod tests {
 
     #[test]
     fn body_self_guardfails_when_detached() {
+        // No process context -> self/0 returns None internally.
+        // Under body matchCatch semantics, this substitutes 'EXIT' rather than
+        // dropping the row (same reasoning as body_node0_guardfails_when_detached).
         let body = tuple(vec![atom("self")]);
         let head = tuple(vec![atom("$1")]);
         let spec_term = build_spec(head, vec![], list(vec![body]));
         let spec = compile_match_spec(&spec_term).unwrap();
-        assert_eq!(spec.run(&tuple(vec![int(1)])), None);
+        assert_eq!(spec.run(&tuple(vec![int(1)])), Some(atom("EXIT")));
     }
 
     // --- min/2, max/2 -------------------------------------------------------
@@ -5529,9 +5595,11 @@ mod tests {
     }
 
     #[test]
-    fn body_binary_part3_out_of_bounds_is_guardfail() {
+    fn body_binary_part3_out_of_bounds_substitutes_exit() {
         // OTP: OOB / negative-pos / over-long backward window raise badarg ->
-        // guard-fail (None in body position too, under DREAM's model).
+        // in body position under matchCatch, 'EXIT' is substituted rather than
+        // dropping the row. OTP 29.0.1 probe: body [{binary_part,'$1',1,99}]
+        // over {<<1,2,3,4>>} -> ['EXIT'].
         let bp3 = |pos: i64, len: i64| {
             let head = tuple(vec![atom("$1")]);
             let body = tuple(vec![atom("binary_part"), atom("$1"), int(pos), int(len)]);
@@ -5539,10 +5607,10 @@ mod tests {
             let spec = compile_match_spec(&spec_term).unwrap();
             spec.run(&tuple(vec![binary(&[1, 2, 3, 4])]))
         };
-        assert_eq!(bp3(1, 99), None); // len too long
-        assert_eq!(bp3(5, 0), None); // pos > size
-        assert_eq!(bp3(-1, 2), None); // negative pos
-        assert_eq!(bp3(1, -2), None); // backward window underflows start
+        assert_eq!(bp3(1, 99), Some(atom("EXIT"))); // len too long
+        assert_eq!(bp3(5, 0), Some(atom("EXIT"))); // pos > size
+        assert_eq!(bp3(-1, 2), Some(atom("EXIT"))); // negative pos
+        assert_eq!(bp3(1, -2), Some(atom("EXIT"))); // backward window underflows start
     }
 
     #[test]
@@ -5569,5 +5637,247 @@ mod tests {
             binary(&[1]),
         ])];
         assert!(run_kv_present(guard, atom("notbin")).is_none());
+    }
+
+    // =======================================================================
+    // Body do_catch: OTP matchCatch semantics (erl_db_util.c:3098-3105).
+    //
+    // When a body sub-expression raises, OTP substitutes the atom 'EXIT'
+    // (FAIL_TERM = am_EXIT, erl_db_util.c:2241) rather than dropping the row.
+    // The row is always included in the result; 'EXIT' appears where the
+    // failing sub-expression's value would have been.
+    //
+    // OTP source: matchCatch sets do_catch=1 before body evaluation;
+    // subsequent BIF call instructions check do_catch and push FAIL_TERM
+    // instead of jumping to the fail label (erl_db_util.c:2573-2613).
+    //
+    // Guards are UNCHANGED: a failing guard still drops the row (do_catch
+    // is 0 during guard evaluation).
+    //
+    // All shapes below were probed live against OTP 29.0.1 and are the
+    // authoritative oracle.
+    // =======================================================================
+
+    /// Helper: run a body expression against a single-element table object.
+    ///
+    /// Builds the spec `[{ {'$1'}, [], [BodyExpr] }]` and runs it against
+    /// `{'$1' = value}`.
+    fn run_body_expr(body_expr: Term, value: Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], list(vec![body_expr]));
+        let spec = compile_match_spec(&spec_term).expect("body spec must compile");
+        spec.run(&tuple(vec![value]))
+    }
+
+    /// Helper: run a body expression against a 2-element table object binding
+    /// both `$1` and `$2`.
+    fn run_body_expr_2(body_expr: Term, v1: Term, v2: Term) -> Option<Term> {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(head, vec![], list(vec![body_expr]));
+        let spec = compile_match_spec(&spec_term).expect("body spec must compile");
+        spec.run(&tuple(vec![v1, v2]))
+    }
+
+    /// Probe 1 (OTP 29.0.1): body `[{is_record,'$1',42,3}]` over 3 atom rows
+    /// yields `['EXIT','EXIT','EXIT']`.
+    ///
+    /// `is_record/4` in body position applies the record test and returns a
+    /// boolean per row when the arguments are well-typed. Here the Size arg is
+    /// `42`, a non-atom non-tuple tag, so `is_record_3` raises `badarg` for
+    /// every row -> 'EXIT' per OTP matchCatch.
+    ///
+    /// OTP probe: `ets:select(T, [{ '$1', [], [{is_record,'$1',42,3}] }])`
+    /// over rows `{a}`, `{b}`, `{c}` -> `['EXIT','EXIT','EXIT']`.
+    #[test]
+    fn body_is_record_raises_substitutes_exit() {
+        // is_record('$1', 42, 3): Size=42 is a non-atom tag -> badarg in
+        // bif_is_record_3 -> 'EXIT' substituted per matchCatch.
+        let body = tuple(vec![
+            atom("is_record"),
+            atom("$1"),
+            int(42), // non-atom tag -> badarg
+            int(3),
+        ]);
+        assert_eq!(run_body_expr(body.clone(), atom("a")), Some(atom("EXIT")));
+        assert_eq!(run_body_expr(body.clone(), atom("b")), Some(atom("EXIT")));
+        assert_eq!(run_body_expr(body, atom("c")), Some(atom("EXIT")));
+    }
+
+    /// Probe 2 (OTP 29.0.1): body `[{{a,{hd,'$1'}}}]` over a non-list row
+    /// yields `[{a,'EXIT'}]`.
+    ///
+    /// The inner `{hd,'$1'}` raises because `'$1'` is not a list; 'EXIT' is
+    /// substituted for that sub-expression. The surrounding tuple constructor
+    /// `{{a,...}}` still builds `{a,'EXIT'}`.
+    ///
+    /// OTP probe: `ets:select(T, [{ '$1', [], [{{a,{hd,'$1'}}}] }])`
+    /// over `{not_a_list}` -> `[{a,'EXIT'}]`.
+    #[test]
+    fn body_nested_failure_substitutes_exit_in_outer_tuple() {
+        // {{a, {hd, '$1'}}} -- double-brace tuple constructor with inner hd.
+        // The hd fails for a non-list $1; the outer tuple is still built.
+        let inner_hd = tuple(vec![atom("hd"), atom("$1")]);
+        // Double-brace: tuple(vec![tuple(vec![literal_a, inner_hd])])
+        let body = tuple(vec![tuple(vec![atom("a"), inner_hd])]);
+        assert_eq!(
+            run_body_expr(body, atom("not_a_list")),
+            Some(tuple(vec![atom("a"), atom("EXIT")]))
+        );
+    }
+
+    /// Probe 3a (OTP 29.0.1): body `[{'and',true,5}]` over 4 rows yields
+    /// `['EXIT','EXIT','EXIT','EXIT']`.
+    ///
+    /// `{'and',true,5}`: the operand `5` is not a boolean, so `matchAnd`
+    /// fails; under matchCatch this substitutes 'EXIT'.
+    ///
+    /// OTP probe: `ets:select(T, [{ {'$1'}, [], [{'and',true,5}] }])` -> EXIT
+    /// for each of the 4 rows.
+    #[test]
+    fn body_and_with_nonbool_operand_substitutes_exit() {
+        let body = tuple(vec![atom("and"), atom("true"), int(5)]);
+        for val in [int(1), int(2), int(3), int(4)] {
+            assert_eq!(
+                run_body_expr(body.clone(), val.clone()),
+                Some(atom("EXIT")),
+                "body and(true,5) over {:?} must yield EXIT",
+                val
+            );
+        }
+    }
+
+    /// Probe 3b (OTP 29.0.1): body `[{'or',true,5}]` over 4 rows yields
+    /// `['EXIT','EXIT','EXIT','EXIT']`.
+    #[test]
+    fn body_or_with_nonbool_operand_substitutes_exit() {
+        let body = tuple(vec![atom("or"), atom("true"), int(5)]);
+        for val in [int(1), int(2), int(3), int(4)] {
+            assert_eq!(
+                run_body_expr(body.clone(), val.clone()),
+                Some(atom("EXIT")),
+                "body or(true,5) over {:?} must yield EXIT",
+                val
+            );
+        }
+    }
+
+    /// Probe 3c (OTP 29.0.1): body `[{'xor',true,5}]` over 4 rows yields
+    /// `['EXIT','EXIT','EXIT','EXIT']`.
+    #[test]
+    fn body_xor_with_nonbool_operand_substitutes_exit() {
+        let body = tuple(vec![atom("xor"), atom("true"), int(5)]);
+        for val in [int(1), int(2), int(3), int(4)] {
+            assert_eq!(
+                run_body_expr(body.clone(), val.clone()),
+                Some(atom("EXIT")),
+                "body xor(true,5) over {:?} must yield EXIT",
+                val
+            );
+        }
+    }
+
+    /// Probe 4 (OTP 29.0.1): body `[{'not','$2'}]` over rows binding '$2' to
+    /// `true`, `false`, `5`, `[1,2]` yields `[false, true, 'EXIT', 'EXIT']`
+    /// (sorted: `'EXIT' < false < true` in BEAM term order).
+    ///
+    /// `not` of a boolean inverts it; `not` of a non-boolean raises -> 'EXIT'.
+    ///
+    /// OTP probe: `ets:select(T, [{ {'$1','$2'}, [], [{'not','$2'}] }])` with
+    /// the four rows above -> `['EXIT','EXIT',false,true]` (sorted).
+    #[test]
+    fn body_not_of_nonbool_substitutes_exit() {
+        let body = tuple(vec![atom("not"), atom("$2")]);
+        // Boolean operands: logical negation, no EXIT.
+        assert_eq!(
+            run_body_expr_2(body.clone(), int(1), atom("true")),
+            Some(atom("false"))
+        );
+        assert_eq!(
+            run_body_expr_2(body.clone(), int(2), atom("false")),
+            Some(atom("true"))
+        );
+        // Non-boolean operands: EXIT.
+        assert_eq!(
+            run_body_expr_2(body.clone(), int(3), int(5)),
+            Some(atom("EXIT"))
+        );
+        assert_eq!(
+            run_body_expr_2(body, int(4), list(vec![int(1), int(2)])),
+            Some(atom("EXIT"))
+        );
+    }
+
+    /// Guard pinning: a failing guard STILL drops the row.
+    ///
+    /// The body do_catch must NOT bleed into guard evaluation. A guard `not`
+    /// on a non-boolean must produce no match (row excluded), not 'EXIT'.
+    ///
+    /// OTP probe: `ets:select(T, [{ {'$1','$2'}, [{'not','$2'}], ['$_'] }])`
+    /// over {1,true}/{2,false}/{3,5}/{4,[1,2]} -> `[{2,false}]` only
+    /// (the row where `not(false) = true` passes the guard).
+    #[test]
+    fn guard_failure_still_drops_row_not_exit() {
+        // {1, true}: not(true) = false -> guard fails -> row excluded.
+        assert_eq!(
+            run_body_expr_2(
+                atom("$_"), // body: return whole object
+                int(1),
+                atom("true"),
+            ),
+            // No guard here, just confirming body works for baseline.
+            Some(tuple(vec![int(1), atom("true")]))
+        );
+
+        // Now test with the guard properly.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec_term = build_spec(
+            head,
+            vec![tuple(vec![atom("not"), atom("$2")])],
+            list(vec![atom("$_")]),
+        );
+        let spec = compile_match_spec(&spec_term).expect("guard spec must compile");
+
+        // not(true) = false -> guard = false -> row excluded.
+        assert_eq!(
+            spec.run(&tuple(vec![int(1), atom("true")])),
+            None,
+            "guard not(true) must exclude the row"
+        );
+        // not(false) = true -> guard passes -> row included.
+        assert_eq!(
+            spec.run(&tuple(vec![int(2), atom("false")])),
+            Some(tuple(vec![int(2), atom("false")])),
+            "guard not(false) must include the row"
+        );
+        // not(5) -> non-boolean -> guard-fail -> row excluded (not EXIT).
+        assert_eq!(
+            spec.run(&tuple(vec![int(3), int(5)])),
+            None,
+            "guard not(5) must drop the row (guard-fail), not produce EXIT"
+        );
+        // not([1,2]) -> non-boolean -> guard-fail -> row excluded.
+        assert_eq!(
+            spec.run(&tuple(vec![int(4), list(vec![int(1), int(2)])])),
+            None,
+            "guard not([1,2]) must drop the row, not produce EXIT"
+        );
+    }
+
+    /// Guard `is_record/4` failure still drops the row.
+    ///
+    /// OTP: is_record in guard position with a non-atom tag -> guard-fail ->
+    /// row excluded. This is unchanged by the body do_catch fix.
+    #[test]
+    fn guard_is_record_failure_drops_row() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_record"), atom("$1"), int(42), int(3)]);
+        let spec_term = build_spec(head, vec![guard], list(vec![atom("$_")]));
+        let spec = compile_match_spec(&spec_term).expect("is_record guard must compile");
+        // Non-atom tag -> badarg -> guard-fail -> row excluded.
+        assert_eq!(
+            spec.run(&tuple(vec![atom("a")])),
+            None,
+            "guard is_record with non-atom tag must drop the row"
+        );
     }
 }

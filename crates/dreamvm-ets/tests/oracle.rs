@@ -1375,14 +1375,17 @@ fn oracle_select_binary_part_2_and_3() {
     ]);
     assert_eq!(run_body(bp2), vec![binary_term(&[2, 3])]);
 
-    // OOB -> guard-fail (row excluded).
+    // OOB -> matchCatch substitutes 'EXIT' per OTP body do_catch semantics.
+    // OTP 29.0.1 probe: body [{binary_part,'$1',1,99}] over {<<1,2,3,4>>} ->
+    // ['EXIT']. Under guard-fail semantics the row would be excluded; under
+    // body do_catch the row is kept with 'EXIT' as the result.
     let bp3_oob = tuple(vec![
         atom_term("binary_part"),
         atom_term("$1"),
         int(1),
         int(99),
     ]);
-    assert!(run_body(bp3_oob).is_empty());
+    assert_eq!(run_body(bp3_oob), vec![atom_term("EXIT")]);
 }
 
 // ---------------------------------------------------------------------------
