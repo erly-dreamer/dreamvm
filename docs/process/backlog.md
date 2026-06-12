@@ -1024,6 +1024,42 @@ Lower-priority modules classified but not swept at per-BIF resolution:
 
 ## Observability / introspection (BEAM-shaped only)
 
+- **Introspection key-parity sweep (2026-06-12).** Full per-key detail
+  + OTP 29.0.1 citations in `docs/process/key-parity-sweep-2026-06-12.md`.
+  In-flight / resolved this session: `system_info` WS-1 garbage_collection
+  max_heap_size, WS-4 multi_scheduling, WS-6 thread_pool_size, WS-7
+  alloc_util_allocators, `statistics(run_queues)` MS-1, + the
+  backtrace_depth/memory DREAM-EXTRA badarg cleanups (dispatched to a
+  bif-erlang key-shape chunk). STILL OPEN (not yet dispatched):
+  - **WS-9 `system_info(cpu_topology)` -- INVESTIGATE.** DREAM returns
+    flat `[{cpu,...}]` tuples; live OTP 29 probe returns the nested
+    `[{processor,[{core,[...]}]}]` form. A DREAM code comment claims it
+    was fixed to the flat form, but the probe disagrees -- reconcile
+    (the comment or the behaviour is wrong). erl_bif_info.c cpu_topology.
+  - **WS-10 `statistics(run_queue_lengths|run_queue_lengths_all|
+    active_tasks|active_tasks_all)`** -- DREAM returns a single-element
+    list `[N]`; OTP returns one element per scheduler (normal + dirty).
+    Tools iterating per-scheduler break. Needs scheduler-count plumbing
+    from dreamvm-sched into the BIF (return a zero-filled list of length
+    = scheduler_count + dirty_cpu_count). statistics_1.
+  - **WS-11 `statistics(microstate_accounting)`** -- DREAM returns
+    `undefined`; OTP returns a list of maps when msacc is enabled. Low
+    priority (msacc off by default).
+  - Architectural (leave as-is, documented): `time_warp_mode`/`time_offset`
+    (DREAM has no multi_time_warp), `kernel_poll` (false vs true).
+- **NIF-surface sweep residuals (2026-06-12).** From the prim_*/erts_internal
+  fabricated-shape sweep (full detail in the sweep's commit + report):
+  - **`prim_buffer:peek_head/1` missing NIF** -- in OTP `nif_funcs[]` but
+    absent in DREAM; called by `prim_buffer:read_iovec/2` <-
+    `prim_file:read_line/1`. Implement when read_line's iovec path matters.
+  - **`prim_buffer:try_lock/1` + `unlock/1` missing NIFs** -- file-locking
+    paths. Promote when a consumer needs prim_buffer locking.
+  - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
+    4-byte-LE wchar_t; DREAM takes a codepoint-integer list. Not on any
+    boot path (internal uses go through wcwidth); fixing would break
+    DREAM's own callers -- coordinate if ever wired.
+  - **`erts_internal:get_creation/0`** -- DREAM returns `1` for a
+    non-distributed node; OTP returns `undefined`. Deferred.
 - **`DREAM_LOG_FILE` residuals** (2026-06-12 landing follow-ons): no
   `dream.toml [logging] file` rung (env-only, consistent with
   `DREAM_LOG`; config-file parity would belong in `dreamvm-config`'s
