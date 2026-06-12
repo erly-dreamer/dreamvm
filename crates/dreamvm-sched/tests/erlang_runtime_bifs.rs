@@ -2273,7 +2273,11 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
     // of scheduler count. (Was wrongly `disabled`; fixed to match OTP 29.)
     match &elems[1].0 {
         Repr::Atom(a) => {
-            assert_eq!(a.atom().as_str(), "enabled", "multi_scheduling must be enabled")
+            assert_eq!(
+                a.atom().as_str(),
+                "enabled",
+                "multi_scheduling must be enabled"
+            )
         }
         other => panic!("multi_scheduling must be atom, got {other:?}"),
     }
