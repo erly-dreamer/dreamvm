@@ -18,6 +18,7 @@ supersede older ones.
 - [0010 -- Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
 - [0011 -- Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
 - [0012 -- Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
+- [0013 -- Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (proposed)
 
 ## How to add an ADR
 
