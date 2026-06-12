@@ -1,8 +1,13 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-ssl`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all `ssl:*` BIFs shipped at v0.4.
+//! [`BIF_REGISTRY`] is a static array of all synchronous `ssl:*` BIFs.
 //! [`BifTable`] is built once at VM startup by walking the registry and
 //! indexing entries by MFA (`(module, function, arity)`).
+//!
+//! [`SslHoBifTable`] is the higher-order dispatch table for `ssl:*` BIFs
+//! that take an Erlang fun argument (`ssl:filter_cipher_suites/2`). These
+//! are generic over `P: BifProcess` and cannot be stored as plain `fn`
+//! pointers. The pattern mirrors `dreamvm_bif_lists::HoBifTable`.
 //!
 //! Pattern mirrors `dreamvm-bif-inet::dispatch` exactly so the interpreter
 //! can hold all registries without a shared trait dependency.
@@ -16,11 +21,11 @@ use erly_symbols::Atom;
 use crate::tls::{
     bif_accept_1_shim, bif_accept_2_shim, bif_cipher_suites_2_shim, bif_cipher_suites_3_shim,
     bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim, bif_connection_information_1_shim,
-    bif_connection_information_2_shim, bif_controlling_process_2_shim,
-    bif_filter_cipher_suites_2_shim, bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim,
-    bif_handshake_1_shim, bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim,
-    bif_peercert_1_shim, bif_peername_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim,
-    bif_setopts_2_shim, bif_sockname_1_shim, bif_transport_accept_1_shim,
+    bif_connection_information_2_shim, bif_controlling_process_2_shim, bif_getopts_2_shim,
+    bif_getstat_1_shim, bif_getstat_2_shim, bif_handshake_1_shim, bif_handshake_2_shim,
+    bif_listen_2_shim, bif_negotiated_protocol_1_shim, bif_peercert_1_shim, bif_peername_1_shim,
+    bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
+    bif_transport_accept_1_shim, ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,9 +92,6 @@ const CONNECTION_INFORMATION_COST: u32 = 3;
 
 /// `ssl:cipher_suites/{2,3}` -- build list from static cipher suite table.
 const CIPHER_SUITES_COST: u32 = 10;
-
-/// `ssl:filter_cipher_suites/2` -- passthrough; minimal cost.
-const FILTER_CIPHER_SUITES_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -344,14 +346,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: CIPHER_SUITES_COST,
         func: bif_cipher_suites_3_shim,
     },
-    // ssl:filter_cipher_suites/2 -- passthrough.
-    BifEntry {
-        module: "ssl",
-        function: "filter_cipher_suites",
-        arity: 2,
-        cost: FILTER_CIPHER_SUITES_COST,
-        func: bif_filter_cipher_suites_2_shim,
-    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -428,5 +422,73 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SslHoBifTable -- higher-order ssl:* BIFs
+// ---------------------------------------------------------------------------
+
+/// Runtime dispatch table for higher-order `ssl:*` BIFs.
+///
+/// Currently contains one entry: `ssl:filter_cipher_suites/2`, which takes
+/// filter closures that must be invoked per suite component. The BIF body
+/// is generic over `P: BifProcess` so it can call `apply_fun`; it cannot
+/// be stored as a plain `fn` pointer.
+///
+/// Mirrors the `ListsHoBifTable` shape from `dreamvm-bif-lists`.
+#[derive(Clone)]
+pub struct SslHoBifTable {
+    /// Maps `(module, function, arity)` -> a marker index.
+    /// Currently one entry; kept as a `HashMap` to match the `lists` pattern
+    /// and allow future additions without interface churn.
+    by_mfa: HashMap<(String, String, u32), usize>,
+}
+
+impl SslHoBifTable {
+    /// Build the dispatch table.
+    pub fn new() -> Self {
+        let mut by_mfa = HashMap::with_capacity(1);
+        by_mfa.insert(
+            ("ssl".to_string(), "filter_cipher_suites".to_string(), 2),
+            0,
+        );
+        Self { by_mfa }
+    }
+
+    /// Look up a higher-order BIF by MFA. Returns a registry index (opaque).
+    pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<usize> {
+        let key = (module.to_string(), function.to_string(), arity);
+        self.by_mfa.get(&key).copied()
+    }
+
+    /// Dispatch `ssl:filter_cipher_suites/2`.
+    ///
+    /// `process` provides `apply_fun` for calling user-supplied filter
+    /// closures. `ctx` is the calling slot's process context forwarded so
+    /// closures can reach other process-aware BIFs.
+    ///
+    /// Generic over `P` (not `dyn`) because the BIF body must name
+    /// `P::Ctx<'_>`.
+    pub fn dispatch<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+        &self,
+        idx: usize,
+        process: &mut P,
+        ctx: Option<&mut P::Ctx<'_>>,
+        args: &[dreamvm_term::Term],
+    ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+        match idx {
+            0 => ssl_filter_cipher_suites_2_ho(process, ctx, args),
+            _ => panic!(
+                "SslHoBifTable: index {} out of range (table has 1 entry)",
+                idx
+            ),
+        }
+    }
+}
+
+impl Default for SslHoBifTable {
+    fn default() -> Self {
+        Self::new()
     }
 }

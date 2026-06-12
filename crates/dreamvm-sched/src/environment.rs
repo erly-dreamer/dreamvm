@@ -18,6 +18,7 @@ use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
@@ -74,6 +75,11 @@ pub struct Environment {
 
     /// ETS higher-order BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
     pub ets_ho_bif_table: EtsHoBifTable,
+
+    /// Higher-order `ssl:*` BIF dispatch table.
+    ///
+    /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
+    pub ssl_ho_bif_table: SslHoBifTable,
 
     // -----------------------------------------------------------------------
     // Mutable VM-wide state
@@ -188,6 +194,7 @@ impl Environment {
             maps_ho_bif_table: MapsHoBifTable::new(),
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
+            ssl_ho_bif_table: SslHoBifTable::new(),
             ets_registry,
             modules: ModuleRegistry::new(dispatch_table, export_registry),
             code_server: CodeServer::new(),

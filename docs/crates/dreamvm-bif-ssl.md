@@ -367,9 +367,24 @@ Supported versions: `tlsv1.3` (3 suites), `tlsv1.2` (6 suites).
 Unsupported versions (`tlsv1.1`, `tlsv1`) return `[]`.
 `anonymous` description always returns `[]` (no anonymous suites in rustls).
 
-`ssl:filter_cipher_suites(Suites, Filters)` is a passthrough -- DREAM's list
-is already the crypto-supported subset from the ring provider. Non-empty
-`Filters` are accepted but not applied (v0.6 relaxation, documented below).
+`ssl:filter_cipher_suites(Suites, Filters)` applies each `{Key, Fun}` entry
+in `Filters` against the corresponding key in each suite's `erl_cipher_suite()`
+map using AND semantics -- a suite is retained only if every supplied filter
+fun returns `true`. Empty `Filters` (`[]`) returns `Suites` unchanged (fast
+path, no fun invocations). Dispatch goes through `SslHoBifTable` in
+`dreamvm-interp` -- the same synchronous `apply_fun` dispatch pattern as
+`dreamvm-bif-lists`' higher-order BIFs.
+
+OTP semantics honoured:
+- First-match-wins for duplicate keys (mirrors `proplists:get_value`).
+- Unknown filter keys silently ignored.
+- Non-boolean return from a filter fun raises `badarg` (OTP raises
+  `case_clause`; the exception class differs but the failure is explicit
+  rather than silent).
+
+DREAM deviation: `ssl_cipher:crypto_support_filters/0` is not applied. All
+suites returned by `ssl:cipher_suites/2` are already ring-backed by
+construction; the crypto-support filter would pass unconditionally anyway.
 
 ### ssl:connection_information/1,2
 

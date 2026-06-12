@@ -299,6 +299,7 @@ impl Scheduler {
                 ets_bif_table: Some(&self.env.ets_bif_table),
                 ets_registry: Some(&mut self.env.ets_registry),
                 ets_ho_bif_table: Some(&self.env.ets_ho_bif_table),
+                ssl_ho_bif_table: Some(&self.env.ssl_ho_bif_table),
                 module_table: Some(Arc::clone(self.env.modules.dispatch_table())),
                 code_server: Some(&mut self.env.code_server),
                 code_path: Some(&mut self.env.code_path),

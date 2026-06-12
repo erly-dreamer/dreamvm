@@ -18,6 +18,7 @@ use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_bif_maps::{resume_maps_update_with_3, resume_maps_update_with_4};
+use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind, Exception};
 use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
@@ -332,6 +333,12 @@ pub struct ProcessBifCtx<'a> {
     /// external calls through this table. `None` means HO ETS BIFs are disabled
     /// for this slot (returns `UnsupportedInstruction` on match attempt).
     pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
+    /// Higher-order `ssl:*` BIF dispatch table.
+    ///
+    /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
+    /// `None` means HO ssl BIFs are disabled for this slot (returns
+    /// `UnsupportedInstruction` on match attempt).
+    pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
     /// When `Some`, the dispatch loop resolves non-BIF external calls by
@@ -474,6 +481,7 @@ impl<'a> ProcessBifCtx<'a> {
             ets_registry: None,
             port_table: None,
             ets_ho_bif_table: None,
+            ssl_ho_bif_table: None,
             module_table: None,
             code_server: None,
             code_path: None,
@@ -9220,8 +9228,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return Err(InterpError::Exception(exc));
                                 }
                             }
+                        } else if let Some(idx) = ctx
+                            .ssl_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2c: higher-order ssl BIF (ssl:filter_cipher_suites/2).
+                            // Synchronous apply_fun dispatch -- no BifReturn / trap needed.
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            let table: &SslHoBifTable =
+                                ctx.ssl_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    self.process.ip += 1;
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
                         } else if module_name == "ets" {
-                            // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
+                            // Fallback 2d: ETS BIF table (A5; ets:new, ets:insert, ...).
                             let ets_idx = ctx
                                 .ets_bif_table
                                 .and_then(|t| t.lookup(func_name, dest.arity));
@@ -10161,8 +10195,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return Err(InterpError::Exception(exc));
                                 }
                             }
+                        } else if let Some(idx) = ctx
+                            .ssl_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2c: higher-order ssl BIF (tail,
+                            // ssl:filter_cipher_suites/2). Synchronous apply_fun dispatch.
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            let table: &SslHoBifTable =
+                                ctx.ssl_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    return self.tail_return_step();
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
                         } else if module_name == "ets" {
-                            // Fallback 2c: ETS BIF table (tail, A5).
+                            // Fallback 2d: ETS BIF table (tail, A5).
                             let ets_idx = ctx
                                 .ets_bif_table
                                 .and_then(|t| t.lookup(func_name, dest.arity));

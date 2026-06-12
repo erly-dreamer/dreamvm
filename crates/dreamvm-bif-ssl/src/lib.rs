@@ -83,7 +83,7 @@ mod dispatch;
 mod resource;
 mod tls;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;

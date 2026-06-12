@@ -2631,24 +2631,303 @@ pub fn bif_cipher_suites_3(
 ///
 /// Tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
 ///
+/// `ssl:filter_cipher_suites(Suites, []) -> Suites` -- empty-filter fast path.
+///
+/// This is the inner function callable from unit tests for the empty-filter
+/// passthrough case. The live dispatch path goes through
+/// `ssl_filter_cipher_suites_2_ho` via `SslHoBifTable`; this function is NOT
+/// registered in `BIF_REGISTRY` or the global `inventory`.
+///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
-#[dreamvm_bif_macro::bif(module = "ssl", name = "filter_cipher_suites", arity = 2, cost = 3)]
-pub fn bif_filter_cipher_suites_2(
+#[cfg(test)]
+pub fn bif_filter_cipher_suites_2_inner(
     suites_term: Term,
-    filters_term: Term,
+    _filters_term: Term,
 ) -> Result<Term, Exception> {
-    // Warn once if non-empty filters are supplied -- the caller may expect
-    // filtering to happen and should know it doesn't.
-    if !matches!(&filters_term.0, Repr::Nil) {
-        tracing::warn!(
-            target: "dreamvm_bif_ssl::filter_cipher_suites",
-            "ssl:filter_cipher_suites/2 called with non-empty filters; \
-             fun invocation from BIF requires the trap+resume substrate \
-             (not available here) -- filters NOT applied, returning full suite list. \
-             Implement the filter loop in Erlang code or file a DREAM issue."
-        );
-    }
+    // Empty-filter passthrough (called only from tests).
     Ok(suites_term)
+}
+
+// ---------------------------------------------------------------------------
+// ssl:filter_cipher_suites/2 -- higher-order implementation
+// ---------------------------------------------------------------------------
+//
+// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2` (lines 2984-2994).
+// The function accepts a proplist of `{key_exchange|cipher|mac|prf, Fun/1}`
+// tuples where each Fun takes the atom value of the corresponding suite
+// component and returns `true` to keep the suite or `false` to drop it.
+// ALL filters must pass for a suite to be retained (AND semantics).
+//
+// Unknown filter keys are silently ignored (OTP uses `proplists:get_value`
+// which returns `undefined` for unknown keys; `add_filter(undefined, F)`
+// just returns F unchanged -- the unknown key has no effect).
+//
+// This path requires `BifProcess::apply_fun` to invoke the user-supplied
+// closures. It is registered in `SslHoBifTable` and dispatched from the
+// interpreter's `CallExt`/`CallExtOnly` arms (same pattern as lists:sort/2
+// and maps:update_with/3 in `ListsHoBifTable` / `MapsHoBifTable`).
+
+/// `ssl:filter_cipher_suites(Suites, Filters) -> Ciphers`
+///
+/// Applies each user-supplied filter fun to the corresponding component of
+/// every suite. Suites for which ALL filters return `true` are retained.
+///
+/// ## Filter semantics (OTP 29.0.1 `lib/ssl/src/ssl.erl:filter_cipher_suites/2`)
+///
+/// - `{key_exchange, Fun}` -- `Fun(KeyExchangeAtom) -> boolean()`
+/// - `{cipher, Fun}` -- `Fun(CipherAtom) -> boolean()`
+/// - `{mac, Fun}` -- `Fun(MacAtom) -> boolean()`
+/// - `{prf, Fun}` -- `Fun(PrfAtom) -> boolean()`
+///
+/// Unknown filter keys are silently ignored (OTP `proplists:get_value/2`
+/// returns `undefined` for unknown keys; `add_filter(undefined, Fs)` = `Fs`).
+/// Multiple filters for the same key are AND-combined (each is appended to
+/// the list for that slot; all must return true).
+///
+/// ## DREAM deviation from OTP
+///
+/// OTP additionally runs `ssl_cipher:crypto_support_filters/0` (checks that
+/// the cipher/kex/hash/prf are supported by the `crypto` NIF) before the
+/// user filters. DREAM skips this: our suite list from `cipher_suites/2,3`
+/// is already the rustls ring provider's supported subset, so every suite in
+/// the input is crypto-backed by construction. Documented in
+/// `docs/crates/dreamvm-bif-ssl.md`.
+///
+/// ## Preemptibility
+///
+/// Uses the synchronous `apply_fun` path (same as `lists:sort/2`). The
+/// filter funs are expected to be tiny boolean closures; any fun that parks
+/// on a receive will trip the `apply_fun` fault. The trap-conversion sweep
+/// (`apply_fun -> BifReturn::Trap`) is deferred; it will pick this up when
+/// that substrate lands.
+///
+/// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`,
+///      `lib/ssl/src/ssl_cipher.erl:filter_suites/2`,
+///      `lib/ssl/src/ssl_cipher.erl:filter_suite/2`,
+///      `lib/ssl/src/ssl_cipher.erl:all_filters/1`.
+pub fn ssl_filter_cipher_suites_2_ho<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: Option<&mut P::Ctx<'_>>,
+    args: &[Term],
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    let suites_term = &args[0];
+    let filters_term = &args[1];
+
+    // Fast path: no filters -- return the suite list unchanged.
+    // Matches OTP's behaviour when the merged filter list for every key
+    // remains the crypto-support-only set (no user funs added).
+    if matches!(&filters_term.0, Repr::Nil) {
+        return Ok(suites_term.clone());
+    }
+
+    // Parse the Filters proplist: collect at most one fun per recognised key.
+    // OTP uses `proplists:get_value` which returns the FIRST value for each
+    // key; we honour that by stopping at the first match.
+    let filter_funs = parse_filter_proplist(filters_term)?;
+
+    // Collect suites from the input list.
+    let mut suites_vec = term_to_list_vec(suites_term)?;
+
+    // For each suite, apply all filter funs. Drop suites where any fun
+    // returns false. A non-boolean return or an exception propagates as
+    // badarg (see `call_filter_fun`; OTP contract is `fun(atom()) -> boolean()`).
+    let mut kept = Vec::with_capacity(suites_vec.len());
+    // Reborrow ctx through `ctx_opt` so `apply_all_filters` can take
+    // `&mut Option<&mut P::Ctx<'_>>` without consuming the caller's ctx.
+    let mut ctx_opt = ctx;
+    for suite in suites_vec.drain(..) {
+        if apply_all_filters(process, &mut ctx_opt, &suite, &filter_funs)? {
+            kept.push(suite);
+        }
+    }
+
+    // Rebuild the Erlang list (head-first order matches input order).
+    Ok(kept.into_iter().rev().fold(Term(Repr::Nil), |tail, s| {
+        Term(Repr::Cons(Box::new((s, tail))))
+    }))
+}
+
+/// Filter key -> fun mapping extracted from a `[{Key, Fun}]` proplist.
+struct FilterFuns {
+    key_exchange: Option<Term>,
+    cipher: Option<Term>,
+    mac: Option<Term>,
+    prf: Option<Term>,
+}
+
+/// Parse a `[{key_exchange|cipher|mac|prf, Fun}]` proplist.
+///
+/// Unknown keys are silently ignored (OTP `proplists:get_value` returns
+/// `undefined` for unknown keys and `add_filter(undefined, Fs) = Fs`).
+/// Malformed entries (non-tuple, non-2-tuple) are silently skipped -- OTP
+/// `proplists:get_value` also ignores them.
+///
+/// Returns `Err(badarg)` only if the outer term is not a proper list.
+fn parse_filter_proplist(filters: &Term) -> Result<FilterFuns, Exception> {
+    let mut result = FilterFuns {
+        key_exchange: None,
+        cipher: None,
+        mac: None,
+        prf: None,
+    };
+    let mut cur = filters;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let head = &cell.0;
+                // Each element should be a 2-tuple {Key, Fun}.
+                if let Repr::Tuple(elems) = &head.0
+                    && elems.len() == 2
+                    && let Repr::Atom(key_atom) = &elems[0].0
+                {
+                    let key_str = key_atom.atom().as_str();
+                    let fun_term = elems[1].clone();
+                    // Only record the first occurrence (proplists:get_value
+                    // semantics -- first match wins).
+                    match key_str {
+                        "key_exchange" => {
+                            result.key_exchange.get_or_insert(fun_term);
+                        }
+                        "cipher" => {
+                            result.cipher.get_or_insert(fun_term);
+                        }
+                        "mac" => {
+                            result.mac.get_or_insert(fun_term);
+                        }
+                        "prf" => {
+                            result.prf.get_or_insert(fun_term);
+                        }
+                        // Unknown key: silently ignored (OTP passthrough).
+                        _ => {}
+                    }
+                }
+                // Non-tuple or non-2-tuple: ignored
+                // (proplists accepts {Key} as a boolean flag).
+                cur = &cell.1;
+            }
+            _ => {
+                // Improper list: OTP raises badarg if the Suites arg is malformed
+                // (ssl_cipher:filter_suites uses lists:filter which raises on improper).
+                return Err(Exception::badarg_no_interner());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Convert a `Term` representing a proper Erlang list to a `Vec<Term>`.
+///
+/// Returns `Err(badarg)` if the term is not a proper list.
+fn term_to_list_vec(list: &Term) -> Result<Vec<Term>, Exception> {
+    let mut result = Vec::new();
+    let mut cur = list;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                result.push(cell.0.clone());
+                cur = &cell.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(result)
+}
+
+/// Apply all non-None filter funs in `funs` to the corresponding component
+/// of `suite` (a `#{key_exchange => A, cipher => A, mac => A, prf => A}`
+/// map). Returns `true` iff all present funs return `true`.
+///
+/// If a filter fun returns a non-boolean term, that is treated as `false`
+/// (OTP's `all_filters/1` calls `FilterFn(Value)` expecting `true|false`;
+/// any other return propagates as a case_clause exception in the pure-Erlang
+/// path, but at the BIF level we fail honest: the suite is dropped and a
+/// `badarg` is returned because the user-supplied fun violated its contract).
+fn apply_all_filters<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    suite: &Term,
+    funs: &FilterFuns,
+) -> Result<bool, Exception> {
+    // Extract suite map fields. If the suite is not the right map shape,
+    // OTP's ssl_cipher:filter_suite/2 would raise a function_clause (the
+    // map pattern wouldn't match). We return badarg which is close enough.
+    let kex = suite_map_get(suite, "key_exchange")?;
+    let cipher = suite_map_get(suite, "cipher")?;
+    let mac = suite_map_get(suite, "mac")?;
+    let prf = suite_map_get(suite, "prf")?;
+
+    // Apply each present filter fun. Short-circuit on false.
+    if let Some(fun) = &funs.key_exchange
+        && !call_filter_fun(process, ctx, fun, &kex)?
+    {
+        return Ok(false);
+    }
+    if let Some(fun) = &funs.cipher
+        && !call_filter_fun(process, ctx, fun, &cipher)?
+    {
+        return Ok(false);
+    }
+    if let Some(fun) = &funs.mac
+        && !call_filter_fun(process, ctx, fun, &mac)?
+    {
+        return Ok(false);
+    }
+    if let Some(fun) = &funs.prf
+        && !call_filter_fun(process, ctx, fun, &prf)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Call `Fun(Value)` and interpret the result as a boolean.
+///
+/// OTP's filter funs return `true` to keep the suite or `false` to drop it.
+/// If the fun returns any other term, we treat that as an error and return
+/// `Err(badarg)` -- the contract is that filter funs are `fun(atom()) ->
+/// boolean()`.
+///
+/// OTP source: `ssl_cipher.erl:all_filters/1` calls
+/// `lists:all(fun(FilterFn) -> FilterFn(Value) end, Filters)`.
+fn call_filter_fun<P: dreamvm_bif_traits::BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    fun: &Term,
+    value: &Term,
+) -> Result<bool, Exception> {
+    process.charge_reductions(1);
+    let result = process.apply_fun(fun, std::slice::from_ref(value), ctx.as_deref_mut())?;
+    match &result.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" => Ok(true),
+        Repr::Atom(a) if a.atom().as_str() == "false" => Ok(false),
+        // Non-boolean return: the filter fun violated its contract.
+        // Return badarg so the caller gets a clear error rather than a
+        // silently wrong result.
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Extract a named key from an OTP `erl_cipher_suite()` map.
+///
+/// Returns `Err(badarg)` if the term is not a map or the key is absent.
+fn suite_map_get(suite: &Term, key: &str) -> Result<Term, Exception> {
+    match &suite.0 {
+        Repr::Map(pairs) => pairs
+            .iter()
+            .find_map(|(k, v)| {
+                if let Repr::Atom(a) = &k.0
+                    && a.atom().as_str() == key
+                {
+                    return Some(v.clone());
+                }
+                None
+            })
+            .ok_or_else(Exception::badarg_no_interner),
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5678,7 +5957,75 @@ mod tests {
         assert!(result.is_err(), "unknown form must raise function_clause");
     }
 
-    /// `ssl:filter_cipher_suites/2` with empty filters returns the input list unchanged.
+    // -----------------------------------------------------------------------
+    // StubProcess for HO filter tests
+    // -----------------------------------------------------------------------
+    //
+    // Stub fun encoding (via Repr::Atom tags):
+    //   atom "keep_all"    -- fun(X) -> true (keep every suite component)
+    //   atom "drop_all"    -- fun(X) -> false (drop every suite component)
+    //   atom "aes_256_gcm_only" -- fun(aes_256_gcm) -> true; (_) -> false
+    //   atom "sha384_only"      -- fun(sha384) -> true; (_) -> false
+    //   atom "any_only"         -- fun(any) -> true; (_) -> false  (TLS 1.3 kex)
+    //
+    // Using `Repr::Atom` tag terms (not real closures) lets us test the
+    // `apply_fun` dispatch path without a real interpreter -- the same
+    // pattern as the `StubProcess` in `dreamvm-bif-lists/src/higher_order.rs`.
+
+    struct StubProcess;
+
+    impl dreamvm_bif_traits::BifProcess for StubProcess {
+        type Ctx<'a> = ();
+        fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
+        fn charge_reductions(&mut self, _cost: u32) {}
+
+        fn apply_fun(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+            _ctx: Option<&mut ()>,
+        ) -> Result<Term, dreamvm_error::Exception> {
+            let fun_tag = match &fun_term.0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
+            };
+            let arg_atom = match args.first() {
+                Some(t) => match &t.0 {
+                    Repr::Atom(a) => a.atom().as_str().to_owned(),
+                    _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
+                },
+                None => return Err(dreamvm_error::Exception::badarg_no_interner()),
+            };
+            let result = match fun_tag.as_str() {
+                "keep_all" => true,
+                "drop_all" => false,
+                "aes_256_gcm_only" => arg_atom == "aes_256_gcm",
+                "sha384_only" => arg_atom == "sha384",
+                "any_only" => arg_atom == "any",
+                _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
+            };
+            Ok(if result {
+                atom_term("true")
+            } else {
+                atom_term("false")
+            })
+        }
+    }
+
+    // Helper: build a `{key_exchange|cipher|mac|prf, FunTag}` filter tuple.
+    fn filter_entry(key: &str, fun_tag: &str) -> Term {
+        Term(Repr::Tuple(vec![atom_term(key), atom_term(fun_tag)]))
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:filter_cipher_suites/2 tests (HO path)
+    // -----------------------------------------------------------------------
+
+    /// `ssl:filter_cipher_suites/2` with empty filters returns the input list
+    /// unchanged (fast path -- no fun invocations).
+    ///
+    /// This is also the regression guard: the HO path must preserve the empty-
+    /// filter passthrough contract established in previous milestones.
     #[test]
     fn filter_cipher_suites_empty_filters_passthrough() {
         let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
@@ -5692,24 +6039,176 @@ mod tests {
         );
     }
 
-    /// `ssl:filter_cipher_suites/2` with non-empty filters returns the input
-    /// list unchanged (fun invocation not supported at the BifFn call site).
+    /// `ssl:filter_cipher_suites/2` (HO path) with empty filters returns all
+    /// suites unchanged.
+    ///
+    /// Exercises the `ssl_filter_cipher_suites_2_ho` code path (not the stub).
     #[test]
-    fn filter_cipher_suites_nonempty_filters_still_returns_suites() {
+    fn filter_cipher_suites_ho_empty_filters_passthrough() {
         let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
             .expect("cipher_suites");
-        // Supply a non-empty (but syntactically valid) filters proplist.
-        let filter_entry = Term(Repr::Tuple(vec![
-            atom_term("key_exchange"),
-            atom_term("some_fun"),
-        ]));
-        let filters = list(vec![filter_entry]);
-        let result = bif_filter_cipher_suites_2_inner(suites.clone(), filters)
-            .expect("filter_cipher_suites must not raise even with non-empty filters");
+        let mut proc = StubProcess;
+        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), nil()])
+            .expect("HO filter with [] must not raise");
         assert_eq!(
             format!("{suites:?}"),
             format!("{result:?}"),
-            "non-empty filters: full suite list returned unchanged"
+            "HO empty-filters passthrough must equal input"
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` (HO path) with `{cipher, keep_all}` keeps
+    /// all suites.
+    ///
+    /// OTP semantics: a filter that returns `true` for every value keeps the
+    /// whole input list.
+    #[test]
+    fn filter_cipher_suites_ho_keep_all_cipher_filter() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites");
+        let filters = list(vec![filter_entry("cipher", "keep_all")]);
+        let mut proc = StubProcess;
+        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+            .expect("keep_all cipher filter must not raise");
+        assert_eq!(
+            format!("{suites:?}"),
+            format!("{result:?}"),
+            "keep_all cipher filter must return full list"
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` (HO path) with `{cipher, drop_all}` returns
+    /// an empty list.
+    ///
+    /// OTP semantics: a filter that returns `false` for every value removes all
+    /// suites.
+    #[test]
+    fn filter_cipher_suites_ho_drop_all_cipher_filter() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites");
+        let filters = list(vec![filter_entry("cipher", "drop_all")]);
+        let mut proc = StubProcess;
+        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+            .expect("drop_all cipher filter must not raise");
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "drop_all cipher filter must return []"
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` (HO path) with `{cipher, aes_256_gcm_only}`
+    /// returns only suites whose cipher component is `aes_256_gcm`.
+    ///
+    /// OTP verified (29.0.1): TLS 1.3 rustls-ring has one aes_256_gcm suite
+    /// (`TLS_AES_256_GCM_SHA384`, key_exchange=any, mac=aead, prf=sha384).
+    /// OTP: `ssl.erl:filter_cipher_suites/2` -> `ssl_cipher:filter_suites/2`.
+    #[test]
+    fn filter_cipher_suites_ho_aes256_gcm_cipher_filter() {
+        let all13 = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites tlsv1.3");
+        let all12 = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.2"))
+            .expect("cipher_suites tlsv1.2");
+
+        // Combine TLS 1.3 + TLS 1.2 suites into one list.
+        let combined = list_to_vec(&all13)
+            .into_iter()
+            .chain(list_to_vec(&all12))
+            .rev()
+            .fold(Term(Repr::Nil), |tail, s| {
+                Term(Repr::Cons(Box::new((s, tail))))
+            });
+
+        let filters = list(vec![filter_entry("cipher", "aes_256_gcm_only")]);
+        let mut proc = StubProcess;
+        let result =
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[combined.clone(), filters.clone()])
+                .expect("aes_256_gcm_only filter must not raise");
+
+        let result_suites = list_to_vec(&result);
+        // Every returned suite must have cipher = aes_256_gcm.
+        for suite in &result_suites {
+            let cipher_val = atom_str(map_get(suite, "cipher"));
+            assert_eq!(
+                cipher_val, "aes_256_gcm",
+                "all returned suites must have cipher=aes_256_gcm: {suite:?}"
+            );
+        }
+        // Must not be empty: both TLS 1.3 and TLS 1.2 have aes_256_gcm suites.
+        assert!(
+            !result_suites.is_empty(),
+            "aes_256_gcm_only filter must return at least one suite"
+        );
+        // Must be strictly fewer than the input.
+        let total_input = list_to_vec(&combined).len();
+        assert!(
+            result_suites.len() < total_input,
+            "aes_256_gcm_only filter must reduce the suite count \
+             ({} -> {})",
+            total_input,
+            result_suites.len()
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` (HO path) with multiple filters applies
+    /// AND semantics -- suites that pass ALL filters are retained.
+    ///
+    /// OTP: `ssl_cipher:filter_suite/2` applies `lists:all` over all
+    /// `{Value, Filters}` pairs -- every filter must return `true`.
+    /// OTP 29.0.1 probe:
+    /// ```text
+    /// All = ssl:cipher_suites(all, 'tlsv1.3'),
+    /// F = [{cipher, fun(aes_256_gcm) -> true; (_) -> false end},
+    ///      {key_exchange, fun(any) -> true; (_) -> false end}],
+    /// ssl:filter_cipher_suites(All, F).
+    /// %% -> [#{cipher => aes_256_gcm, key_exchange => any, mac => aead, prf => sha384}]
+    /// ```
+    #[test]
+    fn filter_cipher_suites_ho_and_semantics() {
+        let all13 = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites tlsv1.3");
+
+        // Filter: cipher = aes_256_gcm AND key_exchange = any.
+        // TLS 1.3 has exactly one such suite (TLS_AES_256_GCM_SHA384).
+        let filters = list(vec![
+            filter_entry("cipher", "aes_256_gcm_only"),
+            filter_entry("key_exchange", "any_only"),
+        ]);
+        let mut proc = StubProcess;
+        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[all13.clone(), filters])
+            .expect("AND filter must not raise");
+
+        let result_suites = list_to_vec(&result);
+        assert_eq!(
+            result_suites.len(),
+            1,
+            "cipher=aes_256_gcm AND key_exchange=any must match exactly 1 TLS 1.3 suite: \
+             {result_suites:?}"
+        );
+        let suite = &result_suites[0];
+        assert_eq!(atom_str(map_get(suite, "cipher")), "aes_256_gcm");
+        assert_eq!(atom_str(map_get(suite, "key_exchange")), "any");
+        assert_eq!(atom_str(map_get(suite, "prf")), "sha384");
+    }
+
+    /// `ssl:filter_cipher_suites/2` (HO path) with an unknown filter key
+    /// silently ignores that key and returns the full list.
+    ///
+    /// OTP: `proplists:get_value(unknown_key, Filters0)` returns `undefined`;
+    /// `add_filter(undefined, Fs) = Fs` -- no user fun is prepended for that
+    /// slot, so the unknown-key filter has no effect.
+    #[test]
+    fn filter_cipher_suites_ho_unknown_key_is_passthrough() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites");
+        // `unknown_key` is not `key_exchange|cipher|mac|prf`.
+        let filters = list(vec![filter_entry("unknown_key", "keep_all")]);
+        let mut proc = StubProcess;
+        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+            .expect("unknown-key filter must not raise");
+        assert_eq!(
+            list_to_vec(&result).len(),
+            list_to_vec(&suites).len(),
+            "unknown filter key must be silently ignored (no filtering)"
         );
     }
 
