@@ -1460,7 +1460,18 @@ async fn run_node(
     // above) so `init:get_argument/1` answers correctly. This call dispatches
     // the side-effecting MFA entries that OTP's init.erl would execute via its
     // boot-instruction evaluator.
-    run_erl_shim_flags(&mut scheduler, &args, effective_vm_args)?;
+    if let Some(exit_code) = run_erl_shim_flags(&mut scheduler, &args, effective_vm_args)? {
+        // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
+        // Exit immediately without entering the idle/serve loop. This is the
+        // normal exit path for `erl -noshell -eval 'halt().'` and
+        // `erl -noshell -s init stop`.
+        //
+        // Cancel the boot-watchdog task (it would otherwise keep the tokio
+        // runtime alive until its timeout fires). The abort is best-effort;
+        // if the task already exited we get a JoinError on poll which is fine.
+        boot_sigterm_watch.abort();
+        return Ok(exit_code);
+    }
 
     // .erlang startup file (#101): OTP reads $HOME/.erlang (then
     // filename:basedir(user_config,"erlang")/.erlang) after boot completes and
@@ -2229,11 +2240,16 @@ fn configure_init_args(
 /// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
 /// uses. When the feature is off, `-s`/`-run` are logged-and-skipped rather
 /// than silently ignored.
+/// Run the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were collected.
+///
+/// Returns `Ok(None)` on normal completion, `Ok(Some(exit_code))` when
+/// `erlang:halt/0,1,2` or `init:stop/0,1` was called during execution (the
+/// caller must exit with that OS code), or `Err(DaemonError)` on failure.
 fn run_erl_shim_flags(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-) -> Result<(), DaemonError> {
+) -> Result<Option<u8>, DaemonError> {
     use erly_config::parse_vm_args;
 
     // Collect the ordered stream of -s / -run / -eval / -noshell flags from
@@ -2261,19 +2277,42 @@ fn run_erl_shim_flags(
     }
 
     if s_entries.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     run_erl_shim_inner(scheduler, &s_entries)
 }
 
-#[cfg(feature = "otp-interp-boot")]
+/// Execute the collected `-s`/`-run`/`-eval`/`-noshell` entries.
+///
+/// Returns `Ok(None)` when all entries ran without requesting a halt,
+/// or `Ok(Some(exit_code))` when `erlang:halt` / `init:stop` fired during
+/// execution (the caller must exit the process with that OS code).
+///
+/// ## `-eval` implementation
+///
+/// `-eval Expr` is dispatched as `Apply(erl_eval, eval_str, [ExprBinary])`.
+/// `erl_eval:eval_str/1` is an exported function in OTP's stdlib that does the
+/// full scan+parse+eval pipeline. It requires `erl_eval.beam` (stdlib) to be
+/// on the auto-load path. If `erl_eval` cannot be loaded, the apply fails with
+/// a `{boot_failed, {apply, erl_eval, eval_str, 1, ...}}` error.
+///
+/// ## Halt propagation
+///
+/// If any of the dispatched expressions calls `erlang:halt/0,1,2` or
+/// `init:stop/0,1`, the scheduler surfaces `RunResult::HaltRequested(code)`.
+/// The BootExecutor converts this to `BootExecError::HaltRequested(code)`,
+/// which this function converts to `Ok(Some(os_exit_code))`. The caller must
+/// exit the process with that code rather than continuing to the idle/serve loop.
+///
+/// OTP reference: `init.erl::start_em/1` + `start_it/1` (the OTP equivalents
+/// of this function); `erts/preloaded/src/init.erl` lines 1539-1590.
 fn run_erl_shim_inner(
     scheduler: &mut Scheduler,
     entries: &[(String, Vec<String>)],
-) -> Result<(), DaemonError> {
+) -> Result<Option<u8>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_sched::BootExecutor;
+    use dreamvm_sched::{BootExecError, BootExecutor};
 
     let mut instructions: Vec<BootInstruction> = Vec::new();
 
@@ -2281,25 +2320,51 @@ fn run_erl_shim_inner(
         match flag.as_str() {
             "-noshell" => {
                 // No-op: already recorded in InitArgs; the daemon has no
-                // interactive shell to suppress.
+                // interactive shell to suppress. `init:get_argument(noshell)`
+                // answers `{ok, [[]]}` via the InitArgs the configure_init_args
+                // pass already stored.
             }
             "-eval" => {
-                // Gap: -eval requires erl_eval:exprs/2 (the Erlang expression
-                // evaluator). The flag is already in InitArgs so
-                // init:get_argument(eval) works. The dispatch half is deferred
-                // until a suitable shim (a boot-instruction that invokes the
-                // scan/parse/eval path inside the running VM) is in place.
+                // Dispatch as Apply(erl_eval, eval_str, [ExprBinary]).
                 //
-                // OTP reference: init.erl::start_it({eval, Bin}) ->
-                //   Expr = erl_scan:string(Bin) + erl_parse:parse_exprs(Tokens)
+                // OTP reference: init.erl::start_it({eval, Bin}) calls
+                //   erl_scan:string(Str) + erl_parse:parse_exprs(Tokens)
                 //   -> erl_eval:exprs(Expr, erl_eval:new_bindings()).
-                let expr = raw_args.join(" ");
-                tracing::warn!(
-                    expr = %expr,
-                    "-eval is not yet dispatched by DREAM (gap: requires erl_eval:exprs/2 \
-                     via a running Erlang scheduler); the flag is in init_args so \
-                     init:get_argument(eval) works. Track in backlog Chain C."
-                );
+                //
+                // `erl_eval:eval_str/1` (stdlib, exported) does exactly this
+                // pipeline and is simpler to call from the boot executor than
+                // the three-step scan+parse+eval sequence init.erl uses
+                // internally (which would require building the AST in Rust).
+                //
+                // Requires `erl_eval.beam` (stdlib) on the auto-load code path.
+                // If stdlib is absent, the apply fails loudly via boot_failed.
+                //
+                // The expression string is joined from the raw_args tokens
+                // (OTP's fold_eval_args accumulates multiple -eval tokens into
+                // one expression; the parser has already done this for us via
+                // the vm_args/erl_flags parse above, so each entry here carries
+                // the full expression for one -eval flag).
+                // `erl_eval:eval_str/1` uses `erl_scan:tokens/3` internally,
+                // which requires the form to end with `.<whitespace>`. OTP's
+                // `init.erl::start_it({eval, Bin})` uses `erl_scan:string/1`
+                // which is more permissive (it appends a dot if none is found).
+                // To bridge the gap, ensure the expression ends with a newline
+                // so `erl_scan:tokens` can complete the form scan cleanly.
+                // A trailing '\n' is always safe: if the expression already ends
+                // with `. ` or `.\n`, the extra newline is all-white and ignored.
+                let mut expr = raw_args.join(" ");
+                if !expr.ends_with('\n') {
+                    expr.push('\n');
+                }
+                let expr_atom =
+                    erly_symbols::Atom::from_utf8(b"erl_eval").expect("erl_eval atom is ascii");
+                let eval_str_atom =
+                    erly_symbols::Atom::from_utf8(b"eval_str").expect("eval_str atom is ascii");
+                instructions.push(BootInstruction::Apply(ApplyEntry {
+                    module: expr_atom,
+                    function: eval_str_atom,
+                    args: vec![erly_etf::Term::Binary(expr.into_bytes())],
+                }));
             }
             "-s" => {
                 // -s M [F [A1 A2 ...]] -- M:F(ArgsAsList)
@@ -2332,7 +2397,7 @@ fn run_erl_shim_inner(
     }
 
     if instructions.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let script = BootScript {
@@ -2341,23 +2406,47 @@ fn run_erl_shim_inner(
         instructions,
     };
 
-    BootExecutor::new(scheduler)
-        .run(&script)
-        .map_err(|e| DaemonError::load(format!("erl shim flag: {e}")))?;
-
-    Ok(())
+    match BootExecutor::new(scheduler).run(&script) {
+        Ok(()) => Ok(None),
+        Err(BootExecError::HaltRequested(code)) => {
+            // halt() / init:stop() was called during shim execution. This is
+            // the normal exit path for `erl -noshell -eval 'halt().'` and
+            // `erl -noshell -s init stop`. Map to the OS exit code and return
+            // to the caller so it can exit the process cleanly without entering
+            // the idle/serve loop.
+            //
+            // OTP correspondence: init.erl's `start_em` loop runs the exprs
+            // then the system halts because `init:stop` sends `{stop, stop}`
+            // to init, which calls `do_stop` -> `erl_prim_loader:stop` -> OS
+            // exit. DREAM's halt-drain path surfaces the exit code here.
+            let os_code = halt_code_for_exit(code);
+            daemon_enote!(
+                "dreamvm daemon: halt requested during erl shim (code={code}, os={os_code})"
+            );
+            Ok(Some(os_code))
+        }
+        Err(e) => Err(DaemonError::load(format!("erl shim flag: {e}"))),
+    }
 }
 
 /// Build the OTP-faithful MFA for a `-s M [F [A1 A2...]]` entry.
 ///
-/// OTP `init.erl::bs2as/1` converts each argument to an atom:
-/// - `-s M`         -> `M:start([])`
-/// - `-s M F`       -> `M:F([])`
-/// - `-s M F A1...` -> `M:F([[A1, A2, ...]])` (args wrapped in a list)
+/// OTP `init.erl::run_args_to_mfa/1` semantics (verified against OTP source):
 ///
-/// The args are passed as a *single list of atoms*, matching OTP's `bs2as`
-/// convention. Reference: `init.erl::run_args_to_mfa/1` with `bs2as/1`.
-#[cfg(feature = "otp-interp-boot")]
+/// ```erlang
+/// run_args_to_mfa([M])         -> {b2a(M), start, []};      %% arity-0 call
+/// run_args_to_mfa([M, F])      -> {b2a(M), b2a(F), []};     %% arity-0 call
+/// run_args_to_mfa([M, F | A])  -> {b2a(M), b2a(F), [A]}.    %% arity-1 call, [atoms]
+/// ```
+///
+/// The `map(bs2as/1, Args)` step converts each element in the outer args list
+/// from binary to atom; for arity-0 calls `Args = []` so `map` is a no-op.
+/// For arity-1 calls `Args = [[A1, A2, ...]]` so after `bs2as` conversion:
+/// `apply(M, F, [[atom(A1), atom(A2), ...]])` -- a single atom-list argument.
+///
+/// - `-s M`         -> `apply(M, start, [])` i.e. `M:start()`    (arity 0)
+/// - `-s M F`       -> `apply(M, F,     [])` i.e. `M:F()`        (arity 0)
+/// - `-s M F A1...` -> `apply(M, F, [[atom(A1), ...]])` i.e. `M:F([atom(A1), ...])` (arity 1)
 fn s_flag_to_mfa(
     raw_args: &[String],
 ) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
@@ -2373,33 +2462,31 @@ fn s_flag_to_mfa(
         .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
         .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
 
-    // The argument list: for -s M F A1 A2, OTP passes [[A1, A2]] -- the args
-    // are wrapped as a single atom-list argument.
-    let arg_atoms: Vec<EtfTerm> = raw_args
-        .get(2..)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|s| Atom::from_utf8(s.as_bytes()).ok())
-        .map(EtfTerm::Atom)
-        .collect();
+    // Extra args beyond M and F.
+    let extra: &[String] = raw_args.get(2..).unwrap_or(&[]);
 
-    // OTP: with 2+ raw_args the call is M:F([[A1, A2, ...]]).
-    // With < 2 raw_args the call is M:F([]) (empty list as single argument).
-    // EtfTerm::List is `List { elements, tail }` where tail is Nil for proper lists.
-    let arg_list = if raw_args.len() >= 2 {
-        // Wrap the (possibly empty) atom-list as a single list argument.
-        EtfTerm::List {
-            elements: arg_atoms,
-            tail: Box::new(EtfTerm::Nil),
-        }
+    if extra.is_empty() {
+        // `-s M` and `-s M F`: arity-0 call -- no arguments at all.
+        // OTP: run_args_to_mfa([M]) -> {M, start, []}
+        //      run_args_to_mfa([M, F]) -> {M, F, []}
+        // apply(M, F, []) dispatches M:F() with arity 0.
+        (module, function, vec![])
     } else {
-        // -s M only: M:start([])
-        EtfTerm::List {
-            elements: vec![],
+        // `-s M F A1 A2...`: arity-1 call with a single atom-list argument.
+        // OTP: run_args_to_mfa([M, F | A]) -> {M, F, [A]}
+        //      then map(bs2as/1, [A]) = [bs2as(A)] = [[atom(A1), atom(A2), ...]]
+        // apply(M, F, [[atom(A1), ...]]) dispatches M:F([atom(A1), ...]) with arity 1.
+        let atom_list: Vec<EtfTerm> = extra
+            .iter()
+            .filter_map(|s| Atom::from_utf8(s.as_bytes()).ok())
+            .map(EtfTerm::Atom)
+            .collect();
+        let arg = EtfTerm::List {
+            elements: atom_list,
             tail: Box::new(EtfTerm::Nil),
-        }
-    };
-    (module, function, vec![arg_list])
+        };
+        (module, function, vec![arg])
+    }
 }
 
 /// Build the OTP-faithful MFA for a `-run M [F [A1 A2...]]` entry.
@@ -2410,7 +2497,6 @@ fn s_flag_to_mfa(
 /// - `-run M F A1...` -> `M:F([A1, A2, ...])` (args as binary list)
 ///
 /// Reference: `init.erl::run_args_to_mfa/1` with `bs2ss/1`.
-#[cfg(feature = "otp-interp-boot")]
 fn run_flag_to_mfa(
     raw_args: &[String],
 ) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
@@ -2444,27 +2530,6 @@ fn run_flag_to_mfa(
     };
 
     (module, function, args)
-}
-
-#[cfg(not(feature = "otp-interp-boot"))]
-fn run_erl_shim_inner(
-    _scheduler: &mut Scheduler,
-    entries: &[(String, Vec<String>)],
-) -> Result<(), DaemonError> {
-    let flags: Vec<&str> = entries
-        .iter()
-        .filter(|(f, _)| matches!(f.as_str(), "-s" | "-run"))
-        .map(|(f, _)| f.as_str())
-        .collect();
-    if !flags.is_empty() {
-        tracing::warn!(
-            flags = ?flags,
-            "-s/-run flags received but the otp-interp-boot feature is off; \
-             MFA dispatch requires the BEAM evaluator. Rebuild with the feature enabled."
-        );
-    }
-    // -eval and -noshell are handled above (warn / no-op); not an error here.
-    Ok(())
 }
 
 /// Attempt to evaluate `$HOME/.erlang` (the OTP per-user startup file).

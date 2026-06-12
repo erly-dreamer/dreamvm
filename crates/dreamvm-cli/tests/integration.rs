@@ -1774,3 +1774,201 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
         "expected sync_nodes/mandatory error in stderr.\nstderr:\n{stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erl-compat invocation modes: -noshell, -s, -run, -eval (compat-binary tree)
+//
+// OTP semantics (verified against OTP 29, citing init.erl run_args_to_mfa):
+//
+// - `-noshell`: suppress the interactive shell. Node still runs.
+// - `-s M F A...`: apply M:F([[A1atoms,...]]) during boot (bs2as converter).
+//   `-s M F` = M:F([]) (empty atom-list arg); `-s M` = M:start([]).
+// - `-run M F A...`: apply M:F(["A1","A2",...]) during boot (bs2ss converter).
+//   `-run M F` = M:F() (no args); `-run M` = M:start() (no args).
+// - `-eval Expr`: evaluate the Erlang expression string during boot, after the
+//   system is up. Dispatched as Apply(erl_eval, eval_str, [ExprBin]); requires
+//   erl_eval on the code path (stdlib). Does NOT halt automatically; the expr
+//   must call halt() or the node stays up.
+//
+// The hang regression: `-noshell -eval '..., halt().'` previously warned
+// and skipped the -eval, so halt() never ran and the daemon idled until
+// SIGTERM. These tests pin the contract: the process must EXIT within a
+// bounded timeout.
+//
+// The tests use `-s init stop` / `-run init stop` since those don't require
+// stdlib on the path (init is a preloaded DREAM module). The `-eval` test
+// requires mise OTP 29.0.1 for erl_eval on the auto-load path.
+// ---------------------------------------------------------------------------
+
+/// `-noshell -s init stop` must exit 0 within a bounded timeout (no hang).
+///
+/// OTP-confirmed: `erl -noshell -s init stop` exits 0.
+/// DREAM: same expected behaviour. The hang was because -s was warned-and-
+/// skipped; this test detects regression to that state.
+///
+/// Does not require OTP stdlib: `init:stop/1` is intercepted in DREAM's
+/// interpreter as a preloaded-module BIF.
+#[cfg(unix)]
+#[test]
+fn erl_noshell_s_init_stop_exits_0() {
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let erl_path = tmp.path().join("erl");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &erl_path).expect("create erl symlink");
+
+    let mut child = Command::new(&erl_path)
+        .args(["-noshell", "-s", "init", "stop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn erl -noshell -s init stop");
+
+    // Must exit on its own within 10s. A hang means -s was not dispatched.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Kill if still running (avoid leaving the child dangling).
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let status = status.expect(
+        "`erl -noshell -s init stop` did not exit within 10s (hang detected -- \
+         likely -s was warned-and-skipped instead of dispatched)",
+    );
+    assert!(
+        status.success(),
+        "`erl -noshell -s init stop` must exit 0, got {status:?}"
+    );
+}
+
+/// `dream erl -- -noshell -run init stop` must exit 0 within a bounded timeout.
+///
+/// OTP-confirmed: `erl -noshell -run init stop` exits 0.
+/// `-run` uses bs2ss (string args) and calls M:F() for the M-F case.
+#[cfg(unix)]
+#[test]
+fn dream_erl_noshell_run_init_stop_exits_0() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args(["erl", "--", "-noshell", "-run", "init", "stop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dream erl -noshell -run init stop");
+
+    // Must exit on its own within 10s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let status = status.expect(
+        "`dream erl -- -noshell -run init stop` did not exit within 10s \
+         (hang detected -- likely -run was warned-and-skipped)",
+    );
+    assert!(
+        status.success(),
+        "`dream erl -- -noshell -run init stop` must exit 0, got {status:?}"
+    );
+}
+
+/// `dream erl -- -noshell -eval 'halt().'` must exit 0.
+///
+/// OTP-confirmed: `erl -noshell -eval 'halt().'` exits 0.
+/// Requires mise OTP 29.0.1: erl_eval must be auto-loadable from stdlib.
+/// The test skips when OTP is not installed.
+#[cfg(unix)]
+#[test]
+fn dream_erl_noshell_eval_halt_exits_0() {
+    // Require mise OTP install for erl_eval.
+    let home = std::env::var_os("HOME").expect("HOME must be set");
+    let otp_root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    if !otp_root.is_dir() {
+        eprintln!(
+            "skip: dream_erl_noshell_eval_halt_exits_0 requires mise-pinned OTP 29.0.1 \
+             (run `mise install` to provision it)"
+        );
+        return;
+    }
+
+    // Collect stdlib ebin dirs so erl_eval can be auto-loaded.
+    let ebins: Vec<std::path::PathBuf> = std::fs::read_dir(otp_root.join("lib"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Build the args: `dream erl -- -noshell -eval 'halt().' -pa <each ebin>`
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "erl".into(),
+        "--".into(),
+        "-noshell".into(),
+        "-eval".into(),
+        "halt().".into(),
+    ];
+    for ebin in &ebins {
+        args.push("-pa".into());
+        args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut child = Command::new(&bin)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dream erl -noshell -eval halt()");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let status = status.expect(
+        "`dream erl -- -noshell -eval 'halt().'` did not exit within 30s \
+         (hang detected -- -eval was likely warned-and-skipped)",
+    );
+    assert!(
+        status.success(),
+        "`dream erl -- -noshell -eval 'halt().'` must exit 0, got {status:?}"
+    );
+}

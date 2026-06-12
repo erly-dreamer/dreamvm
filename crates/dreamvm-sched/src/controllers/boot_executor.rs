@@ -162,6 +162,19 @@ pub enum BootExecError {
     /// shape (e.g. an unsupported reference form) becomes this.
     #[error("boot script: ETF arg conversion: {0}")]
     ArgConversion(String),
+
+    /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the boot
+    /// script, arming the scheduler's halt-drain. This is NOT a failure --
+    /// it is the normal exit path for scripts like
+    /// `erl -noshell -eval 'halt().'` or `erl -noshell -s init stop`. The
+    /// code is the raw OTP exit code (0 for `halt()/init:stop(0)`, other
+    /// values for explicit `halt(N)` calls).
+    ///
+    /// Callers that run a boot script on behalf of a full node (like
+    /// `run_erl_shim_flags`) must treat this as a clean early-exit signal,
+    /// not an error.
+    #[error("boot script: halt requested (code={0})")]
+    HaltRequested(i32),
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +285,7 @@ impl<'a> BootExecutor<'a> {
 
         match drive_until_exit(scheduler, &driver_pid, apply_slot_budget) {
             DriveOutcome::Returned(_value) => Ok(()),
+            DriveOutcome::HaltRequested(code) => Err(BootExecError::HaltRequested(code)),
             DriveOutcome::Abnormal(reason_term) => Err(boot_failed_to_error(&reason_term)),
             DriveOutcome::Crashed(reason) => Err(BootExecError::ApplyFailed {
                 module: BOOT_DRIVER_MODULE.to_string(),
@@ -404,6 +418,9 @@ enum DriveOutcome {
     /// Live process-count grew past the watchdog cap; a spawn-restart loop
     /// is suspected. Carries the observed count and the cap.
     SpawnLoop { process_count: usize, cap: usize },
+    /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the script.
+    /// This is a clean exit, not a boot failure. Carries the raw OTP exit code.
+    HaltRequested(i32),
 }
 
 /// Drive the scheduler until `target` reaches a terminal state. Other
@@ -474,7 +491,11 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                 return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
             }
             RunResult::HaltRequested(code) => {
-                return DriveOutcome::Crashed(format!("halt requested (code={code}) during boot"));
+                // A halt during the boot script is the normal exit path for
+                // `-noshell -eval 'halt().'` and `-s init stop`. Surface it
+                // as a typed outcome so callers can treat it as a clean exit
+                // rather than a boot failure.
+                return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
                 // When the run queue is empty, check whether any processes are

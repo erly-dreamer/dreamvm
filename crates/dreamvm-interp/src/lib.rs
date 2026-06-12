@@ -8248,6 +8248,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(exc) => Err(InterpError::Exception(exc)),
             });
         }
+        // `init:*` module-level intercept (stop/0, stop/1, reboot/0, ...).
+        //
+        // `try_dispatch_init` reads args from `self.process.x_regs`, so the
+        // expanded args must be written first. This is safe here: the destructive
+        // write happens only when the module IS `init`, and `try_dispatch_init`
+        // returns `Some(...)` for all recognised `init:*` arities -- so if we
+        // write x_regs and the intercept fires, control returns immediately. If
+        // the intercept returns `None` (unrecognised function/arity), the write
+        // is a no-op for downstream logic because the apply/3 handler writes
+        // x_regs again before the BIF-dispatch and module-dispatch arms.
+        //
+        // Motivation: the boot driver calls `apply(init, stop, [])` via
+        // `erlang:apply/3`. The CallExt path checks `try_dispatch_init` before
+        // loading the target module; the apply/3 path did not -- so OTP's
+        // `init.beam` got loaded from the code path and its `stop/0` body
+        // (which tries to message the `init` gen_server) raised `badarg` when
+        // no init process was running. Moving the intercept here matches the
+        // CallExt ordering and short-circuits before any autoload.
+        if target_mod_name == "init" {
+            // Write expanded args to x_regs so dispatch_init can read them.
+            for (i, arg) in expanded.iter().enumerate() {
+                if i < self.process.x_regs.len() {
+                    self.process.x_regs[i] = arg.clone();
+                } else {
+                    self.process.x_regs.push(arg.clone());
+                }
+            }
+            if let Some(result) = self.try_intercept_init(
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                eff_arity,
+                is_tail,
+            ) {
+                return Some(result);
+            }
+        }
         // Runtime-state intercepts (system_info, memory, statistics, the
         // code-loading arms, erts_internal): the same dispatcher the
         // CallExt path consults. Checked BEFORE autoload / module
