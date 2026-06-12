@@ -129,6 +129,22 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Term representation
 
+- **Narrow (tagged-word) `Term` -- GOVERNED BY ADR 0013 (Accepted).**
+  The 56-byte boxed-enum `Term` is the root cause of fib 125x, sieve
+  1513x, and 248 kB/proc (three converging 2026-06-12 analyses). ADR
+  0013 decides the full design: a tagged `u64` (low-bit primary tag,
+  OTP `Eterm`-modelled), immediate small int / atom / nil / **local
+  pid / port** (via a dense node-index table that reuses the node
+  atom's `AtomIndex`, OTP's `atom_val(sysname)` channel-number model),
+  boxed bignum/float/tuple/map/binary/bitstring/fun/resource/**ref**/
+  match-context, `001`-tagged cons pointer. A canonical audited
+  `unsafe` kernel in `dreamvm-term` (not a dual-maintained feature
+  gate; amends ADR 0009). Ordered roadmap N0-N5 in the ADR (shrink-
+  the-enum stepping stone first, then the tagged flip, then magic
+  refs), each ADR-0008-oracle-gated. **Read ADR 0013 before touching
+  any of the Term-representation / pid-packing / magic-ref / X-reg-
+  scale items below -- it is the governing direction for all of them.**
+
 - **Native-record "always false" site inventory.** DREAM has no
   native-record (OTP 29) representation; the stance is encoded in
   FOUR places that must all flip together when the repr lands:
@@ -1142,14 +1158,16 @@ direction already settled.
   demonitored on the success path, or a DOWN routed to the wrong
   process). Cosmetic in output but a real divergence; locate the
   monitor's origin and fix the leak.
-- **ETS compiled match-spec must be a magic ref.** `ets:match_spec_compile/1`
-  returns `{'$dream_ms', Spec}` (a tuple); OTP returns a MAGIC REF
-  (`erts_db_make_match_prog_ref`), and `ets:is_compiled_ms/1` checks it.
-  Observable via `is_reference/1`. Same representation class as `re:compile`,
-  `binary:compile_pattern`, and zlib stream handles (all `Repr::Resource`
-  where OTP uses `reference()`) -- treat as ONE cross-cutting work item.
-  FIX: magic-ref support in `dreamvm-term` + a ref allocator threaded into
-  the ETS BIF dispatch convention + a session `Ref -> compiled program` store.
+- **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
+  (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
+  (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
+  `ets:is_compiled_ms/1` checks it. Observable via `is_reference/1`. Same
+  representation class as `re:compile`, `binary:compile_pattern`, and zlib
+  stream handles (all `Repr::Resource` where OTP uses `reference()`) -- ONE
+  cross-cutting work item. ADR 0013 folds it into the narrow-Term redesign:
+  the boxed-ref payload gains a magic-payload slot + a `Ref -> program`
+  side table, so these return real `is_reference/1`-true refs. Sequenced as
+  N5, after the boxed-ref variant lands. See ADR 0013 §3.
 - **Distributed-spawn `monitor`-on-spawn arity-vs-arglist badarg**
   (residual; the live-path name/alias exit resolution + the monitor arm
   landed). An arity-vs-arglist mismatch in `spawn_request` should reply
@@ -1159,12 +1177,15 @@ direction already settled.
   `erl -name` peer doing `exit({global,Name},R)`/`exit(Alias,R)`/
   `demonitor` into a DREAM daemon; needs the `TEST_ERL_SNAME`-gated
   harness shape.
-- **Dense channel-number index space.** OTP's remote-node channel number is the
-  dense `atom_val(sysname)` (0..MAX_ATOM_INDEX, 0=local); DREAM packs
-  `(shard_id<<20)|local`, so `ref_to_list/1`/`pid_to_list/1`/`port_to_list/1`
-  output and `list_to_ref/1`/`list_to_port/1` parsing diverge. FIX: a dense
-  monotonic global counter in the atom-table index layout + `dreamvm-term::AtomIndex`
-  pack/decode + the `bif-erlang/process.rs::ref_node_slot` plumbing.
+- **Dense channel-number index space -- GOVERNED BY ADR 0013 (chunk N2).**
+  OTP's remote-node channel number is the dense `atom_val(sysname)`
+  (0..MAX_ATOM_INDEX, 0=local); DREAM packs `(shard_id<<20)|local`, so
+  `ref_to_list/1`/`pid_to_list/1`/`port_to_list/1` output and
+  `list_to_ref/1`/`list_to_port/1` parsing diverge. ADR 0013 fixes this as
+  a consequence of immediate pid/port packing: the in-VM node index *is*
+  the node atom's `AtomIndex` index (OTP's exact `atom_val(sysname)`
+  model), landed in `dreamvm-term`'s node-index table at chunk N2. See ADR
+  0013 §2.
 - **interp HO-BIF trap-resume substrate.** A `.beam` fun passed to a
   native HO BIF (`lists:sort/2`, `filtermap/2`) parking on `receive`
   trips the `apply_fun` fault instead of trap-resuming. The substrate
@@ -1389,9 +1410,9 @@ says it does. "We might need this someday" is not a trigger.
   CONTINGENT** despite living in JIT scope.
 - **JIT `BifReturn::Trap` shim correctness** -- correctness; same.
   **IN.**
-- **X-register file scale** (NaN-boxing / tagged pointer rep).
-  Trigger: per-proc memory floor in perf bar. **TRIGGERED + MEASURED
-  (2026-06-12).** `scripts/perf-spawn-rss.sh` measured the actual
+- **X-register file scale** (narrow `Term` -- **ADR 0013 decided the rep:
+  low-bit tagged `u64`, NOT NaN-boxing**). Trigger: per-proc memory floor
+  in perf bar. **TRIGGERED + MEASURED (2026-06-12).** `scripts/perf-spawn-rss.sh` measured the actual
   per-idle-process footprint: **DREAM 248 kB/proc vs C BEAM 2.4 kB/proc
   (~103x)** at 10k idle procs (linear; baseline-subtracted). The prior
   32 kB estimate was ~8x too low. BUT the measurement also REDIRECTS

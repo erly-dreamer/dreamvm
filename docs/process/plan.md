@@ -250,24 +250,23 @@ Genuinely-undecided items only. Decided-but-not-done is
   for each workload class is named in
   `docs/stewardship/performance-bar.md`. The chunk that runs
   the measurement is itself the trigger evaluator.
-- **`unsafe_code = "forbid"` vs the BIF layer's OS wrappers.**
-  Rust edition 2024 made `std::env::set_var`/`remove_var` `unsafe fn`,
-  so the workspace `forbid(unsafe_code)` blocks `os:putenv/2` +
-  `os:unsetenv/1` (surfaced 2026-06-12). BIF crates are thin wrappers
-  over inherently-unsafe OS primitives (env mutation, signals, process
-  title); a narrow per-crate `unsafe` allowance (forbid->deny + a
-  documented, audited wrapper, distinct from ADR 0009's *perf*-unsafe
-  gate) may be the right posture for the BIF tier. Needs a decision /
-  ADR before that family of BIFs can land.
-- **Id-word table keying to retire the ref-normalize helpers.** Timer,
-  monitor, and alias tables all key on the full `ErlRef` (incl.
-  creation), so every locally-minted ref that crosses the dist wire and
-  bounces back misses the lookup -- fixed three times now with
-  `normalize_*_for_lookup` shims (timer, then monitor/alias 2026-06-12).
-  OTP's internal-ref repr carries no creation; keying these tables on
-  id-words alone would collapse all the shims. Spans
-  `dreamvm-term`/`dreamvm-process` keying -- a future cleanup, not yet
-  a backlog entry.
+- **DECIDED (ADR 0013).** The narrow `Term` representation, the
+  foundation-tier unsafe posture, *and* the `os:putenv`/`os:unsetenv`
+  forbid-unsafe blocker are all settled by ADR 0013 (Accepted,
+  2026-06-12). The rep is a low-bit tagged `u64` (not NaN-boxing) with
+  immediate small int / atom / nil / local pid / port; the unsafe is a
+  canonical audited kernel in `dreamvm-term` (amends ADR 0009), and the
+  same `forbid`->`deny` + audited-wrapper posture is sanctioned for the
+  BIF-tier OS wrappers -- unblocking `os:putenv/2` + `os:unsetenv/1`.
+  Roadmap chunks N0-N5 live in the ADR + `backlog.md`'s Term-
+  representation section. (Implementation is queued work, not an open
+  question.)
+- **DECIDED (ADR 0013).** Id-word table keying to retire the ref-
+  normalize helpers: ADR 0013 §2 derives `creation` from the node-index
+  table rather than storing it per value, so the timer/monitor/alias
+  tables key on id-words alone (the OTP posture) and the three
+  `normalize_*_for_lookup` shims collapse -- folded into chunk N2's
+  node-index work.
 
 ## North star (post-v0.6)
 

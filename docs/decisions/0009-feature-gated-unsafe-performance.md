@@ -181,7 +181,20 @@ match C BEAM.
 - This does not lift `#![forbid(unsafe_code)]` from the
   foundation crates (`dreamvm-term`, `dreamvm-error`,
   `dreamvm-atom-table`) absent a specific feature gate; the
-  default attribute remains.
+  default attribute remains. **Amended by ADR 0013:** the narrow
+  (tagged-word) `Term` representation introduces a *canonical*
+  audited `unsafe` kernel in `dreamvm-term` (`forbid` -> `deny` +
+  one allow-module), governed by ADR 0013 (Miri + property-oracle +
+  a measurement-gated safe stepping stone), **not** by a runtime
+  feature flag. The feature-gate model in this ADR remains the rule
+  for swappable-*algorithm* unsafe (the gc arena `unsafe-arena`,
+  threaded dispatch, the linked-list mailbox); ADR 0013 explains why
+  a foundation-type *representation* change with byte-identical
+  semantics is the wrong shape for a dual-maintained feature gate.
+  ADR 0013 also sanctions the same `forbid` -> `deny` + audited-
+  wrapper posture for unavoidable *OS-primitive* `unsafe` in the BIF
+  tier (`os:putenv`/`os:unsetenv` under edition 2024), distinct from
+  this ADR's *perf* gate.
 - This does not retroactively affect existing crates. v0.1
   crates ship safe; v0.2 crates ship safe; the unsafe paths
   land when (and only when) C4 benchmarks justify a specific
