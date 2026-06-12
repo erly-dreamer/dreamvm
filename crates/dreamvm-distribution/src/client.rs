@@ -154,6 +154,7 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::ExitPayload.bits()
         | DFlag::UnlinkId.bits()
         | DFlag::SendSender.bits()
+        | DFlag::BigSeqTraceLabels.bits() // allow non-small seq_trace labels on the wire
         | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery (v0.6)
         | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
         | DFlag::Fragments.bits() // send-side frag + inbound reassembly (v0.6)
@@ -934,10 +935,19 @@ impl PeerConnection {
 
     /// Send a DREAM `Term` message to `to` over this connection.
     ///
-    /// Encodes `msg` to ETF and wraps it in a `DOP_SEND_SENDER` when the peer
-    /// negotiated `DFLAG_SEND_SENDER` and a `from` pid is supplied, otherwise a
-    /// plain `DOP_SEND`. The single-peer outbound primitive the node pool routes
-    /// through after resolving `to.node()` to this connection.
+    /// Encodes `msg` to ETF and wraps it in a `DOP_SEND_SENDER_TT` when the peer
+    /// negotiated `DFLAG_SEND_SENDER` and a `from` pid is supplied AND `trace_token`
+    /// is `Some`; in `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated but no
+    /// token; in `DOP_SEND_TT` when no `DFLAG_SEND_SENDER` but token is `Some`;
+    /// otherwise plain `DOP_SEND`. The single-peer outbound primitive the node pool
+    /// routes through after resolving `to.node()` to this connection.
+    ///
+    /// `trace_token` carries the sender's active `seq_trace` token (already updated
+    /// via `SeqTraceToken::update_serial_for_send`). When `Some`, the token is
+    /// serialized as a 5-tuple `{Flags, Label, Serial, SenderPid, LastCnt}` using
+    /// `SeqTraceToken::to_dist_term` and attached to the control message, causing the
+    /// peer to decode a `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` opcode and install the
+    /// token on the receiving process via `ERL_MESSAGE_TOKEN`.
     ///
     /// `local_id` is the registered local-node identity (DREAM's `erts_this_node`
     /// stand-in). When present, every locally-minted pid/port/ref in the encoded
@@ -948,11 +958,11 @@ impl PeerConnection {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`): selects
-    /// `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated, `DOP_SEND`
-    /// otherwise. The pid/port/ref node + creation resolution mirrors
-    /// `external.c` `enc_internal_pid` writing `erts_this_node->sysname` /
-    /// `->creation` (`erl_term.h` `_unchecked_internal_pid_node` -> `erts_this_node`).
+    /// `erts/emulator/beam/dist.c:1643-1693` (`erts_dsig_send_msg`): selects
+    /// `DOP_SEND_SENDER_TT` (op 23) when `DFLAG_SEND_SENDER` + token, `DOP_SEND_TT`
+    /// (op 12) when token but no `DFLAG_SEND_SENDER`, `DOP_SEND_SENDER` (op 22) /
+    /// `DOP_SEND` (op 2) otherwise. The token 5-tuple layout is
+    /// `{Flags, Label, Serial, Sender, LastCnt}` per `erl_process.h:1443-1447`.
     pub async fn send_term(
         &mut self,
         to: &ErlPid,
@@ -960,9 +970,28 @@ impl PeerConnection {
         from: Option<&DreamPid>,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
+        trace_token: Option<&dreamvm_process::SeqTraceToken>,
     ) -> Result<(), DistError> {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_term", to.node().as_str(), to.id());
+
+        // Serialize the trace token as a DREAM Term 5-tuple, then convert to ETF.
+        // The sender pid for the token Sender field is the `from` pid (the BEAM
+        // process that sent the message); if `from` is absent (non-DFLAG_SEND_SENDER
+        // path), we use a stub pid (the token's Sender field is cosmetic -- the
+        // receiver installs the token and becomes the new sender for subsequent sends).
+        //
+        // OTP: `seq_trace_update_serial` sets `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`
+        // before building the control tuple (`dist.c:1611-1615`).
+        let etf_token: Option<erly_etf::Term> = if let Some(token) = trace_token {
+            let sender_pid = from
+                .cloned()
+                .unwrap_or_else(|| dreamvm_term::Pid::new(to.clone()));
+            let token_term = token.to_dist_term(&sender_pid);
+            dream_to_etf(&token_term, atom_table).ok()
+        } else {
+            None
+        };
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
@@ -971,13 +1000,13 @@ impl PeerConnection {
                 from: resolve_local_pid(from_pid.inner().clone(), local_id),
                 to: to.clone(),
                 message: etf_msg,
-                trace_token: None,
+                trace_token: etf_token,
             }
         } else {
             DistMessage::Send {
                 to: to.clone(),
                 message: etf_msg,
-                trace_token: None,
+                trace_token: etf_token,
             }
         };
 
@@ -1580,7 +1609,7 @@ impl DistClient {
                 node: node_str.clone(),
             })?;
 
-        peer.send_term(to, msg, from, None, &atom_table).await
+        peer.send_term(to, msg, from, None, &atom_table, None).await
     }
 
     /// Poll all active connections for incoming messages and route them.

@@ -157,7 +157,7 @@ async fn tls_mutual_auth_roundtrip() {
     // acceptor's `poll_all` routes it into the mailbox via the same
     // `router::route_message` path a plaintext peer uses.
     let msg = Term(Repr::Int(4242));
-    peer.send_term(&target_pid, &msg, None, None, &atom_table)
+    peer.send_term(&target_pid, &msg, None, None, &atom_table, None)
         .await
         .expect("initiator TLS SEND must flush");
 

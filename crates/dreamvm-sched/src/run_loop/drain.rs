@@ -261,9 +261,17 @@ impl Scheduler {
 
         for event in events {
             match event {
-                DistEvent::Send { to, msg } => {
-                    // `deliver_external` takes `&erly_symbols::Pid`.
-                    self.table.deliver_external(to.inner(), msg);
+                DistEvent::Send {
+                    to,
+                    msg,
+                    trace_token,
+                } => {
+                    // `deliver_external_with_token` takes `&erly_symbols::Pid`.
+                    // `trace_token` is `Some` for `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`;
+                    // it is decoded from the raw 5-tuple term and attached to the
+                    // message envelope so the receiver installs it on `remove_message`.
+                    self.table
+                        .deliver_external_with_token(to.inner(), msg, trace_token);
                 }
 
                 DistEvent::RegSend { to_name, msg } => {

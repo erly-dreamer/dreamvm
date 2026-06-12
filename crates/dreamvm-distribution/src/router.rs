@@ -469,17 +469,34 @@ pub fn collect_dist_events(
     match msg {
         // -------------------------------------------------------------------
         // SEND -- deliver a message to a local pid by pid.
+        //
+        // When `trace_token` is `Some` (opcode `DOP_SEND_TT`, op 12), the
+        // raw ETF token is decoded to a DREAM `Term` (a 5-tuple
+        // `{Flags, Label, Serial, Sender, LastCnt}`) and forwarded in
+        // `DistEvent::Send::trace_token`. The apply path converts it to a
+        // `SeqTraceToken` and attaches it to the message envelope.
+        //
+        // OTP reference: `dist.c case DOP_SEND_TT`: `token = tuple[4]`,
+        // then passed to `erts_queue_dist_message`.
         // -------------------------------------------------------------------
-        DistMessage::Send { to, message, .. } => {
+        DistMessage::Send {
+            to,
+            message,
+            trace_token,
+        } => {
             trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             match etf_to_dream_checked(message, atom_table)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
                         msg: dream_msg,
+                        trace_token: token_term,
                     });
                     Ok(true)
                 }
@@ -489,17 +506,32 @@ pub fn collect_dist_events(
 
         // -------------------------------------------------------------------
         // SEND_SENDER -- same delivery path as SEND, sender pid for tracing.
+        //
+        // When `trace_token` is `Some` (opcode `DOP_SEND_SENDER_TT`, op 23),
+        // the token is forwarded exactly as for `DOP_SEND_TT` above.
+        //
+        // OTP reference: `dist.c case DOP_SEND_SENDER_TT` (op 23): same
+        // delivery path as SEND_SENDER, token at `tuple[4]`.
         // -------------------------------------------------------------------
-        DistMessage::SendSender { to, message, .. } => {
+        DistMessage::SendSender {
+            to,
+            message,
+            trace_token,
+            ..
+        } => {
             trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             match etf_to_dream_checked(message, atom_table)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
                         msg: dream_msg,
+                        trace_token: token_term,
                     });
                     Ok(true)
                 }
@@ -966,6 +998,7 @@ pub fn collect_dist_events(
             to,
             is_exit,
             payload,
+            trace_token: altact_trace_token,
             ..
         } => {
             match (is_exit, to) {
@@ -975,11 +1008,18 @@ pub fn collect_dist_events(
                     else {
                         return Ok(false); // stale pid: drop silently
                     };
+                    // AltactSigSend carries a token in `trace_token` when
+                    // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02) is set. Decode it
+                    // and forward in `DistEvent::Send::trace_token`.
+                    let token_term = altact_trace_token
+                        .as_ref()
+                        .and_then(|t| etf_to_dream(t, atom_table).ok());
                     match etf_to_dream_checked(payload, atom_table)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::Send {
                                 to: normalized_to.into(),
                                 msg: dream_msg,
+                                trace_token: token_term,
                             });
                             Ok(true)
                         }
@@ -1171,12 +1211,22 @@ pub fn apply_events_to_table(
     let mut outcome = ApplyOutcome::default();
     for event in events {
         match event {
-            DistEvent::Send { to, msg } => {
-                // `deliver_external` takes `&erly_symbols::Pid`. Returns true
+            DistEvent::Send {
+                to,
+                msg,
+                trace_token,
+            } => {
+                // `deliver_external_with_token` takes `&erly_symbols::Pid`. Returns true
                 // when the pid is live -- false is a silent drop (dead pid),
                 // which legacy `route_message` reported as `Dropped` and did
                 // NOT count as routed.
-                if table.deliver_external(to.inner(), msg) {
+                //
+                // `trace_token` is the raw 5-tuple from `DOP_SEND_TT` /
+                // `DOP_SEND_SENDER_TT`; `deliver_external_with_token` decodes it
+                // via `SeqTraceToken::try_from_dist_term` and attaches it to the
+                // message envelope. `None` (non-TT opcode) falls back to the
+                // tokenless path, matching OTP `dist.c case DOP_SEND`.
+                if table.deliver_external_with_token(to.inner(), msg, trace_token) {
                     outcome.delivered += 1;
                 }
             }
@@ -3878,7 +3928,7 @@ mod tests {
         let drained = rx.drain();
         assert_eq!(drained.len(), 1);
         match &drained[0] {
-            dreamvm_resources::DistEvent::Send { to, msg: m } => {
+            dreamvm_resources::DistEvent::Send { to, msg: m, .. } => {
                 // creation must be stripped to 0.
                 assert_eq!(
                     to.inner().creation(),
@@ -3997,6 +4047,7 @@ mod tests {
         let event = DistEvent::Send {
             to: dream_pid,
             msg: dreamvm_term::Term(dreamvm_term::Repr::Int(77)),
+            trace_token: None,
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4096,6 +4147,7 @@ mod tests {
         let event = DistEvent::Send {
             to: DreamPid::new(dead),
             msg: dreamvm_term::Term(dreamvm_term::Repr::Int(99)),
+            trace_token: None,
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);

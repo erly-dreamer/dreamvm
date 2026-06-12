@@ -614,6 +614,112 @@ impl SeqTraceToken {
         self.serial_prev = self.serial_curr;
         self.serial_curr = self.serial_curr.saturating_add(1);
     }
+
+    /// Encode the token as the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
+    ///
+    /// This is the 5-tuple embedded in `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` /
+    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire.
+    /// OTP's encoder writes the sender's `p->common.id` into position 4
+    /// (`SEQ_TRACE_TOKEN_SENDER`); here we accept `sender_pid` as an argument
+    /// since `SeqTraceToken` does not store the pid (v0.6 simplification).
+    ///
+    /// Flag bit layout (OTP `erl_process.h:1811-1820`):
+    /// - bit 0 (`0x01`): `SEQ_TRACE_SEND`
+    /// - bit 1 (`0x02`): `SEQ_TRACE_RECEIVE`
+    /// - bit 2 (`0x04`): `SEQ_TRACE_PRINT`
+    /// - bits 3-5: timestamp type field (`ERTS_SEQ_TRACE_FLAGS_TS_TYPE_SHIFT = 3`):
+    ///   `0x08` = `SEQ_TRACE_NOW_TS` (wall-clock), `0x10` = `SEQ_TRACE_STRICT_MON_TS`,
+    ///   `0x20` = `SEQ_TRACE_MON_TS` (monotonic). These are mutually exclusive
+    ///   values in the 3-bit field; each is `ERTS_TRACE_FLG_* << 3`.
+    ///
+    /// OTP reference: `erl_process.h:1811-1820` flag bits;
+    /// `erl_trace.h:32-34` `ERTS_TRACE_FLG_*` base values;
+    /// `dist.c:1643-1693` emit path for `_TT` opcodes;
+    /// `erl_process.h:1443-1447` `SEQ_TRACE_T_*` accessor macros.
+    pub fn to_dist_term(&self, sender_pid: &Pid) -> dreamvm_term::Term {
+        let ts_bits: i64 = if self.timestamp {
+            0x08 // SEQ_TRACE_NOW_TS
+        } else if self.strict_monotonic_timestamp {
+            0x10 // SEQ_TRACE_STRICT_MON_TS
+        } else if self.monotonic_timestamp {
+            0x20 // SEQ_TRACE_MON_TS
+        } else {
+            0
+        };
+        let flags: i64 = (if self.send { 0x01 } else { 0 })
+            | (if self.recv { 0x02 } else { 0 })
+            | (if self.print { 0x04 } else { 0 })
+            | ts_bits;
+        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+            dreamvm_term::Term(dreamvm_term::Repr::Int(flags)),
+            dreamvm_term::Term(dreamvm_term::Repr::Int(self.label)),
+            dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_curr)),
+            dreamvm_term::Term(dreamvm_term::Repr::Pid(sender_pid.clone())),
+            dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_prev)),
+        ]))
+    }
+
+    /// Decode from the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
+    ///
+    /// Mirrors OTP's inbound decode in `dist.c` for `DOP_SEND_TT` /
+    /// `DOP_SEND_SENDER_TT`: `token = tuple[4]`, then
+    /// `erts_queue_dist_message` stores the raw token in the message's
+    /// `ERL_MESSAGE_TOKEN` slot. The receiver installs it on
+    /// `remove_message` (`msg_instrs.tab:179`: `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
+    ///
+    /// We decode the numeric fields; the `Sender` pid at index 4 is ignored
+    /// (DREAM does not store the per-token sender pid -- the receiver becomes
+    /// the new sender for subsequent sends when it calls `update_serial_for_send`).
+    ///
+    /// Returns `None` if the term is not a well-formed 5-tuple with integer
+    /// fields at positions 1-3 and 5 (malformed tokens are silently dropped
+    /// per the resilience policy for user-supplied bytecode: the token is
+    /// optional tracing metadata, not message content).
+    ///
+    /// OTP reference: `erl_process.h:1443-1447` `SEQ_TRACE_T_*` macros;
+    /// `erl_process.h:1811-1820` flag bits.
+    pub fn try_from_dist_term(term: &dreamvm_term::Term) -> Option<SeqTraceToken> {
+        let dreamvm_term::Repr::Tuple(fields) = &term.0 else {
+            return None;
+        };
+        if fields.len() != 5 {
+            return None;
+        }
+        let flags = match &fields[0].0 {
+            dreamvm_term::Repr::Int(v) => *v,
+            _ => return None,
+        };
+        let label = match &fields[1].0 {
+            dreamvm_term::Repr::Int(v) => *v,
+            _ => return None,
+        };
+        let serial_curr = match &fields[2].0 {
+            dreamvm_term::Repr::Int(v) => *v,
+            _ => return None,
+        };
+        // fields[3] is the sender pid -- ignored (see doc).
+        let serial_prev = match &fields[4].0 {
+            dreamvm_term::Repr::Int(v) => *v,
+            _ => return None,
+        };
+        // Timestamp-type field occupies bits 3-5 as a 3-bit value:
+        //   0x08 = SEQ_TRACE_NOW_TS (wall clock)
+        //   0x10 = SEQ_TRACE_STRICT_MON_TS
+        //   0x20 = SEQ_TRACE_MON_TS
+        // These are mutually exclusive; decode the field value, not individual bits.
+        let ts_field = flags & 0x38; // mask bits 3-5
+        Some(SeqTraceToken {
+            label,
+            serial_prev,
+            serial_curr,
+            send: (flags & 0x01) != 0,
+            recv: (flags & 0x02) != 0,
+            print: (flags & 0x04) != 0,
+            timestamp: ts_field == 0x08,
+            strict_monotonic_timestamp: ts_field == 0x10,
+            monotonic_timestamp: ts_field == 0x20,
+        })
+    }
 }
 
 impl Default for ProcessFlags {

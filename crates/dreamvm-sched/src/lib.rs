@@ -2575,6 +2575,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::Send {
             to: dream_pid,
             msg: Term(Repr::Int(42)),
+            trace_token: None,
         }]);
 
         let proc = sched.process_table().get(&pid).unwrap();
@@ -2601,6 +2602,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::Send {
             to: DreamPid::new(dead),
             msg: Term(Repr::Int(1)),
+            trace_token: None,
         }]);
 
         assert!(
@@ -3585,6 +3587,7 @@ mod tests {
         tx.push(DistEvent::Send {
             to: dream_pid,
             msg: dreamvm_term::Term(Repr::Int(99)),
+            trace_token: None,
         });
 
         // One run_one call: drain_dist_inbox fires at slot entry, delivers the
@@ -3640,6 +3643,7 @@ mod tests {
         tx.push(DistEvent::Send {
             to: DreamPid::new(erly_symbols::Pid::new(node, 1, 0, 0)),
             msg: dreamvm_term::Term(Repr::Int(42)),
+            trace_token: None,
         });
         notify.notify_one();
 

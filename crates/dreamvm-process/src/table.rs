@@ -384,6 +384,16 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
 /// uses it as the `From` field of the dist SEND frame so the peer's
 /// `process_info(_, registered_name)` and trace shapes report the correct
 /// sender. `msg` is the term to deliver.
+///
+/// `trace_token` carries the sender's active `seq_trace` token (post
+/// `update_serial_for_send`). When `Some`, the daemon's drain helper
+/// encodes it into the `DOP_SEND_SENDER_TT` / `DOP_SEND_TT` control
+/// tuple. `None` uses the non-TT variant -- the current behaviour when
+/// the sender has no active token.
+///
+/// OTP reference: `erts_dsig_send_msg` in `dist.c` -- `send_token` is
+/// set when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true, then the
+/// `_TT` opcode is selected.
 #[derive(Debug, Clone)]
 pub struct PendingDistSend {
     /// Routing target on the remote node.
@@ -393,6 +403,11 @@ pub struct PendingDistSend {
     pub from: ErlPid,
     /// The message term being delivered.
     pub msg: Term,
+    /// Active seq_trace token of the sender at send time, if any.
+    ///
+    /// Already updated via `SeqTraceToken::update_serial_for_send` before
+    /// being stored here (the same update applied to local sends).
+    pub trace_token: Option<SeqTraceToken>,
 }
 
 /// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
@@ -897,8 +912,12 @@ impl ProcessTable {
         // (`erl_message.c:753`): the sender's serial is incremented, then a copy of
         // the updated token is embedded in the message envelope.
         //
-        // We only propagate for local targets; remote sends push None (cross-node
-        // token embedding via DOP_SEQ_TRACE_TOKEN is a follow-on backlog entry).
+        // The same token is forwarded for remote sends via `PendingDistSend::trace_token`
+        // so the daemon's flush helper can emit `DOP_SEND_SENDER_TT` / `DOP_SEND_TT`
+        // instead of the non-TT variants.
+        //
+        // OTP reference: `erts_dsig_send_msg` in `dist.c` -- `send_token` is set
+        // when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true.
         let sender_token: Option<SeqTraceToken> = self
             .processes
             .get_mut(caller)
@@ -925,6 +944,7 @@ impl ProcessTable {
                         target: DistSendTarget::Pid(target),
                         from: caller.clone(),
                         msg,
+                        trace_token: sender_token,
                     });
                     Ok(None)
                 }
@@ -963,6 +983,7 @@ impl ProcessTable {
                         },
                         from: caller.clone(),
                         msg,
+                        trace_token: sender_token,
                     });
                 }
                 Ok(None)
@@ -982,10 +1003,13 @@ impl ProcessTable {
                 // ref whose node differs from the local node).
                 if inner.node() != self.local_node() {
                     // Remote alias: queue an outbound DOP_ALIAS_SEND.
+                    // seq_trace token is not propagated for alias sends (DOP_ALIAS_SEND_TT
+                    // exists but alias send is outside the SEND-path scope of this change).
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::AliasRef { alias: inner },
                         from: caller.clone(),
                         msg,
+                        trace_token: None,
                     });
                     return Ok(None);
                 }
@@ -1489,7 +1513,30 @@ impl ProcessTable {
     /// (`op_send`'s `ctx.wakeups`) while external paths use the
     /// unified delivery shape.
     pub fn deliver_external(&mut self, target: &ErlPid, msg: Term) -> bool {
-        if !self.send(target, msg) {
+        self.deliver_external_with_token(target, msg, None)
+    }
+
+    /// Token-carrying variant of [`Self::deliver_external`] for inbound
+    /// distribution messages that carry a seq_trace token (`DOP_SEND_TT` /
+    /// `DOP_SEND_SENDER_TT`).
+    ///
+    /// `token` is the raw wire token term (a 5-tuple `{Flags, Label, Serial,
+    /// Sender, LastCnt}`). When `Some`, it is decoded via
+    /// `SeqTraceToken::try_from_dist_term` and attached to the message
+    /// envelope via `send_with_token`. Malformed tokens are silently dropped
+    /// (the message is still delivered without a token), matching OTP's
+    /// resilience policy for user-supplied dist messages.
+    ///
+    /// OTP analogue: `erts_queue_dist_message(rp, locks, edep, ede_hfrag, token, from)`
+    /// in `dist.c` -- the `token` arg maps to our `token` parameter here.
+    pub fn deliver_external_with_token(
+        &mut self,
+        target: &ErlPid,
+        msg: Term,
+        token: Option<Term>,
+    ) -> bool {
+        let decoded_token = token.as_ref().and_then(SeqTraceToken::try_from_dist_term);
+        if !self.send_with_token(target, msg, decoded_token) {
             return false;
         }
         // Only generate a wakeup obligation when the receiver was actually

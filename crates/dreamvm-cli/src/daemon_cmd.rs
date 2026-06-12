@@ -4145,7 +4145,9 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                     from = from.inner().id(),
                     "dist_send",
                 );
-                let res = node.send(&target, &send.msg, Some(&from)).await;
+                let res = node
+                    .send(&target, &send.msg, Some(&from), send.trace_token.as_ref())
+                    .await;
                 if let Err(ref e) = res {
                     tracing::trace!(
                         target: "dreamvm_distribution::dist_send",

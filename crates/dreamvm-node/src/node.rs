@@ -1967,14 +1967,16 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`): selects
-    /// `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated, `DOP_SEND`
-    /// otherwise.
+    /// `erts/emulator/beam/dist.c:1643-1693` (`erts_dsig_send_msg`): selects
+    /// `DOP_SEND_SENDER_TT` / `DOP_SEND_TT` (the `_TT` variants) when
+    /// `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true; otherwise plain
+    /// `DOP_SEND_SENDER` / `DOP_SEND`.
     pub async fn send(
         &mut self,
         to: &ErlPid,
         msg: &Term,
         from: Option<&DreamPid>,
+        trace_token: Option<&dreamvm_process::SeqTraceToken>,
     ) -> Result<(), NodeCoordError> {
         let peer_name = to.node().as_str().to_owned();
         let atom_table = Arc::clone(&self.atom_table);
@@ -1987,7 +1989,7 @@ impl DreamNode {
             })?;
 
         peer.conn
-            .send_term(to, msg, from, local_id.as_ref(), &atom_table)
+            .send_term(to, msg, from, local_id.as_ref(), &atom_table, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -2873,7 +2875,7 @@ mod tests {
         let to = remote_pid("ghost@elsewhere", 7);
         let msg = dreamvm_term::Term(Repr::Int(1));
 
-        let err = node.send(&to, &msg, None).await;
+        let err = node.send(&to, &msg, None, None).await;
         match err {
             Err(NodeCoordError::NoConnection { peer }) => {
                 assert_eq!(peer, "ghost@elsewhere");

@@ -145,6 +145,151 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
     let _ = peer_conn.close().await;
 }
 
+/// `DOP_SEND_SENDER_TT` (op 23): inbound seq_trace token is decoded and
+/// attached to the message envelope in the receiver's mailbox.
+///
+/// This is the differential oracle for cross-node seq_trace token propagation:
+/// the initiator sends a `DOP_SEND_SENDER_TT` control message (the _TT variant
+/// which carries a token 5-tuple) to a local DREAM process. After routing,
+/// the receiver's `mailbox_tokens` entry for that message must be `Some(token)`
+/// with the correct `label`, `serial_curr`, `serial_prev`, and `send` flag.
+///
+/// OTP reference: `dist.c case DOP_SEND_SENDER_TT` (op 23): `token = tuple[4]`,
+/// passed to `erts_queue_dist_message`. Receiver installs it on `remove_message`
+/// via `msg_instrs.tab:179`: `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`.
+/// Token 5-tuple shape: `{Flags, Label, Serial, Sender, LastCnt}` per
+/// `erl_process.h:1443-1447`.
+///
+/// Flag bit 0 (`0x01`) = `SEQ_TRACE_SEND`, bit 1 (`0x02`) = `SEQ_TRACE_RECEIVE`,
+/// bit 2 (`0x04`) = `SEQ_TRACE_PRINT` (`erl_process.h:1811-1813`).
+#[tokio::test]
+async fn dop_send_sender_tt_token_installed_on_receiver() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping DOP_SEND_SENDER_TT token test");
+        return;
+    }
+    let daemon = match EpmdGuard::start_on_free_port() {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on a free port; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+
+    // A live local process to receive the inbound SEND_SENDER_TT.
+    let target_pid = proc_table.spawn(SpawnOpts::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_tt@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_tt@localhost");
+        let peer = NodeName::parse("dream_tt@localhost").unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator handshake must complete")
+    });
+
+    let node_key = server
+        .accept_one(&mut listener)
+        .await
+        .expect("acceptor handshake must complete");
+    assert!(server.is_connected(&node_key));
+
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // Build the seq_trace token 5-tuple: {Flags, Label, Serial, Sender, LastCnt}.
+    // Flags = 0x03 (send | receive), Label = 42, Serial = 7, LastCnt = 6.
+    // OTP wire shape: {Flags, Label, Serial, Sender, LastCnt}
+    // (erl_process.h:1443-1447 SEQ_TRACE_T_* accessor macros).
+    let sender_node = erly_symbols::Atom::from_utf8(b"peer_tt@localhost").expect("atom");
+    let sender_pid = erly_symbols::Pid::new(sender_node, 1, 0, 1);
+    let trace_token_etf = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(0x03), // flags: send | receive
+        EtfTerm::SmallInteger(42),   // label
+        EtfTerm::SmallInteger(7),    // serial (curr)
+        EtfTerm::Pid(sender_pid),    // sender pid
+        EtfTerm::SmallInteger(6),    // lastcnt (prev)
+    ]);
+
+    // Send DOP_SEND_SENDER_TT (op 23) with the token.
+    peer_conn
+        .send(DistMessage::SendSender {
+            from: erly_symbols::Pid::new(
+                erly_symbols::Atom::from_utf8(b"peer_tt@localhost").expect("atom"),
+                1,
+                0,
+                1,
+            ),
+            to: target_pid.clone(),
+            message: EtfTerm::SmallInteger(99),
+            trace_token: Some(trace_token_etf),
+        })
+        .await
+        .expect("initiator SEND_SENDER_TT must flush");
+
+    // Poll until routed.
+    let mut routed = 0usize;
+    for _ in 0..50 {
+        routed += server
+            .poll_all(&mut proc_table)
+            .await
+            .expect("poll_all must not error");
+        if routed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(routed, 1, "SEND_SENDER_TT must route exactly once");
+
+    let proc = proc_table
+        .get(&target_pid)
+        .expect("target process still alive");
+
+    assert_eq!(proc.mailbox.len(), 1, "message must land in mailbox");
+
+    // The mailbox_tokens entry for the first message must be Some with the
+    // decoded token values from the wire.
+    let tok = proc
+        .mailbox_tokens
+        .front()
+        .expect("mailbox_tokens must have one entry")
+        .as_ref()
+        .expect("trace_token for DOP_SEND_SENDER_TT must be Some");
+
+    assert_eq!(tok.label, 42, "token label must match wire value");
+    assert_eq!(
+        tok.serial_curr, 7,
+        "token serial_curr must match Serial field"
+    );
+    assert_eq!(
+        tok.serial_prev, 6,
+        "token serial_prev must match LastCnt field"
+    );
+    assert!(tok.send, "SEQ_TRACE_SEND flag (bit 0) must be set");
+    assert!(tok.recv, "SEQ_TRACE_RECEIVE flag (bit 1) must be set");
+    assert!(!tok.print, "SEQ_TRACE_PRINT flag (bit 2) must not be set");
+
+    let _ = peer_conn.close().await;
+}
+
 /// DOP_SPAWN_REQUEST -> DOP_SPAWN_REPLY round-trip.
 ///
 /// An initiator sends a `DOP_SPAWN_REQUEST` (op 29) addressed to a remote MFA;

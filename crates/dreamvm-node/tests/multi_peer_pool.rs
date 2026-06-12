@@ -238,6 +238,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         &out_target,
         &dreamvm_term::Term(dreamvm_term::Repr::Int(42)),
         None,
+        None,
     )
     .await
     .expect("DREAM must send to the outbound peer");

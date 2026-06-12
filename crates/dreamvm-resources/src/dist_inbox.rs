@@ -108,11 +108,29 @@ impl DistInboxNodeDownCause {
 #[derive(Debug, Clone)]
 pub enum DistEvent {
     /// A message sent to a local process from a remote peer.
+    ///
+    /// `trace_token` is `Some` when the sender used `DOP_SEND_TT` or
+    /// `DOP_SEND_SENDER_TT` (the token-carrying variants). The apply
+    /// path (`apply_events_to_table`) attaches it to the message envelope
+    /// via `deliver_external_with_token` so the receiver can install it
+    /// on `remove_message` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism.
+    ///
+    /// Carried as a raw DREAM `Term` (a 5-tuple `{Flags, Label, Serial,
+    /// Sender, LastCnt}`) rather than the layer-6 `SeqTraceToken` type
+    /// to avoid an upward layer dependency. The apply path at layer 6+
+    /// converts it via `SeqTraceToken::try_from_term`. This mirrors the
+    /// pattern for exit reasons in [`DistEvent::Exit`].
+    ///
+    /// OTP reference: `dist.c` case `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`
+    /// at decode time: `token = tuple[4]` then passed to
+    /// `erts_queue_dist_message` as the `token` arg.
     Send {
         /// The local destination pid.
         to: ErlPid,
         /// The message term, already converted from ETF.
         msg: Term,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        trace_token: Option<Term>,
     },
     /// An exit signal arriving from a remote peer, either a direct
     /// `EXIT` or a link propagation.
@@ -552,6 +570,7 @@ mod tests {
         DistEvent::Send {
             to: pid(to_n),
             msg: atom_term("hello"),
+            trace_token: None,
         }
     }
 
