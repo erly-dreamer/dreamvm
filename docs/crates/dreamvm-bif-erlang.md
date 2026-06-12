@@ -1761,6 +1761,169 @@ binary) -> `br->val->orig_size`; else -> `BYTE_SIZE(size)` (heap binary).
   binary's own byte size. Engineering reason: no sub-binary repr tracking.
   Promote when DREAM gains sub-binary / refc binary tracking.
 
+## v0.6 zlib reset + adjacent stream BIFs (`src/zlib_mod.rs`)
+
+Five missing streaming BIFs added in the stdlib coverage sweep. All live
+in `src/zlib_mod.rs` alongside the existing streaming surface.
+
+### `zlib:deflateReset/1`
+
+Reset the deflate stream to its initial state, preserving compression level
+and mode (zlib/raw/gzip) set at `deflateInit` time. Clears the pending
+input buffer. Returns `ok`. Raises `error:not_initialized` when called on an
+uninitialised stream.
+
+Implementation: calls `flate2::Compress::reset()` on the live encoder.
+This is O(1), reusing the existing allocation without re-running the zlib
+`deflateInit` path. The mode and level stored on `DeflateStream` are
+unchanged.
+
+Use case: WebSocket `permessage-deflate` extension with
+`context_takeover=false` (Cowboy, gun) -- reset after each compressed frame.
+
+OTP source: `erts/preloaded/src/zlib.erl` `deflateReset/1` ->
+`deflateReset_nif/1`; NIF calls `deflateReset(&d->s)`.
+
+OTP probe (OTP 29.0.1):
+- `deflateReset` returns `ok`.
+- A `deflate(finish)` call after reset produces a valid independent zlib
+  stream (confirmed by `uncompress` round-trip).
+- `deflateReset` on an uninitialised stream raises `error:not_initialized`.
+
+### `zlib:inflateReset/1`
+
+Reset the inflate stream to its initial state, preserving mode set at
+`inflateInit` time. Clears the pending buffer and the EOS flag. Returns
+`ok`. Raises `error:not_initialized` when called on an uninitialised
+stream.
+
+Implementation: calls `flate2::Decompress::reset(zlib_header)` where
+`zlib_header = mode != ZlibMode::Raw`. This is O(1).
+
+Use case: same WebSocket `permessage-deflate` `context_takeover=false`
+pattern on the decompressor side.
+
+OTP source: `erts/preloaded/src/zlib.erl` `inflateReset/1` ->
+`inflateReset_nif/1`.
+
+OTP probe (OTP 29.0.1):
+- `inflateReset` returns `ok`.
+- An `inflate` call after reset correctly decompresses an independent second
+  stream.
+- `inflateReset` on an uninitialised stream raises `error:not_initialized`.
+
+### `zlib:deflateParams/3`
+
+Change compression level and strategy mid-stream. Returns `ok`. Raises
+`bad_compression_strategy` (not `badarg`) for unknown strategy atoms;
+`error:not_initialized` for uninitialised streams.
+
+Valid strategy atoms per OTP `zlib.erl:arg_strategy/1`:
+`default | filtered | huffman_only | rle`.
+
+Implementation: flushes any pending input with `FlushCompress::Sync`, then
+replaces the live `Compress` object with a fresh one at the new level.
+
+**Strategy limitation**: `flate2`'s public API exposes `set_level` (available
+with the `zlib-rs` feature) but has no public `set_strategy` API. The strategy
+argument is validated and accepted but not forwarded. v0.6-IN backlog.
+
+**Mid-stream continuity limitation**: DREAM's base streaming implementation
+uses `FlushCompress::Finish` for sync/full flushes, which closes the current
+zlib stream. After a prior finish flush, `set_level` on the existing encoder
+fails (Z_STREAM_ERROR). `deflateParams` therefore resets the encoder at the
+new level. The observable contract for the common pattern
+(flush → `deflateParams` → `deflate(finish)`) is correct: each post-params
+`deflate(finish)` produces a valid independent zlib stream. A true mid-stream
+level change without a prior finish flush is not supported. v0.6-IN backlog:
+"deflateParams mid-stream continuity (requires live Sync/Full flushes in base
+streaming)".
+
+OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3` ->
+`deflateParams_nif/3`; NIF calls `deflate(Z_SYNC_FLUSH)` then
+`deflateParams`.
+
+OTP probe (OTP 29.0.1):
+- `deflateParams(Z, best_compression, default)` returns `ok` after a sync
+  flush.
+- `deflate(finish)` after `deflateParams` produces valid compressed output.
+- Unknown strategy (`fixed`) raises `error:bad_compression_strategy`.
+
+### `zlib:inflateSetDictionary/2`
+
+Supply a preset dictionary after `inflate/2,3` raises
+`error:{need_dictionary, Adler32}`. Returns `ok`. Stores the dictionary
+bytes on the stream for `inflateGetDictionary/1`. Raises `error:badarg` if
+the dictionary does not match the stream's expected adler32 (zlib-rs checks
+this). Raises `error:not_initialized` for uninitialised streams.
+
+Implementation: calls `flate2::Decompress::set_dictionary()` (available
+with the `zlib-rs` feature; the `any_c_zlib` path does not expose this).
+
+Also fixed in this chunk: `inflate/2,3` now raises `error:{need_dictionary,
+Adler32}` (not `error:data_error`) when a preset dictionary is required.
+`safeInflate/2` raises `error:{need_dictionary, Adler32, []}` matching OTP's
+3-tuple shape. Both changes are BEAM-compat fixes.
+
+OTP source: `erts/preloaded/src/zlib.erl` `inflateSetDictionary/2` ->
+`inflateSetDictionary_nif/2`; NIF calls `inflateSetDictionary`.
+
+OTP probe (OTP 29.0.1):
+- `inflate` on a preset-dictionary stream raises `error:{need_dictionary, Adler}`.
+- `inflateSetDictionary(Z, Dict)` returns `ok` after `inflate` raises.
+- `inflate(Z, <<>>)` decompresses the rest of the stream.
+
+### `zlib:inflateGetDictionary/1`
+
+Retrieve the current inflate dictionary. Returns the bytes from the last
+`inflateSetDictionary/2` call, or `<<>>` when no dictionary has been set.
+Raises `error:not_initialized` for uninitialised streams.
+
+DREAM stores the dictionary bytes on `InflateStream.dict` since flate2 has
+no equivalent of zlib's `inflateGetDictionary`. Returns `<<>>` when
+`dict = None`, matching OTP's return for a stream with no active dictionary.
+
+OTP source: `erts/preloaded/src/zlib.erl` `inflateGetDictionary/1` ->
+`inflateGetDictionary_nif/1`. OTP returns `<<>>` for no-dict case (probe
+verified).
+
+### Test coverage
+
+Inline `#[cfg(test)]` tests in `zlib_mod.rs` (red-before-green):
+- `deflate_reset_produces_independent_stream`: deflateInit → deflate(sync) →
+  deflateReset → deflate(finish) → uncompress round-trip.
+- `deflate_reset_on_uninit_raises_not_initialized`.
+- `inflate_reset_decompresses_independent_streams`: two independent zlib
+  streams via reset.
+- `inflate_reset_on_uninit_raises_not_initialized`.
+- `deflate_params_changes_level_and_stream_decompresses`: deflateParams(best_speed)
+  → deflate(finish) produces non-empty output.
+- `deflate_params_bad_strategy_raises_error`: `fixed` strategy →
+  `bad_compression_strategy`.
+- `inflate_set_dictionary_roundtrip`: deflateSetDictionary → compress →
+  inflate (raises need_dictionary) → inflateSetDictionary →
+  inflateGetDictionary (returns dict bytes).
+- `inflate_get_dictionary_no_dict_returns_empty_binary`: `<<>>` on init.
+- `inflate_get_dictionary_on_uninit_raises_not_initialized`.
+
+### Deferred (zlib reset batch)
+
+- **`deflateParams/3` strategy forwarding**: `flate2` does not expose a
+  public `set_strategy` API; strategy is validated but ignored. Engineering
+  reason: no public API in `flate2`. Fix when `flate2` or `zlib-rs` exposes
+  it. v0.6-IN.
+- **`deflateParams/3` mid-stream continuity**: true in-stream level change
+  without prior finish requires live Sync/Full flushes in the base streaming
+  implementation. Engineering reason: `compress_all_with_enc` uses `Finish`
+  which closes the stream; rewriting the base streaming to use Sync/Block
+  flushes is a broader change. v0.6-IN.
+- **`zlib:inflateInit/3`**: adds `EoSBehavior` atom (`cut | reset | error`).
+  Not on any active consumer path (DREAM's `gunzip/1` BIF bypasses
+  `zlib.beam`). v0.6-IN (low priority).
+- **`zlib:set_controlling_process/2`**: changes owning pid of a zlib stream.
+  Needs scheduler context not available to BIFs. Deferred until a consumer
+  surfaces. v0.6-IN (low priority).
+
 ### Test coverage
 
 All BIFs have inline `#[cfg(test)]` tests (red-before-green):

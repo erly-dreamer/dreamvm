@@ -630,56 +630,51 @@ load; they call `re:run` / `re:compile` which DREAM intercepts. No
 gap. `re:replace/3,4` and `re:split/2,3` are confirmed present as
 native BIFs. (P)
 
-**`zlib` module -- six NIF gaps**
+**`zlib` module -- remaining NIF gaps**
 
-DREAM intercepts 21 of 29 zlib exports as native BIFs. Confirmed
-present: `compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`,
-`gunzip/1`, `open/0`, `close/1`, `deflateInit/1,2,6`,
+DREAM intercepts 26 of 29 zlib exports as native BIFs (up from 21).
+Confirmed present: `compress/1`, `uncompress/1`, `zip/1`, `unzip/1`,
+`gzip/1`, `gunzip/1`, `open/0`, `close/1`, `deflateInit/1,2,6`,
 `deflateSetDictionary/2`, `deflate/2,3`, `deflateEnd/1`,
-`inflateInit/1,2`, `inflate/2,3`, `safeInflate/2`, `inflateEnd/1`.
+`deflateReset/1`, `deflateParams/3`, `inflateInit/1,2`,
+`inflate/2,3`, `safeInflate/2`, `inflateEnd/1`, `inflateReset/1`,
+`inflateSetDictionary/2`, `inflateGetDictionary/1`.
 
-Missing NIF stubs (calls fall through to `zlib.beam` which then calls
-the `_nif` variant and hits `nif_error(undef)`):
+Landed in this batch (CLOSED):
+- ~~`zlib:deflateReset/1`~~ -- LANDED. Uses `flate2::Compress::reset()`.
+- ~~`zlib:inflateReset/1`~~ -- LANDED. Uses `flate2::Decompress::reset()`.
+- ~~`zlib:deflateParams/3`~~ -- LANDED. Strategy arg validated but not
+  forwarded (flate2 public API has no strategy knob); level updated via
+  `set_level`. Mid-stream continuity limitation: because the base
+  streaming impl uses `Finish` for sync/full flushes, `deflateParams`
+  resets the encoder at the new level rather than true in-stream param
+  change. See "deflateParams mid-stream continuity" note in scope doc.
+- ~~`zlib:inflateSetDictionary/2`~~ -- LANDED. `flate2::Decompress::
+  set_dictionary()` (zlib-rs feature). Dictionary stored on stream for
+  `inflateGetDictionary`.
+- ~~`zlib:inflateGetDictionary/1`~~ -- LANDED. Returns stored dict or
+  `<<>>` when none set.
 
-- `zlib:deflateReset/1` -- resets deflate state to reuse the stream.
-  Used by websocket `permessage-deflate` with `context_takeover=false`
-  (Cowboy/gun). OTP: `erts/preloaded/src/zlib.erl:329`. Fix: add to
-  `crates/dreamvm-bif-erlang/src/zlib_mod.rs`; call
-  `flate2::Compress::reset()` on the stream. (P) **v0.6-IN**.
-- `zlib:inflateReset/1` -- resets inflate state. Same websocket
-  context_takeover use case. OTP: `zlib.erl:553`. Fix: similar reset
-  on `flate2::Decompress`. (P) **v0.6-IN**.
-- `zlib:deflateParams/3` -- changes compression level/strategy mid-
-  stream. Less common; used by adaptive compression. OTP: `zlib.erl:352`
-  (calls `deflate` flush then `deflateParams_nif`). Fix: flush pending
-  data then update `Compress` params. (P) **v0.6-IN** (medium priority).
+Also improved: `inflate/2,3` now raises `error:{need_dictionary, Adler}`
+(was `error:data_error`); `safeInflate/2` raises
+`error:{need_dictionary, Adler, []}` (was `error:data_error`).
+
+Still missing (not in this batch):
+
 - `zlib:inflateInit/3` -- `inflateInit(Z, WindowBits, EoSBehavior)`.
   DREAM has `/1` and `/2`; `/3` adds an end-of-stream behaviour atom
   (`cut | reset | error`). OTP `zlib.beam`'s `gunzip/1` calls
   `inflateInit(Z, 16+15, reset)` -- BUT DREAM's `gunzip/1` BIF
   intercepts before `zlib.beam` runs, so this is currently bypassed.
   Latent gap: any code calling `inflateInit/3` directly undef. OTP:
-  `zlib.erl:473`. Fix: add to `zlib_mod.rs`; extend
-  `bif_zlib_inflate_init_2` body to accept optional 3rd arg. (P)
-  **v0.6-IN** (low priority; bypassed on main paths).
-- `zlib:inflateSetDictionary/2` -- sets preset dictionary after
-  `inflate` returns `{need_dictionary, Adler}`. Required for
-  zlib preset-dictionary streams. OTP: `zlib.erl:519`. Fix: add to
-  `zlib_mod.rs`; set dict on `flate2::Decompress`. (P) **v0.6-IN**
-  (low priority; not on Phoenix/Cowboy mainstream path).
-- `zlib:inflateGetDictionary/1` -- retrieves the current inflate
-  dictionary. OTP: `zlib.erl:536`. Fix: add to `zlib_mod.rs`. (P)
-  **v0.6-IN** (low priority).
+  `zlib.erl:473`. (P) **v0.6-IN** (low priority; bypassed on main paths).
 - `zlib:set_controlling_process/2` -- changes the owning pid of a
-  zlib stream (for concurrent handoff). OTP: `zlib.erl:201`. Fix:
-  update the stream's owner field in `ZlibStreamResource`. Needs
+  zlib stream (for concurrent handoff). OTP: `zlib.erl:201`. Needs
   scheduler context (currently BIFs do not receive pid). Deferred
   until a consumer surfaces. (P) **v0.6-IN** (low priority).
-
-Priority order for websocket/HTTP-2 correctness:
-`deflateReset/1` + `inflateReset/1` > `deflateParams/3` >
-`inflateInit/3` > `inflateSetDictionary/2` > `inflateGetDictionary/1`
-> `set_controlling_process/2`.
+- `deflateParams/3` mid-stream continuity -- true in-stream level change
+  without prior finish requires live Sync/Full flush support in the base
+  streaming implementation (see zlib_mod.rs scope doc). (P) **v0.6-IN**.
 
 **`file` module -- three prim_file gaps not yet in scope doc**
 
