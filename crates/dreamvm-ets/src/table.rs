@@ -983,6 +983,84 @@ impl Table {
     }
 
     // -----------------------------------------------------------------------
+    // select_replace
+    // -----------------------------------------------------------------------
+
+    /// Atomically replace every object whose match-spec produces a replacement
+    /// object, returning the number of objects replaced.
+    ///
+    /// The caller (`EtsRegistry::select_replace`) has already validated that
+    /// the spec preserves the key, so the replacement object's key element is
+    /// guaranteed to equal the matched object's key. That lets us mutate each
+    /// stored object in place without re-bucketing: the hash/BTree key stays
+    /// the same, only the stored object value changes.
+    ///
+    /// For `bag`/`duplicate_bag` the spec runs against every object under a key;
+    /// `bag` is rejected upstream, but `duplicate_bag` is supported -- each
+    /// object instance is replaced independently. The whole pass runs under the
+    /// table write lock, so the operation is atomic and isolated, matching OTP
+    /// (`erl_db.c::ets_select_replace_2`: "atomic and isolated").
+    ///
+    /// OTP source: `erl_db_hash.c::db_select_replace_hash` /
+    /// `erl_db_tree.c::db_select_replace_tree`; the per-object replacement is
+    /// `select_replace_on_match_res` (`erl_db_hash.c`), which runs the match
+    /// program in `ERTS_PAM_COPY_RESULT` mode and overwrites the slot.
+    ///
+    /// Returns `Err(EtsError::BadArg)` only if a produced replacement is not a
+    /// tuple long enough to carry the key. The upstream static check
+    /// (`spec_keeps_key`) makes this unreachable for any spec it admits: the
+    /// only key-keeping bodies are `'$_'` (returns the matched tuple),
+    /// `{{...}}`, and `{const,{...}}`, all of which build a tuple whose keypos
+    /// element the static check already validated. The defensive branch keeps
+    /// the result honest rather than silently dropping a row; because it is
+    /// unreachable for admitted specs it never fires mid-loop, so the
+    /// "no object modified on badarg" atomicity contract holds in practice
+    /// (the only badarg paths -- bag table, key-change -- are rejected before
+    /// the loop starts).
+    pub(crate) fn select_replace(
+        &self,
+        ms: &crate::match_spec::MatchSpec,
+        env: &crate::match_spec::MatchEnv,
+        keypos: usize,
+    ) -> Result<i64, EtsError> {
+        let mut guard = self.inner.write().unwrap();
+        let mut replaced: i64 = 0;
+        // Replace each object in place. The match-spec body produces the new
+        // object; the validated key-preservation invariant means its key at
+        // `keypos` equals the old object's key, so the bucket/position is
+        // unchanged.
+        let mut apply = |entries: &mut Vec<Term>| -> Result<(), EtsError> {
+            for obj in entries.iter_mut() {
+                if let Some(new_obj) = ms.run_with_env(obj, env) {
+                    // Defensive: the new object must carry the key at keypos.
+                    // The upstream static check guarantees this for well-formed
+                    // specs; reject otherwise rather than corrupt the index.
+                    let key_ok = matches!(&new_obj.0, Repr::Tuple(e) if e.len() >= keypos);
+                    if !key_ok {
+                        return Err(EtsError::BadArg);
+                    }
+                    *obj = new_obj;
+                    replaced += 1;
+                }
+            }
+            Ok(())
+        };
+        match &mut *guard {
+            TableBackend::Hash(map) => {
+                for entries in map.values_mut() {
+                    apply(entries)?;
+                }
+            }
+            TableBackend::BTree(map) => {
+                for entries in map.values_mut() {
+                    apply(entries)?;
+                }
+            }
+        }
+        Ok(replaced)
+    }
+
+    // -----------------------------------------------------------------------
     // update_element
     // -----------------------------------------------------------------------
 

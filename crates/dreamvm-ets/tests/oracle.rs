@@ -3638,6 +3638,578 @@ fn oracle_select_body_list_with_unbound_var_raises_badarg() {
 }
 
 // ---------------------------------------------------------------------------
+// ets:match/3 + match/1 + match_object/3,1 -- paginated pattern match
+//
+// OTP 29.0.1 probe matrix (live-verified):
+//   match/3(Tab, Pattern, Limit) -> {[Match], Cont} | '$end_of_table'
+//   match/1(Cont)                -> next page | '$end_of_table'
+//   Short last page embeds '$end_of_table' directly in the cont slot:
+//     size 5, Limit 2 -> {[..2..],Cont}, {[..2..],Cont}, {[..1..],'$end_of_table'}
+//   Full last page carries a real cont, next match/1 yields '$end_of_table':
+//     size 4, Limit 2 -> {[..2..],Cont}, {[..2..],Cont}, then '$end_of_table'.
+//   Limit >= size -> one page; no-match -> '$end_of_table' directly.
+//   match/3 is select/3 with the '$$' result body; match_object/3 with '$_'.
+//   OTP source: lib/stdlib/src/ets.erl match/3 (1397), match/1 (1389),
+//   match_object/3 (1448), match_object/1 (1440).
+// ---------------------------------------------------------------------------
+
+// Public set table for the paginated-match tests.
+fn set_pub_table(reg: &mut EtsRegistry, owner: &ErlPid, name: &str) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::Set,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term(name), opts, owner.clone())
+        .unwrap()
+        .to_term()
+}
+
+fn bag_table(reg: &mut EtsRegistry, owner: &ErlPid, name: &str) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::Bag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term(name), opts, owner.clone())
+        .unwrap()
+        .to_term()
+}
+
+// Drive a full match/3 + match/1 fold over an ordered_set, collecting every
+// binding-list page in traversal order. Mirrors drain_select but for match/1.
+fn drain_match(reg: &EtsRegistry, first: Term) -> Vec<Term> {
+    let mut acc = Vec::new();
+    let mut cur = first;
+    loop {
+        match &cur.0 {
+            Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                acc.extend(term_to_list_vec(&elems[0]));
+                cur = reg.match_continue(&elems[1]).unwrap();
+            }
+            other => panic!("unexpected match result: {other:?}"),
+        }
+    }
+    acc
+}
+
+#[test]
+fn oracle_match3_paginates_ordered_set_short_last_page() {
+    // OTP 29.0.1, ordered_set, 5 rows, Pattern {'$1','$2'}, Limit 2:
+    //   {[[1,10],[2,20]], C1} = ets:match(T, {'$1','$2'}, 2),
+    //   {[[3,30],[4,40]], C2} = ets:match(C1),
+    //   {[[5,50]], '$end_of_table'} = ets:match(C2).
+    // The third page is SHORT (1 < Limit), so the cont slot is '$end_of_table'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "m");
+    for i in 1i64..=5 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
+
+    let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
+    let Repr::Tuple(p1e) = &p1.0 else {
+        panic!("match/3 must return a 2-tuple, got {p1:?}");
+    };
+    assert_eq!(
+        term_to_list_vec(&p1e[0]),
+        vec![list(vec![int(1), int(10)]), list(vec![int(2), int(20)])],
+        "page 1 is the first 2 binding lists in key order"
+    );
+
+    // Resume to the end; assert the short last page carries '$end_of_table'.
+    let p2 = reg.match_continue(&p1e[1]).unwrap();
+    let Repr::Tuple(p2e) = &p2.0 else {
+        panic!("page 2 must be a 2-tuple");
+    };
+    let p3 = reg.match_continue(&p2e[1]).unwrap();
+    let Repr::Tuple(p3e) = &p3.0 else {
+        panic!("page 3 must be a 2-tuple");
+    };
+    assert_eq!(
+        term_to_list_vec(&p3e[0]),
+        vec![list(vec![int(5), int(50)])],
+        "page 3 is the final short page"
+    );
+    assert_eq!(
+        p3e[1],
+        atom_term("$end_of_table"),
+        "the short last page embeds '$end_of_table' in the cont slot, like OTP"
+    );
+
+    // Full drain yields all 5 binding lists in key order.
+    let all = drain_match(&reg, p1);
+    let expected: Vec<Term> = (1i64..=5)
+        .map(|i| list(vec![int(i), int(i * 10)]))
+        .collect();
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn oracle_match3_full_last_page_then_end_of_table() {
+    // OTP 29.0.1, size 4, Limit 2 (even split): the second page is FULL, so it
+    // carries a real continuation; match/1 on it then yields '$end_of_table'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "m4");
+    for i in 1i64..=4 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
+
+    let p1 = reg.match3(&tid, &owner, &pattern, 2).unwrap();
+    let Repr::Tuple(p1e) = &p1.0 else { panic!() };
+    let p2 = reg.match_continue(&p1e[1]).unwrap();
+    let Repr::Tuple(p2e) = &p2.0 else { panic!() };
+    assert_eq!(
+        term_to_list_vec(&p2e[0]),
+        vec![list(vec![int(3), int(30)]), list(vec![int(4), int(40)])],
+    );
+    assert_ne!(
+        p2e[1],
+        atom_term("$end_of_table"),
+        "a FULL last page carries a real continuation, not '$end_of_table'"
+    );
+    assert_eq!(
+        reg.match_continue(&p2e[1]).unwrap(),
+        atom_term("$end_of_table"),
+        "match/1 on the full-page continuation yields '$end_of_table'"
+    );
+}
+
+#[test]
+fn oracle_match3_limit_ge_size_one_page() {
+    // OTP 29.0.1: Limit >= size returns the whole table in one (short) page,
+    // with '$end_of_table' in the cont slot.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "mge");
+    for i in 1i64..=3 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let r = reg.match3(&tid, &owner, &pattern, 10).unwrap();
+    let Repr::Tuple(re) = &r.0 else {
+        panic!("must be a single page tuple");
+    };
+    assert_eq!(term_to_list_vec(&re[0]).len(), 3);
+    assert_eq!(
+        re[1],
+        atom_term("$end_of_table"),
+        "Limit >= size is a short page -> '$end_of_table' cont slot"
+    );
+}
+
+#[test]
+fn oracle_match3_no_match_returns_end_of_table() {
+    // OTP 29.0.1: a pattern that matches nothing returns '$end_of_table'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "mnm");
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+        .unwrap();
+    let pattern = tuple(vec![atom_term("nope"), atom_term("$1")]);
+    assert_eq!(
+        reg.match3(&tid, &owner, &pattern, 2).unwrap(),
+        atom_term("$end_of_table"),
+    );
+}
+
+#[test]
+fn oracle_match_object3_paginates_full_objects() {
+    // OTP 29.0.1: match_object/3 pages full objects (not binding lists), same
+    // continuation contract as match/3.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "mo");
+    for i in 1i64..=5 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let pattern = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let p1 = reg.match_object3(&tid, &owner, &pattern, 2).unwrap();
+    let Repr::Tuple(p1e) = &p1.0 else { panic!() };
+    assert_eq!(
+        term_to_list_vec(&p1e[0]),
+        vec![tuple(vec![int(1), int(10)]), tuple(vec![int(2), int(20)])],
+        "match_object/3 pages return full objects"
+    );
+    // Drain via match_object_continue (shares the select/1 decoder).
+    let mut acc = term_to_list_vec(&p1e[0]);
+    let mut cur = reg.match_object_continue(&p1e[1]).unwrap();
+    while let Repr::Tuple(e) = &cur.0 {
+        if e.len() != 2 {
+            break;
+        }
+        acc.extend(term_to_list_vec(&e[0]));
+        cur = reg.match_object_continue(&e[1]).unwrap();
+    }
+    let expected: Vec<Term> = (1i64..=5)
+        .map(|i| tuple(vec![int(i), int(i * 10)]))
+        .collect();
+    assert_eq!(acc, expected);
+}
+
+// ---------------------------------------------------------------------------
+// ets:select_replace/2 -- atomic match-and-replace
+//
+// OTP 29.0.1 probe matrix (live-verified):
+//   - Replace non-key field -> count of matched, objects updated.
+//   - Change key            -> badarg, table UNCHANGED (atomic). The check is
+//     static (db_match_keeps_key), so it fires even on an empty table.
+//   - Non-tuple body result -> badarg (spec must build a tuple).
+//   - '$_' body (whole obj) -> allowed.
+//   - Different arity, same key -> allowed (only the KEY must be unchanged).
+//   - bag table -> badarg (cause => table_type); duplicate_bag -> allowed.
+//   - Key 1 -> 1.0 -> badarg (key compared exactly, not arithmetically).
+//   - Guard filters; multi-clause sums counts.
+//   OTP source: erl_db.c::ets_select_replace_2 (4185); db_match_keeps_key
+//   (erl_db_util.c:1422) wired as on_match_validation in db_select_replace_*.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_select_replace_doubles_non_key_field() {
+    // OTP 29.0.1:
+    //   T=set, insert {1,10,name}..{5,50,name},
+    //   MS=[{{'$1','$2','$3'},[],[{{'$1',{'*','$2',2}, '$3'}}]}],
+    //   5 = ets:select_replace(T, MS),
+    //   second field doubled, key + third field unchanged.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "sr");
+    for i in 1i64..=5 {
+        reg.insert(
+            &tid,
+            &owner,
+            tuple(vec![int(i), int(i * 10), atom_term("name")]),
+        )
+        .unwrap();
+    }
+    // [{{'$1','$2','$3'}, [], [{{'$1', {'*','$2',2}, '$3'}}]}]
+    let head = tuple(vec![atom_term("$1"), atom_term("$2"), atom_term("$3")]);
+    let mul = tuple(vec![atom_term("*"), atom_term("$2"), int(2)]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), mul, atom_term("$3")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+
+    let count = reg.select_replace(&tid, &owner, &spec).unwrap();
+    assert_eq!(count, int(5), "all 5 objects replaced");
+
+    // Verify the rows: second field doubled, key + third field intact.
+    let mut rows = term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap());
+    rows.sort_by_key(|t| match &t.0 {
+        Repr::Tuple(e) => match &e[0].0 {
+            Repr::Int(n) => *n,
+            _ => 0,
+        },
+        _ => 0,
+    });
+    let expected: Vec<Term> = (1i64..=5)
+        .map(|i| tuple(vec![int(i), int(i * 20), atom_term("name")]))
+        .collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
+    // OTP 29.0.1: a body that changes the key raises badarg WITHOUT updating
+    // any object. Spec: [{{'$1','$2'},[],[{{ {'+','$1',100}, '$2'}}]}].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srk");
+    for i in 1i64..=3 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let new_key = tuple(vec![atom_term("+"), atom_term("$1"), int(100)]);
+    let body_tuple = tuple(vec![tuple(vec![new_key, atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+
+    assert!(
+        reg.select_replace(&tid, &owner, &spec).is_err(),
+        "a key-changing replacement must raise badarg"
+    );
+    // Table is unchanged (atomicity).
+    let mut rows = term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap());
+    rows.sort_by_key(|t| match &t.0 {
+        Repr::Tuple(e) => match &e[0].0 {
+            Repr::Int(n) => *n,
+            _ => 0,
+        },
+        _ => 0,
+    });
+    let expected: Vec<Term> = (1i64..=3)
+        .map(|i| tuple(vec![int(i), int(i * 10)]))
+        .collect();
+    assert_eq!(rows, expected, "no object may be modified on badarg");
+}
+
+#[test]
+fn oracle_select_replace_key_change_badarg_on_empty_table() {
+    // OTP 29.0.1: the key-preservation check is STATIC (db_match_keeps_key), so
+    // a key-changing spec raises badarg even against an empty table.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "sre");
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let new_key = tuple(vec![atom_term("+"), atom_term("$1"), int(1)]);
+    let body_tuple = tuple(vec![tuple(vec![new_key, atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert!(
+        reg.select_replace(&tid, &owner, &spec).is_err(),
+        "key-changing spec is badarg even on an empty table (static check)"
+    );
+}
+
+#[test]
+fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
+    // OTP 29.0.1: a key-preserving spec on an empty table returns 0.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srz");
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(0));
+}
+
+#[test]
+fn oracle_select_replace_guard_filters_count() {
+    // OTP 29.0.1: only rows passing the guard are replaced; count = matched.
+    //   [{{'$1','$2'},[{'>','$1',3}],[{{'$1',999}}]}] over keys 1..5 -> count 2.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srg");
+    for i in 1i64..=5 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(0)]))
+            .unwrap();
+    }
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let guard = tuple(vec![atom_term(">"), atom_term("$1"), int(3)]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), int(999)])]);
+    let spec = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![body_tuple]),
+    ])]);
+    assert_eq!(
+        reg.select_replace(&tid, &owner, &spec).unwrap(),
+        int(2),
+        "only keys 4 and 5 pass the guard"
+    );
+}
+
+#[test]
+fn oracle_select_replace_different_arity_allowed() {
+    // OTP 29.0.1: the replacement need NOT keep the arity -- only the key.
+    //   {1,a,b} -> {1,a} is allowed (count 1).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "sra");
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![int(1), atom_term("a"), atom_term("b")]),
+    )
+    .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2"), atom_term("$3")]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), atom_term("a")])],
+    );
+}
+
+#[test]
+fn oracle_select_replace_whole_object_body_allowed() {
+    // OTP 29.0.1: a '$_' body (return the whole object unchanged) keeps the key.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srw");
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![atom_term("$_")])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), int(2)])],
+    );
+}
+
+#[test]
+fn oracle_select_replace_bag_raises_badarg() {
+    // OTP 29.0.1: bag tables are unsupported -> badarg (cause => table_type).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = bag_table(&mut reg, &owner, "srb");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), atom_term("z")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert!(
+        reg.select_replace(&tid, &owner, &spec).is_err(),
+        "bag table select_replace must raise badarg"
+    );
+}
+
+#[test]
+fn oracle_select_replace_duplicate_bag_allowed() {
+    // OTP 29.0.1: duplicate_bag IS supported (only `bag` is rejected).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = dup_bag_table(&mut reg, &owner, "srd");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), atom_term("z")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), atom_term("z")])],
+    );
+}
+
+#[test]
+fn oracle_select_replace_exact_key_check_rejects_float_promotion() {
+    // OTP 29.0.1: the key is compared EXACTLY, not arithmetically. A body that
+    // re-emits the key as 1.0 where the head bound 1 raises badarg, because the
+    // literal 1.0 is not syntactically equal to the bound '$1' (it is a
+    // constant key that does not match). Spec:
+    //   [{{'$1','$2'},[],[{{1.0,'$2'}}]}] over {1,x} -> badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srf");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("x")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let body_tuple = tuple(vec![tuple(vec![Term(Repr::Float(1.0)), atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert!(
+        reg.select_replace(&tid, &owner, &spec).is_err(),
+        "a literal float key where the head bound an int must raise badarg"
+    );
+}
+
+#[test]
+fn oracle_select_replace_multi_clause_sums_counts() {
+    // OTP 29.0.1: a multi-clause spec replaces per matching clause; the count
+    // is the total replaced. Each clause must keep the key.
+    //   [{{1,'$2'},[],[{{1,a}}]}, {{3,'$2'},[],[{{3,c}}]}] over keys 1..3 -> 2.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srm");
+    for i in 1i64..=3 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i)]))
+            .unwrap();
+    }
+    let c1 = tuple(vec![
+        tuple(vec![int(1), atom_term("$2")]),
+        nil(),
+        list(vec![tuple(vec![tuple(vec![int(1), atom_term("a")])])]),
+    ]);
+    let c2 = tuple(vec![
+        tuple(vec![int(3), atom_term("$2")]),
+        nil(),
+        list(vec![tuple(vec![tuple(vec![int(3), atom_term("c")])])]),
+    ]);
+    let spec = list(vec![c1, c2]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(2));
+}
+
+#[test]
+fn oracle_select_replace_const_body_same_key_allowed_diff_key_badarg() {
+    // OTP 29.0.1: the {const, NewObj} body form keeps the key when NewObj's key
+    // matches the head's, and is badarg otherwise.
+    //   [{{1,'$2'},[],[{const,{1,new}}]}] -> count 1 ({1,new}).
+    //   [{{1,'$2'},[],[{const,{2,new}}]}] -> badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "src");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("old")]))
+        .unwrap();
+    let head = tuple(vec![int(1), atom_term("$2")]);
+    let const_same = tuple(vec![
+        atom_term("const"),
+        tuple(vec![int(1), atom_term("new")]),
+    ]);
+    let spec_same = list(vec![tuple(vec![
+        head.clone(),
+        nil(),
+        list(vec![const_same]),
+    ])]);
+    assert_eq!(
+        reg.select_replace(&tid, &owner, &spec_same).unwrap(),
+        int(1)
+    );
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), atom_term("new")])],
+    );
+
+    let const_diff = tuple(vec![
+        atom_term("const"),
+        tuple(vec![int(2), atom_term("new")]),
+    ]);
+    let spec_diff = list(vec![tuple(vec![head, nil(), list(vec![const_diff])])]);
+    assert!(
+        reg.select_replace(&tid, &owner, &spec_diff).is_err(),
+        "a {{const, NewObj}} body that changes the key must raise badarg"
+    );
+}
+
+#[test]
+fn oracle_select_replace_element_keypos_dollar_underscore_keeps_key() {
+    // OTP 29.0.1: a body key of {element, KeyPos, '$_'} extracts the original
+    // object's key, so the key is preserved.
+    //   [{{'$1','$2'},[],[{{ {element,1,'$_'}, changed}}]}] -> count 1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "sre1");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("old")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let elem_key = tuple(vec![atom_term("element"), int(1), atom_term("$_")]);
+    let body_tuple = tuple(vec![tuple(vec![elem_key, atom_term("changed")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), atom_term("changed")])],
+    );
+}
+
+#[test]
+fn oracle_select_replace_nested_tuple_key_preserved() {
+    // OTP 29.0.1: a compound key (a tuple) is preserved when re-emitted via the
+    // bound head variable.
+    //   T={{a,b},v}, [{{'$1','$2'},[],[{{'$1',changed}}]}] -> count 1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srn");
+    let key = tuple(vec![atom_term("a"), atom_term("b")]);
+    reg.insert(&tid, &owner, tuple(vec![key.clone(), atom_term("v")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let body_tuple = tuple(vec![tuple(vec![atom_term("$1"), atom_term("changed")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert_eq!(reg.select_replace(&tid, &owner, &spec).unwrap(), int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![key, atom_term("changed")])],
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Oracle artifact binding
 //
 // The hand-written tests above are the executable spine; the committed

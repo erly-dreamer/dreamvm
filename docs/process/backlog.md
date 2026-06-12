@@ -490,16 +490,26 @@ verification; OTP source map `nif_error` lines -> function names.
   reusing the existing navigation + lookup machinery via the
   `key_lookup_pair` helper. Registered + `EtsRegistry::{first,last,next,
   prev}_lookup`; 8 unit + 6 oracle tests, red-before-green vs OTP 29.0.1.
-- `ets:match/1,3` (continuation variants), `ets:match_object/1,3`
-  (continuation variants) -- BIF-backed paginated traversal
-  (`ets.erl:1037,1063,1094,1155`). The arity-2 `match/2` and
-  `match_object/2` are registered; the paginated `/{1,3}` variants are
-  not. Used by `ets:table/2` and `match_object`-based cursors. Fix:
-  add `match/3` (start paginated), `match/1` (continue), and the
-  same for `match_object` to `ets_bif_table.rs`.
-- `ets:select_replace/2` -- BIF-backed (`ets.erl:1912`); atomically
-  replaces objects matching a match spec. Used by mnesia transactions.
-  Fix: add to `ets_bif_table.rs`.
+- RESOLVED (paginated-match follow-up): `ets:match/1,3`
+  (continuation variants), `ets:match_object/1,3` (continuation
+  variants) -- BIF-backed paginated traversal. `match/3` is `select/3`
+  with the `'$$'` result body, `match_object/3` with `'$_'`; both reuse
+  the existing `select3` / `select_continue` batching machinery
+  (`EtsRegistry::match3` / `match_continue` / `match_object3` /
+  `match_object_continue`). The shared `batch_results` was fixed to
+  embed `'$end_of_table'` in the cont slot on a short last page (OTP
+  parity, also fixing a pre-existing `select/3` divergence). Registered
+  in `ets_bif_table.rs`; 5 oracle + 5 oracle tests, red-before-green vs
+  OTP 29.0.1.
+- RESOLVED (paginated-match follow-up): `ets:select_replace/2` --
+  atomically matches + replaces objects, returning the count replaced.
+  Static per-clause key-preservation check (port of OTP
+  `db_match_keeps_key`): a key-changing spec is `badarg` even on an
+  empty table; replacement need not keep arity, only the key; key
+  compared exactly; `bag` rejected, `set`/`ordered_set`/`duplicate_bag`
+  supported; atomic under the table write lock. `EtsRegistry::
+  select_replace` + `Table::select_replace`; 12 oracle + 12 oracle tests,
+  red-before-green vs OTP 29.0.1.
 - `ets:select_reverse/1,2,3` -- BIF-backed (`ets.erl:1937,1970,2003`);
   reverse-ordered select traversal. `/2` is the primary variant;
   `/1,3` are continuation/paginated. Fix: add to `ets_bif_table.rs`.

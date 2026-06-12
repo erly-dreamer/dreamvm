@@ -899,8 +899,17 @@ impl EtsRegistry {
     /// Returns the next `{Results, Continuation}` batch, or `'$end_of_table'`
     /// when the continuation is exhausted.
     ///
+    /// The atom `'$end_of_table'` is itself a valid terminal continuation:
+    /// `ets:select('$end_of_table')` returns `'$end_of_table'` rather than
+    /// raising (probed live on OTP 29.0.1), which matters now that a short
+    /// last page embeds `'$end_of_table'` directly in the continuation slot
+    /// (see [`batch_results`]).
+    ///
     /// OTP source: `erl_db.c::ets_select_1` (the `select/1` continuation BIF).
     pub fn select_continue(&self, cont: &Term) -> Result<Term, EtsError> {
+        if atom_name_str(cont).as_deref() == Some("$end_of_table") {
+            return Ok(atom_term("$end_of_table"));
+        }
         let (remaining, limit) = decode_continuation(cont).ok_or(EtsError::BadArg)?;
         Ok(batch_results(remaining, limit))
     }
@@ -996,6 +1005,82 @@ impl EtsRegistry {
         // Build a match spec: [{pattern, [], '$_'}]
         let spec_term = build_dollar_underscore_spec(pattern);
         self.select(tid, caller, &spec_term)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:match/3 -- paginated pattern match (binding lists)
+    // -----------------------------------------------------------------------
+
+    /// Run a match pattern over the table with a result `Limit`, returning a
+    /// page of at most `Limit` binding lists plus a continuation, or
+    /// `'$end_of_table'`.
+    ///
+    /// `ets:match/3` is `ets:select/3` with the binding-list result body
+    /// (`'$$'`): the head pattern is lifted into a `[{Pattern, [], '$$'}]`
+    /// match spec and run through the same batched [`EtsRegistry::select3`]
+    /// continuation machinery. The continuation round-trips back through
+    /// [`EtsRegistry::match_continue`] (which shares the `select/1` decoder),
+    /// so multi-page resume is identical to `select/3`.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match/3` (line 1397): delegates to
+    /// `ets:select/3` with the `[{Pattern,[],['$$']}]` spec built by
+    /// `ms_from_pattern('$$', Pattern)`.
+    pub fn match3(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        pattern: &Term,
+        limit: i64,
+    ) -> Result<Term, EtsError> {
+        let spec_term = build_dollar_dollar_spec(pattern);
+        self.select3(tid, caller, &spec_term, limit)
+    }
+
+    /// Resume a paginated `ets:match/3` traversal from a continuation.
+    ///
+    /// DREAM `match/3` continuations are ordinary `select/3` continuations
+    /// (the `match/3` -> `select/3` lift means the cursor state is identical),
+    /// so this shares the [`EtsRegistry::select_continue`] decoder.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match/1` (line 1389): delegates to
+    /// `ets:select/1` (`select_continue`).
+    pub fn match_continue(&self, cont: &Term) -> Result<Term, EtsError> {
+        self.select_continue(cont)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:match_object/3 -- paginated pattern match (full objects)
+    // -----------------------------------------------------------------------
+
+    /// Run a match pattern over the table with a result `Limit`, returning a
+    /// page of at most `Limit` full objects plus a continuation, or
+    /// `'$end_of_table'`.
+    ///
+    /// `ets:match_object/3` is `ets:select/3` with the whole-object result
+    /// body (`'$_'`); identical batching/continuation contract to
+    /// [`EtsRegistry::match3`].
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_object/3` (line 1448):
+    /// delegates to `ets:select/3` with `[{Pattern,[],['$_']}]`.
+    pub fn match_object3(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        pattern: &Term,
+        limit: i64,
+    ) -> Result<Term, EtsError> {
+        let spec_term = build_dollar_underscore_spec(pattern);
+        self.select3(tid, caller, &spec_term, limit)
+    }
+
+    /// Resume a paginated `ets:match_object/3` traversal from a continuation.
+    ///
+    /// Shares the `select/1` decoder, like [`EtsRegistry::match_continue`].
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_object/1` (line 1440):
+    /// delegates to `ets:select/1`.
+    pub fn match_object_continue(&self, cont: &Term) -> Result<Term, EtsError> {
+        self.select_continue(cont)
     }
 
     // -----------------------------------------------------------------------
@@ -1266,6 +1351,60 @@ impl EtsRegistry {
             })
             .count();
         Ok(Term(Repr::Int(count as i64)))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:select_replace/2 -- atomic match-and-replace
+    // -----------------------------------------------------------------------
+
+    /// Atomically match each object against `spec_term` and replace it with the
+    /// match-spec body's result, returning the integer count of objects
+    /// replaced.
+    ///
+    /// # Semantics (probed live on OTP 29.0.1)
+    ///
+    /// - The replacement object the body produces MUST keep the key unchanged.
+    ///   OTP enforces this *statically* per clause via `db_match_keeps_key`
+    ///   (`erl_db_util.c:1422`): the check runs at spec-compile time, so a
+    ///   key-changing spec raises `badarg` even against an empty table. DREAM
+    ///   mirrors this with [`spec_keeps_key`] before any row is touched.
+    /// - The replacement need NOT have the same arity or shape -- only the key
+    ///   element must be unchanged (`{1,a,b}` -> `{1,a}` is legal).
+    /// - `bag` tables raise `badarg` (`erl_db.c::ets_select_replace_2` checks
+    ///   `DB_BAG` and bails with `EXI_TAB_TYPE`); `set`, `ordered_set`, and
+    ///   `duplicate_bag` are supported.
+    /// - The whole operation is atomic under the table write lock: on `badarg`
+    ///   no object is modified.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_replace_2`
+    /// (line 4185); the key-keeps validation is `db_match_keeps_key`
+    /// (`erl_db_util.c:1422`), wired as the per-clause `on_match_validation`
+    /// hook in `db_select_replace_hash`/`db_select_replace_tree`.
+    pub fn select_replace(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        // OTP rejects `bag` tables outright (duplicate_bag is allowed).
+        // Source: ets_select_replace_2 `if (tb->common.status & DB_BAG)`.
+        if t.options.table_type == TableType::Bag {
+            return Err(EtsError::BadArg);
+        }
+        // Static per-clause key-preservation check, run before any object is
+        // touched (mirrors OTP's compile-time `db_match_keeps_key`). A spec
+        // that could change a key raises `badarg` even on an empty table.
+        let keypos = t.options.keypos;
+        if !spec_keeps_key(spec_term, keypos) {
+            return Err(EtsError::BadArg);
+        }
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let replaced = t.select_replace(&ms, &env, keypos)?;
+        Ok(Term(Repr::Int(replaced)))
     }
 
     // -----------------------------------------------------------------------
@@ -1876,22 +2015,48 @@ const SELECT_CONT_TAG: &str = "$dream_ets_cont";
 ///
 /// Returns `'$end_of_table'` when `results` is empty (OTP returns
 /// `'$end_of_table'` rather than `{[], Cont}` when a `select/3` /`select/1`
-/// step yields no matches). Otherwise returns `{Batch, Continuation}` where
-/// `Continuation` carries the leftover results and the same `limit`, so the
-/// next `select/1` resumes deterministically.
+/// step yields no matches).
+///
+/// # Last-page continuation slot (OTP parity)
+///
+/// OTP collapses the continuation slot to the atom `'$end_of_table'` on the
+/// last page: when a page comes up SHORT (fewer than `limit` results, i.e. the
+/// scan reached the end within this page), the returned tuple is
+/// `{Batch, '$end_of_table'}` rather than `{Batch, Continuation}`. A FULL page
+/// (`take == limit`) always carries a real continuation -- even when nothing
+/// remains -- because the backend cannot know it is finished until it tries to
+/// advance and finds nothing (the next `select/1` then yields
+/// `'$end_of_table'`). Probed live on OTP 29.0.1 for both `select/3` and
+/// `match/3`:
+///
+/// - size 5, limit 2: pages `{[..2..],Cont}`, `{[..2..],Cont}`,
+///   `{[..1..],'$end_of_table'}` (short last page).
+/// - size 4, limit 2: pages `{[..2..],Cont}`, `{[..2..],Cont}` (full),
+///   then `select/1` -> `'$end_of_table'`.
+///
+/// OTP source: `erl_db_hash.c::match_traverse` -- a chunked traversal returns
+/// `am_EOT` in the continuation slot once `got >= chunk_size` is not reached
+/// before the slots are exhausted.
 fn batch_results(results: Vec<Term>, limit: usize) -> Term {
     if results.is_empty() {
         return atom_term("$end_of_table");
     }
     let take = limit.min(results.len());
+    let short_page = take < limit;
     let mut iter = results.into_iter();
     let batch: Vec<Term> = iter.by_ref().take(take).collect();
     let remaining: Vec<Term> = iter.collect();
-    let cont = Term(Repr::Tuple(vec![
-        atom_term(SELECT_CONT_TAG),
-        vec_to_list(remaining),
-        Term(Repr::Int(limit as i64)),
-    ]));
+    // A short page means the scan reached the end within this page: OTP puts
+    // `'$end_of_table'` directly in the continuation slot.
+    let cont = if short_page {
+        atom_term("$end_of_table")
+    } else {
+        Term(Repr::Tuple(vec![
+            atom_term(SELECT_CONT_TAG),
+            vec_to_list(remaining),
+            Term(Repr::Int(limit as i64)),
+        ]))
+    };
     Term(Repr::Tuple(vec![vec_to_list(batch), cont]))
 }
 
@@ -1914,6 +2079,179 @@ fn decode_continuation(cont: &Term) -> Option<(Vec<Term>, usize)> {
         return None;
     }
     Some((remaining, *limit as usize))
+}
+
+/// Static `select_replace/2` key-preservation check over a whole match spec.
+///
+/// Returns `true` iff EVERY clause in `spec_term` provably keeps the table key
+/// unchanged. A malformed spec (not a proper list of `{Head, Guards, Body}`
+/// 3-tuples) returns `false` -- `select_replace` then raises `badarg`, which
+/// also covers the not-a-match-spec case the later compile would have caught.
+///
+/// This is a direct port of OTP's `db_match_keeps_key`
+/// (`erts/emulator/beam/erl_db_util.c:1422`), wired per-clause as the
+/// `on_match_validation` hook for `db_select_replace_*`. OTP runs it at
+/// compile time, so it fires before any row is touched (badarg on an empty
+/// table for a key-changing spec).
+fn spec_keeps_key(spec_term: &Term, keypos: usize) -> bool {
+    let Some(clauses) = term_to_list(spec_term) else {
+        return false;
+    };
+    if clauses.is_empty() {
+        return false;
+    }
+    clauses.iter().all(|clause| {
+        let Repr::Tuple(parts) = &clause.0 else {
+            return false;
+        };
+        if parts.len() != 3 {
+            return false;
+        }
+        clause_keeps_key(&parts[0], &parts[2], keypos)
+    })
+}
+
+/// Per-clause arm of [`spec_keeps_key`]: `match` is the head pattern, `body`
+/// the result-body term. Mirrors `db_match_keeps_key`'s body inspection.
+fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
+    // Body must be a proper list of exactly one element.
+    let Some(body_elems) = term_to_list(body) else {
+        return false;
+    };
+    let [single] = body_elems.as_slice() else {
+        return false;
+    };
+
+    // `'$_'` body returns the matched object verbatim -> key kept.
+    if atom_name_str(single).as_deref() == Some("$_") {
+        return true;
+    }
+
+    // Otherwise the single body term must be a tuple construction:
+    //   `{{ ... }}`        (arity-1 tuple wrapping the tuple)        -> const_mode false
+    //   `{const, { ... }}` (arity-2, leading `const` atom)          -> const_mode true
+    let Repr::Tuple(tpl) = &single.0 else {
+        return false;
+    };
+    let (body_subterm, const_mode) =
+        if tpl.len() == 2 && atom_name_str(&tpl[0]).as_deref() == Some("const") {
+            (&tpl[1], true)
+        } else if tpl.len() == 1 {
+            (&tpl[0], false)
+        } else {
+            return false; // function call or invalid tuple syntax
+        };
+
+    // Extract the key element from the head pattern and from the body subterm.
+    let Some(match_key) = tuple_key_at(match_head, keypos) else {
+        return false;
+    };
+    let Some(body_key) = tuple_key_at(body_subterm, keypos) else {
+        return false;
+    };
+
+    if match_eq_body(match_key, body_key, const_mode) {
+        return true;
+    }
+    if const_mode {
+        return false; // constant key did not match
+    }
+
+    // Special form: `{element, KeyPos, '$_'}` at the key position extracts the
+    // original object's key, so the key is preserved.
+    if let Repr::Tuple(bt) = &body_key.0
+        && bt.len() == 3
+        && atom_name_str(&bt[0]).as_deref() == Some("element")
+        && matches!(&bt[1].0, Repr::Int(n) if *n == keypos as i64)
+        && atom_name_str(&bt[2]).as_deref() == Some("$_")
+    {
+        return true;
+    }
+    false
+}
+
+/// The 1-based `keypos` element of a tuple term, or `None` if `obj` is not a
+/// tuple or is too short. Mirrors OTP `db_getkey`.
+fn tuple_key_at(obj: &Term, keypos: usize) -> Option<&Term> {
+    let Repr::Tuple(elems) = &obj.0 else {
+        return None;
+    };
+    elems.get(keypos.checked_sub(1)?)
+}
+
+/// Structural equality of a match-head key term `a` against a body-construction
+/// key term `b`, the port of OTP's `db_match_eq_body`
+/// (`erl_db_util.c:1333`).
+///
+/// In non-`const_mode`, `b`'s tuple constructions are unwrapped: `{{T}}` ->
+/// `T`, `{const, T}` switches to const mode for that subtree. Special match
+/// atoms (`_`, `$$`, `$_`, and any `$N` variable while in const mode) never
+/// compare equal -- they are not literal data, so a body that re-emits them
+/// is not a key-preserving constant.
+fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
+    match &b.0 {
+        Repr::Tuple(bp) => {
+            // Resolve tuple-construction syntax in non-const mode.
+            let (target, const_mode) = if !const_mode {
+                if bp.len() == 1 {
+                    if let Repr::Tuple(_) = &bp[0].0 {
+                        (&bp[0], false) // double-tuple `{{...}}`
+                    } else {
+                        return false;
+                    }
+                } else if bp.len() == 2 && atom_name_str(&bp[0]).as_deref() == Some("const") {
+                    return match_eq_body(a, &bp[1], true); // `{const, T}`
+                } else {
+                    return false; // function call / invalid tuple syntax
+                }
+            } else {
+                (b, true)
+            };
+            let Repr::Tuple(bt) = &target.0 else {
+                return false;
+            };
+            let Repr::Tuple(at) = &a.0 else {
+                return false;
+            };
+            if at.len() != bt.len() {
+                return false;
+            }
+            at.iter()
+                .zip(bt.iter())
+                .all(|(ae, be)| match_eq_body(ae, be, const_mode))
+        }
+        Repr::Cons(_) | Repr::Nil => {
+            // Lists compare element-wise (always structural; no syntax to unwrap).
+            let (Some(al), Some(bl)) = (term_to_list(a), term_to_list(b)) else {
+                return false;
+            };
+            al.len() == bl.len()
+                && al
+                    .iter()
+                    .zip(bl.iter())
+                    .all(|(ae, be)| match_eq_body(ae, be, const_mode))
+        }
+        Repr::Map(_) | Repr::HamtMap(_) => false, // a matched map may carry unknown extra pairs
+        _ => {
+            // Immediates / other boxed: must be exactly equal, and must not be
+            // a special match atom (or a `$N` variable while in const mode).
+            if let Some(name) = atom_name_str(b) {
+                if name == "_" || name == "$$" || name == "$_" {
+                    return false;
+                }
+                if const_mode && is_dollar_var(&name) {
+                    return false;
+                }
+            }
+            a == b
+        }
+    }
+}
+
+/// `true` if `name` is a `'$N'` match-spec variable atom (`$0`, `$1`, ...).
+fn is_dollar_var(name: &str) -> bool {
+    name.strip_prefix('$')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Build a `select_delete`-equivalent spec for `ets:match_delete/2`:

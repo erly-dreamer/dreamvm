@@ -20,7 +20,9 @@
 //! `delete/1`, `delete/2`, `delete_object/2`, `member/2`,
 //! `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
 //! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
-//! `select_count/2`, `select_delete/2`, `match/2`, `match_object/2`,
+//! `select_count/2`, `select_delete/2`, `select_replace/2`,
+//! `match/1`, `match/2`, `match/3`, `match_object/1`, `match_object/2`,
+//! `match_object/3`,
 //! `match_delete/2`, `match_spec_compile/1`, `match_spec_run/2`,
 //! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
 //! `update_element/3`, `update_counter/3`, `whereis/1`,
@@ -427,6 +429,55 @@ fn shim_match_object_2(
 fn shim_match_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     ets.match_pattern(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_3(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let limit = match &args[2].0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    ets.match3(&args[0], caller, &args[1], limit)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_1(_caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.match_continue(&args[0]).map_err(|e| e.into_exception())
+}
+
+fn shim_match_object_3(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let limit = match &args[2].0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    ets.match_object3(&args[0], caller, &args[1], limit)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_object_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.match_object_continue(&args[0])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_replace_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.select_replace(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
@@ -955,11 +1006,13 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 44 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// Static ETS BIF registry: 49 regular `ets:*/N` BIFs covering the OTP `ets:*`
 /// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
 /// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
-/// Phoenix.Tracker.State requires, plus `select_count/2`, `rename/2`,
+/// Phoenix.Tracker.State requires, the paginated `match/1,3` +
+/// `match_object/1,3` continuation variants and `select_replace/2`, plus
+/// `select_count/2`, `rename/2`,
 /// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
 /// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`,
 /// and the OTP-25 combined iterate+lookup family `first_lookup/1`,
@@ -1176,6 +1229,41 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 2,
         cost: 20,
         func: shim_match_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match",
+        arity: 3,
+        cost: 20,
+        func: shim_match_3,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match",
+        arity: 1,
+        cost: 20,
+        func: shim_match_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match_object",
+        arity: 3,
+        cost: 20,
+        func: shim_match_object_3,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match_object",
+        arity: 1,
+        cost: 20,
+        func: shim_match_object_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select_replace",
+        arity: 2,
+        cost: 20,
+        func: shim_select_replace_2,
     },
     EtsBifEntry {
         module: "ets",
@@ -1559,21 +1647,22 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_39_entries() {
-        // 44 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_49_entries() {
+        // 49 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
         // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
         // info/2, select/2, select/3, select/1, select_delete/2,
-        // match_delete/2, match_object/2, match/2, lookup_element/3,
+        // match_delete/2, match_object/2, match_object/3, match_object/1,
+        // match/2, match/3, match/1, select_replace/2, lookup_element/3,
         // lookup_element/4, give_away/3, update_element/3, update_counter/3,
         // whereis/1, select_count/2, rename/2, take/2, safe_fixtable/2,
         // setopts/2, match_spec_compile/1, match_spec_run/2,
         // repair_continuation/2, tab2file/2, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            44,
-            "ETS_BIF_REGISTRY must contain exactly 44 entries"
+            49,
+            "ETS_BIF_REGISTRY must contain exactly 49 entries"
         );
     }
 
@@ -1670,6 +1759,32 @@ mod tests {
         assert!(
             table.lookup("lookup_element", 4).is_some(),
             "ets:lookup_element/4 must resolve"
+        );
+    }
+
+    #[test]
+    fn lookup_paginated_match_and_select_replace_resolve() {
+        // The paginated match family + select_replace must all resolve.
+        let table = EtsBifTable::new();
+        assert!(
+            table.lookup("match", 3).is_some(),
+            "ets:match/3 must resolve"
+        );
+        assert!(
+            table.lookup("match", 1).is_some(),
+            "ets:match/1 must resolve"
+        );
+        assert!(
+            table.lookup("match_object", 3).is_some(),
+            "ets:match_object/3 must resolve"
+        );
+        assert!(
+            table.lookup("match_object", 1).is_some(),
+            "ets:match_object/1 must resolve"
+        );
+        assert!(
+            table.lookup("select_replace", 2).is_some(),
+            "ets:select_replace/2 must resolve"
         );
     }
 

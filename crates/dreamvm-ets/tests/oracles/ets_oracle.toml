@@ -1878,3 +1878,251 @@ ets:insert(T, {z,9}),
 {z,[{z,9}]} = ets:first_lookup(T).
 """
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# ets:match/3 + match/1 + match_object/3,1 -- paginated pattern match
+#
+# match/3(Tab, Pattern, Limit) -> {[Match], Cont} | '$end_of_table'; match/1
+# resumes. The cont slot collapses to '$end_of_table' on a SHORT last page
+# (fewer than Limit results, i.e. the scan ended within this page); a FULL last
+# page carries a real continuation and the next match/1 yields '$end_of_table'.
+# match/3 is select/3 with the '$$' binding-list body; match_object/3 with '$_'.
+#
+# Verified live against OTP 29.0.1:
+#   T = ets:new(f, [ordered_set, public]),
+#   [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
+#   {[[1,10],[2,20]], C1} = ets:match(T, {'$1','$2'}, 2),
+#   {[[3,30],[4,40]], C2} = ets:match(C1),
+#   {[[5,50]], '$end_of_table'} = ets:match(C2).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "match3_paginates_ordered_set_short_last_page"
+bif = "match3"
+description = "match/3 returns Limit-bounded binding-list pages + cont; the short last page embeds '$end_of_table' in the cont slot"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
+{[[1,10],[2,20]], C1} = ets:match(T, {'$1','$2'}, 2),
+{[[3,30],[4,40]], C2} = ets:match(C1),
+{[[5,50]], '$end_of_table'} = ets:match(C2).
+"""
+expected_value = "[[1,10],[2,20]]"
+
+[[entries]]
+name = "match3_full_last_page_then_end_of_table"
+bif = "match3"
+description = "match/3 even split: the FULL last page carries a real continuation; match/1 then yields '$end_of_table'"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,4)],
+{[[1,10],[2,20]], C1} = ets:match(T, {'$1','$2'}, 2),
+{[[3,30],[4,40]], C2} = ets:match(C1),
+'$end_of_table' = ets:match(C2).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "match3_limit_ge_size_one_page"
+bif = "match3"
+description = "match/3 with Limit >= size returns the whole table in one short page with '$end_of_table' in the cont slot"
+otp_verification = """
+T = ets:new(f, [set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,3)],
+{B, '$end_of_table'} = ets:match(T, {'$1','$2'}, 10),
+3 = length(B).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "match3_no_match_returns_end_of_table"
+bif = "match3"
+description = "match/3 returns '$end_of_table' directly when the pattern matches nothing"
+otp_verification = """
+T = ets:new(f, [set, public]),
+ets:insert(T, {1, 10}),
+'$end_of_table' = ets:match(T, {nope, '$1'}, 2).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "match_object3_paginates_full_objects"
+bif = "match_object3"
+description = "match_object/3 pages full objects (not binding lists), same continuation contract as match/3"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
+{[{1,10},{2,20}], C1} = ets:match_object(T, {'$1','$2'}, 2),
+{[{3,30},{4,40}], _C2} = ets:match_object(C1).
+"""
+expected_value = "[{1,10},{2,20}]"
+
+# ---------------------------------------------------------------------------
+# ets:select_replace/2 -- atomic match-and-replace
+#
+# Matches objects and replaces each with the match-spec body's result, returning
+# the count replaced. The replacement MUST keep the key unchanged (else badarg);
+# the check is STATIC (db_match_keeps_key, erl_db_util.c:1422), so it fires even
+# on an empty table. The replacement need not keep arity/shape -- only the key.
+# bag tables are unsupported (badarg, cause => table_type); set, ordered_set,
+# and duplicate_bag are supported. The whole pass is atomic and isolated.
+#
+# Verified live against OTP 29.0.1.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_replace_doubles_non_key_field"
+bif = "select_replace"
+description = "select_replace/2 replaces each matched object via the body, doubling a non-key field; returns the count"
+otp_verification = """
+T = ets:new(s, [set, public]),
+[ets:insert(T, {N, N*10, name}) || N <- lists:seq(1,5)],
+5 = ets:select_replace(T, [{{'$1','$2','$3'},[],[{{'$1',{'*','$2',2},'$3'}}]}]),
+[{1,20,name},{2,40,name},{3,60,name},{4,80,name},{5,100,name}] = lists:sort(ets:tab2list(T)).
+"""
+expected_value = "5"
+
+[[entries]]
+name = "select_replace_change_key_raises_badarg_and_leaves_table"
+bif = "select_replace_badarg"
+description = "select_replace/2 with a key-changing body raises badarg and leaves the table unchanged (atomic)"
+otp_verification = """
+T = ets:new(s, [set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,3)],
+ok = try ets:select_replace(T, [{{'$1','$2'},[],[{{{'+','$1',100},'$2'}}]}]), error
+     catch error:badarg -> ok end,
+[{1,10},{2,20},{3,30}] = lists:sort(ets:tab2list(T)).
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "select_replace_key_change_badarg_on_empty_table"
+bif = "select_replace_badarg"
+description = "select_replace/2 key-preservation is a STATIC check: a key-changing spec raises badarg even on an empty table"
+otp_verification = """
+T = ets:new(e, [set, public]),
+ok = try ets:select_replace(T, [{{'$1','$2'},[],[{{{'+','$1',1},'$2'}}]}]), error
+     catch error:badarg -> ok end,
+0 = ets:select_replace(T, [{{'$1','$2'},[],[{{'$1','$2'}}]}]).
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "select_replace_guard_filters_count"
+bif = "select_replace"
+description = "select_replace/2 only replaces rows passing the guard; the count is the number matched"
+otp_verification = """
+T = ets:new(s, [set, public]),
+[ets:insert(T, {N, 0}) || N <- lists:seq(1,5)],
+2 = ets:select_replace(T, [{{'$1','$2'},[{'>','$1',3}],[{{'$1',999}}]}]).
+"""
+expected_value = "2"
+
+[[entries]]
+name = "select_replace_different_arity_allowed"
+bif = "select_replace"
+description = "select_replace/2 allows a different replacement arity as long as the KEY is unchanged"
+otp_verification = """
+T = ets:new(s, [set, public]),
+ets:insert(T, {1, a, b}),
+1 = ets:select_replace(T, [{{'$1','$2','$3'},[],[{{'$1','$2'}}]}]),
+[{1,a}] = ets:tab2list(T).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_replace_whole_object_body_allowed"
+bif = "select_replace"
+description = "select_replace/2 with a '$_' body (return the whole object) keeps the key and replaces in place"
+otp_verification = """
+T = ets:new(s, [set, public]),
+ets:insert(T, {1, 2}),
+1 = ets:select_replace(T, [{{'$1','$2'},[],['$_']}]),
+[{1,2}] = ets:tab2list(T).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_replace_bag_raises_badarg"
+bif = "select_replace_badarg"
+description = "select_replace/2 on a bag table raises badarg (table_type unsupported)"
+otp_verification = """
+T = ets:new(b, [bag, public]),
+ets:insert(T, {1, a}),
+ok = try ets:select_replace(T, [{{'$1','$2'},[],[{{'$1',z}}]}]), error
+     catch error:badarg -> ok end.
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "select_replace_duplicate_bag_allowed"
+bif = "select_replace"
+description = "select_replace/2 is supported on duplicate_bag (only `bag` is rejected)"
+otp_verification = """
+T = ets:new(db, [duplicate_bag, public]),
+ets:insert(T, {1, a}),
+1 = ets:select_replace(T, [{{'$1','$2'},[],[{{'$1',z}}]}]),
+[{1,z}] = ets:tab2list(T).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_replace_exact_key_check_rejects_float_promotion"
+bif = "select_replace_badarg"
+description = "select_replace/2 compares the key EXACTLY: a literal 1.0 where the head bound int 1 raises badarg"
+otp_verification = """
+T = ets:new(s, [set, public]),
+ets:insert(T, {1, x}),
+ok = try ets:select_replace(T, [{{'$1','$2'},[],[{{1.0,'$2'}}]}]), error
+     catch error:badarg -> ok end.
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "select_replace_multi_clause_sums_counts"
+bif = "select_replace"
+description = "select_replace/2 with a multi-clause spec sums the replacements; each clause must keep the key"
+otp_verification = """
+T = ets:new(m, [set, public]),
+[ets:insert(T, {N, N}) || N <- [1,2,3]],
+2 = ets:select_replace(T, [{{1,'$2'},[],[{{1,a}}]},{{3,'$2'},[],[{{3,c}}]}]).
+"""
+expected_value = "2"
+
+[[entries]]
+name = "select_replace_const_body_same_key_allowed_diff_key_badarg"
+bif = "select_replace"
+description = "select_replace/2 {const, NewObj} body keeps the key when NewObj's key matches the head; badarg otherwise"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, old}),
+1 = ets:select_replace(T, [{{1,'$2'},[],[{const,{1,new}}]}]),
+[{1,new}] = ets:tab2list(T),
+ok = try ets:select_replace(T, [{{1,'$2'},[],[{const,{2,new}}]}]), error
+     catch error:badarg -> ok end.
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_replace_element_keypos_dollar_underscore_keeps_key"
+bif = "select_replace"
+description = "select_replace/2 with a {element, KeyPos, '$_'} key extracts the original object's key (keeps key)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, old}),
+1 = ets:select_replace(T, [{{'$1','$2'},[],[{{ {element,1,'$_'}, changed}}]}]),
+[{1,changed}] = ets:tab2list(T).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_replace_nested_tuple_key_preserved"
+bif = "select_replace"
+description = "select_replace/2 preserves a compound (tuple) key re-emitted via the bound head variable"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {{a,b}, v}),
+1 = ets:select_replace(T, [{{'$1','$2'},[],[{{'$1',changed}}]}]),
+[{{a,b},changed}] = ets:tab2list(T).
+"""
+expected_value = "1"

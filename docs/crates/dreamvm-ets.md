@@ -34,7 +34,7 @@ is deferred.
 - Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
   for `ordered_set`.
 - Table-level `RwLock` for concurrent read access.
-- Core BIFs shipped (46 registry entries: 44 regular `ets:*/N` MFAs in
+- Core BIFs shipped (51 registry entries: 49 regular `ets:*/N` MFAs in
   `ETS_BIF_REGISTRY` + 2 higher-order MFAs, `foldl/3` / `foldr/3`, in
   `ETS_HO_BIF_REGISTRY`):
   - `ets:new/2` -- table creation with full option parsing
@@ -81,7 +81,28 @@ is deferred.
   - `ets:select/3` -- batched match-spec query with a result `Limit`; returns
     `{Results, Continuation}` or `'$end_of_table'`. `EtsRegistry::select3`.
   - `ets:select/1` -- resume a batched traversal from a continuation.
-    `EtsRegistry::select_continue`.
+    `EtsRegistry::select_continue`. The atom `'$end_of_table'` is itself a
+    valid terminal continuation (`ets:select('$end_of_table')` returns
+    `'$end_of_table'`, probed on OTP 29.0.1), which matters now that a short
+    last page embeds `'$end_of_table'` directly in the continuation slot (see
+    the `batch_results` last-page note below).
+  - `ets:select_replace/2` -- atomically match each object and REPLACE it with
+    the match-spec body's result; returns the integer count replaced. The
+    replacement MUST keep the key unchanged or the call raises `badarg`; the
+    check is STATIC (per clause, before any row is touched), so a key-changing
+    spec is `badarg` even on an empty table -- a direct port of OTP's
+    `db_match_keeps_key` (`erl_db_util.c:1422`) via `spec_keeps_key` /
+    `clause_keeps_key` / `match_eq_body` in `registry.rs`. The replacement need
+    NOT keep arity or shape, only the key (`{1,a,b}` -> `{1,a}` is legal);
+    `'$_'` (whole object), `{{...}}` / `{const,{...}}` tuple construction with a
+    matching key element, and `{element, KeyPos, '$_'}` all keep the key. The
+    key is compared EXACTLY (`1.0` where the head bound `1` is `badarg`).
+    `bag` tables raise `badarg` (`cause => table_type`); `set`, `ordered_set`,
+    and `duplicate_bag` are supported. Atomic + isolated under the table write
+    lock. `EtsRegistry::select_replace` + `Table::select_replace`. OTP:
+    `erl_db.c::ets_select_replace_2` (line 4185); per-backend
+    `db_select_replace_hash` / `db_select_replace_tree` with
+    `db_match_keeps_key` as the `on_match_validation` hook.
   - `ets:select_delete/2` -- match-spec delete; returns the integer count of
     objects deleted. The match-spec body must evaluate to the atom `true` for
     the object to be deleted (OTP rule, `erl_db_hash.c::select_delete_on_match_res`
@@ -93,7 +114,22 @@ is deferred.
     `true`. Equivalent to `select_delete(Tab, [{Pattern, [], [true]}])`.
     `EtsRegistry::match_delete`.
   - `ets:match/2` -- pattern match returning binding lists.
+  - `ets:match/3` -- paginated pattern match: returns `{[BindingList],
+    Continuation}` (a page of at most `Limit` binding lists) or
+    `'$end_of_table'`. `match/3` is `select/3` with the `'$$'` result body
+    (`EtsRegistry::match3` lifts the pattern into a `[{Pattern,[],'$$'}]` spec
+    and reuses the `select3` batching machinery). OTP:
+    `ets.erl::match/3` (line 1397) delegates to `ets:select/3`.
+  - `ets:match/1` -- resume a paginated `match/3` traversal from a
+    continuation (`EtsRegistry::match_continue`, shares the `select/1`
+    decoder). OTP: `ets.erl::match/1` (line 1389) delegates to `ets:select/1`.
   - `ets:match_object/2` -- pattern match returning full objects.
+  - `ets:match_object/3` -- paginated `match_object`: returns `{[Object],
+    Continuation}` or `'$end_of_table'`; `select/3` with the `'$_'` body
+    (`EtsRegistry::match_object3`). OTP: `ets.erl::match_object/3` (line 1448).
+  - `ets:match_object/1` -- resume a paginated `match_object/3` traversal
+    (`EtsRegistry::match_object_continue`). OTP: `ets.erl::match_object/1`
+    (line 1440).
   - `ets:give_away/3` -- ownership transfer; returns ETS-TRANSFER message.
   - `ets:update_element/3` -- atomic in-place update of one or more tuple
     fields; `{Pos, Value}` or `[{Pos, Value}]` form. Set/ordered_set only.
@@ -224,18 +260,20 @@ is deferred.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 44 regular
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 49 regular
   `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
   interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
   `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
-  bytecode can call all 46 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  bytecode can call all 51 wired ETS BIFs via the `call_ext` / `call_ext_only`
   dispatch path (A5 fix-pass; wired in `dreamvm-sched`). The B5 chunk added
   `select/3`, `select/1`, `select_delete/2`, `match_delete/2`. The v0.6 ETS
   BIF surface chunk added `select_count/2`, `rename/2`, `take/2`,
   `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`, `match_spec_run/2`,
   `repair_continuation/2`. The stdlib-sweep gap-fill added the OTP-25
   combined iterate+lookup family (`first_lookup/1`, `last_lookup/1`,
-  `next_lookup/2`, `prev_lookup/2`) and `delete_all_objects/1`.
+  `next_lookup/2`, `prev_lookup/2`) and `delete_all_objects/1`. The
+  paginated-match follow-up added the continuation variants `match/3`,
+  `match/1`, `match_object/3`, `match_object/1`, and `select_replace/2`.
 - Differential oracle entries in `tests/oracles/ets_oracle.toml` and
   `tests/oracle.rs` (all green). The v0.6 ETS BIF surface chunk added 22
   oracle entries and 24 new oracle tests covering the
@@ -254,6 +292,25 @@ is deferred.
   (number < atom, atom < tuple), and strict expr position (bare tuple body
   rejected with `badarg`, `{{...}}` ctor accepted) -- all live-verified against
   OTP 29.0.1 via `gen-ets-oracle` spot-checks 10-12.
+  The paginated-match follow-up added 17 oracle entries + 17 oracle tests for
+  the `match/3`, `match/1`, `match_object/3`, `match_object/1` continuation
+  variants (5) and `select_replace/2` (12) -- every `otp_verification` script
+  run verbatim on OTP 29.0.1: page boundaries (short vs full last page), the
+  `match/3`-is-`select/3`-with-`'$$'` lift, the `select_replace` key-keeps
+  rule (key-change `badarg` even on an empty table, exact key compare,
+  different-arity allowed, `'$_'` / `{const,{...}}` / `{element,KeyPos,'$_'}`
+  bodies, nested-tuple key), bag `badarg` vs duplicate_bag allowed, guard
+  filtering, and multi-clause count summing.
+- **`batch_results` last-page continuation slot (OTP-parity fix).** The shared
+  `select/3` / `match/3` batcher now collapses the continuation slot to the
+  atom `'$end_of_table'` on a SHORT last page (fewer than `Limit` results),
+  matching OTP: a `select/3` / `match/3` whose final page comes up short
+  returns `{Batch, '$end_of_table'}` rather than `{Batch, Continuation}`. A
+  FULL last page still carries a real continuation whose next `select/1` /
+  `match/1` yields `'$end_of_table'`. This fixed a pre-existing silent
+  divergence in `select/3` (DREAM previously returned a real cont on every
+  non-empty page); probed live on OTP 29.0.1 for both `select/3` and
+  `match/3`. OTP source: `erl_db_hash.c::match_traverse`.
 
 ## Out of scope
 
@@ -505,6 +562,27 @@ is deferred.
       tail)` cons cell; `[]` stays a literal (OTP `simple_term`). Verified
       live against OTP 29.0.1; 5 oracle entries + 11 unit tests (including a
       guard-fail-propagates-through-a-list-element vector).
+- [x] `ets:match/3`, `ets:match/1`, `ets:match_object/3`, `ets:match_object/1`
+      -- paginated pattern match (continuation variants). `match/3` is
+      `select/3` with the `'$$'` result body, `match_object/3` with `'$_'`;
+      both reuse the `select3` / `select_continue` batching machinery
+      (`EtsRegistry::match3` / `match_continue` / `match_object3` /
+      `match_object_continue`). The shared `batch_results` was fixed to embed
+      `'$end_of_table'` in the cont slot on a short last page (OTP parity,
+      also fixing a pre-existing `select/3` divergence). Shapes + page
+      boundaries pinned live against OTP 29.0.1; 5 oracle entries + 5 oracle
+      tests; red-before-green confirmed (paginated-match follow-up).
+- [x] `ets:select_replace/2` -- atomic match-and-replace returning the count.
+      Static per-clause key-preservation check (`spec_keeps_key`, a port of
+      OTP `db_match_keeps_key`): a key-changing spec is `badarg` even on an
+      empty table; the replacement need not keep arity, only the key; key
+      compared exactly; `'$_'`/`{{...}}`/`{const,{...}}`/`{element,KeyPos,'$_'}`
+      keep the key. `bag` -> `badarg`; `set`/`ordered_set`/`duplicate_bag`
+      supported; atomic + isolated under the table write lock
+      (`Table::select_replace`). Verified live against OTP 29.0.1; 12 oracle
+      entries + 12 oracle tests (including `{const,{...}}` body, the
+      `{element,KeyPos,'$_'}` key form, and nested-tuple keys);
+      red-before-green confirmed (paginated-match follow-up).
 
 ## Performance budget
 
@@ -517,9 +595,11 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 100 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 136 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
-  Tracker `select`/`match` family + a match-spec correctness pass covering
+  Tracker `select`/`match` family + the paginated-match follow-up's 17
+  `match/3,1` / `match_object/3,1` / `select_replace/2` entries
+  + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
   expr position + v0.6 BIF surface chunk + 3 `is_record/3` guard entries
   verified live via escript probe + 4 body-position `DBIF_ALL` lift
