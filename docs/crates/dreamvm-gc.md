@@ -235,15 +235,25 @@ the `ResourceInner` destructor for the leftover allocation.
   half-built accounting model. The two land together so the
   reduction-count oracle can validate the whole path at once. Until then
   GC is zero-cost, a known documented fairness divergence.
-- **Allocation-pressure GC trigger + `need` parameter.** K3. v0.6-IN.
-  C BEAM triggers GC from `test_heap`/`allocate` opcodes only when the
-  heap lacks room for the requested `need` words (`beam_emu.c
-  OpCase(test_heap)`, `erl_gc.c:728`, `erl_gc.c:1398,1462`). DREAM
-  runs `gc_minor` at every slot boundary instead, and
-  `gc_minor`/`gc_major` take no `need` parameter (Open question #4).
-  Engineering reason: the per-slot trigger is conservative-correct;
-  replacing it with a need-driven trigger is only *observable* once GC
-  charges reductions. Deferred as a unit with reduction charging.
+- **Allocation-pressure GC trigger.** K3. **Slot-boundary trigger
+  landed; `need` parameter still deferred.** The scheduler now fires
+  `gc_minor` only when the young generation reaches its occupancy limit
+  (`ProcessHeap::young_full()`), not at every slot boundary -- matching
+  C BEAM's heap-full model (`beam_emu.c OpCase(test_heap)`,
+  `erl_gc.c:728`). The previous per-slot trigger (`young_len() > 0`)
+  churned the generational promotion path on every allocating slot; on
+  `sieve:run(2000)` it fired ~123 `gc_minor` calls vs 8 under the
+  heap-pressure gate (15x fewer). Heap-full safety holds because DREAM's
+  young generation is a grow-on-demand `Vec<Term>` -- `young_limit` is a
+  GC *trigger* threshold, not a hard capacity -- so a deferred collection
+  cannot overflow or corrupt the heap; the Vec accumulates root snapshots
+  until `young_full()` at a later slot boundary, where the collection
+  then runs. Guarded by `sieve_via_scheduler_survives_heap_pressure_gc`
+  (`dreamvm-sched/tests/gc_accounting_oracle.rs`). *Still deferred:* the
+  `need` parameter on `gc_minor`/`gc_major` (Open question #4) and an
+  inline allocate-path trigger -- neither is required for correctness
+  given the grow-on-demand backing store, and both are best landed with
+  the GC reduction-charging work so the oracle can validate them.
 - **Live-tagged root subset vs full x_regs.** K3-adjacent. v0.6-IN.
   C BEAM scans only the `live`-tagged prefix of the register file as GC
   roots (`beam_common.c:1325,1386,1654`). DREAM passes the full

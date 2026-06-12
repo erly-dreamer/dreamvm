@@ -702,20 +702,26 @@ impl Scheduler {
             // processes observe the correct causal ordering: start arrives
             // before the GC pause, end arrives after.
             //
-            // `will_gc` is true when GC is guaranteed to run: any of
-            //   1. roots is non-empty (will be pushed into young-gen below),
-            //   2. gc_requested is set (explicit `erlang:garbage_collect/0`),
-            //   3. young-gen already has content from a prior slot.
-            // v8 F1: case (3) was missed by the prior predicate. A `test_heap`
-            // with `live=0` from the OTP compiler produces empty roots; if
-            // young_len > 0 from a previous slot, GC still runs inside the
-            // borrow and would have emitted `gc_minor_end` without a matching
-            // `gc_minor_start` if we only checked (1) and (2).
+            // `will_gc` must exactly predict the `should_gc` decision made
+            // inside the proc borrow below (`young_full() || explicit_gc`),
+            // because the actual GC fires only on allocation pressure (K3), not
+            // every slot. The borrow runs GC iff the young generation -- AFTER
+            // the `roots.len()` root snapshots are pushed below -- reaches its
+            // occupancy limit, or an explicit `erlang:garbage_collect/{0,1}` is
+            // pending. Predicting it here (before the borrow) keeps the
+            // `gc_minor_start` / `gc_minor_end` trace pair balanced: a start is
+            // emitted iff a matching collection (and its end) will run.
+            //
+            // young_len + roots.len() is the post-push occupancy; comparing it
+            // to young_limit mirrors `ProcessHeap::young_full()` evaluated after
+            // the root push.
             let will_gc = {
                 let snap = self.table.get(&erl_pid);
                 let gc_requested = snap.as_ref().map(|p| p.flags.gc_requested).unwrap_or(false);
-                let young_nonempty = snap.map(|p| p.heap.young_len() > 0).unwrap_or(false);
-                !roots.is_empty() || gc_requested || young_nonempty
+                let young_will_be_full = snap
+                    .map(|p| p.heap.young_len() + roots.len() >= p.heap.young_limit())
+                    .unwrap_or(false);
+                young_will_be_full || gc_requested
             };
             if will_gc && let Some(tracer_pid) = &gc_tracer {
                 use dreamvm_bif_erlang::trace::emit_gc_event;
@@ -780,7 +786,34 @@ impl Scheduler {
                 // around the GC sweep.  OTP: `erl_gc.c::start_time` stamped before
                 // the sweep, consumed by `monitor_long_gc` after.
                 let gc_start = std::time::Instant::now();
-                let should_gc = proc.heap.young_len() > 0 || explicit_gc;
+                // Fire minor GC on ALLOCATION PRESSURE, not every slot (K3).
+                //
+                // C BEAM collects on heap exhaustion: `test_heap`/`allocate`
+                // trigger a GC only when the young heap lacks room for the
+                // requested words (`erl_gc.c::erts_garbage_collect`, driven from
+                // `beam_common.c`'s `test_heap` need-check). It does NOT collect
+                // after every reduction slot. DREAM previously fired `gc_minor`
+                // at every slot boundary where `young_len() > 0` -- effectively
+                // every slot for any allocating process -- which churns the
+                // generational promotion path (roots promoted to old every slot,
+                // periodically major-swept to dedup) and burns the GC root-clone
+                // + structural-liveness cost documented in
+                // `docs/process/list-gc-hotpath-profile-2026-06-12.md` (rank 4).
+                //
+                // Gating on `young_full()` matches BEAM's heap-full model: the
+                // root snapshot accumulates into the young generation across
+                // slots, and GC fires only once the young heap reaches its
+                // occupancy limit (`young_limit`, BEAM's 233-word default). An
+                // explicit `erlang:garbage_collect/{0,1}` still forces a
+                // collection regardless of occupancy.
+                //
+                // Heap-full safety: DREAM's young generation is a grow-on-demand
+                // `Vec<Term>` (no fixed capacity bound; `young_limit` is a GC
+                // *trigger* threshold, not a hard cap), so deferring the
+                // collection cannot overflow or corrupt the heap -- the Vec
+                // simply holds more root snapshots until `young_full()` is true
+                // at a subsequent slot boundary, where the collection then runs.
+                let should_gc = proc.heap.young_full() || explicit_gc;
                 if should_gc {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));

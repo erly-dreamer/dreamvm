@@ -319,3 +319,65 @@ fn gc_cost_formula_constants_are_stable() {
     assert_eq!(otp_gc_cost(0, 99), 1, "0 + 0=0, floor to 1");
     assert_eq!(otp_gc_cost(0, 100), 1, "0 + 1=1");
 }
+
+// ---------------------------------------------------------------------------
+// K3 heap-pressure GC trigger: heap-full safety across many slots
+// ---------------------------------------------------------------------------
+
+/// A list-allocating workload that spans many scheduler slots must produce a
+/// correct, uncorrupted result under the K3 allocation-pressure GC trigger.
+///
+/// K3 changed the slot-boundary GC trigger from "fire whenever `young_len > 0`"
+/// (every slot for any allocating process) to "fire when `young_full()`" (the
+/// young heap reaches its occupancy limit, matching C BEAM's heap-full model).
+/// The risk this test guards: a process that accumulates young-generation
+/// content across slots must still get collected -- the trigger must engage on
+/// heap pressure, and the collection must not corrupt the live list spine.
+///
+/// `sieve:run(100)` builds and recursively filters cons-cell chains over
+/// hundreds of scheduler slots. Each slot pushes the live list root into the
+/// young generation; once enough accumulate to reach `young_limit` (BEAM's
+/// 233-slot default), the K3 gate fires `gc_minor`, which must promote the live
+/// spine intact. There are exactly 25 primes below 100; a corrupted spine or a
+/// GC that dropped a live cons cell would change the count or the values.
+///
+/// This runs through `run_scheduled` (the scheduler `run_loop` path that the K3
+/// change touches), unlike the `harness.call` path which bypasses the
+/// slot-boundary GC entirely.
+#[test]
+fn sieve_via_scheduler_survives_heap_pressure_gc() {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("sieve")
+        .expect("sieve fixture must load cleanly");
+
+    let result = harness
+        .run_scheduled("sieve", "run", &[Term::from(100i64)])
+        .expect_ok();
+
+    // Walk the result list, collecting the primes. A GC that corrupted the
+    // spine (dropped a live cons cell, or promoted a stale clone) would change
+    // the length or the values.
+    let mut primes = Vec::new();
+    let mut cur = &result;
+    loop {
+        match &cur.0 {
+            Repr::Cons(pair) => {
+                primes.push(extract_int(&pair.0, "prime"));
+                cur = &pair.1;
+            }
+            Repr::Nil => break,
+            other => panic!("sieve result must be a proper list, got tail: {other:?}"),
+        }
+    }
+
+    let expected: Vec<i64> = vec![
+        2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97,
+    ];
+    assert_eq!(
+        primes, expected,
+        "sieve:run(100) must yield the 25 primes below 100 intact; \
+         a divergence means the K3 heap-pressure GC corrupted the live list spine"
+    );
+}

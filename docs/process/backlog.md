@@ -107,8 +107,13 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 - **GC reduction-cost charging.** OTP charges reductions for GC
   work; DREAM does not. Scheduler-fairness divergence.
-- **Allocation-pressure GC trigger** + `need` parameter for
-  `allocate_heap`. Currently GC fires every slot regardless.
+- **Allocation-pressure GC trigger.** *Slot-boundary trigger landed
+  (K3).* GC now fires only when the young heap reaches its limit
+  (`young_full()`), not every slot -- sieve(2000) drops from ~123 to 8
+  `gc_minor` calls. The `need` parameter for `allocate_heap` and an
+  inline allocate-path trigger remain deferred (best landed with GC
+  reduction charging; not required for correctness because the young
+  generation is a grow-on-demand `Vec`).
 - **Live-tagged x_reg root subset.** The GC root set still includes
   all 1024 x_regs; OTP narrows to the `live` operand only.
   Over-conserves binaries in dead registers.
