@@ -315,7 +315,7 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     sched.code_path_mut().add_pathz(dir.clone());
 
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
     drop(atoms);

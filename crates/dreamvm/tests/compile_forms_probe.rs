@@ -273,7 +273,7 @@ fn compile_forms_produces_loadable_beam_binary() {
     // Boot AC so gen_server, proc_lib, and application infrastructure are up.
     // compile:forms/2 uses spawn_monitor which needs a live process registry.
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the OTP code path for the compile_forms probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
@@ -467,7 +467,7 @@ fn compile_file_produces_beam_file() {
 
     // Boot kernel (file_server_2 needed for file:open/2 -> file_io_server).
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on OTP code path");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
     let boot = BootScript {

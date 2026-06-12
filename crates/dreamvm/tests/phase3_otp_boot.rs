@@ -145,7 +145,7 @@ fn phase3_application_ensure_all_started_kernel() {
     // and answers `application:ensure_all_started/1`. Without this directive
     // there is no AC to start kernel.
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for phase3 boot");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

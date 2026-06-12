@@ -20,7 +20,7 @@
 //! full rationale and migration sequence.
 
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
@@ -199,10 +199,29 @@ pub struct Environment {
     /// `code_path`, reads + parses + lowers the `.beam`, registers it in both
     /// `code_server` (the two-version registry, for purge/reload) AND
     /// `module_table` (the interpreter's dispatch table), then re-runs the slot.
-    pub code_server: CodeServer,
+    ///
+    /// Wrapped in `Mutex<CodeServer>` for `Arc<Environment>` readiness (Chunk 4
+    /// of `docs/design/scheduler-environment-decomposition.md`). Load/purge
+    /// operations are serialised VM-wide, matching OTP's code-change model where
+    /// code loading is a global staging operation (`code_ix.h`). The mutex is
+    /// held only for the duration of the operation (load, purge, finish_after_on_load),
+    /// not for the full scheduler slot.
+    ///
+    /// Lock ordering (per the design doc):
+    ///   controllers -> ets_registry -> **code_server** -> code_path -> modules
+    pub code_server: Mutex<CodeServer>,
 
     /// The ordered list of `ebin` directories searched for `<module>.beam`.
-    pub code_path: CodePath,
+    ///
+    /// Wrapped in `RwLock<CodePath>` for `Arc<Environment>` readiness (Chunk 4
+    /// of `docs/design/scheduler-environment-decomposition.md`). Reads are
+    /// frequent (every on-demand load resolution); writes are rare (only
+    /// `code:add_path*/1` and boot-time `set_path`). A `RwLock` gives
+    /// lock-free concurrent reads once multi-scheduler is active.
+    ///
+    /// Lock ordering (per the design doc):
+    ///   controllers -> ets_registry -> code_server -> **code_path** -> modules
+    pub code_path: RwLock<CodePath>,
 
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Arc<PtTable>,
@@ -307,8 +326,8 @@ impl Environment {
             bifs,
             ets_registry: RwLock::new(ets_registry),
             modules: ModuleRegistry::new(dispatch_table, export_registry),
-            code_server: CodeServer::new(),
-            code_path: CodePath::new(),
+            code_server: Mutex::new(CodeServer::new()),
+            code_path: RwLock::new(CodePath::new()),
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),

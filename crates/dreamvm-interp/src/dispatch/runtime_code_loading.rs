@@ -83,6 +83,7 @@ pub(crate) fn dispatch_code_loading_bif(
             });
             let in_code_server = ctx
                 .code_server
+                .map(|mu| mu.lock().unwrap())
                 .as_deref()
                 .is_some_and(|server| server.is_loaded(&m_atom));
             Some(Ok(if in_module_table || in_code_server {
@@ -136,6 +137,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 })
                 .or_else(|| {
                     ctx.code_server
+                        .map(|mu| mu.lock().unwrap())
                         .as_deref()
                         .and_then(|cs| cs.lookup_current(&m_atom))
                 });
@@ -243,7 +245,8 @@ pub(crate) fn dispatch_code_loading_bif(
             }
 
             // All modules lowered successfully -- commit to CodeServer.
-            let server = ctx.code_server.as_deref_mut().unwrap();
+            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
             for (dm, repr) in lowered {
                 server.load_module(Arc::new(dm), Arc::new(repr));
             }
@@ -285,14 +288,15 @@ pub(crate) fn dispatch_code_loading_bif(
             };
 
             // Wire to the real code server when available.
-            if let Some(code_server) = ctx.code_server.as_deref_mut() {
+            if let Some(mu) = ctx.code_server {
+                let mut server_guard = mu.lock().unwrap();
                 use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
                 let result = if keep {
                     OnLoadResult::Ok
                 } else {
                     OnLoadResult::Fail("finish_after_on_load(Mod, false)".to_string())
                 };
-                PurgerState::new().finish_after_on_load(&mod_atom, result, code_server);
+                PurgerState::new().finish_after_on_load(&mod_atom, result, &mut server_guard);
             }
             Some(Ok(atom("ok")))
         }
@@ -380,6 +384,7 @@ pub(crate) fn dispatch_code_loading_bif(
             };
             let has_old = ctx
                 .code_server
+                .map(|mu| mu.lock().unwrap())
                 .as_deref()
                 .and_then(|cs| cs.entry(&m_atom))
                 .map(|entry| entry.old.is_some())

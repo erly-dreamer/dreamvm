@@ -11,7 +11,7 @@
 //! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
@@ -381,12 +381,23 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// Threaded as two flat borrows (matching the `ets_bif_table` /
     /// `ets_registry` pairing) rather than a nested struct, so the lifetimes
-    /// stay covariant like the other `Option<&'a mut _>` fields. `None`
-    /// disables the `code:*` interception.
-    pub code_server: Option<&'a mut dreamvm_code_server::CodeServer>,
+    /// stay covariant like the other `Option<&'a _>` fields. `None` disables
+    /// the `code:*` interception.
+    ///
+    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: the
+    /// field holds `&Mutex<CodeServer>` rather than `&mut CodeServer`. Each
+    /// BIF that mutates the code server acquires the mutex per-operation (not
+    /// per-slot), which is the discipline that makes `Arc<Environment>` sharing
+    /// safe across scheduler threads.
+    pub code_server: Option<&'a Mutex<dreamvm_code_server::CodeServer>>,
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
-    pub code_path: Option<&'a mut dreamvm_code_server::CodePath>,
+    ///
+    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: holds
+    /// `&RwLock<CodePath>` rather than `&mut CodePath`. Read-only accesses
+    /// (which/where_is_file/get_path) take a read guard; mutations
+    /// (add_path*/set_path) take the write guard per-operation.
+    pub code_path: Option<&'a RwLock<dreamvm_code_server::CodePath>>,
     /// The parsed command-line flag table read back by
     /// `init:get_argument/1` and `init:get_arguments/0`.
     ///
@@ -1857,6 +1868,7 @@ fn dispatch_init<P: SchedulingPolicy>(
 
     let root = ctx
         .code_path
+        .map(|r| r.read().unwrap())
         .as_deref()
         .and_then(derive_otp_root_from_code_path);
 
@@ -2451,6 +2463,7 @@ fn dispatch_erl_prim_loader(
             // unconfigured emulator.
             let dirs: Vec<Term> = ctx
                 .code_path
+                .map(|r| r.read().unwrap())
                 .as_deref()
                 .map(|cp| {
                     cp.get_path()
@@ -2508,8 +2521,8 @@ fn dispatch_erl_prim_loader(
 
             // Clear form: set_primary_archive(undefined, undefined, undefined, _).
             if file_str.is_none() {
-                if let Some(cp) = ctx.code_path.as_deref_mut() {
-                    cp.clear_primary_archive();
+                if let Some(rw) = ctx.code_path {
+                    rw.write().unwrap().clear_primary_archive();
                 }
                 let empty_list = Term(Repr::Nil);
                 return Some(Term(Repr::Tuple(vec![atom("ok"), empty_list])));
@@ -2525,7 +2538,8 @@ fn dispatch_erl_prim_loader(
 
             // Register in the code path so `which`/`read_module_bytes` can
             // resolve modules from virtual paths under the archive root.
-            if let Some(cp) = ctx.code_path.as_deref_mut() {
+            if let Some(rw) = ctx.code_path {
+                let mut cp = rw.write().unwrap();
                 cp.set_primary_archive(archive_path, archive_bytes.clone());
                 let ebin_dirs = cp.enumerate_archive_ebin_dirs();
                 // Build {ok, [Charlist...]} from the ebin dir list.
@@ -3051,8 +3065,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Err(Exception::badarg_no_interner()));
             };
             let atom_table = ctx.atom_table;
-            let server = ctx.code_server.as_deref_mut().unwrap();
-            let path = ctx.code_path.as_deref().unwrap();
+            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             // code:load_file/1 forces a (re)load even if already loaded; but the
             // common boot path is ensure_loaded, and a forced reload that lands
             // an unpurged third generation is a `not_purged` error. For D1b the
@@ -3075,7 +3091,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     //       so without this drain a cross-slot first-touch
                     //       would still miss and trigger an extra auto-load
                     //       roundtrip).
-                    if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
+                    if let Some(dm) = server.lookup_current(&m) {
                         splice_and_track_loaded(ctx, dm);
                     }
                     Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
@@ -3127,12 +3143,13 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let atom_table = ctx.atom_table;
 
             let mut errors: Vec<Term> = Vec::new();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
             for m in &modules {
                 // Skip modules that are already in the code server -- same as
                 // OTP's `erlang:module_loaded(M)` check in `prepare_ensure/2`.
                 {
-                    let server = ctx.code_server.as_deref().unwrap();
-                    if server.is_loaded(m) {
+                    let server = ctx.code_server.map(|mu| mu.lock().unwrap());
+                    if server.as_deref().map(|s| s.is_loaded(m)).unwrap_or(false) {
                         continue;
                     }
                 }
@@ -3141,11 +3158,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 let lower = |repr: &dreamvm_loader::ModuleRepr| {
                     dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
                 };
-                let server = ctx.code_server.as_deref_mut().unwrap();
-                let path = ctx.code_path.as_deref().unwrap();
+                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server = server_guard.as_deref_mut().unwrap();
+                let path = path_guard.as_deref().unwrap();
                 match server.ensure_loaded(m, path, lower) {
                     Ok(_) => {
-                        if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(m) {
+                        if let Some(dm) = server.lookup_current(m) {
                             splice_and_track_loaded(ctx, dm);
                         }
                     }
@@ -3178,7 +3196,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let path = ctx.code_path.as_deref().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             match path.which(&m) {
                 Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
                 None => Some(Ok(atom("non_existing"))),
@@ -3193,7 +3212,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(filename) = term_to_path_string(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let path = ctx.code_path.as_deref().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             match path.where_is_file(&filename) {
                 Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
                 None => Some(Ok(atom("non_existing"))),
@@ -3211,7 +3231,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let server = ctx.code_server.as_deref().unwrap();
+            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
             if server.is_loaded(&m) {
                 // Return the recorded source path if available; fall back to
                 // `preloaded` for in-memory-only modules (load_binary, boot
@@ -3227,7 +3248,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         }
         // code:get_path() -> [Dir]
         ("get_path", 0) => {
-            let path = ctx.code_path.as_deref().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             let dirs: Vec<Term> = path
                 .get_path()
                 .iter()
@@ -3245,7 +3267,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(dir) = term_to_path_string(&args[0]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             };
-            let path = ctx.code_path.as_deref_mut().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let mut path_guard = path_guard;
+            let path = path_guard.as_deref_mut().unwrap();
             if func_name == "add_patha" {
                 path.add_patha(dir);
             } else {
@@ -3260,7 +3284,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 .filter_map(|d| term_to_path_string(&d))
                 .map(std::path::PathBuf::from)
                 .collect();
-            let path = ctx.code_path.as_deref_mut().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let mut path_guard = path_guard;
+            let path = path_guard.as_deref_mut().unwrap();
             if func_name == "add_pathsa" {
                 // Prepend each, preserving order: insert in reverse.
                 for d in dirs.into_iter().rev() {
@@ -3331,7 +3357,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
-            let server = ctx.code_server.as_deref_mut().unwrap();
+            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
             if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
                 == dreamvm_code_server::LoadResult::NotPurged
             {
@@ -3383,8 +3410,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if !dir.is_dir() {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             }
-            let path = ctx.code_path.as_deref_mut().unwrap();
-            path.replace_path(name_atom.as_str(), dir);
+            let path_guard = ctx.code_path.map(|rw| rw.write().unwrap());
+            let mut path_guard = path_guard;
+            path_guard
+                .as_deref_mut()
+                .unwrap()
+                .replace_path(name_atom.as_str(), dir);
             Some(Ok(atom("true")))
         }
 
@@ -3421,7 +3452,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //
         // OTP source: `lib/kernel/src/code_server.erl:1029`.
         ("root_dir", 0) => {
-            let dir = resolve_dream_root(ctx.code_path.as_deref());
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let dir = resolve_dream_root(path_guard.as_deref());
             Some(Ok(charlist_from_str(&dir)))
         }
 
@@ -3432,7 +3464,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //
         // OTP source: `lib/kernel/src/code_server.erl:1027`.
         ("lib_dir", 0) => {
-            let root = resolve_dream_root(ctx.code_path.as_deref());
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let root = resolve_dream_root(path_guard.as_deref());
             let lib = format!("{root}/lib");
             Some(Ok(charlist_from_str(&lib)))
         }
@@ -3455,7 +3488,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             let purger = dreamvm_code_server::PurgerState::new();
             let killed = {
-                let server = ctx.code_server.as_deref_mut().unwrap();
+                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server = server_guard.as_deref_mut().unwrap();
                 let outcome = purger.purge(&m, server, ctx.table);
                 outcome.did_kill
             };
@@ -3476,7 +3510,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             let purger = dreamvm_code_server::PurgerState::new();
             let ok = {
-                let server = ctx.code_server.as_deref_mut().unwrap();
+                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server = server_guard.as_deref_mut().unwrap();
                 purger.soft_purge(&m, server, ctx.table)
             };
             Some(Ok(if ok { atom("true") } else { atom("false") }))
@@ -3506,7 +3541,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let server = ctx.code_server.as_deref_mut().unwrap();
+            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
             let result = match server.entry_mut(&m) {
                 None => false, // module not loaded
                 Some(entry) => match (&entry.curr, &entry.old) {
@@ -3576,7 +3612,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             // Register in the two-version model. Returns NotPurged when old slot
             // is occupied (OTP: `{error, not_purged}`).
-            let server = ctx.code_server.as_deref_mut().unwrap();
+            let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
             if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
                 == dreamvm_code_server::LoadResult::NotPurged
             {
@@ -3742,7 +3779,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 prepare_one(m, b, &mut prepared, &mut errors);
             }
             for m in mods {
-                let path = ctx.code_path.as_deref().unwrap();
+                let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+                let path = path_guard.as_deref().unwrap();
                 let bytes = match path.which(&m).map(std::fs::read) {
                     Some(Ok(b)) => b,
                     // No path hit, or a hit that cannot be read: nofile.
@@ -3788,7 +3826,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
 
             // Stage 4: finish-time not_purged check.
             {
-                let server = ctx.code_server.as_deref().unwrap();
+                let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server = server_guard.as_deref().unwrap();
                 let np_errors: Vec<Term> = prepared
                     .iter()
                     .filter(|(m, _, _)| server.has_old_code(m))
@@ -3811,7 +3850,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // NotPurged here is an invariant violation, not an operational
             // error.
             for (m, dm, repr) in prepared {
-                let server = ctx.code_server.as_deref_mut().unwrap();
+                let mut server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+                let server = server_guard.as_deref_mut().unwrap();
                 let result = server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
                 debug_assert!(
                     result != dreamvm_code_server::LoadResult::NotPurged,
@@ -3819,7 +3859,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 );
                 // Mirror into the module_table snapshot so same-slot dispatch
                 // works (the load_binary arm does the same).
-                if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
+                if let Some(dm) = server.lookup_current(&m) {
                     splice_and_track_loaded(ctx, dm);
                 }
             }
@@ -3910,7 +3950,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // + `lib/kernel/src/code_server.erl:1427-1429` (`all_loaded/1`: ETS select
         // on `{M, _}` where `is_atom(M)`, which is every loaded module record).
         ("all_loaded", 0) => {
-            let server = ctx.code_server.as_deref().unwrap();
+            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
             // Collect {Module, Loaded} pairs for every module with a current
             // generation. Ordering is unspecified in OTP (ETS select order); we
             // produce a deterministic reverse-insertion order here by collecting
@@ -3948,8 +3989,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP: `module_status/0` added in OTP 23.0
         // (see `lib/kernel/src/code.erl` changelog).
         ("module_status", 0) => {
-            let server = ctx.code_server.as_deref().unwrap();
-            let path = ctx.code_path.as_deref().unwrap();
+            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             // Collect every loaded module name then compute status for each.
             let modules: Vec<erly_symbols::Atom> = server
                 .iter()
@@ -4026,8 +4069,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            let server = ctx.code_server.as_deref().unwrap();
-            let path = ctx.code_path.as_deref().unwrap();
+            let server_guard = ctx.code_server.map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
+            let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
             let status = code_module_status(&m, server, path);
             Some(Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"),
@@ -4159,7 +4204,8 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
     }) else {
         return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]));
     };
-    let path = match ctx.code_path.as_deref() {
+    let path_guard = ctx.code_path.map(|rw| rw.read().unwrap());
+    let path = match path_guard.as_deref() {
         Some(p) => p,
         None => return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")])),
     };
@@ -4919,7 +4965,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // Try autoload.
                         let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
                             (Some(c), Some(bt)) => {
-                                match (c.code_server.as_deref_mut(), c.code_path.as_deref()) {
+                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
+                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
                                         path,
@@ -5102,17 +5150,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Some(m) => m,
                     None => {
                         let loaded = match ctx.as_deref_mut() {
-                            Some(c) => match (c.code_server.as_deref_mut(), c.code_path.as_deref())
-                            {
-                                (Some(server), Some(path)) => inline_load_module(
-                                    server,
-                                    path,
-                                    c.atom_table,
-                                    bif_table.as_ref(),
-                                    closure.module.atom(),
-                                ),
-                                _ => Ok(None),
-                            },
+                            Some(c) => {
+                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
+                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                                    (Some(server), Some(path)) => inline_load_module(
+                                        server,
+                                        path,
+                                        c.atom_table,
+                                        bif_table.as_ref(),
+                                        closure.module.atom(),
+                                    ),
+                                    _ => Ok(None),
+                                }
+                            }
                             None => Ok(None),
                         };
                         match loaded {
@@ -5173,17 +5224,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         resume_ip,
                     }) => {
                         let loaded = match ctx.as_deref_mut() {
-                            Some(c) => match (c.code_server.as_deref_mut(), c.code_path.as_deref())
-                            {
-                                (Some(server), Some(path)) => inline_load_module(
-                                    server,
-                                    path,
-                                    c.atom_table,
-                                    bif_table.as_ref(),
-                                    missing.atom(),
-                                ),
-                                _ => Ok(None),
-                            },
+                            Some(c) => {
+                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
+                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                                    (Some(server), Some(path)) => inline_load_module(
+                                        server,
+                                        path,
+                                        c.atom_table,
+                                        bif_table.as_ref(),
+                                        missing.atom(),
+                                    ),
+                                    _ => Ok(None),
+                                }
+                            }
                             None => Ok(None),
                         };
                         match loaded {
@@ -5259,7 +5313,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // before the closure is invoked from a HO BIF.
                         let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
                             (Some(c), Some(bt)) => {
-                                match (c.code_server.as_deref_mut(), c.code_path.as_deref()) {
+                                let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
+                                let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
                                     (Some(server), Some(path)) => inline_load_module(
                                         server,
                                         path,
@@ -5395,16 +5451,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     // code server + path. Without a ctx (or its code server),
                     // there is nothing to load against -> undef.
                     let loaded = match ctx.as_deref_mut() {
-                        Some(c) => match (c.code_server.as_deref_mut(), c.code_path.as_deref()) {
-                            (Some(server), Some(path)) => inline_load_module(
-                                server,
-                                path,
-                                c.atom_table,
-                                bif_table.as_ref(),
-                                missing.atom(),
-                            ),
-                            _ => Ok(None),
-                        },
+                        Some(c) => {
+                            let mut server_guard = c.code_server.map(|mu| mu.lock().unwrap());
+                            let path_guard = c.code_path.map(|rw| rw.read().unwrap());
+                            match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                                (Some(server), Some(path)) => inline_load_module(
+                                    server,
+                                    path,
+                                    c.atom_table,
+                                    bif_table.as_ref(),
+                                    missing.atom(),
+                                ),
+                                _ => Ok(None),
+                            }
+                        }
                         None => Ok(None),
                     };
                     match loaded {
@@ -24245,14 +24305,14 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let mut code_server = CodeServer::new();
-        let mut code_path = CodePath::new();
+        let code_server = std::sync::Mutex::new(CodeServer::new());
+        let code_path = std::sync::RwLock::new(CodePath::new());
         let bif_resolver = BifTable::new();
         let init_args = InitArgs::new();
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&mut code_server);
-        ctx.code_path = Some(&mut code_path);
+        ctx.code_server = Some(&code_server);
+        ctx.code_path = Some(&code_path);
         ctx.init_args = Some(&init_args);
 
         let result = dispatch_code_bif(
@@ -24322,13 +24382,13 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let mut code_server = CodeServer::new();
-        let mut code_path = CodePath::new();
+        let code_server = std::sync::Mutex::new(CodeServer::new());
+        let code_path = std::sync::RwLock::new(CodePath::new());
         let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
             .parent()
             .expect("fixture dir")
             .to_path_buf();
-        code_path.add_pathz(fixture_dir);
+        code_path.write().unwrap().add_pathz(fixture_dir);
         let bif_resolver = BifTable::new();
         let init_args = InitArgs::new();
 
@@ -24347,8 +24407,8 @@ mod tests {
         process.x_regs[0] = list;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&mut code_server);
-        ctx.code_path = Some(&mut code_path);
+        ctx.code_server = Some(&code_server);
+        ctx.code_path = Some(&code_path);
         ctx.init_args = Some(&init_args);
 
         let result = dispatch_code_bif(
@@ -24386,13 +24446,13 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let mut code_server = CodeServer::new();
-        let mut code_path = CodePath::new();
+        let code_server = std::sync::Mutex::new(CodeServer::new());
+        let code_path = std::sync::RwLock::new(CodePath::new());
         let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
             .parent()
             .expect("fixture dir")
             .to_path_buf();
-        code_path.add_pathz(fixture_dir);
+        code_path.write().unwrap().add_pathz(fixture_dir);
         let bif_resolver = BifTable::new();
         let init_args = InitArgs::new();
 
@@ -24410,8 +24470,8 @@ mod tests {
         process.x_regs[0] = list;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(&mut code_server);
-        ctx.code_path = Some(&mut code_path);
+        ctx.code_server = Some(&code_server);
+        ctx.code_path = Some(&code_path);
         ctx.init_args = Some(&init_args);
 
         let result = dispatch_code_bif(

@@ -107,7 +107,7 @@ pub use task::Task;
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -591,17 +591,17 @@ impl Scheduler {
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
     pub fn code_path_mut(&mut self) -> &mut CodePath {
-        &mut self.env.code_path
+        self.env.code_path.get_mut().expect("code_path lock")
     }
 
     /// Read-only access to the runtime code search path (D1b).
-    pub fn code_path(&self) -> &CodePath {
-        &self.env.code_path
+    pub fn code_path(&self) -> RwLockReadGuard<'_, CodePath> {
+        self.env.code_path.read().unwrap()
     }
 
     /// Read-only access to the runtime code-server registry (D1b).
-    pub fn code_server(&self) -> &CodeServer {
-        &self.env.code_server
+    pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
+        self.env.code_server.lock().unwrap()
     }
 
     /// Access the port table for opening ports.
@@ -1205,6 +1205,8 @@ impl Scheduler {
             let mut modules: Vec<ModuleInfo> = self
                 .env
                 .code_server
+                .lock()
+                .unwrap()
                 .module_snapshot()
                 .into_iter()
                 .map(|m| ModuleInfo {

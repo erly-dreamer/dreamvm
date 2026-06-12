@@ -166,7 +166,7 @@ fn dets_open_insert_lookup_close() {
     // Build the packed kernel descriptor off the code path.  The same shape
     // that `daemon_cmd::run_start_apps` synthesizes at boot.
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for the dets probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

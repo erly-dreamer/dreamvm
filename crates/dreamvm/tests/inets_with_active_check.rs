@@ -78,7 +78,7 @@ fn inets_with_active_check() {
     preload_bytes(&mut sched, "inets_with_active_check", probe_bytes);
 
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

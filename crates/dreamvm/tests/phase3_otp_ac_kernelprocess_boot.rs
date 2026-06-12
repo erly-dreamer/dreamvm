@@ -121,7 +121,7 @@ fn phase3_otp_ac_kernelprocess_boot() {
     // so the assertion-on-the-real-AC contract is self-contained (no
     // dependency on whichever daemon entry-point happens to be in play).
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for the OTP-AC probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

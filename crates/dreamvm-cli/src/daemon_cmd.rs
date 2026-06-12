@@ -2952,7 +2952,7 @@ fn run_start_apps(
         // A real `.boot` script already started AC; do not double-start.
         false
     } else {
-        match kernel_app_keys_from_code_path(scheduler.code_path(), &atoms) {
+        match kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms) {
             Ok(keys) => {
                 let packed = pack_app_descriptor_etf("kernel", &keys, &atoms);
                 instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {

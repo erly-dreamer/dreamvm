@@ -317,7 +317,7 @@ fn phase6_endpoint_binds_on_https_port() {
     // Chain A #36 keystone: prepend the OTP-faithful AC kernelProcess so the
     // real OTP `application_controller.beam` gen_server owns `ac_tab`.
     let atoms_for_pack = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms_for_pack)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms_for_pack)
         .expect("kernel.app must be on the code path for phase6 endpoint HTTPS probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms_for_pack);
 

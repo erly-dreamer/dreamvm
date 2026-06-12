@@ -114,7 +114,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     // Build the packed kernel descriptor off the code path.  Same shape as
     // `daemon_cmd::run_start_apps` and the phase3 OTP-AC probe.
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
@@ -259,7 +259,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
 
     // Boot the real OTP AC gen_server + logger_server (same preamble as v1).
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

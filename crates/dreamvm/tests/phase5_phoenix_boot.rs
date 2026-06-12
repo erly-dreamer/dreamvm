@@ -131,7 +131,7 @@ fn phase5_application_ensure_all_started_phoenix() {
     // so the real OTP AC gen_server owns `ac_tab` and answers
     // `application:ensure_all_started/1`.
     let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on the code path for phase5 boot");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 

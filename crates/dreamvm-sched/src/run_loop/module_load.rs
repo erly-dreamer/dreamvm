@@ -49,15 +49,23 @@ impl Scheduler {
             dreamvm_ir::lower(repr, &SchedAtomLowerer(&atom_table), bif_table)
         };
 
-        match self
-            .env
-            .code_server
-            .ensure_loaded(&erl_atom, &self.env.code_path, lower)
-        {
+        let load_result = {
+            let path_guard = self.env.code_path.read().unwrap();
+            let mut server_guard = self.env.code_server.lock().unwrap();
+            server_guard.ensure_loaded(&erl_atom, &path_guard, lower)
+        };
+
+        match load_result {
             Ok(dreamvm_code_server::EnsureLoaded::AlreadyLoaded) => {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
-                if let Some(dm) = self.env.code_server.lookup_current(&erl_atom)
+                let already_dm = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap()
+                    .lookup_current(&erl_atom);
+                if let Some(dm) = already_dm
                     && !self.env.modules.contains(module)
                 {
                     self.register_module(dm);
@@ -77,6 +85,8 @@ impl Scheduler {
                 let repr = self
                     .env
                     .code_server
+                    .lock()
+                    .unwrap()
                     .entry(&erl_atom)
                     .and_then(|e| e.repr.clone());
                 let on_load_fn = repr
@@ -91,7 +101,13 @@ impl Scheduler {
                             // on_load returned `ok`: commit the load.
                             // The module is already in code_server.curr; now
                             // add it to the interpreter dispatch table.
-                            if let Some(dm) = self.env.code_server.lookup_current(&erl_atom) {
+                            let ok_dm = self
+                                .env
+                                .code_server
+                                .lock()
+                                .unwrap()
+                                .lookup_current(&erl_atom);
+                            if let Some(dm) = ok_dm {
                                 self.register_module(dm);
                             }
                             Ok(true)
@@ -106,7 +122,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server,
+                                &mut self.env.code_server.lock().unwrap(),
                             );
                             Err(format!(
                                 "on_load for module {} failed: {}",
@@ -120,7 +136,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server,
+                                &mut self.env.code_server.lock().unwrap(),
                             );
                             Err(format!(
                                 "on_load for module {} crashed: {}",
@@ -131,7 +147,13 @@ impl Scheduler {
                     }
                 } else {
                     // No on_load function: make the module visible immediately.
-                    if let Some(dm) = self.env.code_server.lookup_current(&erl_atom) {
+                    let noload_dm = self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap()
+                        .lookup_current(&erl_atom);
+                    if let Some(dm) = noload_dm {
                         self.register_module(dm);
                     }
                     Ok(true)
@@ -222,7 +244,13 @@ impl Scheduler {
         // (we were just called from ensure_module_loaded after a successful
         // ensure_loaded, so code_server.curr is set). If lookup fails, it is a
         // logic error -- fail fast.
-        let dm = match self.env.code_server.lookup_current(module_name) {
+        let dm = match self
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .lookup_current(module_name)
+        {
             Some(dm) => dm,
             None => {
                 return OnLoadOutcome::Crashed(format!(
