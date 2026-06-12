@@ -864,6 +864,31 @@ mod tests {
         assert_eq!(binary_to_term(&bytes).unwrap(), Term::from(7i64));
     }
 
+    /// A sub-byte bitstring serialises to the exact OTP BIT_BINARY_EXT wire
+    /// bytes and decodes back to the same value.
+    ///
+    /// OTP probed (29.0.1): `term_to_binary(<<5:3>>)` =
+    /// `<<131,77,0,0,0,1,3,160>>` -- version magic 131, tag 77, Len=1 (u32 BE),
+    /// bits_in_last_byte=3, data byte 160 (`0b1010_0000`: bits `101`=5 left-
+    /// aligned). The `160` (not `5`) is OTP's MSB-first storage of the tail.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` BIT_BINARY_EXT enc/dec.
+    #[test]
+    fn round_trip_sub_byte_bitstring_wire_bytes() {
+        use std::sync::Arc;
+        // <<5:3>>: value 5 = 0b101, stored MSB-first as 0xA0 = 160.
+        let data: Arc<[u8]> = Arc::from([0b1010_0000u8].as_slice());
+        let term = Term::bitstring(data, 0, 3);
+        let bytes = term_to_binary(&term).unwrap();
+        assert_eq!(
+            bytes,
+            vec![131, 77, 0, 0, 0, 1, 3, 160],
+            "must match OTP term_to_binary(<<5:3>>) byte-for-byte"
+        );
+        let back = binary_to_term(&bytes).unwrap();
+        assert_eq!(back, term, "wire round-trip preserves <<5:3>>");
+    }
+
     #[test]
     fn round_trip_atom() {
         let term = atom("hello");

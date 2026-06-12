@@ -2125,3 +2125,91 @@ fixture = "bitstring_predicates"
 function = "whole_is_bitstring"
 args = ["<<255>>"]
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# bitstring_badarg fixture: bit-binary chunk 5 -- the Repr::Binary-consumer
+# audit, run through the real interpreter.
+#
+# Sub-byte tails are extracted from byte-aligned literal inputs via bs_match /
+# bs_get_tail (chunk 2). Whole-byte-only consumers (binary_to_list/1,
+# binary_to_atom/2, binary_part/3) must `badarg`; the fixture catches the
+# exception and returns the atom `badarg` so the oracle pins it as a value.
+# split_binary/2 ACCEPTS a sub-byte bitstring (its second half may be sub-byte);
+# the fixture returns the tail's bit_size (term-notation cannot express a
+# sub-byte value directly). The nibble_pair_* functions exercise the
+# binary:decode_hex CONSTRUCT mechanism end-to-end: `<<Acc/binary-unit:4, N:4>>`
+# builds an intermediate sub-byte bitstring (chunk 3) and lands a byte-aligned
+# byte (the demote invariant) -- the headline proving encode_hex/decode_hex.
+#
+# Verified against OTP 29.0.1 (erl -noshell, mise exec):
+#   bitstring_badarg:binary_to_list_badarg(<<160>>)        = badarg
+#   bitstring_badarg:binary_to_atom_badarg(<<160>>)        = badarg
+#   bitstring_badarg:binary_part_badarg(<<160>>)           = badarg
+#   bitstring_badarg:split_empty_prefix_tail_bits(<<160>>) = 3
+#   bitstring_badarg:split_byte_prefix_first(<<255,224>>)  = true
+#   bitstring_badarg:split_byte_prefix_tail_bits(<<255,224>>) = 3
+#   bitstring_badarg:nibble_pair_builds_byte(6, 6)         = <<102>>  (<<"f">>)
+#   bitstring_badarg:nibble_pair_is_binary(6, 6)           = true
+#
+# OTP sources:
+#   binary_to_list/1 sub-byte badarg: erts/emulator/beam/binary.c
+#   binary_to_atom/2 sub-byte badarg: erts/emulator/beam/bif.c::binary_to_atom_2
+#   binary_part/3 sub-byte badarg:    erts/emulator/beam/erl_bif_binary.c
+#   split_binary/2 accepts bitstring: erts/emulator/beam/binary.c::split_binary_2:488
+#   decode_hex2 construct mechanism:  lib/stdlib/src/binary.erl:1093
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bitstring_badarg_binary_to_list"
+fixture = "bitstring_badarg"
+function = "binary_to_list_badarg"
+args = ["<<160>>"]
+expected_value = "badarg"
+
+[[entries]]
+name = "bitstring_badarg_binary_to_atom"
+fixture = "bitstring_badarg"
+function = "binary_to_atom_badarg"
+args = ["<<160>>"]
+expected_value = "badarg"
+
+[[entries]]
+name = "bitstring_badarg_binary_part"
+fixture = "bitstring_badarg"
+function = "binary_part_badarg"
+args = ["<<160>>"]
+expected_value = "badarg"
+
+[[entries]]
+name = "bitstring_badarg_split_empty_prefix_tail_bits"
+fixture = "bitstring_badarg"
+function = "split_empty_prefix_tail_bits"
+args = ["<<160>>"]
+expected_value = "3"
+
+[[entries]]
+name = "bitstring_badarg_split_byte_prefix_first"
+fixture = "bitstring_badarg"
+function = "split_byte_prefix_first"
+args = ["<<255,224>>"]
+expected_value = "true"
+
+[[entries]]
+name = "bitstring_badarg_split_byte_prefix_tail_bits"
+fixture = "bitstring_badarg"
+function = "split_byte_prefix_tail_bits"
+args = ["<<255,224>>"]
+expected_value = "3"
+
+[[entries]]
+name = "bitstring_badarg_nibble_pair_builds_byte"
+fixture = "bitstring_badarg"
+function = "nibble_pair_builds_byte"
+args = ["6", "6"]
+expected_value = "<<102>>"
+
+[[entries]]
+name = "bitstring_badarg_nibble_pair_is_binary"
+fixture = "bitstring_badarg"
+function = "nibble_pair_is_binary"
+args = ["6", "6"]
+expected_value = "true"

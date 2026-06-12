@@ -36,8 +36,8 @@ use dreamvm_term::{
     AtomIndex, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term,
 };
 use erly_etf::{
-    BigInt as EtfBigInt, EtfFloat, Export as EtfExport, NewFun as EtfNewFun, Sign as EtfSign,
-    Term as EtfTerm,
+    BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
+    NewFun as EtfNewFun, Sign as EtfSign, Term as EtfTerm,
 };
 use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
@@ -182,9 +182,26 @@ fn etf_to_dream_with(
             Ok(Term::bigint_or_int(n))
         }
 
-        EtfTerm::BitBinary(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "BitBinary (partial-byte) has no byte-aligned DREAM analogue",
-        }),
+        // BIT_BINARY_EXT (tag 77) -- a sub-byte bitstring. erly-etf has already
+        // validated the OTP bit-count rule (`bits_in_last_byte` in 1..=8 for a
+        // non-empty buffer, 0 only for the empty bitstring) on decode. The wire
+        // carries `(bytes, bits_in_last_byte)`; the significant bits are stored
+        // MSB-first, with the last byte's `bits_in_last_byte` high bits live.
+        // The bit length is therefore `(len-1)*8 + bits_in_last_byte`, or 0 for
+        // an empty buffer. `Term::bitstring` demotes a byte-aligned result back
+        // to `Repr::Binary` (the canonical-repr invariant), so a whole-byte
+        // value that somehow arrives as tag 77 still lands as `Repr::Binary`.
+        // OTP source: `erts/emulator/beam/external.c` `dec_term` BIT_BINARY_EXT;
+        // `external.h` `BIT_BINARY_EXT` (tag 77).
+        EtfTerm::BitBinary(bb) => {
+            let bytes = bb.bytes();
+            let bit_len = if bytes.is_empty() {
+                0
+            } else {
+                (bytes.len() as u64 - 1) * 8 + u64::from(bb.bits_in_last_byte())
+            };
+            Ok(Term::bitstring(std::sync::Arc::from(bytes), 0, bit_len))
+        }
 
         // V4_PORT_EXT (tag 120) / NEW_PORT_EXT (tag 89) -- both arrive as
         // EtfTerm::Port after erly-etf decoding (the decoder widens legacy
@@ -345,18 +362,22 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         Repr::Binary(bytes) => Ok(EtfTerm::Binary(bytes.clone())),
 
         // A sub-byte bitstring encodes to BIT_BINARY_EXT (tag 77;
-        // `EtfTerm::BitBinary`). Wiring that round-trip is bit-binary chunk 5
-        // (the consumer-surface sweep, per
-        // `docs/design/bit-level-binary-representation.md` Section 5). As of
-        // chunk 1 the canonical-repr invariant means no sub-byte BitBinary can
-        // exist (a byte-aligned view is demoted to `Repr::Binary` by
-        // `Term::bitstring`, and nothing constructs a sub-byte value yet), so
-        // this arm is unreachable; it returns the same shaped error as the
-        // other non-encodable internal variants until chunk 5 lands the real
-        // BIT_BINARY_EXT path.
-        Repr::BitBinary(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "sub-byte bitstring ETF encoding lands in bit-binary chunk 5",
-        }),
+        // `EtfTerm::BitBinary`). `to_canonical_bytes` normalises the view to an
+        // offset-0 buffer (`ceil(bit_len/8)` bytes, significant bits packed
+        // MSB-first, trailing low bits zeroed) plus `tail_bits = bit_len % 8`.
+        // That is exactly OTP's wire layout: e.g. `<<5:3>>` -> `([160], 3)`.
+        // The canonical-repr invariant guarantees a `Repr::BitBinary` is never
+        // byte-aligned, so `tail_bits` is always in `1..=7` here and satisfies
+        // erly-etf's `BitBinary::new` rule (`bits_in_last_byte` in `1..=8` for a
+        // non-empty buffer). `BitBinary::new` is total over that range; the
+        // `expect` documents the invariant rather than guarding a runtime case.
+        // OTP source: `erts/emulator/beam/external.c` `enc_term` BIT_BINARY_EXT.
+        Repr::BitBinary(bb) => {
+            let (bytes, tail_bits) = bb.to_canonical_bytes();
+            let bit_bin = EtfBitBinary::new(bytes, tail_bits)
+                .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer");
+            Ok(EtfTerm::BitBinary(bit_bin))
+        }
 
         // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
         // stores map pairs in term-sorted key order; OTP does not guarantee a
@@ -650,6 +671,74 @@ mod tests {
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         assert!(dream_out.is_bigint(), "2^64 stays BigInt");
         assert_eq!(dream_in, dream_out);
+    }
+
+    /// Sub-byte bitstring round-trips via BIT_BINARY_EXT (tag 77):
+    /// `Repr::BitBinary` <-> `EtfTerm::BitBinary`.
+    ///
+    /// The 3-bit value `<<5:3>>` stores its significant bits MSB-first in the
+    /// single backing byte: bits `101` left-aligned = `0b1010_0000` = 160. The
+    /// ETF wire form carries `(bytes=[160], bits_in_last_byte=3)`. OTP probed
+    /// (29.0.1): `term_to_binary(<<5:3>>)` = `<<131,77,0,0,0,1,3,160>>`.
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` BIT_BINARY_EXT enc/dec;
+    /// `external.h` `BIT_BINARY_EXT` (tag 77).
+    #[test]
+    fn sub_byte_bitstring_round_trips() {
+        use std::sync::Arc;
+        let at = atom_table();
+        // <<5:3>>: 3 significant bits, value 5 = 0b101, stored MSB-first as 0xA0.
+        let data: Arc<[u8]> = Arc::from([0b1010_0000u8].as_slice());
+        let dream_in = Term::bitstring(data, 0, 3);
+        // Canonical-repr invariant: a 3-bit value is genuinely sub-byte.
+        assert!(dream_in.as_bit_binary().is_some(), "got {dream_in:?}");
+
+        // DREAM -> ETF: tag 77 with the canonical (bytes, bits_in_last_byte).
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let EtfTerm::BitBinary(ref bb) = etf else {
+            panic!("expected EtfTerm::BitBinary, got {etf:?}");
+        };
+        assert_eq!(bb.bytes(), &[0b1010_0000u8]);
+        assert_eq!(bb.bits_in_last_byte(), 3);
+
+        // ETF -> DREAM: back to the same sub-byte value.
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        assert_eq!(dream_in, dream_out, "tag-77 round-trip preserves value");
+    }
+
+    /// A multi-byte sub-byte bitstring (`<<0:9>>`: one full byte + 1 bit)
+    /// round-trips. OTP probed: `term_to_binary(<<0:9>>)` =
+    /// `<<131,77,0,0,0,2,1,0,0>>` (Len=2 bytes, bits=1, data=[0,0]).
+    #[test]
+    fn multi_byte_sub_byte_bitstring_round_trips() {
+        use std::sync::Arc;
+        let at = atom_table();
+        // <<0:9>>: 9 zero bits across 2 bytes, last byte carries 1 bit.
+        let data: Arc<[u8]> = Arc::from([0u8, 0u8].as_slice());
+        let dream_in = Term::bitstring(data, 0, 9);
+        assert!(dream_in.as_bit_binary().is_some(), "got {dream_in:?}");
+        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let EtfTerm::BitBinary(ref bb) = etf else {
+            panic!("expected EtfTerm::BitBinary, got {etf:?}");
+        };
+        assert_eq!(bb.bytes().len(), 2);
+        assert_eq!(bb.bits_in_last_byte(), 1);
+        let dream_out = etf_to_dream(&etf, &at).unwrap();
+        assert_eq!(dream_in, dream_out);
+    }
+
+    /// A byte-aligned value never reaches tag 77: the canonical-repr invariant
+    /// demotes it to `Repr::Binary`, which encodes as BINARY_EXT (tag 109).
+    /// OTP probed: `term_to_binary(<<255:8>>)` = `<<131,109,0,0,0,1,255>>`.
+    #[test]
+    fn byte_aligned_value_does_not_reach_bit_binary() {
+        let at = atom_table();
+        let dream = Term::binary(vec![255]);
+        let etf = dream_to_etf(&dream, &at).unwrap();
+        assert!(
+            matches!(etf, EtfTerm::Binary(_)),
+            "byte-aligned encodes as BINARY_EXT, got {etf:?}"
+        );
     }
 
     #[test]

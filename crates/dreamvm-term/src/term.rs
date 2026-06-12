@@ -5584,6 +5584,17 @@ mod tests {
         // One full byte plus a 2-bit tail: <<255,3:2>>.
         let t2 = Term::bitstring(Arc::from([0xFF, 0b1100_0000].as_slice()), 0, 10);
         assert_eq!(format!("{t2}"), "<<255,3:2>>");
+
+        // A 4-bit nibble. OTP 29.0.1: io_lib:format("~p", [<<5:4>>]) = "<<5:4>>".
+        // Value 5 = 0b0101 stored MSB-first in the nibble = 0b0101_0000 = 0x50.
+        let t3 = Term::bitstring(Arc::from([0b0101_0000].as_slice()), 0, 4);
+        assert_eq!(format!("{t3}"), "<<5:4>>");
+
+        // A 9-bit value with a non-zero leading byte. OTP 29.0.1:
+        // io_lib:format("~p", [<<300:9>>]) = "<<150,0:1>>" (300 = 0b1_0010_1100;
+        // top 8 bits = 0b1001_0110 = 150, trailing bit 0).
+        let t4 = Term::bitstring(Arc::from([0b1001_0110, 0b0000_0000].as_slice()), 0, 9);
+        assert_eq!(format!("{t4}"), "<<150,0:1>>");
     }
 
     #[test]

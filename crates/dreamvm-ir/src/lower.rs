@@ -3709,6 +3709,27 @@ fn convert_etf_to_term(
             }))
         }
         E::BigInt(b) => Ok(bigint_to_term(b)),
+        E::BitBinary(bb) => {
+            // A sub-byte bitstring literal (BIT_BINARY_EXT, tag 77) -- e.g. a
+            // `<<X:4>>` literal in the LitT chunk. erly-etf decoded and
+            // validated the OTP bit-count rule (`bits_in_last_byte` in 1..=8 for
+            // a non-empty buffer, 0 only for `<<>>`); the significant bits are
+            // stored MSB-first with the last byte's high bits live, so the bit
+            // length is `(len-1)*8 + bits_in_last_byte` (0 for an empty buffer).
+            // `Term::bitstring` demotes a byte-aligned result back to
+            // `Repr::Binary` (the canonical-repr invariant). This mirrors
+            // `dreamvm_etf::etf_to_dream`'s BIT_BINARY_EXT arm; the literal path
+            // is a distinct ETF->Term converter and needs the same wiring.
+            // OTP source: `erts/emulator/beam/external.c` `dec_term`
+            // BIT_BINARY_EXT.
+            let bytes = bb.bytes();
+            let bit_len = if bytes.is_empty() {
+                0
+            } else {
+                (bytes.len() as u64 - 1) * 8 + u64::from(bb.bits_in_last_byte())
+            };
+            Ok(Term::bitstring(std::sync::Arc::from(bytes), 0, bit_len))
+        }
         other => Err(ctx.unsupported(&format!(
             "unsupported literal term shape: {:?}",
             std::mem::discriminant(other)

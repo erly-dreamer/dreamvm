@@ -334,6 +334,18 @@ static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.b
 static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_predicates.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 bit-binary chunk 5: the Repr::Binary-consumer audit.
+// Sweeps the whole-byte-only consumers that must badarg on a sub-byte
+// Repr::BitBinary (binary_to_list/1, binary_to_atom/2, binary_part/3), the
+// split_binary/2 path that ACCEPTS a sub-byte bitstring (second half may be
+// sub-byte), and the binary:decode_hex CONSTRUCT mechanism end-to-end
+// (`<<Acc/binary-unit:4, N:4>>` builds an intermediate sub-byte bitstring and
+// lands a byte-aligned result). Oracle values pinned against OTP 29.0.1 in
+// interp_oracle.toml.
+// ---------------------------------------------------------------------------
+static BITSTRING_BADARG_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_badarg.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
@@ -846,6 +858,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
         // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
         "bitstring_predicates" => BITSTRING_PREDICATES_BEAM,
+        // v0.6 bit-binary chunk 5: Repr::Binary-consumer audit + decode_hex path.
+        "bitstring_badarg" => BITSTRING_BADARG_BEAM,
         // v0.6 opcode 121: bs_test_tail2 standalone tail-size assertion.
         "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
         // v0.5 A2 binary construction.
@@ -1011,6 +1025,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_construct_bits",
         "bin_match",
         "bin_match_bits",
+        "bitstring_badarg",
         "bitstring_predicates",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",

@@ -1,0 +1,112 @@
+%% Bit-binary chunk 5 fixture: the Repr::Binary-consumer audit.
+%%
+%% Sweeps the BIFs that take a binary and must now handle a sub-byte
+%% Repr::BitBinary the way OTP does -- either raise `badarg` (whole-byte-only
+%% consumers) or accept it (split_binary, the bit-syntax construct path). Also
+%% proves the binary:decode_hex CONSTRUCT mechanism end-to-end through DREAM's
+%% interpreter: `<<Acc/binary-unit:4, N:4>>` builds an intermediate sub-byte
+%% bitstring (chunk 3) and lands a byte-aligned result (the demote invariant).
+%% That mechanism is exactly OTP stdlib `binary:decode_hex2/2`
+%% (lib/stdlib/src/binary.erl:1093), so a working construct path here is the
+%% headline: encode_hex/decode_hex are pure-Erlang over this path.
+%%
+%% Sub-byte values are obtained by matching a byte-aligned literal binary (which
+%% the loader handles without BIT_BINARY_EXT) and extracting a bitstring tail.
+%% The tail crosses a function boundary so the compiler cannot constant-fold the
+%% downstream BIF calls. Results are returned as atoms / integers / byte-aligned
+%% binaries so the oracle's term-notation can express them (the term-notation
+%% parser does not yet carry sub-byte literals; a sub-byte VALUE is verified by
+%% its bit_size, not by direct comparison).
+%%
+%% OTP source citations:
+%%   binary_to_list/1 badarg on sub-byte: erts .../binary.c (TAIL_BITS != 0)
+%%   binary_to_atom/2 badarg on sub-byte: erts .../bif.c::binary_to_atom_2
+%%   binary_part/3    badarg on sub-byte: erts .../erl_bif_binary.c
+%%   split_binary/2 accepts a bitstring:  erts .../binary.c::split_binary_2:488
+%%   decode_hex2 construct mechanism:     lib/stdlib/src/binary.erl:1093
+%%
+%% Each `%% OTP 29.0.1:` comment records the live result the oracle pins.
+-module(bitstring_badarg).
+
+-export([
+    binary_to_list_badarg/1,
+    binary_to_atom_badarg/1,
+    binary_part_badarg/1,
+    split_empty_prefix_tail_bits/1,
+    split_byte_prefix_first/1,
+    split_byte_prefix_tail_bits/1,
+    nibble_pair_builds_byte/2,
+    nibble_pair_is_binary/2
+]).
+
+%% Helper: a genuine 3-bit Repr::BitBinary tail from a single-byte binary.
+%% Skip 5 bits of <<160>> (0b1010_0000) -> the low 3 bits 0b000 = <<0:3>>.
+make_tail3(<<_:5, Tail/bitstring>>) -> Tail.
+
+%% --- Whole-byte-only consumers must badarg on a sub-byte value ---
+
+%% binary_to_list/1 on a 3-bit tail: badarg (TAIL_BITS != 0).
+%% OTP 29.0.1: binary_to_list_badarg(<<160>>) = badarg
+binary_to_list_badarg(Bin) ->
+    try _ = binary_to_list(make_tail3(Bin)), ok
+    catch error:badarg -> badarg end.
+
+%% binary_to_atom/2 on a 3-bit tail: badarg.
+%% OTP 29.0.1: binary_to_atom_badarg(<<160>>) = badarg
+binary_to_atom_badarg(Bin) ->
+    try _ = binary_to_atom(make_tail3(Bin), utf8), ok
+    catch error:badarg -> badarg end.
+
+%% binary_part/3 on a 3-bit tail: badarg.
+%% OTP 29.0.1: binary_part_badarg(<<160>>) = badarg
+binary_part_badarg(Bin) ->
+    try _ = binary_part(make_tail3(Bin), 0, 1), ok
+    catch error:badarg -> badarg end.
+
+%% --- split_binary/2 ACCEPTS a sub-byte bitstring (does not badarg) ---
+
+%% split_binary(<<0:3>>, 0) = {<<>>, <<0:3>>}. The first half is the empty
+%% binary; the second half is the 3-bit tail (verified by its bit_size, since
+%% term-notation cannot express a sub-byte value directly).
+%% OTP 29.0.1: split_empty_prefix_tail_bits(<<160>>) = 3
+split_empty_prefix_tail_bits(Bin) ->
+    {<<>>, Tail} = split_binary(make_tail3(Bin), 0),
+    bit_size(Tail).
+
+%% --- split_binary/2 on a 1-byte-plus-tail value: first half is whole bytes ---
+
+%% Build a 11-bit value (1 byte + 3-bit tail) by skipping 5 bits of a 2-byte
+%% binary, then split at byte 1: first half is the whole leading byte.
+make_tail11(<<_:5, Tail/bitstring>>) -> Tail.
+
+%% split at byte 1 -> {<<First:8>>, <<_:3>>}; the first half is byte-aligned.
+%% OTP 29.0.1: split_byte_prefix_first(<<255,224>>) = true
+%% (<<255,224>> = 0b1111_1111_1110_0000; skip 5 -> 0b111_1110_0000 (11 bits);
+%%  split at byte 1 -> first byte = 0b1111_1000 = 248, is a whole-byte binary.)
+split_byte_prefix_first(Bin) ->
+    {First, _Tail} = split_binary(make_tail11(Bin), 1),
+    is_binary(First).
+
+%% split at byte 1 -> the second half is a 3-bit tail.
+%% OTP 29.0.1: split_byte_prefix_tail_bits(<<255,224>>) = 3
+split_byte_prefix_tail_bits(Bin) ->
+    {_First, Tail} = split_binary(make_tail11(Bin), 1),
+    bit_size(Tail).
+
+%% --- The decode_hex construct mechanism (the headline) ---
+
+%% Append a 4-bit nibble to an accumulator binary, exactly as OTP's
+%% binary:decode_hex2/2 does. The intermediate `<<Acc/binary-unit:4, N:4>>` is a
+%% sub-byte build (chunk 3); two nibbles land a byte-aligned result (the demote
+%% invariant -- the value comes back as a plain Repr::Binary).
+nibble(Acc, N) -> <<Acc/binary-unit:4, N:4>>.
+
+%% Build a byte from two hex nibbles: (6,6) -> $f = <<"f">>.
+%% OTP 29.0.1: nibble_pair_builds_byte(6, 6) = <<102>>
+nibble_pair_builds_byte(A, B) ->
+    nibble(nibble(<<>>, A), B).
+
+%% The two-nibble result is a whole-byte binary (sub-byte demoted away).
+%% OTP 29.0.1: nibble_pair_is_binary(6, 6) = true
+nibble_pair_is_binary(A, B) ->
+    is_binary(nibble(nibble(<<>>, A), B)).
