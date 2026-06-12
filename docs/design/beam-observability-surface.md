@@ -38,7 +38,8 @@ backlog entries suggested. Verified against the tree on
 | `call_count` accumulator (`:tprof`/`:cprof`) | LANDED  |
 | `erlang:system_monitor/2` `long_gc`, `long_schedule` | LANDED  |
 | `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
-| `erlang:system_monitor/2` `busy_port`, `busy_dist_port`, `long_message_queue` | ABSENT  |
+| `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
+| `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
 | `erlang:system_profile/2`                 | STUB (config stored, no emission) |
 | `seq_trace` (local set/get/print/serial propagation) | LANDED  |
 | `seq_trace` cross-node token on the dist wire | ABSENT  |
@@ -152,9 +153,9 @@ OTP options (`~/github/erlang/otp/erts/emulator/beam/erl_trace.c`):
 | `long_gc`             | LANDED      | IN        |
 | `long_schedule`       | LANDED      | IN        |
 | `large_heap`          | PARTIAL (`#[ignore]`'d) | IN |
-| `busy_port`           | ABSENT      | IN        |
-| `busy_dist_port`      | ABSENT      | IN        |
-| `long_message_queue`  | ABSENT (OTP 29 new) | IN |
+| `busy_port`           | OPTION + SHAPE LANDED (O3); no live trigger | IN |
+| `busy_dist_port`      | OPTION + SHAPE LANDED (O3); no live trigger | IN |
+| `long_message_queue`  | LANDED (O3, OTP 29 new) | IN |
 
 **Decision: the full `system_monitor/2` surface is v0.6-IN.** It is the
 canonical production back-pressure / pathology signal; operators wire
@@ -173,10 +174,20 @@ with the dependency noted -- not a silent gap.
 `busy_port` / `busy_dist_port` need a back-pressure signal from the
 port + dist send paths (the busy-queue high/low watermark). DREAM has
 no port/dist busy-queue instrumentation today (backlog "Production
-monitor hooks"). v0.6-IN but lower priority than `large_heap`; the
-dist busy signal pairs naturally with the multi-scheduler dist-inbox
-work (ADR 0014). `long_message_queue` is small (a mailbox-length
-threshold check on the receive/deliver path) and rides the same chunk.
+monitor hooks") -- ports neither carry a busy-queue watermark nor
+suspend a sending process, so the OTP trigger condition (a process
+*suspended* on a busy port) cannot arise. **O3 landed the observable
+half**: the `busy_port` / `busy_dist_port` *options* parse and
+round-trip through `system_monitor/2` (a `.beam` setting them does not
+badarg, matching OTP), and the OTP-29.0.1-probed message shape
+`{monitor, SusPid, busy_port|busy_dist_port, Port}` is built by
+`build_busy_port_monitor_msg` (`dreamvm-sched/src/run_loop/helpers.rs`),
+pinned by a constructed-input test. The *trigger* is intentionally
+unwired: when DREAM grows a port busy-queue + send-suspension mechanism
+(the same chunk that pairs the dist busy signal with the ADR-0014
+dist-inbox work), it calls that builder and delivers -- no
+message-shape work is then owed. `long_message_queue` (OTP 29) **LANDED
+fully** as an edge-triggered mailbox-length watermark: see O3 below.
 
 ## 3. `seq_trace`
 
@@ -389,8 +400,10 @@ ADR-0008 regeneration-is-audited rule.
    spawn/exit). **LANDED (O2).** The `set_on_*` inheritance flags are
    the one remaining O2 sub-item (a spawn-path flag-propagation chunk
    with no new event shapes; sequenced, not deferred).
-5. **`system_monitor/2` full surface**: `large_heap` (after the
-   GC-yield fix), `busy_port`, `busy_dist_port`, `long_message_queue`.
+5. **`system_monitor/2` full surface**: `long_message_queue` (LANDED,
+   O3); `busy_port`/`busy_dist_port` (option + message shape LANDED, O3;
+   trigger waits on a port busy-queue mechanism); `large_heap` (still
+   blocked on the GC-yield fix).
 6. **`seq_trace` cross-node** (`DOP_SEQ_TRACE_TOKEN` on the dist wire).
 7. **Cross-process `process_info` completeness** (`backtrace`,
    `stack_size`, `dictionary`, `catchlevel`, `label`,
@@ -512,12 +525,43 @@ real-`.beam`-fixture gate. Dependencies noted.
   match-spec action's interaction with these events. The `silent` PCB
   flag + toggle already landed in O1; the remaining `set_on_*` wiring is
   a small spawn-path chunk with no new event shapes.*
-- **O3 -- `system_monitor/2` completion.** `busy_port`,
-  `busy_dist_port`, `long_message_queue`; un-`#[ignore]` `large_heap`
-  *after* the GC-yield prerequisite. Gate: the `system_monitor_hooks`
-  suite goes fully green; oracle fixtures for the message shapes.
-  *Depends on: the `garbage_collect/0` GC-yield fix (preemption wiring)
-  for `large_heap`; the busy signals pair with ADR-0014 dist work.*
+- **O3 -- `system_monitor/2` completion. LANDED (the unblocked trio).**
+  - **`long_message_queue` (OTP 29) -- LANDED, fixture-tested.** An
+    edge-triggered mailbox-length watermark. The `{long_message_queue,
+    {Off, On}}` pair parses into the `SystemMonitorSnapshot`
+    (`dreamvm-bif-erlang/src/trace.rs`), validated at the BIF entry
+    (`Off < On`, `On > 0`, else badarg -- `erl_bif_trace.c:3690-3692`).
+    Each process carries armed HIGH/LOW edge flags (`ProcessFlags::
+    msgq_mon_high`/`msgq_mon_low`, mirroring OTP's `FS_MON_MSGQ_LEN_HIGH/
+    LOW` at `erl_process.h:1662-1663`). A post-slot scheduler hook
+    (`check_long_msgq` in `run_loop/helpers.rs`, sibling to the
+    long_schedule hook) checks the just-run process: armed-HIGH +
+    `mq_len >= On` fires `{monitor, Pid, long_message_queue, true}` and
+    flips to armed-LOW; armed-LOW + `mq_len <= Off` fires `false` and
+    flips back. The post-slot model is sound because every mailbox-length
+    change for a process happens while it runs (own receives) or wakes it
+    (external send -> Waiting->Runnable + wakeup), so the next reduction
+    slot catches the crossing -- the same edge OTP catches at the
+    per-enqueue/dequeue site (`erts_chk_sys_mon_long_msgq_on/_off`,
+    `erl_proc_sig_queue.h:1979-1993`). Gate: real `.beam` fixture
+    `system_monitor_long_message_queue` floods + drains a victim and
+    asserts the OTP-29.0.1-probed `[true, false]` edge pair.
+  - **`busy_port` / `busy_dist_port` -- option + shape LANDED; no live
+    trigger.** Parsed + round-tripped through `system_monitor/2`; the
+    OTP-probed `{monitor, SusPid, busy_port|busy_dist_port, Port}` shape
+    is built by `build_busy_port_monitor_msg` and pinned by a
+    constructed-input test. DREAM has no port output-queue back-pressure
+    (no busy-queue watermark, no send-suspension), so there is no live
+    trigger site; a real `.beam` fixture is impractical until that
+    mechanism exists. Documented as a principled no-trigger gap, not a
+    deferred TODO: the message-shape work is done, and the future
+    port-back-pressure chunk only wires the call site.
+  - **`large_heap` -- still `#[ignore]`'d**, blocked on the
+    `garbage_collect/0` deferred-GC bug (preemption-wiring dependency).
+    Untouched by O3; the backlog pointer in the test comment stands.
+  *Depends on (`large_heap` only): the `garbage_collect/0` GC-yield fix.
+  The busy-port *trigger* pairs with ADR-0014 dist work + a future port
+  busy-queue.*
 - **O4 -- Layer-7 introspection snapshot.** The per-process snapshot
   mechanism that reaches `ProcessImpl` stack / dictionary / catch-depth
   / GC counters from layer 6 for a non-self pid. Closes
@@ -585,8 +629,16 @@ oracle work or land standalone against the `erly-sys` oracle.
   `TRACE_TS_*` timestamp-type bits + `TRACE_SCHED_EXIT` + `ts_type`),
   `dreamvm-bif-erlang/src/process.rs` (`maybe_emit_proc_event` at the
   register/unregister/link/unlink BIF sites),
-  `dreamvm-sched/src/run_loop/helpers.rs` (`sched_trace_hook`) +
-  `mod.rs` (the two `R3 RECONCILE` schedule-boundary emit sites),
+  `dreamvm-bif-erlang/src/trace.rs` (`SystemMonitorSnapshot` +
+  `get_system_monitor_snapshot` + `validate_system_monitor_opts` -- the
+  O3 `long_message_queue` watermarks + `busy_port`/`busy_dist_port`
+  flags),
+  `dreamvm-process/src/process.rs` (`ProcessFlags::msgq_mon_high`/
+  `msgq_mon_low` -- the O3 edge-trigger armed state),
+  `dreamvm-sched/src/run_loop/helpers.rs` (`sched_trace_hook` + the O3
+  `check_long_msgq` / `build_busy_port_monitor_msg` helpers) +
+  `mod.rs` (the two `R3 RECONCILE` schedule-boundary emit sites + the O3
+  `long_message_queue` post-slot hook),
   `dreamvm-interp/src/dispatch/runtime_statistics.rs` (`statistics/1`),
   `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`
   (`scheduler_wall_time`); test probes

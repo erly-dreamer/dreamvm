@@ -727,6 +727,37 @@ reduction-accounting cluster (see the K3 deferral below).
   stack sizes need accessors on `dreamvm-process`/`dreamvm-gc`
   (cross-crate). See `run_loop/helpers.rs` `emit_gc_monitor_messages`.
 
+- **`system_monitor` `busy_port`/`busy_dist_port` have no live trigger**
+  (observability O3). DREAM has no port output-queue back-pressure: ports
+  neither carry a busy-queue high/low watermark nor suspend a sending
+  process (`dreamvm-port` writes are async-trap or blocking, never
+  busy-suspending), so OTP's trigger condition -- a process *suspended* on
+  a busy port (`erl_port.c::set_busy_port` -> `erts_suspend` ->
+  `monitor_busy_port`) -- cannot arise. The observable surface IS landed:
+  the options parse + round-trip through `system_monitor/2` (no badarg) and
+  `run_loop/helpers.rs::build_busy_port_monitor_msg` builds the
+  OTP-29.0.1-probed `{monitor, SusPid, busy_port|busy_dist_port, Port}`
+  shape (pinned by `busy_port_monitor_message_shape_matches_otp`). A future
+  port-back-pressure mechanism wires the call site; no message-shape work is
+  then owed. Not a deferred TODO -- a principled "no mechanism to observe"
+  gap (see `docs/design/beam-observability-surface.md` O3).
+
+- **`system_monitor` `long_message_queue` is checked post-slot, not
+  per-signal** (observability O3; behaviourally edge-equivalent). OTP
+  checks the mailbox-length watermark at each enqueue / dequeue
+  (`erts_chk_sys_mon_long_msgq_on`/`_off`,
+  `erl_proc_sig_queue.h:1979-1993`). DREAM's `check_long_msgq`
+  (`run_loop/helpers.rs`) checks the just-run process at the slot boundary,
+  toggling the `ProcessFlags::msgq_mon_high`/`msgq_mon_low` armed flags so
+  each edge fires exactly once. This catches the same crossings -- every
+  mailbox-length change for a process happens while it runs (own receives)
+  or wakes it (external send -> Waiting->Runnable + wakeup), so the next
+  reduction slot observes the cross -- but the `{monitor, Pid,
+  long_message_queue, true|false}` message is delivered at the next slot
+  rather than the exact signal. The message *shape*, *edge semantics*, and
+  *ordering* match OTP (fixture `system_monitor_long_message_queue`,
+  OTP-29.0.1-probed `[true, false]`).
+
 - **Idle-process timer wakeup (park/unpark) -- RESOLVED at A4.** `run()` /
   `run_entry()` no longer return `Drained` the moment the run queue empties:
   when a timer is still pending they call `park_until_next_timer`, which

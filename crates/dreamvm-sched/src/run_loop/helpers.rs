@@ -361,6 +361,118 @@ pub(super) fn build_long_schedule_msg(
     ])
 }
 
+/// Edge-triggered `long_message_queue` watermark check for a single process.
+///
+/// Reads `proc`'s mailbox length and its armed HIGH/LOW edge flags and, when a
+/// watermark is crossed, builds `{monitor, Pid, long_message_queue, Bool}` and
+/// toggles the armed flags so each edge fires exactly once per crossing:
+///
+///   - armed-HIGH and `mq_len >= on`  -> emit `true`,  flip to armed-LOW.
+///   - armed-LOW  and `mq_len <= off` -> emit `false`, flip to armed-HIGH.
+///
+/// When `long_message_queue` is configured (`on > 0`) but the process is armed
+/// neither HIGH nor LOW (freshly observed since the option was set), it is armed
+/// HIGH so the next up-crossing fires. This mirrors OTP, which arms
+/// `FS_MON_MSGQ_LEN_HIGH` when the global limit is live
+/// (`erl_process.c:10195-10203`) and then toggles HIGH<->LOW in
+/// `monitor_long_msgq_on` / `monitor_long_msgq_off` (`erl_trace.c:1865-1925`).
+///
+/// Returns `Some((mon_pid, msg))` when a message should be delivered (the caller
+/// delivers + wakes the monitor), or `None` when no edge was crossed.
+///
+/// OTP: the `mq_len >= on` / `mq_len <= off` comparisons are
+/// `erts_chk_sys_mon_long_msgq_on` / `_off` (`erl_proc_sig_queue.h:1979-1993`);
+/// the message is `monitor_generic(p, am_long_message_queue, am_true|am_false)`
+/// -> `TUPLE4(am_monitor, p->common.id, am_long_message_queue, spec)`
+/// (`erl_trace.c:1747-1761`, `:1889`, `:1914`).
+pub(super) fn check_long_msgq(
+    proc: &mut dreamvm_process::Process,
+    pid: &ErlPid,
+    on: usize,
+    off: usize,
+    atom_table: &AtomTable,
+) -> Option<(ErlPid, Term)> {
+    if on == 0 {
+        // long_message_queue disabled: clear any armed state and bail.
+        proc.flags.msgq_mon_high = false;
+        proc.flags.msgq_mon_low = false;
+        return None;
+    }
+
+    // Arm HIGH on first observation after the option went live.
+    if !proc.flags.msgq_mon_high && !proc.flags.msgq_mon_low {
+        proc.flags.msgq_mon_high = true;
+    }
+
+    let mq_len = proc.mailbox.len();
+    let bool_atom_name = if proc.flags.msgq_mon_high && mq_len >= on {
+        proc.flags.msgq_mon_high = false;
+        proc.flags.msgq_mon_low = true;
+        "true"
+    } else if proc.flags.msgq_mon_low && mq_len <= off {
+        proc.flags.msgq_mon_low = false;
+        proc.flags.msgq_mon_high = true;
+        "false"
+    } else {
+        return None;
+    };
+
+    let pid_term = Term::pid(dreamvm_term::Pid::new(pid.clone()));
+    let lmq_atom = atom_table
+        .intern("long_message_queue")
+        .expect("atom table cap");
+    let mon_atom = atom_table.intern("monitor").expect("atom table cap");
+    let bool_atom = atom_table.intern(bool_atom_name).expect("atom table cap");
+    let msg = Term::tuple(vec![
+        Term(Repr::Atom(mon_atom)),
+        pid_term,
+        Term(Repr::Atom(lmq_atom)),
+        Term(Repr::Atom(bool_atom)),
+    ]);
+    Some((pid.clone(), msg))
+}
+
+/// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port
+/// back-pressure signals.
+///
+/// **Not currently called from a live trigger site.** DREAM has no port
+/// output-queue back-pressure: ports neither carry a busy-queue high/low
+/// watermark nor suspend a sending process when their queue is full
+/// (`dreamvm-port` writes are async-trap or blocking, never busy-suspending).
+/// The OTP `busy_port` / `busy_dist_port` signals fire *precisely* when a
+/// process is suspended because a port's output queue crossed its busy
+/// watermark (`erl_port.c::set_busy_port` -> `erts_suspend` -> the suspended
+/// process's `monitor_busy_port`), so there is no condition in DREAM today that
+/// can fire them. This helper provides the OTP-faithful message shape so that a
+/// future port-back-pressure mechanism (when DREAM grows a busy-queue) wires the
+/// trigger by calling this and delivering the result -- no message-shape work is
+/// then owed. The option (`busy_port` / `busy_dist_port`) is parsed and
+/// round-tripped by `system_monitor/2` so a `.beam` that sets it does not
+/// badarg; the snapshot flags (`busy_port` / `busy_dist_port`) gate this helper.
+///
+/// `dist` selects the tag: `false` -> `busy_port`, `true` -> `busy_dist_port`.
+///
+/// OTP: `monitor_busy_port` / `monitor_busy_dist_port`
+/// (`erl_trace.c:1928-1953`) -> `monitor_generic(p, am_busy_port|
+/// am_busy_dist_port, spec)` -> `TUPLE4(am_monitor, p->common.id, tag, Port)`.
+pub fn build_busy_port_monitor_msg(
+    sus_pid: &ErlPid,
+    port: Term,
+    dist: bool,
+    atom_table: &AtomTable,
+) -> Term {
+    let tag = if dist { "busy_dist_port" } else { "busy_port" };
+    let tag_atom = atom_table.intern(tag).expect("atom table cap");
+    let mon_atom = atom_table.intern("monitor").expect("atom table cap");
+    let pid_term = Term::pid(dreamvm_term::Pid::new(sus_pid.clone()));
+    Term::tuple(vec![
+        Term(Repr::Atom(mon_atom)),
+        pid_term,
+        Term(Repr::Atom(tag_atom)),
+        port,
+    ])
+}
+
 /// Queue a system monitor message to `mon_pid`'s mailbox.
 ///
 /// Uses `table.send` (not `deliver_external`): the message is appended

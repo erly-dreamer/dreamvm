@@ -548,6 +548,31 @@ pub struct ProcessFlags {
     /// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN(c_p)`;
     /// `erts/emulator/beam/bif.c::seq_trace_2`.
     pub seq_trace_token: Option<SeqTraceToken>,
+
+    /// `system_monitor({long_message_queue, {Off, On}})` armed-HIGH edge flag.
+    ///
+    /// When `true`, the process is armed to fire `{monitor, Pid,
+    /// long_message_queue, true}` the next time its mailbox length is observed
+    /// at or above the `On` (high) limit. Firing flips the process to armed-LOW
+    /// (`msgq_mon_high = false`, `msgq_mon_low = true`) so the `true` edge fires
+    /// exactly once per up-crossing -- the OTP edge-trigger semantics.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.h:1662`
+    /// `FS_MON_MSGQ_LEN_HIGH (1 << 12)`; the toggle lives in
+    /// `erl_trace.c::monitor_long_msgq_on`.
+    pub msgq_mon_high: bool,
+
+    /// `system_monitor({long_message_queue, {Off, On}})` armed-LOW edge flag.
+    ///
+    /// When `true`, the process is armed to fire `{monitor, Pid,
+    /// long_message_queue, false}` the next time its mailbox length is observed
+    /// at or below the `Off` (low) limit. Firing flips the process back to
+    /// armed-HIGH so the `false` edge fires exactly once per down-crossing.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.h:1663`
+    /// `FS_MON_MSGQ_LEN_LOW (1 << 13)`; the toggle lives in
+    /// `erl_trace.c::monitor_long_msgq_off`.
+    pub msgq_mon_low: bool,
 }
 
 /// Per-process seq_trace token state.
@@ -746,6 +771,8 @@ impl Default for ProcessFlags {
             save_calls_depth: None,
             system_process: false,
             seq_trace_token: None,
+            msgq_mon_high: false,
+            msgq_mon_low: false,
         }
     }
 }

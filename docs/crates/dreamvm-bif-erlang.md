@@ -1394,6 +1394,21 @@ reads from the real store. `erts_internal:system_monitor/3` writes it.
 boundaries to fire `{large_heap, N}`, `{long_gc, N}`, `{long_schedule, N}`
 monitor messages. See `docs/process/backlog.md` Production monitor hooks.
 
+**Observability O3 (`system_monitor/2` completion).** The snapshot grew the
+OTP-29 `long_message_queue` watermarks (`long_msgq_on` high / `long_msgq_off`
+low) plus the `busy_port`/`busy_dist_port` boolean flags;
+`validate_system_monitor_opts` rejects an invalid `{long_message_queue,
+{Off, On}}` pair (`Off >= On` or `On == 0`) with `badarg`
+(`erl_bif_trace.c:3690-3692`). `long_message_queue` fires fully (edge-triggered
+mailbox-length watermark; see `dreamvm-sched`'s `check_long_msgq` + the
+`ProcessFlags::msgq_mon_high/low` armed state). `busy_port`/`busy_dist_port`
+parse + round-trip and have an OTP-probed message-shape builder
+(`build_busy_port_monitor_msg`), but no live trigger -- DREAM has no port
+output-queue back-pressure (no busy watermark, no send-suspension), so the
+condition that fires them (a process *suspended* on a busy port) cannot arise
+today. `large_heap` stays `#[ignore]`'d on the `garbage_collect/0` deferred-GC
+bug.
+
 ### Chain B complete: event hooks landed (#obs-1)
 
 All six deferred event classes are now implemented. Emission sites:
@@ -1479,9 +1494,14 @@ ordering + scheduler in/out shape, probed against OTP 29.0.1).
   message-queue crossing threshold.
 - ~~**`system_monitor` event emission** (`large_heap`, `long_gc`, `long_schedule`):~~
   CLOSED. Hooks wired in `dreamvm-sched` at GC trigger + slot boundary.
-  `long_msgq` still deferred (no msgq watermark instrumentation).
-- **`system_monitor` `long_msgq`**: message-queue size threshold not yet
-  measured after mailbox push. Deferred.
+- ~~**`system_monitor` `long_message_queue`** (OTP 29): message-queue size
+  watermark.~~ CLOSED (O3): edge-triggered post-slot watermark check
+  (`check_long_msgq` in `dreamvm-sched`); fixture-tested against OTP 29.0.1.
+- ~~**`system_monitor` `busy_port`/`busy_dist_port`** option surface +
+  message shape.~~ CLOSED (O3) for the observable half (option round-trip +
+  OTP-probed `{monitor, SusPid, busy_port|busy_dist_port, Port}` builder). The
+  *trigger* is unwired by design: DREAM has no port busy-queue / send-suspension
+  to observe; it lands with a future port-back-pressure mechanism.
 - **`erts_internal:trace/3` (legacy session-less form without process context)**:
   the legacy `erlang.erl` path in OTP 24 and earlier used `erts_internal:trace/3`
   (no session arg). DREAM maps the 3-arg form to the real implementation.

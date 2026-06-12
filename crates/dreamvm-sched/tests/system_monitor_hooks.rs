@@ -200,3 +200,166 @@ fn system_monitor_long_schedule_fires() {
     let result = run_fixture("system_monitor_long_schedule");
     assert_pass_or_skip(&result, "system_monitor_long_schedule");
 }
+
+// ---------------------------------------------------------------------------
+// sm-4: long_message_queue edge-triggered watermark (observability O3, OTP 29)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_monitor_long_message_queue_edges_fire() {
+    // Set `{long_message_queue, {Off=2, On=5}}`; flood a victim's mailbox past
+    // On, then drain to Off. Assert the edge-triggered pair
+    //   {monitor, Victim, long_message_queue, true}    (up-crossing  >= On)
+    //   {monitor, Victim, long_message_queue, false}   (down-crossing <= Off)
+    // arrives in that order with the victim pid.
+    //
+    // This is a deterministic fixture (not timing-sensitive): the fixture's
+    // `await_edge/1` raises a fixture exception on a missing/out-of-order edge,
+    // so a divergence surfaces as a test panic, never a silent pass.
+    //
+    // OTP probe (29.0.1): driving the identical .erl logic in real `erl`
+    // produces exactly `[true, false]` for one up/down cycle (see
+    // `system_monitor_long_message_queue.erl` header).
+    //
+    // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
+    // (`erl_proc_sig_queue.h:1979-1993`); the edge toggle in
+    // `erl_trace.c:1865-1925`; the message shape `{monitor, Pid,
+    // long_message_queue, Bool}` is `monitor_generic` (`erl_trace.c:1747-1761`).
+    let result = run_fixture("system_monitor_long_message_queue");
+    assert_pass(&result, "system_monitor_long_message_queue");
+}
+
+// ---------------------------------------------------------------------------
+// sm-5: busy_port / busy_dist_port -- option round-trip + message shape
+// ---------------------------------------------------------------------------
+//
+// DREAM has no port output-queue back-pressure (no busy-queue watermark, no
+// send-suspension), so the busy_port / busy_dist_port *trigger* condition (a
+// process suspended on a busy port) cannot arise today -- there is no live
+// trigger site to drive from a real `.beam` fixture. What IS observable and
+// must match OTP is (a) the option surface (`system_monitor/2` accepting and
+// round-tripping the flags without badarg) and (b) the monitor message shape
+// the future port-back-pressure mechanism will emit. Both are pinned here with
+// constructed-input tests against the OTP-29.0.1-probed shapes. When DREAM
+// grows a busy-queue, the trigger wires `build_busy_port_monitor_msg` and a
+// real fixture replaces these.
+
+#[test]
+fn busy_port_options_round_trip_without_badarg() {
+    // `system_monitor(Self, [busy_port, busy_dist_port, {long_message_queue,
+    // {2,5}}])` must succeed and parse into the snapshot. OTP 29.0.1 accepts
+    // the same option list (probed: read-back is
+    // `[busy_dist_port, busy_port, {long_message_queue, {2,5}}]`).
+    use dreamvm_bif_erlang::trace::{
+        get_system_monitor_snapshot, set_system_monitor, validate_system_monitor_opts,
+    };
+    use erly_symbols::Pid as ErlPid;
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+    let mon_pid = ErlPid::new(node, 7, 0, 0);
+    // [busy_port, busy_dist_port, {long_message_queue, {2, 5}}]
+    let opts = Term::cons(
+        Term(Repr::Atom(atom("busy_port"))),
+        Term::cons(
+            Term(Repr::Atom(atom("busy_dist_port"))),
+            Term::cons(
+                Term::tuple(vec![
+                    Term(Repr::Atom(atom("long_message_queue"))),
+                    Term::tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(5))]),
+                ]),
+                Term::nil(),
+            ),
+        ),
+    );
+
+    // Validation must accept this list (no badarg).
+    validate_system_monitor_opts(&opts).expect("valid options must not badarg");
+
+    set_system_monitor(Some(mon_pid), opts);
+    let snap = get_system_monitor_snapshot();
+    assert!(snap.busy_port, "busy_port flag must parse true");
+    assert!(snap.busy_dist_port, "busy_dist_port flag must parse true");
+    assert_eq!(snap.long_msgq_on, 5, "long_message_queue On watermark");
+    assert_eq!(snap.long_msgq_off, 2, "long_message_queue Off watermark");
+
+    // Reset so we do not leak monitor state to sibling tests.
+    set_system_monitor(None, Term::nil());
+}
+
+#[test]
+fn long_message_queue_invalid_watermark_pair_is_badarg() {
+    // OTP 29.0.1 (probed): `{long_message_queue, {5, 5}}` (Off >= On) is badarg;
+    // `{long_message_queue, false}` is valid (disables).
+    use dreamvm_bif_erlang::trace::validate_system_monitor_opts;
+
+    let off_eq_on = Term::cons(
+        Term::tuple(vec![
+            Term(Repr::Atom(atom("long_message_queue"))),
+            Term::tuple(vec![Term(Repr::Int(5)), Term(Repr::Int(5))]),
+        ]),
+        Term::nil(),
+    );
+    assert!(
+        validate_system_monitor_opts(&off_eq_on).is_err(),
+        "Off >= On must badarg"
+    );
+
+    let disable = Term::cons(
+        Term::tuple(vec![
+            Term(Repr::Atom(atom("long_message_queue"))),
+            Term(Repr::Atom(atom("false"))),
+        ]),
+        Term::nil(),
+    );
+    validate_system_monitor_opts(&disable).expect("{long_message_queue, false} must be valid");
+}
+
+#[test]
+fn busy_port_monitor_message_shape_matches_otp() {
+    // The future-trigger message shape: `{monitor, SusPid, busy_port, Port}`
+    // and `{monitor, SusPid, busy_dist_port, Port}` (TUPLE4). OTP 29.0.1:
+    // `monitor_generic(p, am_busy_port|am_busy_dist_port, spec)` ->
+    // `TUPLE4(am_monitor, p->common.id, tag, Port)` (`erl_trace.c:1747-1761`).
+    use dreamvm_sched::test_support::build_busy_port_monitor_msg_for_test;
+    use erly_symbols::{Pid as ErlPid, Port as ErlPort};
+
+    let atom_table = AtomTable::default();
+    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+    let sus_pid = ErlPid::new(node.clone(), 11, 0, 0);
+    let port = Term::port(dreamvm_term::Port::new(ErlPort::new(node, 3, 0)));
+
+    for (dist, expected_tag) in [(false, "busy_port"), (true, "busy_dist_port")] {
+        let msg = build_busy_port_monitor_msg_for_test(&sus_pid, port.clone(), dist, &atom_table);
+        let Repr::Tuple(elems) = &msg.0 else {
+            panic!("busy_port monitor message must be a tuple");
+        };
+        assert_eq!(elems.len(), 4, "TUPLE4 {{monitor, Pid, Tag, Port}}");
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "monitor"),
+            "element 0 must be `monitor`"
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Pid(_)),
+            "element 1 must be the suspended pid"
+        );
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == expected_tag),
+            "element 2 must be `{expected_tag}`"
+        );
+        assert!(
+            matches!(&elems[3].0, Repr::Port(_)),
+            "element 3 must be the Port"
+        );
+    }
+}
+
+/// Intern an atom via a throwaway global table for the constructed-input tests.
+fn atom(name: &str) -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static T: OnceLock<AtomTable> = OnceLock::new();
+    T.get_or_init(AtomTable::default)
+        .intern(name)
+        .expect("atom table cap")
+}

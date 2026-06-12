@@ -1400,6 +1400,46 @@ pub struct SystemMonitorSnapshot {
     ///
     /// OTP: `erts_system_monitor_long_schedule` (`erl_process.c:433`).
     pub long_schedule_ms: u64,
+
+    /// `{long_message_queue, {Off, On}}` high (enable) watermark in messages.
+    ///
+    /// `0` means `long_message_queue` is not configured. When configured this is
+    /// the `On` element of the `{Off, On}` tuple: a process whose mailbox length
+    /// reaches or exceeds this value (while armed-HIGH) fires
+    /// `{monitor, Pid, long_message_queue, true}`.
+    ///
+    /// OTP: `erts_system_monitor_long_msgq_on` (`erl_process.c:435`).
+    pub long_msgq_on: usize,
+
+    /// `{long_message_queue, {Off, On}}` low (disable) watermark in messages.
+    ///
+    /// Only meaningful when `long_msgq_on > 0`. This is the `Off` element of the
+    /// `{Off, On}` tuple: a process whose mailbox length falls to or below this
+    /// value (while armed-LOW) fires `{monitor, Pid, long_message_queue, false}`.
+    ///
+    /// OTP: `erts_system_monitor_long_msgq_off` (`erl_process.c:438`).
+    pub long_msgq_off: usize,
+
+    /// `busy_port` boolean flag.
+    ///
+    /// When set, a process suspended trying to send to a busy port fires
+    /// `{monitor, SusPid, busy_port, Port}`. DREAM has no port output-queue
+    /// back-pressure (no busy-queue watermark, no send-suspension), so the
+    /// trigger condition never arises today; the flag is parsed and round-tripped
+    /// for BEAM-compat of the option surface and the emit helper is wired for the
+    /// future port-back-pressure mechanism (`dreamvm-sched`'s
+    /// `build_busy_port_monitor_msg`).
+    ///
+    /// OTP: `system_monitor.flags.busy_port` (`erl_bif_trace.c:166`).
+    pub busy_port: bool,
+
+    /// `busy_dist_port` boolean flag.
+    ///
+    /// The distribution-port equivalent of [`Self::busy_port`]; same DREAM
+    /// no-trigger rationale.
+    ///
+    /// OTP: `system_monitor.flags.busy_dist_port` (`erl_bif_trace.c:167`).
+    pub busy_dist_port: bool,
 }
 
 /// Read and parse the active system monitor settings into a typed snapshot.
@@ -1425,36 +1465,107 @@ pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
         ..Default::default()
     };
 
-    // Walk the options list [{large_heap, N}, {long_gc, N}, {long_schedule, N}, ...].
+    // Walk the options list. Entries are either:
+    //   - `{Tag, N}` 2-tuples: large_heap / long_gc / long_schedule thresholds;
+    //   - `{long_message_queue, {Off, On}}`: the watermark pair;
+    //   - bare atoms `busy_port` / `busy_dist_port`: boolean flags.
     let mut cur = opts;
+    while let Repr::Cons(boxed) = &cur.0 {
+        let (head, tail) = boxed.as_ref();
+        match &head.0 {
+            // Bare-atom flags (busy_port / busy_dist_port).
+            Repr::Atom(a) => match a.atom().as_str() {
+                "busy_port" => snap.busy_port = true,
+                "busy_dist_port" => snap.busy_dist_port = true,
+                _ => {}
+            },
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                if let Repr::Atom(tag) = &elems[0].0 {
+                    let tag_str = tag.atom().as_str();
+                    if tag_str == "long_message_queue" {
+                        // `{long_message_queue, {Off, On}}` -- the watermark pair.
+                        if let Repr::Tuple(pair) = &elems[1].0
+                            && pair.len() == 2
+                            && let (Some(off), Some(on)) =
+                                (term_as_u64(&pair[0]), term_as_u64(&pair[1]))
+                        {
+                            snap.long_msgq_off = off as usize;
+                            snap.long_msgq_on = on as usize;
+                        }
+                        // `{long_message_queue, false}` (or any other RHS) leaves
+                        // both at 0 -> disabled, matching OTP's removal semantics.
+                    } else {
+                        let val: u64 = term_as_u64(&elems[1]).unwrap_or(0);
+                        match tag_str {
+                            "large_heap" => snap.large_heap = val as usize,
+                            "long_gc" => snap.long_gc_ms = val,
+                            "long_schedule" => snap.long_schedule_ms = val,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = tail.clone();
+    }
+    snap
+}
+
+/// Decode a non-negative integer term into a `u64`, saturating an out-of-range
+/// bignum to `u64::MAX`. Returns `None` for non-integers or negative values.
+///
+/// Thresholds and watermarks are always human-scale (ms / words / message
+/// counts), so saturation is a safe upper bound for the comparison sites.
+fn term_as_u64(t: &Term) -> Option<u64> {
+    match &t.0 {
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        Repr::BigInt(b) => {
+            use num_traits::ToPrimitive;
+            Some(b.to_u64().unwrap_or(u64::MAX))
+        }
+        _ => None,
+    }
+}
+
+/// Validate a `system_monitor` options list, raising `badarg` on the cases OTP
+/// rejects. Currently this validates only the `long_message_queue` watermark
+/// pair (the one new option with a non-trivial constraint); the legacy
+/// `large_heap`/`long_gc`/`long_schedule` thresholds are not validated here,
+/// matching the pre-existing DREAM behaviour for those tags.
+///
+/// `{long_message_queue, false}` is valid (disables). `{long_message_queue,
+/// {Off, On}}` requires `Off >= 0`, `On > 0`, and `Off < On`; anything else is
+/// `badarg`.
+///
+/// OTP source: `erl_bif_trace.c:3677-3697` -- the `am_long_message_queue` arm:
+/// `if (want.long_msgq_off < 0 || want.limits[...] <= 0 || want.long_msgq_off
+/// >= want.limits[...]) goto error;`.
+pub fn validate_system_monitor_opts(opts: &Term) -> Result<(), Exception> {
+    let mut cur = opts.clone();
     while let Repr::Cons(boxed) = &cur.0 {
         let (head, tail) = boxed.as_ref();
         if let Repr::Tuple(elems) = &head.0
             && elems.len() == 2
             && let Repr::Atom(tag) = &elems[0].0
+            && tag.atom().as_str() == "long_message_queue"
         {
-            let tag_str = tag.atom().as_str();
-            let val: u64 = match &elems[1].0 {
-                Repr::Int(n) if *n >= 0 => *n as u64,
-                Repr::BigInt(b) => {
-                    use num_traits::ToPrimitive;
-                    // Thresholds are always human-scale values
-                    // (ms/words); saturate to u64::MAX if somehow
-                    // out of range so the comparison is safe.
-                    b.to_u64().unwrap_or(u64::MAX)
+            match &elems[1].0 {
+                // `false` disables -- always valid.
+                Repr::Atom(a) if a.atom().as_str() == "false" => {}
+                // `{Off, On}` must satisfy 0 <= Off < On and On > 0.
+                Repr::Tuple(pair) if pair.len() == 2 => {
+                    match (term_as_u64(&pair[0]), term_as_u64(&pair[1])) {
+                        (Some(off), Some(on)) if on > 0 && off < on => {}
+                        _ => return Err(Exception::badarg_no_interner()),
+                    }
                 }
-                _ => 0,
-            };
-            match tag_str {
-                "large_heap" => snap.large_heap = val as usize,
-                "long_gc" => snap.long_gc_ms = val,
-                "long_schedule" => snap.long_schedule_ms = val,
-                _ => {}
+                _ => return Err(Exception::badarg_no_interner()),
             }
         }
         cur = tail.clone();
     }
-    snap
+    Ok(())
 }
 
 /// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.
@@ -1476,6 +1587,7 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
         }
         Repr::Tuple(elems) if elems.len() == 2 => {
             if let Repr::Pid(p) = &elems[0].0 {
+                validate_system_monitor_opts(&elems[1])?;
                 Ok(set_system_monitor(
                     Some(p.inner().clone()),
                     elems[1].clone(),
@@ -1494,7 +1606,10 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 2, cost = 1)]
 pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Exception> {
     match &monitor_pid.0 {
-        Repr::Pid(p) => Ok(set_system_monitor(Some(p.inner().clone()), options)),
+        Repr::Pid(p) => {
+            validate_system_monitor_opts(&options)?;
+            Ok(set_system_monitor(Some(p.inner().clone()), options))
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }

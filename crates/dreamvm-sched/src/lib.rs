@@ -52,6 +52,18 @@ pub mod routing;
 mod run_loop;
 mod task;
 
+/// Test-only re-exports of internal helpers that integration tests pin against
+/// OTP-probed shapes. Not part of the stable public API; `#[doc(hidden)]`.
+///
+/// `build_busy_port_monitor_msg_for_test` exposes the `busy_port` /
+/// `busy_dist_port` monitor-message builder so the message *shape* can be
+/// asserted without a live trigger (DREAM has no port back-pressure yet -- see
+/// the builder's doc comment and the O3 design note).
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::run_loop::helpers::build_busy_port_monitor_msg as build_busy_port_monitor_msg_for_test;
+}
+
 pub use controllers::ControllerSet;
 pub use controllers::application::{
     AppCallback, AppKeys, AppKeysLoadError, ApplicationController, MaxLimit, StartType, StartedApp,

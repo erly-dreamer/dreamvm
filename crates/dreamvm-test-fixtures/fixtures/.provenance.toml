@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-12T16:30:11Z"
-git_commit   = "11809b19579cea7fc08d3a545ad1468cd3cdc242"
+generated_at = "2026-06-12T17:01:58Z"
+git_commit   = "9b54f458f9d3bab65967854cc467a5244aaa908a"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -111,6 +111,7 @@ sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 spawn_idle = "9e942229809922dd18493247d63a8ded0c0ce595d71c6127dde0a4071b225cf2"
 system_monitor_large_heap = "2d498b0117b3027347154b73e1b2fa38bcbe685ee0048ed3fe7eeeb6b3912359"
 system_monitor_long_gc = "6342d52ada25fb2a5c16d68f8a7b77a6e9d347c8043d2dde8209d22e68097580"
+system_monitor_long_message_queue = "def9289d03a0abf9af19c3c1baf252c658d5fa2eeca68f69625b744fa1e9587b"
 system_monitor_long_schedule = "8cd14145b53c42c1f7bbd06032fae02891969d4f1bdfb2de554682b407778114"
 tcp_active_controlling_process_probe = "bd154dc281fd6ecd98490ba57b734a8d59a46bd749f0a8e43f952614bd568aab"
 tcp_active_once_probe = "6ab3fc0ac0ec76e5266700e7f40e1613040b95744eb36459ae2f7169ecab2ca9"

@@ -25,7 +25,7 @@ use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
-    atom_undefined_from_table, build_long_schedule_msg, emit_gc_monitor_messages,
+    atom_undefined_from_table, build_long_schedule_msg, check_long_msgq, emit_gc_monitor_messages,
     max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip, sched_trace_hook,
 };
 
@@ -597,6 +597,54 @@ impl Scheduler {
                         }
                         self.pool.wake(mon_pid_clone);
                     }
+                }
+            }
+        }
+
+        // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
+        //
+        // Edge-triggered mailbox-length watermark check on the process that just
+        // ran. A process whose mailbox grew past `On` fires `{monitor, Pid,
+        // long_message_queue, true}`; one that drained to `Off` fires `false`.
+        // The armed HIGH/LOW edge state lives on the process flags so each edge
+        // fires exactly once per crossing (see `check_long_msgq`).
+        //
+        // Why post-slot (vs OTP's per-enqueue/per-dequeue check): DREAM keeps
+        // the watermark check out of the interp's core send/receive opcodes.
+        // Every mailbox-length change for a given process happens while that
+        // process is the running one (its own receives) or wakes it (an external
+        // send flips Waiting -> Runnable + enqueues a wakeup, so it runs at its
+        // next slot). Checking at the slot boundary of the affected process
+        // therefore catches every crossing -- the same edge OTP catches, just
+        // observed at the next reduction slot rather than the exact signal.
+        //
+        // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
+        // (`erl_proc_sig_queue.h:1979-1993`).
+        {
+            let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+            if let Some(mon_pid) = snap.pid.as_ref()
+                && let Some(proc) = self.table.get_mut(&erl_pid)
+                && let Some((_, msg)) = check_long_msgq(
+                    proc,
+                    &erl_pid,
+                    snap.long_msgq_on,
+                    snap.long_msgq_off,
+                    &self.env.atom_table,
+                )
+            {
+                let mon_pid_clone = mon_pid.clone();
+                self.table.send(&mon_pid_clone, msg);
+                // Wake the monitor process if it was parked on receive.
+                if self
+                    .table
+                    .get(&mon_pid_clone)
+                    .map(|p| p.status == ProcessStatus::Waiting)
+                    .unwrap_or(false)
+                {
+                    if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    self.pool.wake(mon_pid_clone);
                 }
             }
         }
