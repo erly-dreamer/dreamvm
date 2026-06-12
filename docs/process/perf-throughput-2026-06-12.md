@@ -216,12 +216,88 @@ first-run floors (3.5ms / ~127ms) -- expected on a shared box.
 2. ~~**Unblock gen_server ping-pong**~~ -- DONE. `Vm::configure_code_path`
    wired; `ping_pong_bench:run(1000)` covered; result: ~66x FAIL (C-floor,
    lower bound). Adds the behaviour-call hot path to the covered set.
-3. **Add an in-VM compute timer on the erl side** to replace the `[C-floor]`
-   lower bound with an exact ratio for the light-compute workloads. Optional;
-   the floor-subtracted from-process number already adjudicates the bar.
+3. ~~**Add an in-VM compute timer on the erl side**~~ -- DONE. See below.
 4. **Re-measure under the multi-scheduler daemon runtime**, not just
    single-scheduler `dream run`, once a headless daemon-drive exists -- the
    ring/sieve/fib gap may differ under the production scheduler config.
 5. ~~fibonacci fixture~~ -- DONE. `fib.erl`/`.beam` added; harness wired;
    result: ~90x FAIL on plain call/recursion, confirming dispatch loop is
    the primary bottleneck (not bignum or list-allocation).
+
+## Update: erl in-process timer -- exact ratios, no more [C-floor] (2026-06-12)
+
+`scripts/perf-throughput.sh` now measures erl's workload compute time
+**in-process** using `erlang:monotonic_time(microsecond)` bracketing only the
+workload call -- OTP boot is entirely outside the timer. This replaces the
+wall-clock-minus-floor method that produced `[C-floor]` lower bounds when
+erl's compute was under the ~3ms process-timing noise floor.
+
+Timing asymmetry (deliberate and documented in the script header):
+- **erl side**: `erlang:monotonic_time(microsecond)` in-process. OTP boot
+  not subtracted (it is outside the bracket). Result is exact compute.
+- **DREAM side**: wall-clock median minus DREAM's measured boot floor (~4ms).
+  DREAM's compute dominates its floor, so floor-subtraction is accurate.
+
+Both sides now report real COMPUTE. The ratio is exact for all workloads.
+
+The harness also fixes the correctness guard, which was comparing
+`LAST_OUTPUT` values that never propagated out of `$(median_ns ...)` subshells
+(a pre-existing silent bug). The fix: capture each function's output once
+directly (outside any subshell) for the correctness diff, then run the timing
+loops separately.
+
+### New exact ratios (REPS=7, median; same host, 2026-06-12)
+
+```
+workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-1.5x?
+------------+----------+----------+----------+----------+---------+----------------
+ring        |   202.87 |   122.82 |   198.85 |     2.02 |   98.44 | FAIL(>1.5x)
+sieve       |   781.51 |   119.82 |   777.49 |     0.51 | 1512.63 | FAIL(>1.5x)
+factorial   |   437.77 |   758.75 |   433.76 |   633.71 |    0.68 | PASS
+fib         |  6199.27 |   168.84 |  6195.25 |    49.60 |  124.91 | FAIL(>1.5x)
+gen_server  |    36.26 |   124.04 |    32.25 |     1.84 |   17.50 | FAIL(>1.5x)
+```
+
+Floors: DREAM 4.01ms boot (subtracted from D-cmp). erl floor not subtracted
+(erl uses in-process timer; boot is outside the bracket).
+
+### Old lower bounds vs new exact ratios
+
+| workload   | old C-cmp (floor-sub) | old ratio / note | new C-cmp (in-proc) | new exact ratio |
+|------------|----------------------|------------------|----------------------|-----------------|
+| ring       | 2.69 ms              | 73.70x [C-floor] | 2.02 ms              | 98.44x          |
+| sieve      | 0.00 ms              | inf [C-floor]    | 0.51 ms              | 1512.63x        |
+| factorial  | 646.85 ms            | 0.69x (PASS)     | 633.71 ms            | 0.68x (PASS)    |
+| fib        | 52.48 ms             | 120.00x          | 49.60 ms             | 124.91x         |
+| gen_server | 0.53 ms              | 66.24x [C-floor] | 1.84 ms              | 17.50x          |
+
+Key findings from the exact numbers:
+
+- **ring (98x)**: The old floor-subtracted 73x was an underestimate. erl's
+  true in-process compute is 2.02ms -- slightly less than the 2.69ms the
+  floor-subtraction left (noisy). Real ratio is ~100x.
+
+- **sieve (1513x)**: The old "inf" (erl compute rounded to 0.00ms by floor
+  noise) masked a 0.51ms true compute. The exact ratio is ~1513x -- far
+  worse than the noise-floor bound suggested. DREAM's list-allocation /
+  recursion path is dramatically slower than C BEAM here.
+
+- **factorial (0.68x)**: Unchanged. DREAM still beats C BEAM on bignum.
+
+- **fib (125x)**: The fib row was already above the noise floor (52ms). New
+  exact is 49.6ms / 125x -- consistent with the prior measurement.
+
+- **gen_server (17.5x)**: This is the most significant correction. The old
+  66x [C-floor] lower bound was WRONG in the opposite direction -- the
+  floor-subtraction over-subtracted (leaving 0.53ms) when erl's true
+  in-process compute is 1.84ms. The real ratio is ~17.5x. Still a FAIL,
+  but the gap is ~4x smaller than the lower bound suggested. The gen_server
+  stack (gen_server -> gen -> proc_lib, message-passing loop) runs about
+  17.5x slower on DREAM than on C BEAM for 1000 ping-pong rounds.
+
+### Verdict revision
+
+All four FAIL rows remain FAILs; no workload crossed the 1.5x bar. The
+exact numbers change the severity picture on the gen_server row
+(17.5x, not 66x+) while making ring and sieve look worse than the lower
+bounds implied.

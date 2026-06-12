@@ -38,16 +38,26 @@
 #     VERDICT IS ON THE COMPUTE RATIO, not the raw wall-clock ratio. Raw
 #     wall-clock is shown too (it is the honest "cold operator run" number)
 #     but it is explicitly NOT the bar.
+#   * TIMING ASYMMETRY (erl in-process, DREAM wall-minus-floor).
+#     C BEAM is fast enough that for the lighter workloads its compute
+#     lands BELOW the ~few-ms measurement noise of a from-process timer
+#     (OTP boot dominates). For those rows, wall-clock minus floor yields
+#     near-zero or noise, making the ratio a LOWER BOUND -- the "[C-floor]"
+#     caveat of the original harness.
 #
-#   * C-BEAM COMPUTE FLOOR CAVEAT. C BEAM is fast enough that for the
-#     lighter microbenchmark sizes its compute lands BELOW the ~few-ms
-#     measurement noise of a from-process timer (boot dominates). When
-#     erl's startup-subtracted compute is at/under the noise floor, the
-#     compute ratio is a LOWER BOUND on DREAM's disadvantage (DREAM is at
-#     least this much slower; possibly more). The harness flags such rows
-#     "[C-floor]" so the number is never over-read. For an exact in-VM
-#     compute oracle you need an in-process timer on BOTH sides -- a
-#     heavier rig; this from-process harness is the first, honest cut.
+#     Fix: erl workload runners now bracket ONLY the workload call with
+#     erlang:monotonic_time(microsecond) IN-PROCESS, printing both the
+#     result (for the correctness diff) and the measured compute time.
+#     OTP boot is excluded entirely -- no floor subtraction needed on the
+#     erl side. Microsecond resolution is more than sufficient for even the
+#     fastest workload (~1-2 ms observed on this host).
+#
+#     DREAM's compute is large enough (well above its own ~4ms floor) that
+#     wall-minus-floor is already accurate for the DREAM side. DREAM
+#     continues to use the wall-clock-minus-floor method. This asymmetry
+#     is deliberate: both sides report real COMPUTE time, and the ratio
+#     is exact (not a lower bound) for all workloads. The [C-floor] caveat
+#     no longer applies.
 #
 #   * NOISE CONTROL: one warm-up run (discarded) per workload per VM,
 #     then REPS timed runs; the harness reports the MEDIAN. Median, not
@@ -56,6 +66,9 @@
 #     against erl's for each workload. A MISMATCH is a loud FAIL (a found
 #     correctness bug is more valuable than a perf number) -- it does NOT
 #     get papered over with a ratio.
+#     erl runners emit two lines: "result: <val>" and "compute_us: <N>".
+#     The harness extracts these separately; the correctness diff uses the
+#     result value, the timing uses the compute_us value.
 #
 # COVERAGE (which workloads run on DREAM headless TODAY)
 #   Covered (run cleanly via `dream run` single-shot + on `erl`):
@@ -170,9 +183,10 @@ median_ns() {
 ns_to_ms() { awk -v ns="$1" 'BEGIN { printf "%.2f", ns / 1000000.0 }'; }
 
 # ---------------------------------------------------------------------------
-# Startup floors -- measured once, subtracted from every workload to isolate
-# COMPUTE. A trivial call on each VM: factorial(0) on DREAM, an io:format on
-# erl (both do the minimum: boot, run nothing, halt).
+# Startup floors.
+# DREAM floor: subtracted from wall-clock to isolate DREAM compute.
+# erl floor: measured for reporting (C-raw column) but NOT subtracted from
+#   erl compute -- erl runners use erlang:monotonic_time in-process instead.
 # ---------------------------------------------------------------------------
 dream_floor_cmd() { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' 0; }
 erl_floor_cmd()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval 'io:format("~p",[ok]), halt().'; }
@@ -180,11 +194,6 @@ erl_floor_cmd()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval 'io:format("
 echo "perf-throughput: measuring VM start-up floors..." >&2
 DREAM_FLOOR_NS="$(median_ns "$REPS" dream_floor_cmd)"
 ERL_FLOOR_NS="$(median_ns "$REPS" erl_floor_cmd)"
-
-# Below this many ns of measured compute, a from-process timer is in the
-# noise (boot/teardown jitter). Rows at/under it on the C-BEAM side are
-# flagged [C-floor]: the ratio is a lower bound on DREAM's disadvantage.
-NOISE_FLOOR_NS=3000000   # 3 ms
 
 # compute_ns(raw_ns, floor_ns) -> max(raw - floor, 0)
 sub_floor() { awk -v r="$1" -v f="$2" 'BEGIN { d = r - f; if (d < 0) d = 0; print d }'; }
@@ -194,11 +203,20 @@ cratio() { awk -v d="$1" -v c="$2" 'BEGIN { if (c <= 0) print "inf"; else printf
 within_bar() { awk -v d="$1" -v c="$2" -v bar="$BAR" 'BEGIN { exit !(c > 0 && d / c <= bar) }'; }
 
 # ---------------------------------------------------------------------------
-# Workload runners. Each echoes one canonical result line for the diff.
+# Workload runners.
 #
-# Sizes chosen so DREAM's compute clears its own ~4ms start-up floor. For
-# C BEAM these same sizes often still land near its boot floor (it is that
-# fast) -- those rows carry the [C-floor] caveat.
+# DREAM runners (dream_*): echo one canonical result value to stdout.
+#   DREAM's compute is large enough (well above its ~4ms floor) that
+#   wall-clock-minus-floor gives an accurate compute figure.
+#
+# erl runners (erl_*): emit TWO lines:
+#   result: <val>       -- the canonical result (for the correctness diff)
+#   compute_us: <N>     -- in-process compute time (microseconds, monotonic)
+#   OTP boot is outside the timer bracket, so no floor subtraction is
+#   needed on the erl side. This replaces the old [C-floor] lower-bound
+#   approach with an exact measurement.
+#
+# Sizes chosen so DREAM's compute clears its own ~4ms start-up floor.
 # ---------------------------------------------------------------------------
 RING_N=1000;  RING_K=1000      # 1,000,000 hops
 SIEVE_N=2000                   # O(N^2)-ish list sieve; DREAM-heavy
@@ -207,13 +225,21 @@ FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREA
 GENSERVER_N=1000               # 1000 ping-pong rounds; clears DREAM's ~4ms floor
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
-erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
-                  "io:format(\"~p\",[ring:run($RING_N,$RING_K)]), halt()."; }
+erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = ring:run($RING_N, $RING_K),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
 
 dream_sieve() { "$DREAM_BIN" run "$FIXTURES/sieve.beam" 'sieve:run/1' "$SIEVE_N" \
                   | awk -F',' '{ print NF }'; }
-erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
-                  "io:format(\"~p\",[length(sieve:run($SIEVE_N))]), halt()."; }
+erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = length(sieve:run($SIEVE_N)),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
 
 # factorial: one call to factorial:fact(FACT_BIG). `dream run` calls a single
 # MFA, so we pick an N big enough that the bignum-multiply chain clears the
@@ -222,8 +248,12 @@ erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
 # digits): a compact equality check that still depends on the full computation.
 dream_fact()  { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' "$FACT_BIG" \
                   | awk '{ print length($0) }'; }   # digit-count of fact(FACT_BIG)
-erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
-                  "io:format(\"~p\",[length(integer_to_list(factorial:fact($FACT_BIG)))]), halt()."; }
+erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = length(integer_to_list(factorial:fact($FACT_BIG))),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
 
 # fib: naive doubly-recursive Fibonacci. fib(FIB_N) stays in fixnum range
 # (fib(35)=9227465 on 64-bit BEAM -- no bignum). Both VMs call the same MFA
@@ -231,8 +261,12 @@ erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
 # verbatim (no digit-count trick needed -- it is a plain small integer).
 # Isolates function-call / recursion cost without the bignum confound.
 dream_fib()   { "$DREAM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
-erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
-                  "io:format(\"~p\",[fib:fib($FIB_N)]), halt()."; }
+erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = fib:fib($FIB_N),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
 
 # gen_server ping-pong: spawn a gen_server-backed counter (g1_counter), loop
 # GENSERVER_N times calling increment/1, then get_count/1, then stop/1.
@@ -244,12 +278,26 @@ dream_genserver() { "$DREAM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
                       'ping_pong_bench:run/1' "$GENSERVER_N" \
                       --pa "$FIXTURES" --pa "$FIXTURES/otp"; }
 erl_genserver()   { mise exec -- erl -noshell \
-                      -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval \
-                      "io:format(\"~p\",[ping_pong_bench:run($GENSERVER_N)]), halt()."; }
+                      -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = ping_pong_bench:run($GENSERVER_N),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
+
+# us_to_ns: convert microseconds to nanoseconds (integer, for ratio arithmetic).
+us_to_ns() { awk -v us="$1" 'BEGIN { print int(us * 1000) }'; }
+# us_to_ms: format microseconds as ms with 2 decimal places.
+us_to_ms() { awk -v us="$1" 'BEGIN { printf "%.2f", us / 1000.0 }'; }
 
 # ---------------------------------------------------------------------------
-# Drive one workload: measure both VMs, subtract floors, guard correctness.
+# Drive one workload: measure both VMs, guard correctness, report ratios.
 # Args: label  dream_fn  erl_fn
+#
+# DREAM side: wall-clock minus floor -> compute in ns (floor-subtraction).
+# erl  side: in-process erlang:monotonic_time(microsecond) -> exact compute.
+#            erl runners emit "result: <val>" + "compute_us: <N>"; this
+#            function parses them separately.
 # ---------------------------------------------------------------------------
 MISMATCH=0
 ROWS=()
@@ -257,43 +305,98 @@ ROWS=()
 run_workload() {
   local label="$1" dfn="$2" efn="$3"
 
-  local d_raw d_out c_raw c_out
-  d_raw="$(median_ns "$REPS" "$dfn")"; d_out="$LAST_OUTPUT"
-  c_raw="$(median_ns "$REPS" "$efn")"; c_out="$LAST_OUTPUT"
+  # ---- DREAM ---------------------------------------------------------------
+  # Run once to capture the result value (LAST_OUTPUT in median_ns subshells
+  # does not propagate to the parent scope -- direct capture is required).
+  local d_out
+  d_out="$("$dfn" 2>/dev/null)"
+  # Wall-clock median (REPS timed runs after WARMUP discards).
+  local d_raw
+  d_raw="$(median_ns "$REPS" "$dfn")"
+  # Startup-subtracted compute (DREAM's compute >> its ~4ms floor).
+  local d_comp
+  d_comp="$(sub_floor "$d_raw" "$DREAM_FLOOR_NS")"
 
-  # Correctness guard (whitespace-trimmed equality).
+  # ---- erl -----------------------------------------------------------------
+  # Run the erl workload REPS + WARMUP times; collect both wall-clock samples
+  # (for C-raw) and in-process compute_us samples (for C-cmp).
+  # Simultaneously capture the first run's output for the correctness diff.
+  local c_wall_samples=() c_comp_us_samples=()
+  local c_full_out="" i
+  for (( i = 0; i < WARMUP; i++ )); do
+    local _w; _w="$("$efn" 2>/dev/null)"
+  done
+  for (( i = 0; i < REPS; i++ )); do
+    local run_start run_end run_out run_us
+    run_start="$(date +%s%N)"
+    run_out="$("$efn" 2>/dev/null)"
+    run_end="$(date +%s%N)"
+    c_wall_samples+=( $(( run_end - run_start )) )
+    run_us="$(echo "$run_out" | awk '/^compute_us: / { sub(/^compute_us: /, ""); print; exit }')"
+    [ -n "$run_us" ] && c_comp_us_samples+=( "$run_us" )
+    [ -z "$c_full_out" ] && c_full_out="$run_out"   # keep first non-empty output
+  done
+
+  # Median wall-clock for C-raw column.
+  local c_raw
+  c_raw="$(printf '%s\n' "${c_wall_samples[@]}" | sort -n | awk '
+    { a[NR] = $1 }
+    END {
+      n = NR
+      if (n % 2 == 1) { print a[(n + 1) / 2] }
+      else            { print int((a[n/2] + a[n/2 + 1]) / 2) }
+    }')"
+
+  # Extract correctness-diff result from erl's "result: <val>" line.
+  local c_result
+  c_result="$(echo "$c_full_out" | awk '/^result: / { sub(/^result: /, ""); print; exit }')"
+
+  # ---- Correctness guard ---------------------------------------------------
   local d_trim c_trim mism=0
   d_trim="$(echo "$d_out" | tr -d '[:space:]')"
-  c_trim="$(echo "$c_out" | tr -d '[:space:]')"
+  c_trim="$(echo "$c_result" | tr -d '[:space:]')"
   if [ "$d_trim" != "$c_trim" ]; then
     MISMATCH=1; mism=1
     echo "perf-throughput: CORRECTNESS MISMATCH on $label:" >&2
     echo "  DREAM result: $d_out" >&2
-    echo "  erl   result: $c_out" >&2
+    echo "  erl   result: $c_result" >&2
   fi
 
-  # Startup-subtracted compute.
-  local d_comp c_comp
-  d_comp="$(sub_floor "$d_raw" "$DREAM_FLOOR_NS")"
-  c_comp="$(sub_floor "$c_raw" "$ERL_FLOOR_NS")"
+  # ---- erl compute ---------------------------------------------------------
+  # Median of in-process compute_us samples (OTP boot outside the bracket).
+  local c_comp_us c_comp c_cmp_ms
+  if [ "${#c_comp_us_samples[@]}" -gt 0 ]; then
+    c_comp_us="$(printf '%s\n' "${c_comp_us_samples[@]}" | sort -n | awk '
+      { a[NR] = $1 }
+      END {
+        n = NR
+        if (n % 2 == 1) { print a[(n + 1) / 2] }
+        else            { print int((a[n/2] + a[n/2 + 1]) / 2) }
+      }')"
+    c_comp="$(us_to_ns "$c_comp_us")"
+    c_cmp_ms="$(us_to_ms "$c_comp_us")"
+  else
+    # Fallback: if compute_us parse failed, use wall-minus-floor.
+    c_comp="$(sub_floor "$c_raw" "$ERL_FLOOR_NS")"
+    c_cmp_ms="$(ns_to_ms "$c_comp")"
+    echo "perf-throughput: WARNING: no compute_us samples for $label; using floor-subtracted fallback." >&2
+  fi
 
-  local cfloor=""
-  if [ "$c_comp" -le "$NOISE_FLOOR_NS" ]; then cfloor=" [C-floor]"; fi
-
+  # ---- Output row ----------------------------------------------------------
   local r verdict
   r="$(cratio "$d_comp" "$c_comp")"
   if [ "$mism" -eq 1 ]; then
     verdict="FAIL(result)"
   elif within_bar "$d_comp" "$c_comp"; then
-    verdict="PASS${cfloor}"
+    verdict="PASS"
   else
-    verdict="FAIL(>${BAR}x)${cfloor}"
+    verdict="FAIL(>${BAR}x)"
   fi
 
   ROWS+=( "$(printf '%-11s | %8s | %8s | %8s | %8s | %7s | %s' \
               "$label" \
               "$(ns_to_ms "$d_raw")" "$(ns_to_ms "$c_raw")" \
-              "$(ns_to_ms "$d_comp")" "$(ns_to_ms "$c_comp")" \
+              "$(ns_to_ms "$d_comp")" "$c_cmp_ms" \
               "$r" "$verdict")" )
 }
 
@@ -307,7 +410,7 @@ echo "  erl        : mise OTP $OTP_REL"
 echo "  fixtures   : $FIXTURES"
 echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on COMPUTE)"
 echo "  host       : $(uname -sm), $(nproc) CPUs"
-echo "  floors     : DREAM $(ns_to_ms "$DREAM_FLOOR_NS") ms boot, erl $(ns_to_ms "$ERL_FLOOR_NS") ms boot (subtracted)"
+echo "  DREAM floor: $(ns_to_ms "$DREAM_FLOOR_NS") ms (subtracted from D-cmp); erl uses in-process timer (erl floor not subtracted)"
 echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)  gen_server($GENSERVER_N)"
 echo
 
@@ -323,10 +426,12 @@ printf '%s\n' "${ROWS[@]}"
 echo
 echo "  D-raw/C-raw = full from-process wall-clock (includes VM boot; honest"
 echo "    'cold operator run' number, but NOT the bar -- boot swamps compute)."
-echo "  D-cmp/C-cmp = startup-subtracted COMPUTE (raw minus that VM's boot floor)."
+echo "  D-cmp ms   = DREAM startup-subtracted compute (D-raw minus DREAM floor)."
+echo "  C-cmp ms   = erl IN-PROCESS compute (erlang:monotonic_time; OTP boot excluded)."
 echo "  ratio       = D-cmp / C-cmp -- THIS is the perf-bar number (<= ${BAR} PASSES)."
-echo "  [C-floor]   = erl's compute is at/under the ~3ms from-process noise floor;"
-echo "                the ratio is a LOWER BOUND on DREAM's disadvantage (>= shown)."
+echo "  Note: C-cmp is exact (no floor caveat). D-cmp uses wall-minus-floor because"
+echo "    DREAM's compute dominates its floor; erl uses in-process timing because its"
+echo "    compute is sub-noise-floor for several workloads. Both yield real COMPUTE."
 echo
 
 if [ "$MISMATCH" -ne 0 ]; then
