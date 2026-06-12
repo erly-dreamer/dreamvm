@@ -2038,3 +2038,90 @@ Test coverage (inline `#[cfg(test)]` in `zlib_mod.rs`):
 - `inflate_init_3_error_returns_ok`
 - `inflate_init_3_invalid_eos_behavior_raises_bad_eos_behavior`
 - `inflate_init_3_allows_inflate_after_init` -- round-trip through inflate/2.
+
+## v0.6 introspection BIF key-shape sweep (process_info / system_info / statistics / port_info)
+
+OTP 29.0.1 key-shape sweep against the per-key return shapes for the four
+introspection surfaces. This is the per-surface check mandated by
+`docs/process/otp-bump-procedure.md` section 7.
+
+### Fixed in this sweep
+
+- **`process_info(Pid, sequential_trace_token)` shape corrected.**
+  Prior: `{sequential_trace_token, not_implemented}` (BEAM-compat divergence).
+  Fixed: `{sequential_trace_token, []}` (OTP 29.0.1: `[]` is the absent-token
+  sentinel). The `not_implemented` atom broke callers that pattern-match `[]`
+  to detect "no token" (seq_trace, proc_lib crash reports).
+  OTP source: `erl_bif_info.c:2161` `ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN`.
+
+- **`max_heap_size` map now includes `include_shared_binaries` key.**
+  `process_info(Pid, max_heap_size)`, `process_info(Pid, garbage_collection)`,
+  and `process_flag(max_heap_size, ...)` old-value return all now emit a 4-key
+  map `#{size, kill, error_logger, include_shared_binaries}`.
+  OTP 29.0.1 probe: `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`.
+  Prior: 3-key map (missing `include_shared_binaries`).
+  OTP source: `erl_gc.c::erts_max_heap_size_map` line 3776.
+
+- **`system_info(max_heap_size)` now returns the 4-key map, not integer 0.**
+  OTP 29.0.1 probe: `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`.
+  Prior: integer `0`. This was a clear shape divergence: OTP's `am_max_heap_size`
+  arm calls `erts_max_heap_size_map`; DREAM was returning `make_small(0)`.
+  Note: `system_info(garbage_collection)` still returns `{max_heap_size, 0}` (an
+  integer) -- that is the correct OTP shape for that specific arm
+  (`am_garbage_collection` returns the integer size, not the full map).
+  OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size`.
+
+- **`system_info(ets_limit)` corrected to 8192.**
+  Prior: 2053 (OTP 26/27 default). OTP 29.0.1 probe: 8192.
+  OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
+
+### Confirmed correct (selected keys)
+
+- `process_info`: `status`, `message_queue_len`, `links`, `monitors`,
+  `monitored_by`, `trap_exit`, `priority`, `heap_size`, `total_heap_size`,
+  `reductions`, `memory`, `error_handler`, `min_heap_size`, `min_bin_vheap_size`,
+  `fullsweep_after`, `group_leader`, `initial_call`, `registered_name`,
+  `backtrace`, `binary`, `magic_ref`, `message_queue_data`, `last_calls`,
+  `suspending`, `trace`, `parent`, `async_dist`, `priority_messages`.
+- `statistics`: `reductions`, `exact_reductions`, `runtime`, `wall_clock`,
+  `run_queue`, `run_queue_lengths`, `run_queue_lengths_all`, `garbage_collection`,
+  `io`, `context_switches`, `active_tasks`, `active_tasks_all`,
+  `total_active_tasks`, `total_run_queue_lengths`, `scheduler_wall_time`,
+  `microstate_accounting`.
+- `port_info`: `connected`, `id`, `name`, `os_pid`, `registered_name`, `links`,
+  `monitors`, `monitored_by`, `input`, `output`, `memory`, `queue_size`,
+  `parallelism`, `locking`.
+- `system_info`: `otp_release`, `version`, `machine`, `wordsize`, `process_count`,
+  `process_limit`, `schedulers`, `schedulers_online`, `logical_processors`,
+  `atom_count`, `atom_limit`, `ets_count`, `ets_limit`, `port_count`,
+  `port_limit`, `smp_support`, `os_type`, `endian`, `time_warp_mode`,
+  `time_correction`, `time_offset`, `start_time`, `end_time`, `creation`,
+  `garbage_collection`, `min_heap_size`, `fullsweep_after`, `min_bin_vheap_size`,
+  `backtrace_depth`, `max_heap_size`, `system_architecture`, `dirty_cpu_schedulers`,
+  `dirty_io_schedulers`, `run_queues`, `multi_scheduling`, `kernel_poll`, `threads`.
+
+### Deferred (with engineering reasons)
+
+- **`process_info(Pid, catchlevel)` returns `not_implemented`.**
+  OTP: integer (active catch depth). DREAM's catch depth lives in `ProcessImpl`
+  (layer 7). Cross-layer snapshot gap, same as `backtrace`/`stack_size`.
+  Backlog: `process_info catchlevel cross-process`.
+
+- **`process_info(Pid, label)` returns `not_implemented`.**
+  OTP: `Term | undefined` (process label from process dictionary).
+  DREAM's process dictionary is in `ProcessImpl` (layer 7). Same cross-layer gap.
+  Backlog: `process_info label cross-process`.
+
+- **`process_info(Pid, garbage_collection_info)` returns `not_implemented`.**
+  OTP: `[{old_heap_block_size, N}, ...]` detailed GC counters. DREAM's `ProcessHeap`
+  does not track the full OTP counter set. Backlog: `garbage_collection_info`.
+
+- **`sequential_trace_token` live 5-tuple path.**
+  The fixed `[]` path (absent token) is correct. The live 5-tuple
+  `{Flags, Label, Serial, Sender, LastCnt}` requires sender Pid from `SeqTraceToken`
+  (layer 7 state). Fix together with the cross-process exec-state snapshot.
+
+- **`process_limit` (262144) and `port_limit` (65536) below OTP 29 defaults.**
+  OTP 29.0.1: `process_limit = 1048576`, `port_limit = 524288`. DREAM's values
+  reflect actual implementation limits. Low risk for v0.6 single-node; note for
+  v0.6 close-out parity check. Backlog: `process_limit / port_limit OTP defaults`.

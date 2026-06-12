@@ -3982,17 +3982,19 @@ fn bif_process_info(
         // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`
         // -- the active sequential trace token or `[]` when none is set.
         // OTP source: `erl_bif_info.c:2161` `ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN`.
-        // DREAM tracks `SeqTraceToken` on the process, but reconstructing the
-        // full 5-tuple (which includes the sender Pid, not stored in
-        // `SeqTraceToken`) is not possible from layer 6 alone.
-        // Honest-error: return `not_implemented` so callers can distinguish
-        // "DREAM does not expose this yet" from a real `[]` absence.
-        // (The atom `not_implemented` is unlikely to be confused with an OTP
-        // seq-trace token value by any stdlib code.)
-        Ok(Term(Repr::Tuple(vec![
-            key,
-            cached_atom!("not_implemented"),
-        ])))
+        //
+        // OTP probe (29.0.1): `erlang:process_info(self(), sequential_trace_token)`
+        // returns `{sequential_trace_token,[]}` when no seq-trace token is set.
+        // The prior `not_implemented` atom was a BEAM-compat divergence: callers
+        // (e.g. `seq_trace:get_token/0` and `proc_lib` crash reports) expect
+        // `[]` to mean "no token" and pattern-match the 5-tuple for a live token.
+        // `not_implemented` is not `[]` and not a 5-tuple, so it breaks both paths.
+        //
+        // The full 5-tuple requires `SeqTraceToken` sender Pid (layer 7 state not
+        // accessible here). Return `[]` (correct OTP absent-token sentinel); the
+        // full live-token path is deferred until cross-process exec-state is
+        // reachable from layer 6. See docs/crates/dreamvm-bif-erlang.md *Deferred*.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
     } else if is_atom_named(&key, "catchlevel") {
         // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
         // process stack.  OTP source: `erl_bif_info.c:2168`
@@ -5887,9 +5889,17 @@ fn bif_resume_process_1(
 /// (return the current value).
 ///
 /// OTP source: `erl_gc.c::erts_max_heap_size_map` (line 3776) builds a 4-key
-/// map `#{error_logger, include_shared_binaries, kill, size}`. DREAM omits
-/// `include_shared_binaries` (no separate binary vheap at v0.6); the 3-key
-/// form `#{error_logger, kill, size}` is what OTP observers actually inspect.
+/// map `#{error_logger, include_shared_binaries, kill, size}`.
+///
+/// OTP probe (29.0.1):
+///   `erlang:process_info(self(), max_heap_size)` ->
+///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
+///
+/// DREAM has no separate binary vheap at v0.6, so `include_shared_binaries`
+/// is always `false`. The key must be present to match OTP's 4-key shape.
+/// Callers (Erlang observer, crash reports, `max_heap_size` round-trip via
+/// `process_flag`) pattern-match or `maps:get` on the map; a missing key
+/// would cause subtle failures when code inspects `include_shared_binaries`.
 fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term {
     let bool_atom = |b: bool| -> Term {
         if b {
@@ -5902,6 +5912,10 @@ fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term 
         (cached_atom!("size"), Term::from(size as i64)),
         (cached_atom!("kill"), bool_atom(kill)),
         (cached_atom!("error_logger"), bool_atom(error_logger)),
+        // `include_shared_binaries` is always false (no binary vheap at v0.6);
+        // the key must be present to match OTP's 4-key map shape.
+        // OTP erl_gc.c::erts_max_heap_size_map line 3776.
+        (cached_atom!("include_shared_binaries"), bool_atom(false)),
     ])
 }
 
@@ -9586,20 +9600,21 @@ mod tests {
 
     #[test]
     fn process_info_otp_parity_honest_error_keys_return_not_implemented() {
-        // sequential_trace_token, catchlevel, garbage_collection_info, label
-        // all return `{Key, not_implemented}` rather than raising badarg.
+        // catchlevel, garbage_collection_info, label all return
+        // `{Key, not_implemented}` rather than raising badarg.
         // This pins the "honest-error, not silent badarg" contract.
+        //
+        // Note: `sequential_trace_token` was removed from this list in the
+        // key-shape sweep (2026-06): OTP 29.0.1 probe returns `[]` for the
+        // absent-token case, not `not_implemented`. DREAM now returns `[]` to
+        // match OTP. See the `process_info_sequential_trace_token_returns_empty_list`
+        // test below for the pinned correct shape.
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
         let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
 
-        for key_name in &[
-            "sequential_trace_token",
-            "catchlevel",
-            "garbage_collection_info",
-            "label",
-        ] {
+        for key_name in &["catchlevel", "garbage_collection_info", "label"] {
             let key = cached_atom_dyn(key_name);
             let result = bif_process_info_inner(&caller, target.clone(), key.clone(), &mut pt)
                 .unwrap_or_else(|e| {
@@ -12747,6 +12762,133 @@ mod tests {
         assert!(
             matches!(err.class, dreamvm_error::Class::Error),
             "expected error class"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // introspection BIF key-shape sweep (process_info shape pins, 2026-06)
+    // ---------------------------------------------------------------------------
+    // These tests pin the OTP-exact shapes discovered in the key-shape sweep.
+    // Reference: OTP 29.0.1 probes in commit accompanying these tests.
+
+    /// `process_info(Pid, sequential_trace_token)` returns `{sequential_trace_token, []}`
+    /// when no seq-trace token is active.
+    ///
+    /// OTP probe (29.0.1):
+    ///   `erlang:process_info(self(), sequential_trace_token)` ->
+    ///   `{sequential_trace_token,[]}`
+    ///
+    /// The prior `not_implemented` value was a BEAM-compat divergence; `[]`
+    /// is the OTP sentinel for "no token set".
+    #[test]
+    fn process_info_sequential_trace_token_returns_empty_list() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("sequential_trace_token", target_term, &mut pt);
+        assert!(
+            matches!(&val.0, Repr::Nil),
+            "sequential_trace_token must be [] (empty list) when no token is set, got {:?}",
+            val.0
+        );
+    }
+
+    /// `process_info(Pid, max_heap_size)` returns a 4-key map including
+    /// `include_shared_binaries`.
+    ///
+    /// OTP probe (29.0.1):
+    ///   `erlang:process_info(self(), max_heap_size)` ->
+    ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
+    ///
+    /// The map must contain all 4 keys to match OTP's `erts_max_heap_size_map`.
+    #[test]
+    fn process_info_max_heap_size_map_has_include_shared_binaries() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let map_term = pi_value("max_heap_size", target_term, &mut pt);
+
+        // Must be a map.
+        assert!(
+            map_term.is_map(),
+            "max_heap_size must be a map, got {:?}",
+            map_term.0
+        );
+
+        // Must contain `include_shared_binaries` key.
+        let has_isb = match &map_term.0 {
+            Repr::Map(sm) => sm
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            Repr::HamtMap(hamt) => hamt
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            _ => false,
+        };
+        assert!(
+            has_isb,
+            "max_heap_size map must include `include_shared_binaries` key (OTP 4-key shape); \
+             got {:?}",
+            map_term.0
+        );
+    }
+
+    /// `process_info(Pid, garbage_collection)` includes a `max_heap_size` entry
+    /// whose value is a 4-key map (not an integer).  The map must contain
+    /// `include_shared_binaries`.
+    ///
+    /// OTP probe (29.0.1): the `garbage_collection` proplist carries
+    ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
+    #[test]
+    fn process_info_garbage_collection_max_heap_size_map_has_include_shared_binaries() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let gc_list = pi_value("garbage_collection", target_term, &mut pt);
+
+        // Walk the proplist to find the max_heap_size entry.
+        let mut found_map: Option<Term> = None;
+        let mut cur = gc_list.clone();
+        loop {
+            match &cur.clone().0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    if let Repr::Tuple(elems) = &cell.0.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == "max_heap_size"
+                    {
+                        found_map = Some(elems[1].clone());
+                    }
+                    cur = cell.1.clone();
+                }
+                _ => break,
+            }
+        }
+
+        let map_term = found_map.expect("garbage_collection proplist must include max_heap_size");
+        assert!(
+            map_term.is_map(),
+            "garbage_collection max_heap_size entry must be a map (not integer), got {:?}",
+            map_term.0
+        );
+        let has_isb = match &map_term.0 {
+            Repr::Map(sm) => sm
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            Repr::HamtMap(hamt) => hamt
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            _ => false,
+        };
+        assert!(
+            has_isb,
+            "garbage_collection's max_heap_size map must contain `include_shared_binaries`; \
+             got {:?}",
+            map_term.0
         );
     }
 }

@@ -165,10 +165,16 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(count))
         }
 
-        // `ets_limit` -- maximum ETS tables per node. OTP default: 2053
-        // (`db_tables_max` in `erl_db.c::init_db()`).
+        // `ets_limit` -- maximum ETS tables per node.
+        //
+        // OTP probe (29.0.1): `erlang:system_info(ets_limit)` -> 8192.
+        //
+        // The earlier hardcoded value of 2053 referenced OTP 26/27's `db_tables_max`
+        // default (`erl_db.c::init_db()`). OTP 29.0.1 ships with 8192 as the default,
+        // matching the probe. Updated to 8192 in the key-shape sweep (2026-06).
+        //
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
-        "ets_limit" => Some(Term::from(2053_i64)),
+        "ets_limit" => Some(Term::from(8192_i64)),
 
         // `port_count` -- number of currently open ports, read from the live
         // `PortTable` the runtime threads through `ProcessBifCtx`. Falls back
@@ -297,9 +303,28 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             let d = dreamvm_process::SpawnDefaults::get();
             Some(Term::from(d.backtrace_depth as i64))
         }
-        // `max_heap_size` flag default: 0 = no limit.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size`.
-        "max_heap_size" => Some(Term::from(0_i64)),
+        // `max_heap_size` -- VM-wide default max-heap-size as a 4-key map.
+        //
+        // OTP probe (29.0.1):
+        //   `erlang:system_info(max_heap_size)` ->
+        //   `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size` ->
+        //   `erts_max_heap_size_map(BIF_P, MAX_HEAP_SIZE_GET(BIF_P), MAX_HEAP_SIZE_FLAGS_GET(BIF_P))`.
+        //
+        // The prior integer-0 return was a shape divergence: OTP always returns the map.
+        // Note the distinct formats: `system_info(garbage_collection)` uses
+        // `{max_heap_size, integer()}` (size only), while `system_info(max_heap_size)`
+        // returns the full 4-key map (matching `erts_max_heap_size_map`).
+        //
+        // Default values: size=0 (no limit), kill=true, error_logger=true,
+        // include_shared_binaries=false (no binary vheap at v0.6).
+        "max_heap_size" => Some(Term::map_from_pairs(vec![
+            (atom("size"), Term::from(0_i64)),
+            (atom("kill"), atom("true")),
+            (atom("error_logger"), atom("true")),
+            (atom("include_shared_binaries"), atom("false")),
+        ])),
 
         // Time-related keys.
         //
@@ -754,6 +779,61 @@ mod tests {
             panic!("clock_id value must be atom");
         };
         assert_eq!(b.atom().as_str(), "CLOCK_REALTIME");
+    }
+
+    /// `system_info(max_heap_size)` returns the 4-key map, NOT an integer.
+    ///
+    /// OTP probe (29.0.1):
+    ///   `erlang:system_info(max_heap_size)` ->
+    ///   `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`
+    ///
+    /// The prior integer-0 return was a BEAM-compat divergence.
+    /// OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size` arm calls
+    ///   `erts_max_heap_size_map`, not `make_small(0)`.
+    #[test]
+    fn max_heap_size_returns_map_not_integer() {
+        let t = si("max_heap_size").expect("max_heap_size must be Some");
+
+        // Must be a map, not an integer.
+        assert!(
+            t.is_map(),
+            "system_info(max_heap_size) must return a map (OTP shape); got {:?}",
+            t.0
+        );
+
+        // The map must contain `include_shared_binaries` (OTP 4-key shape).
+        let has_isb = match &t.0 {
+            Repr::Map(sm) => sm
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            Repr::HamtMap(hamt) => hamt
+                .iter()
+                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "include_shared_binaries")),
+            _ => false,
+        };
+        assert!(
+            has_isb,
+            "system_info(max_heap_size) map must include `include_shared_binaries` key; \
+             got {:?}",
+            t.0
+        );
+
+        // `size` key must be 0 (default: no limit).
+        let size_val = match &t.0 {
+            Repr::Map(sm) => sm.iter().find_map(|(k, v)| {
+                if matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "size") {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        assert_eq!(
+            size_val,
+            Some(Term::from(0_i64)),
+            "system_info(max_heap_size) size key must be 0 (no limit)"
+        );
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.

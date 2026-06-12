@@ -296,6 +296,36 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **Cross-process `process_info` for `dictionary`, real
   `stack_size`, `garbage_collecting` status during GC sweep.** Same
   layer-6/7 split as backtrace above.
+- **`process_info(Pid, catchlevel)` returns `not_implemented`.**
+  OTP 29.0.1 probe: `{catchlevel, 1}` -- an integer (active catch depth).
+  DREAM's catch depth is a stack frame attribute inside `ProcessImpl`
+  (layer 7), not accessible from layer 6. Honest-error pattern is
+  preserved (does not raise badarg); full fix needs the layer-6/7 split
+  resolved (same as `backtrace` / `stack_size` above).
+  OTP source: `erl_bif_info.c:2168` `ERTS_PI_IX_CATCHLEVEL`.
+- **`process_info(Pid, label)` returns `not_implemented`.**
+  OTP 29.0.1: `{label, Term | undefined}` -- the process label set by
+  `proc_lib:set_label/1` (stored as `'$process_label'` in the process
+  dictionary). DREAM's process dictionary lives in `ProcessImpl`
+  (layer 7). Fix together with `dictionary` / `stack_size` layer-split.
+  OTP source: `erl_bif_info.c:2304` `ERTS_PI_IX_LABEL`.
+- **`process_info(Pid, garbage_collection_info)` returns `not_implemented`.**
+  OTP 29.0.1: `{garbage_collection_info, [{old_heap_block_size, N}, ...]}` --
+  detailed per-process GC counters. DREAM's `ProcessHeap` does not track
+  the full OTP GC counter set. Fix when the GC stats surface is added.
+  OTP source: `erl_bif_info.c:2096` `ERTS_PI_IX_GARBAGE_COLLECTION_INFO`.
+- **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
+  `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
+  DREAM now returns `[]` (correct OTP absent-token sentinel). The live
+  5-tuple requires the sender Pid from `SeqTraceToken` (layer 7 state).
+  Full implementation deferred until cross-process execution state is
+  reachable at layer 6. OTP source: `erl_bif_info.c:2161`.
+- **`process_limit` and `port_limit` mismatch with OTP 29.0.1 defaults.**
+  OTP 29.0.1 probe: `process_limit = 1048576`, `port_limit = 524288`.
+  DREAM reports 262144 and 65536 respectively (reflecting DREAM's actual
+  implementation limits). If these values gate external code (e.g. tools
+  that scale pools to `process_limit / 2`), align DREAM's constants to
+  OTP's defaults. Low risk at v0.6 single-node; note for v0.6 close-out.
 - **`process_flag(error_handler)` already wired**, but module-loaded
   dispatch fallback still needs more empirical coverage of Elixir's
   `Kernel.ErrorHandler` path.
