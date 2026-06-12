@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-12T11:04:08Z"
-git_commit   = "92fa9549e73c1135b390e90a22f72cbbe61bdc20"
+generated_at = "2026-06-12T11:06:59Z"
+git_commit   = "3df533bf45eb7e318d5f5ee163e22031537f59b4"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -76,7 +76,6 @@ g6_statem_next_event = "53f842cb09d838857180b635fd600ecdd90bcd144475d3b1ee38e8c7
 g6_statem_postpone = "9cc04d6edf69678c86e6c7ad54ea6c4448e81d30f0c6ceb5f4a632ca5f15ce13"
 g6_statem_state_enter = "1ab9e519bfc7b759ebafa93df4a160b71d346a9eea5d378136816abae67ada63"
 g6_statem_timeouts = "41980c7207c5f555c579f30794950e076da22bf17a19d53fd7cb2cd7b041b200"
-gc_stats_probe = "f625d5c3d0a9108d7ba326cddeaac66a0885ddbed05405b592c2f977605e61eb"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
