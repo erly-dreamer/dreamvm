@@ -13,18 +13,12 @@
 //!
 //! ## Process dictionary registrations
 //!
-//! `erlang:get/1` and `erlang:put/2` appear in `BIF_REGISTRY` but their
-//! bodies are unreachable at runtime. The registrations are kept for:
-//!
-//! - `erlang:get/1`: IR lowering needs a `BifRef` index because the OTP
-//!   compiler emits a `bif` opcode for this MFA; and `erlang:is_builtin/3`
-//!   BEAM compat.
-//! - `erlang:put/2`: `erlang:is_builtin/3` BEAM compat only (`put/2`
-//!   compiles to `call_ext`, not `bif2`, so no `BifRef` is needed).
-//!
-//! Both calls are handled by the `dispatch_pdict_intercept` / `try_pdict_bif_1`
-//! paths in `dreamvm-interp` **before** the BIF table is consulted. The
-//! function bodies below are `unreachable!` to catch any future regression.
+//! All seven pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+//! `get_keys/{0,1}`) appear in `BIF_REGISTRY` as registration stubs; the
+//! `dreamvm-interp` pdict intercept serves the real calls against the live
+//! process. The stub bodies raise a typed `error:dream_pdict_misroute` if
+//! a dispatch path reaches them. Full rationale (and the dynamic-apply
+//! caveat) lives on the pdict section comment above `bif_get_0`.
 //!
 //! ## Node stub (v0.4)
 //!
@@ -7043,11 +7037,19 @@ mod phase4_iter_tests {
         ];
         for (i, r) in results.iter().enumerate() {
             let exc = r.as_ref().expect_err("pdict stub body must raise");
-            let reason = format!("{exc:?}");
-            assert!(
-                reason.contains("dream_pdict_misroute"),
-                "pdict stub #{i} must raise error:dream_pdict_misroute, got {reason}"
+            assert_eq!(
+                exc.class,
+                dreamvm_error::Class::Error,
+                "pdict stub #{i} must raise class error"
             );
+            match &exc.value.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "dream_pdict_misroute",
+                    "pdict stub #{i} must raise error:dream_pdict_misroute"
+                ),
+                other => panic!("pdict stub #{i} reason must be an atom, got {other:?}"),
+            }
         }
     }
 }
