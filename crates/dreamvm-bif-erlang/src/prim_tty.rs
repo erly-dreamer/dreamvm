@@ -916,10 +916,6 @@ fn cap_name_from_iolist(arg: &Term) -> Result<String, Exception> {
     String::from_utf8(bytes).map_err(|_| badarg())
 }
 
-fn atom_undefined() -> Term {
-    cached_atom!(UNDEFINED, b"undefined")
-}
-
 fn atom_no_term() -> Term {
     cached_atom!(NO_TERM, b"no_term")
 }
@@ -944,20 +940,47 @@ pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
 }
 
 fn tigetnum_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
+    // OTP C NIF (`prim_tty_nif.c:841` `tty_tigetnum_nif`):
+    //   `return enif_make_int(env, tgetnum((char*)CAP.data));`
+    // Returns the raw tgetnum result -- a BARE integer.
+    // - Present cap:  the numeric value (e.g. 80 for "co" on 80-col terminal).
+    // - Absent cap:   -1 (tgetnum's "not present" sentinel).
+    // NO tuple wrapping.
     match db.and_then(|d| d.raw(cap)) {
-        Some(terminfo::capability::Value::Number(n)) => ok_tuple(Term(Repr::Int(*n as i64))),
-        _ => err_tuple(atom_undefined()),
+        Some(terminfo::capability::Value::Number(n)) => Term(Repr::Int(*n as i64)),
+        _ => Term(Repr::Int(-1)),
     }
 }
 
-/// `prim_tty:tigetnum_nif(NameWithNul) -> {ok, Int} | {error, undefined}`.
+/// `prim_tty:tigetnum_nif(NameWithNul) -> integer()`.
 ///
-/// The C NIF returns `tgetnum(name)` which is `-1` for unknown / not
-/// present and the numeric value otherwise. OTP's `prim_tty.erl` checks
-/// the result via `case tigetnum(...) of {ok, N} -> ...; _ -> default`.
-/// To match the calling pattern we return `{ok, N}` on a hit and
-/// `{error, undefined}` on a miss (the `_` clause swallows it either
-/// way, but the shape stays honest).
+/// Returns the raw `tgetnum()` result as a BARE integer -- NOT wrapped in
+/// `{ok, N}` or `{error, _}`.
+///
+/// OTP C source: `prim_tty_nif.c:841` `tty_tigetnum_nif`:
+///   `return enif_make_int(env, tgetnum((char*)CAP.data));`
+///
+/// Return shapes (mirroring OTP C NIF):
+/// - Present capability: the numeric value (e.g. `80` for "co" on an 80-column
+///   terminal).
+/// - Absent / unknown capability: `-1` (tgetnum's "not present" sentinel).
+///
+/// OTP Erlang wrapper: `prim_tty.erl:1405`:
+///   `tigetnum(Char) -> tigetnum_nif([Char, 0]).`
+///
+/// The argument is an iolist `[Char, 0]` where `Char` is the termcap short
+/// capability name (e.g. `"co"` for columns). The trailing NUL is stripped
+/// by `cap_name_from_iolist` before the terminfo lookup.
+///
+/// ## Previous bug (NIF-surface fabrication sweep 2026-06-12)
+///
+/// The original implementation wrapped the result in `{ok, N}` on a hit and
+/// `{error, undefined}` on a miss. This diverged from the C NIF which always
+/// returns a bare integer. The wrapping accidentally made
+/// `prim_tty:init/2`'s `case tigetnum("co") of {ok, Cs} -> Cs; _ -> default`
+/// match the `{ok, Cs}` arm (getting the real terminal width), whereas OTP's
+/// bare-int return always hits `_` (using the default width). Now corrected
+/// to match the C NIF.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tigetnum_nif(name: Term) -> Result<Term, Exception> {
     let cap = cap_name_from_iolist(&name)?;
@@ -1282,9 +1305,14 @@ mod tests {
         let db = Some(&db);
 
         // `tigetnum("co")` -- columns. xterm-256color: 80.
+        // OTP C NIF shape: bare integer (not {ok, N}).
+        // prim_tty_nif.c:841: `return enif_make_int(env, tgetnum(cap))`.
         let cols = tigetnum_with(db, "co");
-        let inner = unwrap_ok_tuple(&cols);
-        assert_eq!(inner, &Term(Repr::Int(80)));
+        assert_eq!(
+            cols,
+            Term(Repr::Int(80)),
+            "tigetnum_with(\"co\") must return bare int 80"
+        );
 
         // `tigetflag("xn")` -- newline glitch (xenl). True on xterm.
         assert_eq!(tigetflag_with(db, "xn"), atom_true());
@@ -1300,12 +1328,14 @@ mod tests {
         };
         assert_eq!(bytes.as_slice(), b"\x1b[H\x1b[2J");
 
-        // Unknown numeric capability -- returns {error, undefined}.
+        // Unknown numeric capability -- returns bare -1 (tgetnum sentinel).
+        // OTP C NIF shape: bare integer, -1 for unknown cap.
         let r = tigetnum_with(db, "no_such_cap");
-        let Repr::Tuple(elems) = &r.0 else { panic!() };
-        assert_eq!(elems.len(), 2);
-        let Repr::Atom(a) = &elems[0].0 else { panic!() };
-        assert_eq!(a.atom().as_str(), "error");
+        assert_eq!(
+            r,
+            Term(Repr::Int(-1)),
+            "tigetnum_with for absent cap must return bare -1"
+        );
     }
 
     /// `tputs_nif` exercises the `terminfo` crate's `Expand` impl.
