@@ -45,7 +45,11 @@ identity remains in erly.
     `Int` when the result fits in `i64`, matching OTP's normalize-to-small behaviour.
     OTP source: `erl_arith.c` `IS_SSMALL` check.
   - `Float(f64)` -- inline
-  - `Pid(Box<Pid>)`, `Ref(Box<Ref>)`, `Port(Box<Port>)` -- all boxed at N0
+  - `Pid(Box<Pid>)`, `Ref(Box<Ref>)`, `Port(Box<Port>)` -- all boxed at N0.
+    At N3 local/dense-node `Pid`/`Port` become immediate via the N2
+    `node_index` packed-word (`node_index:24 | serial:16 | id:21` /
+    `node_index:24 | id:37`); `Ref` stays boxed (160-bit ids, as OTP boxes
+    refs). See the `NodeIndexTable` scope entry below.
   - `Resource(Box<ResourceRef>)` -- opaque resource handle (v0.4 P1; boxed at N0).
     Identity-compared; not ETF-serialisable. Ranks with references (rank 2) in the
     term ordering, matching OTP's magic-reference implementation of NIF resources.
@@ -108,6 +112,56 @@ identity remains in erly.
   wrapper. Unlike `Pid`/`Ref`/`Port` it is never a `Repr` variant (it does
   not appear inside `Term`), so there is no in-VM packing to add; wrapping
   it would be an empty newtype. The canonical type is used directly.
+- **`NodeIndexTable` + the pid/port packed-word conversions (`node_index`
+  module; narrow-Term chunk N2, ADR 0013 section 2).** The SAFE substrate the
+  tagged-`u64` flip (N3) builds on -- added on top of the still-boxed
+  `Repr` enum, validated in isolation, no `unsafe`. It owns:
+  - **`NodeIndexTable`** -- the dense node-name `Atom` <-> `u32` index +
+    current `creation` map. Index `LOCAL_NODE_INDEX` (0) is pinned to the
+    local node (OTP's `ERST_INTERNAL_CHANNEL_NO`); remote nodes get dense
+    indices from 1, mirroring how the atom table assigns atom indices
+    (ADR 0004's "wrap-with-in-VM-packing" pattern applied to the node
+    atom). The table is the authority for **creation-recovery**: a live
+    node has one current creation per index, so the packed word stores
+    `{ node_index, serial, id }` (pid) / `{ node_index, id }` (port) and
+    `creation` is recovered on unpack -- the lossy-reverse direction,
+    exactly like recovering an atom's `Arc<str>`. API: `new`,
+    `local_node`/`local_creation`/`set_local_creation`, `index_of`
+    (intern), `lookup_index`, `node_of` (OTP's
+    `erts_channel_no_to_dist_entry`), `creation_of`, `pack_pid`/`unpack_pid`,
+    `pack_port`/`unpack_port`, `ref_key`.
+  - **`PackedWord`** -- the 61-bit immediate payload (high 3 bits always
+    zero, so N3's primary-tag bit-or has no overlap). `bits()` / `from_bits()`.
+  - **Field-level pack/unpack** (`pack_pid_fields`/`unpack_pid_fields`,
+    `pack_port_fields`/`unpack_port_fields`) -- pure, table-independent.
+    Layout (ADR 0013 section 1): pid `node_index:24 | serial:16 | id:21`; port
+    `node_index:24 | id:37`. A pid/port whose id/serial overflows the field
+    width returns `None` ("must box") -- the `000`-boxed `Pid`/`Port`
+    fallback at N3, exactly as OTP boxes oversized/external pids. Identity
+    is never lost; the immediate is a fast path for the common case.
+  - **`channel_no`** -- the `pid_to_list`/`port_to_list`/`ref_to_list` `N`
+    slot: 0 for the local node, else the dense node index (OTP's
+    `dist_entry_channel_no` = `atom_val(sysname)`). This is the canonical
+    home for the dense channel number, retiring the "Dense channel-number
+    index space" backlog item: the in-VM node index *is* the node atom's
+    dense index, OTP's exact model. (The `dreamvm-bif-erlang`
+    `ref_node_slot` BIF helper already emits this OTP-faithful shape --
+    local 0, remote atom index -- verified against live OTP 29.0.1
+    (`<0.10.0>` self, `<10766.7.2>` remote, `#Port<10766.1234>`,
+    `#Ref<10766.30.20.10>`); rewiring it to thread a `NodeIndexTable`
+    through `ProcessTable` is N3's flip, when the packed word becomes the
+    in-VM representation.)
+  - **`RefKey`** -- the creation-free `(node_index, ids)` lookup key the
+    timer/monitor/alias tables key on (the OTP posture: id-words alone,
+    creation table-derived). This is the canonical destination the three
+    `normalize_*_for_lookup` shims (in `dreamvm-bif-erlang` /
+    `dreamvm-timer` / `dreamvm-distribution`) collapse onto. **The shim
+    *removal* is deferred to N3** (per ADR 0013 section 2.5, "do as much as is
+    safe + isolated"): until the tagged-`u64` flip makes the packed word
+    the in-VM representation, the `erly_symbols::Ref` value still carries
+    a creation those shims strip, so removing them now would ripple across
+    three crates without simplifying anything. N2 lands the building block;
+    N3 dissolves the shims onto it.
 - **`next_ref_counter()` / `ref_counter_words()`** -- the single
   node-wide unique-reference source. Every ref minted anywhere in a
   DREAM node draws from one `AtomicU64`: `make_ref/0`
