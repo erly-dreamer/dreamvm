@@ -1500,3 +1500,78 @@ Results from `crates/dreamvm-sched/tests/stdlib_autoload_smoke.rs`:
 
 The three failing tests are marked `#[ignore]` with engineering-reason comments
 in the test file. Backlog entries added for the two new gaps.
+
+## NIF-surface fabrication sweep (prim_buffer + erts_internal)
+
+Swept `prim_buffer` and `erts_internal` BIFs in this crate for the
+same class of bug that affected `prim_tty` (invented return shapes /
+arg shapes pinned by self-driving tests instead of the registered BIF
+with the OTP wrapper's exact call shape).
+
+### Bug found and fixed
+
+**`erts_internal:term_type/1`** -- DREAM raised `badarg` for non-map
+inputs. OTP 29.0.1 returns a type atom (`fixnum`, `hfloat`, `atom`,
+`nil`, `list`, `tuple`, `sub_binary`, `pid`, `reference`, `bignum`,
+`fun`, `export`, `port`) for every valid BEAM term (source:
+`erl_map.c:erts_internal_term_type_1`). The bug arose because the only
+known caller (`erts_debug:map_size/3`) always passes a map, so the
+non-map arm was never exercised in practice.
+
+Fix: DREAM now returns the OTP type atom for every `Repr` variant.
+Pinning tests in `tests/erts_internal_bifs.rs` cover all core types
+verified against OTP 29.0.1.
+
+### Shapes confirmed correct (no bug)
+
+The following BIFs were verified against OTP source and live probes;
+no divergence was found. Pinning tests added to `tests/erts_internal_bifs.rs`.
+
+| BIF | OTP C source | Confirmed shape |
+|-----|-------------|-----------------|
+| `erts_internal:binary_to_integer/2` | `erlang.erl:1094` -> NIF | Returns `integer()` |
+| `erts_internal:time_unit/0` | `time.c` | Returns `1_000_000_000` |
+| `erts_internal:perf_counter_unit/0` | `erts_internal.erl:553` NIF | Returns `1_000_000_000` |
+| `erts_internal:term_to_string/1,2` | `bif.c:4146` | Returns charlist (NOT binary) |
+| `erts_internal:cmp_term/2` | `bif.c:cmp_term_2` | Returns integer (-1/0/1) |
+| `erts_internal:atomics_new/2` | `erl_bif_atomics.c` | Returns `Repr::Resource` |
+| `atomics:new/2` | via `atomics_new` | Returns `Repr::Resource` |
+| `atomics:get/2`, `put/3`, `add/3` | `atomics.erl` NIF | Correct return shapes |
+| `atomics:add_get/3` | `atomics.erl` NIF | Returns new value (integer) |
+| `atomics:compare_exchange/4` | `atomics.erl` NIF | `ok` on success, actual value on failure |
+| `atomics:info/1` signed | `atomics.erl` NIF | Map with correct `max`/`min`/`size`/`memory` |
+| `prim_buffer:write/2` | `prim_buffer_nif.c::write_nif` | Accepts `erlang:iovec()` |
+
+**Note on `prim_buffer:write/2` argument acceptance:** DREAM accepts
+full iodata (nested iolists, integer bytes). OTP's C NIF uses
+`enif_inspect_iovec` which only accepts `erlang:iovec() = [binary()]`
+-- a flat list of binaries. OTP callers (`prim_file.erl:196,228`)
+always pass `[Data]` where `Data` is a binary, so the OTP wrapper's
+exact call shape is always accepted. DREAM being looser than OTP on
+`write/2` is acceptable since no real caller relies on the `badarg`
+for non-binary iolist elements; the difference is noted here for
+completeness.
+
+### Deferred gaps found
+
+**`erts_internal:get_creation/0`** returns the atom `undefined` in
+OTP for a non-distributed node (`dist.c:5577: if (cr == 0) ret =
+am_undefined`). DREAM returns `1`. Both OTP and DREAM return a
+positive integer for a distributed node. The divergence is safe
+because `dist_util.erl` only calls `get_creation()` on live dist
+connections (`dist_util.erl:697,716`) where the real creation is
+always >= 1. The test in `tests/erts_internal_bifs.rs` accepts either
+shape. v0.6-backlog: fix to return `undefined` when not distributed.
+
+**`erts_internal:no_aux_work_threads/0`** returns `n_schedulers + 1 +
+dirty_alloc_instances` in OTP (33 on a 32-core host). DREAM returns 1.
+The callers in `erlang.erl` use this to count expected reply messages for
+`erlang:memory/0`. Since DREAM has a native `memory/0` BIF (not the
+preloaded `erlang.beam` version), this divergence is not observable on
+the boot path. v0.6-backlog: fix to return the real scheduler count via
+`std::thread::available_parallelism()` + 1.
+
+**`atomics:info/1` unsigned `max` is clamped to `i64::MAX`.** OTP
+returns `18446744073709551615` (2^64-1, a bignum) for unsigned atomics.
+DREAM clamps to `i64::MAX`. Already documented in the v0.5 deferred
+section above; confirmed by the sweep.

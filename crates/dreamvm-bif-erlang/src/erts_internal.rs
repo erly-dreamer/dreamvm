@@ -773,24 +773,76 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
 // erts_internal:term_type/1
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:term_type(Map) -> flatmap | hashmap`.
+/// `erts_internal:term_type(Term) -> atom()`.
 ///
-/// Returns the internal map representation type. Used by `erts_debug.erl` to
-/// walk map internals. DREAM uses a single BTreeMap representation; report
-/// `flatmap` for all maps.
+/// Returns an atom naming the internal representation type of `Term`.  Used by
+/// `erts_debug:size/1` to walk term internals and distinguish flat maps from
+/// hashmap trie nodes; also used internally by `erts_debug:term_type/1`.
 ///
-/// OTP source: `erts/emulator/beam/erl_map.c` (internal BIF).
+/// OTP source: `erts/emulator/beam/erl_map.c` `erts_internal_term_type_1`.
+///
+/// **Return value by input (pinned against OTP 29.0.1):**
+///
+/// | BEAM type       | Atom returned       |
+/// |-----------------|---------------------|
+/// | atom            | `atom`              |
+/// | small integer   | `fixnum`            |
+/// | float           | `hfloat`            |
+/// | nil (`[]`)      | `nil`               |
+/// | non-empty list  | `list`              |
+/// | tuple           | `tuple`             |
+/// | small map       | `flatmap`           |
+/// | large map       | `hashmap`           |
+/// | binary          | `sub_binary`        |
+/// | pid             | `pid`               |
+/// | reference       | `reference`         |
+/// | bignum          | `bignum`            |
+/// | fun (local)     | `fun`               |
+/// | fun (external)  | `export`            |
+///
+/// OTP does NOT raise `badarg` for non-map inputs -- it returns a type atom for
+/// every term.  The previous DREAM implementation incorrectly raised `badarg`
+/// for non-map types (fixing this is what the NIF-surface fabrication sweep
+/// caught: the old code only handled maps because `erts_debug:map_size/3` was
+/// the only known caller, but `erts_internal:term_type/1` is a general BIF).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_type", arity = 1, cost = 1)]
 pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
-    match &term.0 {
-        Repr::Map(_) => Ok(atom_named("flatmap")),
-        // OTP returns `hashmap` for maps backed by the HAMT trie (>32 keys).
-        // DREAM uses `Repr::HamtMap` for the equivalent large-map representation.
-        // OTP source: `erts/emulator/beam/erl_map.c` `erts_internal_term_type_1`.
-        Repr::HamtMap(_) => Ok(atom_named("hashmap")),
-        // Non-map: OTP returns badarg.
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    let type_atom = match &term.0 {
+        Repr::Atom(_) => "atom",
+        Repr::Int(_) => "fixnum",
+        Repr::Float(_) => "hfloat",
+        Repr::Nil => "nil",
+        Repr::Cons(_) => "list",
+        Repr::Tuple(_) => "tuple",
+        Repr::Map(_) => "flatmap",
+        Repr::HamtMap(_) => "hashmap",
+        // All binary variants (heap binary, refc binary, sub-binary) look the
+        // same in DREAM's term model.  OTP distinguishes heap_binary / refc_binary
+        // / sub_binary by the box header; DREAM always reports `sub_binary` (the
+        // most common internal form in OTP as well, and the only form that has
+        // any callers).
+        Repr::Binary(_) => "sub_binary",
+        Repr::Pid(_) => "pid",
+        Repr::Resource(_) => "reference",
+        // BigInt is DREAM's arbitrary-precision integer (OTP calls it `bignum`).
+        Repr::BigInt(_) => "bignum",
+        // OTP distinguishes local funs (`fun`) from external (export/`fun M:F/A`)
+        // funs. DREAM stores both in `Repr::Fun`; the `FunClosure::kind` field
+        // carries the `FunKind::Local` / `FunKind::External` discriminant.
+        Repr::Fun(closure) => match closure.kind {
+            dreamvm_term::FunKind::Local => "fun",
+            dreamvm_term::FunKind::External => "export",
+        },
+        Repr::Port(_) => "port",
+        Repr::Ref(_) => "reference",
+        // Internal sentinels: not valid BEAM terms, should never reach here.
+        Repr::NonValue | Repr::MatchContext(_) => {
+            // Sentinel: guard against impossible states rather than silently
+            // returning a wrong type name.
+            return Err(Exception::badarg_no_interner());
+        }
+    };
+    Ok(atom_named(type_atom))
 }
 
 // ---------------------------------------------------------------------------
@@ -3019,9 +3071,13 @@ mod tests {
         assert_eq!(r, atom_named("flatmap"));
     }
 
+    /// OTP 29.0.1: `erts_internal:term_type(42) -> fixnum` (NOT badarg).
+    /// Fixed by the NIF-surface fabrication sweep (2026-06-12): the old
+    /// implementation incorrectly raised badarg for non-map inputs.
     #[test]
-    fn term_type_non_map_is_badarg() {
-        assert!(bif_erts_internal_term_type_inner(int(1)).is_err());
+    fn term_type_integer_returns_fixnum_not_badarg() {
+        let r = bif_erts_internal_term_type_inner(int(1)).unwrap();
+        assert_eq!(r, atom_named("fixnum"));
     }
 
     // ---- map_to_tuple_keys ----
