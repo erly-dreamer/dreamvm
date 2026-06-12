@@ -669,16 +669,22 @@ above). Two additional NIF-backed functions were absent from DREAM:
   version, honest over PCRE2 impersonation. OTP probe: returns a
   `binary()`. Known consumers: test-only in OTP stdlib; no production
   caller found. Divergence documented in scope doc.
-- `re:internal_run/4` -- NIF-backed (`re.erl:850`); the low-level
-  NIF called by `re.erl`'s `grun2` for the `global` option in
-  `re:run/3`. DREAM's own `re:run/3` BIF handles `global` natively
-  (confirmed: `crates/dreamvm-bif-erlang/src/re.rs`), so the
-  `re.beam` path via `grun`/`internal_run` is bypassed. This gap is
-  latent only: it surfaces if someone calls `re:internal_run/4`
-  directly (exported but documented as internal). No real production
-  caller found. Fix: add stub that delegates to DREAM's `run_inner`
-  with `FirstCall=true`. (P) Classification: **v0.6-IN** (NIF absent;
-  low priority given DREAM bypasses it).
+- ~~`re:internal_run/4`~~ -- RESOLVED. Landed in `src/re.rs` as a thin
+  delegation to `run_inner`. The `FirstCall` 4th arg is ignored: DREAM's
+  `run_inner` is stateless (the global-match position lives in the
+  `{offset, X}` Options element, not in the BIF), so `FirstCall=false`
+  is identical to `FirstCall=true`. OTP source: `re.erl:820` (spec),
+  `:850` (NIF stub), `:1846` (grun2 call site).
+  - **Residual (latent, NEW 2026-06-12): `re` `{offset, N}` option not
+    advanced in `run_inner`.** `parse_run_options` accepts `{offset, X}`
+    but `run_inner` does not advance the scan to position N -- it
+    re-scans from 0. OTP's `grun2` drives the global path by re-calling
+    `internal_run` with `[{offset, X} | Opts]`, relying on the NIF to
+    start at X. DREAM never exercises this because `re:run/3` handles
+    `global` natively inside `run_inner` (grun2 is bypassed), so it is a
+    latent correctness gap only -- it would surface if the `re.beam`
+    `grun2` dispatch path is ever activated. Fix when that path matters:
+    honour `{offset, N}` as a start position in `run_inner`.
 
 `re:grun/3`, `re:urun/3`, `re:ucompile/2` are pure Erlang and auto-
 load; they call `re:run` / `re:compile` which DREAM intercepts. No
