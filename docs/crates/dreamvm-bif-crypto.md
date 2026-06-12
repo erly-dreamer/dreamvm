@@ -270,8 +270,9 @@ accepts two independent digests).
 - **`public_key:pem_entry_decode/2` for encrypted PEM.** DES/AES-encrypted private key PEM
   entries (e.g. `{Cipher, Salt}` third element). Engineering reason: no v0.6 consumer
   provisions encrypted keys via PEM; TLS cert provisioning uses unencrypted PEM.
-- **`public_key:der_decode/2` for PKCS#7/PKCS#8/OCSP/CRL types.** Engineering reason:
+- **`public_key:der_decode/2` for PKCS#7/OCSP/CRL types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
+  (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their inner record shapes.)
 - **Typed extension records in OTPCertificate.** Engineering reason: SAN/SubjectKeyId are
   the only extensions cert-pinning consumers need; raw DER bytes cover that use case.
   Promote when a consumer pattern-matches on parsed extension records.
@@ -340,7 +341,9 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
     Backend: `rsa::pkcs1::DecodeRsaPrivateKey`.
   - `'SubjectPublicKeyInfo'`: returns the inner key (RSAPublicKey tuple
     or `{{'ECPoint', Bytes}, {'namedCurve', OidTuple}}`).
-  - `'ECPrivateKey'`: returns `{'ECPrivateKey', 1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE}`.
+  - `'ECPrivateKey'`: returns `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE, asn1_NOVALUE}`.
+    OTP record (6-tuple): `{version=ecPrivkeyVer1, privateKey, parameters, publicKey, attributes=asn1_NOVALUE}`.
+    OTP ASN.1: `lib/public_key/asn1/ECPrivateKey.asn1`; record: `lib/public_key/include/public_key.hrl:ECPrivateKey`.
     Backend: hand-coded minimal SEC1 DER parser (neither x509-parser nor rsa
     expose SEC1 private key parsing).
   - Unknown types: `error:{badarg, {unknown_type, Asn1Type}}`.
@@ -381,13 +384,15 @@ Shapes match OTP's ASN.1-generated records:
 - **Encrypted PEM entries.** Not implemented. `pem_entry_decode/2` raises
   `error:badarg` for encrypted entries. Engineering reason: no v0.6 consumer
   provisions encrypted private keys via PEM.
-- **PKCS#7 / PKCS#8 / OCSP / CRL / cert-chain validation.** Not in v0.6 scope.
+- **PKCS#7 / OCSP / CRL / cert-chain validation.** Not in v0.6 scope.
   Engineering reason: no acceptance test consumer; cert verification for TLS
   runs in rustls, not OTP's `public_key:pkix_path_validation`.
+  (PKCS#8 `PrivateKeyInfo` is now implemented; RSA and EC keys unwrap to their
+  inner `RSAPrivateKey` / `ECPrivateKey` record shapes.)
 
 ### Tests
 
-8 unit tests in `src/pki.rs` (inside `#[cfg(test)] mod tests`):
+14 unit tests in `src/pki.rs` (inside `#[cfg(test)] mod tests`):
 - `pem_decode_empty_returns_nil`
 - `pem_decode_non_binary_is_badarg`
 - `pem_decode_cert_produces_certificate_entry`
@@ -396,8 +401,13 @@ Shapes match OTP's ASN.1-generated records:
 - `der_decode_cert_returns_otp_cert_record`
 - `der_decode_unknown_type_errors`
 - `verify_rsa_round_trip`
+- `der_decode_private_key_info_rsa_returns_rsa_private_key_record`
+- `der_decode_private_key_info_ecdsa_returns_ec_private_key_record`
+- `der_decode_ec_private_key_sec1_has_otp_shape`
+- `pem_entry_decode_private_key_info_rsa_round_trips`
+- `der_decode_private_key_info_malformed_is_badarg`
 
-Test fixtures generated in-process via `rcgen` (self-signed ECDSA cert)
+Test fixtures generated in-process via `rcgen` (PKCS#8 ECDSA key, self-signed cert)
 and `rsa::RsaPrivateKey::new` (RSA-2048 key pair). No committed .beam fixtures
 required -- these are pure Rust BIF unit tests.
 

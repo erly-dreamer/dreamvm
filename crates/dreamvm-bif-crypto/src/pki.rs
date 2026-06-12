@@ -30,7 +30,7 @@
 //!
 //! - `'RSAPublicKey'`:   `{'RSAPublicKey', Modulus::integer(), PublicExponent::integer()}`
 //! - `'RSAPrivateKey'`:  `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`
-//! - `'ECPrivateKey'`:   `{'ECPrivateKey', 1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE}`
+//! - `'ECPrivateKey'`:   `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE, asn1_NOVALUE}`
 //! - `'OTPCertificate'`: `{'OTPCertificate', OTPTBSCertificate, SigAlg, Sig}`
 //!
 //! OTP sources:
@@ -285,17 +285,29 @@ fn spki_named_curve(spki: &SubjectPublicKeyInfo<'_>) -> Term {
     Term::atom(atom_novalue().clone())
 }
 
-/// `der_decode('ECPrivateKey', Der)` -> `{'ECPrivateKey', 1, PrivKey, Params, PubKey}`
+fn atom_ec_priv_key_ver1() -> &'static Atom {
+    static A: OnceLock<Atom> = OnceLock::new();
+    A.get_or_init(|| Atom::from_utf8(b"ecPrivkeyVer1").expect("ascii"))
+}
+
+/// `der_decode('ECPrivateKey', Der)` -> `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, Params, PubKey, asn1_NOVALUE}`
 ///
 /// Parses SEC1 ECPrivateKey DER manually:
-///   SEQUENCE { INTEGER(version=1), OCTET STRING(key), [0] OID(curve) OPT, [1] BIT STRING(pub) OPT }
+/// `SEQUENCE { INTEGER(version=1), OCTET STRING(key), [0] OID(curve) OPT, [1] BIT STRING(pub) OPT }`
+///
+/// OTP ASN.1 schema: `lib/public_key/asn1/ECPrivateKey.asn1`.
+/// The `version INTEGER { ecPrivkeyVer1(1) }` field decodes to the atom `ecPrivkeyVer1`.
+/// The `attributes [0] ... OPTIONAL` field decodes to `asn1_NOVALUE`.
+/// OTP record `lib/public_key/include/public_key.hrl:ECPrivateKey`:
+/// `{version, privateKey, parameters, publicKey, attributes}` -- 5 fields + tag = 6-tuple.
 fn decode_ec_priv_key(der: &[u8]) -> Result<Term, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
 
     let seq = der_seq(der).map_err(|_| bad())?;
     let mut pos = 0;
 
-    let (ver, adv) = der_int(seq).map_err(|_| bad())?;
+    // Consume the version INTEGER (must be 1 / ecPrivkeyVer1).
+    let (_ver, adv) = der_int(seq).map_err(|_| bad())?;
     pos += adv;
     let (priv_key_bytes, adv) = der_oct_str(&seq[pos..]).map_err(|_| bad())?;
     pos += adv;
@@ -325,13 +337,16 @@ fn decode_ec_priv_key(der: &[u8]) -> Result<Term, Exception> {
         }
     }
 
+    // Match OTP's 6-tuple shape: {tag, version, privateKey, parameters, publicKey, attributes}.
+    // `attributes` is optional in the ASN.1 and OTP always yields `asn1_NOVALUE` for it.
     Ok(record(
         "ECPrivateKey",
         vec![
-            Term(Repr::Int(ver)),
+            Term::atom(atom_ec_priv_key_ver1().clone()), // version = ecPrivkeyVer1 atom
             Term(Repr::Binary(priv_key_bytes.to_vec())),
             params_term,
             pub_key_term,
+            Term::atom(atom_novalue().clone()), // attributes = asn1_NOVALUE
         ],
     ))
 }
@@ -1052,22 +1067,38 @@ mod tests {
 
     #[test]
     fn der_decode_private_key_info_ecdsa_returns_ec_private_key_record() {
+        // OTP probe (OTP 29.0.1):
+        //   public_key:der_decode('PrivateKeyInfo', Der) for a P-256 PKCS#8 key returns:
+        //   {'ECPrivateKey', ecPrivkeyVer1, <<PrivKeyBytes>>,
+        //    {namedCurve, {1,2,840,10045,3,1,7}}, <<PubKeyBytes>>, asn1_NOVALUE}
+        //   tuple_size = 6 (tag + 5 fields).
+        //   OTP record: lib/public_key/include/public_key.hrl ECPrivateKey
+        //     {version, privateKey, parameters, publicKey, attributes}.
         let pkcs8_der = ecdsa_p256_pkcs8_der();
         let result = bif_der_decode_2_inner(
             Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
             Term(Repr::Binary(pkcs8_der)),
         )
         .unwrap();
-        // Must decode to {'ECPrivateKey', 1, PrivKeyBytes, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE}
+        // {'ECPrivateKey', ecPrivkeyVer1, PrivKey, {namedCurve, OidTuple}, PubKey, asn1_NOVALUE}
         let Repr::Tuple(ref f) = result.0 else {
             panic!("expected tuple, got {:?}", result)
         };
-        assert_eq!(f.len(), 5, "ECPrivateKey has tag + 4 fields");
+        assert_eq!(
+            f.len(),
+            6,
+            "ECPrivateKey 6-tuple: tag + version + privkey + params + pubkey + attributes"
+        );
         assert!(
             matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
             "tag must be ECPrivateKey"
         );
-        assert_eq!(f[1], Term(Repr::Int(1)), "version must be 1");
+        // version: ecPrivkeyVer1 atom (OTP ASN.1: INTEGER { ecPrivkeyVer1(1) })
+        assert!(
+            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
+            "version must be atom ecPrivkeyVer1, got {:?}",
+            f[1]
+        );
         assert!(
             matches!(&f[2].0, Repr::Binary(_)),
             "private key must be binary"
@@ -1096,6 +1127,58 @@ mod tests {
             arc_vals,
             vec![1, 2, 840, 10045, 3, 1, 7],
             "P-256 OID arcs must match 1.2.840.10045.3.1.7"
+        );
+        // publicKey may be present as binary or asn1_NOVALUE
+        assert!(
+            matches!(&f[4].0, Repr::Binary(_) | Repr::Atom(_)),
+            "publicKey must be binary or asn1_NOVALUE, got {:?}",
+            f[4]
+        );
+        // attributes = asn1_NOVALUE
+        assert!(
+            matches!(&f[5].0, Repr::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            "attributes must be asn1_NOVALUE, got {:?}",
+            f[5]
+        );
+    }
+
+    #[test]
+    fn der_decode_ec_private_key_sec1_has_otp_shape() {
+        // OTP probe (OTP 29.0.1):
+        //   ECKey = public_key:generate_key({namedCurve, secp256r1}),
+        //   Der = public_key:der_encode('ECPrivateKey', ECKey),
+        //   Decoded = public_key:der_decode('ECPrivateKey', Der),
+        //   tuple_size(Decoded) -> 6
+        //   element(2, Decoded) -> ecPrivkeyVer1  (atom, not integer 1)
+        //   element(6, Decoded) -> asn1_NOVALUE   (attributes field)
+        let pkcs8_der = ecdsa_p256_pkcs8_der();
+        // Extract the inner SEC1 DER from the PKCS#8 wrapper using pkcs8 crate.
+        use pkcs8::der::Decode as _;
+        let pki = pkcs8::PrivateKeyInfo::from_der(&pkcs8_der).unwrap();
+        let sec1_der = pki.private_key.to_vec();
+
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"ECPrivateKey").unwrap()),
+            Term(Repr::Binary(sec1_der)),
+        )
+        .unwrap();
+        let Repr::Tuple(ref f) = result.0 else {
+            panic!("expected tuple, got {:?}", result)
+        };
+        assert_eq!(f.len(), 6, "ECPrivateKey 6-tuple: tag + 5 fields");
+        assert!(
+            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            "tag must be ECPrivateKey"
+        );
+        assert!(
+            matches!(&f[1].0, Repr::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1"),
+            "version must be atom ecPrivkeyVer1 (not integer 1), got {:?}",
+            f[1]
+        );
+        assert!(
+            matches!(&f[5].0, Repr::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            "attributes (field 5) must be asn1_NOVALUE, got {:?}",
+            f[5]
         );
     }
 
