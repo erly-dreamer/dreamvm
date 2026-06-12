@@ -229,3 +229,195 @@ as the baseline docs.
   the per-instruction dispatch path`), young-heap (`perf(gc): young heap
   grows on demand instead of eager 233-slot alloc`), and the
   Task.module->Arc wrapping A1 builds on.
+
+---
+
+## Update 2: post-A2 + K3 (current main)
+
+Re-run of both oracles on current `main` HEAD after two more substrate
+changes landed on top of the Update-1 tree. Same method, same fixtures,
+same release `dream run` path. No source changed; only the release binary
+was rebuilt and the two harnesses re-run. All five throughput workloads
+again produced identical results to `erl` on every run (correctness
+equality check passed throughout) -- the gaps remain pure performance.
+
+### What landed since Update 1 (the changes being measured)
+
+- **A2 -- inline small-int arithmetic fast path** (`perf(interp): inline
+  small-int arithmetic fast path in gc_bif dispatch`). Fast-paths the
+  small-int `+ - * div rem` and the six comparisons directly in the
+  `gc_bif` dispatch, skipping the generic BIF-table double-clone. The
+  authoring agent's own micro-bench measured fib n25 -31.7%, n30 -33.6%,
+  n35 -35.1% (on top of A1). This is the change expected to move fib hard.
+- **K3 -- fire minor GC on heap pressure, not every slot** (`perf(gc):
+  fire minor GC on heap pressure, not every slot`). Sieve minor-GC fires
+  dropped 123 -> 8 (15.4x fewer). The authoring agent noted single-process
+  sieve wall-clock was about the same (~0.78s) but the old per-slot gate
+  spiked to 1.3-1.4s under contention while the new pressure-gated path
+  stays stable.
+
+### Environment
+
+- Date: 2026-06-12.
+- HEAD: current `main` (worktree branch `agent-slot-1`). A2
+  (`perf(interp): inline small-int arithmetic fast path in gc_bif
+  dispatch`) and K3 (`perf(gc): fire minor GC on heap pressure, not every
+  slot`) are both in the measured tree, on top of the Update-1 changes.
+- Host: Linux x86_64, 32 logical CPUs (shared dev box, NOT quiesced).
+- **CONTENTION CAVEAT (important).** Heavy parallel-agent contention
+  throughout. Load average during the *throughput* runs was ~8.5-9.7
+  (15-min avg ~8.9). Load *fell* to ~2-3 by the time the RSS runs ran
+  (siblings drained). To compensate: throughput was run at REPS=11 (median
+  of 11 timed runs, 1 warm-up discarded), three times; RSS twice. Per-row
+  confidence is annotated below.
+- DREAM: release build of `dreamvm-cli`. C BEAM: mise-pinned `erl`, OTP
+  29.0.1. Fixtures: committed `.beam` files (same bytes both VMs load).
+- DREAM start-up floor measured at 3.49 ms this session (subtracted from
+  D-cmp); erl uses an in-process `monotonic_time` compute timer.
+
+### 1. Throughput -- cumulative vs the original 2026-06-12 baseline
+
+Three REPS=11 runs at current HEAD. As in Update 1, DREAM compute (D-cmp)
+is the stable signal; the *ratio* swings more because erl's C-cmp is tiny
+(0.5 ms for sieve, 1.3-1.7 ms for ring, 51-60 ms for fib) and jitters
+under contention. Read D-cmp as DREAM-side truth and the ratio as
+"approximately N x, +/- contention".
+
+DREAM D-cmp (ms), three runs at current HEAD:
+
+| workload   | run 1   | run 2   | run 3   | median  | Update-1 D-cmp | orig baseline D-cmp |
+|------------|---------|---------|---------|---------|----------------|---------------------|
+| ring       |  171.65 |  183.19 |  174.06 |  174.06 |        175.31  |              198.85 |
+| sieve      |  787.19 |  815.48 |  775.30 |  787.19 |        789.41  |              777.49 |
+| factorial  |  388.63 |  400.87 |  391.34 |  391.34 |        443.10  |              433.76 |
+| fib        | 3711.97 | 3757.27 | 3492.63 | 3711.97 |       5000.85  |             6195.25 |
+| gen_server |   29.47 |   31.43 |   35.22 |   31.43 |         31.11  |               32.25 |
+
+Ratio (D-cmp / C-cmp), three runs vs the original 2026-06-12 exact
+baseline:
+
+| workload   | orig baseline | run 1   | run 2   | run 3   | observed range | cumulative move | confidence |
+|------------|---------------|---------|---------|---------|----------------|-----------------|------------|
+| factorial  |         0.68x |   0.58x |   0.60x |   0.61x | 0.58-0.61x     | ~0.68 -> ~0.60x | medium     |
+| gen_server |        17.50x |  14.85x |  12.52x |  19.37x | ~12.5-19.4x    | flat (noise)    | low        |
+| ring       |        98.44x | 105.76x | 107.07x | 132.67x | ~106-133x      | flat (noise)    | low        |
+| fib        |       124.91x |  66.57x |  63.10x |  68.26x | **~63-68x**    | 125x -> ~66x    | high(dir)  |
+| sieve      |      1512.63x | 1558.79x| 1586.54x| 1566.25x| ~1559-1587x    | flat            | medium     |
+
+### 2. The fib headline -- A2 took it from ~97x to ~66x
+
+**This is the big cumulative win.** A2's inline-arithmetic fast path moved
+fib well beyond what A1 alone did.
+
+- DREAM fib(35) compute, cumulative: **6195 ms (orig) -> ~5001 ms (post-A1,
+  Update 1) -> ~3712 ms (now, post-A2)**. The current three-run D-cmp is
+  3712 / 3757 / 3493 ms (median 3712, ~7% spread -- DREAM-side is steady
+  even under load).
+- That is a **~26% further DREAM-side drop on top of A1** (5001 -> 3712 ms)
+  and a **~40% cumulative drop from the original baseline** (6195 -> 3712
+  ms, a 1.67x speedup on the plain call/recursion + small-int-arithmetic
+  hot path).
+- C-BEAM-relative ratio, cumulative: **125x (orig) -> ~97x (post-A1) ->
+  ~66x (now)**. The current band is ~63-68x across the three runs.
+- This is consistent with the A2 agent's own micro-bench (fib n35 -35.1%
+  on top of A1): A1 took fib ~125x -> ~97x (~-22%), A2 took ~97x -> ~66x
+  (a further ~-32% on the ratio). The two dispatch wins compound.
+
+**Confidence:** HIGH on direction and magnitude (the DREAM D-cmp is steady
+to ~7% and dropped from 5001 to 3712 ms -- unambiguously A2). The exact
+*ratio* is ~66x +/- ~3x: erl's fib C-cmp (~51-60 ms) jitters under
+contention, which moves the ratio without DREAM changing. Call it
+**fib ~66x (+/- ~3x), cumulatively down from 125x -- a ~1.9x ratio
+improvement from the TIER-A dispatch work**.
+
+It still FAILS the 1.5x bar by ~44x. The dispatch + arithmetic wins chipped
+the gap nearly in half but did not close it; per-instruction dispatch is
+still the dominant fib bottleneck.
+
+### 3. The other four workloads -- did A2/K3 move them?
+
+- **sieve (~1566x, was ~1513x baseline / ~1450x in Update 1).** K3 changed
+  *when* minor GC fires (15.4x fewer fires), not the list-allocation cost
+  that dominates sieve compute. The single-process D-cmp here (~787 ms) is
+  statistically flat vs both the original baseline (777 ms) and Update 1
+  (789 ms) -- well within run-to-run noise. **K3's value is stability under
+  contention, not single-stream speed**, exactly as its author flagged:
+  the old per-slot gate spiked to 1.3-1.4s under load, the new
+  pressure-gated path holds ~0.78s. This measurement was taken at a
+  moment of lower load, so it cannot independently reproduce the
+  contention-spike-avoidance benefit; the single-stream number is flat,
+  which is the expected and reported outcome. Treat sieve as **flat on
+  raw compute, stabilized under contention** (confidence: medium on the
+  flat-compute claim; the stability claim is taken from K3's authoring
+  measurement, not re-measured here under matched load).
+
+- **factorial (~0.60x, was 0.68x).** factorial PASSES the bar (DREAM is
+  *faster* than C BEAM on bignum multiply). The apparent improvement
+  (D-cmp 434 -> 391 ms, ratio 0.68 -> 0.60x) is partly real-looking but
+  erl's factorial C-cmp also drifted (642-674 ms here vs the baseline's
+  reference), so the ratio shift is mostly erl-side jitter. No A2/K3 change
+  targets the bignum path. Treat factorial as **flat-to-slightly-better,
+  still comfortably PASS** (confidence: medium).
+
+- **gen_server (~12.5-19.4x, was 17.5x) and ring (~106-133x, was 98x)**
+  are the two noisiest rows -- their erl C-cmp is the smallest absolute
+  compute ( gen_server ~1.8-2.5 ms, ring ~1.3-1.7 ms), so contention
+  jitter on the erl side dominates the ratio. Both bands bracket or
+  straddle their baselines. No A2/K3 change targets the message-passing or
+  spawn/schedule paths. Report both as **flat within noise** (confidence:
+  LOW -- do not read a delta into either direction from this batch).
+
+### 4. Memory -- per-idle-proc RSS, cumulative
+
+Two full-ladder runs of `scripts/perf-spawn-rss.sh` (N = 0, 1000, 10000):
+
+| N        | DREAM VmHWM kB (run1 / run2) | DREAM marginal kB/proc | erl marginal kB/proc |
+|----------|------------------------------|------------------------|----------------------|
+| 0 (base) | 13992 / (baseline)           | --                     | --                   |
+| 1000     | 228500 / 228552              | 214.5 / 214.8          | 2.3 / 2.3            |
+| 10000    | 2163216 / 2158656            | 214.9 / 214.5          | 2.4 / 2.4            |
+
+- **DREAM per-proc marginal: ~214.6 kB** (214.5-214.9 across two runs and
+  both N tiers -- a clean linear measurement).
+- **Original baseline (2026-06-12): 248.3 kB/proc. Cumulative delta:
+  248.3 -> ~214.6 kB/proc = -33.7 kB/proc, ~13.6% reduction.**
+- This is essentially identical to the Update-1 figure (214.0 kB/proc).
+  **A2 and K3 do not touch per-process memory** (A2 is dispatch-path, K3
+  is GC-timing), so the memory floor is unchanged from Update 1 -- exactly
+  as expected. The Task.module->Arc (~30 kB) + young-heap grow-on-demand
+  (~4 kB) wins from the prior batch are what this -33.7 kB reflects; this
+  batch neither added to nor eroded them.
+- C BEAM marginal unchanged at ~2.4 kB/proc; DREAM/erl per-proc gap ~89-90x
+  (X-register-file-scale CONTINGENT trigger remains CONFIRMED).
+
+Confidence: HIGH. Two runs agree to ~0.4 kB; both N tiers agree; the figure
+matches the independently-noted Update-1 measurement.
+
+### 5. Cumulative summary -- the TIER-A dispatch arc
+
+| metric            | orig baseline | post-A1 (Update 1) | now (post-A2/K3) | cumulative move        |
+|-------------------|---------------|--------------------|------------------|------------------------|
+| fib ratio         |        ~125x  |             ~97x   |     **~66x**     | 125x -> 66x (~1.9x)    |
+| fib DREAM D-cmp   |     6195 ms   |          5001 ms   |   **3712 ms**    | -40% (1.67x faster)    |
+| per-proc RSS      |    248.3 kB   |          214.0 kB  |   **214.6 kB**   | -33.7 kB (~13.6%)      |
+| sieve ratio       |       ~1513x  |            ~1450x  |     ~1566x       | flat (K3 = stability)  |
+| factorial ratio   |        0.68x  |             0.68x  |     ~0.60x       | flat-to-better, PASS   |
+| ring ratio        |        98x    |              ~98x  |     ~106-133x    | flat within noise      |
+| gen_server ratio  |        17.5x  |              ~17x  |     ~12.5-19.4x  | flat within noise      |
+
+**Headline: the TIER-A dispatch wins (A1 cur_module hoist + A2 inline
+small-int arithmetic) took fib from 125x to ~66x off C BEAM (~1.9x ratio
+improvement, -40% DREAM-side compute); the memory wins from the prior
+batch hold at ~248 -> ~214.6 kB/proc; sieve's K3 change is a
+contention-stability win, not a raw-compute win, and reads flat on
+single-stream compute as expected.** No workload crossed the 1.5x bar
+(factorial already passed it); fib's gap to the bar narrowed from ~123x to
+~44x. No harness failures, no ENOSPC, no correctness mismatches this
+session.
+
+**Confidence ledger:** fib cumulative drop = HIGH (steady DREAM D-cmp);
+exact fib ratio = ~66x +/- ~3x (erl-side jitter); RSS = HIGH; sieve raw
+compute = medium-flat (stability claim inherited from K3 author, not
+re-measured under matched load); factorial = medium (flat-to-better,
+PASS); ring + gen_server = LOW (noisiest rows, report flat, claim no
+delta).
