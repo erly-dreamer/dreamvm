@@ -282,6 +282,34 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   when `creation == erts_this_node->creation` or `creation == 0` (sentinel for
   pre-EPMD / already-stripped terms).
 
+- **Cross-node demonitor / alias ref-creation round-trip -- RESOLVED (v0.6).**
+  The ref analogue of the pid stale-check above. DREAM mints
+  monitor / alias / `make_ref` refs creation-0 (via `fresh_ref`), and
+  `monitors_in` / `alias_table` key on that `(node, creation = 0, ids)` shape.
+  On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD creation
+  onto a local ref; a peer that bounces the ref back in a `DOP_DEMONITOR_P`,
+  `DOP_ALIAS_SEND`, or an ALTACT alias-exit hands DREAM a ref carrying the EPMD
+  creation, so a lookup keyed on the wire ref *missed* the creation-0 entry
+  (a leaked monitor that fires a spurious DOWN, or a silently-dropped alias
+  message). `collect_dist_events` now runs every inbound demonitor / alias ref
+  through `normalize_inbound_ref(ref, local_creation)` -- the ref sibling of
+  `normalize_inbound_pid` -- before pushing the `DistEvent`, so the downstream
+  `monitors_in.remove` / `alias_table.get` hits the creation-0 key. A
+  stale-incarnation ref (`creation != local_creation`, node registered) is
+  left unchanged: it must NOT be force-re-keyed into a live entry, and the
+  miss is the correct no-op. The legacy `route_message` path strips
+  unconditionally (`strip_ref_creation`), matching its existing unconditional
+  pid `strip_creation` (a no-op removal / lookup miss is harmless there).
+  OTP source: `external.c::dec_is_this_node` (`external.c:3107`) accepts an
+  inbound ref as internal only when `sysname == erts_this_node->sysname &&
+  creation == erts_this_node->creation` (or the `INTERNAL_LOCAL_SYSNAME`
+  sentinel); the `NEWER_REFERENCE_EXT` decode (`external.c:4769`) then
+  `make_internal_ref`s it, *dropping the creation* so the monitor/alias tree
+  keys on the id words alone (`dist.c:2444` `erts_monitor_tree_lookup`). A
+  foreign creation stays external and never matches a local entry. DREAM
+  performs the equivalent normalization at the collect boundary instead of
+  decode time. (2-node daemon differential verification routed to backlog.)
+
 ## BEAM-compat deviations (known gaps)
 
 - **SEND/SEND_SENDER: no wakeup for Waiting processes -- RESOLVED at C2 fix-pass.**

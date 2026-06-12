@@ -34,7 +34,7 @@ use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::error::DistError;
 use crate::term_conv::etf_to_dream;
@@ -136,6 +136,79 @@ pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<
 /// See `normalize_inbound_pid` for the authoritative OTP reference.
 pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
+}
+
+/// Normalize an inbound-from-dist local monitor/alias ref to the creation-0
+/// key shape `monitors_in` / `alias_table` are keyed under.
+///
+/// DREAM mints monitor / alias / `make_ref` refs creation-0 via `fresh_ref`,
+/// and the lookup tables key on that exact `(node, creation = 0, ids)` shape.
+/// On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD creation
+/// onto a local ref; when a peer bounces that ref back in a DOP_DEMONITOR_P,
+/// DOP_ALIAS_SEND, or an ALTACT alias-exit, the inbound ref carries the EPMD
+/// creation. A lookup keyed on the wire ref then MISSES the creation-0 entry --
+/// the same failure the timer-ref fix established for `make_ref`-keyed timers.
+///
+/// This is the ref analogue of [`normalize_inbound_pid`], with one disposition
+/// difference: a ref the demonitor/alias path cannot resolve is a *harmless
+/// no-op* (the lookup misses and nothing is removed / delivered), not a dropped
+/// signal. So a stale-incarnation or foreign-node ref is returned **unchanged**
+/// rather than mapped to `None`: it still will not match a live entry, which is
+/// exactly OTP's behaviour (an external ref never keys an internal monitor).
+///
+/// # Rules (`creation` is the inbound ref's creation)
+///
+/// | ref.creation() | local_creation | outcome |
+/// |---|---|---|
+/// | 0 | any | accept as-is -- already the canonical key shape |
+/// | N > 0 | 0 | re-mint creation 0 -- node not yet EPMD-registered; treat as live |
+/// | N > 0 | N (match) | re-mint creation 0 -- current incarnation, wire round-trip |
+/// | N > 0 | M != N | leave unchanged -- stale incarnation; lookup misses (no-op) |
+///
+/// # OTP source
+///
+/// `external.c::dec_is_this_node` (`external.c:3107`) accepts an inbound ref as
+/// *internal* iff `sysname == erts_this_node->sysname && creation ==
+/// erts_this_node->creation` (or the `INTERNAL_LOCAL_SYSNAME` sentinel). The
+/// `NEWER_REFERENCE_EXT` decode (`external.c:4769`) then calls `make_internal_ref`
+/// for an internal ref, **dropping the creation** so the monitor/alias tree keys
+/// on the id words alone (`dist.c:2444` `erts_monitor_tree_lookup`). A foreign
+/// creation stays external and never matches a local entry. DREAM performs the
+/// equivalent normalization at the collect boundary instead of decode time --
+/// the same place [`normalize_inbound_pid`] strips inbound pids.
+pub(crate) fn normalize_inbound_ref(ref_: ErlRef, local_creation: u32) -> ErlRef {
+    let creation = ref_.creation();
+
+    // creation=0: already the canonical key shape.
+    if creation == 0 {
+        return ref_;
+    }
+
+    // A stamped creation that does not match the current incarnation (and the
+    // node IS registered) is a stale/foreign ref: leave it so the lookup misses.
+    // `local_creation == 0` means the node is not yet EPMD-registered, so any
+    // stamped ref is treated as live (cannot distinguish stale from current).
+    if local_creation != 0 && creation != local_creation {
+        return ref_;
+    }
+
+    // Wire round-trip shape: strip the stamped creation back to the creation-0
+    // key the entry was registered under. `Ref::new` only errors on an
+    // out-of-range id-word count, which `ref_` already satisfies; fall back to
+    // the original on the impossible error rather than panicking on the route
+    // path (a lookup miss is the worst case).
+    ErlRef::new(ref_.node().clone(), 0, ref_.ids()).unwrap_or(ref_)
+}
+
+/// Strip a ref's creation unconditionally, for the legacy `route_message`
+/// path which has no `local_creation` to compare against.
+///
+/// The ref analogue of [`strip_creation`]: used only on demonitor / alias
+/// *removal* and *lookup* sites where a ref that does not match a live entry is
+/// a harmless no-op. The live daemon path ([`collect_dist_events`]) uses
+/// [`normalize_inbound_ref`] with real stale-incarnation detection instead.
+fn strip_ref_creation(ref_: &ErlRef) -> ErlRef {
+    ErlRef::new(ref_.node().clone(), 0, ref_.ids()).unwrap_or_else(|_| ref_.clone())
 }
 
 /// Structured trace for pg / data_publisher protocol payloads at the router
@@ -622,7 +695,9 @@ pub fn collect_dist_events(
                 // happened to be re-spawned with the same id+serial.
                 inbox.push(DistEvent::DemonitorP {
                     to: strip_creation(watched.clone()).into(),
-                    ref_: ref_.clone().into(),
+                    // Normalize the wire ref to the creation-0 `monitors_in` key
+                    // shape; a bounced-back monitor ref carries the EPMD creation.
+                    ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                 });
                 Ok(true)
             }
@@ -634,7 +709,7 @@ pub fn collect_dist_events(
                 // name-keyed monitor by ref and deletes it.
                 inbox.push(DistEvent::DemonitorPName {
                     name: name.as_str().to_owned(),
-                    ref_: ref_.clone().into(),
+                    ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                 });
                 Ok(true)
             }
@@ -757,7 +832,9 @@ pub fn collect_dist_events(
         DistMessage::AliasSend { alias, message, .. } => match etf_to_dream(message, atom_table) {
             Ok(dream_msg) => {
                 inbox.push(DistEvent::AliasSend {
-                    alias: alias.clone().into(),
+                    // Normalize the wire alias ref to the creation-0 key the
+                    // alias was registered under in `alias_table`.
+                    alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                     msg: dream_msg,
                 });
                 Ok(true)
@@ -930,7 +1007,7 @@ pub fn collect_dist_events(
                     match etf_to_dream_checked(payload, atom_table)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
-                                alias: alias.clone().into(),
+                                alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                                 msg: dream_msg,
                             });
                             Ok(true)
@@ -987,7 +1064,7 @@ pub fn collect_dist_events(
                     let reason_term = etf_to_dream(payload, atom_table)
                         .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
                     inbox.push(DistEvent::AliasExit {
-                        alias: alias.clone().into(),
+                        alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                         from: from.clone().into(),
                         reason: reason_term,
                     });
@@ -2263,7 +2340,9 @@ pub fn route_message(
                 // Strip EPMD creation before table lookup (see `strip_creation`).
                 let key = strip_creation(watched);
                 if let Some(proc) = table.get_mut(&key) {
-                    proc.monitors_in.remove(&ref_);
+                    // The wire ref carries the EPMD creation; `monitors_in` keys
+                    // on the creation-0 mint shape. Strip before removal.
+                    proc.monitors_in.remove(&strip_ref_creation(&ref_));
                     RouteOutcome::MonitorRemoved { to: key }
                 } else {
                     // Target already gone: nothing to remove, nothing to reply
@@ -2439,8 +2518,10 @@ pub fn route_message(
         DistMessage::AliasSend { alias, message, .. } => {
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    // `alias_table` keys on `erly_symbols::Ref`.
-                    if let Some(owner) = table.alias_table.get(&alias).cloned()
+                    // `alias_table` keys on the creation-0 mint shape; the wire
+                    // alias ref carries the EPMD creation -- strip before lookup.
+                    let alias_key = strip_ref_creation(&alias);
+                    if let Some(owner) = table.alias_table.get(&alias_key).cloned()
                         && table.deliver_external(&owner, dream_msg)
                     {
                         return RouteOutcome::Delivered { to: owner };
@@ -2519,7 +2600,8 @@ pub fn route_message(
                     // Alias-targeted message: same resolution as DOP_ALIAS_SEND.
                     match etf_to_dream(&payload, atom_table) {
                         Ok(dream_msg) => {
-                            if let Some(owner) = table.alias_table.get(&alias).cloned()
+                            let alias_key = strip_ref_creation(&alias);
+                            if let Some(owner) = table.alias_table.get(&alias_key).cloned()
                                 && table.deliver_external(&owner, dream_msg)
                             {
                                 return RouteOutcome::Delivered { to: owner };
@@ -2556,7 +2638,8 @@ pub fn route_message(
                     // `erts_proc_sig_send_dist_exit`, which resolves it to the
                     // owner at delivery time (`dist.c:2649-2683`). A
                     // deregistered / unaliased ref is a no-op.
-                    let Some(owner) = table.alias_table.get(&alias).cloned() else {
+                    let alias_key = strip_ref_creation(&alias);
+                    let Some(owner) = table.alias_table.get(&alias_key).cloned() else {
                         return RouteOutcome::Dropped;
                     };
                     let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
@@ -4116,6 +4199,100 @@ mod tests {
         );
     }
 
+    /// End-to-end: a cross-node DEMONITOR_P whose ref was minted creation-0
+    /// locally, stamped with the EPMD creation on the way out, and bounced back
+    /// by the peer, removes the local `monitors_in` entry once collect +
+    /// apply run. This is the cross-node demonitor-via-bounced-ref path the
+    /// chunk targets: before normalization the wire ref (creation N) missed the
+    /// creation-0 key and the monitor leaked.
+    #[test]
+    fn collect_then_apply_demonitor_p_removes_via_wire_round_tripped_ref() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watched = spawn_pid(&mut table);
+        let watcher = make_erl_pid("watcher@host");
+
+        // The monitor was recorded keyed on the creation-0 mint shape (what
+        // `fresh_ref` produces and `monitors_in` stores).
+        let minted_ref = ErlRef::new(watched.node().clone(), 0, &[321]).unwrap();
+        table
+            .get_mut(&watched)
+            .unwrap()
+            .monitors_in
+            .insert(minted_ref.clone(), watcher);
+
+        // The peer bounces back the ref it received -- node stamped to the live
+        // identity, creation stamped to the EPMD value 7, watched pid likewise
+        // carrying the live creation.
+        let watched_wire = ErlPid::new(watched.node().clone(), watched.id(), watched.serial(), 7);
+        let wire_ref = ErlRef::new(watched.node().clone(), 7, &[321]).unwrap();
+
+        let msg = DistMessage::DemonitorP {
+            from: make_erl_pid("watcher@host"),
+            to: MonitorTarget::Pid(watched_wire),
+            ref_: wire_ref,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&msg, &at, &tx, 7).unwrap());
+        drop(tx);
+
+        let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
+        assert_eq!(
+            outcome.delivered, 1,
+            "the bounced-ref demonitor must resolve and remove the monitor"
+        );
+        assert!(
+            !table
+                .get(&watched)
+                .unwrap()
+                .monitors_in
+                .contains_key(&minted_ref),
+            "the creation-0 monitor entry must be removed by the wire-ref demonitor"
+        );
+    }
+
+    /// End-to-end: a cross-node ALIAS_SEND whose alias ref was minted
+    /// creation-0 and bounced back stamped delivers to the alias owner. Before
+    /// normalization the wire alias ref (creation N) missed the creation-0
+    /// `alias_table` key and the message was silently dropped.
+    #[test]
+    fn collect_then_apply_alias_send_delivers_via_wire_round_tripped_ref() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let owner = spawn_pid(&mut table);
+
+        // The alias was registered keyed on the creation-0 mint shape.
+        let minted_alias = ErlRef::new(owner.node().clone(), 0, &[654]).unwrap();
+        table
+            .alias_table
+            .insert(minted_alias.clone(), owner.clone());
+
+        // The peer bounces back the alias ref stamped with the EPMD creation.
+        let wire_alias = ErlRef::new(owner.node().clone(), 7, &[654]).unwrap();
+
+        let msg = DistMessage::AliasSend {
+            from: make_erl_pid("sender@host"),
+            alias: wire_alias,
+            message: EtfTerm::Integer(7),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&msg, &at, &tx, 7).unwrap());
+        drop(tx);
+
+        let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
+        assert_eq!(
+            outcome.delivered, 1,
+            "the bounced-ref alias send must resolve the owner and deliver"
+        );
+    }
+
     /// `DemonitorP` against a dead pid does NOT count (no-op per OTP).
     #[test]
     fn apply_demonitor_p_to_dead_pid_does_not_count() {
@@ -4582,6 +4759,235 @@ mod tests {
                 );
             }
             other => panic!("expected DistEvent::AliasExit; got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-node demonitor / alias ref-creation round-trip (this chunk)
+    // -----------------------------------------------------------------------
+    //
+    // DREAM mints monitor/alias/make_ref refs creation-0 via `fresh_ref`, and
+    // `monitors_in` / `alias_table` key on that exact (node, creation=0, ids)
+    // shape. On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD
+    // creation onto a local ref; when a peer bounces that ref back in a
+    // DOP_DEMONITOR_P, DOP_ALIAS_SEND, or an ALTACT alias-exit, the inbound ref
+    // carries the EPMD creation (e.g. 9), so a lookup keyed on the wire ref
+    // MISSES the creation-0 entry -- exactly the timer-ref bug.
+    //
+    // OTP harmonises this at decode: `dec_is_this_node` (`external.c:3107`)
+    // accepts an inbound ref as *internal* iff `sysname == this_node &&
+    // creation == this_node->creation` (or the INTERNAL_LOCAL_SYSNAME sentinel),
+    // and `make_internal_ref` then drops the creation so the internal
+    // monitor/alias tree (`erts_monitor_tree_lookup`, `dist.c:2444`) keys on the
+    // ids alone. DREAM performs the equivalent normalization at the collect
+    // boundary -- the same place inbound pids are stripped -- via
+    // `normalize_inbound_ref`. These tests drive the boundary directly with a
+    // wire-round-tripped ref and assert the pushed `DistEvent` carries the
+    // canonical creation-0 key shape.
+
+    /// A ref minted creation-0 locally, then stamped with the EPMD creation by
+    /// `LocalNodeIdentity::resolve` on the way out -- the shape a peer bounces
+    /// back. Node atom is the live node (matching `LocalNodeIdentity`'s stamp).
+    fn wire_round_tripped_ref(local_node: &str, creation: u32, id: u32) -> ErlRef {
+        let node = local_node.parse::<ErlAtom>().unwrap();
+        ErlRef::new(node, creation, &[id]).expect("valid ref")
+    }
+
+    /// `DEMONITOR_P` (pid target) carrying a wire-round-tripped ref normalizes
+    /// the ref to its creation-0 key shape so the downstream `monitors_in`
+    /// removal hits. Before the fix the ref kept the EPMD creation and the
+    /// removal missed -- a leaked monitor that fires a spurious DOWN on exit.
+    #[test]
+    fn collect_demonitor_p_normalizes_wire_round_tripped_ref() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let watched = make_erl_pid("nonode@nohost");
+        let watcher = make_erl_pid("watcher@host");
+        // local_creation = 7 (the current EPMD incarnation); the inbound ref was
+        // stamped with creation 7 on the way out and bounced back.
+        let wire_ref = wire_round_tripped_ref("dream@host", 7, 64);
+
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Pid(watched),
+            ref_: wire_ref.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        drop(tx);
+
+        assert!(pushed, "DEMONITOR_P must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::DemonitorP { ref_: r, .. } => {
+                assert_eq!(
+                    r.inner().creation(),
+                    0,
+                    "wire ref creation must be normalized to the creation-0 key shape"
+                );
+                assert_eq!(r.inner().ids(), &[64], "ref id words preserved");
+            }
+            other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
+        }
+    }
+
+    /// `DEMONITOR_P` (name target) carrying a wire-round-tripped ref normalizes
+    /// the ref before pushing `DemonitorPName`, so the scheduler drain's
+    /// `monitors_in.remove` hits the creation-0 entry.
+    #[test]
+    fn collect_demonitor_p_name_normalizes_wire_round_tripped_ref() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let watcher = make_erl_pid("watcher@host");
+        let wire_ref = wire_round_tripped_ref("dream@host", 7, 65);
+
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"named_server").unwrap()),
+            ref_: wire_ref.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        drop(tx);
+
+        assert!(pushed, "DEMONITOR_P name target must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::DemonitorPName { ref_: r, .. } => {
+                assert_eq!(
+                    r.inner().creation(),
+                    0,
+                    "wire ref creation must be normalized to the creation-0 key shape"
+                );
+                assert_eq!(r.inner().ids(), &[65], "ref id words preserved");
+            }
+            other => panic!("expected DistEvent::DemonitorPName; got {other:?}"),
+        }
+    }
+
+    /// `DOP_ALIAS_SEND` carrying a wire-round-tripped alias ref normalizes the
+    /// ref before pushing `AliasSend`, so the `alias_table` lookup hits the
+    /// creation-0 key the alias was registered under.
+    #[test]
+    fn collect_alias_send_normalizes_wire_round_tripped_ref() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+        let wire_ref = wire_round_tripped_ref("dream@host", 7, 88);
+
+        let msg = DistMessage::AliasSend {
+            from: sender,
+            alias: wire_ref.clone(),
+            message: EtfTerm::Integer(42),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        drop(tx);
+
+        assert!(pushed, "ALIAS_SEND must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::AliasSend { alias, .. } => {
+                assert_eq!(
+                    alias.inner().creation(),
+                    0,
+                    "wire alias ref creation must be normalized to the creation-0 key shape"
+                );
+                assert_eq!(alias.inner().ids(), &[88], "alias ref id words preserved");
+            }
+            other => panic!("expected DistEvent::AliasSend; got {other:?}"),
+        }
+    }
+
+    /// ALTACT alias-targeted EXIT carrying a wire-round-tripped alias ref
+    /// normalizes the ref before pushing `AliasExit`, so the drain's
+    /// `alias_table` lookup resolves the owner.
+    #[test]
+    fn collect_altact_alias_exit_normalizes_wire_round_tripped_ref() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+        let wire_ref = wire_round_tripped_ref("dream@host", 7, 99);
+
+        let msg = DistMessage::AltactSigSend {
+            from: sender,
+            to: AltactTarget::Alias(wire_ref.clone()),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        drop(tx);
+
+        assert!(pushed, "ALTACT alias-exit must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::AliasExit { alias, .. } => {
+                assert_eq!(
+                    alias.inner().creation(),
+                    0,
+                    "wire alias ref creation must be normalized to the creation-0 key shape"
+                );
+                assert_eq!(alias.inner().ids(), &[99], "alias ref id words preserved");
+            }
+            other => panic!("expected DistEvent::AliasExit; got {other:?}"),
+        }
+    }
+
+    /// A wire-round-tripped ref carrying a creation that does NOT match the
+    /// current incarnation (a previous/future restart) is left unchanged -- it
+    /// must NOT be force-normalized into the live creation-0 key shape, because
+    /// it does not name a live local monitor/alias. OTP keeps such a ref
+    /// *external* (`dec_is_this_node` rejects the mismatched creation), so the
+    /// lookup misses, which is correct. This mirrors the timer-ref fix's
+    /// stale-incarnation rejection.
+    #[test]
+    fn collect_demonitor_p_leaves_stale_incarnation_ref_unnormalized() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let watched = make_erl_pid("nonode@nohost");
+        let watcher = make_erl_pid("watcher@host");
+        // Inbound creation 3 while the current incarnation is 7: stale.
+        let stale_ref = wire_round_tripped_ref("dream@host", 3, 64);
+
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Pid(watched),
+            ref_: stale_ref.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        drop(tx);
+
+        assert!(pushed, "DEMONITOR_P still pushes (lookup miss is a no-op)");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::DemonitorP { ref_: r, .. } => {
+                assert_eq!(
+                    r.inner().creation(),
+                    3,
+                    "stale-incarnation ref must NOT be normalized to creation 0"
+                );
+            }
+            other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
         }
     }
 

@@ -187,18 +187,32 @@ Per `docs/stewardship/scope-and-completeness.md`:
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
   reconnects. Promote when a real consumer hits it.
-- **Cross-node monitor `{alias, demonitor}` semantics.** Remaining:
-  the cross-node *demonitor via alias ref* path, plus verifying
-  `DOP_ALIAS_SEND` carries alias refs across reconnects (alias
-  delivery itself is wired both directions). Concrete new evidence
-  (2026-06-12 timer-ref fix): monitor / alias / `make_ref` refs are
-  minted creation-0 via `fresh_ref()`, and the dist encode stamps the
-  EPMD creation, so any full-`ErlRef`-keyed lookup fed a
-  wire-round-tripped ref (cross-node demonitor with a bounced ref,
-  alias-table lookups for inbound alias sends) misses exactly the way
-  timer refs did. The timer fix's `normalize_timer_ref_for_lookup`
-  shape (re-mint live-creation refs to the key form; reject stale
-  incarnations per `dec_is_this_node`) is the template.
+- **Cross-node monitor `{alias, demonitor}` semantics. DONE
+  (lookup-boundary normalization).** The cross-node *demonitor via
+  alias/monitor ref* path and the `DOP_ALIAS_SEND` / ALTACT alias-ref
+  lookups now survive the creation-stamp round-trip. Root cause was
+  exactly the timer-ref bug: monitor / alias / `make_ref` refs are
+  minted creation-0 via `fresh_ref()`, the dist encode
+  (`LocalNodeIdentity::resolve`) stamps the EPMD creation, and a peer
+  bouncing the ref back fed a wire-stamped ref into `monitors_in` /
+  `alias_table` (creation-0 keys) -- a miss (leaked monitor / dropped
+  alias message). Fix: `dreamvm-distribution::normalize_inbound_ref`
+  (the ref sibling of `normalize_inbound_pid`) runs at the
+  `collect_dist_events` boundary for `DemonitorP` / `DemonitorPName` /
+  `AliasSend` / `AliasExit`, re-minting a live-creation ref to the
+  creation-0 key shape and leaving a stale-incarnation ref unchanged
+  (lookup miss = correct no-op), per OTP `dec_is_this_node` /
+  `NEWER_REFERENCE_EXT` `make_internal_ref`. Legacy `route_message`
+  strips unconditionally (`strip_ref_creation`). Red-before-green unit
+  + collect->apply tests in `router.rs`; scope docs updated.
+  - **Residual (deferred): 2-node daemon differential verification.**
+    The fix is driven + asserted at the lookup boundary (synthesized
+    wire-round-tripped ref -> assert removal / delivery). A true
+    two-node daemon test that mints a real alias/monitor, bounces the
+    ref through a live peer, and asserts cross-node demonitor +
+    alias-send against C BEAM is the heavier, still-open form -- a
+    candidate when the acceptance harness next grows (pairs with the
+    timer-ref two-node residual below).
 - **Timer surface residuals** (2026-06-12 fix follow-ons): no
   two-node acceptance test bounces a timer ref through a peer and
   cancels (candidate when the acceptance harness next grows);

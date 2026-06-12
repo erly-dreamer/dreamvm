@@ -103,6 +103,20 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   reply now carries the watched NAME: `NoprocReply` gained
   `watched_name: Option<String>` so the daemon's wire reply names the monitored
   name in the `Watched` slot (`{Name, Node}` DOWN), matching OTP `dist.c:2407`.
+
+  **Demonitor / alias ref-creation round-trip (v0.6):** the `DemonitorP`,
+  `DemonitorPName`, `AliasExit`, and `AliasSend` drain arms key on the ref
+  carried in the `DistEvent` (`monitors_in.remove(ref)` / `alias_table.get(ref)`).
+  DREAM mints those refs creation-0; a peer bounces them back stamped with the
+  EPMD creation. The drain arms trust an already-normalized ref because
+  `dreamvm-distribution::collect_dist_events` runs every inbound demonitor /
+  alias ref through `normalize_inbound_ref` (the ref sibling of the inbound-pid
+  strip) before the `DistEvent` is pushed, so the lookup sees the creation-0 key
+  shape the entry was registered under. No ref normalization lives in the drain
+  itself -- it is upstream at the collect boundary, the same place inbound pids
+  are stripped. See `docs/crates/dreamvm-distribution.md` (the
+  "Cross-node demonitor / alias ref-creation round-trip" entry) for the OTP
+  `dec_is_this_node` / `NEWER_REFERENCE_EXT` decode reference.
 - Reduction-budget preemption: `fcalls` is reset to `SLOT_BUDGET` at
   the start of each slot; the result of `Dispatcher::run()` determines
   whether the process exits, raises, or (at v0.3+) yields mid-run.
