@@ -4304,7 +4304,82 @@ fn dispatch_erlang_runtime_bif(
                 None => Some(Err(Exception::badarg_no_interner())),
             }
         }
+        // erlang:halt/{0,1,2} -- flush=true integer-status path.
+        //
+        // OTP's `halt_2` defaults to `flush=true` (halt/0, halt/1-integer,
+        // halt/2 unless `{flush,false}`). flush=true drains pending io before
+        // the OS exit (`exit()` flushes stdio + `erts_exit_flush_async`
+        // drains async ports); flush=false exits immediately (`_exit()`).
+        // Crucially, halt does NOT run the `init:stop` application-shutdown
+        // walk -- it sets the halting flag and exits once io drains.
+        //
+        // DREAM honours flush=true by arming the scheduler's halt-drain (the
+        // same `ProcessBifCtx::halt_request` -> `SchedulerIo::pending_halt`
+        // channel `init:stop` uses), which surfaces `HaltRequested(code)` once
+        // the run queue reaches quiescence (or a slot budget expires). That
+        // gives still-runnable processes -- e.g. the shell printing output
+        // after `halt()` -- their slots before the VM exits, matching OTP's
+        // observable flush. No application-shutdown walk runs: arming the
+        // drain is purely an io-quiescence wait.
+        //
+        // flush=false, the `abort` atom, and the crash-dump slogan form fall
+        // through (`None`) to the registered `erlang:halt` BIF body, which
+        // exits immediately (the OTP `_exit()` / `abort()` / `ERTS_DUMP_EXIT`
+        // paths). Off-slot callers (no `ProcessBifCtx`) never reach this
+        // intercept and also take the immediate BIF body.
+        //
+        // OTP source: `erts/emulator/beam/bif.c` `halt_2`;
+        //             `erts/emulator/beam/erl_process.c` `erts_halt`;
+        //             `erts/emulator/beam/erl_init.c` `system_cleanup`.
+        ("halt", 0) => maybe_arm_halt_drain(ctx, &Term(Repr::Int(0)), &Term(Repr::Nil)),
+        ("halt", 1) => maybe_arm_halt_drain(ctx, &args[0], &Term(Repr::Nil)),
+        ("halt", 2) => maybe_arm_halt_drain(ctx, &args[0], &args[1]),
         _ => None,
+    }
+}
+
+/// Decide whether an `erlang:halt` call routes through the scheduler's
+/// halt-drain (flush=true integer status) or falls through to the immediate-
+/// exit BIF body (`None`).
+///
+/// Returns:
+/// - `Some(Ok(ok))` -- flush=true + integer status: the drain is armed via
+///   `ctx.halt_request`; the halt surfaces at run-queue quiescence. The caller
+///   sees `ok` (it is about to be torn down with the VM).
+/// - `Some(Err(badarg))` -- malformed status or options (OTP `badarg`),
+///   propagated before any exit so a bad `halt/2` call raises rather than
+///   killing the VM.
+/// - `None` -- flush=false / `abort` / slogan, or no scheduler drain handle:
+///   fall through to the registered `erlang:halt` BIF for an immediate exit.
+fn maybe_arm_halt_drain(
+    ctx: &mut ProcessBifCtx<'_>,
+    status: &Term,
+    options: &Term,
+) -> Option<Result<Term, Exception>> {
+    // Validate options first (OTP order: bad options raise before status is
+    // examined) and learn the effective flush flag.
+    let flush = match dreamvm_bif_erlang::parse_halt_options(options) {
+        Ok(flush) => flush,
+        Err(exc) => return Some(Err(exc)),
+    };
+    if !flush {
+        // flush=false: immediate exit. Fall through to the BIF body.
+        return None;
+    }
+    match dreamvm_bif_erlang::parse_halt_status(status) {
+        // Integer status + flush=true: arm the drain so pending io flushes.
+        Ok(dreamvm_bif_erlang::HaltAction::ExitCode(code)) => {
+            let req = ctx.halt_request.as_deref_mut()?;
+            *req = Some(code);
+            Some(Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
+            )))
+        }
+        // `abort` and the slogan form are not flushed through the drain (OTP:
+        // abort() / ERTS_DUMP_EXIT exit immediately); fall through to the BIF.
+        Ok(_) => None,
+        // Malformed status (negative int, bad charlist, wrong type): badarg.
+        Err(exc) => Some(Err(exc)),
     }
 }
 
@@ -7588,6 +7663,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// `erlang:halt` flush-drain intercept for the dynamic-apply sites.
+    ///
+    /// The `apply/3`, `Apply`, and `ApplyLast` paths resolve a registered
+    /// static BIF (`bif_table.lookup`) *before* the runtime intercept, so a
+    /// plain `erlang:halt` -- which IS in `BIF_REGISTRY` -- would take the
+    /// immediate `process::exit` BIF body and never reach the halt-drain
+    /// intercept in `dispatch_erlang_runtime_bif`. `erl_eval` routes every
+    /// shell call through apply, so `io:format("bye~n"), halt().` at the
+    /// `dream erl` prompt hits exactly this path. Without arming the drain
+    /// here, the REPL's pending output is dropped -- the BEAM-compat
+    /// divergence this chunk fixes.
+    ///
+    /// Fires only for `erlang:halt/{0,1,2}`; consults the same runtime
+    /// intercept the CallExt path uses (which arms the scheduler halt-drain
+    /// for flush=true integer status). Returns:
+    /// - `Some(Ok(ok))` -- drain armed; caller stores `ok` and continues
+    ///   (the process is torn down with the VM once the run queue drains).
+    /// - `Some(Err(badarg))` -- malformed status/options; raise before exit.
+    /// - `None` -- flush=false / `abort` / slogan / off-slot: fall through to
+    ///   the registered `erlang:halt` BIF body for the immediate exit.
+    fn try_arm_halt_via_apply(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        args: &[Term],
+    ) -> Option<Result<Term, Exception>> {
+        if module_name != "erlang" || func_name != "halt" {
+            return None;
+        }
+        self.dispatch_runtime_bif_for_apply(module_name, func_name, arity, args)
+    }
+
     /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
     /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
     /// `erts_internal:*` forms that back them.
@@ -8040,6 +8148,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             None
         };
+        // `erlang:halt` flush-drain must win over its static BIF body on the
+        // `apply/3` path (erl_eval routes shell calls through apply); see
+        // `try_arm_halt_via_apply`. Unlike the runtime-state intercepts
+        // below, this one is checked even though `static_bif_ref` is `Some`
+        // (halt IS a registered BIF) -- the intercept arms the scheduler
+        // halt-drain for flush=true, while flush=false / abort / slogan fall
+        // through (`None`) to the native-BIF arm for the immediate exit.
+        if target_mod_name == "erlang"
+            && target_fun_name == "halt"
+            && let Some(halt_result) = self.try_arm_halt_via_apply(
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                &expanded,
+            )
+        {
+            trace_dispatch(
+                trace_label,
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match halt_result {
+                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
         // Runtime-state intercepts (system_info, memory, statistics, the
         // code-loading arms, erts_internal): the same dispatcher the
         // CallExt path consults. Checked BEFORE autoload / module
@@ -12925,6 +13061,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             self.process.x_regs[0] = value;
             self.process.ip += 1;
+        } else if let Some(halt_result) =
+            self.try_arm_halt_via_apply(&mod_name_str, &fun_name_str, *arity, &args)
+        {
+            // `erlang:halt` flush-drain must win over its static BIF body on the
+            // apply path (erl_eval routes shell calls through apply); see
+            // `try_arm_halt_via_apply`.
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Intercept,
+            );
+            match halt_result {
+                Ok(v) => {
+                    self.process.x_regs[0] = v;
+                    self.process.ip += 1;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
         } else if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
             trace_dispatch(
                 "Apply",
@@ -13181,6 +13337,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let mod_name_str = mod_idx.atom().as_str().to_owned();
         let fun_name_str = fun_idx.atom().as_str().to_owned();
+        // `erlang:halt` flush-drain must win over its static BIF body on the
+        // tail-apply path (erl_eval routes shell calls through apply_last);
+        // see `try_arm_halt_via_apply`. Only the flush=true integer path is
+        // armed here; flush=false / abort / slogan fall through (`None`) to
+        // the native-BIF tail arm below for the immediate exit.
+        if mod_name_str == "erlang" && fun_name_str == "halt" {
+            let args: Vec<Term> = (0..arity_usize)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            if let Some(halt_result) =
+                self.try_arm_halt_via_apply(&mod_name_str, &fun_name_str, *arity, &args)
+            {
+                trace_dispatch(
+                    "ApplyLast",
+                    &mod_name_str,
+                    &fun_name_str,
+                    *arity,
+                    DispatchOutcome::Intercept,
+                );
+                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                return match halt_result {
+                    Ok(v) => {
+                        self.process.x_regs[0] = v;
+                        self.tail_return_step()
+                    }
+                    Err(exc) => Err(InterpError::Exception(exc)),
+                };
+            }
+        }
         let is_native_bif = self
             .bif_table
             .lookup(&mod_name_str, &fun_name_str, *arity)

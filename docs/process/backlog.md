@@ -950,14 +950,28 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **`erlang:halt/{0,1,2}` skip pending io.** The BIF bodies call
-  `std::process::exit` directly
-  (`dreamvm-bif-erlang/src/lifecycle.rs`), while OTP's default is
-  `flush = true` (pending async io / port output drains first):
-  `io:format("bye~n"), halt().` likely drops "bye". Same output-cut
-  class as the fixed init:stop ordering, but OTP halt is *meant* to
-  be immediate apart from the flush, so lower priority. Surfaced by
-  the 2026-06-12 q()-echo investigation.
+- **`erlang:halt/{0,1,2}` skip pending io (RESOLVED).** OTP's default
+  is `flush = true` (pending async io / port output drains before the
+  OS exit); DREAM was calling `std::process::exit` directly and
+  dropping the output. Fixed: the interpreter's `erlang:halt` intercept
+  (`dispatch_erlang_runtime_bif`, plus the three dynamic-apply sites
+  `Apply` / `ApplyLast` / `apply/3`) routes the flush=true integer path
+  through the scheduler halt-drain (the same `SchedulerIo::pending_halt`
+  channel `init:stop` uses) *without* running the application-shutdown
+  walk. flush=false / `abort` / slogan / off-slot callers keep the
+  immediate-exit BIF body (now flushing Rust-side stdio when flush=true).
+  Tests in `dreamvm-sched/tests/halt_drain.rs` cover both the
+  `call_ext_only` and dynamic-`apply_last` paths. Residual gap below.
+- **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.**
+  Same class as the `apply_fun_inner` external-fun gap below: a
+  `fun erlang:halt/0` dispatched by a *native* higher-order BIF (e.g.
+  `lists:foreach(fun erlang:halt/0, [x])`) reaches `apply_fun_inner`'s
+  static-BIF arm, which has no `ProcessBifCtx` and takes the immediate
+  `process::exit` body rather than the halt-drain. Unusual usage (halt
+  as a fun value to a native HO BIF); the three normal dynamic-apply
+  sites are covered. Wire the halt-drain into `apply_fun_inner` when the
+  external-fun arm gains `ProcessBifCtx` access (the same fix the
+  runtime-intercept sweep below needs).
 - **Daemon banners pollute the `dream erl` UX.** RESOLVED. Shell-mode
   tracing default raised to `warn`; `daemon_note!`/`daemon_enote!`
   already routed to `tracing::info!` in shell mode; the subscriber

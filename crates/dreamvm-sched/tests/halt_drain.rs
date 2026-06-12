@@ -137,3 +137,241 @@ fn runnable_processes_drain_before_halt_surfaces() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erlang:halt/0` (flush=true, the OTP default) must drain pending io before
+/// the VM exits -- exactly like `init:stop/0` -- *without* running the
+/// application-shutdown walk. This is the BEAM-compat divergence the chunk
+/// fixes: before the interpreter's halt intercept, `erlang:halt()` called
+/// `std::process::exit(0)` directly, which (a) would tear down this very test
+/// binary instead of returning a `RunResult`, and (b) dropped any output a
+/// still-runnable process had pending (`io:format("bye~n"), halt().` printed
+/// nothing under DREAM but "bye" under OTP).
+///
+/// The test mirrors `runnable_processes_drain_before_halt_surfaces` but calls
+/// `erlang:halt()` instead of `init:stop()`. A child spawned before the halt
+/// must still get its slot (two `Exited` before `HaltRequested(0)`). If the
+/// intercept regresses to the immediate `process::exit` path, the test binary
+/// aborts mid-run rather than asserting -- a loud failure.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` (flush=true ->
+/// `erts_halt`); the drain is io-quiescence only, no `init:stop` shutdown.
+#[test]
+fn erlang_halt_flush_true_drains_before_halt_surfaces() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erlhalt");
+
+    compile(
+        &erlc,
+        &dir,
+        "erl_halt_caller",
+        "-module(erl_halt_caller).\n\
+         -export([run/0, child/0]).\n\
+         run() ->\n\
+             spawn(erl_halt_caller, child, []),\n\
+             erlang:halt(),\n\
+             parent_done.\n\
+         child() ->\n\
+             child_done.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("erl_halt_caller.beam")).expect("read caller .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut exited = 0usize;
+    let mut halt_code = None;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::Exited(..) => exited += 1,
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => {
+                panic!("scheduler drained without surfacing the armed halt");
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "erlang:halt() must surface HaltRequested(0) via the flush-drain, not \
+         std::process::exit"
+    );
+    assert_eq!(
+        exited, 2,
+        "the child spawned before erlang:halt() must drain before the halt \
+         surfaces (flush=true gives runnable processes their slots)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:halt(Status)` with an integer status (flush=true by default) must
+/// surface that exact code through the drain. Guards the status-to-exit-code
+/// path of the intercept distinctly from the `halt/0` default.
+#[test]
+fn erlang_halt_integer_status_surfaces_code() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erlhaltcode");
+
+    compile(
+        &erlc,
+        &dir,
+        "erl_halt_code",
+        "-module(erl_halt_code).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:halt(7),\n\
+             unreachable.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("erl_halt_code.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut halt_code = None;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        halt_code,
+        Some(7),
+        "erlang:halt(7) must surface HaltRequested(7) via the flush-drain"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:halt()` invoked through a *dynamic* `apply(M, F, [])` (variable
+/// M/F) must also route through the flush-drain. This is the path that
+/// actually matters for the REPL: `erl_eval` evaluates every shell call via
+/// `apply`, and a variable M/F compiles to `{apply_last, ...}` rather than the
+/// literal `call_ext_only` that constant-folds at compile time.
+///
+/// `erlang:halt/{0,1,2}` is a registered BIF, so the apply opcode resolves the
+/// static BIF body *before* the runtime intercept; without the apply-site halt
+/// guard the drain is bypassed and the test binary aborts via the immediate
+/// `process::exit` (no `test result` line is printed -- a loud failure).
+///
+/// The module passes the module/function atoms as runtime arguments so `erlc`
+/// cannot fold the dynamic call into a literal `call_ext` (OTP 29 folds
+/// literal-module dynamic calls).
+#[test]
+fn erlang_halt_via_dynamic_apply_drains_before_halt_surfaces() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erlhaltapply");
+
+    compile(
+        &erlc,
+        &dir,
+        "erl_halt_apply",
+        "-module(erl_halt_apply).\n\
+         -export([run/0, go/2, child/0]).\n\
+         run() ->\n\
+             go(erlang, halt).\n\
+         go(M, F) ->\n\
+             spawn(erl_halt_apply, child, []),\n\
+             apply(M, F, []),\n\
+             parent_done.\n\
+         child() ->\n\
+             child_done.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("erl_halt_apply.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut exited = 0usize;
+    let mut halt_code = None;
+    for _ in 0..4_000 {
+        match sched.run_one() {
+            RunResult::Exited(..) => exited += 1,
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "apply(erlang, halt, []) must surface HaltRequested(0) via the \
+         flush-drain, not std::process::exit (the apply path resolves the \
+         static BIF first)"
+    );
+    assert_eq!(
+        exited, 2,
+        "the child spawned before apply(erlang, halt, []) must drain before \
+         the halt surfaces"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

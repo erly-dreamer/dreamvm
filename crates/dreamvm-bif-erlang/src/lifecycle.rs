@@ -7,12 +7,26 @@
 //! ## OTP sources
 //!
 //! - `halt/0,1,2`: `erts/preloaded/src/erlang.erl` `halt/0,1,2`; the real
-//!   BIF body is `erts_halt()` in `erts/emulator/beam/erl_init.c`. OTP's
-//!   halt bypasses all catch frames and writes a crash dump when requested.
-//!   DREAM's implementation calls `std::process::exit(code)` directly,
-//!   which is correct because: (a) we have no NIF on-halt callbacks, (b)
-//!   we have no port flushing, (c) the OS exit is immediate and bypasses
-//!   all Erlang exception handling -- exactly OTP's contract.
+//!   BIF body is `halt_2` in `erts/emulator/beam/bif.c`, which calls
+//!   `erts_halt(code, timeout)` (flush=true) or `erts_exit(code)`
+//!   (flush=false). OTP's halt bypasses all catch frames and does NOT run
+//!   the `init:stop` application-shutdown walk.
+//!
+//!   The `flush` option is honoured: `flush=true` (the default for `halt/0`,
+//!   `halt/1`-integer, and `halt/2` unless `{flush,false}` is given) drains
+//!   pending io before the OS exit (OTP `exit()` flushes stdio + runs the
+//!   async-port drain via `system_cleanup`/`erts_exit_flush_async`);
+//!   `flush=false` exits immediately (OTP `_exit()`, no drain).
+//!
+//!   DREAM honours flush by routing the flush=true integer-status path
+//!   through the scheduler's halt-drain (the same `SchedulerIo::pending_halt`
+//!   channel `init:stop` uses, but *without* the application-shutdown walk).
+//!   The intercept lives in `dreamvm-interp`'s `dispatch_erlang_runtime_bif`
+//!   because only the interpreter holds the `ProcessBifCtx::halt_request`
+//!   handle to the scheduler. These BIF bodies remain the immediate-exit
+//!   fallthrough: they are reached for `flush=false`, `abort`, the slogan
+//!   form, and any off-slot caller (e.g. the daemon) that has no scheduler
+//!   drain to arm.
 //!
 //! - `disconnect_node/1`: `erts/preloaded/src/erlang.erl` `disconnect_node/1`
 //!   delegates to `net_kernel:disconnect/1`. DREAM has no `net_kernel`; the
@@ -312,8 +326,13 @@ fn atom(s: &'static [u8]) -> Term {
 /// argument-parsing logic without terminating the process.
 ///
 /// Produced by [`parse_halt_status`]; consumed by the BIF bodies.
+///
+/// `pub` so the interpreter's `erlang:halt` intercept (layer 7) can reuse the
+/// same OTP-faithful argument validation before deciding whether to route the
+/// halt through the scheduler's halt-drain (flush=true) or exit immediately
+/// (flush=false / `abort` / slogan).
 #[derive(Debug, PartialEq)]
-pub(crate) enum HaltAction {
+pub enum HaltAction {
     /// Call `std::process::exit(code)`. Code is already masked to i32 range.
     ExitCode(i32),
     /// Call `std::process::abort()` (atom `abort`).
@@ -342,7 +361,10 @@ pub(crate) enum HaltAction {
 /// - Anything else: `badarg`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4339-4379.
-pub(crate) fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
+///
+/// `pub` so the layer-7 `erlang:halt` intercept can validate the status
+/// before routing the flush=true path through the scheduler's halt-drain.
+pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
     match &status.0 {
         Repr::Int(code) => {
             let c = *code;
@@ -386,21 +408,26 @@ pub(crate) fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> 
     }
 }
 
-/// Parse `erlang:halt/2` options list.
+/// Parse `erlang:halt/2` options list, returning the effective `flush` flag.
 ///
 /// Accepts:
-/// - `[]` -- no options.
-/// - `[{flush, true | false}]` -- flush flag (no-op in DREAM; accepted for
-///   OTP compat). Value must be exactly `true` or `false`.
+/// - `[]` -- no options. Returns `true` (OTP's default: `int flush = 1`).
+/// - `[{flush, true | false}]` -- flush flag. Value must be exactly `true` or
+///   `false`. The returned bool decides whether the halt drains pending io
+///   before exit (`true`) or exits immediately (`false`).
 /// - `[{flush_timeout, T}]` where T is `0..=2_147_483_647` or `infinity`.
-///   No-op in DREAM; validated for OTP compat.
+///   Validated for OTP compat. DREAM's halt-drain uses a fixed slot budget
+///   rather than a wall-clock timeout, so the value is accepted but does not
+///   tune the drain (see the scope doc's halt entry).
 ///
 /// Unknown keys or malformed values raise `badarg`, matching OTP's
 /// `bad_options` label in `bif.c:4299`.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2` option-parsing loop,
-/// lines 4305-4336.
-pub(crate) fn parse_halt_options(options: &Term) -> Result<(), Exception> {
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` option-parsing loop
+/// (`int flush = 1; ... if (tp[1] == am_flush) { ... }`), lines 4302-4336.
+pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
+    // OTP's `halt_2` initialises `int flush = 1` before the option loop.
+    let mut flush = true;
     let mut cur = options;
     loop {
         match &cur.0 {
@@ -413,8 +440,8 @@ pub(crate) fn parse_halt_options(options: &Term) -> Result<(), Exception> {
                             Repr::Atom(a) if a.atom().as_str() == "flush" => {
                                 // Value must be exactly `true` or `false`.
                                 match &elems[1].0 {
-                                    Repr::Atom(b)
-                                        if matches!(b.atom().as_str(), "true" | "false") => {}
+                                    Repr::Atom(b) if b.atom().as_str() == "true" => flush = true,
+                                    Repr::Atom(b) if b.atom().as_str() == "false" => flush = false,
                                     _ => return Err(Exception::badarg_no_interner()),
                                 }
                             }
@@ -438,7 +465,29 @@ pub(crate) fn parse_halt_options(options: &Term) -> Result<(), Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok(())
+    Ok(flush)
+}
+
+/// Best-effort flush of the Rust-side buffered stdout/stderr before an
+/// immediate `process::exit`.
+///
+/// This is the fallthrough flush for callers that reach the halt BIF bodies
+/// directly rather than through the interpreter's halt-drain intercept --
+/// namely off-slot callers (the daemon) writing diagnostics through Rust's
+/// `std::io::Stdout`. OTP's flush=true exit uses libc `exit()`, which flushes
+/// stdio; this mirrors that for any output already written to the Rust-side
+/// handles.
+///
+/// Note: interactive BEAM output (`io:format`, the `dream erl` REPL) does NOT
+/// flow through `std::io::Stdout` -- `prim_tty:write_nif` writes straight to
+/// the OS fd, so this flush does not touch it. That output reaches the tty via
+/// the scheduler's halt-drain (the interpreter intercept arms it for the
+/// flush=true integer path), which gives the still-runnable io processes their
+/// slots before the VM exits. See this module's header.
+fn flush_std_io() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
 }
 
 // ---------------------------------------------------------------------------
@@ -447,13 +496,22 @@ pub(crate) fn parse_halt_options(options: &Term) -> Result<(), Exception> {
 
 /// `erlang:halt/0` -- terminate the VM with exit code 0.
 ///
-/// Equivalent to `erlang:halt(0, [])` per OTP `erlang.erl:3357`.
-/// Calls `std::process::exit(0)` immediately -- bypasses all catch frames.
+/// Equivalent to `erlang:halt(0, [])` per OTP `erlang.erl:3357`. The default
+/// is `flush=true`: the interpreter's `erlang:halt` intercept routes this
+/// through the scheduler halt-drain so pending io reaches the tty before the
+/// VM exits. This BIF body is the immediate-exit fallthrough (off-slot
+/// callers); it flushes buffered stdio then exits, bypassing all catch frames.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `halt/0`.
-/// Real BIF in ERTS: `erts_halt(0, 1 /* flush */)` in `erl_init.c`.
+/// Real BIF in ERTS: `halt_2(0, [])` (flush=1 default) ->
+/// `erts_halt(0, -1 /* flush_timeout: -1 == infinity */)`.
+// #[interp_override_ok]
+// The interp's dispatch_erlang_runtime_bif intercept routes the flush=true
+// integer path through the scheduler halt-drain; this BIF body is the
+// immediate-exit fallthrough for off-slot callers.
 #[bif(module = "erlang", name = "halt", arity = 0, cost = 1)]
 pub fn bif_halt_0() -> Result<Term, Exception> {
+    flush_std_io();
     std::process::exit(0)
 }
 
@@ -478,10 +536,19 @@ pub fn bif_halt_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `halt/1` (tail-calls
 /// `halt/2`); real ERTS BIF is `halt_2` in `erts/emulator/beam/bif.c`.
+// #[interp_override_ok]
+// The interp intercept routes flush=true integer status through the scheduler
+// halt-drain; this body handles the immediate exit (abort / slogan / off-slot)
+// fallthrough.
 #[bif(module = "erlang", name = "halt", arity = 1, cost = 1)]
 pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
     match parse_halt_status(&status)? {
-        HaltAction::ExitCode(code) => std::process::exit(code),
+        HaltAction::ExitCode(code) => {
+            // Integer status defaults to flush=true; flush stdio before exit.
+            flush_std_io();
+            std::process::exit(code)
+        }
+        // `abort` exits via abort() (OTP ERTS_ABORT_EXIT -> abort()); no flush.
         HaltAction::Abort => std::process::abort(),
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(
@@ -489,6 +556,7 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
                 "erlang:halt/1 called with crash dump slogan -- \
                  DREAM does not write erl_crash.dump; exiting with code 1"
             );
+            flush_std_io();
             std::process::exit(1)
         }
     }
@@ -502,22 +570,38 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
 ///
 /// Status forms are the same as `halt/1`. Options is a proplist that may
 /// contain:
-/// - `{flush, true | false}`: port/NIF flush before exit. DREAM has no port
-///   flush machinery; validated and accepted as a no-op.
+/// - `{flush, true | false}`: when `true` (the default), pending io is
+///   drained before exit; when `false`, the VM exits immediately. The drain
+///   for the flush=true integer-status case is performed by the interpreter's
+///   `erlang:halt` intercept via the scheduler halt-drain; this BIF body
+///   honours flush for the immediate-exit fallthrough by flushing buffered
+///   stdio when `flush=true`.
 /// - `{flush_timeout, T}`: flush timeout (0..2147483647 or `infinity`).
-///   Also a no-op in DREAM; validated for OTP compat.
+///   Validated for OTP compat; DREAM's halt-drain uses a fixed slot budget
+///   rather than a wall-clock timeout.
 ///
 /// Unknown keys or malformed values raise `badarg`, matching OTP's
 /// `bad_options` label in `bif.c:4299`.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2`.
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` (`flush ? erts_halt(...) :
+/// erts_exit(...)`).
+// #[interp_override_ok]
+// The interp intercept routes the flush=true integer path through the
+// scheduler halt-drain; this body handles flush=false / abort / slogan /
+// off-slot immediate exits.
 #[bif(module = "erlang", name = "halt", arity = 2, cost = 1)]
 pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
-    // Validate options before dispatching on status (OTP order).
-    parse_halt_options(&options)?;
-    // Flush options are no-ops in DREAM; delegate to halt/1 semantics.
+    // Validate options before dispatching on status (OTP order). The returned
+    // flag decides whether to flush buffered stdio before the immediate exit.
+    let flush = parse_halt_options(&options)?;
     match parse_halt_status(&status)? {
-        HaltAction::ExitCode(code) => std::process::exit(code),
+        HaltAction::ExitCode(code) => {
+            if flush {
+                flush_std_io();
+            }
+            std::process::exit(code)
+        }
+        // `abort` always aborts (OTP ERTS_ABORT_EXIT -> abort()); flush N/A.
         HaltAction::Abort => std::process::abort(),
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(
@@ -525,6 +609,8 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
                 "erlang:halt/2 called with crash dump slogan -- \
                  DREAM does not write erl_crash.dump; exiting with code 1"
             );
+            // Slogan form is the crash-dump path; OTP still flushes on exit.
+            flush_std_io();
             std::process::exit(1)
         }
     }
@@ -1508,32 +1594,41 @@ mod tests {
     // ---- parse_halt_options ----
 
     #[test]
-    fn parse_halt_options_empty_list_is_ok() {
-        assert!(parse_halt_options(&Term(Repr::Nil)).is_ok());
+    fn parse_halt_options_empty_list_defaults_flush_true() {
+        // OTP `halt_2` initialises `int flush = 1`; an empty options list
+        // leaves it true.
+        assert!(
+            parse_halt_options(&Term(Repr::Nil)).unwrap(),
+            "empty options must default to flush=true (OTP halt_2 default)"
+        );
     }
 
     #[test]
-    fn parse_halt_options_flush_true_is_ok() {
+    fn parse_halt_options_flush_true_returns_true() {
         let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("true")]));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
-        assert!(parse_halt_options(&opts).is_ok());
+        assert!(parse_halt_options(&opts).unwrap());
     }
 
     #[test]
-    fn parse_halt_options_flush_false_is_ok() {
+    fn parse_halt_options_flush_false_returns_false() {
         let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("false")]));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
-        assert!(parse_halt_options(&opts).is_ok());
+        assert!(
+            !parse_halt_options(&opts).unwrap(),
+            "{{flush, false}} must report flush=false so halt exits immediately"
+        );
     }
 
     #[test]
-    fn parse_halt_options_flush_timeout_integer_is_ok() {
+    fn parse_halt_options_flush_timeout_integer_keeps_flush_default() {
         let opt = Term(Repr::Tuple(vec![
             atom_term("flush_timeout"),
             Term::from(5000i64),
         ]));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
-        assert!(parse_halt_options(&opts).is_ok());
+        // flush_timeout alone does not change the flush flag.
+        assert!(parse_halt_options(&opts).unwrap());
     }
 
     #[test]

@@ -875,19 +875,34 @@ Added as part of the v0.6 BIF surface gap-fill pass.
 
 ### Implemented
 
-- `erlang:halt/0` -- terminate VM with exit code 0. Calls
-  `std::process::exit(0)` directly, bypassing all catch frames (OTP
-  contract: halt bypasses `try`/`catch`). Closes
+- `erlang:halt/0` -- terminate VM with exit code 0. Bypasses all
+  catch frames (OTP contract: halt bypasses `try`/`catch`). The OTP
+  default is `flush=true`: the interpreter's `erlang:halt` intercept
+  (`dispatch_erlang_runtime_bif`) routes this through the scheduler's
+  halt-drain (the `SchedulerIo::pending_halt` channel `init:stop`
+  uses) so pending io drains to the tty before exit -- *without*
+  running `init:stop`'s application-shutdown walk. The BIF body in
+  `lifecycle.rs` is the immediate-exit fallthrough (off-slot callers);
+  it flushes buffered stdio then `process::exit`. Closes
   `backlog.md` `erlang:halt/{0,1,2}` entry.
 - `erlang:halt/1` -- terminate VM with status, `abort` atom (core
   dump via `std::process::abort()`), or charlist crash dump slogan
-  (logged + exit 1; DREAM has no crash dump writer). Integer range
-  0..=255; raises `badarg` outside that range or for non-integer /
-  non-atom / non-charlist input.
+  (logged + exit 1; DREAM has no crash dump writer). Integer status
+  (flush=true) drains before exit via the same intercept; `abort` and
+  the slogan form exit immediately. Range masked to `i32::MAX` (OTP
+  `(int)(code & INT_MAX)`); raises `badarg` for negatives, invalid
+  charlists, or non-integer / non-atom / non-charlist input.
 - `erlang:halt/2` -- `halt/1` semantics + options list accepting
-  `[{flush, bool}, {flush_timeout, _}]`. `flush` is accepted and
-  silently treated as a no-op (DREAM has no port flush machinery).
-  Unknown keys raise `badarg`.
+  `[{flush, bool}, {flush_timeout, _}]`. `flush` is **honoured**, not a
+  no-op: `flush=true` (the default) drains pending io before exit (via
+  the interp intercept for integer status; via a best-effort stdio
+  flush in the BIF body otherwise); `flush=false` exits immediately.
+  `flush_timeout` is validated for OTP compat but does not tune the
+  drain -- DREAM's halt-drain uses a fixed slot budget rather than a
+  wall-clock timeout. Unknown keys raise `badarg`.
+  OTP source: `bif.c` `halt_2` (`flush ? erts_halt(...) :
+  erts_exit(...)`); `erl_init.c` `system_cleanup` (the `exit()` vs
+  `_exit()` divergence).
 - `erlang:is_alive/0` -- returns `true` when the node was started
   with `-name` / `-sname` (i.e. the per-VM `IS_ALIVE_OVERRIDE` flag
   was set at daemon boot via `seed_node_alive(true)`). Returns `false`

@@ -76,8 +76,8 @@ mod zlib_mod;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
 pub use lifecycle::{
-    NodeFlagChange, drain_disconnect_requests, drain_node_flag_changes, get_default_cookie,
-    update_node_pool,
+    HaltAction, NodeFlagChange, drain_disconnect_requests, drain_node_flag_changes,
+    get_default_cookie, parse_halt_options, parse_halt_status, update_node_pool,
 };
 pub use process::{
     CANCEL_TIMER_COST,
