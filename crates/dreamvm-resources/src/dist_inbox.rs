@@ -137,6 +137,17 @@ pub enum DistEvent {
     ///
     /// `reason` is a raw `Term`; the scheduler converts it to
     /// `ExitReason` before writing to `ProcessTable`.
+    ///
+    /// `trace_token` is `Some` when the wire opcode was `DOP_EXIT_TT` (op 13)
+    /// or `DOP_EXIT2_TT` (op 18).  Carried as a raw DREAM `Term` (a 5-tuple
+    /// `{Flags, Label, Serial, Sender, LastCnt}`) for the same layer-separation
+    /// reason as [`DistEvent::Send::trace_token`].
+    ///
+    /// OTP reference: `dist.c` case `DOP_EXIT_TT` (op 13): `token = tuple[4]`,
+    /// `reason = tuple[5]` (5-tuple `{13, From, To, Token, Reason}`).
+    /// The token is installed on the receiving process when the exit signal
+    /// is converted to a `{'EXIT', From, Reason}` message (trap_exit processes
+    /// only) -- matching `erl_proc_sig_queue.c:4742-4754`.
     Exit {
         /// The local target pid.
         to: ErlPid,
@@ -147,6 +158,11 @@ pub enum DistEvent {
         /// `true` if propagated over a link (OTP `EXIT2`); `false`
         /// for a direct `EXIT` (not via link).
         link_exit: bool,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        ///
+        /// `Some` when the wire opcode was `DOP_EXIT_TT` (op 13) or
+        /// `DOP_EXIT2_TT` (op 18); `None` for plain `DOP_EXIT` / `DOP_EXIT2`.
+        trace_token: Option<Term>,
     },
     /// A remote node established a link to a local process.
     Link {

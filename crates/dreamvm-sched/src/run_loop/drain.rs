@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dreamvm_interp::{LatencyPolicy, ProcessImpl};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::PortMessage;
-use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_process::{ExitReason, ProcessStatus, SeqTraceToken};
 use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::Pid as ErlPid;
@@ -305,14 +305,22 @@ impl Scheduler {
                     from,
                     reason: reason_term,
                     link_exit,
+                    trace_token,
                 } => {
                     let exit_reason = term_to_exit_reason_sched(reason_term);
+                    // Decode the raw trace token Term (from DOP_EXIT_TT / DOP_EXIT2_TT)
+                    // to SeqTraceToken. The sched layer imports SeqTraceToken from
+                    // dreamvm-process.
+                    let decoded_token = trace_token
+                        .as_ref()
+                        .and_then(SeqTraceToken::try_from_dist_term);
                     // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` already is.
                     let signal = Signal::Exit {
                         from,
                         reason: exit_reason,
                         link_exit,
                         normal_kills: false,
+                        trace_token: decoded_token,
                     };
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.into_inner();
@@ -544,6 +552,7 @@ impl Scheduler {
                         reason: exit_reason,
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
+                        trace_token: None,
                     };
                     if let Some(proc) = self.table.get_mut(&target) {
                         proc.push_signal(signal);
@@ -574,6 +583,7 @@ impl Scheduler {
                         reason: exit_reason,
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
+                        trace_token: None,
                     };
                     if let Some(proc) = self.table.get_mut(&owner) {
                         proc.push_signal(signal);

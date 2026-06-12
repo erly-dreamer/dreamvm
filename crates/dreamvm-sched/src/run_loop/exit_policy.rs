@@ -178,6 +178,7 @@ impl Scheduler {
                     reason: ExitReason::Abnormal(shutdown.clone()),
                     link_exit: false,
                     normal_kills: false,
+                    trace_token: None,
                 });
                 // Wake the (parked, in its main_loop receive) master so it
                 // drains the shutdown signal and tears its tree down.

@@ -838,6 +838,7 @@ fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bo
                 reason: ExitReason::Kill,
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             };
 
             if let Some(proc) = processes.get_mut(pid) {

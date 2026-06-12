@@ -79,6 +79,7 @@ use std::collections::VecDeque;
 use dreamvm_term::{Pid, Ref, Term};
 use erly_symbols::Ref as ErlRef;
 
+use crate::process::SeqTraceToken;
 use crate::signals::ExitReason;
 
 // ---------------------------------------------------------------------------
@@ -167,6 +168,15 @@ pub enum Signal {
         link_exit: bool,
         /// The `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag.
         normal_kills: bool,
+        /// Seq-trace token carried from `DOP_EXIT_TT` / `DOP_EXIT2_TT` (op 13 / 18).
+        ///
+        /// `Some` only for cross-node exit signals arriving with a `_TT` opcode;
+        /// `None` for all local exits and non-TT dist exits. When the process
+        /// traps exits and the signal is converted to a `{'EXIT', From, Reason}`
+        /// message, this token is attached to the message envelope via
+        /// `push_with_token` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
+        /// `DOP_EXIT_TT` (dist.c:2764-2802; erl_proc_sig_queue.c:4742-4754).
+        trace_token: Option<SeqTraceToken>,
     },
 
     /// A monitor-down notification: the monitored process exited.
@@ -510,12 +520,14 @@ mod tests {
             reason: ExitReason::Normal,
             link_exit: false,
             normal_kills: false,
+            trace_token: None,
         });
         q.push(Signal::Exit {
             from: pid.clone(),
             reason: ExitReason::Kill,
             link_exit: false,
             normal_kills: false,
+            trace_token: None,
         });
 
         let first = q.pop().expect("must have first signal");
@@ -555,12 +567,14 @@ mod tests {
             reason: ExitReason::Normal,
             link_exit: false,
             normal_kills: false,
+            trace_token: None,
         });
         q.push(Signal::Exit {
             from: pid.clone(),
             reason: ExitReason::Kill,
             link_exit: true, // link propagation -- NOT high priority
             normal_kills: false,
+            trace_token: None,
         });
 
         let first = q.pop().expect("first signal");
@@ -640,6 +654,7 @@ mod tests {
                 reason: ExitReason::Normal,
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             },
             Signal::Down {
                 ref_id: r.clone(),
@@ -679,6 +694,7 @@ mod tests {
             reason: ExitReason::Kill,
             link_exit: false,
             normal_kills: false,
+            trace_token: None,
         };
         assert!(matches!(
             sig,

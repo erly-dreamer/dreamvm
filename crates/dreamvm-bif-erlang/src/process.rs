@@ -1974,6 +1974,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
                 reason: ExitReason::Abnormal(noproc_reason),
                 link_exit: true,
                 normal_kills: false,
+                trace_token: None,
             });
             // Wake caller if it was Waiting so the signal drain fires.
             if caller_proc.status == ProcessStatus::Waiting {
@@ -2286,6 +2287,7 @@ pub fn do_exit_2(
             reason: exit_reason,
             link_exit: false,
             normal_kills,
+            trace_token: None,
         });
         // Add to signal_wakeups so the scheduler wakes the target.
         signal_wakeups.push(target.clone());
@@ -6444,6 +6446,7 @@ fn do_exit_signal_2(
                 reason: exit_reason,
                 link_exit: false,
                 normal_kills: false, // The key difference from exit/2.
+                trace_token: None,
             });
             signal_wakeups.push(target.clone());
         }

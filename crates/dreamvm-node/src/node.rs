@@ -2749,6 +2749,7 @@ mod tests {
                 reason: ExitReason::Normal,
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             },
             &mut pt,
         );

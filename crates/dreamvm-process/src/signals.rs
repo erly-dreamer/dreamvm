@@ -52,7 +52,7 @@ use dreamvm_mailbox::Mailbox;
 use dreamvm_term::{AtomIndex, Pid, Ref, Repr, Term};
 use erly_symbols::Ref as ErlRef;
 
-use crate::process::{ExitStatusReason, Process, ProcessStatus};
+use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken};
 
 // ---------------------------------------------------------------------------
 // ExitReason
@@ -380,6 +380,37 @@ impl SignalDispatch {
         normal_kills: bool,
         atom_table: &AtomTable,
     ) -> bool {
+        Self::deliver_exit_signal_with_token(
+            target,
+            from_pid,
+            reason,
+            link_exit,
+            normal_kills,
+            atom_table,
+            None,
+        )
+    }
+
+    /// Token-carrying variant of [`Self::deliver_exit_signal`] for cross-node
+    /// exit signals arriving via `DOP_EXIT_TT` (op 13) or `DOP_EXIT2_TT` (op 18).
+    ///
+    /// When `trace_token` is `Some` and the target process traps exits, the
+    /// token is attached to the `{'EXIT', From, Reason}` message envelope via
+    /// `push_with_token` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
+    /// `DOP_EXIT_TT` (`dist.c:2764-2802`; `erl_proc_sig_queue.c:4742-4754`).
+    ///
+    /// OTP op 13 wire shape: `{13, FromPid, ToPid, TraceToken, Reason}` (5-tuple);
+    /// token position confirmed from `dist.c:2764`: `token = tuple[4]`,
+    /// `reason = tuple[5]` (`dist.h` op 13 = `DOP_EXIT_TT`).
+    pub fn deliver_exit_signal_with_token(
+        target: &mut Process,
+        from_pid: &Pid,
+        reason: ExitReason,
+        link_exit: bool,
+        normal_kills: bool,
+        atom_table: &AtomTable,
+        trace_token: Option<SeqTraceToken>,
+    ) -> bool {
         // A direct `exit/2` kill (op == EXIT) bypasses trap_exit and converts
         // to reason `killed`. A link-propagated kill (op == EXIT_LINKED) is a
         // trappable abnormal exit whose reason stays `kill`; it falls through
@@ -402,7 +433,7 @@ impl SignalDispatch {
             if target.flags.trap_exit {
                 let reason_term = reason.term_clone(atom_table);
                 let msg = exit_message(from_pid, reason_term, atom_table);
-                target.push_with_token(msg, None);
+                target.push_with_token(msg, trace_token);
                 // Waiting process wakes up to receive the message.
                 if target.status == ProcessStatus::Waiting {
                     target.status = ProcessStatus::Runnable;
@@ -437,7 +468,7 @@ impl SignalDispatch {
                 reason.term_clone(atom_table)
             };
             let msg = exit_message(from_pid, reason_term, atom_table);
-            target.push_with_token(msg, None);
+            target.push_with_token(msg, trace_token);
             if target.status == ProcessStatus::Waiting {
                 target.status = ProcessStatus::Runnable;
             }

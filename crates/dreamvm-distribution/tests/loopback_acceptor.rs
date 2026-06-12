@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
-use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_process::{ProcessTable, Signal, SignalDispatch, SpawnOpts};
 use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Ref as ErlRef};
@@ -642,4 +642,211 @@ async fn dream_rejects_bad_cookie_peer() {
         0,
         "no connection may be recorded for a rejected peer"
     );
+}
+
+/// `DOP_EXIT_TT` (op 13): inbound seq_trace token is decoded and installed on
+/// the `Signal::Exit` in the receiver's signal queue, and then lands in
+/// `mailbox_tokens` when the signal is drained for a trap_exit process.
+///
+/// This is the differential oracle for cross-node seq_trace token propagation
+/// on the EXIT_TT path.  The initiator sends a `DOP_EXIT_TT` control message
+/// (the _TT variant of `DOP_EXIT`), which erly encodes when `trace_token` is
+/// `Some` in `DistMessage::Exit`.  After routing, the receiver's signal queue
+/// must hold a `Signal::Exit` with `trace_token: Some(tok)` where `tok` carries
+/// the correct decoded `label`, `serial_curr`, `serial_prev`, and `send` flag.
+/// When the signal is drained for a trap_exit process, the token must appear in
+/// `mailbox_tokens[0]`.
+///
+/// OTP reference: `dist.c case DOP_EXIT_TT` (op 13, confirmed from `dist.h`
+/// and `dist.c:2760-2766`): arity-5 tuple `{13, FromPid, ToPid, TraceToken,
+/// Reason}`; `token = tuple[4]`, `reason = tuple[5]`, passed to
+/// `erts_proc_sig_send_exit` which threads the token through the signal queue
+/// to `ERL_MESSAGE_TOKEN`.
+///
+/// Token 5-tuple shape: `{Flags, Label, Serial, Sender, LastCnt}` per
+/// `erl_process.h:1443-1447`. Flag bit 0 (`0x01`) = `SEQ_TRACE_SEND`,
+/// bit 1 (`0x02`) = `SEQ_TRACE_RECEIVE` (`erl_process.h:1811-1812`).
+///
+/// Note: `DOP_MONITOR_P_EXIT` (op 21) has no `_TT` variant in OTP -- there is
+/// no `DOP_MONITOR_P_EXIT_TT`.  OTP `dist.h` lists no op 21+N for that path and
+/// `dist.c` never sets a token on `erts_proc_sig_send_monitor_down`.
+#[tokio::test]
+async fn dop_exit_tt_token_installed_on_receiver() {
+    if !epmd_available() {
+        eprintln!("hint: `epmd` not on PATH; skipping DOP_EXIT_TT token test");
+        return;
+    }
+    let daemon = match EpmdGuard::start_on_free_port() {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on a free port; skipping");
+            return;
+        }
+    };
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+
+    // Spawn the target process with trap_exit = true so the exit becomes a
+    // mailbox message rather than killing the process.
+    let target_pid = proc_table.spawn(SpawnOpts::default());
+    {
+        let target_proc = proc_table.get_mut(&target_pid).expect("must exist");
+        SignalDispatch::process_flag_trap_exit(target_proc, true);
+    }
+
+    // DREAM acceptor.
+    let mut server = DistServer::with_epmd(
+        "dream_exit_tt@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer_exit_tt@localhost");
+        let peer = NodeName::parse("dream_exit_tt@localhost").unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator handshake must complete")
+    });
+
+    let node_key = server
+        .accept_one(&mut listener)
+        .await
+        .expect("acceptor handshake must complete");
+    assert!(server.is_connected(&node_key));
+
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // Build the seq_trace token 5-tuple: {Flags, Label, Serial, Sender, LastCnt}.
+    // Flags = 0x03 (send | receive), Label = 55, Serial = 3, LastCnt = 2.
+    // OTP wire shape confirmed from erl_process.h:1443-1447.
+    let sender_node = erly_symbols::Atom::from_utf8(b"peer_exit_tt@localhost").expect("atom");
+    let sender_pid = erly_symbols::Pid::new(sender_node.clone(), 1, 0, 1);
+    let trace_token_etf = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(0x03),      // flags: send | receive
+        EtfTerm::SmallInteger(55),        // label
+        EtfTerm::SmallInteger(3),         // serial (curr)
+        EtfTerm::Pid(sender_pid.clone()), // sender pid
+        EtfTerm::SmallInteger(2),         // lastcnt (prev)
+    ]);
+
+    // Send DOP_EXIT_TT (op 13) with the token.  erly picks op 13 automatically
+    // when trace_token is Some in DistMessage::Exit.
+    let exit_reason = EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"test_exit").expect("atom"));
+    peer_conn
+        .send(DistMessage::Exit {
+            from: sender_pid,
+            to: target_pid.clone(),
+            reason: exit_reason,
+            trace_token: Some(trace_token_etf),
+        })
+        .await
+        .expect("initiator DOP_EXIT_TT must flush");
+
+    // Poll until the signal is queued in the target's signal queue.
+    let mut delivered = 0usize;
+    for _ in 0..50 {
+        delivered += server
+            .poll_all(&mut proc_table)
+            .await
+            .expect("poll_all must not error");
+        if delivered > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(delivered, 1, "DOP_EXIT_TT must route exactly once");
+
+    // The signal must be in the process signal queue with the decoded token.
+    let signal = proc_table
+        .get_mut(&target_pid)
+        .expect("target process must still exist")
+        .next_signal()
+        .expect("Signal::Exit must be queued after DOP_EXIT_TT");
+
+    // Destructure, cloning the values needed both for assertion and for the
+    // later deliver call.
+    let (from_pid, reason, link_exit, decoded_token) = match signal {
+        Signal::Exit {
+            from,
+            reason,
+            link_exit,
+            trace_token,
+            ..
+        } => (from, reason, link_exit, trace_token),
+        other => panic!("expected Signal::Exit, got {other:?}"),
+    };
+
+    // Clone reason for delivery; from_pid clone for delivery.
+    let from_pid_for_deliver = from_pid.clone();
+    let reason_for_deliver = reason.clone();
+    let token_for_deliver = decoded_token.clone();
+
+    let tok = decoded_token
+        .as_ref()
+        .expect("trace_token on Signal::Exit must be Some for DOP_EXIT_TT");
+    assert_eq!(tok.label, 55, "token label must match wire value");
+    assert_eq!(
+        tok.serial_curr, 3,
+        "token serial_curr must match Serial field"
+    );
+    assert_eq!(
+        tok.serial_prev, 2,
+        "token serial_prev must match LastCnt field"
+    );
+    assert!(tok.send, "SEQ_TRACE_SEND flag (bit 0) must be set");
+    assert!(tok.recv, "SEQ_TRACE_RECEIVE flag (bit 1) must be set");
+    assert!(!tok.print, "SEQ_TRACE_PRINT flag (bit 2) must not be set");
+
+    // Phase 2: drain the signal via deliver_exit_signal_with_token to verify
+    // the token lands in mailbox_tokens for a trap_exit process.
+    {
+        let proc = proc_table
+            .get_mut(&target_pid)
+            .expect("target must still exist");
+        let _ = SignalDispatch::deliver_exit_signal_with_token(
+            proc,
+            &from_pid_for_deliver,
+            reason_for_deliver,
+            link_exit,
+            false, // normal_kills
+            &atom_table,
+            token_for_deliver,
+        );
+    }
+
+    let proc = proc_table
+        .get(&target_pid)
+        .expect("target must survive (trap_exit = true)");
+
+    assert_eq!(
+        proc.mailbox.len(),
+        1,
+        "EXIT message must land in trap_exit process mailbox"
+    );
+
+    let tok2 = proc
+        .mailbox_tokens
+        .front()
+        .expect("mailbox_tokens must have one entry")
+        .as_ref()
+        .expect("trace_token must be Some after drain for trap_exit process");
+
+    assert_eq!(tok2.label, 55, "drained token label must match");
+    assert_eq!(tok2.serial_curr, 3, "drained token serial_curr must match");
+    assert_eq!(tok2.serial_prev, 2, "drained token serial_prev must match");
+
+    let _ = peer_conn.close().await;
 }

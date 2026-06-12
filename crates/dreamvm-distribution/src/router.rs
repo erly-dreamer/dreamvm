@@ -29,7 +29,9 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{DistSpawnOutcome, ExitReason, ProcessTable, RegName, signal_queue::Signal};
+use dreamvm_process::{
+    DistSpawnOutcome, ExitReason, ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
+};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
@@ -596,84 +598,124 @@ pub fn collect_dist_events(
         }
 
         // -------------------------------------------------------------------
-        // EXIT (link-propagated) -- DOP_EXIT.
+        // EXIT (link-propagated) -- DOP_EXIT (op 3) / DOP_EXIT_TT (op 13).
         //
         // Exit-reason validation: if the ETF reason cannot be decoded,
         // substitute {error, malformed_reason} rather than silently
         // dropping the exit signal.  A trapping receiver observes the
         // substituted term; a non-trapping receiver exits abnormally --
         // both are better than silently losing a cross-node exit.
+        //
+        // `trace_token` is `Some` when the erly decoder decoded op 13
+        // (`DOP_EXIT_TT`): `{13, From, To, TraceToken, Reason}` (5-tuple).
+        // OTP citation: `dist.c:2760-2766` -- `token = tuple[4]`,
+        // `reason = tuple[5]` for op 13; `token = NIL` for op 3.
         // -------------------------------------------------------------------
         DistMessage::Exit {
-            from, to, reason, ..
+            from,
+            to,
+            reason,
+            trace_token,
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            // Convert the raw ETF token to a DREAM Term. A decode failure
+            // is silently dropped (the exit signal is delivered without a
+            // token), matching OTP's resilience policy for dist messages.
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: true,
+                trace_token: token_term,
             });
             Ok(true)
         }
 
         // -------------------------------------------------------------------
         // EXIT2 -- direct erlang:exit/2 (not link-propagated).
+        // DOP_EXIT2 (op 8) / DOP_EXIT2_TT (op 18).
+        // OTP citation: `dist.c:2821-2828` -- `token = tuple[4]`,
+        // `reason = tuple[5]` for op 18; `token = NIL` for op 8.
         // -------------------------------------------------------------------
         DistMessage::Exit2 {
-            from, to, reason, ..
+            from,
+            to,
+            reason,
+            trace_token,
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: false,
+                trace_token: token_term,
             });
             Ok(true)
         }
 
         // -------------------------------------------------------------------
         // PAYLOAD_EXIT / PAYLOAD_EXIT2 -- payload variants.
+        // These also carry an optional trace token (ops 25 / 27).
         // -------------------------------------------------------------------
         DistMessage::PayloadExit {
-            from, to, reason, ..
+            from,
+            to,
+            reason,
+            trace_token,
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: true,
+                trace_token: token_term,
             });
             Ok(true)
         }
 
         DistMessage::PayloadExit2 {
-            from, to, reason, ..
+            from,
+            to,
+            reason,
+            trace_token,
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            let token_term = trace_token
+                .as_ref()
+                .and_then(|t| etf_to_dream(t, atom_table).ok());
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: false,
+                trace_token: token_term,
             });
             Ok(true)
         }
@@ -1092,6 +1134,7 @@ pub fn collect_dist_events(
                         from: from.clone().into(),
                         reason: reason_term,
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
+                        trace_token: None,
                     });
                     Ok(true)
                 }
@@ -1280,6 +1323,7 @@ pub fn apply_events_to_table(
                 from,
                 reason: reason_term,
                 link_exit,
+                trace_token,
             } => {
                 // Exit-to trace: dist-inbound leg, fires before the signal
                 // is pushed onto the local target. `registered_name` takes
@@ -1313,12 +1357,19 @@ pub fn apply_events_to_table(
                     }
                 }
                 let exit_reason = term_to_exit_reason(reason_term);
+                // Decode the raw trace token Term to a SeqTraceToken. A decode
+                // failure silently drops the token (exit still delivered),
+                // matching OTP's resilience policy.
+                let decoded_token = trace_token
+                    .as_ref()
+                    .and_then(SeqTraceToken::try_from_dist_term);
                 // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` is already that.
                 let signal = Signal::Exit {
                     from,
                     reason: exit_reason,
                     link_exit,
                     normal_kills: false,
+                    trace_token: decoded_token,
                 };
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.into_inner();
@@ -1744,6 +1795,7 @@ pub fn apply_events_to_table(
                     reason: exit_reason,
                     link_exit: false,
                     normal_kills: false,
+                    trace_token: None,
                 };
                 if let Some(proc) = table.get_mut(&target) {
                     proc.push_signal(signal);
@@ -1770,6 +1822,7 @@ pub fn apply_events_to_table(
                     reason: exit_reason,
                     link_exit: false,
                     normal_kills: false,
+                    trace_token: None,
                 };
                 if let Some(proc) = table.get_mut(&owner) {
                     proc.push_signal(signal);
@@ -1938,6 +1991,7 @@ fn deliver_nodedown(
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
+            trace_token: None,
         };
         if let Some(proc) = table.get_mut(&key) {
             proc.push_signal(signal);
@@ -3069,6 +3123,7 @@ fn push_exit_signal(
         // A cross-node exit signal is never a self-exit (sender and receiver
         // live on different nodes), so the NORMAL_KILLS quirk never applies.
         normal_kills: false,
+        trace_token: None,
     };
     push_signal_to(table, to, signal)
 }

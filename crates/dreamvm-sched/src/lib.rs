@@ -2700,6 +2700,7 @@ mod tests {
             from: from_dream,
             reason: reason_term,
             link_exit: true,
+            trace_token: None,
         }]);
 
         let proc = sched.process_table_mut().get_mut(&pid).unwrap();
@@ -2739,6 +2740,7 @@ mod tests {
             from: DreamPid::new(from),
             reason: reason_term,
             link_exit: false,
+            trace_token: None,
         }]);
 
         assert!(

@@ -14819,6 +14819,7 @@ fn drain_signals(
                 reason,
                 link_exit,
                 normal_kills,
+                trace_token,
             }) => {
                 // Capture the actual exit reason as a Term before
                 // `deliver_exit_signal` consumes the `ExitReason`. OTP
@@ -14856,13 +14857,14 @@ fn drain_signals(
                         // Stale link: the signal has no effect. Continue draining.
                         continue;
                     }
-                    SignalDispatch::deliver_exit_signal(
+                    SignalDispatch::deliver_exit_signal_with_token(
                         proc,
                         &from,
                         reason,
                         link_exit,
                         normal_kills,
                         ctx.atom_table,
+                        trace_token,
                     )
                 } else {
                     false
@@ -21465,6 +21467,7 @@ mod tests {
                 reason: ExitReason::Kill,
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             });
         }
 
@@ -21533,6 +21536,7 @@ mod tests {
                 reason: ExitReason::Abnormal(Term(Repr::Atom(die_idx.clone()))),
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             });
         }
 
@@ -21741,6 +21745,7 @@ mod tests {
                 reason: ExitReason::Abnormal(Term::from(99i64)),
                 link_exit: false,
                 normal_kills: false,
+                trace_token: None,
             });
         }
 
@@ -21848,6 +21853,7 @@ mod tests {
                     reason: ExitReason::Abnormal(Term::from(7i64)),
                     link_exit,
                     normal_kills: false,
+                    trace_token: None,
                 });
             }
 
@@ -21925,6 +21931,7 @@ mod tests {
                 reason: ExitReason::Abnormal(Term::from(7i64)),
                 link_exit: true,
                 normal_kills: false,
+                trace_token: None,
             });
         }
 
@@ -22168,6 +22175,7 @@ mod tests {
                     reason,
                     link_exit: *link_exit,
                     normal_kills: *normal_kills,
+                    trace_token: None,
                 });
             }
 

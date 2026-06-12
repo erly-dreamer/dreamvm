@@ -473,6 +473,7 @@ pub(super) fn apply_nodedown_to_table(
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
+            trace_token: None,
         };
         if let Some(proc) = table.get_mut(&key) {
             proc.push_signal(signal);

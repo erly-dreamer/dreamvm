@@ -1879,6 +1879,7 @@ impl ProcessTable {
                     // from a dying linked process is inert against a
                     // non-trapping partner (`erl_proc_sig_queue.c:4758`).
                     normal_kills: false,
+                    trace_token: None,
                 });
                 // Only a Waiting (parked) process needs an explicit wakeup: it
                 // is not on the run queue, so without `pool.wake` it would never
@@ -2412,6 +2413,7 @@ mod tests {
                 reason,
                 link_exit,
                 normal_kills,
+                trace_token: _,
             }) => (from, reason, link_exit, normal_kills),
             other => panic!("expected a queued Exit signal, got {other:?}"),
         };
@@ -3467,6 +3469,7 @@ mod tests {
                 reason,
                 link_exit,
                 normal_kills,
+                trace_token: _,
             } => (from, reason, link_exit, normal_kills),
             _ => unreachable!(),
         };
