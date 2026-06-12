@@ -711,6 +711,97 @@ fn bif_list_to_ref_proc(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:list_to_pid/1
+// ---------------------------------------------------------------------------
+//
+// Inverse of `pid_to_list/1`. Parses `"<NodeIdx.Id.Serial>"` where NodeIdx
+// is a numeric atom-table index (0 = local node). The creation field is not
+// present in the textual form and defaults to 0 (matching OTP's
+// `make_internal_pid` for local pids and a zero-creation external for remote
+// pids).
+//
+// OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
+// Key semantics (from OTP source):
+//   - `<a.b.c>` where a = channel (node index), b = id, c = serial.
+//   - All three components must be non-negative integers; the string must be
+//     exactly `<a.b.c>` with no extra characters.
+//   - a = 0 (local node) or a known dist-entry channel number.
+//   - OTP: string longer than 64 chars -> badarg immediately.
+//
+// DREAM difference from OTP: OTP validates internal pid range limits
+// (`ERTS_MAX_INTERNAL_PID_SERIAL`, `ERTS_MAX_INTERNAL_PID_NUMBER`); DREAM
+// uses u32 for id/serial (same practical range) and does not apply those
+// limits -- OTP's hard limits are 28 bits for id and 15 bits for serial.
+// Both fit in u32; the difference is unreachable for any pid this VM or
+// OTP would actually emit.
+
+/// `erlang:list_to_pid/1` -- parse `"<NodeIdx.Id.Serial>"` into a Pid term.
+///
+/// Inverse of `pid_to_list/1`. Accepts a charlist (or binary) containing
+/// exactly `<N.Id.Serial>` where `N` is a numeric atom-table index: `0` for
+/// the local node, or the index produced by `pid_to_list` for a remote node.
+///
+/// Raises `error:badarg` on any malformed or invalid input.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
+#[bif(
+    module = "erlang",
+    name = "list_to_pid",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_list_to_pid_proc(
+    _caller: &Pid,
+    arg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let s = charlist_to_string(&arg).ok_or_else(Exception::badarg_no_interner)?;
+
+    // OTP limits input to 64 chars; longer strings are definitely not a valid
+    // pid and we bail early (`list_to_pid_1` allocates 65-char C buf).
+    if s.len() > 64 {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Expected: "<N.Id.Serial>" where all three are decimal integers.
+    let inner = s
+        .strip_prefix('<')
+        .ok_or_else(Exception::badarg_no_interner)?
+        .strip_suffix('>')
+        .ok_or_else(Exception::badarg_no_interner)?;
+
+    let mut parts = inner.splitn(4, '.');
+    let node_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
+    let id_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
+    let serial_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
+    // Must be exactly three components (no trailing dot / fourth part).
+    if parts.next().is_some() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Each component must be a decimal non-negative integer.
+    let node_idx: u32 = node_str
+        .parse()
+        .map_err(|_| Exception::badarg_no_interner())?;
+    let id: u32 = id_str
+        .parse()
+        .map_err(|_| Exception::badarg_no_interner())?;
+    let serial: u32 = serial_str
+        .parse()
+        .map_err(|_| Exception::badarg_no_interner())?;
+
+    // Resolve the node atom: 0 is the local node, non-zero is the atom-table
+    // index stamped by pid_to_list (mirroring list_to_port / list_to_ref).
+    let node_atom = channel_no_to_atom(node_idx, table)?;
+
+    // Creation is not represented in the text form; use 0 (OTP's local fast
+    // path creation value; matches what pid_to_list produces for local pids).
+    let erl_pid = erly_symbols::Pid::new(node_atom, id, serial, 0);
+    Ok(Term(Repr::Pid(Pid::new(erl_pid))))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:send/2
 // ---------------------------------------------------------------------------
 
@@ -6885,6 +6976,13 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     },
     ProcessBifEntry {
         module: "erlang",
+        function: "list_to_pid",
+        arity: 1,
+        cost: 1,
+        func: bif_list_to_pid_proc_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
         function: "send",
         arity: 2,
         cost: SEND_COST,
@@ -7998,6 +8096,99 @@ mod tests {
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), "<0.5.0>");
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:list_to_pid/1
+    // -----------------------------------------------------------------------
+
+    /// `erlang:list_to_pid("<0.42.0>")` -> local pid with id=42, serial=0.
+    ///
+    /// OTP `bif.c:list_to_pid_1`: `<a.b.c>` with a=0 (local node),
+    /// b=42 (id), c=0 (serial). Creation defaults to 0.
+    #[test]
+    fn list_to_pid_local_canonical_form() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let input = crate::stdlib::string_to_charlist("<0.42.0>");
+        let result = bif_list_to_pid_proc_inner(&caller, input, &mut pt).unwrap();
+        let Repr::Pid(ref p) = result.0 else {
+            panic!("expected Pid, got {:?}", result.0)
+        };
+        assert_eq!(p.inner().id(), 42);
+        assert_eq!(p.inner().serial(), 0);
+        // Local node: channel_no 0 maps to the table's local node atom.
+        assert_eq!(p.inner().node(), pt.local_node());
+    }
+
+    /// `erlang:list_to_pid("<0.1.2>")` round-trips through `pid_to_list/1`.
+    ///
+    /// OTP: `list_to_pid(pid_to_list(Pid)) == Pid` for any local pid.
+    #[test]
+    fn pid_to_list_and_back_roundtrip() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
+        let pid = erly_symbols::Pid::new(node, 7, 3, 0);
+        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let caller = make_pid();
+
+        let list = bif_pid_to_list_proc_inner(&caller, pid_term.clone(), &mut pt).unwrap();
+        let recovered = bif_list_to_pid_proc_inner(&caller, list, &mut pt).unwrap();
+
+        let Repr::Pid(ref rp) = recovered.0 else {
+            panic!("expected Pid, got {:?}", recovered.0)
+        };
+        assert_eq!(rp.inner().id(), 7);
+        assert_eq!(rp.inner().serial(), 3);
+        assert_eq!(rp.inner().node(), pt.local_node());
+    }
+
+    /// Malformed string (missing `<`) is badarg.
+    ///
+    /// OTP `bif.c:list_to_pid_1`: `if (*cp++ != '<') goto bad`.
+    #[test]
+    fn list_to_pid_malformed_no_angle_bracket_is_badarg() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let input = crate::stdlib::string_to_charlist("0.42.0");
+        assert!(bif_list_to_pid_proc_inner(&caller, input, &mut pt).is_err());
+    }
+
+    /// Extra characters after `>` are badarg.
+    ///
+    /// OTP: `if (*cp != '\0') goto bad`.
+    #[test]
+    fn list_to_pid_trailing_chars_is_badarg() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let input = crate::stdlib::string_to_charlist("<0.42.0>extra");
+        assert!(bif_list_to_pid_proc_inner(&caller, input, &mut pt).is_err());
+    }
+
+    /// Non-numeric component is badarg.
+    #[test]
+    fn list_to_pid_non_numeric_component_is_badarg() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let input = crate::stdlib::string_to_charlist("<0.abc.0>");
+        assert!(bif_list_to_pid_proc_inner(&caller, input, &mut pt).is_err());
+    }
+
+    /// Non-charlist argument is badarg.
+    #[test]
+    fn list_to_pid_non_string_arg_is_badarg() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        assert!(bif_list_to_pid_proc_inner(&caller, Term::int(42), &mut pt).is_err());
+    }
+
+    /// Too many components (four dots) is badarg.
+    #[test]
+    fn list_to_pid_four_components_is_badarg() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let caller = make_pid();
+        let input = crate::stdlib::string_to_charlist("<0.1.2.3>");
+        assert!(bif_list_to_pid_proc_inner(&caller, input, &mut pt).is_err());
     }
 
     // -----------------------------------------------------------------------

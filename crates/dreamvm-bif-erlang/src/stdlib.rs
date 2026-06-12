@@ -3691,6 +3691,56 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
     Ok(acc)
 }
 
+/// `erlang:binary_to_list/3` -- extract a sub-range of bytes as a list.
+///
+/// `binary_to_list(Bin, Start, Stop)` returns the bytes at 1-based positions
+/// `Start..=Stop` (inclusive) as a list of integers.  Start and Stop are
+/// 1-based; Stop is inclusive; Start must be >= 1; Stop must be <= byte_size(Bin);
+/// Start must be <= Stop.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `binary_to_list_3`:
+/// validates that `start >= 1`, `stop <= byte_size(bin)`, `start <= stop + 1`
+/// (the `start == stop + 1` case returns the empty list), then iterates the
+/// byte slice `[start-1..stop]` building the list.
+///
+/// Badarg cases (matching OTP `binary.c:binary_to_list_3` line 377):
+/// - Non-binary first argument.
+/// - Non-integer or zero/negative Start or Stop.
+/// - Start < 1 or Start > byte_size(Bin).
+/// - Stop < 1 or Stop > byte_size(Bin).
+/// - Stop < Start.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 3, cost = 1)]
+pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Term, Exception> {
+    let bytes = match &binary.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let start_1based = match &start.0 {
+        Repr::Int(n) if *n >= 1 => *n as usize,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let stop_1based = match &stop.0 {
+        Repr::Int(n) if *n >= 1 => *n as usize,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // OTP `binary.c:binary_to_list_3` line 377:
+    //   `if (start < 1 || start > size || stop < 1 || stop > size || stop < start)`
+    // We already ensured start >= 1 and stop >= 1 above; check the rest.
+    if start_1based > bytes.len() || stop_1based > bytes.len() || stop_1based < start_1based {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Convert 1-based inclusive range to 0-based slice.
+    let slice = &bytes[(start_1based - 1)..stop_1based];
+    let mut acc = Term(Repr::Nil);
+    for &b in slice.iter().rev() {
+        acc = Term(Repr::Cons(Box::new((Term(Repr::Int(b as i64)), acc))));
+    }
+    Ok(acc)
+}
+
 /// Recursive iolist accumulator.
 ///
 /// OTP's `erts_iolist_to_buf` (erl_iolist.c) walks the same structure
@@ -5459,6 +5509,76 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_list_rejects_non_binary() {
         let r = bif_binary_to_list_inner(Term::int(42));
+        assert!(r.is_err());
+    }
+
+    // ---- binary_to_list/3 (1-based range) ----
+
+    /// `erlang:binary_to_list(<<"abc">>, 1, 3)` -> `[97, 98, 99]`.
+    ///
+    /// OTP `bif.c:binary_to_list_3`: full range returns all bytes.
+    #[test]
+    fn binary_to_list_3_full_range() {
+        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(3)).unwrap();
+        assert_eq!(r, list_of_ints(&[97, 98, 99]));
+    }
+
+    /// `erlang:binary_to_list(<<"abc">>, 2, 2)` -> `[98]`.
+    ///
+    /// OTP: single-byte slice at 1-based position 2.
+    #[test]
+    fn binary_to_list_3_single_byte() {
+        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(2), Term::int(2)).unwrap();
+        assert_eq!(r, list_of_ints(&[98]));
+    }
+
+    /// `erlang:binary_to_list(<<"abcde">>, 2, 4)` -> `[98, 99, 100]`.
+    ///
+    /// OTP: mid-range slice.
+    #[test]
+    fn binary_to_list_3_mid_range() {
+        let r = bif_binary_to_list_3_inner(bin("abcde"), Term::int(2), Term::int(4)).unwrap();
+        assert_eq!(r, list_of_ints(&[98, 99, 100]));
+    }
+
+    /// `erlang:binary_to_list(<<"ab">>, 2, 1)` -- Stop < Start is badarg.
+    ///
+    /// OTP `binary.c:binary_to_list_3` line 377: `stop < start` -> `BADARG`.
+    #[test]
+    fn binary_to_list_3_start_gt_stop_badarg() {
+        let r = bif_binary_to_list_3_inner(bin("ab"), Term::int(2), Term::int(1));
+        assert!(r.is_err());
+    }
+
+    /// `erlang:binary_to_list(<<"abc">>, 3, 2)` -- Stop < Start is badarg.
+    ///
+    /// OTP: any `stop < start` is badarg, including this adjacent case.
+    #[test]
+    fn binary_to_list_3_stop_just_below_start_is_badarg() {
+        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(3), Term::int(2));
+        assert!(r.is_err());
+    }
+
+    /// `erlang:binary_to_list(<<"abc">>, 1, 5)` -- Stop > byte_size is badarg.
+    ///
+    /// OTP `bif.c:binary_to_list_3`: `stop > byte_size(Bin)` -> `BADARG`.
+    #[test]
+    fn binary_to_list_3_stop_out_of_range_badarg() {
+        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(5));
+        assert!(r.is_err());
+    }
+
+    /// Non-binary first arg is badarg.
+    #[test]
+    fn binary_to_list_3_non_binary_badarg() {
+        let r = bif_binary_to_list_3_inner(Term::int(42), Term::int(1), Term::int(1));
+        assert!(r.is_err());
+    }
+
+    /// Start = 0 is badarg (must be >= 1).
+    #[test]
+    fn binary_to_list_3_zero_start_badarg() {
+        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(0), Term::int(1));
         assert!(r.is_err());
     }
 

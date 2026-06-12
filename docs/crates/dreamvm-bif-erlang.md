@@ -1647,3 +1647,135 @@ the right escape hatch. See backlog entry "os:putenv/2 + os:unsetenv/1
 The BIFs in `os.erl` are NIF stubs (`erlang:nif_error(undef)`); callers
 that reach them (e.g. `release_handler` during OTP upgrades) will get
 `undef` until these are landed.
+
+## v0.6 stdlib coverage sweep: small-BIF batch (gaps #2, #3, #6, #7)
+
+Second pass from the `Stdlib coverage sweep (2026-06-12)` section of
+`backlog.md`. Closes gaps #2 (`erlang:binary_to_list/3`), #3
+(`erlang:list_to_pid/1`), #6/7 (`erlang:term_to_iovec/1,2`), and the three
+`binary:` module holes (`list_to_bin/1`, `longest_common_suffix/1`,
+`referenced_byte_size/1`). All entries removed from `backlog.md`
+v0.6-IN list and marked resolved there.
+
+### `erlang:binary_to_list/3` (in `src/stdlib.rs`)
+
+`binary_to_list(Bin, Start, Stop)` returns bytes at 1-based inclusive
+positions `Start..Stop` as a list of integers.
+
+Semantics (from OTP `binary.c:binary_to_list_3` line 377):
+- All of: `start < 1`, `start > byte_size(Bin)`, `stop < 1`,
+  `stop > byte_size(Bin)`, `stop < start` -> `badarg`.
+- Non-binary first argument -> `badarg`.
+- Non-integer or negative `Start`/`Stop` -> `badarg`.
+- Valid range returns the bytes as a `[byte()]` list.
+
+Unblocks `binary:bin_to_list/2,3` (pure-Erlang wrappers that call
+`erlang:binary_to_list/3`). OTP source: `erts/emulator/beam/binary.c`
+`binary_to_list_3`.
+
+### `erlang:list_to_pid/1` (in `src/process.rs`)
+
+Inverse of `pid_to_list/1`. Parses `"<NodeIdx.Id.Serial>"` into a Pid term.
+
+- `NodeIdx` is a decimal integer: `0` for the local node, or the atom-table
+  index produced by `pid_to_list` for a remote node (same scheme as
+  `list_to_port/1` and `list_to_ref/1`).
+- `Id` and `Serial` are decimal non-negative integers.
+- The string must be exactly `<N.Id.Serial>` (no extra characters; max 64 chars).
+- Non-string, malformed format, too many components, unknown node index ->
+  `badarg`.
+- Creation defaults to `0` (not encoded in the textual form).
+- Registered in `PROCESS_BIF_REGISTRY` as `wants_process = true` (needs the
+  local node atom for `channel_no_to_atom`, identical to `list_to_port/1`).
+
+OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
+
+### `erlang:term_to_iovec/1,2` (in `src/term_to_binary.rs`)
+
+Returns an iovec (list of binaries) for a term. Satisfies:
+`iolist_to_binary(term_to_iovec(T)) == term_to_binary(T)`.
+
+DREAM implementation: single-binary iovec `[term_to_binary(T)]`. This is
+a correct-but-unoptimised form; OTP can scatter large off-heap refc binaries
+directly into the iovec (avoiding copies). Since DREAM has no refc/sub-binary
+repr yet, the single-binary form is the faithful available output.
+
+Both `/1` and `/2` accept the same options as `term_to_binary/2`
+(`compressed`, `{compressed, L}`, `{minor_version, V}`). The `/2` form also
+accepts `deterministic` and `local` (OTP 26+ options) which are valid for compat
+but have no effect in DREAM.
+
+OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/1,2` (NIF stubs).
+
+Residual: full scatter-gather path (refc binary reuse) deferred -- see below.
+
+### `binary:list_to_bin/1` (in `src/binary_mod.rs`)
+
+Alias of `erlang:list_to_binary/1`. Accepts an iolist (proper list of bytes,
+binaries, and nested iolists); a bare binary at the top level is `badarg`.
+Delegates directly to `crate::stdlib::bif_list_to_binary_inner`.
+
+OTP source: `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427) -- NIF stub
+delegating to the `erlang:list_to_binary` C path.
+
+### `binary:longest_common_suffix/1` (in `src/binary_mod.rs`)
+
+`longest_common_suffix([Bin, ...]) -> non_neg_integer()`.
+
+Finds the length of the longest common suffix of all binaries in the list.
+Algorithm: compare bytes from the end of each binary backwards until a
+mismatch. `min_len` clamps the comparison range. Empty list -> `0`.
+Single-element list -> that binary's byte size.
+
+OTP source: `erts/emulator/beam/erl_bif_binary.c`
+`binary_longest_common_suffix_1` (~line 2282), calling
+`start_longest_common(BIF_P, BIF_ARG_1, DIRECTION_SUFFIX)`.
+
+### `binary:referenced_byte_size/1` (in `src/binary_mod.rs`)
+
+`referenced_byte_size(Binary) -> non_neg_integer()`.
+
+On DREAM's flat `Repr::Binary` repr, returns the binary's own byte size
+(same as `byte_size/1`). OTP's real semantics: for a sub-binary, returns
+the size of the *backing* refc binary's original allocation; for a heap
+binary, returns the binary's own byte size.
+
+DREAM simplification: since DREAM does not yet have sub-binary / refc-binary
+tracking, all binaries are flat heap binaries and the own-byte-size value is
+the OTP-correct answer for the heap-binary case. There is no sub-binary slice
+larger than itself, so the value cannot be wrong for any DREAM-representable
+term.
+
+OTP source: `erts/emulator/beam/erl_bif_binary.c`
+`binary_referenced_byte_size_1` (~line 2508): `if (br != NULL)` (refc
+binary) -> `br->val->orig_size`; else -> `BYTE_SIZE(size)` (heap binary).
+
+### Deferred (small-BIF batch)
+
+- **`erlang:term_to_iovec` scatter-gather path**: OTP can reference large
+  off-heap refc binaries directly in the iovec rather than copying. DREAM
+  always copies into a single binary. Engineering reason: no refc/sub-binary
+  repr yet. Promote when DREAM gains a refc binary representation.
+- **`binary:referenced_byte_size` sub-binary accounting**: for a sub-binary,
+  OTP returns the backing refc binary's `orig_size`. DREAM returns the flat
+  binary's own byte size. Engineering reason: no sub-binary repr tracking.
+  Promote when DREAM gains sub-binary / refc binary tracking.
+
+### Test coverage
+
+All BIFs have inline `#[cfg(test)]` tests (red-before-green):
+- `erlang:binary_to_list/3`: 8 tests covering full range, mid-range,
+  single-byte, out-of-range Stop, Stop < Start, zero Start, non-binary,
+  adjacent case.
+- `erlang:list_to_pid/1`: 6 tests covering local canonical form, round-trip
+  with `pid_to_list/1`, malformed (no `<`), trailing chars, non-numeric
+  component, non-string arg, four components.
+- `erlang:term_to_iovec/1,2`: 4 tests: equality with `term_to_binary`,
+  compressed option, `deterministic` option accepted, unknown option badarg,
+  round-trip.
+- `binary:list_to_bin/1`: 4 tests: flat bytes, empty list, nested iolist,
+  bare binary badarg.
+- `binary:longest_common_suffix/1`: 7 tests: no common, 1-byte, multi-byte,
+  full match, empty binary, empty list, non-binary element.
+- `binary:referenced_byte_size/1`: 4 tests: basic, empty, non-binary badarg,
+  flat-repr equality assertion.

@@ -301,6 +301,80 @@ pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
     Ok(Term(Repr::Binary(bytes)))
 }
 
+// ---------------------------------------------------------------------------
+// erlang:term_to_iovec/1,2
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/preloaded/src/erlang.erl` -- `term_to_iovec/1` and
+// `term_to_iovec/2` are NIF stubs (`erlang:nif_error(undefined)`). The C
+// implementation can scatter large off-heap refc binaries directly into the
+// iovec rather than copying them into the output binary.
+//
+// DREAM does not yet have sub-binary / refc-binary tracking; all binaries
+// are heap binaries. The single-element-list form `[term_to_binary(T)]` is
+// therefore byte-identical to OTP's iovec (flattened). The OTP spec says:
+//   "iolist_to_binary(term_to_iovec(Term)) will produce exactly the same
+//    result as term_to_binary(Term)."
+// A single-binary iovec satisfies this property.
+//
+// Both `/1` and `/2` accept the same option set as `term_to_binary/2`.
+// Residual: full scatter-gather refc-binary path deferred -- tracked in
+// `docs/crates/dreamvm-bif-erlang.md` deferred section.
+
+/// `erlang:term_to_iovec/1` -- serialise to an iovec (list of binaries).
+///
+/// Returns `[term_to_binary(Term)]` -- a single-binary list.  Flattening the
+/// iovec via `iolist_to_binary/1` produces exactly `term_to_binary(Term)`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/1` (NIF stub);
+/// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 1, cost = 1)]
+pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
+    let opts = T2bOptions::default();
+    let bytes = encode_term(&term, &opts)?;
+    let bin = Term(Repr::Binary(bytes));
+    // Single-element proper list: [bin].
+    Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
+}
+
+/// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
+///
+/// Accepts the same option set as `term_to_binary/2` (`compressed`,
+/// `{compressed, L}`, `{minor_version, V}`).  Deterministic and local options
+/// are validated for OTP compat but do not change the output (DREAM always
+/// emits the canonical wire shape).  Unrecognised options raise `badarg`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/2` (NIF stub);
+/// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 2, cost = 1)]
+pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
+    let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
+    let mut parsed = T2bOptions::default();
+    for opt in &options {
+        parse_t2b_option_iovec(opt, &mut parsed)?;
+    }
+    let bytes = encode_term(&term, &parsed)?;
+    let bin = Term(Repr::Binary(bytes));
+    Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
+}
+
+/// Extended option parser for `term_to_iovec/2`.
+///
+/// Accepts everything `parse_t2b_option` accepts, plus `deterministic` and
+/// `local` (OTP 26+) which are validated for compat but have no effect in
+/// DREAM (all output is already deterministic; local encoding is not
+/// implemented).
+fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
+    // Check for the iovec-specific atoms first.
+    if let Repr::Atom(a) = &opt.0 {
+        match a.atom().as_str() {
+            "deterministic" | "local" => return Ok(()),
+            _ => {}
+        }
+    }
+    parse_t2b_option(opt, out)
+}
+
 /// Extract the byte slice from a binary term, or `badarg`.
 fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
     match &term.0 {
@@ -890,5 +964,109 @@ mod tests {
         let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
         let out = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(out, tup);
+    }
+
+    // -----------------------------------------------------------------------
+    // term_to_iovec/1,2
+    // -----------------------------------------------------------------------
+    //
+    // OTP contract: iolist_to_binary(term_to_iovec(T)) == term_to_binary(T).
+    // DREAM's single-binary iovec satisfies this property.
+
+    fn flatten_iovec(iovec: Term) -> Vec<u8> {
+        let mut cur = iovec;
+        let mut out = Vec::new();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    match &head.0 {
+                        Repr::Binary(b) => out.extend_from_slice(b),
+                        other => panic!("iovec element not a binary: {other:?}"),
+                    }
+                    cur = tail;
+                }
+                other => panic!("iovec not a proper list: {other:?}"),
+            }
+        }
+        out
+    }
+
+    /// `term_to_iovec/1` returns a proper list of binaries whose concatenation
+    /// equals `term_to_binary/1`.
+    ///
+    /// OTP: `iolist_to_binary(term_to_iovec(T)) == term_to_binary(T)`.
+    #[test]
+    fn term_to_iovec_1_equals_term_to_binary_1() {
+        for term in [
+            Term::from(42i64),
+            atom("hello"),
+            Term(Repr::Binary(vec![1, 2, 3])),
+            tuple(vec![Term::from(1i64), atom("ok")]),
+        ] {
+            let expected = bif_term_to_binary_1_inner(term.clone()).unwrap();
+            let Repr::Binary(ref expected_bytes) = expected.0 else {
+                panic!("term_to_binary must return a binary");
+            };
+            let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
+            let flat = flatten_iovec(iovec);
+            assert_eq!(
+                flat, *expected_bytes,
+                "iovec flattened bytes must match term_to_binary for {term:?}"
+            );
+        }
+    }
+
+    /// `term_to_iovec/2` with `compressed` option produces the same output as
+    /// `term_to_binary/2` with `compressed`.
+    ///
+    /// OTP: `iolist_to_binary(term_to_iovec(T, Opts)) == term_to_binary(T, Opts)`.
+    #[test]
+    fn term_to_iovec_2_with_compressed_equals_term_to_binary_2() {
+        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let term = Term(Repr::Binary(big));
+        let opts = list(vec![atom("compressed")]);
+        let expected = bif_term_to_binary_2_inner(term.clone(), opts.clone()).unwrap();
+        let Repr::Binary(ref expected_bytes) = expected.0 else {
+            panic!("expected binary");
+        };
+        let iovec = bif_term_to_iovec_2_inner(term, opts).unwrap();
+        let flat = flatten_iovec(iovec);
+        assert_eq!(
+            flat, *expected_bytes,
+            "iovec with compressed must match term_to_binary with compressed"
+        );
+    }
+
+    /// `term_to_iovec/2` with `deterministic` option is valid (OTP compat).
+    #[test]
+    fn term_to_iovec_2_deterministic_option_accepted() {
+        let iovec =
+            bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("deterministic")])).unwrap();
+        // Must be a non-empty list of binaries.
+        assert!(matches!(iovec.0, Repr::Cons(_)));
+    }
+
+    /// `term_to_iovec/2` with unknown option raises badarg.
+    #[test]
+    fn term_to_iovec_2_unknown_option_is_badarg() {
+        let r = bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("bogus_opt")]));
+        assert!(r.is_err());
+    }
+
+    /// Roundtrip: `binary_to_term(iolist_to_binary(term_to_iovec(T)))` == T.
+    #[test]
+    fn term_to_iovec_roundtrip() {
+        let term = tuple(vec![
+            Term::from(1i64),
+            atom("ok"),
+            Term(Repr::Binary(vec![7, 8, 9])),
+        ]);
+        let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
+        let flat = flatten_iovec(iovec);
+        let bin = Term(Repr::Binary(flat));
+        let decoded = bif_binary_to_term_1_inner(bin).unwrap();
+        assert_eq!(decoded, term);
     }
 }

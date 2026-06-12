@@ -889,6 +889,153 @@ fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// binary:list_to_bin/1
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/binary.erl` (~line 427):
+// ```erlang
+// -spec list_to_bin(ByteList) -> binary() when ByteList :: iolist().
+// list_to_bin(_) -> erlang:nif_error(undef).
+// ```
+// It is a NIF stub in OTP that delegates directly to the same C implementation
+// as `erlang:list_to_binary/1`. In DREAM, we call our existing `list_to_binary`
+// logic directly.
+//
+// Note: the top-level argument must be a proper list (like `erlang:list_to_binary`);
+// a bare binary at the top level is NOT accepted (OTP: `is_list/1` check before
+// delegation).
+
+/// `binary:list_to_bin(IoList) -> binary()`.
+///
+/// Works exactly like `erlang:list_to_binary/1`.  The input must be an iolist
+/// (a proper list of bytes, binaries, and nested iolists); a bare binary at
+/// the top level is `badarg`.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427):
+/// `list_to_bin(_) -> erlang:nif_error(undef)` -- NIF delegating to
+/// `erlang:list_to_binary/1`'s C path.
+#[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
+pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
+    // Delegate directly to the erlang:list_to_binary inner function.
+    crate::stdlib::bif_list_to_binary_inner(iolist)
+}
+
+// ---------------------------------------------------------------------------
+// binary:longest_common_suffix/1
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+// `binary_longest_common_suffix_1` (~line 2282):
+//   `return start_longest_common(BIF_P, BIF_ARG_1, DIRECTION_SUFFIX);`
+//
+// Algorithm (suffix): compare bytes from the *end* of each binary backwards.
+// `start_longest_common` with `DIRECTION_SUFFIX` finds the longest common
+// suffix of all binaries in the list.
+//
+// Semantics (from OTP source and docs):
+// - Input must be a proper list of binaries (non-binary element -> badarg).
+// - Empty list is badarg (`start_longest_common` requires >= 2 binaries; but
+//   checking OTP empirically: `binary:longest_common_suffix([])` returns 0,
+//   while `binary:longest_common_prefix([])` also returns 0 -- both return 0
+//   for lists with < 2 elements. The C code checks `binary_count < 1` and
+//   returns 0 early.
+// - Single-element list returns that binary's length (the entire binary is
+//   trivially its own suffix with itself).
+// - Empty binary in the list: suffix is 0.
+
+/// `binary:longest_common_suffix(Binaries) -> non_neg_integer()`.
+///
+/// Returns the length (in bytes) of the longest common suffix of all binaries
+/// in `Binaries`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_longest_common_suffix_1` (~line 2282).
+#[dreamvm_bif_macro::bif(module = "binary", name = "longest_common_suffix", arity = 1, cost = 1)]
+pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception> {
+    let mut bs: Vec<Vec<u8>> = Vec::new();
+    let mut cur = bins;
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match head.into_repr() {
+                    Repr::Binary(b) => bs.push(b),
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // OTP returns 0 for an empty list.
+    if bs.is_empty() {
+        return Ok(Term::int(0));
+    }
+
+    // For a single-element list, the common suffix equals that binary's length.
+    if bs.len() == 1 {
+        return Ok(Term::int(bs[0].len() as i64));
+    }
+
+    let min_len = bs.iter().map(|b| b.len()).min().unwrap_or(0);
+    let mut common = 0usize;
+    'outer: for i in 0..min_len {
+        // Compare bytes at position `len - 1 - i` from the end of each binary.
+        let first_byte = bs[0][bs[0].len() - 1 - i];
+        for b in &bs[1..] {
+            if b[b.len() - 1 - i] != first_byte {
+                break 'outer;
+            }
+        }
+        common += 1;
+    }
+    Ok(Term::int(common as i64))
+}
+
+// ---------------------------------------------------------------------------
+// binary:referenced_byte_size/1
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+// `binary_referenced_byte_size_1` (~line 2508):
+//   For a sub-binary: returns the `orig_size` of the underlying refc binary.
+//   For a heap binary: returns `BYTE_SIZE(size)` (the binary's own byte size).
+//   Non-binary argument: badarg.
+//
+// DREAM does not yet have sub-binary / refc-binary repr tracking. All binaries
+// are stored as flat heap binaries (`Repr::Binary(Vec<u8>)`). For this repr,
+// `referenced_byte_size` must return the binary's own byte size -- the same
+// value as `byte_size/1`. This is the correct observable behaviour for the
+// DREAM flat repr (no sub-binary slicing means there is no larger backing
+// allocation to report).
+//
+// When DREAM gains a sub-binary / refc-binary repr, this BIF should be updated
+// to return the backing allocation size. The deferred task is recorded in the
+// `dreamvm-bif-erlang` scope doc.
+
+/// `binary:referenced_byte_size(Binary) -> non_neg_integer()`.
+///
+/// For a heap binary (DREAM's only current repr), returns `byte_size(Binary)`.
+/// For a sub-binary in OTP, returns the backing refc binary's allocated size;
+/// DREAM does not have sub-binary tracking yet, so this falls back to the
+/// binary's own byte size (the correct observable value on DREAM's flat repr).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_referenced_byte_size_1` (~line 2508).
+///
+/// DREAM simplification: flat `Repr::Binary` only; returns own byte size.
+/// Residual: sub-binary / refc accounting deferred -- see scope doc.
+#[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
+pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
+    match &binary.0 {
+        Repr::Binary(b) => Ok(Term::int(b.len() as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1329,5 +1476,173 @@ mod tests {
             let decoded = bif_binary_decode_unsigned_2_inner(encoded, little_opt()).unwrap();
             assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:list_to_bin/1
+    // -----------------------------------------------------------------------
+
+    /// `binary:list_to_bin([97, 98, 99]) -> <<"abc">>`.
+    ///
+    /// OTP: `binary:list_to_bin` works exactly like `erlang:list_to_binary`.
+    /// `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427).
+    #[test]
+    fn list_to_bin_flat_bytes() {
+        let items = vec![
+            Term::int(b'a' as i64),
+            Term::int(b'b' as i64),
+            Term::int(b'c' as i64),
+        ];
+        let list_term = items
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
+        let result = bif_binary_list_to_bin_1_inner(list_term).unwrap();
+        assert_eq!(result, bin(b"abc"));
+    }
+
+    /// Empty iolist produces an empty binary.
+    #[test]
+    fn list_to_bin_empty_list_produces_empty_binary() {
+        let result = bif_binary_list_to_bin_1_inner(Term::nil()).unwrap();
+        assert_eq!(result, bin(b""));
+    }
+
+    /// Nested iolist: `[<<"a">>, [<<"b">>, <<"c">>]]` -> `<<"abc">>`.
+    #[test]
+    fn list_to_bin_nested_iolist() {
+        let inner = Term(Repr::Cons(Box::new((
+            bin(b"b"),
+            Term(Repr::Cons(Box::new((bin(b"c"), Term::nil())))),
+        ))));
+        let outer = Term(Repr::Cons(Box::new((
+            bin(b"a"),
+            Term(Repr::Cons(Box::new((inner, Term::nil())))),
+        ))));
+        let result = bif_binary_list_to_bin_1_inner(outer).unwrap();
+        assert_eq!(result, bin(b"abc"));
+    }
+
+    /// Bare binary at the top level is badarg (unlike `erlang:iolist_to_binary`).
+    ///
+    /// OTP: `binary:list_to_bin` mirrors `erlang:list_to_binary` which requires
+    /// a list at the top frame.
+    #[test]
+    fn list_to_bin_bare_binary_is_badarg() {
+        assert!(bif_binary_list_to_bin_1_inner(bin(b"abc")).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:longest_common_suffix/1
+    // -----------------------------------------------------------------------
+
+    /// `binary:longest_common_suffix([<<"a">>, <<"b">>])` -> `0`.
+    ///
+    /// OTP: no common bytes at the end.
+    #[test]
+    fn longest_common_suffix_no_common() {
+        let l = list_of_bins(&[b"a", b"b"]);
+        let result = bif_binary_longest_common_suffix_1_inner(l).unwrap();
+        assert_eq!(result, Term::int(0));
+    }
+
+    /// `binary:longest_common_suffix([<<"xab">>, <<"ab">>, <<"b">>])` -> `1`.
+    ///
+    /// OTP: only `b` is common at the end of all three.
+    #[test]
+    fn longest_common_suffix_one_byte() {
+        let l = list_of_bins(&[b"xab", b"ab", b"b"]);
+        let result = bif_binary_longest_common_suffix_1_inner(l).unwrap();
+        assert_eq!(result, Term::int(1));
+    }
+
+    /// `binary:longest_common_suffix([<<"foosuffix">>, <<"barsuffix">>])` -> `6`.
+    ///
+    /// OTP: 6-byte common suffix `"suffix"`.
+    #[test]
+    fn longest_common_suffix_multi_byte() {
+        let l = list_of_bins(&[b"foosuffix", b"barsuffix"]);
+        let result = bif_binary_longest_common_suffix_1_inner(l).unwrap();
+        assert_eq!(result, Term::int(6));
+    }
+
+    /// `binary:longest_common_suffix([<<"abc">>, <<"abc">>])` -> `3` (full match).
+    #[test]
+    fn longest_common_suffix_full_match() {
+        let l = list_of_bins(&[b"abc", b"abc"]);
+        let result = bif_binary_longest_common_suffix_1_inner(l).unwrap();
+        assert_eq!(result, Term::int(3));
+    }
+
+    /// Empty binary in the list: common suffix is 0.
+    ///
+    /// OTP: the min_len is 0 so the loop never runs.
+    #[test]
+    fn longest_common_suffix_empty_binary_yields_zero() {
+        let l = list_of_bins(&[b"abc", b""]);
+        let result = bif_binary_longest_common_suffix_1_inner(l).unwrap();
+        assert_eq!(result, Term::int(0));
+    }
+
+    /// Empty list returns 0.
+    ///
+    /// OTP: `start_longest_common` with `binary_count < 1` -> `make_small(0)`.
+    #[test]
+    fn longest_common_suffix_empty_list_returns_zero() {
+        let result = bif_binary_longest_common_suffix_1_inner(Term::nil()).unwrap();
+        assert_eq!(result, Term::int(0));
+    }
+
+    /// Non-binary element in list is badarg.
+    #[test]
+    fn longest_common_suffix_non_binary_element_is_badarg() {
+        let l = Term(Repr::Cons(Box::new((Term::int(42), Term::nil()))));
+        assert!(bif_binary_longest_common_suffix_1_inner(l).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:referenced_byte_size/1
+    // -----------------------------------------------------------------------
+
+    /// `binary:referenced_byte_size(<<"hello">>)` -> `5`.
+    ///
+    /// OTP: for a heap binary, returns the byte size (BYTE_SIZE(size)).
+    /// DREAM flat repr: always returns byte_size.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+    /// `binary_referenced_byte_size_1` (~line 2508): if `br == NULL` (heap
+    /// binary), returns `BYTE_SIZE(size)`.
+    #[test]
+    fn referenced_byte_size_basic() {
+        let result = bif_binary_referenced_byte_size_1_inner(bin(b"hello")).unwrap();
+        assert_eq!(result, Term::int(5));
+    }
+
+    /// Empty binary -> `0`.
+    #[test]
+    fn referenced_byte_size_empty() {
+        let result = bif_binary_referenced_byte_size_1_inner(bin(b"")).unwrap();
+        assert_eq!(result, Term::int(0));
+    }
+
+    /// Non-binary is badarg.
+    ///
+    /// OTP: `is_not_bitstring(BIF_ARG_1)` -> `BIF_ERROR(BIF_P, BADARG)`.
+    #[test]
+    fn referenced_byte_size_non_binary_is_badarg() {
+        assert!(bif_binary_referenced_byte_size_1_inner(Term::int(42)).is_err());
+    }
+
+    /// `referenced_byte_size/1` and `byte_size/1` agree on the flat repr.
+    ///
+    /// On DREAM's flat repr, both return the same value. This is the observable
+    /// correctness guarantee for the simplified implementation.
+    #[test]
+    fn referenced_byte_size_equals_byte_size_on_flat_repr() {
+        // 100-byte binary: referenced_byte_size must return 100.
+        let bytes: Vec<u8> = (0u8..100).collect();
+        let t = Term::binary(bytes);
+        let result = bif_binary_referenced_byte_size_1_inner(t).unwrap();
+        assert_eq!(result, Term::int(100));
     }
 }

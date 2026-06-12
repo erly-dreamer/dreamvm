@@ -435,34 +435,31 @@ verification; OTP source map `nif_error` lines -> function names.
 **v0.6-IN (BIF-backed, real parity gaps)**
 
 `erlang` module:
-- `erlang:binary_to_list/3` -- BIF-backed (`bif.c:binary_to_list_3`);
-  DREAM has `/1` only. `binary:bin_to_list/2,3` auto-load paths call
-  `erlang:binary_to_list/3` and will fail. Fix: add to
-  `crates/dreamvm-bif-erlang/src/stdlib.rs` alongside `binary_to_list/1`.
-- `erlang:list_to_pid/1` -- BIF-backed (`bif.c:list_to_pid_1`);
-  DREAM has `list_to_port/1` and `list_to_ref/1` but not `list_to_pid/1`.
-  Used by `observer`, `crashdump_viewer`, `erl_eval` tag-validation.
-  Fix: add to `crates/dreamvm-bif-erlang/src/process.rs`.
-- `erlang:term_to_iovec/1,2` -- BIF-backed (`erl_bif_binary.c`);
-  returns iovec-style list for dist-protocol and NIF efficiency.
-  Completely absent from DREAM. Fix: add to
-  `crates/dreamvm-bif-erlang/src/stdlib.rs` (same zone as
-  `term_to_binary`; can return a single-element binary list as a
-  correct-but-unoptimised implementation).
+- `erlang:binary_to_list/3` -- RESOLVED. Landed in v0.6 stdlib sweep
+  batch. 1-based inclusive slice `Start..Stop` returned as `[byte()]`;
+  badarg on any out-of-range or `Stop < Start` per OTP `binary.c:377`.
+  Unblocks `binary:bin_to_list/2,3`. Detail in scope doc.
+- `erlang:list_to_pid/1` -- RESOLVED. Landed in v0.6 stdlib sweep
+  batch. Parses `"<NodeIdx.Id.Serial>"` via `wants_process = true` BIF
+  (needs `channel_no_to_atom`). Registered in `PROCESS_BIF_REGISTRY`.
+  Detail in scope doc.
+- `erlang:term_to_iovec/1,2` -- RESOLVED. Landed in v0.6 stdlib sweep
+  batch. Returns single-binary iovec; satisfies
+  `iolist_to_binary(term_to_iovec(T)) == term_to_binary(T)`.
+  Scatter-gather optimisation deferred (no refc/sub-binary repr yet).
+  Detail in scope doc.
 
 `binary` module:
-- `binary:list_to_bin/1` -- BIF-backed (`erl_bif_binary.c`); separate
-  from `erlang:list_to_binary/1` (different module dispatch path);
-  not registered in DREAM's `binary_mod.rs`. Fix: add shim that
-  delegates to DREAM's `list_to_binary` logic.
-- `binary:longest_common_suffix/1` -- BIF-backed; DREAM has
-  `longest_common_prefix/1` but not `longest_common_suffix/1`. Fix:
-  add to `crates/dreamvm-bif-erlang/src/binary_mod.rs`.
-- `binary:referenced_byte_size/1` -- BIF-backed (`erl_bif_binary.c`);
-  returns the backing-binary's allocated byte size (sub-binary
-  introspection). Fix: add to `binary_mod.rs`; return
-  `byte_size(Subject)` as a conservative correct answer until
-  sub-binary tracking lands.
+- `binary:list_to_bin/1` -- RESOLVED. Landed in v0.6 stdlib sweep
+  batch. Shim delegating to `bif_list_to_binary_inner`. Detail in
+  scope doc.
+- `binary:longest_common_suffix/1` -- RESOLVED. Landed in v0.6 stdlib
+  sweep batch. Suffix comparison over the min-length tail of all input
+  binaries. Detail in scope doc.
+- `binary:referenced_byte_size/1` -- RESOLVED. Landed in v0.6 stdlib
+  sweep batch. Returns own byte size (correct for flat heap binaries;
+  sub-binary backing-size deferred until sub-binary repr lands).
+  Detail in scope doc.
 
 `os` module:
 - `os:env/0` -- RESOLVED. Landed in v0.6 stdlib sweep. Returns
@@ -533,11 +530,6 @@ verification; OTP source map `nif_error` lines -> function names.
   OTP 26+ using bit-syntax comprehensions. Auto-load succeeds but will
   crash on any call if DREAM's non-byte-aligned binary operations are
   incomplete. CONTINGENT on bit-level binary repr completing.
-- `erlang:binary_to_list/3` (paginated binary slice) -- listed under
-  v0.6-IN above but the `/1` sibling is already implemented; the
-  sub-binary slice path needs range validation. Low implementation
-  cost; promote to a single BIF batch with `list_to_pid` + os env.
-
 **Modules covered by this sweep (no BIF gaps found)**
 
 `math` (100% covered), `lists` (all native BIFs present), `maps`
