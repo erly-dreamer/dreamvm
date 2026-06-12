@@ -550,6 +550,191 @@ entry), `sasl` / `release_handler` detailed BIF surface, `observer`
 / `runtime_tools` internal BIFs, `inet_db` / `net_kernel` internal
 BIFs, `mnesia` / `dets`, `logger`, `dialyzer` / `typer` stdlib deps.
 
+### Continuation: filename / file / unicode / re / zlib / lower-priority (2026-06-12)
+
+Second-pass sweep. Methodology: live `erl` probe for export lists
+(`module_info(exports)`); OTP 29.0.1 source for NIF-backend
+verification; cross-check against DREAM's `#[bif]` registrations in
+`crates/dreamvm-bif-erlang/src/` and `crates/dreamvm-bif-file/src/`
+dispatch.rs. Confidence: probed (P) = export list + OTP source
+verified; source-inferred (SI) = OTP source only.
+
+**`filename` module -- NO BIF GAPS**
+
+`filename.erl` has zero `nif_error` stubs. All 19 exports are pure
+Erlang path manipulation. Auto-loads correctly. Only external
+dependency is `file:get_cwd/0` (already intercepted). No action
+needed. (P)
+
+**`unicode` module -- one BIF gap**
+
+- `unicode:bin_is_7bit/1` -- NIF-backed (`unicode.erl:141`; used
+  internally in `no_conversion_needed/3` called from
+  `unicode:characters_to_binary/3`). DREAM's
+  `characters_to_binary/3` BIF intercepts before the pure-Erlang
+  path so this gap is dormant for the intercept path. However, any
+  caller invoking `unicode:bin_is_7bit/1` directly will hit
+  nif_error. Low priority; no production caller found outside
+  unicode.erl itself. Fix: add to `dreamvm-bif-erlang/src/unicode.rs`
+  as a simple byte scan returning `true` if all bytes < 128. (SI)
+  Classification: **v0.6-IN** (BEAM-compat; NIF-backed; easy fix).
+
+**`string` module -- already in backlog** (`string:list_to_float/1`
+NIF; listed in first-pass 2026-06-12 above). The rest of the OTP 20+
+unicode string API (`string:to_graphemes/1`, `next_grapheme/1`,
+`next_codepoint/1`, `jaro_similarity/2`, etc.) is pure Erlang and
+auto-loads. No new gaps found. (P)
+
+**`re` module -- two NIF gaps beyond the existing PCRE2 engine entry**
+
+The PCRE2 engine gap is already backlogged (see "Stdlib BIFs" section
+above). Two additional NIF-backed functions are absent from DREAM:
+
+- `re:version/0` -- NIF-backed (`re.erl:121`); returns the PCRE
+  version string as a binary (e.g. `<<"10.47 2025-10-21">>`). Not
+  used anywhere in production OTP stdlib code (test-only usage found).
+  Fix: add to `crates/dreamvm-bif-erlang/src/re.rs`; return a static
+  binary matching the RE2 crate version or a synthetic PCRE2 string.
+  Low priority. (P) Classification: **v0.6-IN** (NIF absent).
+- `re:internal_run/4` -- NIF-backed (`re.erl:850`); the low-level
+  NIF called by `re.erl`'s `grun2` for the `global` option in
+  `re:run/3`. DREAM's own `re:run/3` BIF handles `global` natively
+  (confirmed: `crates/dreamvm-bif-erlang/src/re.rs` lines 693+),
+  so the `re.beam` path via `grun`/`internal_run` is bypassed.
+  This gap is latent only: it surfaces if someone calls
+  `re:internal_run/4` directly (exported but documented as internal).
+  No real production caller found. Fix: add stub that delegates to
+  DREAM's `run_inner` with `FirstCall=true`. (P) Classification:
+  **v0.6-IN** (NIF absent; low priority given DREAM bypasses it).
+
+`re:grun/3`, `re:urun/3`, `re:ucompile/2` are pure Erlang and auto-
+load; they call `re:run` / `re:compile` which DREAM intercepts. No
+gap. `re:replace/3,4` and `re:split/2,3` are confirmed present as
+native BIFs. (P)
+
+**`zlib` module -- six NIF gaps**
+
+DREAM intercepts 21 of 29 zlib exports as native BIFs. Confirmed
+present: `compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`,
+`gunzip/1`, `open/0`, `close/1`, `deflateInit/1,2,6`,
+`deflateSetDictionary/2`, `deflate/2,3`, `deflateEnd/1`,
+`inflateInit/1,2`, `inflate/2,3`, `safeInflate/2`, `inflateEnd/1`.
+
+Missing NIF stubs (calls fall through to `zlib.beam` which then calls
+the `_nif` variant and hits `nif_error(undef)`):
+
+- `zlib:deflateReset/1` -- resets deflate state to reuse the stream.
+  Used by websocket `permessage-deflate` with `context_takeover=false`
+  (Cowboy/gun). OTP: `erts/preloaded/src/zlib.erl:329`. Fix: add to
+  `crates/dreamvm-bif-erlang/src/zlib_mod.rs`; call
+  `flate2::Compress::reset()` on the stream. (P) **v0.6-IN**.
+- `zlib:inflateReset/1` -- resets inflate state. Same websocket
+  context_takeover use case. OTP: `zlib.erl:553`. Fix: similar reset
+  on `flate2::Decompress`. (P) **v0.6-IN**.
+- `zlib:deflateParams/3` -- changes compression level/strategy mid-
+  stream. Less common; used by adaptive compression. OTP: `zlib.erl:352`
+  (calls `deflate` flush then `deflateParams_nif`). Fix: flush pending
+  data then update `Compress` params. (P) **v0.6-IN** (medium priority).
+- `zlib:inflateInit/3` -- `inflateInit(Z, WindowBits, EoSBehavior)`.
+  DREAM has `/1` and `/2`; `/3` adds an end-of-stream behaviour atom
+  (`cut | reset | error`). OTP `zlib.beam`'s `gunzip/1` calls
+  `inflateInit(Z, 16+15, reset)` -- BUT DREAM's `gunzip/1` BIF
+  intercepts before `zlib.beam` runs, so this is currently bypassed.
+  Latent gap: any code calling `inflateInit/3` directly undef. OTP:
+  `zlib.erl:473`. Fix: add to `zlib_mod.rs`; extend
+  `bif_zlib_inflate_init_2` body to accept optional 3rd arg. (P)
+  **v0.6-IN** (low priority; bypassed on main paths).
+- `zlib:inflateSetDictionary/2` -- sets preset dictionary after
+  `inflate` returns `{need_dictionary, Adler}`. Required for
+  zlib preset-dictionary streams. OTP: `zlib.erl:519`. Fix: add to
+  `zlib_mod.rs`; set dict on `flate2::Decompress`. (P) **v0.6-IN**
+  (low priority; not on Phoenix/Cowboy mainstream path).
+- `zlib:inflateGetDictionary/1` -- retrieves the current inflate
+  dictionary. OTP: `zlib.erl:536`. Fix: add to `zlib_mod.rs`. (P)
+  **v0.6-IN** (low priority).
+- `zlib:set_controlling_process/2` -- changes the owning pid of a
+  zlib stream (for concurrent handoff). OTP: `zlib.erl:201`. Fix:
+  update the stream's owner field in `ZlibStreamResource`. Needs
+  scheduler context (currently BIFs do not receive pid). Deferred
+  until a consumer surfaces. (P) **v0.6-IN** (low priority).
+
+Priority order for websocket/HTTP-2 correctness:
+`deflateReset/1` + `inflateReset/1` > `deflateParams/3` >
+`inflateInit/3` > `inflateSetDictionary/2` > `inflateGetDictionary/1`
+> `set_controlling_process/2`.
+
+**`file` module -- three prim_file gaps not yet in scope doc**
+
+The scope doc (`docs/crates/dreamvm-bif-file.md`) already tracks
+`advise/4`, `allocate/3`, and `write_file_info/2,3` as deferred.
+Three additional prim_file functions are absent from DREAM and from
+the scope doc:
+
+- `prim_file:read_line/1` -- reads one line from an open raw file
+  handle; called by `file:read_line/1` in `{raw}` mode
+  (`file.erl:1688`; `raw_file_io.erl` delegates to module's
+  `read_line`). Needed for raw-mode log-file processing. Fix: add to
+  `crates/dreamvm-bif-file/src/` (new `read_line.rs` or extend
+  `read_pos.rs`) + wire in `dispatch.rs`. prim_file source:
+  `erts/preloaded/src/prim_file.erl:206`. (P) **v0.6-IN**.
+- `prim_file:read_handle_info/1,2` -- reads file metadata from an
+  already-opened file descriptor (as opposed to filename); called by
+  `file:read_file_info/2` when the first arg is an open fd
+  (`file.erl:791-792`). Distinct from `read_file_info/1,2` which
+  takes a path. Fix: add to `dispatch.rs` + implement in
+  `ops.rs`/new file; call `read_handle_info_nif` equivalent via
+  `std::fs::File::metadata()`. (P) **v0.6-IN** (medium priority).
+- `prim_file:altname/1` -- returns the Windows 8.3 short name for a
+  path. Linux-irrelevant; returns `{error, enotsup}` on non-Windows.
+  Fix: add stub returning `{error, enotsup}`. Low priority, Linux
+  only. (SI) **v0.6-IN** (trivial stub; low priority).
+
+`prim_file:list_dir_all/1` is already handled: the interp
+(`dreamvm-interp/src/lib.rs:2669`) delegates it to `list_dir/1`
+(DREAM-equivalent; raw filenames not distinguished). (P)
+
+**Lower-priority modules (status, no deep dive)**
+
+- `filename` -- SWEPT (100% coverage; see above).
+- `logger` -- pure Erlang, no NIF gaps. Blocked on Chain A
+  (`logger_olp`/`logger_sup` kernel supervision). Already in backlog.
+- `sasl` -- pure Erlang, no NIF gaps. Blocked on Chain A AC proper
+  boot. Already in backlog (release_handler section).
+- `observer` -- pure Erlang + wxErlang GUI (OUT: wxErlang). The
+  backend process (`observer_backend.erl`) uses only
+  `erlang:system_info`, `process_info`, `statistics` -- all in
+  backlog already. No new NIF gaps.
+- `runtime_tools` -- one NIF crate: `dyntrace.erl` (DTrace/SystemTap
+  probes; C NIF ABI, OUT per policy). All other modules (`dbg`, `sys`,
+  `proc_lib` wrappers) are pure Erlang. No new BIF gaps.
+- `inet_db` -- pure Erlang on prim_inet substrate. Already in backlog
+  via inet coverage.
+- `net_kernel` -- one NIF: `dflag_unicode_io/1` (`net_kernel.erl:235`;
+  checks if remote node supports unicode IO on the distribution
+  connection). Not in DREAM. ERLY-OWNED (distribution flag context);
+  classify as **ERLY-OWNED** -- route to `erly-net-kernel-tokio` if a
+  distribution consumer surfaces it.
+- `mnesia` -- pure Erlang, no NIF gaps. CONTINGENT (existing backlog
+  entry). Not swept at per-BIF resolution; pure-Erlang auto-load once
+  Chain A + file_server_2 land.
+- `dets` -- pure Erlang (disk_log-backed), no NIF gaps. CONTINGENT on
+  Chain A + file_server_2. Not swept in detail.
+- `dialyzer` / `typer` -- pure Erlang, no NIF gaps. Blocked on Chain A
+  file I/O (`file:consult`) + `beam_lib:chunks` (streaming file reads).
+  Already in backlog (compat-binary tree section).
+
+**Modules covered by this continuation sweep (new v0.6-IN count: 12)**
+
+`filename` (0 gaps), `unicode` (1 gap: `bin_is_7bit/1`), `string`
+(0 new gaps beyond first pass), `re` (2 gaps: `version/0`,
+`internal_run/4`), `zlib` (7 gaps: `deflateReset/1`, `inflateReset/1`,
+`deflateParams/3`, `inflateInit/3`, `inflateSetDictionary/2`,
+`inflateGetDictionary/1`, `set_controlling_process/2`), `file`/prim_file
+(3 new gaps: `read_line/1`, `read_handle_info/1,2`, `altname/1`).
+Lower-priority modules classified but not swept at per-BIF resolution:
+`logger`, `sasl`, `observer`, `runtime_tools`, `inet_db`, `net_kernel`
+(one ERLY-OWNED NIF), `mnesia`, `dets`, `dialyzer`/`typer`.
+
 ## Network / TLS
 
 - **Ranch echo round-trip probe** -- static investigation complete;
