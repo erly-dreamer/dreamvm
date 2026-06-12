@@ -21,6 +21,7 @@ supersede older ones.
 - [0013 -- Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted)
 - [0014 -- Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
 - [0015 -- NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
+- [0016 -- BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
 
 ## How to add an ADR
 

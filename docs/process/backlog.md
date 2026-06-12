@@ -708,18 +708,29 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Observability / introspection (BEAM-shaped only)
 
-- **Introspection key-parity gaps (still open).** Per-key detail +
-  OTP 29.0.1 citations in `docs/process/key-parity-sweep-2026-06-12.md`
-  (the WS-1/4/6/7/9 + MS-1 shape fixes + the badarg cleanups landed):
-  - **WS-10 `statistics(run_queue_lengths|...|active_tasks_all)`** --
-    DEFER to multi-scheduler. DREAM's single-element list `[N]` is
-    TRUTHFUL for one run queue; it naturally grows to one-per-scheduler
-    when the multi-scheduler pool lands (derived from the real pool, not
-    hardcoded). NOT a fix-now divergence.
-  - **WS-11 `statistics(microstate_accounting)`** -- `undefined` vs OTP's
-    list-of-maps when msacc enabled. Low priority (off by default).
-  - Architectural (leave as-is, documented): `time_warp_mode`/`time_offset`
-    (DREAM has no multi_time_warp), `kernel_poll` (false vs true).
+> **The BEAM observability surface is DECIDED -- see ADR 0016 +
+> `docs/design/beam-observability-surface.md`.** That design consolidates
+> the scattered `erlang:trace/3`, `trace_pattern`, `system_monitor`,
+> `seq_trace`, `system_profile`, cross-process `process_info`,
+> `statistics`/`scheduler_wall_time`, `:dbg`/`:recon`/`observer_cli`/
+> `etop`/`:tprof`, and tool-attach entries into one IN/CONTINGENT/OUT
+> boundary + the O1-O8 roadmap + the trace differential-oracle strategy.
+> Pick up work there. The surface is largely LANDED; the roadmap closes
+> the gaps (match-spec evaluation, timestamp/scheduler trace events,
+> `system_monitor` `large_heap`/`busy_*`/`long_message_queue`, cross-node
+> `seq_trace`, cross-process `process_info`, IP-tracer port). The entries
+> that remain below are *adjacent* surfaces the design deliberately does
+> NOT own (Rust-side logging, DREAM-internal dispatch tracing, crash
+> stacktraces, the io_server / SASL / logger kernel-boot stack).
+
+- **Statistics key-parity context (subsumed by ADR 0016).** Per-key
+  detail + OTP 29.0.1 citations in
+  `docs/process/key-parity-sweep-2026-06-12.md`. The fix-now keys
+  (`statistics(garbage_collection|io)`) and the DEFER-to-multi-scheduler
+  keys (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`)
+  are classified in the observability design section 4. Architectural
+  non-fixes documented there too: `time_warp_mode`/`time_offset` (no
+  multi_time_warp), `kernel_poll` (false vs true).
 - **NIF-surface sweep residuals (still open).** From the prim_*/
   erts_internal fabricated-shape sweep (peek_head/try_lock/unlock landed):
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
@@ -762,20 +773,16 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   needed a full dispatch trace to localise what OTP's crash report
   states directly. Audit DREAM's stacktrace capture depth +
   annotation pass-through on the exception path.
-- **`:dbg`** -- verification probe added; pure Erlang on top of
-  `erlang:trace/3` (landed). Full smoke including IP-tracer port
-  wiring is the remaining open scope.
-- **`:recon` / `:redbug`** -- hex.pm packages; smoke test probe
-  added (ignored in CI). Requires `rebar3` or `mix` project with
-  packages fetched.
-- **`:fprof`** -- ERLY-OWNED (`erly-fprof` + `-tokio` exist).
-- **`:eprof`** -- ERLY-OWNED (`erly-eprof` + `-tokio`).
-- **`:lcnt`** -- needs `erlang:system_info(lock_counters)` family
-  (stub returns `[]`).
-- **`:msacc`** -- ERLY-OWNED (`erly-msacc` + `-blocking` + `-tokio`).
-- **`observer_cli`** -- community curses; pure Erlang. Drives
-  every introspection BIF. Same community-package availability
-  constraint as `:recon`.
+- **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
+  `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
+  classified in ADR 0016 / the observability design** (roadmap O1-O8):
+  `:dbg`/`:recon`/`observer_cli`/`etop` are IN (gated on match-spec
+  evaluation + the IP-tracer port + cross-process `process_info`); the
+  profiling collectors are ERLY-OWNED wrapped by a future
+  `dreamvm-bif-runtime-tools`; `:lcnt` is OUT (DREAM's per-scheduler
+  lock-free topology has no OTP-shaped locks to count). Verification
+  probes already exist (`dbg_tracer_probe`, `recon_probe`,
+  `tprof_probe`, `observer_cli_bif_surface`).
 - **SASL error reports + legacy `error_logger` shape.** Routes
   through OTP's gen_event mechanism; full path needs Chain A
   kernel boot (event manager). Not a BIF surface gap.
@@ -902,9 +909,15 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## Production monitor hooks
 
+> Classified in ADR 0016 / the observability design (section 2 +
+> roadmap O3 for the monitor surface; `system_profile` is a STUB today,
+> v0.6-IN for `runnable_procs`/`scheduler`/`exclusive` emission). Fix
+> locations below.
+
 - **`{busy_port, true}` + `{busy_dist_port, true}`** -- back-
   pressure signal from port + dist send paths. No instrumentation
-  today; absent from the codebase entirely.
+  today; absent from the codebase entirely. (Observability O3; busy
+  signals pair with ADR-0014 dist work.)
 - **`system_profile` event hook points.** `runnable_procs`,
   `scheduler` activity, `exclusive` mode. `ProcessStatus`
   transitions exist; profiling channel hooks don't.

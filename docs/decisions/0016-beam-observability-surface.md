@@ -1,0 +1,135 @@
+# 0016: BEAM observability surface -- scope + commitment
+
+Status: Accepted
+Date: 2026-06-12
+
+## Context
+
+A production-grade drop-in BEAM replacement must let the standard BEAM
+observability tools observe it: `:dbg`, `:recon`, `observer_cli` /
+`etop`, `:tprof`, `:seq_trace`, `erlang:system_monitor/2`, and the
+introspection BIFs those tools drive (`process_info`, `statistics`,
+`system_info`). The roadmap names this a v0.6 work cluster
+(`docs/design/02-roadmap.md`, "Observability / introspection") but the
+backlog carried it as scattered, under-specified entries across a dozen
+sections. This ADR draws the boundary; `docs/design/beam-observability-
+surface.md` is the full inventory + roadmap.
+
+The surface is already substantially built: `erlang:trace/3` + `/4`
+(OTP-27 sessions), `trace_pattern/3,4`, `trace_info/2`, seven trace
+flags emitting end-to-end (`call`/`return_to`/`send`/`receive`/`procs`/
+`gc`), `call_count`, `system_monitor` `long_gc`/`long_schedule`, local
+`seq_trace`, ~40 `process_info` keys, and `statistics/1` +
+`scheduler_wall_time` are all LANDED. This ADR governs *closing the
+gaps*, not a greenfield build.
+
+The governing tension (`docs/stewardship/beam-compatibility.md`):
+tracing is "additive instrumentation that does not change behaviour
+observed by user code" -- but the trace *messages are observable terms*
+that a `.beam` tracer pattern-matches on. So the act of tracing is
+additive while the message *shapes* are non-negotiable BEAM-compat
+surface.
+
+## Decision
+
+**DREAM commits to the standard BEAM observability surface as v0.6-IN,
+with the trace/monitor/seq_trace *message shapes* treated as BEAM-compat
+surface pinned by an ADR-0008 differential oracle against OTP 29.0.1.**
+The IN/OUT boundary:
+
+**v0.6-IN** (must close for production-grade): trace match-spec
+evaluation (guards + the trace actions `return_trace`/`exception_trace`/
+`message`/`caller`/`silent`/`enable_trace`/`disable_trace`/
+`process_dump`, reusing DREAM's ETS match-spec evaluator); trace
+timestamp flags (the `trace_ts` 5-tuple); scheduler `running`/`exiting`
+events; `procs` event completeness + `set_on_*` inheritance; the full
+`system_monitor/2` surface (`large_heap`, `busy_port`, `busy_dist_port`,
+`long_message_queue`); cross-node `seq_trace` (`DOP_SEQ_TRACE_TOKEN`);
+cross-process `process_info` completeness via a shared layer-7 snapshot
+mechanism; `statistics(garbage_collection|io)` real counters; the
+IP-tracer port (`dbg:trace_port(ip,...)`); `sys:get_state/get_status`
+shape verification; and the trace differential oracle.
+
+**v0.6-CONTINGENT**: `call_time` per-MFA accumulator (`:eprof`/`:tprof`
+time mode); `running_procs`/`running_ports` scheduler events; per-
+scheduler `statistics` keys + `microstate_accounting` (DEFER-to-multi-
+scheduler, ADR 0014 -- single-element lists are truthful at N=1); the
+`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover` collectors (ERLY-OWNED,
+wrapped by a future `dreamvm-bif-runtime-tools`).
+
+**v0.6-OUT** (principled, not deferred): the `observer` wx GUI front-end
+(DREAM is headless; the node-side introspection surface it queries is
+IN via `observer_cli`/`etop`); the `cpu_timestamp` trace flag;
+`:dyntrace`/DTrace/SystemTap USDT probes (an opt-in C-VM alternative to
+`erlang:trace`, required by no tool); a DREAM-specific OpenTelemetry /
+structured-tracing surface (roadmap-OUT; `:telemetry` handlers fire per
+the BEAM contract, but new DREAM-shaped APIs are out); lock-counter
+profiling (`:lcnt` / `system_info(lock_counters)` -- DREAM's per-
+scheduler lock-free topology per ADR 0014 has no OTP-shaped locks to
+count). `erl_crash.dump` text emission is observability-adjacent but a
+distinct backlog cluster, sequenced separately.
+
+The roadmap is O1-O8 in the design doc, gated by real-`.beam` fixtures
+and the trace oracle at each step; the `dreamvm-trace` crate extraction
+is sequenced last (O8) -- it earns its place only once match-spec
+evaluation and the IP-tracer port give it shared content (extracting
+sooner is a single-user costume per `simplicity.md`).
+
+## Consequences
+
+### Positive
+
+- `:dbg`, `:recon`, `observer_cli`, `etop`, `:tprof`, and `seq_trace`
+  attach to and work against a DREAM node -- the operator-facing half of
+  "drop-in BEAM replacement."
+- Trace/monitor/seq_trace message shapes are oracle-pinned: no silent
+  divergence on the observable terms a tracer matches.
+- One layer-7 snapshot mechanism (O4) closes the cross-process
+  `process_info` cluster *and* the `soft_purge`/`check_process_code`
+  live-frame correctness item -- high leverage from one substrate chunk.
+- The match-spec evaluator is shared between ETS and trace, mirroring
+  OTP's `db_prog_match` (no second engine to maintain).
+
+### Negative / risks accepted
+
+- **Trace match-spec evaluation is real work** (the largest gap):
+  DREAM stores but does not evaluate match specs today, so `:dbg`/
+  `:recon` call traces currently fire unconditionally and show no
+  returns. Mitigated by reusing the ETS evaluator.
+- **`large_heap` stays blocked** on the `garbage_collect/0` deferred-GC
+  bug (which itself depends on preemption wiring). Accepted with the
+  dependency noted and the test `#[ignore]`'d, not silently dropped.
+- **Per-scheduler `statistics` accuracy waits on multi-scheduler**
+  (ADR 0014). Single-element lists are truthful at N=1; not a fix-now
+  divergence.
+- **Trace-oracle determinism** requires normalising timestamps, pids,
+  and refs, and choosing single-order workloads. Accepted: the oracle
+  pins tuple arity + shape + ordering constraints, not wall-clock values
+  or allocator-dependent byte counts.
+
+### Neutral
+
+- `dreamvm-trace` + `dreamvm-bif-runtime-tools` are new crates (O8),
+  landing with scope docs per ADR 0005. The collectors they wrap are
+  ERLY-OWNED, so DREAM's surface is thin.
+- The headless stance makes the `observer` GUI permanently OUT; the
+  introspection surface owed is identical to `observer_cli`'s, so no
+  GUI-specific work is incurred or skipped.
+
+## References
+
+- `docs/design/beam-observability-surface.md` -- the full surface
+  inventory, per-feature decision + OTP citation, oracle strategy, and
+  O1-O8 roadmap (this ADR is the core commitment).
+- `docs/stewardship/beam-compatibility.md` (observability is additive,
+  message shapes are compat surface),
+  `docs/stewardship/scope-and-completeness.md` (IN/CONTINGENT/OUT
+  classification).
+- ADR 0008 (differential testing -- the oracle rule), ADR 0014
+  (multi-scheduler -- the per-scheduler `statistics` deferral + lock
+  topology), ADR 0005 (per-crate scope docs for the new crates).
+- OTP source (OTP 29.0.1, `~/github/erlang/otp/`):
+  `erts/emulator/beam/erl_bif_trace.c`, `erl_trace.c`, `erl_db_util.c`
+  (match-spec engine), `erl_bif_info.c` (process_info keys);
+  `lib/kernel/src/{trace,seq_trace}.erl`. Full line citations in the
+  design doc.

@@ -1,0 +1,519 @@
+# BEAM observability surface -- v0.6 scope + roadmap
+
+Status: Decided (governs ADR 0016)
+Date: 2026-06-12
+
+A production-grade drop-in BEAM replacement must let the *standard
+BEAM observability tools* observe it: `:dbg`, `:recon`, `observer` /
+`observer_cli`, `:tprof` / `:eprof` / `:fprof`, `:seq_trace`,
+`erlang:system_monitor/2`, and the introspection BIFs those tools
+drive (`process_info`, `statistics`, `system_info`). This document
+inventories the OTP surface, records the current DREAM state (much is
+already landed), draws the v0.6 IN/OUT boundary, and lays out the
+chunked roadmap an implementor executes against. ADR 0016 is the core
+commitment; this doc is the detail.
+
+The governing constraint is `docs/stewardship/beam-compatibility.md`:
+observability is "Better observability ... additive instrumentation
+that does not change behaviour observed by user code." But the trace
+*messages themselves are observable terms* -- a `.beam` tracer process
+(or `:dbg`'s handler) pattern-matches on `{trace, Pid, call, {M,F,A}}`.
+So the message *shapes* are non-negotiable BEAM-compat surface even
+though the act of tracing is additive. The oracle strategy (section 7)
+pins those shapes against OTP 29.0.1.
+
+## 0. Current state (what is already landed)
+
+The observability surface is far more built-out than the scattered
+backlog entries suggested. Verified against the tree on
+`agent-slot-2` (2026-06-12):
+
+| Surface                                   | State   |
+| ----------------------------------------- | ------- |
+| `erlang:trace/3` (legacy + `all`/`new`/`existing`) | LANDED  |
+| `erlang:trace/4` (OTP-27 sessions)        | LANDED  |
+| `erlang:trace_pattern/3,4`                | LANDED (match-spec stored, not evaluated) |
+| `erlang:trace_info/2`                     | LANDED  |
+| Trace flags emitting end-to-end: `call`, `return_to`, `send`, `receive`, `procs` (spawn+exit), `gc` (minor+major) | LANDED  |
+| `call_count` accumulator (`:tprof`/`:cprof`) | LANDED  |
+| `erlang:system_monitor/2` `long_gc`, `long_schedule` | LANDED  |
+| `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
+| `erlang:system_monitor/2` `busy_port`, `busy_dist_port`, `long_message_queue` | ABSENT  |
+| `erlang:system_profile/2`                 | STUB (config stored, no emission) |
+| `seq_trace` (local set/get/print/serial propagation) | LANDED  |
+| `seq_trace` cross-node token on the dist wire | ABSENT  |
+| `process_info/1,2` (~40 keys real)        | LANDED  |
+| `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
+| `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
+| `statistics(garbage_collection|io|microstate_accounting)` | STUB |
+| `TRACE_SCHED` (`running`) `in`/`out` events | PARTIAL (flag parsed, no emit) |
+
+Trace logic today lives across `dreamvm-bif-erlang/src/trace.rs`
+(BIF surface + emit helpers + registries), `dreamvm-bif-erlang/src/
+seq_trace.rs`, `dreamvm-process/src/trace_flags.rs` (the `F_TRACE_*`
+constants), and ~10 emit dispatch sites in `dreamvm-interp/src/lib.rs`
++ `dreamvm-sched/src/run_loop/`. There is no `dreamvm-trace` crate yet
+(section 6 decides whether to extract one).
+
+So v0.6 observability is **closing gaps in a working surface, not a
+greenfield build.** The roadmap (section 8) is sized accordingly.
+
+## 1. `erlang:trace/3` + `trace_pattern/3` -- the workhorse
+
+`erlang:trace/3`, `trace_pattern/3`, and `trace_info/2` are the
+primitives every Erlang/Elixir trace tool sits on. `:dbg`, `:recon`,
+`:redbug`, `:tprof`, and `proper`'s stateful machinery all drive them.
+The OTP-27 `trace:session_*` module
+(`~/github/erlang/otp/lib/kernel/src/trace.erl`) is a thin session-
+scoped wrapper -- `trace:process(S, Pid, How, Flags)` maps directly to
+`erlang:trace(Pid, How, Flags)` with a session handle (the module's own
+mapping table, lines 96-104). `erlang:trace/3` is **not deprecated** in
+OTP 29; both APIs coexist. DREAM already implements both
+(`bif_erts_internal_trace_3` and `_4`).
+
+### Trace flags (OTP `erl_bif_trace.c:759-810`, `erl_process.h:1731`)
+
+| Flag atom            | OTP `F_TRACE_*`        | DREAM state | v0.6 call |
+| -------------------- | ---------------------- | ----------- | --------- |
+| `send`               | `F_TRACE_SEND`         | LANDED      | IN        |
+| `'receive'`          | `F_TRACE_RECEIVE`      | LANDED      | IN        |
+| `call`               | `F_TRACE_CALLS`        | LANDED      | IN        |
+| `return_to`          | `F_TRACE_RETURN_TO`    | LANDED      | IN        |
+| `procs`              | `F_TRACE_PROCS`        | LANDED (spawn/exit; link/unlink/register/getting_(un)linked partial) | IN |
+| `garbage_collection` | `F_TRACE_GC`           | LANDED (minor+major) | IN |
+| `running`            | `F_TRACE_SCHED`        | PARTIAL (parsed, no `in`/`out` emit) | IN |
+| `exiting`            | `F_TRACE_SCHED_EXIT`   | ABSENT      | IN (small; pairs with `running`) |
+| `set_on_spawn` / `set_on_first_spawn` / `set_on_link` / `set_on_first_link` | `F_TRACE_SOS/SOS1/SOL/SOL1` | parsed; inheritance partial | IN (needed by `:dbg`'s `sos`/`sol` and `spawn`-heavy traces) |
+| `arity`              | `F_TRACE_ARITY_ONLY`   | LANDED      | IN        |
+| `timestamp` / `monotonic_timestamp` / `strict_monotonic_timestamp` | `F_NOW_TS` / `F_MON_TS` / `F_STRICT_MON_TS` | ABSENT (events carry no TS) | IN (`:dbg`'s default `[timestamp]`; the 5-tuple `{trace_ts, ...}` form) |
+| `running_procs` / `running_ports` | `F_TRACE_SCHED_PROCS/PORTS` | ABSENT | CONTINGENT (port scheduling; ports are minimal in DREAM) |
+| `monotonic_timestamp` cpu (`cpu_timestamp`) | (system flag) | ABSENT | OUT (rarely consumed; loud `notsup`) |
+| `silent`             | `F_TRACE_SILENT`       | parsed -> None | IN (small; `:dbg`'s `{silent,true}` match-spec action toggles it) |
+
+**Decision: the full process-trace flag set is v0.6-IN, including the
+timestamp variants and the `running`/`exiting` scheduler events.** A
+drop-in BEAM that `:dbg`-traces a call but emits no `{trace_ts, ...}`
+when the user passed `[timestamp]` has diverged on an observable term
+shape. The timestamp flags are cheap (the event tuple gains a trailing
+element); `running`/`exiting` need two emit sites at the slot
+schedule-in / schedule-out boundary (DREAM's `run_one` already has both
+boundaries). `running_procs`/`running_ports` (port-scheduler events)
+are CONTINGENT -- DREAM's port surface is minimal and no headline tool
+requires them.
+
+### `trace_pattern/3` and match specs
+
+This is the **largest remaining trace gap.** DREAM parses the match
+spec and stores it, but `MatchSpec(_)` is treated as a plain `Enable`
+(`trace.rs` ~line 944) -- the guard/action body is never evaluated at
+the call site. OTP's trace match specs
+(`~/github/erlang/otp/erts/emulator/beam/erl_db_util.c`, the
+`db_prog_match` engine shared with ETS) gate whether the trace event
+fires and run actions (`{message, ...}`, `{return_trace}`,
+`{exception_trace}`, `{caller}`, `{silent, Bool}`, `enable_trace` /
+`disable_trace`). `:dbg`'s `dbg:tp(M, F, A, MatchSpec)` and `:recon`'s
+`recon_trace:calls/2` are built entirely on match-spec actions
+(`return_trace` is how you see the return value of a traced call).
+
+DREAM already has a match-spec evaluation engine for ETS
+(`dreamvm-ets`, the `eval_expr`/`eval_guard` body). **Decision: v0.6
+reuses the ETS match-spec evaluator for trace match specs** (the OTP C
+code shares `db_prog_match` between ETS and tracing; DREAM should share
+its Rust analogue). The trace-specific actions (`return_trace`,
+`exception_trace`, `message`, `caller`, `silent`, `enable_trace`,
+`disable_trace`, `process_dump`) are the new surface; the guard
+evaluation is reuse. This is v0.6-IN: without it `:dbg`/`:recon` call
+traces are wrong (they fire unconditionally and never show returns).
+
+`call_count` and `call_time` per-MFA: `call_count` is LANDED
+(`:tprof` call_count mode passes). `call_time` (a per-MFA wall-time
+accumulator, `:eprof`/`:tprof` time mode) is **CONTINGENT** -- the
+accumulator wiring is real work and `:eprof`/`:fprof` are ERLY-OWNED
+(see section 6); promote when the runtime-tools wrapper lands and a
+consumer drives time mode.
+
+## 2. `erlang:system_monitor/2`
+
+OTP options (`~/github/erlang/otp/erts/emulator/beam/erl_trace.c`):
+`long_gc` (1652), `long_schedule` (1521/1584), `large_heap` (1723),
+`busy_port` (1935), `busy_dist_port` (1947), and OTP-29's
+`long_message_queue` (1889/1914). The monitor message is
+`{monitor, Pid|Port, Tag, Info}` (a TUPLE4, e.g. line 1652).
+
+| Option                | DREAM state | v0.6 call |
+| --------------------- | ----------- | --------- |
+| `long_gc`             | LANDED      | IN        |
+| `long_schedule`       | LANDED      | IN        |
+| `large_heap`          | PARTIAL (`#[ignore]`'d) | IN |
+| `busy_port`           | ABSENT      | IN        |
+| `busy_dist_port`      | ABSENT      | IN        |
+| `long_message_queue`  | ABSENT (OTP 29 new) | IN |
+
+**Decision: the full `system_monitor/2` surface is v0.6-IN.** It is the
+canonical production back-pressure / pathology signal; operators wire
+it into their supervision trees and `os_mon`/telemetry pipelines.
+
+`large_heap` is blocked not by missing monitor logic but by the
+`erlang:garbage_collect/0` deferred-GC bug (backlog: GC runs at the
+slot boundary *after* `deallocate` has dropped `y_top`, so the heap
+shrinks below the threshold before the monitor check; the test is
+`#[ignore]`'d for exactly this reason). **The `large_heap` fix is
+sequenced after the GC-yield fix** (which itself depends on completing
+preemption wiring so `garbage_collect/0` can yield the slot with the
+call-site frame intact). Until then `large_heap` stays `#[ignore]`'d
+with the dependency noted -- not a silent gap.
+
+`busy_port` / `busy_dist_port` need a back-pressure signal from the
+port + dist send paths (the busy-queue high/low watermark). DREAM has
+no port/dist busy-queue instrumentation today (backlog "Production
+monitor hooks"). v0.6-IN but lower priority than `large_heap`; the
+dist busy signal pairs naturally with the multi-scheduler dist-inbox
+work (ADR 0014). `long_message_queue` is small (a mailbox-length
+threshold check on the receive/deliver path) and rides the same chunk.
+
+## 3. `seq_trace`
+
+Sequential tracing tags messages with a token that propagates through
+sends, building a causal trace of a request as it flows across
+processes (`~/github/erlang/otp/lib/kernel/src/seq_trace.erl`,
+`erts/emulator/beam/erl_bif_trace.c` seq-token handling). It is how you
+trace a single request through a gen_server call chain; OTP's
+`seq_trace` + `Phoenix.Tracer`-style causality tools use it.
+
+DREAM has it LANDED locally: `set_token`, `get_token`, `print`,
+`reset_trace`, label/serial/send/receive/timestamp components, with the
+token propagating through local sends (serial increments, sender's
+`serial_curr` becomes receiver's `serial_prev`) and `seq_trace:print`
+firing when `print=true`. The one gap is **cross-node token
+propagation**: a remote send carries no token (the `DOP_SEQ_TRACE_TOKEN`
+control-message augmentation on the dist wire is not emitted).
+
+**Decision: `seq_trace` is v0.6-IN, including cross-node token
+propagation.** Sequential tracing whose causality silently breaks the
+moment a message crosses a node boundary is a real divergence for a
+*clustered* drop-in BEAM (DREAM's headline workload is clustered
+Phoenix). The cross-node piece is bounded: wire `DOP_SEQ_TRACE_TOKEN`
+(control message `{?DOP_SEQ_TRACE_TOKEN, Token}` preceding the payload)
+on send and reconstruct on receive, mirroring the local
+`apply_inbound_seq_trace_token` path. Sequenced after the local surface
+(done) and gated by a 2-node differential.
+
+## 4. `process_info/1,2`, `statistics/1`, `scheduler_wall_time`
+
+These are the introspection BIFs `observer` / `observer_cli` / `:recon`
+poll. The bulk is LANDED (~40 `process_info` keys real; most
+`statistics/1` keys wired; `scheduler_wall_time` enabled via
+`erts_internal:scheduler_wall_time/1`).
+
+**Remaining `process_info` keys returning `not_implemented` / `[]`**
+(all honest stubs, never `badarg`): `backtrace`, `stack_size`,
+`dictionary` (cross-process), `catchlevel`, `label`,
+`garbage_collection_info`, `sequential_trace_token` (the live 5-tuple).
+Each has the same root cause: the value lives in `ProcessImpl` at
+layer 7, unreachable from the layer-6 BIF surface for a *non-self* pid
+(self is served by an interp intercept). OTP citations are already in
+the backlog (`erl_bif_info.c:2168` catchlevel, `:2304` label, `:2096`
+garbage_collection_info, `:2161` seq token).
+
+**Decision: cross-process `process_info` completeness is v0.6-IN, and
+it shares one substrate fix with three other backlog items** -- the
+per-process "snapshot live frames / stack / dictionary from layer 7"
+mechanism that `soft_purge` / `check_process_code` / `backtrace` all
+need (backlog "Per-process live-frame tracking", the layer-6/7 split).
+This is the single highest-leverage observability substrate item: one
+snapshot mechanism closes the whole cluster. It is architectural (XL),
+so it is sequenced as its own chunk and the keys land behind it.
+
+`statistics(garbage_collection)` and `statistics(io)` return zeroed
+tuples today; they need GC-aggregate and port-IO byte counters
+respectively. v0.6-IN (observer's "IO" and "GC" panes read them);
+small once the GC counter surface exists (it pairs with
+`garbage_collection_info` above). `microstate_accounting` and the
+multi-scheduler `statistics` keys (`run_queue_lengths` per scheduler,
+`scheduler_wall_time` per scheduler) are **DEFER-to-multi-scheduler**:
+DREAM's single-element lists are *truthful* for one run queue and grow
+naturally to one-per-scheduler when the ADR-0014 pool lands. Not a
+fix-now divergence (backlog WS-10).
+
+## 5. `sys:get_state/2`, `sys:get_status/1`
+
+These are gen_server/gen_statem/gen_event-level: pure-Erlang
+`sys.erl` sends a system message (`{system, From, get_state}`) the
+behaviour's receive loop answers. They need **no new BIF** -- they need
+the behaviour modules running correctly under interp (which they do)
+and the reply *shape* to match. The release_handler path
+(`release_handler_1:get_proc_state`) pattern-matches
+`{status, _, {module, _}, [_, State, _, _, _]}` and gen_statem uses
+`system_code_change/4` not `/3`.
+
+**Decision: `sys:get_state/get_status/replace_state` are v0.6-IN as a
+*shape-verification* task, not a BIF task.** The work is a differential
+test that drives `sys:get_status/1` against a DREAM gen_server /
+gen_statem / gen_event and asserts the reply matches OTP 29.0.1
+entry-by-entry (the `erly-sys` oracle is the last unfinished erly
+ADR-0008 oracle per erly's plan; DREAM consumes it). No interpreter
+change expected; if one surfaces it is a behaviour-dispatch bug, not an
+observability feature.
+
+## 6. Can the tools attach? (`observer`, `etop`, `runtime_tools`)
+
+The acid test for "drop-in observable" is: can a stock
+`observer_cli` / `:recon` / `:dbg` attach to a running DREAM node and
+work? Breakdown:
+
+- **`:dbg`** -- pure Erlang on top of `erlang:trace/3` +
+  `trace_pattern/3` (LANDED) + a tracer process or IP-tracer port. The
+  verification probe (`dbg_tracer_probe.rs`) passes through trace/4 +
+  trace_pattern/4; the remaining blocker is the match-spec evaluation
+  (section 1) for `dbg:tp` patterns and the **IP-tracer port** (the
+  `dbg:trace_port(ip, ...)` backend that streams trace events over a
+  socket to a remote `:dbg` client). v0.6-IN: match-spec eval is
+  shared work; the IP-tracer port is a `Repr::Resource` port type that
+  serializes trace events in OTP's binary trace format
+  (`erly-trace-events` / `erly-tracer-client` are the ERLY-OWNED
+  codec + client; DREAM wires the port).
+
+- **`observer_cli`** (community curses TUI) + **`:recon`** -- pure
+  Erlang driving the introspection BIFs (`process_info`, `statistics`,
+  `system_info`, `ets:info`) plus `erlang:trace/3` for `recon_trace`.
+  The `observer_cli_bif_surface.rs` probe confirms the polled BIFs
+  return correct shapes today. v0.6-IN; gated on the `process_info`
+  completeness (section 4) and match-spec eval. The package-
+  availability constraint (needs a hex.pm fetch) is a test-harness
+  concern, not a VM gap.
+
+- **`observer`** (the wx GUI) -- **OUT**: DREAM is headless
+  (`wxErlang GUI bindings` is v0.6-OUT in the roadmap). The GUI front-
+  end is out; the *node-side* surface it would query (the same
+  introspection BIFs + `etop`'s `runtime_tools` collector) is the
+  same surface `observer_cli` needs, so nothing GUI-specific is owed.
+  `etop` (text-mode top) is pure Erlang over `process_info` +
+  `statistics` -- IN via the same BIFs.
+
+- **`runtime_tools`** application (`:dbg`, `:dyntrace`, `:system_information`,
+  the `ttb` trace backend, `:scheduler` sampling) -- the trace backends
+  ride `erlang:trace/3`; the profiling collectors (`:fprof`/`:eprof`/
+  `:msacc`/`:cprof`) are **ERLY-OWNED** (`erly-fprof`/`-eprof`/`-msacc`/
+  `-cprof` exist) wrapped by a new `dreamvm-bif-runtime-tools` crate.
+
+### The `dreamvm-trace` crate question
+
+The backlog proposes a `dreamvm-trace` crate (layer 6/7) owning trace
+flag types, emit helpers, the IP-tracer port resource, per-MFA match-
+spec storage, and the `call_time`/`call_count` accumulators.
+
+**Decision: extract `dreamvm-trace` when the match-spec evaluation +
+IP-tracer port land (roadmap O2/O5), not before.** Today the trace
+surface is small enough to live in `dreamvm-bif-erlang/src/trace.rs` +
+`dreamvm-process/src/trace_flags.rs`; extracting now would be a single-
+user abstraction (a costume, per `simplicity.md`). The extraction earns
+its place when (a) the match-spec evaluator is shared between ETS and
+trace and needs a neutral home, and (b) the IP-tracer port resource +
+`erly-trace-events` codec need a crate that both `dreamvm-bif-erlang`
+and `dreamvm-port` depend on. At that point the extraction is
+mechanical and the dep edges are clean. Sequenced in the roadmap, not
+deferred indefinitely.
+
+## 7. Differential-oracle strategy (ADR 0008) for trace output
+
+Trace messages have an exact term shape; that shape is BEAM-compat
+surface (a `.beam` tracer matches on it). The oracle pins it.
+
+**The oracle: a curated set of `.erl` trace scenarios run against the
+`mise.toml`-pinned OTP 29.0.1, capturing the exact sequence of trace
+messages a tracer process receives, committed as the expected
+fixture.** Each scenario is a small module + a trace setup (flags +
+pattern) + a deterministic workload; the generator
+(`xtask gen-trace-oracle`, modelled on the existing ETS/exception
+oracle generators) spawns a tracer in real `erl`, runs the workload,
+and records every `{trace, ...}` / `{trace_ts, ...}` / `{monitor, ...}`
+/ `{seq_trace, ...}` message in order. DREAM runs the same scenario and
+asserts message-for-message equality.
+
+The hard part is **determinism**: trace ordering and timestamps must be
+normalised. The strategy:
+
+- **Strip absolute timestamps**; assert only the *presence and
+  monotonic ordering* of the timestamp element when a timestamp flag is
+  set, plus the tuple *arity* (4 vs 5 -- the `trace` vs `trace_ts`
+  shape distinction is the load-bearing part, not the clock value).
+- **Pin pids/refs structurally** (assert "a pid in position N", not the
+  exact pid number) -- the same pid-normalisation the existing dist /
+  ETF oracles already do.
+- **Choose workloads with a single deterministic trace order** (one
+  tracee, sequential sends, no scheduler races) so the message sequence
+  is reproducible. Scheduler `in`/`out` (`running`) events and
+  multi-process races are asserted as *sets with ordering constraints*,
+  not exact sequences.
+- **System-monitor scenarios** (`long_gc`/`large_heap`) assert the
+  `{monitor, Pid, Tag, Info}` shape and that the Info proplist carries
+  the OTP keys (`heap_size`, `old_heap_size`, ... for `large_heap`;
+  `timeout`, `count` for `long_gc`), not exact byte counts (which are
+  allocator-dependent and legitimately differ).
+
+This mirrors the discipline in `beam-compatibility.md` ("Property
+tests check invariants over large input spaces; oracle tests pin
+specific known truths") and the existing trace_hooks / system_monitor
+tests, promoted from hand-asserted expectations to a generated,
+regenerate-audited oracle. The oracle goes in `dreamvm-acceptance` (or
+the new `dreamvm-trace` crate when it lands) with the standard
+ADR-0008 regeneration-is-audited rule.
+
+## 8. The v0.6 IN/OUT boundary (the headline calls)
+
+### v0.6-IN (must close for production-grade)
+
+1. **Trace match-spec evaluation** (`trace_pattern/3,4` with guards +
+   actions). Reuse the ETS match-spec evaluator; add the trace actions
+   (`return_trace`, `exception_trace`, `message`, `caller`, `silent`,
+   `enable_trace`/`disable_trace`, `process_dump`). *Largest gap;
+   unblocks correct `:dbg`/`:recon` call tracing.*
+2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
+   `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
+3. **Scheduler trace events** (`running`/`exiting` -> `in`/`out`
+   events at slot schedule boundaries).
+4. **`procs` event completeness** (`link`/`unlink`/`getting_linked`/
+   `getting_unlinked`/`register`/`unregister` beyond the landed
+   spawn/exit) and the `set_on_*` inheritance flags.
+5. **`system_monitor/2` full surface**: `large_heap` (after the
+   GC-yield fix), `busy_port`, `busy_dist_port`, `long_message_queue`.
+6. **`seq_trace` cross-node** (`DOP_SEQ_TRACE_TOKEN` on the dist wire).
+7. **Cross-process `process_info` completeness** (`backtrace`,
+   `stack_size`, `dictionary`, `catchlevel`, `label`,
+   `garbage_collection_info`, live `sequential_trace_token` 5-tuple) --
+   via the shared layer-7 snapshot mechanism.
+8. **`statistics(garbage_collection|io)` real counters.**
+9. **IP-tracer port** (`dbg:trace_port(ip, ...)` backend) so a remote
+   `:dbg` client can attach.
+10. **`sys:get_state/get_status` shape verification** (oracle, no BIF
+    change expected).
+11. **The trace differential oracle** (section 7).
+
+### v0.6-CONTINGENT (lands if a consumer / perf bar triggers)
+
+- **`call_time` per-MFA accumulator** (`:eprof`/`:tprof` time mode) --
+  promote when `dreamvm-bif-runtime-tools` wraps `erly-eprof` and a
+  consumer drives time mode.
+- **`running_procs`/`running_ports`** scheduler events -- DREAM's port
+  surface is minimal; promote if a port-scheduler-aware tool needs them.
+- **`statistics(microstate_accounting)` + per-scheduler `statistics`
+  keys** -- DEFER-to-multi-scheduler (ADR 0014); single-element lists
+  are truthful at N=1.
+- **`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover`** -- ERLY-OWNED
+  collectors wrapped by `dreamvm-bif-runtime-tools`; land per consumer.
+
+### v0.6-OUT (principled, not deferred)
+
+- **`observer` wx GUI** -- DREAM is headless (roadmap: wxErlang GUI
+  out). The node-side introspection surface it would query is IN
+  (covered by `observer_cli` / `etop`); only the GUI front-end is out.
+- **`cpu_timestamp` trace flag** -- relies on per-CPU TSC; rarely
+  consumed; loud `notsup`.
+- **`:dyntrace` / DTrace / SystemTap probes** -- OTP's USDT static
+  probes are a build-time C-VM feature; DREAM has no equivalent and no
+  BEAM tool *requires* them (they are an opt-in alternative to
+  `erlang:trace`). Loud `notsup` on the `:dyntrace` BIFs.
+- **DREAM-specific OpenTelemetry / structured-tracing surface** --
+  v0.6-OUT per the roadmap. Telemetry handlers (`:telemetry`) fire
+  correctly per the BEAM contract; *new DREAM-shaped* observability
+  APIs are out.
+- **`erl_crash.dump` emission** -- the OTP-text crash dump is sequenced
+  separately (`erly-crashdump` reader exists; DREAM emits CBOR today).
+  It is observability-adjacent but a distinct backlog cluster (crash
+  diagnostics, not live tracing); not folded into this design.
+- **Lock-counter profiling (`:lcnt`, `erlang:system_info(lock_counters)`)**
+  -- DREAM's lock topology is not OTP's (per-scheduler lock-free state
+  per ADR 0014); a faithful `:lcnt` surface would be measuring locks
+  DREAM does not have. Loud `notsup`; revisit only if a DREAM-native
+  contention profiler is ever scoped (DREAM-extension, post-1.0).
+
+## 9. Chunked roadmap (O1-O8)
+
+Sequenced so each chunk is a cohesive commit (or small series) with a
+real-`.beam`-fixture gate. Dependencies noted.
+
+- **O1 -- Trace match-spec evaluation.** Reuse the `dreamvm-ets`
+  match-spec evaluator for `trace_pattern/3,4`; implement the trace
+  actions (`return_trace`, `exception_trace`, `message`, `caller`,
+  `silent`, `enable_trace`/`disable_trace`, `process_dump`). Gate:
+  `:dbg`/`recon_trace` call-trace fixtures show conditional firing +
+  return values. *Highest priority; unblocks O5's `:dbg` smoke.*
+- **O2 -- Trace event completeness.** Timestamp flags (`trace_ts`
+  5-tuple), `running`/`exiting` scheduler events at slot boundaries,
+  the remaining `procs` sub-events (link/unlink/register/...),
+  `set_on_*` inheritance, `silent`. Gate: the trace oracle (O7)
+  fixtures for each flag.
+- **O3 -- `system_monitor/2` completion.** `busy_port`,
+  `busy_dist_port`, `long_message_queue`; un-`#[ignore]` `large_heap`
+  *after* the GC-yield prerequisite. Gate: the `system_monitor_hooks`
+  suite goes fully green; oracle fixtures for the message shapes.
+  *Depends on: the `garbage_collect/0` GC-yield fix (preemption wiring)
+  for `large_heap`; the busy signals pair with ADR-0014 dist work.*
+- **O4 -- Layer-7 introspection snapshot.** The per-process snapshot
+  mechanism that reaches `ProcessImpl` stack / dictionary / catch-depth
+  / GC counters from layer 6 for a non-self pid. Closes
+  `process_info(backtrace|stack_size|dictionary|catchlevel|label|
+  garbage_collection_info|sequential_trace_token)` AND the shared
+  `soft_purge`/`check_process_code` live-frame item. Gate: cross-process
+  `process_info` differential + a running-old-code purge test.
+  *Architectural (XL); the highest-leverage substrate chunk.*
+- **O5 -- IP-tracer port + `:dbg` smoke.** Wire the `dbg:trace_port(ip,...)`
+  backend as a `Repr::Resource` port serializing OTP binary trace
+  format (consume `erly-trace-events`/`erly-tracer-client`). Full
+  `dbg_tracer_probe` smoke (all steps), `recon` smoke. *Depends on:
+  O1 (match specs), O4 (process_dump action needs the snapshot).*
+- **O6 -- `seq_trace` cross-node.** `DOP_SEQ_TRACE_TOKEN` on the dist
+  wire (send-side emit + receive-side reconstruct). Gate: a 2-node
+  differential bouncing a token through a peer.
+- **O7 -- Trace differential oracle.** `xtask gen-trace-oracle` +
+  committed fixtures (section 7). Promotes the hand-asserted
+  trace_hooks / system_monitor tests to a generated, regenerate-audited
+  oracle. Lands incrementally alongside O1-O3 (each new event shape
+  adds a fixture) and is *complete* as its own close-out chunk.
+- **O8 -- `dreamvm-trace` crate extraction + `dreamvm-bif-runtime-tools`.**
+  Extract trace flag types + emit helpers + IP-tracer port + match-spec
+  storage + accumulators into `dreamvm-trace` (now that O1/O5 give it
+  real shared content). Stand up `dreamvm-bif-runtime-tools` wrapping
+  the ERLY-OWNED `erly-fprof`/`-eprof`/`-msacc`/`-cprof`/`-cover`
+  collectors. Per ADR 0005, scope docs land before dependents.
+  *Lands last; mechanical once O1/O5 give the crate a reason to exist.*
+
+`sys:get_state/get_status` shape verification (IN item 10) is a small
+test chunk that can land anytime (no dependency); fold it into O7's
+oracle work or land standalone against the `erly-sys` oracle.
+
+## 10. References
+
+- `docs/decisions/0016-beam-observability-surface.md` -- the core
+  commitment (this doc is the detail).
+- `docs/stewardship/beam-compatibility.md` -- observability is additive
+  instrumentation, but trace *message shapes* are BEAM-compat surface.
+- `docs/stewardship/scope-and-completeness.md` -- the IN/CONTINGENT/OUT
+  classification discipline.
+- `docs/decisions/0008-differential-testing.md` -- the oracle rule the
+  trace oracle (section 7) follows.
+- `docs/decisions/0014-multi-scheduler-runtime.md` -- the per-scheduler
+  `statistics` keys defer to this; busy-dist-port pairs with its dist
+  work.
+- OTP source (OTP 29.0.1, `~/github/erlang/otp/`):
+  `erts/emulator/beam/erl_bif_trace.c` (trace flag atoms `:759-810`,
+  flag readback `:1533-1553`, system_profile options `:3767-3841`);
+  `erts/emulator/beam/erl_trace.c` (system_monitor message shapes:
+  `long_schedule` `:1521/1584`, `long_gc` `:1652`, `large_heap`
+  `:1723`, `long_message_queue` `:1889/1914`, `busy_port` `:1935`,
+  `busy_dist_port` `:1947`); `erts/emulator/beam/erl_db_util.c`
+  (`db_prog_match`, the match-spec engine shared by ETS + trace);
+  `lib/kernel/src/trace.erl` (the OTP-27 session API mapping table
+  `:96-104`); `lib/kernel/src/seq_trace.erl`;
+  `erts/emulator/beam/erl_bif_info.c` (`process_info` keys: catchlevel
+  `:2168`, label `:2304`, garbage_collection_info `:2096`, seq token
+  `:2161`).
+- DREAM source: `dreamvm-bif-erlang/src/trace.rs` (trace BIFs + emit
+  helpers + registries), `dreamvm-bif-erlang/src/seq_trace.rs`,
+  `dreamvm-process/src/trace_flags.rs` (`F_TRACE_*` constants),
+  `dreamvm-interp/src/dispatch/runtime_statistics.rs` (`statistics/1`),
+  `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`
+  (`scheduler_wall_time`); test probes
+  `dreamvm-sched/tests/{trace_hooks,system_monitor_hooks,
+  observer_cli_bif_surface}.rs`,
+  `dreamvm/tests/{dbg_tracer_probe,recon_probe,tprof_probe}.rs`.
