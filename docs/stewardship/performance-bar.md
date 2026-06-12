@@ -10,6 +10,20 @@ comparisons are against the C BEAM running the same `.beam` files
 on the same hardware, not against an absolute number. The pinned
 OTP version (per `mise.toml`, currently OTP 28.3) is the oracle.
 
+**The oracle is BeamAsm-enabled C BEAM** (the default JIT build is
+what `scripts/perf-throughput.sh` runs). This matters for how the bar
+is reached: BeamAsm is a load-time template/copy-patch JIT, not an
+optimizing compiler -- it buys C BEAM only ~2x over the OTP interpreter
+on average (up to ~4x compute-bound, ~1x message-bound; OTP's own
+figure, `~/github/erlang/otp/.../internal_doc/BeamAsm.md`). DREAM's
+current gap to that oracle is 17x-1500x, two-plus orders of magnitude
+larger than anything a template JIT contributes, because the gap is a
+boxed-`Term` *representation* cost, not dispatch-template overhead. So
+the path to the bar is DREAM's **interpreter** (narrow `Term` ADR 0013
++ dispatch wins + multi-scheduler ADR 0014); a DREAM JIT, when it lands,
+is a BeamAsm-shaped ~2x amplifier on an already-narrow interpreter, not
+the mechanism that reaches the bar. See ADR 0017.
+
 ## v0.6 is the production-grade gate
 
 v0.1-v0.5 shipped. They cleared the milestone bars they declared
@@ -143,10 +157,17 @@ before they land. "I think this is faster" is not a reason;
 Several v0.6 items are CONTINGENT on the perf bar -- they land
 only if the measurement says they need to:
 
-- **JIT Tier 2** (type-specialized dispatch). Tier 1 + LatencyPolicy
-  + multi-scheduler is the v0.6 baseline. If that meets the bar on
-  all four workload classes, Tier 2 is not v0.6. If it does not,
-  Tier 2 lands and the `dreamvm-types` lattice consumer wires in.
+- **JIT Tier 2** (type-specialized dispatch). **DECIDED: DEFER,
+  substrate-first (ADR 0017).** Tier 1 + LatencyPolicy + multi-scheduler
+  + narrow `Term` (ADR 0013) is the v0.6 baseline. The bar is RE-MEASURED
+  under the multi-scheduler daemon after the substrate program lands;
+  Tier 2 triggers only if a workload class still misses 1.5x *and* a
+  profile attributes the residual to interpreter dispatch (not GC,
+  allocation, message-passing, or scheduling, which Tier 2 does not
+  fix). If it triggers, the `dreamvm-types` lattice consumer wires in.
+  Tier 2 cannot precede narrow `Term`: it specializes over the term
+  representation, and there is nothing to specialize to over a boxed
+  `Term`.
 - **X-register file scale** (NaN-boxing / tagged pointer rep).
   Current per-process memory floor is ~32KB (1024 x_regs * 32B).
   At 10k processes that's 320MB just for register files. If the

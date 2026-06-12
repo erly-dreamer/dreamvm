@@ -48,14 +48,16 @@ Consumed by `dreamvm-jit-cranelift` (C1).
 
 - **Tier 2 type specialisation.** Type-guarded specialised code paths
   (polymorphic inline caches, guard-tree generation) are v0.6-CONTINGENT
-  (perf bar) per the Tier 2 timing decision at C1. **Sequencing DECIDED
-  (2026-06-12): substrate-first.** With the bar now MEASURED (4/5 workloads
-  FAIL; root cause = the 56-byte boxed `Term`, ADR 0013), this consumer is
+  (perf bar). **Go/no-go DECIDED: DEFER, substrate-first (ADR 0017).**
+  With the bar MEASURED (4/5 workloads FAIL; root cause = the 56-byte
+  boxed `Term`, ADR 0013) and C BEAM's own JIT (BeamAsm) shown to buy
+  only ~2x -- far short of DREAM's 17x-1500x gap -- this consumer is
   pursued only *after* the substrate wins (narrow-`Term`, multi-scheduler,
-  dispatch-loop) land and the bar is RE-MEASURED, and only if the substrate
-  path still misses 1.5x. Full reasoning in
-  `docs/crates/dreamvm-jit-cranelift.md` *JIT Tier 2 trigger -- DECIDED:
-  substrate-first*.
+  dispatch-loop) land and the bar is RE-MEASURED, and only if a workload
+  still misses 1.5x with a dispatch-attributable residual. Full reasoning
+  + trigger + Tier 2 definition in ADR 0017
+  (`docs/decisions/0017-jit-tier2-scope.md`); summary in
+  `docs/crates/dreamvm-jit-cranelift.md` *JIT Tier 2 trigger -- DECIDED*.
 
 ## Out of scope
 

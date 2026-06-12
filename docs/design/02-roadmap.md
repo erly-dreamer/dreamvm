@@ -151,7 +151,15 @@ The 1.0-eligible milestone. Three gates, all hard:
    IO, compute-bound microbenchmarks (ring, factorial, primes),
    distribution throughput, process spawn / exit rate, cold-start
    latency. No workload more than 1.5x slower than C BEAM; ideally
-   all comparable or better.
+   all comparable or better. **"C BEAM" here means BeamAsm-enabled
+   C BEAM** (the perf harness oracle is the default JIT build). The
+   path to the bar is the **interpreter** -- narrow `Term` (ADR 0013)
+   + the dispatch-loop wins + multi-scheduler (ADR 0014). JIT Tier 2
+   is a contingent *amplifier*, not the mechanism: BeamAsm is a ~2x
+   template JIT over the OTP interpreter, while DREAM's current gap is
+   17x-1500x (a boxed-`Term` representation cost), so the bar is
+   reached by fixing the interpreter, not by adding a JIT. JIT Tier 2
+   go/no-go is DECIDED (DEFER, substrate-first) in ADR 0017.
 3. **Empty BEAM-shaped backlog.** When v0.6 ships, every
    BEAM-shaped item in `docs/process/backlog.md` is closed.
    Remaining entries are DREAM-extension (typed mailboxes, native
@@ -254,10 +262,16 @@ Detailed entries live in `docs/process/backlog.md`. The clusters:
   exception oracle; jiffy oracle; mailbox-ordering oracle;
   signal-propagation oracle; scheduling-fairness oracle;
   `.provenance.toml` source-file hashes.
-- **JIT (perf-bar CONTINGENT).** Tier 2 type-specialized
-  dispatch lands only if the v0.6 perf bar requires it. JIT
-  reduction accounting and `BifReturn::Trap` shim correctness
-  are v0.6-IN regardless (correctness, not perf).
+- **JIT (perf-bar CONTINGENT -- DECIDED: DEFER, ADR 0017).** Tier 2
+  type-specialized dispatch is DEFERRED out of the v0.6 critical path
+  (ADR 0017): the measured root cause of the perf FAILs is the boxed
+  `Term`, below the JIT, and BeamAsm-class JITs buy only ~2x, far less
+  than DREAM's 17x-1500x gap. The interpreter substrate (ADR 0013 N3 +
+  dispatch + ADR 0014 multi-scheduler) lands first; the bar is
+  RE-MEASURED; Tier 2 triggers only if a workload still misses 1.5x
+  *and* the residual is dispatch-attributable. JIT reduction accounting
+  and `BifReturn::Trap` shim correctness are v0.6-IN regardless
+  (correctness, not perf).
 
 ### v0.6 acceptance shape
 

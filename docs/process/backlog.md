@@ -1532,18 +1532,20 @@ Lands only if `docs/stewardship/performance-bar.md` measurement
 says it does. "We might need this someday" is not a trigger.
 
 - **JIT Tier 2** (type-specialized dispatch) + `dreamvm-types`
-  lattice consumer. Trigger: Tier 1 + LatencyPolicy + multi-scheduler
-  does not meet the perf bar. **Sequencing DECIDED (2026-06-12):
-  substrate-first.** The bar is now MEASURED (4/5 workloads FAIL) and the
-  root cause is the 56-byte boxed `Term` (ADR 0013), which the substrate
-  program (narrow-`Term`, multi-scheduler, dispatch-loop) attacks directly
-  -- a layer below the JIT. Tier 2 is NOT pursued until those substrate
-  wins land and the bar is RE-MEASURED; it triggers only if the substrate
-  path still misses 1.5x. Optimizing emitted machine code cannot recover a
-  boxed-`Term` cost the interpreter + deopt path still pay, so Tier 2 before
-  narrow-`Term` would build on the wrong substrate. Full reasoning in
-  `docs/crates/dreamvm-jit-cranelift.md` (*JIT Tier 2 trigger -- DECIDED:
-  substrate-first*).
+  lattice consumer. **DECIDED: DEFER, substrate-first (ADR 0017).**
+  The bar is MEASURED (4/5 workloads FAIL) and the root cause is the
+  56-byte boxed `Term` (ADR 0013), which the substrate program
+  (narrow-`Term`, multi-scheduler ADR 0014, dispatch-loop) attacks
+  directly -- a layer below the JIT. Decisive evidence (ADR 0017): C
+  BEAM's own JIT (BeamAsm) is a template/copy-patch JIT that buys ~2x
+  over the OTP interpreter; DREAM's gap is 17x-1500x, so it is a
+  representation cost, not a missing JIT, and a template JIT cannot
+  close it. Tier 2 is NOT pursued until the substrate wins land and the
+  bar is RE-MEASURED under the multi-scheduler daemon; it triggers only
+  if a workload still misses 1.5x *and* the residual is
+  dispatch-attributable (not GC/alloc/message-passing/scheduling, which
+  Tier 2 does not fix). Full reasoning + trigger + Tier 2 definition in
+  ADR 0017; `docs/crates/dreamvm-jit-cranelift.md` + `dreamvm-types.md`.
 - **JIT y_stack model port** -- only if JIT grows cross-catch
   unwinding.
 - **JIT reduction accounting (Tier 1)** -- correctness item
@@ -1618,14 +1620,17 @@ criterion sweep against `main`. Outcome for the CONTINGENT gates:
   `dreamvm-process` per-proc floor (PCB/heap), not register file -- the
   two must land together. The old "add a peak-RSS measurement" prereq is
   CLOSED.
-- **JIT Tier 2 -- now adjudicable, sequenced substrate-first.** The C-BEAM
-  throughput oracle now exists (`scripts/perf-throughput.sh`) and says 4/5
-  workloads FAIL, so the Tier-1-misses-the-bar trigger condition is met in
-  principle. But the decided sequencing (above + the JIT scope doc) is to
-  land the substrate wins (narrow-`Term`, multi-scheduler, dispatch-loop --
-  all targeting the boxed-`Term` root cause), RE-MEASURE, and trigger Tier 2
-  only if the bar is still missed. So Tier 2 stays held, deliberately, behind
-  the substrate program -- not blocked on a missing harness.
+- **JIT Tier 2 -- adjudicated: DEFER, substrate-first (ADR 0017).** The
+  C-BEAM throughput oracle now exists (`scripts/perf-throughput.sh`) and
+  says 4/5 workloads FAIL, so the Tier-1-misses-the-bar trigger condition
+  is met in principle. ADR 0017 settles the go/no-go: DEFER. The gap is a
+  boxed-`Term` representation cost (17x-1500x), not dispatch-template
+  overhead -- and BeamAsm, C BEAM's own template JIT, buys only ~2x, so a
+  JIT cannot close DREAM's gap. Land the substrate wins (narrow-`Term`,
+  multi-scheduler, dispatch-loop), RE-MEASURE, and trigger Tier 2 only if
+  a workload still misses 1.5x *and* the residual is dispatch-attributable.
+  Tier 2 stays held, deliberately, behind the substrate program -- not
+  blocked on a missing harness.
 - **Blocked-on-harness (cannot trigger or clear yet):**
   CATree ETS, decentralized_counters, lock-free atom-table, HAMT
   large-map -- all need harnesses that still do not exist (an ETS criterion

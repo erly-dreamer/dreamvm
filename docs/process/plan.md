@@ -259,20 +259,24 @@ Genuinely-undecided items only. Decided-but-not-done is
   decided* + `docs/crates/dreamvm-bif-file.md` *Open questions*;
   backlog reframed under File I/O. **Not** an open question; it is
   queued Chain-A implementation work.
-- **DECIDED (2026-06-12).** JIT Tier 2 sequencing is
-  **substrate-first**. The perf bar is now MEASURED (4/5 workloads
-  FAIL; `docs/process/perf-throughput-2026-06-12.md`) and the three
-  converging analyses (ADR 0013) pin the root cause to the 56-byte
-  boxed `Term`, which the substrate program (narrow-Term N0-N5,
-  multi-scheduler decomposition, dispatch-loop A1-A5) targets
-  directly. Tier 2 + the `dreamvm-types` lattice stay CONTINGENT and
-  are **not** pursued until the substrate wins land and the bar is
-  RE-MEASURED; Tier 2 triggers only if the substrate path still
-  misses 1.5x. Confirmed against `docs/stewardship/performance-bar.md`
-  (narrow-Term attacks exactly the boxed-Term cause behind fib 125x /
-  sieve 1513x, so deferring Tier 2 is sound). Recorded in
-  `docs/crates/dreamvm-jit-cranelift.md` *Open questions* +
-  `docs/crates/dreamvm-types.md`.
+- **DECIDED (ADR 0017).** JIT Tier 2 go/no-go is settled: **DEFER,
+  substrate-first.** The perf bar is MEASURED (4/5 workloads FAIL;
+  `docs/process/perf-throughput-2026-06-12.md`) and the three converging
+  analyses (ADR 0013) pin the root cause to the 56-byte boxed `Term`,
+  which the substrate program (narrow-Term N0-N5, multi-scheduler ADR
+  0014, dispatch-loop A1-A5) targets directly. The decisive external
+  evidence: C BEAM's own JIT (BeamAsm) is a load-time template/copy-patch
+  JIT that buys only ~2x over the OTP interpreter (OTP's own figure),
+  while DREAM's gap is 17x-1500x -- so the gap is an interpreter
+  representation cost, not a missing JIT, and a template JIT cannot close
+  it. Tier 2 + the `dreamvm-types` lattice stay CONTINGENT; the bar is
+  RE-MEASURED under the multi-scheduler daemon after the substrate wins
+  land, and Tier 2 triggers only if a workload still misses 1.5x *and*
+  the residual is dispatch-attributable. The perf bar gets a framing note
+  (the oracle is BeamAsm-C-BEAM; the path is the interpreter). Full
+  reasoning + trigger + Tier 2 definition in ADR 0017; recorded in
+  `docs/crates/dreamvm-jit-cranelift.md` + `dreamvm-types.md`. **Not an
+  open question.**
 - **DECIDED (ADR 0013).** The narrow `Term` representation, the
   foundation-tier unsafe posture, *and* the `os:putenv`/`os:unsetenv`
   forbid-unsafe blocker are all settled by ADR 0013 (Accepted,
