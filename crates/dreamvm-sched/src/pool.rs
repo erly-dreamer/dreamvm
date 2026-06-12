@@ -209,10 +209,11 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// v0.2 single-module limitation: there is only one `DreamModule` in
     /// scope at a time (cross-module spawn is v0.3 with the code server).
-    /// This returns the first task's module so the scheduler can build new
+    /// This returns the first task's module Arc so the scheduler can build new
     /// Tasks for spawn-intent pids without needing the caller to thread
-    /// the module reference through.
-    pub fn any_module(&self) -> Option<&dreamvm_ir::DreamModule> {
+    /// the module reference through. Returns `&Arc<DreamModule>` so the
+    /// caller can clone the Arc cheaply rather than deep-copying the module.
+    pub fn any_module(&self) -> Option<&std::sync::Arc<dreamvm_ir::DreamModule>> {
         self.tasks.values().next().map(|t| &t.module)
     }
 
@@ -260,6 +261,7 @@ mod tests {
     use dreamvm_term::{AtomIndex, Pid};
     use erly_symbols::Atom;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn make_pid(id: u32) -> ErlPid {
         let node = "nonode@nohost"
@@ -293,7 +295,7 @@ mod tests {
     fn make_task(id: u32, atom_table: &AtomTable, priority: Priority) -> Task<LatencyPolicy> {
         let pid = make_term_pid(id);
         let interp = make_interp(id);
-        let module = empty_module(atom_table);
+        let module = Arc::new(empty_module(atom_table));
         let entry_fn = make_atom_idx(atom_table, "run");
         Task::new(pid, interp, module, entry_fn, priority)
     }

@@ -28,6 +28,8 @@
 //! - `priority`: the priority at which this task is queued. Stored here so
 //!   the pool can re-enqueue a yielded task at the same priority without loss.
 
+use std::sync::Arc;
+
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_term::{AtomIndex, Pid};
@@ -54,7 +56,14 @@ pub struct Task<P: SchedulingPolicy> {
     pub interp: ProcessImpl<P>,
 
     /// The loaded module this task executes against.
-    pub(crate) module: DreamModule,
+    ///
+    /// Stored as `Arc<DreamModule>` so all processes spawned for the same
+    /// module share one instruction stream rather than each holding an
+    /// independent deep copy. OTP shares code globally via absolute code
+    /// pointers; `Arc<DreamModule>` is the faithful analog. The module is
+    /// immutable after load; hot reload replaces the Arc in `env.modules`
+    /// without mutating any existing `DreamModule` value.
+    pub(crate) module: Arc<DreamModule>,
 
     /// Atom index of the top-level function for this task.
     ///
@@ -87,7 +96,7 @@ impl<P: SchedulingPolicy> Task<P> {
     pub fn new(
         pid: Pid,
         interp: ProcessImpl<P>,
-        module: DreamModule,
+        module: Arc<DreamModule>,
         entry_fn: AtomIndex,
         priority: Priority,
     ) -> Self {

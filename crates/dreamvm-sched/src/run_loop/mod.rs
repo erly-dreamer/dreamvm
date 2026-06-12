@@ -111,6 +111,16 @@ impl Scheduler {
         interp.ip = entry_ip;
 
         // 4. Build the Task and enqueue.
+        //
+        // Wrap the by-value `DreamModule` in `Arc` so that if `Scheduler::spawn`
+        // is called for multiple processes against the same module, each one
+        // shares the instruction stream rather than holding an independent deep
+        // copy. For the common path where the module was already held as
+        // `Arc<DreamModule>` in `env.modules` (cross-module spawns via
+        // `drain_spawn_intents`), that path passes the Arc directly; only the
+        // direct-API path (tests, `boot_executor`) arrives here with an owned
+        // value and pays the one-time wrapping cost.
+        let module = Arc::new(module);
         let task = Task::new(
             self.table
                 .get(&erl_pid)
@@ -337,6 +347,14 @@ impl Scheduler {
             // same thread sequentially.
             dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
             socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+            // Pre-seed `dispatch_module` with the task's Arc on the first slot
+            // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
+            // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
+            // On resume slots the dispatcher already saved its Arc into
+            // `dispatch_module` on park, so this is a no-op.
+            if task.interp.dispatch_module.is_none() {
+                task.interp.dispatch_module = Some(Arc::clone(&task.module));
+            }
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
@@ -448,7 +466,7 @@ impl Scheduler {
                             .interp
                             .dispatch_module
                             .as_deref()
-                            .unwrap_or(&task.module);
+                            .unwrap_or(&*task.module);
                         mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
                     } else {
                         atom_undefined_from_table(&self.env.atom_table)

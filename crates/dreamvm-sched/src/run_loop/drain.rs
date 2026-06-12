@@ -1184,7 +1184,10 @@ impl Scheduler {
                             Arc::clone(m)
                         } else {
                             match self.pool.any_module() {
-                                Some(m) => Arc::new(m.clone()),
+                                // `any_module()` now returns `&Arc<DreamModule>`;
+                                // clone the Arc (cheap refcount bump) rather than
+                                // deep-copying the module.
+                                Some(m) => Arc::clone(m),
                                 None => continue, // No tasks yet; will retry.
                             }
                         };
@@ -1240,10 +1243,12 @@ impl Scheduler {
                         .unwrap_or(Priority::Normal);
 
                     // Build the Task and enqueue at the process's priority.
+                    // Arc::clone is a cheap refcount bump; all processes running
+                    // the same module share one instruction stream.
                     let task = Task::new(
                         pid_term,
                         interp,
-                        (*module).clone(),
+                        Arc::clone(&module),
                         intent_function,
                         proc_priority,
                     );

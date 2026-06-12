@@ -2488,7 +2488,7 @@ mod tests {
         let term_pid = Pid::new(erl_pid.clone());
         let interp = ProcessImpl::<LatencyPolicy>::new(term_pid.clone());
         let entry_fn = atom_table.intern("run").unwrap();
-        let module = {
+        let module = Arc::new({
             let name = atom_table.intern("smoke").unwrap();
             DreamModule::with_defaults(
                 name,
@@ -2496,7 +2496,7 @@ mod tests {
                 vec![Instruction::Return],
                 HashMap::from([(Label(1), 0)]),
             )
-        };
+        });
         let task = Task::new(term_pid, interp, module, entry_fn, Priority::Normal);
         pool.enqueue(erl_pid.clone(), task, Priority::Normal);
 
