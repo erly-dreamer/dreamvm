@@ -542,21 +542,23 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
 
 ## File I/O
 
-- **`file_server_2` registered process -- seam DECIDED (2026-06-12).**
-  The host-loop / trap-model seam (plan.md open question) is settled: spawn
-  the **erly `FileHost`** (`erly-file-host-core`, ADR-0034 substrate-generic
-  over `NodeSubstrate`) as a tokio task supervised by a DREAM `RustProcess`
-  registered as `file_server_2` -- the proven `dreamvm-host-runtime` pg-host
-  pattern (this is the second host consumer that the host-runtime *Option B*
-  deferred entry named). DREAM does **not** load OTP's `file_server.beam`; it
-  owns file semantics in Rust via erly. The K1 trap/resume convention is
-  untouched: a caller's `gen_server:call(file_server_2, ...)` parks on the
-  reply via the process model, not on a `BifReturn::Trap`. The adapter
-  (`SupervisedFileHost`) lives in `dreamvm-host-runtime`. Still Chain-A work
-  (needs OTP AC boot so the host registers under the kernel supervisor), but
-  no longer an open *design* question. Full seam in
-  `docs/crates/dreamvm-host-runtime.md` (*`file_server_2` host seam --
-  DECIDED*) + `docs/crates/dreamvm-bif-file.md` *Open questions*.
+- **`dreamvm-node-substrate` `NodeSubstrate`-over-`ProcessTable` seam --
+  the Chain-A keystone (corrected 2026-06-12).** A build investigation
+  (`docs/process/file-server-2-host-investigation.md`) found the original
+  "spawn the erly `FileHost` as a `SupervisedPgHost` clone" plan would HANG
+  (no DREAM `NodeSubstrate` impl exists; pg never crosses the
+  reply-to-a-DREAM-caller boundary `file_server_2` lives on). The real,
+  GENERIC prerequisite: a DREAM `NodeSubstrate` impl over `ProcessTable`
+  whose `reply_gen_call` enqueues `{Tag, Reply}` into the caller's mailbox
+  via `ProcessTable::send`, + scheduler-drives-`RustProcessHost` + a
+  reply-target on `RustProcess::handle_message`. This unblocks ALL in-process
+  erly hosts (file/code/global/io/supervisor/erpc), not just file, and is
+  DREAM's north-star convergence seam (ADR 0011). The K1 caller-side decision
+  holds (caller parks on `receive`, no `Trap`). erly side is consumable (no
+  erly gap). THEN `file_server_2` (the erly `FileHost`) registers on the
+  seam. Full detail: `docs/crates/dreamvm-host-runtime.md` (*`file_server_2`
+  host seam*) + the investigation note. Still Chain-A (needs OTP AC boot for
+  the host to register under the kernel supervisor).
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via
