@@ -21,6 +21,8 @@
 //! `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
 //! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
 //! `select_count/2`, `select_delete/2`, `select_replace/2`,
+//! `select_reverse/1`, `select_reverse/2`, `select_reverse/3`,
+//! `slot/2`,
 //! `match/1`, `match/2`, `match/3`, `match_object/1`, `match_object/2`,
 //! `match_object/3`,
 //! `match_delete/2`, `match_spec_compile/1`, `match_spec_run/2`,
@@ -393,6 +395,46 @@ fn shim_select_1(
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     ets.select_continue(&args[0])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_reverse_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.select_reverse(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_reverse_3(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let limit = match &args[2].0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    ets.select_reverse3(&args[0], caller, &args[1], limit)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_reverse_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.select_reverse_continue(&args[0])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_slot_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.slot(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
 }
 
@@ -1006,13 +1048,13 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 49 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// Static ETS BIF registry: 53 regular `ets:*/N` BIFs covering the OTP `ets:*`
 /// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
 /// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
 /// Phoenix.Tracker.State requires, the paginated `match/1,3` +
 /// `match_object/1,3` continuation variants and `select_replace/2`, plus
-/// `select_count/2`, `rename/2`,
+/// `select_count/2`, `select_reverse/1,2,3`, `slot/2`, `rename/2`,
 /// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
 /// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`,
 /// and the OTP-25 combined iterate+lookup family `first_lookup/1`,
@@ -1201,6 +1243,40 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 1,
         cost: 20,
         func: shim_select_1,
+    },
+    // ets:select_reverse/2,3,1 -- reverse-ordered match-spec traversal.
+    // For ordered_set: yields objects in descending key order.
+    // For set/bag/duplicate_bag: identical result to select/2,3,1.
+    // OTP source: lib/stdlib/src/ets.erl lines 1937, 1970, 2003.
+    EtsBifEntry {
+        module: "ets",
+        function: "select_reverse",
+        arity: 2,
+        cost: 20,
+        func: shim_select_reverse_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select_reverse",
+        arity: 3,
+        cost: 20,
+        func: shim_select_reverse_3,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select_reverse",
+        arity: 1,
+        cost: 20,
+        func: shim_select_reverse_1,
+    },
+    // ets:slot/2 -- slot-indexed table access (debugging / mnesia traversal).
+    // OTP source: lib/stdlib/src/ets.erl line 2053; erl_db.c::ets_slot_2 (3739).
+    EtsBifEntry {
+        module: "ets",
+        function: "slot",
+        arity: 2,
+        cost: 5,
+        func: shim_slot_2,
     },
     EtsBifEntry {
         module: "ets",
@@ -1647,12 +1723,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_49_entries() {
-        // 49 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_53_entries() {
+        // 53 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
         // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
-        // info/2, select/2, select/3, select/1, select_delete/2,
+        // info/2, select/2, select/3, select/1, select_reverse/2,
+        // select_reverse/3, select_reverse/1, slot/2, select_delete/2,
         // match_delete/2, match_object/2, match_object/3, match_object/1,
         // match/2, match/3, match/1, select_replace/2, lookup_element/3,
         // lookup_element/4, give_away/3, update_element/3, update_counter/3,
@@ -1661,8 +1738,8 @@ mod tests {
         // repair_continuation/2, tab2file/2, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            49,
-            "ETS_BIF_REGISTRY must contain exactly 49 entries"
+            53,
+            "ETS_BIF_REGISTRY must contain exactly 53 entries"
         );
     }
 

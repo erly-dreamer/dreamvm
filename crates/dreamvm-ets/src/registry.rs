@@ -915,6 +915,161 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:select_reverse/2,3,1 -- reverse-ordered match-spec query
+    // -----------------------------------------------------------------------
+
+    /// Return all objects matching `spec_term` in reverse traversal order.
+    ///
+    /// For `ordered_set`: objects are yielded in descending key order (largest
+    /// key first). For all other table types (`set`, `bag`, `duplicate_bag`):
+    /// the result is identical to `select/2` -- OTP does not define a
+    /// meaningful reverse for unordered hash tables.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_reverse_2` (NIF);
+    /// the tree backend (`erl_db_tree.c`) traverses in reverse key order; the
+    /// hash backend (`erl_db_hash.c`) returns an identical result to forward
+    /// select.
+    /// OTP doc: `lib/stdlib/src/ets.erl:1932-1938` -- "for table type
+    /// `ordered_set` traversing is done starting at the last object in Erlang
+    /// term order and moves to the first. For all other table types, the return
+    /// value is identical to that of `select/2`."
+    pub fn select_reverse(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+    ) -> Result<Term, EtsError> {
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let is_ordered = t.options.table_type.is_ordered();
+        let all = t.tab2list();
+        let mut results: Vec<Term> = all
+            .iter()
+            .filter_map(|obj| ms.run_with_env(obj, &env))
+            .collect();
+        // For ordered_set, OTP returns results in descending key order.
+        // tab2list() for BTree already comes out ascending; reverse to descend.
+        // For hash tables the result is identical to select/2 per OTP docs.
+        if is_ordered {
+            results.reverse();
+        }
+        Ok(vec_to_list(results))
+    }
+
+    /// Paginated reverse match-spec query.
+    ///
+    /// Returns the first `limit` matching objects in reverse traversal order
+    /// plus a continuation, or `'$end_of_table'` when nothing matches.
+    ///
+    /// For `ordered_set`: traversal starts at the last (largest) key and moves
+    /// toward the first; each page delivers objects in descending key order.
+    /// For other table types: identical to `select3/4`.
+    ///
+    /// The continuation is an opaque term suitable for passing to
+    /// [`EtsRegistry::select_reverse_continue`]. DREAM snapshots the full
+    /// reverse-ordered result on the first call and pages through it, matching
+    /// OTP's observable batching contract.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_reverse_3` (NIF).
+    /// OTP doc: `lib/stdlib/src/ets.erl:1962-1970`.
+    pub fn select_reverse3(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+        limit: i64,
+    ) -> Result<Term, EtsError> {
+        // OTP: a non-positive Limit raises badarg.
+        // Source: ets_select_reverse_3 delegates to the same DB chunk machinery
+        // as ets_select_3; the limit check is identical.
+        if limit < 1 {
+            return Err(EtsError::BadArg);
+        }
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let is_ordered = t.options.table_type.is_ordered();
+        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let all = t.tab2list();
+        let mut results: Vec<Term> = all
+            .iter()
+            .filter_map(|obj| ms.run_with_env(obj, &env))
+            .collect();
+        if is_ordered {
+            results.reverse();
+        }
+        drop(t);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(batch_results(results, limit))
+    }
+
+    /// Continue a paginated `select_reverse/3` traversal.
+    ///
+    /// Accepts a continuation produced by [`EtsRegistry::select_reverse3`] or a
+    /// previous `select_reverse/1` call. Returns the next batch + continuation,
+    /// or `'$end_of_table'`.
+    ///
+    /// DREAM's `select_reverse/3` continuation is structurally identical to the
+    /// `select/3` continuation (both are `{tag, remaining, limit}` tuples with
+    /// the data already in the desired order). This shares the
+    /// `select_continue` decoder.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_reverse_1` (NIF).
+    /// OTP doc: `lib/stdlib/src/ets.erl:1998-2003`.
+    pub fn select_reverse_continue(&self, cont: &Term) -> Result<Term, EtsError> {
+        // The continuation format is identical to select/1; the data is already
+        // ordered correctly (reversed at select_reverse3 time).
+        self.select_continue(cont)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:slot/2 -- slot-indexed table access
+    // -----------------------------------------------------------------------
+
+    /// Return all objects in virtual slot `I` of the table, or `'$end_of_table'`
+    /// at the sentinel slot.
+    ///
+    /// For `ordered_set`: slot I is the I-th object in ascending key order
+    /// (0-indexed). `slot(T, size(T))` returns `'$end_of_table'`.
+    ///
+    /// For hash-backed tables (`set`, `bag`, `duplicate_bag`): DREAM models
+    /// one virtual slot per distinct key in arbitrary HashMap iteration order.
+    /// `slot(T, key_count(T))` returns `'$end_of_table'`. Each slot contains
+    /// all objects for that key (one for `set`, potentially many for `bag` and
+    /// `duplicate_bag`).
+    ///
+    /// Raises `badarg` for negative I, non-integer I, or I past the sentinel.
+    ///
+    /// OTP source:
+    /// - `erts/emulator/beam/erl_db.c::ets_slot_2` (line 3739): dispatches to
+    ///   per-backend `db_slot`; non-integer or out-of-range raises badarg via
+    ///   `DB_ERROR_BADPARAM`.
+    /// - Hash: `erl_db_hash.c::db_slot_hash` (line 1733): `slot < nactive` ->
+    ///   bucket list; `slot == nactive` -> `am_EOT`; else badarg.
+    /// - Tree: `erl_db_tree.c::db_slot_tree_common` (line 1139): n-th node in
+    ///   key order; `slot == NITEMS` -> `am_EOT`; else badarg.
+    ///
+    /// OTP doc: `lib/stdlib/src/ets.erl:2027-2054`.
+    pub fn slot(&self, tid: &Term, caller: &ErlPid, slot_term: &Term) -> Result<Term, EtsError> {
+        // OTP: non-integer or negative slot raises badarg immediately.
+        let slot_idx = match &slot_term.0 {
+            Repr::Int(n) if *n >= 0 => *n as u64,
+            _ => return Err(EtsError::BadArg),
+        };
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        match t.objects_at_virtual_slot(slot_idx)? {
+            None => Ok(atom_term("$end_of_table")),
+            Some(objs) => Ok(vec_to_list(objs)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // ets:select_delete/2 -- match-spec delete
     // -----------------------------------------------------------------------
 
@@ -4553,5 +4708,473 @@ mod tests {
         // A bare atom is not a valid match-spec list; must raise badarg.
         let result = reg.repair_continuation(&cont, &atom("not_a_spec"));
         assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:select_reverse/2,3,1
+    //
+    // OTP source: lib/stdlib/src/ets.erl lines 1932-2003 (NIF stubs).
+    // Semantics probed live on OTP 29.0.1:
+    //
+    //   T = ets:new(t, [ordered_set]),
+    //   ets:insert(T, [{1,a},{2,b},{3,c},{4,d},{5,e}]),
+    //   MS = [{{$1,$2},[],[$_]}],
+    //   ets:select_reverse(T, MS)
+    //   => [{5,e},{4,d},{3,c},{2,b},{1,a}]
+    //
+    //   {Batch, Cont} = ets:select_reverse(T, MS, 2),
+    //   Batch = [{5,e},{4,d}]
+    //   ets:select_reverse(Cont) => {[{3,c},{2,b}], Cont2}
+    //   ets:select_reverse(Cont2) => {[{1,a}], '$end_of_table'}
+    //
+    //   For set/bag: select_reverse returns the same result as select.
+    // -----------------------------------------------------------------------
+
+    /// Build a `'$_'` match-all spec for 2-tuple objects.
+    fn match_all_spec_2() -> Term {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$_")])])
+    }
+
+    /// `select_reverse/2` on `ordered_set` returns objects in descending key
+    /// order.
+    ///
+    /// Probed live on OTP 29.0.1 (session above):
+    ///   `ets:select_reverse(T, MS)` = `[{5,e},{4,d},{3,c},{2,b},{1,a}]`
+    #[test]
+    fn select_reverse_ordered_set_descending_key_order() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let spec = match_all_spec_2();
+        let result = reg.select_reverse(&tid, &owner, &spec).unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list.len(), 5, "must return all 5 objects");
+        // Keys must be in descending order: 5,4,3,2,1.
+        for (idx, expected_key) in [5i64, 4, 3, 2, 1].iter().enumerate() {
+            let Repr::Tuple(elems) = &list[idx].0 else {
+                panic!("expected tuple at index {idx}");
+            };
+            assert!(
+                matches!(&elems[0].0, Repr::Int(k) if k == expected_key),
+                "expected key {expected_key} at position {idx}, got {:?}",
+                elems[0]
+            );
+        }
+    }
+
+    /// `select_reverse/2` on `set` returns the same set of objects as
+    /// `select/2` (order may differ, but both return exactly the same objects).
+    ///
+    /// OTP doc: "For all other table types, the return value is identical to
+    /// that of `select/2`." (lib/stdlib/src/ets.erl:1941-1944)
+    #[test]
+    fn select_reverse_set_same_objects_as_select() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sr_set"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let spec = match_all_spec_2();
+        let fwd = reg.select(&tid, &owner, &spec).unwrap();
+        let rev = reg.select_reverse(&tid, &owner, &spec).unwrap();
+        // Same multiset of objects (sort both by key to compare).
+        let mut fwd_list = term_to_list(&fwd).unwrap();
+        let mut rev_list = term_to_list(&rev).unwrap();
+        assert_eq!(fwd_list.len(), rev_list.len());
+        fwd_list.sort();
+        rev_list.sort();
+        assert_eq!(
+            fwd_list, rev_list,
+            "set: select_reverse must return same objects as select"
+        );
+    }
+
+    /// `select_reverse/2` on an empty `ordered_set` returns `[]`.
+    ///
+    /// OTP returns an empty list, not `'$end_of_table'` (which is only for /3).
+    #[test]
+    fn select_reverse_empty_ordered_set_returns_nil() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        let spec = match_all_spec_2();
+        let result = reg.select_reverse(&tid, &owner, &spec).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "empty table must return [], got {result:?}"
+        );
+    }
+
+    /// `select_reverse/3` on `ordered_set` pages in descending key order.
+    ///
+    /// Probed live on OTP 29.0.1 (session above): 5-element ordered_set,
+    /// limit=2 -> `{[{5,e},{4,d}], Cont}`, then `{[{3,c},{2,b}], Cont2}`,
+    /// then `{[{1,a}], '$end_of_table'}`.
+    #[test]
+    fn select_reverse3_ordered_set_paginates_descending() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let spec = match_all_spec_2();
+
+        // Page 1: limit 2 -> [{5,50},{4,40}] + Cont1.
+        let page1 = reg.select_reverse3(&tid, &owner, &spec, 2).unwrap();
+        let Repr::Tuple(p1_elems) = &page1.0 else {
+            panic!("page1 must be a {{Batch, Cont}} tuple, got {page1:?}");
+        };
+        assert_eq!(p1_elems.len(), 2, "must be {{Batch, Cont}}");
+        let p1_batch = term_to_list(&p1_elems[0]).unwrap();
+        assert_eq!(p1_batch.len(), 2);
+        assert!(
+            matches!(&p1_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(5))),
+            "first object in page1 must have key 5, got {:?}",
+            p1_batch[0]
+        );
+        assert!(
+            matches!(&p1_batch[1].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(4))),
+            "second object in page1 must have key 4, got {:?}",
+            p1_batch[1]
+        );
+
+        // Page 2: continue -> [{3,30},{2,20}] + Cont2.
+        let cont1 = p1_elems[1].clone();
+        let page2 = reg.select_reverse_continue(&cont1).unwrap();
+        let Repr::Tuple(p2_elems) = &page2.0 else {
+            panic!("page2 must be a tuple");
+        };
+        let p2_batch = term_to_list(&p2_elems[0]).unwrap();
+        assert_eq!(p2_batch.len(), 2);
+        assert!(matches!(&p2_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(3))));
+        assert!(matches!(&p2_batch[1].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(2))));
+
+        // Page 3 (last, short): continue -> [{1,10}] + '$end_of_table'.
+        let cont2 = p2_elems[1].clone();
+        let page3 = reg.select_reverse_continue(&cont2).unwrap();
+        let Repr::Tuple(p3_elems) = &page3.0 else {
+            panic!("page3 must be a tuple");
+        };
+        let p3_batch = term_to_list(&p3_elems[0]).unwrap();
+        assert_eq!(p3_batch.len(), 1);
+        assert!(matches!(&p3_batch[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(1))));
+        // Continuation slot must be '$end_of_table' (short last page).
+        assert!(
+            matches!(&p3_elems[1].0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "last page continuation must be $end_of_table, got {:?}",
+            p3_elems[1]
+        );
+    }
+
+    /// `select_reverse/3` with limit covering all items returns short page +
+    /// `'$end_of_table'` continuation.
+    ///
+    /// Probed live on OTP 29.0.1:
+    ///   `ets:select_reverse(T, MS, 100)` = `{[{5,e},...,{1,a}], '$end_of_table'}`
+    #[test]
+    fn select_reverse3_limit_covers_all_returns_eot_continuation() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let spec = match_all_spec_2();
+        let result = reg.select_reverse3(&tid, &owner, &spec, 100).unwrap();
+        let Repr::Tuple(elems) = &result.0 else {
+            panic!("must be a tuple");
+        };
+        let batch = term_to_list(&elems[0]).unwrap();
+        assert_eq!(batch.len(), 5);
+        assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "short page: continuation must be $end_of_table"
+        );
+    }
+
+    /// `select_reverse/3` on an empty table returns `'$end_of_table'` (not
+    /// `{[], Cont}`).
+    ///
+    /// OTP: `select/3` and `select_reverse/3` both return `'$end_of_table'`
+    /// when nothing matches (not `{[], continuation}`).
+    #[test]
+    fn select_reverse3_empty_table_returns_eot() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        let spec = match_all_spec_2();
+        let result = reg.select_reverse3(&tid, &owner, &spec, 10).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "empty table must return $end_of_table, got {result:?}"
+        );
+    }
+
+    /// `select_reverse/3` with a non-positive limit raises badarg.
+    #[test]
+    fn select_reverse3_nonpositive_limit_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        let spec = match_all_spec_2();
+        assert_eq!(
+            reg.select_reverse3(&tid, &owner, &spec, 0),
+            Err(EtsError::BadArg)
+        );
+        assert_eq!(
+            reg.select_reverse3(&tid, &owner, &spec, -1),
+            Err(EtsError::BadArg)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:slot/2
+    //
+    // OTP source: lib/stdlib/src/ets.erl:2048-2054; erl_db.c::ets_slot_2 (3739).
+    //
+    // Semantics probed live on OTP 29.0.1:
+    //
+    //   ordered_set with [{1,a},{2,b},{3,c}]:
+    //     slot(T, 0) = [{1,a}], slot(T, 1) = [{2,b}], slot(T, 2) = [{3,c}]
+    //     slot(T, 3) = '$end_of_table'
+    //
+    //   For hash-backed tables: DREAM uses virtual slots (one per key).
+    //   slot(T, key_count) = '$end_of_table'; slot(T, >key_count) = badarg.
+    //   A non-integer or negative slot raises badarg.
+    // -----------------------------------------------------------------------
+
+    /// `slot/2` on `ordered_set`: slot I returns the I-th object in ascending
+    /// key order.
+    ///
+    /// Probed live on OTP 29.0.1:
+    ///   ordered_set [{1,a},{2,b},{3,c}] -> slot 0=[{1,a}], 1=[{2,b}], 2=[{3,c}]
+    #[test]
+    fn slot_ordered_set_returns_ith_object_in_key_order() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), atom("b")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(3), atom("c")]))
+            .unwrap();
+
+        let s0 = reg.slot(&tid, &owner, &int(0)).unwrap();
+        let s1 = reg.slot(&tid, &owner, &int(1)).unwrap();
+        let s2 = reg.slot(&tid, &owner, &int(2)).unwrap();
+
+        // Each slot must be a list with one object.
+        let objs0 = term_to_list(&s0).unwrap();
+        assert_eq!(objs0.len(), 1);
+        assert!(
+            matches!(&objs0[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(1))),
+            "slot 0 must be {{1, a}}, got {:?}",
+            objs0[0]
+        );
+
+        let objs1 = term_to_list(&s1).unwrap();
+        assert_eq!(objs1.len(), 1);
+        assert!(
+            matches!(&objs1[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(2))),
+            "slot 1 must be {{2, b}}, got {:?}",
+            objs1[0]
+        );
+
+        let objs2 = term_to_list(&s2).unwrap();
+        assert_eq!(objs2.len(), 1);
+        assert!(
+            matches!(&objs2[0].0, Repr::Tuple(e) if matches!(&e[0].0, Repr::Int(3))),
+            "slot 2 must be {{3, c}}, got {:?}",
+            objs2[0]
+        );
+    }
+
+    /// `slot/2` on `ordered_set` at slot == size returns `'$end_of_table'`.
+    ///
+    /// Probed live on OTP 29.0.1:
+    ///   ordered_set [{1,a},{2,b},{3,c}] -> slot(T, 3) = '$end_of_table'
+    #[test]
+    fn slot_ordered_set_at_size_returns_end_of_table() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), atom("b")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(3), atom("c")]))
+            .unwrap();
+
+        let result = reg.slot(&tid, &owner, &int(3)).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "slot at size must return $end_of_table, got {result:?}"
+        );
+    }
+
+    /// `slot/2` on `ordered_set` past the sentinel raises badarg.
+    ///
+    /// OTP source: `erl_db_tree.c::db_slot_tree_common` (line 1157):
+    /// `slot > NITEMS_CENTRALIZED(tbl)` -> `DB_ERROR_BADPARAM`.
+    #[test]
+    fn slot_ordered_set_past_sentinel_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
+            .unwrap();
+        // slot 2 (past size=1's sentinel of slot 1) -> badarg.
+        assert_eq!(
+            reg.slot(&tid, &owner, &int(2)),
+            Err(EtsError::BadArg),
+            "slot past sentinel must raise badarg"
+        );
+    }
+
+    /// `slot/2` on `ordered_set`: empty table slot 0 = `'$end_of_table'`.
+    ///
+    /// OTP: empty table has 0 items; slot(T, 0) = `'$end_of_table'`.
+    #[test]
+    fn slot_ordered_set_empty_slot_zero_returns_eot() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = ordered_set_table(&mut reg, &owner);
+        let result = reg.slot(&tid, &owner, &int(0)).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "empty table slot 0 must return $end_of_table, got {result:?}"
+        );
+    }
+
+    /// `slot/2` on `set` (hash) table returns all objects across virtual slots.
+    ///
+    /// DREAM's virtual-slot model: each distinct key maps to one slot.
+    /// Traversing slots 0..key_count-1 covers all objects; slot key_count
+    /// returns `'$end_of_table'`. All objects must be present in some slot.
+    #[test]
+    fn slot_set_traversal_covers_all_objects() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("slot_set"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // Traverse all slots until '$end_of_table'; collect all objects.
+        let mut all_objects: Vec<Term> = Vec::new();
+        let mut slot_idx = 0i64;
+        loop {
+            let result = reg.slot(&tid, &owner, &int(slot_idx)).unwrap();
+            match &result.0 {
+                Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+                _ => {
+                    let objs = term_to_list(&result).unwrap();
+                    all_objects.extend(objs);
+                    slot_idx += 1;
+                }
+            }
+        }
+        assert_eq!(
+            all_objects.len(),
+            5,
+            "slot traversal must cover all 5 objects"
+        );
+        assert_eq!(
+            slot_idx, 5,
+            "must have visited 5 virtual slots (one per key)"
+        );
+    }
+
+    /// `slot/2` on a `bag` table: all objects for a key are in the same slot.
+    ///
+    /// For `bag` with key 1 having two objects, virtual slot(T, bag_key_1_slot_idx)
+    /// returns both objects.
+    #[test]
+    fn slot_bag_multi_object_key_in_single_slot() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = crate::table::TableType::Bag;
+        let id = reg
+            .new_table(atom("slot_bag"), opts, owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("b")]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), atom("c")]))
+            .unwrap();
+
+        // Traverse all slots and collect objects.
+        let mut all_objects: Vec<Term> = Vec::new();
+        let mut slot_idx = 0i64;
+        loop {
+            let result = reg.slot(&tid, &owner, &int(slot_idx)).unwrap();
+            match &result.0 {
+                Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+                _ => {
+                    let objs = term_to_list(&result).unwrap();
+                    all_objects.extend(objs);
+                    slot_idx += 1;
+                }
+            }
+        }
+        // 3 objects total, 2 virtual slots (keys 1 and 2).
+        assert_eq!(all_objects.len(), 3, "must cover all 3 objects");
+        assert_eq!(
+            slot_idx, 2,
+            "bag with 2 distinct keys must have 2 virtual slots"
+        );
+    }
+
+    /// `slot/2` with a non-integer argument raises badarg.
+    ///
+    /// OTP source: `erl_db.c::ets_slot_2` -> `erl_db_hash.c::db_slot_hash`
+    /// (line 1741): `is_not_small(slot_term)` -> `DB_ERROR_BADPARAM`.
+    #[test]
+    fn slot_non_integer_slot_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("slot_badarg"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        assert_eq!(
+            reg.slot(&tid, &owner, &atom("not_a_number")),
+            Err(EtsError::BadArg)
+        );
+    }
+
+    /// `slot/2` with a negative integer raises badarg.
+    ///
+    /// OTP source: `db_slot_hash` / `db_slot_tree_common`: `slot < 0` ->
+    /// `DB_ERROR_BADPARAM`.
+    #[test]
+    fn slot_negative_slot_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("slot_neg"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        assert_eq!(reg.slot(&tid, &owner, &int(-1)), Err(EtsError::BadArg));
     }
 }

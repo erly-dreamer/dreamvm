@@ -1308,6 +1308,74 @@ impl Table {
     }
 
     // -----------------------------------------------------------------------
+    // slot -- virtual slot access for ets:slot/2
+    // -----------------------------------------------------------------------
+
+    /// Return the objects at virtual slot `slot_idx`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(objects))` for a valid in-range slot (`0..slot_count`).
+    /// - `Ok(None)` when `slot_idx == slot_count` (signals `'$end_of_table'`).
+    /// - `Err(EtsError::BadArg)` when `slot_idx > slot_count` (OTP: `badarg`).
+    ///
+    /// For `ordered_set`: slot I is the I-th object in ascending key order.
+    /// For hash-backed tables: slot I is all objects for the I-th distinct key
+    /// in arbitrary HashMap iteration order. For `bag`/`duplicate_bag` a slot
+    /// can contain multiple objects (all share the same key).
+    ///
+    /// OTP source:
+    /// - Hash: `erl_db_hash.c::db_slot_hash` (lines 1733-1758) -- returns the
+    ///   bucket's object list for slot < nactive, `am_EOT` for slot == nactive,
+    ///   `DB_ERROR_BADPARAM` for slot > nactive.
+    /// - Tree: `erl_db_tree.c::db_slot_tree_common` (lines 1139-1188) -- the
+    ///   n-th node in key order (1-indexed internally), `am_EOT` at size,
+    ///   `DB_ERROR_BADPARAM` beyond size.
+    pub(crate) fn objects_at_virtual_slot(
+        &self,
+        slot_idx: u64,
+    ) -> Result<Option<Vec<Term>>, crate::error::EtsError> {
+        let guard = self.inner.read().unwrap();
+        match &*guard {
+            TableBackend::Hash(map) => {
+                let key_count = map.len() as u64;
+                if slot_idx > key_count {
+                    return Err(crate::error::EtsError::BadArg);
+                }
+                if slot_idx == key_count {
+                    return Ok(None); // '$end_of_table'
+                }
+                // Enumerate keys in HashMap iteration order and pick the one at
+                // position `slot_idx`.  HashMap iteration order is arbitrary but
+                // stable within a single table snapshot (no concurrent writes in
+                // DREAM's single-scheduler model).
+                let objs = map
+                    .values()
+                    .nth(slot_idx as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Some(objs))
+            }
+            TableBackend::BTree(map) => {
+                let key_count = map.len() as u64;
+                if slot_idx > key_count {
+                    return Err(crate::error::EtsError::BadArg);
+                }
+                if slot_idx == key_count {
+                    return Ok(None); // '$end_of_table'
+                }
+                // ordered_set: slot I is the I-th object in ascending key order.
+                // BTreeMap::values() iterates in key order.
+                let objs = map
+                    .values()
+                    .nth(slot_idx as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Some(objs))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // info/2 -- table introspection
     // -----------------------------------------------------------------------
 
