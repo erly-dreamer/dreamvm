@@ -153,8 +153,7 @@ impl DreamSubstrateTx {
     fn build_gen_reply(tag: &GenCallTag, reply: DreamTerm) -> DreamTerm {
         match tag {
             GenCallTag::Mref(mref) => {
-                let tag_term =
-                    DreamTerm(Repr::Ref(Box::new(dreamvm_term::Ref::new(mref.clone()))));
+                let tag_term = DreamTerm(Repr::Ref(Box::new(dreamvm_term::Ref::new(mref.clone()))));
                 DreamTerm(Repr::Tuple(Box::new(vec![tag_term, reply])))
             }
             GenCallTag::Alias(alias_ref) => {
@@ -162,7 +161,9 @@ impl DreamSubstrateTx {
                 // [alias | Mref] -- an improper list (Cons with a ref tail).
                 let alias_tag = DreamTerm(Repr::Cons(Box::new((
                     DreamTerm(Repr::Atom(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0))),
-                    DreamTerm(Repr::Ref(Box::new(dreamvm_term::Ref::new(alias_ref.clone())))),
+                    DreamTerm(Repr::Ref(Box::new(dreamvm_term::Ref::new(
+                        alias_ref.clone(),
+                    )))),
                 ))));
                 DreamTerm(Repr::Tuple(Box::new(vec![alias_tag, reply])))
             }

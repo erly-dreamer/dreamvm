@@ -420,12 +420,38 @@ the round-trip is provable before the file host lands.
    `from`/`to` and a loud comment. The erpc-host chunk that activates
    `SpawnReply` threads the requester pid through (widening the `HostOp`).
 
-3. **C3 -- the file host drive task + supervisor in `dreamvm-host-runtime`.**
-   A `SupervisedFileHost` `RustProcess` that owns a tokio task running
-   `FileHost::with_substrate(&mut tx_substrate, FileRoot, cfg)` (which
-   calls `spawn_local_named("file_server_2", _)` -> `HostOp::Register`)
-   and the `host.mailbox().recv().await` + `handle_mailbox_event` loop
-   (byte-for-byte the pg loop shape). Kernel boot registers it.
+3. **C3 -- the file host drive task + supervisor in `dreamvm-host-runtime`.
+   LANDED.** `SupervisedFileHost` is a `RustProcess` whose `ProcessTable` pid
+   is the identity `file_server_2` resolves to; its mailbox receives the
+   inbound `'$gen_call'` envelopes. A tokio drive task owns the erly
+   `FileHost::with_substrate(&mut tx, FileRoot, cfg)` and the
+   `inbound_rx.recv().await` + `GenCallEnvelope::try_from_term` +
+   `handle_event(GenCall)` loop. The two halves meet at an inbound
+   `tokio::sync::mpsc` (the mirror of the outbound `HostOp` `std::mpsc`):
+   `SupervisedFileHost::handle_message` (driven by `RustProcessHost::drive` on
+   the scheduler thread) pushes each envelope term onto it; the drive task
+   `recv`s, converts DREAM->etf, decodes the envelope, runs the fs op on the
+   tokio task (honouring the `Handle::block_on` ban), and replies via
+   `tx.reply_gen_call -> HostOp::Reply`, which C2 delivers into the caller's
+   mailbox + unparks it.
+
+   Construction is two steps so the name binds to the driven mailbox:
+   `SupervisedFileHost::new()` returns the `RustProcess` + the inbound
+   receiver; after `spawn_rust_process` yields the supervisor pid,
+   `SupervisedFileHost::start(supervisor_pid, inbound, wiring, root, cfg,
+   runtime)` pushes the authoritative `HostOp::Register {file_server_2 ->
+   supervisor_pid}` and spawns the drive task. The host's own
+   `spawn_local_named("file_server_2", _)` (inside `with_substrate`) queues a
+   duplicate `HostOp::Register` to its minted self-pid that loses the race
+   (C2's `register_name` returns `Err` for the duplicate, dropped by
+   `apply_host_op`), so the name stays on the supervisor pid -- the
+   mint-then-Register window is closed by ordering. Kernel boot registers it.
+   The C3 proof is a constructed-input integration test
+   (`crates/dreamvm-host-runtime/tests/file_server_2_roundtrip.rs`): a parked
+   caller's `{'$gen_call', {From, Mref}, {read_file, "hello.txt"}}` round-trips
+   through the real scheduler + real `FileHost` + real `tempfile` sandbox; the
+   `{Mref, {ok, <<bytes>>}}` reply lands in the caller's mailbox and flips it
+   `Waiting -> Runnable`. The real-`.beam` differential is C4.
 
 4. **C4 -- round-trip smoke test (real `.beam`).** A committed `.erl`
    fixture compiled against the `mise.toml`-pinned OTP that does

@@ -17,11 +17,23 @@ dreamvm-term = { path = "../dreamvm-term" }
 # layer 8 / 5 -- downward / same-layer, no cycle.
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
+# ADR 0015 C3 (file_server_2 drive task):
+# - dreamvm-node-substrate (layer 7): DreamSubstrateTx + HostOp, the push-only
+#   NodeSubstrate the drive task drives (downward edge).
+# - dreamvm-etf (layer 5): etf_to_dream / dream_to_etf at the mailbox boundary.
+# - dreamvm-process (layer 7): PidGenerator the DreamSubstrateTx mints from.
+# - dreamvm-term (already a dep): the RustProcess::handle_message term surface.
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+dreamvm-etf = { path = "../dreamvm-etf" }
+dreamvm-process = { path = "../dreamvm-process" }
 # The host scope server being adapted, plus the erly types its API speaks
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
 erly-pg-host-tokio = { workspace = true }
 erly-node-tokio = { workspace = true }
 erly-node-substrate = { workspace = true }
+# ADR 0015 C3: the substrate-generic file_server_2 host DREAM drives directly
+# (NOT erly-file-host-tokio/-blocking; DREAM is the BYO-substrate runtime).
+erly-file-host-core = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.
@@ -32,9 +44,20 @@ thiserror = { workspace = true }
 # Multi-thread runtime so block_on inside spawn() does not deadlock the single
 # worker that also runs the host task.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-# Supervision lifecycle test: spawn the SupervisedPgHost into a real
-# ProcessTable and exercise the exit -> shutdown tie.
-dreamvm-process = { path = "../dreamvm-process" }
+# C3 round-trip test: a real on-disk sandbox root for the file_server_2 host
+# (no mocking; the host runs std::fs against a TempDir).
+tempfile = { workspace = true }
+# C3 round-trip test: drives the REAL scheduler `drain_host_ops` (C2) so the
+# HostOp::Reply lands in the caller's mailbox + unparks it end-to-end. A
+# dev-dependency only (exempt from check-layers per ADR 0001; the 8->7 edge is
+# downward regardless). Production never edges host-runtime -> sched: the
+# scheduler drains the HostOp channel, the consumer-side edge.
+# (dreamvm-process / dreamvm-term / dreamvm-rust-process / erly-symbols are
+# already normal deps; only sched + its BifTable input are added here.)
+dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Reading the round-trip reply out of the caller's mailbox (RecvResult).
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 
 [lints]
 workspace = true

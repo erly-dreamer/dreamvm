@@ -1577,15 +1577,22 @@ name = "dreamvm-host-runtime"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-distribution",
+ "dreamvm-etf",
+ "dreamvm-mailbox",
+ "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-rust-process",
+ "dreamvm-sched",
  "dreamvm-term",
  "erly-etf",
+ "erly-file-host-core",
  "erly-node-substrate",
  "erly-node-tokio",
  "erly-pg-host-tokio",
  "erly-symbols",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

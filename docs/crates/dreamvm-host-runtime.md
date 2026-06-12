@@ -142,6 +142,67 @@ drive model lands the file host's tokio task under a `RustProcess` *supervisor*
 only the `file_server_2`-routed surface (`file:open/2`, `file:path_consult`,
 the Pid-device) needs the seam. erly-boundary doctrine holds: erly owns the
 host loop + file semantics; DREAM owns the substrate seam + supervision.
+
+#### C3 -- `file_server_2` drive task + supervisor: LANDED
+
+`SupervisedFileHost` (`src/file_host.rs`) is the C3 wiring: a `RustProcess`
+supervisor whose `ProcessTable` pid is the identity `file_server_2` resolves
+to, plus a tokio drive task owning the erly `FileHost` + a
+`dreamvm_node_substrate::DreamSubstrateTx`. The two halves meet at an inbound
+`tokio::sync::mpsc` -- the mirror of the outbound `HostOp` `std::mpsc` the
+scheduler drains:
+
+- **Inbound** (caller -> host): a DREAM `gen_server:call(file_server_2, Req)`
+  resolves the name via `whereis_name` to the supervisor pid and
+  `ProcessTable::send`s the `{'$gen_call', {From, Tag}, Req}` envelope into the
+  supervisor's mailbox. `RustProcessHost::drive` (on the scheduler thread)
+  flushes it through `SupervisedFileHost::handle_message`, which forwards the
+  raw envelope term over the inbound `tokio::mpsc`. The drive task `recv`s it,
+  converts DREAM -> etf (`dreamvm_etf::dream_to_etf`), decodes the envelope
+  with `erly_node_substrate::GenCallEnvelope::try_from_term` (handling both the
+  bare-`Mref` and `[alias | Mref]` tags -- not hand-rolled), and calls
+  `FileHost::handle_event(&mut tx, SubstrateEvent::GenCall { envelope })`.
+- **Outbound** (reply): `handle_event` runs the `std::fs` op ON the tokio task
+  (honouring the `Handle::block_on` ban -- the scheduler thread is never
+  blocked) and calls `tx.reply_gen_call`, which pushes
+  `HostOp::Reply { to: from_pid, msg: {Tag, Reply} }`. C2's `drain_host_ops`
+  delivers `{Tag, Reply}` into the caller's mailbox and unparks it; the parked
+  `receive {Tag, Reply}` re-runs.
+
+**Construction order (the mint-then-Register window).** The name must bind to
+the supervisor's pid (the driven mailbox), which is only known after
+`spawn_rust_process`. So construction is two steps: `SupervisedFileHost::new()`
+returns the `RustProcess` + a `FileHostInbound` (the inbound receiver); after
+`spawn_rust_process` yields the supervisor pid,
+`SupervisedFileHost::start(supervisor_pid, inbound, wiring, root, cfg, runtime)`
+pushes the authoritative `HostOp::Register {file_server_2 -> supervisor_pid}`
+and spawns the drive task. The host's own `spawn_local_named("file_server_2",
+_)` (inside `with_substrate`) queues a duplicate `HostOp::Register` to its
+minted self-pid that loses the race (C2's `register_name` returns `Err` for the
+duplicate, dropped by `apply_host_op`). `start` takes the three scheduler-side
+inputs bundled as a `SubstrateWiring { host_op_tx, pid_gen, atom_table }` (the
+`DreamSubstrateTx::new` inputs, plus the register sender).
+
+**Lifecycle.** `SupervisedFileHost`'s `Drop` (on `RustProcessHost::exit` or the
+GC drop hook) drops the inbound sender, so the drive loop's `recv().await`
+returns `None` and the task ends -- the same lifecycle tie as `SupervisedPgHost`.
+
+**No `dreamvm-sched` runtime dep.** As with the pg bridge, the scheduler
+*drains* the `HostOp` channel (consumer-side edge); `dreamvm-host-runtime`
+never names `dreamvm-sched` as a runtime dep. The C3 round-trip test
+(`tests/file_server_2_roundtrip.rs`) does take `dreamvm-sched` as a
+**dev-dependency** to drive the real `drain_host_ops` end-to-end (dev-deps are
+exempt from `check-layers`; the 8->7 edge is downward regardless).
+
+**C4 readiness.** C3's proof is a constructed-input integration test (a parked
+caller's `read_file` envelope round-trips through the real scheduler + real
+`FileHost` + real `tempfile` sandbox, asserting `{Mref, {ok, <<bytes>>}}` lands
+in the caller's mailbox + unparks the caller). C4 is the real-`.beam`
+differential: a committed `.erl` fixture doing `file:read_file/1` through
+`file_server_2`, un-ignoring `crates/dreamvm/tests/file_io_server_probe.rs`. C4
+needs the kernel-boot wiring (spawn + `start` the `SupervisedFileHost` during
+node boot, before user `.beam` runs) -- the seam C3 exposes via `new` + `start`
+is the integration point; nothing in the C3 surface blocks it.
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it
