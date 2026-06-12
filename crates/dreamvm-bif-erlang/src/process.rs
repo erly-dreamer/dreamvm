@@ -1045,6 +1045,28 @@ fn maybe_emit_spawn_trace(
     );
 }
 
+/// Emit a `{trace, Pid, What, Data}` procs sub-event on `pid` if it has
+/// `TRACE_PROCS` set and a tracer resolved.
+///
+/// Covers the `register` / `unregister` / `link` / `unlink` /
+/// `getting_linked` / `getting_unlinked` events the design's O2 lists. The
+/// `What`/`Data` mapping (and OTP citations) lives on [`crate::trace::
+/// emit_proc_event`]; this is the BIF-side flag gate + tracer resolution.
+///
+/// OTP: `trace_proc` in `erl_trace.c:1351` -- the `IS_SESSION_TRACED_FL(ref,
+/// F_TRACE_PROCS)` gate before the send.
+fn maybe_emit_proc_event(table: &mut ProcessTable, pid: &ErlPid, what: &str, data: Term) {
+    use crate::trace::{emit_proc_event, process_trace_pair};
+    use dreamvm_process::trace_flags::TRACE_PROCS;
+
+    let (tf, tracer) = process_trace_pair(table, pid);
+    if tf & TRACE_PROCS == 0 {
+        return;
+    }
+    let Some(tracer_pid) = tracer else { return };
+    emit_proc_event(table, pid, &tracer_pid, what, data);
+}
+
 // ---------------------------------------------------------------------------
 // erlang:spawn/1
 // ---------------------------------------------------------------------------
@@ -2036,6 +2058,24 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // Live target: establish bidirectional link.
     table.link(&caller_erl, &target_erl);
 
+    // procs trace events for the link (observability O2):
+    //   - `link` fires on the LINKING process (the caller), Data = other pid
+    //     (`erl_proc_sig_queue.c:8580` `linking`).
+    //   - `getting_linked` fires on the TARGET, Data = the linker pid
+    //     (`erl_proc_sig_queue.c:8573` `getting_linked`).
+    maybe_emit_proc_event(
+        table,
+        &caller_erl,
+        "link",
+        Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
+    );
+    maybe_emit_proc_event(
+        table,
+        &target_erl,
+        "getting_linked",
+        Term(Repr::Pid(Box::new(Pid::new(caller_erl.clone())))),
+    );
+
     // Push Signal::Link into the target's signal queue so the drain loop
     // records the link on the target's side during its next LoopRec.
     // OTP: `erts_proc_sig_send_link` -- `erl_proc_sig_queue.c`.
@@ -2243,8 +2283,30 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // wrapper drains `pending_wakeups` into `ctx.signal_wakeups`; the
     // scheduler then flips Waiting -> Runnable + `pool.wake` atomically.
     if needs_wake {
-        table.pending_wakeups.push(target_erl);
+        table.pending_wakeups.push(target_erl.clone());
     }
+
+    // procs trace events for the unlink (observability O2):
+    //   - `unlink` fires on the UNLINKING process (the caller), Data = other
+    //     pid -- the counterpart to `link` on the same process.
+    //   - `getting_unlinked` fires on the TARGET, Data = the unlinker pid
+    //     (`erl_proc_sig_queue.c:8566` `getting_unlinked`). OTP emits this when
+    //     the target handles the unlink signal; DREAM emits it at dispatch
+    //     time, which is observably equivalent for a tracer (the event + Data
+    //     are identical; only the relative interleave with the target's own
+    //     reductions differs, and the trace oracle pins single-tracee orders).
+    maybe_emit_proc_event(
+        table,
+        &caller_erl,
+        "unlink",
+        Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
+    );
+    maybe_emit_proc_event(
+        table,
+        &target_erl,
+        "getting_unlinked",
+        Term(Repr::Pid(Box::new(Pid::new(caller_erl.clone())))),
+    );
 
     Ok(cached_atom!("true"))
 }
@@ -5175,14 +5237,27 @@ fn bif_register(
     // OTP `register.c::erts_register_name` accepts an internal pid OR an
     // internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
     // rejects anything else).
+    // Capture the registered pid (if a pid, not a port) so a successful
+    // registration can emit the `register` procs event on it.
+    let registered_pid = match &pid_term.0 {
+        Repr::Pid(p) => Some(p.inner().clone()),
+        _ => None,
+    };
     let result = match &pid_term.0 {
-        Repr::Pid(p) => table.register_name(name_idx, p.inner().clone()),
+        Repr::Pid(p) => table.register_name(name_idx.clone(), p.inner().clone()),
         Repr::Port(p) => table.register_port(name_idx, p.inner().clone()),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
     match result {
-        Ok(()) => Ok(cached_atom!("true")),
+        Ok(()) => {
+            // OTP: `trace_proc(proc, ..., am_register, name)` fires on the
+            // newly-named process (`register.c:238`), Data = the name atom.
+            if let Some(pid) = registered_pid {
+                maybe_emit_proc_event(table, &pid, "register", name);
+            }
+            Ok(cached_atom!("true"))
+        }
         Err(NameRegError::NameAlreadyRegistered)
         | Err(NameRegError::PidAlreadyNamed)
         | Err(NameRegError::ProcessNotAlive) => Err(Exception::badarg_no_interner()),
@@ -5218,7 +5293,18 @@ fn bif_unregister_name(
         Repr::Atom(a) => a.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    // Resolve the registered pid BEFORE removal so a successful unregister can
+    // emit the `unregister` procs event on it (OTP `register.c:518`:
+    // `trace_proc(rp->p, ..., am_unregister, name)` on the process losing its
+    // name). Ports do not carry process trace flags, so only pids matter here.
+    let unregistered_pid = match table.whereis_name(&name_idx) {
+        Some(RegName::Pid(p)) => Some(p),
+        _ => None,
+    };
     if table.unregister_name(&name_idx) {
+        if let Some(pid) = unregistered_pid {
+            maybe_emit_proc_event(table, &pid, "unregister", name);
+        }
         Ok(cached_atom!("true"))
     } else {
         // Name was not registered: OTP raises badarg.

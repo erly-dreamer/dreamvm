@@ -123,11 +123,18 @@ Exit signal semantics cited from OTP source:
   `initial_call: Option<(AtomIndex, AtomIndex, u32)>` (v0.6),
   `trace_flags: u32` + `tracer: Option<ErlPid>` (Chain B v0.6).
 - `trace_flags` public module: `TRACE_CALLS`, `TRACE_SEND`, `TRACE_RECEIVE`,
-  `TRACE_PROCS`, `TRACE_GC`, `TRACE_SCHED`, `TRACE_ARITY_ONLY`, `TRACE_SOS`,
-  `TRACE_SOS1`, `TRACE_SOL`, `TRACE_SOL1`, `TRACEE_FLAGS` constants.
-  `flag_from_atom(name) -> Option<u32>` for decoding `FlagList`.
+  `TRACE_PROCS`, `TRACE_GC`, `TRACE_SCHED`, `TRACE_SCHED_EXIT` (O2),
+  `TRACE_ARITY_ONLY`, `TRACE_SILENT`, `TRACE_SOS`, `TRACE_SOS1`, `TRACE_SOL`,
+  `TRACE_SOL1`, `TRACEE_FLAGS` constants. The low 3 bits hold the timestamp
+  TYPE (O2): `TRACE_TS_NOW` / `TRACE_TS_STRICT_MONOTONIC` /
+  `TRACE_TS_MONOTONIC` + `TRACE_TS_TYPE_MASK` + `ts_type(flags) -> u32`,
+  mirroring OTP's `ERTS_TRACE_TS_TYPE_*` layout (`erl_trace.h:32-43`) so the
+  timestamp form rides in the same word as the event flags.
+  `flag_from_atom(name) -> Option<u32>` decodes the `FlagList` (including the
+  `timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp`/`exiting`
+  atoms; `cpu_timestamp` is OUT per ADR 0016 -> no bit).
   `flags_to_atoms(u32) -> Vec<&str>` for `trace_info` read-back.
-  OTP source: `erl_process.h::F_TRACE_*`.
+  OTP source: `erl_process.h::F_TRACE_*`, `erl_trace.h::ERTS_TRACE_TS_TYPE_*`.
 - `ProcessTable`: in-VM process registry. Coordinates spawn, exit
   propagation, link/monitor dispatch at v0.2 (single-scheduler).
 - `PidGenerator`: monotonically-increasing local PID counter. Issues

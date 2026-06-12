@@ -26,7 +26,7 @@ use erly_symbols::Pid as ErlPid;
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
     atom_undefined_from_table, build_long_schedule_msg, emit_gc_monitor_messages,
-    max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip,
+    max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip, sched_trace_hook,
 };
 
 /// Slot budget for an armed `init:stop` halt drain (see
@@ -316,6 +316,31 @@ impl Scheduler {
         // Reset reduction budget for this slot.
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
 
+        // --- R3 RECONCILE: scheduler `running` trace hook (observability O2) ---
+        // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
+        // `running` (TRACE_SCHED) flag is set, or `in_exiting` when `exiting`
+        // (TRACE_SCHED_EXIT) is set on an exiting process. The MFA is the
+        // function the process is about to resume at (or `0` if unknown),
+        // mirroring OTP's `trace_sched` (`erl_trace.c:703`). The paired `out`
+        // event fires after dispatch returns (search "running` trace hook
+        // (out)"). Computed here while `task` is borrowed; the MFA is an owned
+        // Term so the emit can run after the borrow is dropped.
+        //
+        // R3 owns this run loop's restructure -- if the slot-boundary shape
+        // moves, keep these two emit points at the true schedule-in /
+        // schedule-out edges. This is the MINIMAL hook the O2 design calls for.
+        let sched_hook = sched_trace_hook(&self.table, &erl_pid, &task.module, task.interp.ip);
+        if let Some((tracer, exiting, mfa)) = sched_hook {
+            let what = if exiting { "in_exiting" } else { "in" };
+            dreamvm_bif_erlang::trace::emit_sched_event(
+                &mut self.table,
+                &erl_pid,
+                &tracer,
+                what,
+                mfa,
+            );
+        }
+
         // Drive the process for one slot via the dispatcher.
         // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
         // process table. The block scope ensures `proc_ctx` (and thus the
@@ -453,6 +478,33 @@ impl Scheduler {
             let spent = (LatencyPolicy::SLOT_BUDGET - task.interp.fcalls.max(0)) as u64;
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.reductions = proc.reductions.saturating_add(spent);
+            }
+        }
+
+        // --- R3 RECONCILE: scheduler `running` trace hook (out) (O2) ---
+        // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
+        // the schedule-OUT boundary (or `out_exiting` under the `exiting`
+        // flag). The process's PCB is still live here -- `exit_process` runs
+        // later in the result match below, so reading the trace flags + MFA
+        // is valid even for a process that finished this slot. The MFA is the
+        // function the process is suspended at (or `0` if unknown).
+        // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
+        // (`erl_trace.c:703`). Keep this at the true schedule-out edge if R3
+        // restructures the loop.
+        if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+            let module = Arc::clone(&task.module);
+            let ip = task.interp.ip;
+            if let Some((tracer, exiting, mfa)) =
+                sched_trace_hook(&self.table, &erl_pid, &module, ip)
+            {
+                let what = if exiting { "out_exiting" } else { "out" };
+                dreamvm_bif_erlang::trace::emit_sched_event(
+                    &mut self.table,
+                    &erl_pid,
+                    &tracer,
+                    what,
+                    mfa,
+                );
             }
         }
 

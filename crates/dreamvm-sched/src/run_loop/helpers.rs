@@ -51,6 +51,61 @@ pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reas
 }
 
 // ---------------------------------------------------------------------------
+// Scheduler `running` / `exiting` trace hook (observability O2)
+// ---------------------------------------------------------------------------
+
+/// Compute the scheduler-trace decision for `pid` at a slot boundary.
+///
+/// Returns `Some((tracer, is_exiting, mfa))` when the process has the
+/// `running` (`TRACE_SCHED`) or `exiting` (`TRACE_SCHED_EXIT`) flag set and a
+/// tracer resolved, where:
+///   - `tracer` is the PCB tracer pid,
+///   - `is_exiting` is `true` when only the `exiting` flag governs (selecting
+///     the `in_exiting` / `out_exiting` event atoms over `in` / `out`),
+///   - `mfa` is the `{M, F, Arity}` tuple of the function at `ip` in `module`,
+///     or the small integer `0` when no function covers `ip` (OTP's
+///     `make_small(0)` fallback, `erl_trace.c:754`).
+///
+/// Returns `None` when neither flag is set or no tracer is resolved -- the
+/// common no-trace fast path. The caller (the run loop's schedule-in /
+/// schedule-out edges) picks the `in*` vs `out*` atom.
+///
+/// `running` takes precedence: when both flags are set the non-exiting atoms
+/// are used (OTP fires `in`/`out` for the running scheduler and the `*_exiting`
+/// variants only on the dedicated exit-scheduling path; DREAM does not run a
+/// separate exit slot, so `running` is the governing flag whenever set).
+///
+/// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
+pub(super) fn sched_trace_hook(
+    table: &ProcessTable,
+    pid: &ErlPid,
+    module: &DreamModule,
+    ip: usize,
+) -> Option<(ErlPid, bool, Term)> {
+    use dreamvm_bif_erlang::trace::process_trace_pair;
+    use dreamvm_process::trace_flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
+
+    let (tf, tracer) = process_trace_pair(table, pid);
+    let running = tf & TRACE_SCHED != 0;
+    let exiting = tf & TRACE_SCHED_EXIT != 0;
+    if !running && !exiting {
+        return None;
+    }
+    let tracer = tracer?;
+    // The MFA the process is currently at, or `0` when unknown.
+    let mfa = match module.function_at_ip(ip) {
+        Some(fi) => Term(Repr::Tuple(Box::new(vec![
+            Term::atom(module.name.atom().clone()),
+            Term::atom(fi.name.atom().clone()),
+            Term(Repr::Int(fi.arity as i64)),
+        ]))),
+        None => Term(Repr::Int(0)),
+    };
+    // `running` wins over `exiting` when both are set.
+    Some((tracer, exiting && !running, mfa))
+}
+
+// ---------------------------------------------------------------------------
 // max_heap_size enforcement helpers
 // ---------------------------------------------------------------------------
 

@@ -50,13 +50,20 @@
 //! ## Trace event message format
 //!
 //! OTP: `{trace, Tracee, Tag, ...}` or `{trace_ts, Tracee, Tag, ..., Timestamp}`
-//! when the `timestamp` option is set.
+//! when a timestamp flag is set.
 //!
-//! DREAM emits `{trace, Tracee, call, {M, F, Args}}` for `call` events.
-//! Timestamp flag is parsed and stored but timestamps are not yet appended
-//! (straightforward follow-on; the clock infrastructure exists).
+//! DREAM emits `{trace, Tracee, call, {M, F, Args}}` for `call` events. The
+//! timestamp flags (`timestamp` / `monotonic_timestamp` /
+//! `strict_monotonic_timestamp`) ride in the low 3 bits of `trace_flags` (the
+//! same layout OTP uses) and turn every emitted event into the `{trace_ts, ...,
+//! Timestamp}` 5-tuple form. All emit helpers route their final tuple through
+//! [`finish_trace_message`], the single chokepoint that appends the timestamp
+//! and flips the head atom -- so the `trace` vs `trace_ts` distinction is
+//! applied uniformly across `call` / `return_to` / `return_from` / `send` /
+//! `receive` / `spawn` / `exit` / `gc` / proc / scheduler events (O2).
 //!
-//! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c`.
+//! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c` +
+//! `erts/emulator/nifs/common/erl_tracer_nif.c` (the trace-vs-trace_ts shape).
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -415,11 +422,20 @@ fn term_nil() -> Term {
 
 /// Parse the flag list from `erlang:trace/3`'s third argument.
 ///
-/// Returns `(flags_mask, tracer_pid, _timestamp_flag)`.
+/// Returns `(flags_mask, tracer_pid, has_timestamp)`. The `flags_mask`
+/// includes the timestamp-type bits (bits 0-2): `flag_from_atom` decodes
+/// `timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp` into the
+/// corresponding `TRACE_TS_*` bit, so the timestamp form rides in the same
+/// word as the event flags (OTP's layout, `erl_trace.h:32-43`). `has_timestamp`
+/// is a convenience derived from `ts_type(flags) != 0` for callers that only
+/// need the boolean.
+///
+/// `cpu_timestamp` is v0.6-OUT per ADR 0016: it is NOT decoded into a TS bit,
+/// so requesting it leaves events in the plain `{trace, ...}` form (the loud-
+/// `notsup` stance, not a silent NOW-timestamp substitution).
 fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exception> {
     let mut flags: u32 = 0;
     let mut tracer: Option<ErlPid> = None;
-    let mut timestamp = false;
 
     let mut cur = flag_list.clone();
     loop {
@@ -443,12 +459,10 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
                         }
                         // Unknown 2-tuple options ignored for compat.
                     }
-                    // Atom flag
+                    // Atom flag (includes the timestamp-type atoms, which
+                    // `flag_from_atom` maps to the TRACE_TS_* bits).
                     Repr::Atom(a) => {
-                        let name = a.atom().as_str();
-                        if name == "timestamp" || name == "cpu_timestamp" {
-                            timestamp = true;
-                        } else if let Some(f) = trace_flags::flag_from_atom(name) {
+                        if let Some(f) = trace_flags::flag_from_atom(a.atom().as_str()) {
                             flags |= f;
                         }
                     }
@@ -460,8 +474,8 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
         }
     }
 
-    let _ = timestamp; // stored but not yet emitted
-    Ok((flags, tracer, timestamp))
+    let has_timestamp = trace_flags::ts_type(flags) != 0;
+    Ok((flags, tracer, has_timestamp))
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,6 +1500,119 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 }
 
 // ---------------------------------------------------------------------------
+// Trace timestamps (observability O2)
+// ---------------------------------------------------------------------------
+
+/// Monotonic unique-integer source for the `strict_monotonic_timestamp` form.
+///
+/// OTP pairs the monotonic time with a strictly-increasing unique integer so
+/// two strict-monotonic timestamps taken at the same `monotonic_time` native
+/// value are still totally ordered (`erts_raw_make_unique_monotonic_integer_value`,
+/// `erl_trace.c:228`). DREAM mirrors that with a process-wide monotonic counter;
+/// the exact value is unspecified by OTP (only its strict monotonicity is), so a
+/// simple atomic suffices.
+static STRICT_MONO_UNIQUE: AtomicU64 = AtomicU64::new(1);
+
+/// Current monotonic time in native units (nanoseconds), backed by a process-
+/// wide `Instant` epoch captured on first use.
+///
+/// DREAM's native time unit is nanosecond (1e9 Hz, matching OTP on a 64-bit
+/// host); `monotonic_timestamp` therefore reports nanoseconds, exactly as
+/// `erlang:monotonic_time/0` does. Backed by `Instant` so it is strictly non-
+/// decreasing across calls (`erl_time_sup.c`; the time-warp guarantee).
+fn trace_monotonic_ns() -> i64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as i64
+}
+
+/// Current wall-clock as the `{MegaSecs, Secs, MicroSecs}` triple `timestamp`
+/// (the `erlang:now/0` shape).
+///
+/// OTP source: `erl_trace.c:207` (`write_timestamp`, NOW case) builds
+/// `TUPLE3(ms, s, us)`; the components come from `erts_get_now_cpu`.
+fn trace_now_triple() -> Term {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    let mega = us / 1_000_000_000_000;
+    let rest = us % 1_000_000_000_000;
+    let secs = rest / 1_000_000;
+    let micros = rest % 1_000_000;
+    Term(Repr::Tuple(Box::new(vec![
+        Term(Repr::Int(mega)),
+        Term(Repr::Int(secs)),
+        Term(Repr::Int(micros)),
+    ])))
+}
+
+/// Build the timestamp term for a given timestamp-type bit, or `None` when
+/// `ts_type == 0` (no timestamp flag set).
+///
+/// The three forms (OTP `erl_trace.c:200-237` `write_timestamp` /
+/// `erl_tracer_nif.c:214-235`):
+///   - [`trace_flags::TRACE_TS_NOW`]               -> `{MS, S, US}` 3-tuple
+///   - [`trace_flags::TRACE_TS_MONOTONIC`]         -> `MonotonicTime` integer
+///   - [`trace_flags::TRACE_TS_STRICT_MONOTONIC`]  -> `{MonotonicTime, Unique}`
+fn timestamp_term(ts_type: u32) -> Option<Term> {
+    match ts_type {
+        trace_flags::TRACE_TS_NOW => Some(trace_now_triple()),
+        trace_flags::TRACE_TS_MONOTONIC => Some(Term(Repr::Int(trace_monotonic_ns()))),
+        trace_flags::TRACE_TS_STRICT_MONOTONIC => {
+            let mono = trace_monotonic_ns();
+            let unique = STRICT_MONO_UNIQUE.fetch_add(1, Ordering::Relaxed) as i64;
+            Some(Term(Repr::Tuple(Box::new(vec![
+                Term(Repr::Int(mono)),
+                Term(Repr::Int(unique)),
+            ]))))
+        }
+        _ => None,
+    }
+}
+
+/// Finish a trace message: given the base tuple elements (leading atom `trace`
+/// at index 0) and the tracee's `ts_type`, append the timestamp and flip the
+/// head atom to `trace_ts` when a timestamp flag is set, then box into a tuple.
+///
+/// This is the single chokepoint every emit helper routes through so the
+/// `{trace, ...}` vs `{trace_ts, ..., Timestamp}` distinction is applied
+/// uniformly. The timestamp is always the LAST element and the head atom flips
+/// only when a timestamp is present -- matching the default tracer NIF
+/// (`erl_tracer_nif.c:214-235`: append `ts`, then `if (tt[0] == atom_trace)
+/// tt[0] = atom_trace_ts`).
+fn finish_trace_message(mut elems: Vec<Term>, ts_type: u32) -> Term {
+    if let Some(ts) = timestamp_term(ts_type) {
+        // Flip the leading `trace` atom to `trace_ts`. `seq_trace` events keep
+        // their own head atom, but no emit helper here builds those, so a plain
+        // `trace`-only check is sufficient and mirrors the NIF guard.
+        if let Repr::Atom(a) = &elems[0].0
+            && a.atom().as_str() == "trace"
+        {
+            elems[0] = atom_named("trace_ts");
+        }
+        elems.push(ts);
+    }
+    Term(Repr::Tuple(Box::new(elems)))
+}
+
+/// Read the timestamp-type bits from a tracee's PCB `trace_flags`.
+///
+/// Returns `0` (no timestamp) when the process is absent from the table. Every
+/// emit helper calls this so the timestamp form is sourced from one place --
+/// the PCB flags union, which carries the TS bits set by `erlang:trace/3`.
+#[inline]
+fn tracee_ts_type(table: &ProcessTable, tracee: &ErlPid) -> u32 {
+    table
+        .get(tracee)
+        .map(|p| trace_flags::ts_type(p.flags.trace_flags))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
@@ -1778,6 +1905,15 @@ pub fn emit_call_event_ms_silent(
         aggregate.emit |= d.emit;
     }
 
+    // Timestamp form for this tracee, read once from the PCB flags (the union
+    // of all sessions). OTP carries the TS type per-session, but DREAM's tracee
+    // flags are a PCB union, so the union's TS bits decide the form for every
+    // firing session this slot -- the same simplification used for the silent
+    // aggregate above. Ordering: the timestamp is appended AFTER the optional
+    // `match_spec_result`, so a call with both yields the 6-tuple
+    // `{trace_ts, Pid, call, MFA, MsgResult, TS}` (`erl_tracer_nif.c:206-235`).
+    let ts = tracee_ts_type(table, tracee);
+
     // Build + deliver the trace message per firing session. A session whose
     // decision suppressed (emit == false), or a process in silent mode,
     // contributes only its actions -- no message is delivered.
@@ -1802,7 +1938,7 @@ pub fn emit_call_event_ms_silent(
         if let Some(msg) = &decision.message {
             elems.push(msg.clone());
         }
-        let msg = Term(Repr::Tuple(Box::new(elems)));
+        let msg = finish_trace_message(elems, ts);
         // Use `deliver_external` so a Waiting tracer process is woken up.
         table.deliver_external(session_tracer, msg);
     }
@@ -1834,12 +1970,16 @@ pub fn emit_return_to_event(
         atom_named(function),
         Term(Repr::Int(arity as i64)),
     ])));
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("return_to"),
-        mfa,
-    ])));
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("return_to"),
+            mfa,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1872,13 +2012,17 @@ pub fn emit_return_from_event(
         atom_named(function),
         Term(Repr::Int(arity as i64)),
     ])));
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("return_from"),
-        mfa,
-        ret_val,
-    ])));
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("return_from"),
+            mfa,
+            ret_val,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1911,13 +2055,17 @@ pub fn emit_send_event(
     msg: Term,
     to: Term,
 ) {
-    let event_msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("send"),
-        msg,
-        to,
-    ])));
+    let ts = tracee_ts_type(table, tracee);
+    let event_msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("send"),
+            msg,
+            to,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, event_msg);
 }
@@ -1933,12 +2081,16 @@ pub fn emit_send_event(
 ///
 /// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
 pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
-    let event_msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("receive"),
-        msg,
-    ])));
+    let ts = tracee_ts_type(table, tracee);
+    let event_msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("receive"),
+            msg,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, event_msg);
 }
@@ -1967,13 +2119,17 @@ pub fn emit_spawn_event(
         atom_named(function),
         args,
     ])));
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(parent.clone())))),
-        atom_named("spawn"),
-        Term(Repr::Pid(Box::new(DreamPid::new(child.clone())))),
-        mfa,
-    ])));
+    let ts = tracee_ts_type(table, parent);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(parent.clone())))),
+            atom_named("spawn"),
+            Term(Repr::Pid(Box::new(DreamPid::new(child.clone())))),
+            mfa,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1992,12 +2148,18 @@ pub fn emit_spawn_event(
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
 pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, reason: Term) {
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named("exit"),
-        reason,
-    ])));
+    // Read the TS form before the caller removes the process from the table
+    // (this helper runs before `exit_process`, so the PCB flags are still live).
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named("exit"),
+            reason,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -2030,12 +2192,92 @@ pub fn emit_gc_event(
         Term(Repr::Int(heap_words as i64)),
     ])));
     let info = Term(Repr::Cons(Box::new((kv, Term::nil()))));
-    let msg = Term(Repr::Tuple(Box::new(vec![
-        atom_named("trace"),
-        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
-        atom_named(what),
-        info,
-    ])));
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named(what),
+            info,
+        ],
+        ts,
+    );
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_proc_event -- procs sub-events (register/unregister/link/unlink/...)
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Pid, What, Data}` procs sub-event to the tracer.
+///
+/// This is the shared shape for the OTP `trace_proc` sub-events beyond the
+/// landed `spawn` / `exit` pair (`erl_trace.c:1351`, `{trace, ProcessPid, What,
+/// Data}` where `What` is atomic and `Data` is a single term):
+///
+///   - `register`         Data = the registered name atom        (`register.c:238`)
+///   - `unregister`       Data = the unregistered name atom       (`register.c:518`)
+///   - `link`             Data = the other pid                    (`erl_proc_sig_queue.c:8580`)
+///   - `unlink`           Data = the other pid                    (paired with `link`)
+///   - `getting_linked`   Data = the linker pid                   (`erl_proc_sig_queue.c:8573`)
+///   - `getting_unlinked` Data = the unlinker pid                 (`erl_proc_sig_queue.c:8566`)
+///
+/// The caller has already confirmed `TRACE_PROCS` is set on `tracee` and
+/// resolved the `tracer` from the PCB (via [`process_trace_pair`]).
+///
+/// OTP: `trace_proc` in `erts/emulator/beam/erl_trace.c:1351`.
+pub fn emit_proc_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    what: &str,
+    data: Term,
+) {
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named(what),
+            data,
+        ],
+        ts,
+    );
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+/// Emit a scheduler `running`/`exiting` event:
+/// `{trace, Pid, In|Out, MfaOrZero}`.
+///
+/// `what` is one of `"in"`, `"out"` (the `running` flag), or `"in_exiting"`,
+/// `"out_exiting"`, `"out_exited"` (the `exiting` flag). `mfa` is the
+/// `{M, F, Arity}` tuple of the function the process is currently at, or the
+/// small integer `0` when the current function is unknown -- exactly OTP's
+/// `make_small(0)` fallback (`erl_trace.c:754`).
+///
+/// The caller (the scheduler slot boundary) has confirmed the relevant flag is
+/// set and resolved the `tracer` from the PCB.
+///
+/// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
+pub fn emit_sched_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    what: &str,
+    mfa: Term,
+) {
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
+            atom_named(what),
+            mfa,
+        ],
+        ts,
+    );
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }

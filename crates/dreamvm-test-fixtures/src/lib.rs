@@ -539,6 +539,12 @@ static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam"
 // message). Driven by the O1 differential trace oracle.
 static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec.beam");
 
+// Observability O2: trace-event completeness -- procs sub-events
+// (register/unregister/link/unlink), the `{trace_ts, ...}` timestamp 5-tuple,
+// and the scheduler `running` in/out events. Driven by the O2 differential
+// trace oracle.
+static TRACE_O2_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_o2_events.beam");
+
 // ---------------------------------------------------------------------------
 // gen_event verification probe (v0.6 investigation).
 //
@@ -956,6 +962,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
+        "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
@@ -1149,6 +1156,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "telemetry_handler_fire_probe",
         "trace_events",
         "trace_matchspec",
+        "trace_o2_events",
         "trim_test",
         "try_catch_test",
         "unlink_ack_protocol",

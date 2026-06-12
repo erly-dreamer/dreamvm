@@ -1421,9 +1421,39 @@ All six deferred event classes are now implemented. Emission sites:
 
 All emit functions use `deliver_external` (not `send`) to wake a Waiting tracer.
 
+### Observability O2: timestamps + scheduler + procs completeness
+
+Three trace-surface gaps closed on top of O1's match-spec evaluation:
+
+- **Timestamp flags.** `timestamp` / `monotonic_timestamp` /
+  `strict_monotonic_timestamp` ride in the low 3 bits of `trace_flags`
+  (`dreamvm_process::trace_flags::TRACE_TS_*`, OTP's `ERTS_TRACE_TS_TYPE_*`
+  layout). Every emit helper routes its final tuple through one chokepoint --
+  `finish_trace_message(elems, ts_type)` -- which appends the timestamp and
+  flips the head atom `trace` -> `trace_ts`, mirroring the default tracer NIF
+  (`erl_tracer_nif.c:214-235`). Forms: NOW -> `{MS,S,US}` 3-tuple; monotonic ->
+  bare integer; strict-monotonic -> `{Time, Unique}` 2-tuple
+  (`timestamp_term`, `erl_trace.c:200-237`). `cpu_timestamp` stays OUT (ADR
+  0016): decoded to no TS bit, never silently substituted.
+- **Scheduler events.** `emit_sched_event` builds `{trace, Pid, in|out, MFA}`
+  (or the `in_exiting`/`out_exiting` `exiting`-flag variants); the two emit
+  sites are MINIMAL `R3 RECONCILE`-flagged hooks at the `dreamvm-sched`
+  `run_one` schedule-in / schedule-out boundaries, driven by
+  `helpers::sched_trace_hook` (MFA at the resume IP, or `0` when unknown).
+  OTP: `erl_trace.c:703`.
+- **`procs` completeness.** `emit_proc_event` + `maybe_emit_proc_event` (in
+  `process.rs`) fire `register`/`unregister` (Data = name) on the named
+  process, `link`/`unlink` (Data = other pid) on the linking process, and
+  `getting_linked`/`getting_unlinked` (Data = linker pid) on the link target,
+  beyond the landed spawn/exit pair. OTP: `register.c:238/518`,
+  `erl_proc_sig_queue.c:8566-8581`.
+
 Unit tests: 6 shape-check tests in `trace.rs` `#[cfg(test)]` module.
 Integration tests: 6 per-event-class tests in `dreamvm-sched/tests/trace_hooks.rs`
-using the `trace_events.beam` fixture.
+using the `trace_events.beam` fixture; the O2 differential oracle
+`dreamvm-sched/tests/trace_o2_oracle.rs` drives the `trace_o2_events.beam`
+fixture (procs sequence + the three timestamp forms by tuple arity + monotonic
+ordering + scheduler in/out shape, probed against OTP 29.0.1).
 
 ### Remaining deferred (Chain B remainder)
 
@@ -1438,10 +1468,13 @@ using the `trace_events.beam` fixture.
 - **IP-tracer port** (`{ip, Port}` tracer): requires the port substrate.
   Engineering reason: the port layer's `PortTable` is not in `ProcessBifCtx`
   at the BIF layer.
-- **Timestamp emission** (`timestamp` / `cpu_timestamp` flag): parsed and
-  stored but not yet appended to trace messages. Straightforward follow-on.
-- **Full match-spec evaluation** (guards, actions): accepted, stored, treated
-  as `Enable`. Full eval is a separate substantial chunk.
+- ~~**Timestamp emission** (`timestamp` flag).~~ CLOSED (O2): the
+  `timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp` flags emit the
+  `{trace_ts, ..., Timestamp}` 5-tuple via `finish_trace_message`. The
+  `cpu_timestamp` flag stays OUT per ADR 0016 (loud-`notsup`, no bit decoded).
+- ~~**Full match-spec evaluation** (guards, actions).~~ CLOSED (O1): the
+  stored spec is evaluated via the shared `dreamvm-ets` TRACE-dialect engine at
+  the call site (`{message}`/`{return_trace}`/`{exception_trace}`/`{silent}`).
 - **`system_profile` event emission**: hooks at process schedule-in/out and
   message-queue crossing threshold.
 - ~~**`system_monitor` event emission** (`large_heap`, `long_gc`, `long_schedule`):~~

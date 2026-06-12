@@ -46,7 +46,10 @@ backlog entries suggested. Verified against the tree on
 | `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
 | `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
 | `statistics(garbage_collection|io|microstate_accounting)` | STUB |
-| `TRACE_SCHED` (`running`) `in`/`out` events | PARTIAL (flag parsed, no emit) |
+| Trace timestamp flags (`timestamp`/`monotonic_timestamp`/`strict_monotonic_timestamp` -> `{trace_ts, ...}` 5-tuple) | LANDED (O2) |
+| `procs` event completeness (`register`/`unregister`/`link`/`unlink`/`getting_(un)linked`) | LANDED (O2) |
+| `TRACE_SCHED` (`running`) `in`/`out` events | LANDED (O2) |
+| `TRACE_SCHED_EXIT` (`exiting`) `in_exiting`/`out_exiting` events | LANDED (O2) |
 
 Trace logic today lives across `dreamvm-bif-erlang/src/trace.rs`
 (BIF surface + emit helpers + registries), `dreamvm-bif-erlang/src/
@@ -79,13 +82,13 @@ OTP 29; both APIs coexist. DREAM already implements both
 | `'receive'`          | `F_TRACE_RECEIVE`      | LANDED      | IN        |
 | `call`               | `F_TRACE_CALLS`        | LANDED      | IN        |
 | `return_to`          | `F_TRACE_RETURN_TO`    | LANDED      | IN        |
-| `procs`              | `F_TRACE_PROCS`        | LANDED (spawn/exit; link/unlink/register/getting_(un)linked partial) | IN |
+| `procs`              | `F_TRACE_PROCS`        | LANDED (spawn/exit + register/unregister/link/unlink/getting_(un)linked -- O2) | IN |
 | `garbage_collection` | `F_TRACE_GC`           | LANDED (minor+major) | IN |
-| `running`            | `F_TRACE_SCHED`        | PARTIAL (parsed, no `in`/`out` emit) | IN |
-| `exiting`            | `F_TRACE_SCHED_EXIT`   | ABSENT      | IN (small; pairs with `running`) |
+| `running`            | `F_TRACE_SCHED`        | LANDED (`in`/`out` at slot boundaries -- O2) | IN |
+| `exiting`            | `F_TRACE_SCHED_EXIT`   | LANDED (`in_exiting`/`out_exiting` -- O2) | IN |
 | `set_on_spawn` / `set_on_first_spawn` / `set_on_link` / `set_on_first_link` | `F_TRACE_SOS/SOS1/SOL/SOL1` | parsed; inheritance partial | IN (needed by `:dbg`'s `sos`/`sol` and `spawn`-heavy traces) |
 | `arity`              | `F_TRACE_ARITY_ONLY`   | LANDED      | IN        |
-| `timestamp` / `monotonic_timestamp` / `strict_monotonic_timestamp` | `F_NOW_TS` / `F_MON_TS` / `F_STRICT_MON_TS` | ABSENT (events carry no TS) | IN (`:dbg`'s default `[timestamp]`; the 5-tuple `{trace_ts, ...}` form) |
+| `timestamp` / `monotonic_timestamp` / `strict_monotonic_timestamp` | `F_NOW_TS` / `F_MON_TS` / `F_STRICT_MON_TS` | LANDED (the 5-tuple `{trace_ts, ...}` form -- O2) | IN (`:dbg`'s default `[timestamp]`) |
 | `running_procs` / `running_ports` | `F_TRACE_SCHED_PROCS/PORTS` | ABSENT | CONTINGENT (port scheduling; ports are minimal in DREAM) |
 | `monotonic_timestamp` cpu (`cpu_timestamp`) | (system flag) | ABSENT | OUT (rarely consumed; loud `notsup`) |
 | `silent`             | `F_TRACE_SILENT`       | parsed -> None | IN (small; `:dbg`'s `{silent,true}` match-spec action toggles it) |
@@ -378,11 +381,14 @@ ADR-0008 regeneration-is-audited rule.
    `exception_from`-on-raise sequenced with O4's layer-7 snapshot.**
 2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
    `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
+   **LANDED (O2).**
 3. **Scheduler trace events** (`running`/`exiting` -> `in`/`out`
-   events at slot schedule boundaries).
+   events at slot schedule boundaries). **LANDED (O2).**
 4. **`procs` event completeness** (`link`/`unlink`/`getting_linked`/
    `getting_unlinked`/`register`/`unregister` beyond the landed
-   spawn/exit) and the `set_on_*` inheritance flags.
+   spawn/exit). **LANDED (O2).** The `set_on_*` inheritance flags are
+   the one remaining O2 sub-item (a spawn-path flag-propagation chunk
+   with no new event shapes; sequenced, not deferred).
 5. **`system_monitor/2` full surface**: `large_heap` (after the
    GC-yield fix), `busy_port`, `busy_dist_port`, `long_message_queue`.
 6. **`seq_trace` cross-node** (`DOP_SEQ_TRACE_TOKEN` on the dist wire).
@@ -469,11 +475,43 @@ real-`.beam`-fixture gate. Dependencies noted.
   search unwind path; the `caller`, `enable_trace`/`disable_trace`, and
   `process_dump` actions need the O4 layer-7 snapshot (frame/stack reach)
   and land with it. Unblocks O5's `:dbg` smoke.*
-- **O2 -- Trace event completeness.** Timestamp flags (`trace_ts`
-  5-tuple), `running`/`exiting` scheduler events at slot boundaries,
-  the remaining `procs` sub-events (link/unlink/register/...),
-  `set_on_*` inheritance, `silent`. Gate: the trace oracle (O7)
-  fixtures for each flag.
+- **O2 -- Trace event completeness. LANDED.** Three trace-surface gaps
+  closed on top of O1's match-spec evaluation:
+  - **Timestamp flags** -- `timestamp` / `monotonic_timestamp` /
+    `strict_monotonic_timestamp` ride in the low 3 bits of `trace_flags`
+    (OTP's `ERTS_TRACE_TS_TYPE_*` layout, `erl_trace.h:32-43`). Every
+    emit helper routes its final tuple through one chokepoint
+    (`finish_trace_message`) that appends the timestamp and flips the
+    head atom `trace` -> `trace_ts`, mirroring the default tracer NIF
+    (`erl_tracer_nif.c:214-235`). The three forms: NOW -> `{MS,S,US}`
+    3-tuple; monotonic -> bare integer; strict-monotonic -> `{Time,
+    Unique}` 2-tuple (`erl_trace.c:200-237`). `cpu_timestamp` stays OUT
+    (ADR 0016) -- decoded to no TS bit (loud-`notsup`), not silently
+    substituted.
+  - **Scheduler events** -- the `running` flag emits `{trace, Pid,
+    in|out, MFA}` at the slot schedule-in / schedule-out boundaries
+    (`erl_trace.c:703`); the `exiting` flag (`F_TRACE_SCHED_EXIT`) emits
+    the `in_exiting`/`out_exiting` variants. MFA is the function at the
+    resume IP, or the small integer `0` when unknown (OTP's
+    `make_small(0)` fallback). The two emit sites are a MINIMAL hook at
+    the `run_one` schedule boundaries, flagged `R3 RECONCILE` for the
+    multi-scheduler run-loop restructure.
+  - **`procs` completeness** -- `register` / `unregister` (Data = name
+    atom, `register.c:238/518`) on the named process, `link` / `unlink`
+    (Data = other pid) on the linking process, and `getting_linked` /
+    `getting_unlinked` (Data = linker pid, `erl_proc_sig_queue.c:8566-
+    8581`) on the link target, beyond the landed spawn/exit pair.
+
+  Gate: `dreamvm-sched/tests/trace_o2_oracle.rs` drives the committed
+  `trace_o2_events.beam` fixture and asserts the procs sequence + the
+  three timestamp forms (by tuple ARITY 4-vs-5 + monotonic ordering, per
+  section 7 -- never clock values) + the scheduler in/out shape, all
+  probed against OTP 29.0.1. *Follow-on (sequenced, not deferred):
+  `set_on_*` flag inheritance at spawn/link time (a distinct flag-
+  propagation mechanism, not an event shape) and the `{silent}`
+  match-spec action's interaction with these events. The `silent` PCB
+  flag + toggle already landed in O1; the remaining `set_on_*` wiring is
+  a small spawn-path chunk with no new event shapes.*
 - **O3 -- `system_monitor/2` completion.** `busy_port`,
   `busy_dist_port`, `long_message_queue`; un-`#[ignore]` `large_heap`
   *after* the GC-yield prerequisite. Gate: the `system_monitor_hooks`
@@ -540,11 +578,18 @@ oracle work or land standalone against the `erly-sys` oracle.
   `:2168`, label `:2304`, garbage_collection_info `:2096`, seq token
   `:2161`).
 - DREAM source: `dreamvm-bif-erlang/src/trace.rs` (trace BIFs + emit
-  helpers + registries), `dreamvm-bif-erlang/src/seq_trace.rs`,
-  `dreamvm-process/src/trace_flags.rs` (`F_TRACE_*` constants),
+  helpers + registries + the O2 timestamp helpers `timestamp_term` /
+  `finish_trace_message` + `emit_proc_event` / `emit_sched_event`),
+  `dreamvm-bif-erlang/src/seq_trace.rs`,
+  `dreamvm-process/src/trace_flags.rs` (`F_TRACE_*` + the O2
+  `TRACE_TS_*` timestamp-type bits + `TRACE_SCHED_EXIT` + `ts_type`),
+  `dreamvm-bif-erlang/src/process.rs` (`maybe_emit_proc_event` at the
+  register/unregister/link/unlink BIF sites),
+  `dreamvm-sched/src/run_loop/helpers.rs` (`sched_trace_hook`) +
+  `mod.rs` (the two `R3 RECONCILE` schedule-boundary emit sites),
   `dreamvm-interp/src/dispatch/runtime_statistics.rs` (`statistics/1`),
   `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`
   (`scheduler_wall_time`); test probes
-  `dreamvm-sched/tests/{trace_hooks,system_monitor_hooks,
-  observer_cli_bif_surface}.rs`,
+  `dreamvm-sched/tests/{trace_hooks,trace_matchspec_oracle,
+  trace_o2_oracle,system_monitor_hooks,observer_cli_bif_surface}.rs`,
   `dreamvm/tests/{dbg_tracer_probe,recon_probe,tprof_probe}.rs`.
