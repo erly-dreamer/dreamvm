@@ -194,15 +194,46 @@ never names `dreamvm-sched` as a runtime dep. The C3 round-trip test
 **dev-dependency** to drive the real `drain_host_ops` end-to-end (dev-deps are
 exempt from `check-layers`; the 8->7 edge is downward regardless).
 
-**C4 readiness.** C3's proof is a constructed-input integration test (a parked
-caller's `read_file` envelope round-trips through the real scheduler + real
-`FileHost` + real `tempfile` sandbox, asserting `{Mref, {ok, <<bytes>>}}` lands
-in the caller's mailbox + unparks the caller). C4 is the real-`.beam`
-differential: a committed `.erl` fixture doing `file:read_file/1` through
-`file_server_2`, un-ignoring `crates/dreamvm/tests/file_io_server_probe.rs`. C4
-needs the kernel-boot wiring (spawn + `start` the `SupervisedFileHost` during
-node boot, before user `.beam` runs) -- the seam C3 exposes via `new` + `start`
-is the integration point; nothing in the C3 surface blocks it.
+#### C4 -- real-`.beam` differential: LANDED (with a scope correction)
+
+C4 is the ADR-0008 differential that closes Chain A's file foundation:
+`crates/dreamvm/tests/file_diff_oracle.rs` + the committed
+`crates/dreamvm-test-fixtures/sources/file_diff_oracle.erl` fixture run the
+identical `.beam` on real OTP 29.0.1 `erl` (the oracle, captured as
+`term_to_binary/1` and decoded into a DREAM term) AND through the full DREAM VM
+(kernel-booted, fixture loaded, driven to exit), against the SAME on-disk
+sandbox, and assert the result terms are structurally equal. It pins the
+boot-path-critical `file:*` shapes: `read_file/1`, `read_file_info/2` (all three
+`{time, T}` modes), `list_dir/1`, `get_cwd/0`, and the `enoent`-vs-`badarg`
+ordering. DREAM matched OTP on every shape; no divergence surfaced.
+
+**Scope correction (2026-06-12).** The C3 brief's C4 framing -- "wire the native
+`SupervisedFileHost` into kernel boot under `file_server_2`, route
+`file:read_file/1` through the C3 drive task, un-ignore `file_io_server_probe.rs`
+(nothing registers `file_server_2`)" -- rested on stale premises corrected during
+C4 (full reasoning in `docs/design/node-substrate-over-process-table.md` under
+the C4 chunk):
+
+- OTP's own `file_server` ALREADY provides `file_server_2`: DREAM boots the real
+  OTP kernel, and `kernel_sup`'s child `{file_server, start_link, []}`
+  (`lib/kernel/src/kernel.erl`) registers the name. `file_io_server_probe.rs` is
+  NOT `#[ignore]`d and passes today through that OTP-native path
+  (`file:open/2` -> `file_server` -> `file_io_server`). Booting the native
+  `SupervisedFileHost` under the same name would double-register `file_server_2`
+  and destabilise a working boot.
+- `file:read_file/1` (and `read_file_info`, `list_dir`, `get_cwd`) is intercepted
+  in the interp's `dispatch_file_bif` straight to the `prim_file:*` BIFs -- it
+  never reaches `gen_server:call(file_server_2, _)`. Only `file:open/2`/`write`/
+  `close` route through the gen_server. So routing `read_file` through the C3
+  drive task would require retiring the interp intercept (an interp-lane change,
+  out of this chunk) and regressing the working `prim_file` path.
+- Therefore C4 does NOT boot the native host. The C1-C3 `SupervisedFileHost` +
+  `NodeSubstrate`-over-`ProcessTable` machinery stays intact, proven by the C3
+  constructed-input round-trip, as the north-star convergence seam for when DREAM
+  eventually runs erly's Rust-native `FileHost` *instead of* OTP's BEAM
+  `file_server` (a deliberate, sequenced swap that retires the interp intercept +
+  the OTP `file_server` boot child together -- not a C4 deliverable). C4 proves
+  the file foundation is OTP-faithful on the path real code takes today.
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it

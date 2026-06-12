@@ -40,6 +40,10 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
 # to verify the real OTP `register/2` wired the AC pid into the registry.
 dreamvm-process = { path = "../dreamvm-process" }
+# ADR 0015 C4 differential (crates/dreamvm/tests/file_diff_oracle.rs): decode the
+# OTP `term_to_binary/1` oracle bytes into a DREAM `Term` for a structural,
+# encoding-agnostic compare against DREAM's own `file:*` result.
+dreamvm-etf = { path = "../dreamvm-etf" }
 erly-etf = { workspace = true }
 tempfile = { workspace = true }
 # Phase 6.2 HTTPS probe (crates/dreamvm/tests/phase6_endpoint_bind_https.rs):

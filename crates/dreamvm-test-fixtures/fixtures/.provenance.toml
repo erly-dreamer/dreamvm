@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-12T15:28:40Z"
-git_commit   = "7cc666fbee0c51d43c9c4251815aefe3dd744075"
+generated_at = "2026-06-12T16:05:04Z"
+git_commit   = "25e91c070fc41b550c6fe589d23cec12bdd0e251"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -48,6 +48,7 @@ exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
 file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae838859"
+file_diff_oracle = "a8e76d9b2043262ae6c3c89610b78b1e04a21bcf53f9713b953ab040e4f59591"
 float_arith = "4cb9239cbd888dc4af013fde84e7ca3abbfed4149f134bb6762b6d4932f24202"
 foldl_closure_env_test = "2d69e5fc541ab00622ce9499ed1b71a67190716afeca7408feace1f734abbc75"
 fun_call_test = "e8e8ec9bb56d3960c1ce61096f1c599efd3f551f129e6f7d545941fc616af85c"

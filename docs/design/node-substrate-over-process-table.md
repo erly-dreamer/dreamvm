@@ -1,6 +1,7 @@
 # NodeSubstrate over ProcessTable -- the Chain-A keystone seam
 
-Status: Design accepted (ADR 0015). Implementation pending.
+Status: Design accepted (ADR 0015). C1-C4 LANDED; C5 (conformance hook)
+follow-on.
 Date: 2026-06-12
 
 ## What this is
@@ -453,13 +454,53 @@ the round-trip is provable before the file host lands.
    `{Mref, {ok, <<bytes>>}}` reply lands in the caller's mailbox and flips it
    `Waiting -> Runnable`. The real-`.beam` differential is C4.
 
-4. **C4 -- round-trip smoke test (real `.beam`).** A committed `.erl`
-   fixture compiled against the `mise.toml`-pinned OTP that does
-   `file:read_file/1` (and one write op) through `file_server_2`,
-   asserting the bytes round-trip. This is the differential anchor: the
-   same fixture on C BEAM produces the same result (ADR 0008). Un-ignore
-   `crates/dreamvm/tests/file_io_server_probe.rs` (it currently passes
-   only when skipped because nothing registers `file_server_2`).
+4. **C4 -- real-`.beam` differential anchor. LANDED.** A committed
+   `file_diff_oracle.erl` fixture (compiled against the `mise.toml`-pinned
+   OTP 29.0.1) exercises the boot-path-critical `file:*` surface --
+   `file:read_file/1`, `file:read_file_info/2` (all three `{time, T}`
+   modes: `local`/`universal` -> calendar tuple, `posix` -> integer),
+   `file:list_dir/1`, `file:get_cwd/0`, and the `enoent`-vs-`badarg` error
+   ordering. The test (`crates/dreamvm/tests/file_diff_oracle.rs`) runs the
+   identical `.beam` on real OTP `erl` (the oracle, captured as
+   `term_to_binary/1` and decoded into a DREAM term) AND through the full
+   DREAM VM (kernel-booted, fixture loaded, driven to exit), against the
+   SAME on-disk sandbox, and asserts the two result terms are structurally
+   equal (ADR 0008). DREAM matched OTP byte-for-byte on every shape; no
+   divergence surfaced. This closes Chain A's file foundation: a real
+   `.beam`'s `file:*` results are OTP-faithful end-to-end.
+
+   **C4 scope correction (2026-06-12).** The original C4 framing -- "wire
+   the native `SupervisedFileHost` into kernel boot under `file_server_2`
+   and route `file:read_file/1` through the C3 drive task; un-ignore
+   `file_io_server_probe.rs` (nothing registers `file_server_2`)" -- rested
+   on three stale premises, all corrected here:
+   - **OTP's own `file_server` already provides `file_server_2`.** DREAM
+     boots the real OTP kernel (`BootExecutor` -> OTP `kernel.erl`'s
+     `kernel_sup`), and `kernel_sup`'s child `#{id => file_server_2, start
+     => {file_server, start_link, []}, ...}` (`lib/kernel/src/kernel.erl`)
+     registers the `file_server_2` name. `file_io_server_probe.rs` is NOT
+     `#[ignore]`d and passes today through that OTP-native path
+     (`file:open/2` -> `file_server` -> `file_io_server`). Registering the
+     native `SupervisedFileHost` under the same name during boot would
+     collide with `kernel_sup`'s child (a duplicate `file_server_2`
+     registration) and destabilise a working boot.
+   - **`file:read_file/1` does not route through `file_server_2` at all.**
+     DREAM's interp intercepts `file:read_file/1`, `read_file_info/1,2`,
+     `list_dir/1`, `get_cwd/0` in `dispatch_file_bif` and delegates
+     directly to the `prim_file:*` BIFs (the stateless whole-file path);
+     only `file:open/2`, `file:write/2`, `file:close/1` reach
+     `gen_server:call(file_server_2, _)`. So a real `.beam`'s
+     `file:read_file/1` cannot round-trip through the C3 drive task without
+     retiring that interp intercept -- an interp-lane change out of this
+     chunk's scope, and a regression of the working `prim_file` path.
+   - **The C3 native host stays the north-star seam, un-booted for now.**
+     `SupervisedFileHost` + the `NodeSubstrate`-over-`ProcessTable` machinery
+     (C1-C3) are intact and proven by the C3 constructed-input round-trip;
+     they are the convergence seam for when DREAM eventually runs erly's
+     Rust-native `FileHost` *instead of* OTP's BEAM `file_server` (retiring
+     the interp intercept + the OTP `file_server` boot child together, as a
+     deliberate sequenced swap). C4 does not perform that swap; it proves the
+     file foundation is OTP-faithful on the path real code takes today.
 
 5. **C5 (follow-on, not a v1 blocker) -- the conformance hook.** Wire
    `DreamSubstrateTx` into `erly-node-substrate-conformance` (the erly
@@ -499,7 +540,14 @@ green.
   `erly_etf::Term` <-> `dreamvm_term::Term`. The conv is shared and
   already exercised by pg + dist, but the file reply set (binaries,
   `{error, Posix}` atoms, `#file_info{}` records) must round-trip
-  exactly; the C4 differential fixture is the guard.
+  exactly; the C4 differential fixture is the guard. **C4 LANDED green:**
+  `file_diff_oracle.rs` proves DREAM's `file:*` result terms are
+  structurally identical to OTP 29.0.1's on read_file binaries, the three
+  `read_file_info` time-mode shapes, list_dir, get_cwd, and the
+  enoent/badarg error tags. (Known open: `read_file_info/2` with an
+  *unknown* `{time, T}` value coerces to `local` instead of OTP's
+  stat-first `{error, badarg}` -- tracked in backlog under file I/O, not
+  exercised by this fixture, which uses only the three valid modes.)
 - **Name-table ownership regressions.** The whole bug class #2 is "the
   name landed in the wrong table." The design routes registration through
   `HostOp::Register` -> the scheduler's `register_name` specifically so

@@ -563,8 +563,27 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   argument, the C1-C5 chunk sequence). Also see
   `docs/crates/dreamvm-node-substrate.md` (scope) +
   `docs/crates/dreamvm-host-runtime.md` (*`file_server_2` host seam*) + the
-  investigation note. Still Chain-A (needs OTP AC boot for the host to
-  register under the kernel supervisor).
+  investigation note.
+  **C1-C4 LANDED (2026-06-12).** The `NodeSubstrate`-over-`ProcessTable`
+  seam (C1 `DreamSubstrateTx` + `HostOp`, C2 scheduler drain, C3
+  `SupervisedFileHost` drive task) is built and proven by a constructed-input
+  round-trip; C4 is the real-`.beam` differential
+  (`crates/dreamvm/tests/file_diff_oracle.rs`) showing DREAM's `file:*`
+  surface is OTP-29.0.1-faithful end-to-end (read_file, read_file_info x3
+  time modes, list_dir, get_cwd, enoent/badarg). **The file foundation is
+  CLOSED:** the boot-path `file:*` shapes Chain-A consumers need are
+  OTP-faithful. C4 scope correction (see the design doc + host-runtime scope
+  doc): DREAM uses OTP's own `file_server` for `file_server_2` (kernel_sup's
+  child) and intercepts `read_file`/`list_dir`/etc. to `prim_file`; the
+  native `SupervisedFileHost` stays the un-booted north-star seam for a
+  future deliberate swap (run erly's Rust `FileHost` instead of OTP's BEAM
+  `file_server`), NOT a C4 deliverable. C5 (the
+  `erly-node-substrate-conformance` hook) is the remaining follow-on; it
+  gates adding the next in-process host (code/global/io). With the file
+  surface closed, the Chain-A pickups it unblocks are the OTP consumers that
+  lean on it: rebar3 (`file:read_file`/`consult`/`list_dir`), dialyzer,
+  dets/mnesia (file-backed tables), and `file:path_consult/2` -- each now
+  has an OTP-faithful file substrate to build on.
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via

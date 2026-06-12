@@ -1049,6 +1049,7 @@ dependencies = [
  "dreamvm-bif-ssl",
  "dreamvm-code-server",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-interp",
  "dreamvm-ir",
