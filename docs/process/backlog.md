@@ -584,6 +584,43 @@ thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
   lean on it: rebar3 (`file:read_file`/`consult`/`list_dir`), dialyzer,
   dets/mnesia (file-backed tables), and `file:path_consult/2` -- each now
   has an OTP-faithful file substrate to build on.
+- **NodeSubstrate seam-hardening + downstream-host roadmap (DECIDED
+  2026-06-12).** Three post-C4 decisions, full reasoning in the design
+  doc's "Seam-hardening decisions" section + ADR 0015's amendment:
+  - **C6 -- shared `Arc<PidGenerator>` (Decision 1, fix now).**
+    `DreamSubstrateTx` mints self-pids from a *separate* generator than the
+    table owns by value; independent atomic counters => colliding pids.
+    Inert today (`file_server_2` discards its self-pid), latent corruption
+    for any host that uses its self-pid (erpc, supervisor). Fix: make
+    `ProcessTable` hold `Arc<PidGenerator>` + expose
+    `arc_pid_gen()` / `Scheduler::arc_pid_gen()` (mirrors `arc_atom_table()`),
+    feed `SubstrateWiring` from it. `next(&self)` is atomic, no locking, no
+    ADR-0014 tension (a counter is not runtime state). Touches
+    `dreamvm-process` + `dreamvm-sched` + `dreamvm-host-runtime`; independent
+    of C5, can land in parallel.
+  - **HostOp seam widenings (Decision 2).** (2a) widen `HostOp::Send` to
+    carry `from: Pid` = the host's own pid -- pure DREAM, no erly change
+    (lands with C8). (2b) `reply_spawn_request` needs the requester pid for
+    OTP's `{DOP_SPAWN_REPLY, Ref, To, Flags, From}`; unrecoverable from the
+    ref, sentinel hangs the requester. **erly trait change** (agent-pool,
+    NOT here): add `requester: &Pid` to
+    `NodeSubstrate::reply_spawn_request`, update conformance + both erpc
+    host call sites. Lands paired with C9.
+  - **C5+ downstream-host order (Decision 3).** C5 conformance hook (gate)
+    -> C6 pidgen fix -> **Tier 1** pure-`'$gen_call'` hosts, no new seam:
+    **C7 code** (OTP `code_server` protocol: `load_binary`, purge/soft_purge
+    -- the Phoenix rolling-reload + `meck`/`cover` unblock; basic on-disk
+    load already works via ADR 0010), **C8 io** (`group_leader` I/O via the
+    OTP device protocol) -> **Tier 2** cluster hosts, one new capability
+    each: **C9 erpc** (forces 2b + needs a 2-node test), **C10 global**
+    (forces the `SubstrateQuery` request/reply escape hatch for
+    authoritative `is_process_alive` mid-turn -- the `PgHostHandle` shape
+    the design kept visible), **C11 net_kernel** (forces nodeup/nodedown
+    `SubstrateEvent` forwarding; lowest urgency, DREAM dist control already
+    works) -> **Tier 3 C12 supervisor + gen_server** (the convergence
+    payoff, de-risked by C5 + Tier 1; no new seam). **pg stays at the BIF
+    layer -- NOT on this seam** (it never crosses the mailbox-reply
+    boundary). Full sequence + per-host seam delta table in the design doc.
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via

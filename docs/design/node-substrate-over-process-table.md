@@ -554,3 +554,333 @@ green.
   `file_server_2` is in DREAM's table; a future shortcut that registers
   on an erly node instead would silently reintroduce the hang. The C4
   test (a real `gen_server:call` resolving the name) catches it.
+
+## Seam-hardening decisions (post-C4, 2026-06-12)
+
+Three open questions surfaced once C1-C4 landed `file_server_2` and the
+seam was exercised by real code. Each is decided here and codified in
+ADR 0015's amendment. The through-line: the seam was *correct* for
+`file_server_2`'s narrow needs (one named host, local replies, no
+self-pid identity, no remote sends, no spawn replies), but two
+shortcuts it took -- a separate pid generator and two sentinel-`from`
+dist arms -- are latent traps the moment a host with broader needs
+lands. We fix the cheap one now and spec the one that needs erly.
+
+### Decision 1 -- the host shares the table's `PidGenerator` (fix now)
+
+**The hazard.** `DreamSubstrateTx` holds a `pid_gen: Arc<PidGenerator>`
+(`crates/dreamvm-node-substrate/src/lib.rs:97`) used by `local_pid`,
+`local_ref`, `spawn_local`, `spawn_local_named`, and `is_local_pid`.
+But `ProcessTable` owns its generator **by value** (`pid_gen:
+PidGenerator`, `crates/dreamvm-process/src/table.rs:556`), built once in
+the scheduler (`ProcessTable::with_pid_gen(PidGenerator::new(node), ..)`,
+`crates/dreamvm-sched/src/lib.rs:465`). `SubstrateWiring` today is fed a
+**freshly constructed** `Arc::new(PidGenerator::new(node))` (the C3 test
+does exactly this, `tests/file_server_2_roundtrip.rs`), *not* the one
+the table owns.
+
+`PidGenerator` carries its own `AtomicU32` `id`/`serial` counters with no
+shared global state (`crates/dreamvm-process/src/pid_gen.rs`), so two
+instances for the same node atom **both start at `id=1, serial=0` and
+mint colliding `ErlPid`s.** Today it is inert: `file_server_2` never uses
+its minted self-pid for identity -- the name binds to the *supervisor*
+pid (a real table-spawned pid) via `HostOp::Register`, and
+`reply_gen_call` targets the caller pid carried in the envelope. The
+host's own `local_pid()` output is discarded. So no collision is
+*observable* yet.
+
+It stops being inert the instant a host relies on its minted self-pid as
+a real identity -- e.g. a host that `monitor`s a client and stores the
+returned ref against its own pid, registers a *second* helper process
+under a name, or hands its pid to a peer in a message. The erpc host
+(`local_pid()` to spawn a work-result identity,
+`erly-erpc-host-blocking/src/host.rs:256`) and any future supervisor-style
+host that spawns children both mint identities they then use. A
+table-spawned process minting the same `id=1` pid would alias them --
+two distinct logical processes with one pid, the classic
+duplicate-identity corruption (`whereis`, monitors, links, and
+`is_process_alive` all key on the pid).
+
+**The decision: the host shares the table's generator, fixed now.** It is
+a small, low-risk change in code we are actively shaping, and it closes a
+latent identity-corruption class before any host can trip it -- exactly
+the "fix it while you're in there" call the simplicity discipline
+sanctions for low-risk cleanups. We do **not** wait for a trigger,
+because the trigger (a host that uses its self-pid) is the *next* host we
+bring up, and a duplicate-pid bug is the kind of silent corruption that
+is expensive to diagnose after the fact.
+
+**The mechanism (given ADR 0014's by-value, lock-free table).**
+`PidGenerator::next(&self)` already takes `&self` and mutates only
+through atomics, so a single instance is safely shared by `Arc` across
+the scheduler thread and the tokio host task with no locking and no API
+change. The table's by-value ownership is *not* in tension with this:
+ADR 0014 forbids sharing the *`ProcessTable`* (slots, name table,
+mailboxes -- the mutable runtime state) across threads, but the pid
+generator is a pure monotonic counter, not runtime state. Sharing the
+counter is identical in spirit to the shared `Arc<AtomTable>` the table
+already holds and already hands to `DreamSubstrateTx` via
+`SubstrateWiring` (`arc_atom_table()`). Concretely:
+
+1. Change `ProcessTable`'s field to `pid_gen: Arc<PidGenerator>` (the
+   table's own `next_pid` path is unchanged -- `self.pid_gen.next()`
+   still works through the `Arc`).
+2. Add `ProcessTable::arc_pid_gen(&self) -> Arc<PidGenerator>` (a clone of
+   the `Arc`), mirroring the existing `arc_atom_table()`.
+3. Expose `Scheduler::arc_pid_gen(&self)` (mirroring
+   `arc_atom_table()` / `host_op_sender()`).
+4. `SubstrateWiring` sources `pid_gen` from `sched.arc_pid_gen()` instead
+   of a fresh `PidGenerator::new(..)`. The C3 test and any host wiring use
+   the scheduler's handle.
+
+After this, a self-pid minted on the host task is drawn from the *same*
+monotonic counter the table draws from; the next table spawn cannot
+re-mint it. The change is mechanical and entirely additive at the call
+sites; it does not alter the two-half drive model or any `HostOp`.
+
+> Implementation note for the code lane: this touches `dreamvm-process`,
+> `dreamvm-sched`, and `dreamvm-host-runtime` and is a docs-decided,
+> code-pending fix. It is a single cohesive chunk (call it **C6** in the
+> sequence below), independent of the host-ordering work.
+
+### Decision 2 -- widen the seams; the trait changes only for spawn reply
+
+The C2 drain reserved two arms with sentinel `from`/`to` pids
+(`crates/dreamvm-sched/src/run_loop/drain.rs`): remote `HostOp::Send`
+(sentinel `from = ErlPid::new(local_node, 0, 0, 0)`) and
+`HostOp::SpawnReply` (sentinel `to = ErlPid::new(request_ref.node(), 0,
+0, 0)`). The reason is the same in both: the `NodeSubstrate` trait method
+does not carry the pid the dist wire frame needs. They are **not** the
+same severity, and the fixes differ.
+
+**Remote `HostOp::Send` -- widen the `HostOp`, no erly change.** The dist
+SEND frame's `From` field is load-bearing for the *remote* node's
+tracing and `process_info(_, registered_name)`, but the erly trait's
+`send(&mut self, target, message)`
+(`erly-node-substrate/src/substrate.rs:98`) deliberately carries no
+sender -- and **rightly so**: every host that relies on a reply already
+embeds the reply target *inside the message payload* it sends, not in a
+transport-level `From`. The code host sends `{code_server, Reply}` and
+the io host sends `{io_reply, MRef, Status}`; the receiver matches on the
+payload, never on the dist `From`. So the *trait* is correct as-is.
+
+The `From` that belongs on the wire is the **host's own pid** (the
+sender *is* the host process), which `DreamSubstrateTx` already knows --
+it is the supervisor pid the host is registered under. The fix is to
+widen `HostOp::Send` to carry an explicit `from: Pid` that
+`DreamSubstrateTx::send` fills with the host's own pid (threaded into the
+substrate at construction, alongside `pid_gen`), replacing the
+node-`0,0,0,0` sentinel in `queue_host_dist_send`. No host with a *local*
+target is affected (the local arm needs no `from`). This is a pure DREAM
+change; erly is untouched.
+
+**`HostOp::SpawnReply` -- the trait must change; erpc forces it.** This
+is the one that genuinely needs erly. The OTP dist control message is
+`{DOP_SPAWN_REPLY, Ref, To, Flags, From}`
+(`erts/emulator/beam/dist.c:3029`, built by `erts_dsig_send_spawn_reply`,
+`dist.c:1881`), where **`To` is the requester pid** -- the process on the
+*remote* node that issued `spawn_request` and is now blocked in `receive
+{spawn_reply, ReqId, ...}` (`lib/kernel/src/erpc.erl:308`). The sentinel
+`(request_ref.node(), 0, 0, 0)` is not a benign placeholder: a
+SPAWN_REPLY addressed to pid `<node.0.0>` is delivered to a non-existent
+process, the real requester's `receive` never matches, and the erpc call
+hangs -- the *exact* failure mode this whole seam was built to kill,
+reintroduced on the cluster path.
+
+The requester pid is **not recoverable from the ref alone**: the ref is a
+correlation key, not an address. erly captures it correctly at decode
+time -- `SpawnRequest { from: Pid, ref_: Ref, .. }`
+(`erly-node-substrate/src/spawn.rs:46`) -- and the erpc host *has it in
+hand* (it stores `from: request.from.clone()`,
+`erly-erpc-host-blocking/src/host.rs:351`). But the reply method
+`reply_spawn_request(&mut self, request_ref: &Ref, response:
+SpawnResponse)` (`substrate.rs:170`) drops it: the host calls
+`substrate.reply_spawn_request(&request.ref_, Accepted { pid })`
+(`host.rs:274`) and the requester pid never crosses the seam.
+
+A substrate *could* stash a `Ref -> requester Pid` map internally
+(populate on the surfaced `SubstrateEvent::SpawnRequest`, consult on
+reply). We **reject** that: it pushes correlation state into every
+substrate impl, it is invisible at the call site (the reader cannot see
+that `reply_spawn_request` depends on a side table populated three
+events ago), and it is exactly the kind of hidden coupling the simplicity
+discipline rejects. The host already holds the requester pid in its
+per-request context; the clean design threads it explicitly through the
+one method that needs it. **Decision: change the erly trait signature** so
+the requester pid is an explicit parameter:
+
+```rust
+// erly-node-substrate/src/substrate.rs -- CURRENT
+fn reply_spawn_request(
+    &mut self,
+    request_ref: &Ref,
+    response: SpawnResponse,
+) -> Result<(), Self::Error>;
+
+// PROPOSED (the requester pid the DOP_SPAWN_REPLY `To` field needs)
+fn reply_spawn_request(
+    &mut self,
+    request_ref: &Ref,
+    requester: &Pid,
+    response: SpawnResponse,
+) -> Result<(), Self::Error>;
+```
+
+The erpc host's three call sites
+(`erly-erpc-host-blocking/src/host.rs:250,269,274`, plus the tokio
+twin) pass `&request.from`, which they already hold. `DreamSubstrateTx`
+forwards it into a widened `HostOp::SpawnReply { request_ref, requester,
+response }`, and the drain fills `PendingDistSpawnReply.to` with the real
+requester pid instead of the sentinel. This is the only trait-surface
+change the seam-hardening requires.
+
+> **erly agent-pool work item (do NOT edit erly from this worktree).**
+> Route through `~/projects/erly/.claude/agent-pool/slot-{1..4}` per the
+> erly-pool pattern. The change: add a `requester: &Pid` parameter to
+> `NodeSubstrate::reply_spawn_request` in
+> `erly-node-substrate/src/substrate.rs`, update the conformance harness
+> (`erly-node-substrate-conformance`) and both erpc host call sites
+> (`erly-erpc-host-{blocking,tokio}`), and bump the trait doc to say the
+> requester is the `DOP_SPAWN_REPLY` `To`. This is a pre-1.0 erly trait
+> change with no backcompat obligation. It is sequenced with the DREAM
+> erpc-host chunk (C9 below) -- they land together so the seam is never
+> half-widened.
+
+### Decision 3 -- downstream host ordering (the C5+ roadmap)
+
+erly serves nine hosts: supervisor, gen_server, pg, global, code, io,
+net_kernel, erpc, file. file is CLOSED (C1-C4). pg is already served at
+the **BIF layer** (`dreamvm-bif-pg` intercepts `pg:*` and calls
+`PgHostHandle` over a command channel + `oneshot`; it never crosses the
+mailbox-reply boundary, so it does **not** need this seam and is not in
+this roadmap). The remaining seven are sequenced below by *unblocking
+value per unit of seam work*, with each host's seam requirements called
+out. The ordering principle: bring up the hosts that need **only the
+already-built surface** first (they prove generality at near-zero
+marginal cost), defer the ones that force new seam capability until the
+capability they force is the next thing worth building.
+
+**Tier 0 -- the conformance spike (gates everything below).**
+
+- **C5 -- `erly-node-substrate-conformance` hook.** (Already named as
+  C5 in the chunk sequence; restated here as the gate.) Wire
+  `DreamSubstrateTx` into the erly conformance crate so DREAM's impl is
+  held to the same behavioural contract as `erly-node-{blocking,tokio}`.
+  This is the de-risk spike for the supervisor/gen_server host loops (one
+  unmodified host loop driven from both erly's drivers and DREAM's
+  scheduler) and the regression guard for every host below. No new seam
+  capability; pure proof. **Must land before C7.**
+
+**Tier 1 -- pure `'$gen_call'` hosts (no new seam capability).** These
+are exactly `file_server_2`'s shape: a named `gen_server` that receives
+`'$gen_call'` and replies via `reply_gen_call` (which the seam already
+delivers into the caller's mailbox). The marginal cost of each is its
+erly host crate + a drive task in `dreamvm-host-runtime` + a name
+registration -- no `HostOp` change, no trait change.
+
+- **C7 -- code host (`erly-code-host-core`).** Highest value. DREAM
+  already loads on-disk `.beam` lazily via the runtime code path (ADR
+  0010), so basic loading is not the gap. The code host unblocks the
+  *OTP `code_server` protocol*: `code:load_binary/3` (in-memory module
+  injection -- `meck`, `cover`, hot-loaded escripts),
+  `code:delete/1` + `code:purge/1` + `code:soft_purge/1` (the Phoenix
+  rolling-reload headline -- live-frame-aware purge), `code:ensure_loaded`
+  and the `erl_prim_loader` boot path. It calls `is_local_pid` + `send`
+  (to reply `{code_server, Reply}`) + `reply_gen_call`
+  (`erly-code-host-core/src/host.rs:232,238`); all three are built.
+  Seam needs: **none new.** Unblocks backlog "Code loading" + the
+  `soft_purge`/`check_process_code` live-frame item.
+
+- **C8 -- io host (`erly-io-host-core`).** Second. The `user` /
+  `standard_io` server: `'$gen_call'`-shaped `io_request`s
+  (`{io_request, From, ReplyAs, Request}`), replying `{io_reply,
+  ReplyAs, Status}`. It calls `is_local_pid(from)` + `send(target,
+  reply)` (`erly-io-host-core/src/host.rs:254,260`) -- the `from` is
+  decoded from the payload, not the trait. Unblocks the OTP group_leader
+  I/O path (`io:format` through a real `group_leader`, `user_drv`-style
+  device routing) so output goes through the OTP device protocol rather
+  than DREAM's current direct `prim_tty` shim. Seam needs: **none new**
+  (the reply target is in the payload; the host's own `from` for any
+  relayed send is covered by Decision 2's `HostOp::Send { from }`).
+
+**Tier 2 -- cluster-service hosts (force new seam capability).** These
+need the seam widenings from Decision 2 and live cross-node delivery, so
+they come after Tier 1 has proven the generic path and the conformance
+hook guards it.
+
+- **C9 -- erpc host (`erly-erpc-host-blocking`) + the SpawnReply
+  widening.** Forces Decision 2's trait change. It handles
+  `SubstrateEvent::SpawnRequest`, allocates a work-result pid via
+  `local_pid` (Decision 1's shared generator matters here), runs the
+  call, and replies via `reply_spawn_request` (-> `HostOp::SpawnReply`,
+  -> `PendingDistSpawnReply` with the **real requester `to`**) and
+  `exit(pid, {Ref, return, Result})` for the monitor-down result
+  delivery (`erly-erpc-host-blocking/src/host.rs:229,256,274`). Seam
+  needs: **the widened `HostOp::SpawnReply { requester }` + the erly
+  `reply_spawn_request` signature change** (the paired erly-pool work
+  item above). This is a cluster-path host -- it needs live cross-node
+  dist delivery working (it does, the dist queues exist), so it is
+  gated on a functioning two-node test, not just the local seam.
+
+- **C10 -- global host (`erly-global-host-core`).** The global name
+  registry. It is a pure registry consumer: `is_process_alive` (the
+  liveness gate the trait doc explicitly cites for `global:where/1`,
+  `host.rs:130,143`), `is_local_pid`, `monitor`/`demonitor` (to watch
+  registered pids), and `send` (route to a registered name,
+  `host.rs:242`). Crucially it needs **authoritative cross-process
+  `is_process_alive` mid-turn** -- not the push-only snapshot the v1
+  file host uses. This is the host that forces the
+  **request/`oneshot` escape hatch** the design kept visible (the
+  `PgHostHandle` shape): `is_process_alive(remote_or_arbitrary_pid)`
+  cannot be answered from the host's own-names snapshot. Seam needs: **a
+  `SubstrateQuery` request/reply channel** (a `std::mpsc` of query +
+  `oneshot` reply the scheduler answers under `&mut ProcessTable` at the
+  slot boundary, the mirror of the `HostOp` drain). Build this hatch
+  here, once, generically.
+
+- **C11 -- net_kernel host (`erly-net-kernel`).** The connection-setup /
+  `nodeup`/`nodedown` / tick service. It consumes
+  `SubstrateEvent::{NodeUp, NodeDown}` and the monitor/registry surface.
+  DREAM already runs distribution (the dist daemon, epmd, the handshake)
+  outside this seam; net_kernel-as-a-host is the convergence step that
+  moves the OTP `net_kernel` gen_server onto the substrate rather than
+  DREAM's bespoke dist control. Lowest urgency -- DREAM's existing dist
+  control works -- so it is last; it lands when the north-star
+  convergence (every kernel service a substrate host) is the active
+  goal, with its own trigger. Seam needs: confirm `NodeUp`/`NodeDown`
+  `SubstrateEvent` delivery is wired (it is, in the event surface; the
+  drive task must forward the dist daemon's nodeup/nodedown into the
+  host mailbox).
+
+**Tier 3 -- the host-loop convergence (post-Tier-1 proof).**
+
+- **C12 -- supervisor + gen_server hosts
+  (`erly-supervisor-host-core`, the gen_server host).** The
+  scope-doc-named de-risk spike, now de-risked by C5's conformance hook
+  and Tier 1's two proven hosts. The supervisor consumes the full
+  lifecycle surface (`spawn_local`/`terminate_local`/`monitor`/`exit`/
+  `link`, `erly-supervisor-host-core/src/host.rs`) -- all built, all
+  exercised by Decision 1's shared generator. This is the deepest
+  convergence (DREAM's *supervision* running on the erly host loop) and
+  is sequenced last because it is the highest-blast-radius change and
+  benefits most from the conformance guard and the operational
+  confidence the earlier hosts build. Seam needs: **none new** beyond
+  Decisions 1+2; it is the payoff, not a new capability.
+
+**Roadmap summary (sequence + seam delta):**
+
+| Chunk | Host | New seam capability | Gated on |
+| --- | --- | --- | --- |
+| C5 | conformance hook | none | C4 (done) |
+| C6 | (pidgen fix, Decision 1) | shared `Arc<PidGenerator>` | C4 |
+| C7 | code | none | C5 |
+| C8 | io | `HostOp::Send { from }` (Decision 2a) | C5 |
+| C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
+| C10 | global | `SubstrateQuery` request/reply hatch | C5 |
+| C11 | net_kernel | `NodeUp`/`NodeDown` forwarding | C10 |
+| C12 | supervisor + gen_server | none | C5, C7, C8 |
+
+C6 (pidgen) is independent of the conformance hook and can land in
+parallel with C5. C7/C8 prove generality at zero seam cost. C9-C11 each
+build exactly one new seam capability. C12 is the convergence payoff. pg
+stays at the BIF layer and is not in this roadmap.

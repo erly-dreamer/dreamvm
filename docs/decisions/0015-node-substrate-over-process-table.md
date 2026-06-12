@@ -1,6 +1,6 @@
 # 0015: NodeSubstrate over ProcessTable -- the in-process erly-host seam
 
-Status: Accepted
+Status: Accepted (seam-hardening amendment 2026-06-12, below)
 Date: 2026-06-12
 
 ## Context
@@ -142,6 +142,61 @@ scheduler's `&mut ProcessTable`.** Specifically:
   what/why per ADR 0005; this ADR + the design doc decide the how. The
   doc's "projected layer 7+" finalizes to a concrete number against
   `layer_map` at implementation time.
+
+## Amendment (2026-06-12): seam-hardening decisions
+
+C1-C4 landed `file_server_2`. Exercising the seam with real code
+surfaced three questions the original chunk sequence flagged but
+deferred. Each is decided here; the full reasoning, source citations, and
+the C5+ roadmap live in the design doc's "Seam-hardening decisions"
+section. This amendment is the binding record.
+
+1. **The host shares the table's `PidGenerator` (fixed now, chunk C6).**
+   `DreamSubstrateTx` minted self-pids from a *separate*
+   `Arc<PidGenerator>` than the table owns by value; the two have
+   independent atomic counters and would mint colliding `ErlPid`s. Inert
+   for `file_server_2` (it never uses its self-pid -- the name binds to
+   the real supervisor pid), but a latent identity-corruption class the
+   moment a host uses its minted pid (erpc, supervisor). **Decision:**
+   make `ProcessTable` hold `Arc<PidGenerator>`, expose
+   `ProcessTable::arc_pid_gen()` / `Scheduler::arc_pid_gen()` (mirroring
+   `arc_atom_table()`), and feed `SubstrateWiring` from it. `next(&self)`
+   is already atomic, so the `Arc` shares the counter with no locking and
+   no API change; ADR 0014's by-value-table rule is unaffected (the
+   generator is a pure counter, not runtime state -- the same status as
+   the shared `Arc<AtomTable>`). Fixed now (not trigger-gated) because the
+   trigger is the next host and the bug is silent corruption.
+
+2. **Widen the two reserved `HostOp` seams; the trait changes only for
+   spawn reply.** C2 reserved remote `HostOp::Send` and `HostOp::SpawnReply`
+   with sentinel `from`/`to` pids the `NodeSubstrate` trait does not carry.
+   **Decision (2a):** widen `HostOp::Send` to carry `from: Pid` filled with
+   the host's own pid -- a pure DREAM change, *no* erly change, because the
+   trait's `send(target, msg)` is correctly senderless (hosts embed the
+   reply target in the payload, and the dist `From` is the host process
+   itself). **Decision (2b):** the erpc host's `reply_spawn_request` forces
+   an erly trait change. OTP's `{DOP_SPAWN_REPLY, Ref, To, Flags, From}`
+   needs the requester pid as `To`; it is unrecoverable from the ref, and
+   the sentinel would hang the requester's `receive {spawn_reply, ...}` --
+   the exact failure this seam exists to kill, on the cluster path.
+   Threading it through an internal `Ref -> Pid` stash is rejected as
+   hidden coupling. **The erly change** (routed through the erly agent-pool,
+   not edited here): add a `requester: &Pid` parameter to
+   `NodeSubstrate::reply_spawn_request`, updating the conformance harness
+   and both erpc host call sites. It lands paired with the DREAM erpc-host
+   chunk (C9) so the seam is never half-widened.
+
+3. **Downstream host ordering (the C5+ roadmap).** Sequence the remaining
+   six in-process hosts by unblocking-value-per-seam-cost: C5 conformance
+   hook (gate) -> C6 pidgen fix -> Tier 1 pure-`'$gen_call'` hosts that
+   need no new seam (C7 code, C8 io) -> Tier 2 cluster hosts that each
+   force exactly one new capability (C9 erpc forces 2b; C10 global forces
+   the `SubstrateQuery` request/reply escape hatch for authoritative
+   `is_process_alive`; C11 net_kernel forces nodeup/nodedown forwarding)
+   -> Tier 3 C12 supervisor + gen_server, the convergence payoff. **pg
+   stays at the BIF layer and is not on this seam** (it never crosses the
+   mailbox-reply boundary). Full table + per-host seam delta in the design
+   doc.
 
 ## References
 
