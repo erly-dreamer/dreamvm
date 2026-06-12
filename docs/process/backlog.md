@@ -223,15 +223,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## BIF surface gap-fill (erlang module)
 
-- **pdict BIF inventory warnings on every boot.** Under
-  `DREAM_LOG=info`, `dreamvm_bif_erlang::dispatch` warns "pdict BIF
-  erlang:get/0 | erase/0,1 | get_keys/0,1 is not registered in the
-  inventory" -- either inventory noise (the pdict BIFs dispatch via
-  the interp intercept, not the registry, so the warning is a false
-  positive to silence) or a real `#[bif]` registration gap. Surfaced
-  by the 2026-06-12 banner-hygiene chunk; became visible at all only
-  after the default-filter fix (the broken "notice" directive used to
-  swallow it).
 
 - **Fabricated-shape sweep for NIF-surface BIFs (`prim_*`,
   `erts_internal`, anything implemented from a C NIF reading).** Two
@@ -974,7 +965,20 @@ direction already settled.
   init / file / port / persistent_term / pdict CallExt intercepts)
   are still unreachable via dynamic apply -- e.g.
   `apply(persistent_term, get, [K])` from erl_eval. Sweep those
-  families the same way.
+  families the same way. **The pdict family is now the sharpest
+  case** (2026-06-12 registration fix): all seven pdict BIFs are
+  registered, so the dynamic-apply sites find them in the BifTable
+  and run the stub bodies -- which now raise a typed
+  `error:dream_pdict_misroute` instead of panicking the VM (the
+  pre-fix behavior: `put(foo, bar).` in the REPL panicked the
+  scheduler and wedged the daemon). The fix is to route the pdict
+  intercept at the same five dynamic-apply sites
+  `dispatch_runtime_bif_for_apply` covers (the pdict intercept needs
+  `&mut self.process`, so it is a sibling helper, not the same one).
+  Until then shell pdict calls fail loud-but-wrong. After fixing,
+  re-check the REPL wedge the pdict triage saw (evaluator death
+  mid-apply hung the shell; `timeout` needs `-k` to kill it -- the
+  signal drain handler eats plain SIGTERM).
 - **Match-spec body-position guard BIFs missing crate-wide.** OTP's
   `DBIF_ALL` flag makes every `guard_tab[]` BIF body-legal --
   `[{is_record,'$1',foo,3}]` in body position returns booleans
