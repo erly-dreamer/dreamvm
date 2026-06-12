@@ -371,6 +371,139 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
 
+### Stdlib coverage gaps (2026-06-12)
+
+First-pass sweep: OTP 29.0.1 exports cross-checked against DREAM's
+BIF_REGISTRY + PROCESS_BIF_REGISTRY + ETS_BIF_REGISTRY for all
+high-value modules. Only BIF-backed (nif_error stub in OTP source)
+functions missing from DREAM are classified v0.6-IN; pure-Erlang
+functions auto-load from the OTP code path and are only blocked when
+their BIF dependencies are absent. Methodology: live `erl` probe for
+export lists; OTP source (`~/github/erlang/otp/`) for BIF-backend
+verification; OTP source map `nif_error` lines -> function names.
+
+**v0.6-IN (BIF-backed, real parity gaps)**
+
+`erlang` module:
+- `erlang:binary_to_list/3` -- BIF-backed (`bif.c:binary_to_list_3`);
+  DREAM has `/1` only. `binary:bin_to_list/2,3` auto-load paths call
+  `erlang:binary_to_list/3` and will fail. Fix: add to
+  `crates/dreamvm-bif-erlang/src/stdlib.rs` alongside `binary_to_list/1`.
+- `erlang:list_to_pid/1` -- BIF-backed (`bif.c:list_to_pid_1`);
+  DREAM has `list_to_port/1` and `list_to_ref/1` but not `list_to_pid/1`.
+  Used by `observer`, `crashdump_viewer`, `erl_eval` tag-validation.
+  Fix: add to `crates/dreamvm-bif-erlang/src/process.rs`.
+- `erlang:term_to_iovec/1,2` -- BIF-backed (`erl_bif_binary.c`);
+  returns iovec-style list for dist-protocol and NIF efficiency.
+  Completely absent from DREAM. Fix: add to
+  `crates/dreamvm-bif-erlang/src/stdlib.rs` (same zone as
+  `term_to_binary`; can return a single-element binary list as a
+  correct-but-unoptimised implementation).
+
+`binary` module:
+- `binary:list_to_bin/1` -- BIF-backed (`erl_bif_binary.c`); separate
+  from `erlang:list_to_binary/1` (different module dispatch path);
+  not registered in DREAM's `binary_mod.rs`. Fix: add shim that
+  delegates to DREAM's `list_to_binary` logic.
+- `binary:longest_common_suffix/1` -- BIF-backed; DREAM has
+  `longest_common_prefix/1` but not `longest_common_suffix/1`. Fix:
+  add to `crates/dreamvm-bif-erlang/src/binary_mod.rs`.
+- `binary:referenced_byte_size/1` -- BIF-backed (`erl_bif_binary.c`);
+  returns the backing-binary's allocated byte size (sub-binary
+  introspection). Fix: add to `binary_mod.rs`; return
+  `byte_size(Subject)` as a conservative correct answer until
+  sub-binary tracking lands.
+
+`os` module:
+- `os:env/0` -- BIF-backed (`os.erl:123`, `erlang:nif_error(undef)`);
+  DREAM has `os:getenv/1,2` but not `os:env/0`. `os:getenv/0`
+  (pure Erlang) calls `os:env/0` and will undef. Fix: add to
+  `crates/dreamvm-bif-erlang/src/stdlib.rs`; return the process's
+  environment via `std::env::vars()`.
+- `os:putenv/2` -- BIF-backed (`os.erl:210`); sets an env var.
+  Used by `release_handler` during OTP upgrades. Fix: add to
+  stdlib.rs os section via `std::env::set_var`.
+- `os:unsetenv/1` -- BIF-backed (`os.erl:297`); removes an env var.
+  Complement to `putenv/2`; same consumer path. Fix: add to
+  stdlib.rs os section via `std::env::remove_var`.
+
+`ets` module:
+- `ets:delete_all_objects/1` -- pure-Erlang wrapper calls
+  `ets:internal_delete_all/2` (BIF-backed, `ets.erl:392-397`); neither
+  is registered in DREAM's `ETS_BIF_REGISTRY`. Commonly used for
+  cache-flush and mnesia. Fix: add `internal_delete_all/2` shim +
+  `delete_all_objects/1` to `crates/dreamvm-ets/src/ets_bif_table.rs`.
+- `ets:first_lookup/1`, `ets:last_lookup/1`, `ets:next_lookup/2`,
+  `ets:prev_lookup/2` -- combined iterate+lookup BIFs added in OTP 25;
+  BIF-backed (`ets.erl:471,851,1472,1523`). Used for single-step
+  traversal without a second `ets:lookup/2` call. Fix: add to
+  `ets_bif_table.rs`; return `{Key, Objects}` tuples from the existing
+  ordered-store iterator.
+- `ets:match/1,3` (continuation variants), `ets:match_object/1,3`
+  (continuation variants) -- BIF-backed paginated traversal
+  (`ets.erl:1037,1063,1094,1155`). The arity-2 `match/2` and
+  `match_object/2` are registered; the paginated `/{1,3}` variants are
+  not. Used by `ets:table/2` and `match_object`-based cursors. Fix:
+  add `match/3` (start paginated), `match/1` (continue), and the
+  same for `match_object` to `ets_bif_table.rs`.
+- `ets:select_replace/2` -- BIF-backed (`ets.erl:1912`); atomically
+  replaces objects matching a match spec. Used by mnesia transactions.
+  Fix: add to `ets_bif_table.rs`.
+- `ets:select_reverse/1,2,3` -- BIF-backed (`ets.erl:1937,1970,2003`);
+  reverse-ordered select traversal. `/2` is the primary variant;
+  `/1,3` are continuation/paginated. Fix: add to `ets_bif_table.rs`.
+- `ets:slot/2` -- BIF-backed (`ets.erl:2053`); returns all objects in
+  a given hash slot by slot number. Used by `mnesia` + `ets:tab2list/1`
+  alternative path. Fix: add to `ets_bif_table.rs`.
+- `ets:is_compiled_ms/1` -- BIF-backed (`ets.erl:801`); returns true
+  if arg is a compiled match spec. Used by guards in `ets:match_spec_run_r`
+  and some user code. Fix: add to `ets_bif_table.rs`; inspect the
+  compiled-MS tag.
+
+`string` module:
+- `string:list_to_float/1` -- BIF-backed (`string.erl:181`); returns
+  `{Float, Rest}` (strtod-style), not `erlang:list_to_float/1`'s
+  plain `float()`. Used internally by `string:to_float/1`. Fix: add
+  to `crates/dreamvm-bif-erlang/src/stdlib.rs` in the string section;
+  call DREAM's float parser and return `{F, <<>>}` or `{error, no_float}`.
+
+`erts_internal`:
+- `erts_internal:spawn_request/4` -- already deferred in
+  `erts_internal.rs` scope table. Promote to v0.6-IN when a real OTP
+  consumer (`peer`, `erpc`, spawn-request-based `proc_lib`) fails an
+  acceptance test. Currently DREAM's spawn path bypasses this protocol.
+
+**v0.6-CONTINGENT (blocked on other substrate work)**
+
+- `binary:decode_hex/1`, `binary:encode_hex/1,2` -- pure Erlang in
+  OTP 26+ using bit-syntax comprehensions. Auto-load succeeds but will
+  crash on any call if DREAM's non-byte-aligned binary operations are
+  incomplete. CONTINGENT on bit-level binary repr completing.
+- `erlang:binary_to_list/3` (paginated binary slice) -- listed under
+  v0.6-IN above but the `/1` sibling is already implemented; the
+  sub-binary slice path needs range validation. Low implementation
+  cost; promote to a single BIF batch with `list_to_pid` + os env.
+
+**Modules covered by this sweep (no BIF gaps found)**
+
+`math` (100% covered), `lists` (all native BIFs present), `maps`
+(all BIF-backed fns present; HO paths deferred separately above),
+`calendar` (pure Erlang, auto-load), `proplists` / `dict` / `sets`
+/ `ordsets` / `gb_trees` / `gb_sets` / `queue` (all pure Erlang,
+auto-load), `io_lib` (pure Erlang, auto-load), `unicode` (coverage
+via `unicode_mod.rs`; detailed sub-function sweep deferred),
+`gen_server` / `gen_statem` / `gen_event` / `supervisor` /
+`proc_lib` (behaviour modules; auto-load; BIF deps verified green).
+
+**Modules not yet swept (follow-up thread)**
+
+`file` (detailed BIF-level; partial from compat matrix only),
+`filename` (detailed), `unicode` (sub-function level), `re`
+(existing backlog entry for PCRE2 engine), `zlib` (existing backlog
+entry), `sasl` / `release_handler` detailed BIF surface, `observer`
+/ `runtime_tools` internal BIFs, `inet_db` / `net_kernel` internal
+BIFs, `mnesia` / `dets`, `logger`, `dialyzer` / `typer` stdlib deps.
+
 ## Network / TLS
 
 - **Ranch echo round-trip probe** -- static investigation complete;
@@ -1516,6 +1649,11 @@ Enumerate every module + exported function in OTP 29.0.1 stdlib
 (`erts/preloaded/`, `lib/stdlib/`, `lib/kernel/`). Cross-check
 against DREAM's coverage. Surface unmet entries.
 Trigger: anytime; cumulative.
+First sweep landed 2026-06-12: findings in `## Stdlib BIFs / Stdlib
+coverage gaps (2026-06-12)` above. Modules not yet swept at per-BIF
+resolution: `file`, `filename`, `unicode` (sub-fn level), `re`,
+`zlib`, `sasl`, `observer`, `runtime_tools`, `inet_db`, `net_kernel`,
+`mnesia`, `dets`, `logger`.
 
 ## 2. Tooling persona empirical loop
 Install DREAM via mise. Run a BEAM developer's first-day flow:
