@@ -94,6 +94,10 @@ static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
 // erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
 static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.beam");
+// GC accounting observable probe (guards TIER-B GC work, ADR 0008).
+// Returns {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
+// so the oracle test can assert correctness + accounting monotonicity.
+static GC_STATS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gc_stats_probe.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
@@ -734,6 +738,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
+        "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
@@ -1016,6 +1021,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g6_statem_postpone",
         "g6_statem_state_enter",
         "g6_statem_timeouts",
+        "gc_stats_probe",
         "gc_stress",
         "gen_event_probe",
         "guards",
