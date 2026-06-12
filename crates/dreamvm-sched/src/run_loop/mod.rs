@@ -299,17 +299,17 @@ impl Scheduler {
         let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
-                process_bif_table: &self.env.process_bif_table,
+                process_bif_table: &self.env.bifs.process_bif_table,
                 atom_table: &self.env.atom_table,
                 spawn_requests: Vec::new(),
                 wakeups: Vec::new(),
                 signal_wakeups: Vec::new(),
-                lists_ho_bif_table: Some(&self.env.lists_ho_bif_table),
-                maps_ho_bif_table: Some(&self.env.maps_ho_bif_table),
-                ets_bif_table: Some(&self.env.ets_bif_table),
+                lists_ho_bif_table: Some(&self.env.bifs.lists_ho_bif_table),
+                maps_ho_bif_table: Some(&self.env.bifs.maps_ho_bif_table),
+                ets_bif_table: Some(&self.env.bifs.ets_bif_table),
                 ets_registry: Some(&mut self.env.ets_registry),
-                ets_ho_bif_table: Some(&self.env.ets_ho_bif_table),
-                ssl_ho_bif_table: Some(&self.env.ssl_ho_bif_table),
+                ets_ho_bif_table: Some(&self.env.bifs.ets_ho_bif_table),
+                ssl_ho_bif_table: Some(&self.env.bifs.ssl_ho_bif_table),
                 module_table: Some(Arc::clone(self.env.modules.dispatch_table())),
                 code_server: Some(&mut self.env.code_server),
                 code_path: Some(&mut self.env.code_path),
@@ -358,7 +358,7 @@ impl Scheduler {
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
-                &self.env.bif_table,
+                &self.env.bifs.bif_table,
                 Some(&mut proc_ctx),
             )
             .run();

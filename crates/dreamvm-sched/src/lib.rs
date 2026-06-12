@@ -58,7 +58,7 @@ pub use controllers::application::{
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
-pub use environment::Environment;
+pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;

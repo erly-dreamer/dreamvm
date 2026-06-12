@@ -10,6 +10,8 @@
 //! `pool`, `table`, `controllers`, `io`).
 //!
 //! See `docs/design/sched-decomposition.md` for the full decomposition plan.
+//! See `docs/design/scheduler-environment-decomposition.md` for the
+//! multi-scheduler readiness series (Chunk 1: `BifDispatch` peer struct).
 
 use std::sync::Arc;
 
@@ -28,27 +30,21 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
 
-/// VM environment: the subset of `Scheduler` state that should be shared
-/// across schedulers once multi-scheduler is introduced.
-///
-/// At Phase 3 this is owned directly by `Scheduler`. At Phase 5 it becomes
-/// `Arc<Environment>` (and the mutable interior fields gain `Mutex` /
-/// `AtomicU64` / `AtomicCell` wrappers for safe concurrent access).
-pub struct Environment {
-    // -----------------------------------------------------------------------
-    // Atom table
-    // -----------------------------------------------------------------------
-    /// Atom table shared between the scheduler and the `ProcessTable`.
-    ///
-    /// Wrapped in `Arc` so both parties intern atoms into the same underlying
-    /// table, keeping atom indices comparable across the two subsystems. The
-    /// `AtomTable` uses interior mutability (`intern(&self)`), so the `Arc`
-    /// is sufficient without an additional lock wrapper.
-    pub atom_table: Arc<AtomTable>,
+// ---------------------------------------------------------------------------
+// BifDispatch -- frozen-after-build BIF dispatch tables
+// ---------------------------------------------------------------------------
 
-    // -----------------------------------------------------------------------
-    // BIF dispatch tables (built once; effectively read-only after construction)
-    // -----------------------------------------------------------------------
+/// The 7 BIF dispatch tables that are built once in `Scheduler::build` and
+/// never mutated during execution.
+///
+/// Grouping them here makes the "frozen, no lock needed" contract explicit in
+/// the type and allows the tables to be shared across N scheduler threads via
+/// `Arc<BifDispatch>` without any lock. This resolves sched-decomposition
+/// Open Question 1 in favour of a peer struct (Chunk 1 of
+/// `docs/design/scheduler-environment-decomposition.md`).
+///
+/// Accessors: `env.bifs.bif_table`, `env.bifs.process_bif_table`, etc.
+pub struct BifDispatch {
     /// BIF dispatch table (shared; all processes on this scheduler use it).
     pub bif_table: BifTable,
 
@@ -69,8 +65,8 @@ pub struct Environment {
     /// ETS BIF dispatch table (A5 fix-pass).
     ///
     /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
-    /// `EtsRegistry` at execution time. Owned by the scheduler so each slot's
-    /// `ProcessBifCtx` can borrow it.
+    /// `EtsRegistry` at execution time. Shared read-only; each slot's
+    /// `ProcessBifCtx` borrows from this.
     pub ets_bif_table: EtsBifTable,
 
     /// ETS higher-order BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
@@ -80,6 +76,43 @@ pub struct Environment {
     ///
     /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
     pub ssl_ho_bif_table: SslHoBifTable,
+}
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+/// VM environment: the subset of `Scheduler` state that should be shared
+/// across schedulers once multi-scheduler is introduced.
+///
+/// At Phase 3 this is owned directly by `Scheduler`. At Phase 5 it becomes
+/// `Arc<Environment>` (and the mutable interior fields gain `Mutex` /
+/// `AtomicU64` / `AtomicCell` wrappers for safe concurrent access).
+///
+/// The `bifs` field holds all 7 frozen-after-build BIF dispatch tables behind
+/// a single `Arc<BifDispatch>`, enabling future scheduler threads to share them
+/// by `Arc::clone` with no locking (Chunk 1 of the multi-scheduler readiness
+/// series; see `docs/design/scheduler-environment-decomposition.md`).
+pub struct Environment {
+    // -----------------------------------------------------------------------
+    // Atom table
+    // -----------------------------------------------------------------------
+    /// Atom table shared between the scheduler and the `ProcessTable`.
+    ///
+    /// Wrapped in `Arc` so both parties intern atoms into the same underlying
+    /// table, keeping atom indices comparable across the two subsystems. The
+    /// `AtomTable` uses interior mutability (`intern(&self)`), so the `Arc`
+    /// is sufficient without an additional lock wrapper.
+    pub atom_table: Arc<AtomTable>,
+
+    // -----------------------------------------------------------------------
+    // BIF dispatch tables (built once; read-only after construction)
+    // -----------------------------------------------------------------------
+    /// All 7 BIF dispatch tables, frozen after `Scheduler::build`.
+    ///
+    /// Behind `Arc` so future scheduler threads can share them by clone
+    /// without locking. Access via `self.env.bifs.bif_table` etc.
+    pub bifs: Arc<BifDispatch>,
 
     // -----------------------------------------------------------------------
     // Mutable VM-wide state
@@ -186,8 +219,7 @@ impl Environment {
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
     ) -> Self {
-        Self {
-            atom_table,
+        let bifs = Arc::new(BifDispatch {
             bif_table,
             process_bif_table: ProcessBifTable::new(),
             lists_ho_bif_table: ListsHoBifTable::new(),
@@ -195,6 +227,10 @@ impl Environment {
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
             ssl_ho_bif_table: SslHoBifTable::new(),
+        });
+        Self {
+            atom_table,
+            bifs,
             ets_registry,
             modules: ModuleRegistry::new(dispatch_table, export_registry),
             code_server: CodeServer::new(),
