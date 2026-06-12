@@ -52,6 +52,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::ExportLookup;
+use dreamvm_resources::cross_sched::CrossSchedSignal;
+use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
+
+/// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
+type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -694,6 +699,62 @@ pub struct ProcessTable {
     /// explanatory message. BEAM code paths must use `try_spawn` /
     /// `try_spawn_link`.
     max_processes: u32,
+
+    /// Cross-scheduler outbox (multi-scheduler R2).
+    ///
+    /// `None` at N=1 (today): the VM constructs exactly one scheduler, so every
+    /// local-node pid is owned by *this* table and there is no other scheduler
+    /// to route to. With the outbox absent, [`Self::home_is_local`] is the pure
+    /// node check it was at R1 and the cross-scheduler send arm in `route_send`
+    /// is unreachable -- behaviour is byte-identical.
+    ///
+    /// `Some` only when the VM runs N>1 schedulers (R6) or when a constructed
+    /// test stands up two tables to exercise the routing seam (the R2 DoD test).
+    /// When present, [`Self::home_is_local`] consults it so a pid homed on a
+    /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
+    /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
+    cross_sched: Option<CrossSchedOutbox>,
+}
+
+/// The per-scheduler cross-scheduler outbox: how *this* table reaches the
+/// inboxes of sibling schedulers (multi-scheduler R2).
+///
+/// A [`ProcessTable`] is per-scheduler. A send/signal whose target pid is owned
+/// by a *different* scheduler cannot touch that scheduler's table directly
+/// (`&mut self` single-owner). The outbox carries one [`Sender`] per scheduler,
+/// indexed by home id, plus a resolver that maps a target pid to its home id.
+/// The owning scheduler enqueues a [`CrossSchedSignal`] onto the home sibling's
+/// inbox; that sibling drains it at its next slot boundary
+/// (`drain_scheduler_inbox`) and applies it under its own `&mut`.
+///
+/// At N=1 no outbox is installed (the field is `None`); the home resolver and
+/// the sender vector only have work to do once a second scheduler exists. The
+/// resolver is held as a boxed `Fn` so the home-from-pid encoding (a
+/// `dreamvm-process` pid-layout change reserved for R6) and the layer-7
+/// `SchedulerId` numbering stay out of this layer: the outbox speaks in flat
+/// home indices (`0..senders.len()`), and the installer (the scheduler, L7)
+/// supplies both the resolver and the sender vector.
+pub struct CrossSchedOutbox {
+    /// This table's own home index (`0`-based). A target whose resolved home
+    /// equals `home` is self-owned and stays on the local fast path.
+    home: usize,
+    /// One inbox sender per scheduler, indexed by home id. `senders[home]` is
+    /// this scheduler's own inbox (never used by the routing fast path -- a
+    /// self-owned target never enqueues).
+    senders: Vec<CrossSchedSender>,
+    /// Resolve a target pid to its home scheduler index. At R6 this reads the
+    /// home-from-pid encoding (+ the migration override); in the R2 test it is
+    /// an explicit closure the test supplies.
+    home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+}
+
+impl std::fmt::Debug for CrossSchedOutbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossSchedOutbox")
+            .field("home", &self.home)
+            .field("siblings", &self.senders.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProcessTable {
@@ -732,6 +793,7 @@ impl ProcessTable {
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
+            cross_sched: None,
         }
     }
 
@@ -760,6 +822,7 @@ impl ProcessTable {
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
+            cross_sched: None,
         }
     }
 
@@ -1065,8 +1128,88 @@ impl ProcessTable {
     /// post-migration override). Until then there is exactly one local
     /// scheduler, so local-node == self-owned. See
     /// `docs/design/multi-scheduler-runtime.md` (R1: pid-home routing).
+    ///
+    /// # R2 -- outbox-aware
+    ///
+    /// When a cross-scheduler outbox is installed (N>1, or the R2 routing test),
+    /// a *local-node* pid resolved to a sibling scheduler's home reports
+    /// `false`, so the caller takes the cross-scheduler arm
+    /// ([`Self::try_route_cross_sched`]). A remote-*node* pid still reports
+    /// `false` via the node check (it routes via the dist queue, a separate
+    /// axis). With no outbox installed (N=1), this is the pure node check from
+    /// R1 -- byte-identical.
     pub fn home_is_local(&self, target: &ErlPid) -> bool {
-        target.node() == self.local_node()
+        if target.node() != self.local_node() {
+            return false; // remote-node pid: not owned by any local scheduler.
+        }
+        match &self.cross_sched {
+            // N=1: one scheduler owns every local-node pid.
+            None => true,
+            // N>1 (or the R2 test): local-node == self-owned only when the pid's
+            // home resolves to this table's own home index.
+            Some(outbox) => (outbox.home_of)(target) == outbox.home,
+        }
+    }
+
+    /// Install the cross-scheduler outbox (multi-scheduler R2 / R6).
+    ///
+    /// `home` is this table's `0`-based home index; `senders` holds one inbox
+    /// [`Sender`](CrossSchedSender) per scheduler (so `senders[home]` is this
+    /// scheduler's own inbox); `home_of` resolves a target pid to its home
+    /// index. After install, [`Self::home_is_local`] consults the outbox and
+    /// [`Self::try_route_cross_sched`] can enqueue onto a sibling's inbox.
+    ///
+    /// At N=1 the VM never installs an outbox (there is no sibling to route to),
+    /// so the behaviour is byte-identical. This is the seam the N>1 flip (R6)
+    /// wires; the R2 DoD test drives it directly with two tables.
+    pub fn install_cross_sched_outbox(
+        &mut self,
+        home: usize,
+        senders: Vec<CrossSchedSender>,
+        home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    ) {
+        debug_assert!(
+            home < senders.len(),
+            "home index {home} out of range for {} senders",
+            senders.len()
+        );
+        self.cross_sched = Some(CrossSchedOutbox {
+            home,
+            senders,
+            home_of,
+        });
+    }
+
+    /// Route `signal` to its target's home scheduler inbox if the target is
+    /// owned by a *sibling* scheduler (multi-scheduler R2).
+    ///
+    /// Returns `true` when the signal was enqueued onto a sibling's inbox (the
+    /// caller must NOT also deliver locally); `false` when the target is
+    /// self-owned (the caller takes the local fast path) or no outbox is
+    /// installed.
+    ///
+    /// This is the single point cross-scheduler delivery leaves this table. The
+    /// target scheduler drains the signal at its next slot boundary
+    /// (`drain_scheduler_inbox`) and applies it under its own `&mut`, exactly as
+    /// `apply_dist_events` applies a `DistEvent`. At N=1 no outbox is installed,
+    /// so this always returns `false` and the send stays byte-identical.
+    pub fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
+        let Some(outbox) = &self.cross_sched else {
+            return false;
+        };
+        let target = signal.target().inner();
+        if target.node() != self.local_node() {
+            return false; // remote-node: the dist queue handles it, not a sibling.
+        }
+        let home = (outbox.home_of)(target);
+        if home == outbox.home {
+            return false; // self-owned: local fast path.
+        }
+        // Sibling-owned: enqueue onto its inbox. The sibling notify is the
+        // scheduler's concern (it holds the Notify); the transport is FIFO per
+        // sender, satisfying the per-sender message-order invariant.
+        outbox.senders[home].send(signal);
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -4121,5 +4264,112 @@ mod tests {
 
         t.set_max_processes(1024);
         assert_eq!(t.max_processes(), 1024);
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-scheduler routing (multi-scheduler R2)
+    // -----------------------------------------------------------------------
+
+    /// No outbox installed (the N=1 default) -> every local-node pid is
+    /// self-owned and a send never routes cross-scheduler. Byte-identical to R1.
+    #[test]
+    fn no_outbox_keeps_every_local_pid_self_owned() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        assert!(
+            t.home_is_local(&pid),
+            "with no outbox, a local-node pid must be self-owned"
+        );
+        let routed = t.try_route_cross_sched(CrossSchedSignal::Send {
+            target: Pid::new(pid),
+            msg: Term::from(1i64),
+        });
+        assert!(
+            !routed,
+            "with no outbox installed, no send may route cross-scheduler"
+        );
+    }
+
+    /// The R2 DoD: two `ProcessTable`s standing in for two schedulers (no real
+    /// threads), each with its own cross-scheduler inbox. A send from table A to
+    /// a pid homed on B routes through B's inbox (A does NOT deliver locally) and
+    /// lands in B's mailbox after B drains and applies the signal.
+    #[test]
+    fn cross_scheduler_send_routes_through_sibling_inbox() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        // Scheduler A (home 0) and scheduler B (home 1). Both on the same node
+        // (`nonode@nohost`) -- the multi-scheduler case is same node, distinct
+        // schedulers, exactly what a sibling-owned pid looks like.
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::new(atoms);
+
+        // Each scheduler owns an inbox; the senders form the routing registry.
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+
+        // The receiver lives on scheduler B.
+        let receiver = sched_b.spawn(SpawnOpts::default());
+
+        // A's outbox: home 0, senders [A, B], and a resolver that homes the
+        // receiver on B (index 1) and everything else on A (index 0). This
+        // stands in for the R6 home-from-pid encoding.
+        let receiver_for_resolver = receiver.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(
+                move |pid: &ErlPid| {
+                    if *pid == receiver_for_resolver { 1 } else { 0 }
+                },
+            ),
+        );
+
+        // From A's perspective the receiver is NOT self-owned: it homes on B.
+        assert!(
+            !sched_a.home_is_local(&receiver),
+            "a sibling-homed pid must report home_is_local == false on A"
+        );
+
+        // Route a send from A to the B-homed receiver. It must go onto B's inbox
+        // and NOT be delivered into A's table (A does not even hold the pid).
+        let msg = Term::from(42i64);
+        let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
+            target: Pid::new(receiver.clone()),
+            msg: msg.clone(),
+        });
+        assert!(routed, "a sibling-homed send must route through the inbox");
+        assert!(
+            sched_a.get(&receiver).is_none(),
+            "the cross-scheduler target must not exist in A's table"
+        );
+
+        // B drains its inbox and applies each signal -- the exact primitive
+        // `Scheduler::apply_cross_sched_signal` uses for `Send`: deliver into the
+        // mailbox + queue a wakeup.
+        let queued = b_rx.drain();
+        assert_eq!(queued.len(), 1, "exactly one signal must reach B's inbox");
+        for signal in queued {
+            match signal {
+                CrossSchedSignal::Send { target, msg } => {
+                    let key = target.into_inner();
+                    if sched_b.send(&key, msg) {
+                        sched_b.pending_wakeups.push(key);
+                    }
+                }
+                other => panic!("expected a Send signal, got {other:?}"),
+            }
+        }
+
+        // The message landed in B's mailbox after B's drain, and B queued the
+        // wakeup so the scheduler would unpark a parked receiver.
+        let proc = sched_b.get(&receiver).expect("receiver lives on B");
+        assert_eq!(proc.mailbox.peek_all(), vec![msg], "message must land on B");
+        assert_eq!(
+            sched_b.pending_wakeups,
+            vec![receiver],
+            "B must queue a wakeup for the delivered-to receiver"
+        );
     }
 }

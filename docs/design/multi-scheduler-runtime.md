@@ -572,7 +572,7 @@ is the layer-6 `ProcessTable::home_is_local` predicate (the L6 face of
 `deliver_send` fast path; the cross-scheduler arm is the reserved R2 seam
 (unreachable at N=1). Behaviour is byte-identical at N=1.
 
-### R2: per-scheduler MPSC inbox + slot-boundary drain
+### R2: per-scheduler MPSC inbox + slot-boundary drain -- LANDED
 
 Add `SchedulerInbox` to `SchedulerIo` (rx) and a `Sender` registry.
 Generalise the dist-inbox drain pattern: a new `drain_scheduler_inbox`
@@ -585,6 +585,41 @@ for non-self pids (exercised by a constructed two-table unit test that
 stands up two scheduler inboxes without real threads); suite green;
 loom harness #1 asserts FIFO + no-loss.
 Commit: `feat(sched): per-scheduler signal inbox + drain (multi-sched R2)`.
+
+**Landed shape (R2).** The inbox is a `Channel<CrossSchedSignal>` pair on
+`SchedulerIo` (`sched_inbox_tx`/`sched_inbox_rx`) plus a
+`sched_inbox_notify` (`Arc<Notify>`, the idle-wake mirror of
+`dist_inbox_notify`). `Scheduler::cross_sched_inbox_sender()` /
+`cross_sched_inbox_notify()` expose the producer half + wake signal; the
+N>1 flip (R6) collects every scheduler's sender into the routing registry.
+`drain_scheduler_inbox` runs in the `run_one` prologue ordered after
+`drain_host_ops` (so: dist inbox -> host ops -> scheduler inbox -> dequeue);
+`apply_cross_sched_signal` maps each variant onto the same `ProcessTable`
+primitive its in-scheduler `Signal` / cross-node `DistEvent` analogue uses
+(`Send` -> `table.send` + `pending_wakeups`;
+`Link`/`Unlink`/`Monitor`/`Demonitor`/`MonitorDown`/`Exit`/`GroupLeader`
+-> the matching `Signal::*` push + wakeup, the raw-`Term` `Exit` reason
+converted to `ExitReason` at the drain site via `term_to_exit_reason_sched`
+-- exactly the dist Exit path's conversion). The **`Sender` registry** is a
+`CrossSchedOutbox` on `ProcessTable` (it is the table that `bif_send`'s
+`route_send` already holds): `install_cross_sched_outbox(home, senders,
+home_of)` wires the per-scheduler sender vector + a pid-home resolver
+(the resolver is a boxed `Fn` so the home-from-pid encoding reserved for R6
+and the L7 `SchedulerId` numbering stay out of L6 -- the outbox speaks flat
+`0..senders.len()` indices). `route_send`'s non-self arm calls
+`ProcessTable::try_route_cross_sched`, which enqueues a
+`CrossSchedSignal::Send` onto the home sibling's inbox and returns `true`
+(so the message is not also delivered locally). **At N=1 the VM installs no
+outbox** (there is no sibling to route to), so `home_is_local` is the pure
+node check from R1, the cross-scheduler arm is never taken, and the inbox
+is always empty -- the real-`.beam`-fixture suite is unchanged. The
+non-self arm is exercised only by the constructed two-table unit test
+(`dreamvm-process::table::tests::cross_scheduler_send_routes_through_sibling_inbox`):
+two `ProcessTable`s on the same node, A's outbox homes a B-spawned pid on
+index 1, the send routes onto B's inbox channel (not A's table), and after
+B drains + applies the `Send` the message lands in B's mailbox with a
+queued wakeup. Loom harness #1 (the R1 `Channel<CrossSchedSignal>` FIFO +
+no-loss model) is unchanged and stays green (R2 added no transport code).
 
 ### R3: work-stealing run-queue backing
 

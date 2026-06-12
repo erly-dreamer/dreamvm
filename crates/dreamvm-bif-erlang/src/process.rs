@@ -142,6 +142,7 @@ use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
+use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Pid, Port, Ref, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
@@ -840,23 +841,23 @@ fn bif_send(
     route_send(caller, to, msg, table)
 }
 
-/// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1).
+/// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1 + R2).
 ///
 /// Consults the pid-home routing predicate before delivering. A `Pid` target
-/// whose home is a *different* local scheduler would be routed through that
-/// scheduler's cross-scheduler inbox as a `CrossSchedSignal::Send` (the R2
+/// whose home is a *different* local scheduler is routed through that
+/// scheduler's cross-scheduler inbox as a `CrossSchedSignal::Send` (R2's
 /// transport); a self-owned target falls through to the direct `deliver_send`
 /// fast path. Non-`Pid` targets (registered names, `{Name, Node}`, aliases) are
-/// resolved inside `deliver_send` and are unaffected by R1.
+/// resolved inside `deliver_send` and are unaffected by the routing seam.
 ///
 /// At N=1 every route resolves to "self": `ProcessTable` is per-scheduler and
-/// the VM constructs exactly one scheduler, so every local-node pid is
-/// self-owned and `home_is_local` is true for it. A remote-*node* pid is not a
-/// cross-scheduler case at all -- it routes via the dist queue inside
-/// `deliver_send` -- so it also takes the fall-through. The cross-scheduler arm
-/// is therefore unreachable at N=1; it is the reserved seam R2 wires to the
-/// per-scheduler inbox. The net behaviour at N=1 is byte-identical to the
-/// pre-R1 path.
+/// the VM constructs exactly one scheduler (no cross-scheduler outbox is
+/// installed), so every local-node pid is self-owned and `home_is_local` is true
+/// for it. A remote-*node* pid is not a cross-scheduler case at all -- it routes
+/// via the dist queue inside `deliver_send` -- so it also takes the
+/// fall-through. The cross-scheduler arm is therefore never taken at N=1; the
+/// net behaviour is byte-identical to the pre-R1 path. The arm becomes live only
+/// when an outbox is installed (N>1, R6) or in the R2 routing unit test.
 fn route_send(
     caller: &Pid,
     to: Term,
@@ -865,20 +866,22 @@ fn route_send(
 ) -> Result<Term, Exception> {
     if let Repr::Pid(p) = &to.0 {
         let target = p.inner();
-        // Consult the pid-home routing predicate. A *local-node* pid that is not
-        // self-owned would be a cross-scheduler send routed onto the home
-        // scheduler's inbox as a `CrossSchedSignal::Send` (R2). At N=1 there is
-        // one scheduler, so every local-node pid is self-owned and this is
-        // always false; the cross-scheduler arm is the reserved R2 seam. A
-        // remote-*node* pid (`!home_is_local`) is not a cross-scheduler case --
-        // it routes via the dist queue inside `deliver_send` -- so it is
-        // excluded by the local-node guard and takes the fall-through.
+        // A *local-node* pid that is not self-owned is a cross-scheduler send:
+        // enqueue a `CrossSchedSignal::Send` onto the home scheduler's inbox
+        // (R2). `try_route_cross_sched` returns `true` when it enqueued, in
+        // which case the message is NOT also delivered locally. A remote-*node*
+        // pid is excluded by `try_route_cross_sched`'s own node guard (the dist
+        // queue inside `deliver_send` handles it), so it takes the fall-through.
+        // At N=1 there is no outbox, so this is always `false`.
         let is_local_node = target.node() == table.local_node();
         if is_local_node && !table.home_is_local(target) {
-            unreachable!(
-                "R1: no local-node pid is owned by another scheduler at N=1; \
-                 the cross-scheduler send arm is wired in R2"
-            );
+            let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
+                target: (**p).clone(),
+                msg: msg.clone(),
+            });
+            if routed {
+                return Ok(msg);
+            }
         }
     }
     deliver_send(caller, &to, msg.clone(), table)?;

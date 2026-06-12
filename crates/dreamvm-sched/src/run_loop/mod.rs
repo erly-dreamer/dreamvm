@@ -219,6 +219,18 @@ impl Scheduler {
         // check -- same slot-boundary contract as drain_dist_inbox above.
         self.drain_host_ops();
 
+        // Drain the cross-scheduler signal inbox (ADR 0014 R2) and apply every
+        // queued CrossSchedSignal to the ProcessTable. A sibling scheduler whose
+        // process sends/signals a pid this scheduler owns enqueues onto
+        // sched_inbox_tx; this drain delivers each into the local mailbox/signal
+        // queue and wakes parked targets. Ordered alongside drain_dist_inbox /
+        // drain_host_ops and before pool.dequeue, so a signal that unparks a
+        // target this slot is on the run queue before the Drained check.
+        // Non-blocking: drain() is a single lock + std::mem::take. At N=1 no
+        // cross-scheduler outbox is installed, so the inbox is always empty (every
+        // send self-routes on the fast path) and this is byte-identical.
+        self.drain_scheduler_inbox();
+
         // Wedge sentinel (debug builds only, task #54).
         //
         // Invariant: every process with status `Runnable` MUST be in the run

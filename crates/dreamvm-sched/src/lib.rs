@@ -947,6 +947,38 @@ impl Scheduler {
         self.io.host_op_tx.clone()
     }
 
+    /// Clone this scheduler's cross-scheduler inbox sender (multi-scheduler R2).
+    ///
+    /// A *sibling* scheduler holds the clone and pushes a
+    /// [`dreamvm_resources::cross_sched::CrossSchedSignal`] onto it whenever one
+    /// of its processes sends/signals a pid *this* scheduler owns. This scheduler
+    /// drains them at slot entry via `drain_scheduler_inbox`, applying each under
+    /// its `&mut ProcessTable` -- the H4 keystone transport (ADR 0014), mirroring
+    /// [`Self::dist_inbox_sender`] for cross-*node* events.
+    ///
+    /// The N>1 flip (R6) wires every scheduler's `ProcessTable` outbox to the
+    /// full vector of sibling senders collected via this accessor
+    /// (`ProcessTable::install_cross_sched_outbox`). At N=1 nothing clones it: the
+    /// single scheduler owns every pid, so the inbox stays empty and the drain is
+    /// a no-op.
+    pub fn cross_sched_inbox_sender(
+        &self,
+    ) -> dreamvm_resources::cross_sched::Sender<dreamvm_resources::cross_sched::CrossSchedSignal>
+    {
+        self.io.sched_inbox_tx.clone()
+    }
+
+    /// Return the cross-scheduler-inbox wake signal (multi-scheduler R2).
+    ///
+    /// Mirrors [`Self::dist_inbox_notify`]: a sibling that enqueues onto this
+    /// scheduler's inbox signals the returned `Notify` so an idle target wakes
+    /// and drains rather than waiting for the park timeout. Lives in the
+    /// scheduler (layer 7) so `cross_sched.rs` (layer 5) stays sans-IO per ADR
+    /// 0002. At N=1 nothing signals it.
+    pub fn cross_sched_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.io.sched_inbox_notify)
+    }
+
     /// Borrow the `AtomTable`.
     ///
     /// Exposed for B3 BIFs that need to intern atoms during execution

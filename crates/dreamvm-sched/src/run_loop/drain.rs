@@ -15,6 +15,7 @@ use dreamvm_process::{
     DistSendTarget, ExitReason, MonitorRef, PendingDistDemonitor, PendingDistMonitor,
     PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken,
 };
+use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -227,6 +228,170 @@ impl Scheduler {
         let events = self.io.dist_inbox_rx.drain();
         if !events.is_empty() {
             self.apply_dist_events(events);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_scheduler_inbox -- cross-scheduler signal drain (multi-sched R2)
+    // -----------------------------------------------------------------------
+
+    /// Drain the cross-scheduler signal inbox and apply every queued
+    /// [`CrossSchedSignal`] under the scheduler's `&mut ProcessTable`.
+    ///
+    /// This is the consumer half of the H4 keystone (ADR 0014 /
+    /// `docs/design/multi-scheduler-runtime.md`). A sibling scheduler whose
+    /// process sends/signals a pid *this* scheduler owns enqueues a
+    /// `CrossSchedSignal` onto `SchedulerIo::sched_inbox_tx`
+    /// (`ProcessTable::try_route_cross_sched`); this drain applies it here, on
+    /// the owning scheduler's thread, where the `&mut` is available.
+    ///
+    /// Called at slot entry from [`Self::run_one`], ordered alongside
+    /// [`Self::drain_dist_inbox`] / [`Self::drain_host_ops`] and before
+    /// `pool.dequeue` -- so a signal that unparks a target this slot is on the
+    /// run queue before the `Drained` check (the same slot-boundary contract).
+    /// Non-blocking: `drain` is a single lock + `std::mem::take`.
+    ///
+    /// # N=1 byte-identical
+    ///
+    /// At N=1 the VM installs no cross-scheduler outbox, so no
+    /// `CrossSchedSignal` is ever enqueued (every send is self-owned and takes
+    /// the local fast path). The inbox is always empty and this drain is a
+    /// no-op. It becomes live only at N>1 (R6) or in the R2 routing unit test.
+    ///
+    /// # The signal -> primitive mapping
+    ///
+    /// Each variant maps onto the same `ProcessTable` primitive its in-scheduler
+    /// `Signal` / `DistEvent` analogue uses (mirroring [`Self::apply_dist_events`]):
+    ///
+    /// - [`CrossSchedSignal::Send`] -> `send` + `pending_wakeups` (deliver into
+    ///   the mailbox, wake a parked target).
+    /// - [`CrossSchedSignal::Link`] / [`CrossSchedSignal::Unlink`] ->
+    ///   `Signal::Link` / `Signal::Unlink` into the target's queue + wakeup
+    ///   (the receiver records the reverse link / acks at its signal drain),
+    ///   matching `DistEvent::Link` / `DistEvent::Unlink`.
+    /// - [`CrossSchedSignal::Monitor`] / [`CrossSchedSignal::Demonitor`] ->
+    ///   `Signal::Monitor` into the target's queue + wakeup / `monitors_in`
+    ///   removal, matching `DistEvent::MonitorP` / `DistEvent::DemonitorP`.
+    /// - [`CrossSchedSignal::MonitorDown`] -> `Signal::Down` into the watcher's
+    ///   queue + wakeup, matching `DistEvent::MonitorPExit`.
+    /// - [`CrossSchedSignal::Exit`] -> `Signal::Exit` into the target's queue +
+    ///   wakeup, matching `DistEvent::Exit` (the raw-`Term` reason is converted
+    ///   to `ExitReason` here via `term_to_exit_reason_sched`, exactly as the
+    ///   dist Exit path does -- the conversion happens at the drain site so the
+    ///   transport stays a cheap `Send` `Term`).
+    /// - [`CrossSchedSignal::GroupLeader`] -> `Signal::SetGroupLeader` into the
+    ///   target's queue + wakeup, matching `DistEvent::SetGroupLeader`.
+    pub(super) fn drain_scheduler_inbox(&mut self) {
+        let signals = self.io.sched_inbox_rx.drain();
+        for signal in signals {
+            self.apply_cross_sched_signal(signal);
+        }
+    }
+
+    /// Apply a single [`CrossSchedSignal`] under `&mut ProcessTable`.
+    ///
+    /// Split out of [`Self::drain_scheduler_inbox`] so the per-variant mapping
+    /// reads as a flat `match`. Every arm is a thin adapter onto an existing
+    /// primitive -- the same primitives [`Self::apply_dist_events`] uses for the
+    /// analogous cross-*node* event. A signal whose target has already exited is
+    /// a silent no-op (OTP drops a signal to a dead process).
+    fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
+        match signal {
+            CrossSchedSignal::Send { target, msg } => {
+                let key = target.into_inner();
+                if self.table.send(&key, msg) {
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::Link { target, from } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::Link { from });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::Unlink { target, from } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    // id = 0: a same-node cross-scheduler unlink carries no dist
+                    // unlink-id (the ack stays node-local; the initiator's
+                    // links_unlinking bookkeeping is keyed on the from/to pair).
+                    proc.push_signal(Signal::Unlink { from, id: 0 });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::Monitor { target, from, mref } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::Monitor {
+                        ref_id: mref.into_inner(),
+                        by: from,
+                    });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::Demonitor { target, mref } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.monitors_in.remove(mref.inner());
+                }
+            }
+
+            CrossSchedSignal::MonitorDown {
+                target,
+                mref,
+                watched,
+                reason,
+            } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::Down {
+                        ref_id: mref.into_inner(),
+                        pid: watched,
+                        reason,
+                    });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::Exit {
+                target,
+                from,
+                reason,
+            } => {
+                // Convert the raw-`Term` reason to `ExitReason` at the drain
+                // site (the transport carries a cheap `Send` `Term`; the
+                // conversion mirrors `DistEvent::Exit`'s `term_to_exit_reason_sched`).
+                let exit_reason = term_to_exit_reason_sched(reason);
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::Exit {
+                        from,
+                        reason: exit_reason,
+                        link_exit: false,
+                        normal_kills: false,
+                        trace_token: None,
+                    });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::GroupLeader {
+                target,
+                group_leader,
+            } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::SetGroupLeader {
+                        new_leader: group_leader,
+                    });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
         }
     }
 

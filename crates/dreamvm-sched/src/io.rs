@@ -21,6 +21,9 @@ use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use dreamvm_node_substrate::HostOp;
 use dreamvm_port::PortTable;
+use dreamvm_resources::cross_sched::{
+    Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
+};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 
 use crate::NoprocReply;
@@ -96,6 +99,35 @@ pub struct SchedulerIo {
     /// until C3), so behaviour is byte-identical at N=1.
     pub host_op_rx: MpscReceiver<HostOp>,
 
+    /// Cross-scheduler signal inbox -- producer half (multi-scheduler R2).
+    ///
+    /// A sibling scheduler routing a send/signal to a pid *this* scheduler owns
+    /// holds a clone of this sender (via [`crate::Scheduler::cross_sched_inbox_sender`])
+    /// and pushes a [`CrossSchedSignal`] onto it. The scheduler drains the
+    /// receiver at slot entry via `drain_scheduler_inbox`, applying each signal
+    /// into its `&mut ProcessTable`. This is the H4 keystone transport (ADR 0014
+    /// /  `docs/design/multi-scheduler-runtime.md`), generalising the dist-inbox
+    /// pattern (`dist_inbox_tx`/`rx` above) to cross-scheduler delivery.
+    ///
+    /// The sender is held so the receiver outlives every sibling; at N=1 nothing
+    /// clones it (no sibling exists) and the inbox is always empty, so the drain
+    /// is a no-op and behaviour is byte-identical.
+    pub sched_inbox_tx: CrossSchedSender<CrossSchedSignal>,
+
+    /// Cross-scheduler signal inbox -- consumer half (multi-scheduler R2).
+    ///
+    /// Drained at slot entry by `drain_scheduler_inbox`, ordered alongside
+    /// `drain_dist_inbox` / `drain_host_ops` and before `pool.dequeue`.
+    /// Non-blocking: `drain` is a single lock + `std::mem::take`, returning an
+    /// empty `Vec` when nothing is queued -- every slot at N=1.
+    pub sched_inbox_rx: CrossSchedReceiver<CrossSchedSignal>,
+
+    /// Wake signal for the daemon's idle select when a cross-scheduler signal
+    /// arrives (multi-scheduler R2). Mirrors `dist_inbox_notify`: a sibling that
+    /// enqueues onto `sched_inbox_tx` signals this `Notify` so an idle target
+    /// scheduler unblocks and drains. At N=1 nothing signals it.
+    pub sched_inbox_notify: Arc<tokio::sync::Notify>,
+
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
     ///
     /// Accumulated by `Scheduler::apply_dist_events` when a
@@ -151,6 +183,7 @@ impl SchedulerIo {
     pub fn new() -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
+        let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
             port_table: PortTable::new(),
             dist_inbox_tx,
@@ -158,6 +191,9 @@ impl SchedulerIo {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             host_op_tx,
             host_op_rx,
+            sched_inbox_tx,
+            sched_inbox_rx,
+            sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             halt_drain: None,

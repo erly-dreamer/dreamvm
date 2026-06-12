@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -79,9 +79,34 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   cross-scheduler-inbox loom harness must. `bif_send` consults the routing
   rule via `ProcessTable::home_is_local` (the layer-6 face of
   `home_scheduler`): a self-owned target falls through to the existing
-  `deliver_send` fast path; the cross-scheduler arm is the reserved R2 seam.
-  N=1 behaviour is byte-identical. See ADR 0014 /
-  `docs/design/multi-scheduler-runtime.md` (R1).
+  `deliver_send` fast path; a sibling-owned target takes the cross-scheduler
+  arm (R2, below). N=1 behaviour is byte-identical. See ADR 0014 /
+  `docs/design/multi-scheduler-runtime.md` (R1/R2).
+- Cross-scheduler inbox (multi-scheduler R2): the per-scheduler MPSC inbox
+  that carries `CrossSchedSignal` values to the scheduler that owns the
+  target pid, drained at slot boundaries. `SchedulerIo` holds
+  `sched_inbox_tx`/`sched_inbox_rx` (a `Channel<CrossSchedSignal>` pair) +
+  `sched_inbox_notify`; `Scheduler::cross_sched_inbox_sender()` /
+  `cross_sched_inbox_notify()` expose the producer half + wake signal (a
+  sibling clones the sender, pushes a signal, and signals the notify --
+  mirroring `dist_inbox_sender`/`dist_inbox_notify`). `drain_scheduler_inbox`
+  runs in the `run_one` prologue ordered alongside `drain_dist_inbox` /
+  `drain_host_ops` and before `pool.dequeue`; `apply_cross_sched_signal`
+  maps each variant onto the same `ProcessTable` primitive its in-scheduler
+  `Signal` / cross-node `DistEvent` analogue uses (`Send` -> `send` + wakeup;
+  `Link`/`Unlink`/`Monitor`/`Demonitor`/`MonitorDown`/`Exit`/`GroupLeader`
+  -> the matching `Signal::*` push + wakeup, with the raw-`Term` `Exit`
+  reason converted to `ExitReason` at the drain site via
+  `term_to_exit_reason_sched`). The routing fast path lives on
+  `ProcessTable`: `install_cross_sched_outbox` wires the sibling-sender
+  vector + the pid-home resolver, and `try_route_cross_sched` enqueues onto
+  the owning sibling's inbox (returning `true` when it routed, so the caller
+  does not also deliver locally). At N=1 the VM installs no outbox, so the
+  inbox is always empty and `drain_scheduler_inbox` is a no-op --
+  byte-identical. The non-self routing arm is exercised by a constructed
+  two-table unit test (`dreamvm-process`). R3 swaps the run-queue backing to
+  a Chase-Lev deque; R6 installs the outbox across N threads + wires
+  stealing. See ADR 0014 / `docs/design/multi-scheduler-runtime.md` (R2).
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`,
   `Waiting`, `NodeTerminated`, `HaltRequested`).
 - `DistInbox`: the bounded channel that carries `DistEvent` values from
