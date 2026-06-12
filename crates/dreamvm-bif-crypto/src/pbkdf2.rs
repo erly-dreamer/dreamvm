@@ -74,7 +74,7 @@ pub fn bif_pbkdf2_hmac_5(
     };
 
     let dk = pbkdf2_hmac(&algo, &pw, &salt_bytes, iter_count, out_len)?;
-    Ok(Term(Repr::Binary(dk)))
+    Ok(Term(Repr::Binary(Box::new(dk))))
 }
 
 /// Per-algorithm HMAC helper: builds the PRF closure used by [`pbkdf2_generic`].
@@ -254,8 +254,8 @@ mod tests {
     fn bad_iterations_returns_badarg() {
         let err = bif_pbkdf2_hmac_5_inner(
             Term::atom(erly_symbols::Atom::from_utf8(b"sha256").unwrap()),
-            Term(Repr::Binary(b"p".to_vec())),
-            Term(Repr::Binary(b"s".to_vec())),
+            Term(Repr::Binary(Box::new(b"p".to_vec()))),
+            Term(Repr::Binary(Box::new(b"s".to_vec()))),
             Term::int(0),
             Term::int(32),
         );
@@ -266,8 +266,8 @@ mod tests {
     fn bad_length_returns_badarg() {
         let err = bif_pbkdf2_hmac_5_inner(
             Term::atom(erly_symbols::Atom::from_utf8(b"sha256").unwrap()),
-            Term(Repr::Binary(b"p".to_vec())),
-            Term(Repr::Binary(b"s".to_vec())),
+            Term(Repr::Binary(Box::new(b"p".to_vec()))),
+            Term(Repr::Binary(Box::new(b"s".to_vec()))),
             Term::int(1),
             Term::int(0),
         );
@@ -278,8 +278,8 @@ mod tests {
     fn unknown_algo_returns_notsup() {
         let err = bif_pbkdf2_hmac_5_inner(
             Term::atom(erly_symbols::Atom::from_utf8(b"unknown_algo").unwrap()),
-            Term(Repr::Binary(b"p".to_vec())),
-            Term(Repr::Binary(b"s".to_vec())),
+            Term(Repr::Binary(Box::new(b"p".to_vec()))),
+            Term(Repr::Binary(Box::new(b"s".to_vec()))),
             Term::int(1),
             Term::int(32),
         );

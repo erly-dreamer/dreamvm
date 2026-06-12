@@ -6,7 +6,7 @@
 //! ## Two-representation maps
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
-//! (>32 entries) are `Repr::HamtMap(imbl::HashMap)`. Two helpers give
+//! (>32 entries) are `Repr::HamtMap(Box::new(imbl::HashMap))`. Two helpers give
 //! callers access to map internals:
 //!
 //! ### `map_repr(t)` -- zero-cost dispatch helper (preferred for read-only BIFs)
@@ -283,7 +283,7 @@ fn cached_atom(
 pub fn badmap(m: Term) -> Exception {
     static BADMAP: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let tag = Term::atom(cached_atom("badmap", &BADMAP));
-    let value = Term(Repr::Tuple(vec![tag, m]));
+    let value = Term(Repr::Tuple(Box::new(vec![tag, m])));
     Exception::error(value)
 }
 
@@ -297,7 +297,7 @@ pub fn badmap(m: Term) -> Exception {
 pub fn badkey(k: Term) -> Exception {
     static BADKEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let tag = Term::atom(cached_atom("badkey", &BADKEY));
-    let value = Term(Repr::Tuple(vec![tag, k]));
+    let value = Term(Repr::Tuple(Box::new(vec![tag, k])));
     Exception::error(value)
 }
 

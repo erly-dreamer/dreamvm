@@ -76,7 +76,7 @@ pub fn persistent_term_erase_0_inner(table: &PersistentTermTable) -> Result<Term
 pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
     let mut result = Term(Repr::Nil);
     for (k, v) in table.all_pairs() {
-        let pair = Term(Repr::Tuple(vec![k, v]));
+        let pair = Term(Repr::Tuple(Box::new(vec![k, v])));
         result = Term(Repr::Cons(Box::new((pair, result))));
     }
     Ok(result)

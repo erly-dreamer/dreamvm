@@ -150,7 +150,7 @@ fn ber_oracle_passes() {
 /// Run a single oracle entry.
 fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
     let input_bytes = hex_to_bytes(&entry.input_hex);
-    let input_term = Term(Repr::Binary(input_bytes.clone()));
+    let input_term = Term(Repr::Binary(Box::new(input_bytes.clone())));
 
     match entry.bif.as_str() {
         "decode_ber_tlv" => {
@@ -189,7 +189,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 let expected_rest = hex_to_bytes(rest_hex);
                 match rest.0 {
                     Repr::Binary(ref b) => assert_eq!(
-                        b, &expected_rest,
+                        b.as_slice(),
+                        expected_rest.as_slice(),
                         "oracle entry {:?}: rest mismatch",
                         entry.name
                     ),
@@ -226,7 +227,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         .unwrap_or_default();
                     match value_term.0 {
                         Repr::Binary(ref b) => assert_eq!(
-                            b, &expected_bytes,
+                            b.as_slice(),
+                            expected_bytes.as_slice(),
                             "oracle entry {:?}: primitive value mismatch",
                             entry.name
                         ),
@@ -309,7 +311,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 .unwrap_or_else(|| input_bytes.clone());
 
             assert_eq!(
-                encoded_bytes, expected,
+                encoded_bytes,
+                Box::new(expected),
                 "oracle entry {:?}: roundtrip mismatch",
                 entry.name
             );
@@ -368,7 +371,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     .unwrap_or_default();
                 match result.into_repr() {
                     Repr::Binary(ref b) => assert_eq!(
-                        b, &expected,
+                        b.as_slice(),
+                        expected.as_slice(),
                         "oracle entry {:?}: PER output mismatch",
                         entry.name
                     ),
@@ -464,7 +468,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         .as_ref()
                         .map(|h| hex_to_bytes(h))
                         .unwrap_or_default();
-                    Term(Repr::Binary(bytes))
+                    Term(Repr::Binary(Box::new(bytes)))
                 }
                 Some("empty_constructed") => Term(Repr::Nil),
                 Some("bad_value_int") => Term(Repr::Int(1)),
@@ -473,7 +477,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     entry.name, other
                 ),
             };
-            let tlv = Term(Repr::Tuple(vec![Term(Repr::Int(tag)), value]));
+            let tlv = Term(Repr::Tuple(Box::new(vec![Term(Repr::Int(tag)), value])));
 
             let bif_ref = table
                 .lookup("asn1rt_nif", "encode_ber_tlv", 1)
@@ -523,7 +527,8 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     .unwrap_or_default();
                 match result.into_repr() {
                     Repr::Binary(ref b) => assert_eq!(
-                        b, &expected,
+                        b.as_slice(),
+                        expected.as_slice(),
                         "oracle entry {:?}: encode output mismatch",
                         entry.name
                     ),

@@ -246,7 +246,7 @@ fn is_atom_cost_is_1() {
 // ---------------------------------------------------------------------------
 
 fn tuple(elems: &[Term]) -> Term {
-    Term(Repr::Tuple(elems.to_vec()))
+    Term(Repr::Tuple(Box::new(elems.to_vec())))
 }
 
 fn call_n(function: &str, arity: u32, args: &[Term]) -> Term {
@@ -361,9 +361,9 @@ fn is_record_3_float_third_arg_raises_badarg() {
 fn is_record_3_bignum_third_arg_raises_badarg() {
     use num_bigint::BigInt as NumBigInt;
     let rec = tuple(&[atom_term("foo"), int(1)]);
-    let big = Term(Repr::BigInt(
+    let big = Term(Repr::BigInt(Box::new(
         "99999999999999999999999999".parse::<NumBigInt>().unwrap(),
-    ));
+    )));
     let _exc = call_n_err("is_record", 3, &[rec, atom_term("foo"), big]);
 }
 

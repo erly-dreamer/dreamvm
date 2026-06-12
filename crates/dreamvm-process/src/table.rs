@@ -879,7 +879,7 @@ impl ProcessTable {
     ///   via the [`Self::pending_dist_sends`] queue.
     /// - `Repr::Atom(name)`: bare-atom = local registered name (the
     ///   `{Name, Node}` tuple covers the remote case).
-    /// - `Repr::Tuple([Atom, Atom])`: `{Name, Node}`. Local node routes
+    /// - `Repr::Tuple(Box::new([Atom, Atom]))`: `{Name, Node}`. Local node routes
     ///   via the registry; remote node enqueues a REG_SEND.
     /// - `Repr::Ref(r)`: process alias (local only).
     ///
@@ -2324,7 +2324,7 @@ impl ProcessTable {
     /// `c_p->def_arg_reg[0]`.
     pub fn arm_receive_timer(&mut self, pid: &ErlPid, deadline: u64, resume_ip: usize) {
         let pid_term = match self.processes.get(pid) {
-            Some(proc) => Term(Repr::Pid(proc.pid.clone())),
+            Some(proc) => Term(Repr::Pid(Box::new(proc.pid.clone()))),
             None => return,
         };
         // The receive-after timer carries no payload; `Term(Repr::Nil)` is a
@@ -2388,11 +2388,11 @@ impl ProcessTable {
             .atom_table
             .intern("timeout")
             .expect("interning the static atom \"timeout\" must succeed");
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(timeout_atom)),
-            Term(Repr::Ref(dreamvm_term::Ref::new(timer_ref))),
+            Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(timer_ref)))),
             msg,
-        ]))
+        ])))
     }
 }
 
@@ -2663,10 +2663,14 @@ mod tests {
             .insert(erl_ref.clone(), Arc::clone(&slot));
 
         // Build {io_reply, Ref, ok}.
-        let ref_term = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let ref_term = Term(Repr::Ref(Box::new(DreamRef::new(erl_ref))));
         let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
         let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
-        let msg = Term(Repr::Tuple(vec![io_reply_tag, ref_term, ok_term.clone()]));
+        let msg = Term(Repr::Tuple(Box::new(vec![
+            io_reply_tag,
+            ref_term,
+            ok_term.clone(),
+        ])));
 
         // Deliver. Must return true (target is alive).
         let delivered = t.send_with_token(&target, msg, None);
@@ -2705,10 +2709,10 @@ mod tests {
 
         // A ref that is NOT registered in io_reply_waiters.
         let unknown_ref = make_ref(2);
-        let ref_term = Term(Repr::Ref(DreamRef::new(unknown_ref)));
+        let ref_term = Term(Repr::Ref(Box::new(DreamRef::new(unknown_ref))));
         let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
         let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
-        let msg = Term(Repr::Tuple(vec![io_reply_tag, ref_term, ok_term]));
+        let msg = Term(Repr::Tuple(Box::new(vec![io_reply_tag, ref_term, ok_term])));
 
         let delivered = t.send_with_token(&target, msg, None);
         assert!(delivered, "send to live target must return true");
@@ -2754,7 +2758,7 @@ mod tests {
         let remote_ref =
             ErlRef::new(remote_node.clone(), 1, &[42, 0, 0]).expect("valid remote ref");
 
-        let to = Term(Repr::Ref(DreamRef::new(remote_ref.clone())));
+        let to = Term(Repr::Ref(Box::new(DreamRef::new(remote_ref.clone()))));
         let msg = Term::from(99i64);
 
         let result = t.deliver_send(&caller, &to, msg.clone(), false);
@@ -2800,7 +2804,7 @@ mod tests {
         let erl_ref = ErlRef::new(local_node, 0, &[7, 0, 0]).expect("valid ref");
         t.alias_table.insert(erl_ref.clone(), owner.clone());
 
-        let to = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let to = Term(Repr::Ref(Box::new(DreamRef::new(erl_ref))));
         let msg = Term::from(77i64);
 
         let result = t.deliver_send(&caller, &to, msg, false);
@@ -2835,7 +2839,7 @@ mod tests {
         let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let erl_ref = ErlRef::new(local_node, 0, &[55, 0, 0]).expect("valid ref");
 
-        let to = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let to = Term(Repr::Ref(Box::new(DreamRef::new(erl_ref))));
         let msg = Term::from(0i64);
 
         let result = t.deliver_send(&caller, &to, msg, false);

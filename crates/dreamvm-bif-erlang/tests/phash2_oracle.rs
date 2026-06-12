@@ -49,10 +49,10 @@ fn cons(head: Term, tail: Term) -> Term {
     Term(Repr::Cons(Box::new((head, tail))))
 }
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 fn binary(bytes: &[u8]) -> Term {
-    Term(Repr::Binary(bytes.to_vec()))
+    Term(Repr::Binary(Box::new(bytes.to_vec())))
 }
 fn map(pairs: Vec<(Term, Term)>) -> Term {
     Term::map_from_pairs(pairs)
@@ -426,14 +426,16 @@ fn node_atom() -> Atom {
 fn pid_hashes_id_only() {
     // OTP: c:pid(0, 42, 0) and c:pid(0, 42, 7) both phash2 to 4127019840
     // (full) / 100488000 (masked) -- serial is not hashed.
-    let p_ser0 = Term(Repr::Pid(Pid::new(node_atom(), 42, 0, 0).into()));
-    let p_ser7 = Term(Repr::Pid(Pid::new(node_atom(), 42, 7, 0).into()));
+    let p_ser0 = Term(Repr::Pid(Box::new(Pid::new(node_atom(), 42, 0, 0).into())));
+    let p_ser7 = Term(Repr::Pid(Box::new(Pid::new(node_atom(), 42, 7, 0).into())));
     assert_eq!(full_hash(&p_ser0), 4127019840);
     assert_eq!(phash2_1(&p_ser0), 100488000);
     // Serial must not change the hash.
     assert_eq!(full_hash(&p_ser7), 4127019840);
 
-    let p_1000 = Term(Repr::Pid(Pid::new(node_atom(), 1000, 3, 0).into()));
+    let p_1000 = Term(Repr::Pid(Box::new(
+        Pid::new(node_atom(), 1000, 3, 0).into(),
+    )));
     assert_eq!(full_hash(&p_1000), 776224933);
     assert_eq!(phash2_1(&p_1000), 105136293);
 }
@@ -443,7 +445,7 @@ fn ref_hashes_first_id_word_only() {
     // Captured from OTP-29.0.1: a ref with first id word 176016 hashes to
     // 3520065689 (full) / 30404761 (masked). Only ids[0] participates.
     let r = Ref::new(node_atom(), 0, &[176016, 2413297668, 2627827585]).expect("valid ref");
-    let term = Term(Repr::Ref(r.into()));
+    let term = Term(Repr::Ref(Box::new(r.into())));
     assert_eq!(full_hash(&term), 3520065689);
     assert_eq!(phash2_1(&term), 30404761);
 }
@@ -453,7 +455,7 @@ fn port_hashes_64bit_number() {
     // Captured from OTP-29.0.1: port number 0 hashes to 2167609773 (full) /
     // 20126125 (masked).
     let p = Port::new(node_atom(), 0, 0);
-    let term = Term(Repr::Port(p.into()));
+    let term = Term(Repr::Port(Box::new(p.into())));
     assert_eq!(full_hash(&term), 2167609773);
     assert_eq!(phash2_1(&term), 20126125);
 }
@@ -486,7 +488,7 @@ fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
         }
     };
     match r.into_repr() {
-        Repr::Binary(bytes) => bytes,
+        Repr::Binary(bytes) => *bytes,
         other => panic!("term_to_binary/1 returned non-binary: {other:?}"),
     }
 }

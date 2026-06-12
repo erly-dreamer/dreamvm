@@ -48,7 +48,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn bin_term(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(b))
+    Term(Repr::Binary(Box::new(b)))
 }
 
 fn int_term(n: i64) -> Term {
@@ -72,7 +72,7 @@ fn list(items: Vec<Term>) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b]))
+    Term(Repr::Tuple(Box::new(vec![a, b])))
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -295,7 +295,7 @@ fn pss_round_trip(saltlen: Option<i64>) {
         "PSS sign/5",
     );
     let sig_bytes = match sig.into_repr() {
-        Repr::Binary(b) => b,
+        Repr::Binary(b) => *b,
         other => panic!("expected signature binary, got {other:?}"),
     };
 
@@ -306,7 +306,7 @@ fn pss_round_trip(saltlen: Option<i64>) {
                 atom_term("rsa"),
                 atom_term("sha256"),
                 bin_term(msg),
-                bin_term(sig_bytes),
+                bin_term(sig_bytes.clone()),
                 pub_key,
                 opts,
             ],
@@ -566,7 +566,7 @@ fn sign5_pkcs1_matches_sign4() {
         "sign/5 pkcs1",
     );
     let sig_bytes = match sig.into_repr() {
-        Repr::Binary(b) => b,
+        Repr::Binary(b) => *b,
         other => panic!("expected signature, got {other:?}"),
     };
     let out = unwrap_term(
@@ -576,7 +576,7 @@ fn sign5_pkcs1_matches_sign4() {
                 atom_term("rsa"),
                 atom_term("sha256"),
                 bin_term(msg),
-                bin_term(sig_bytes),
+                bin_term(sig_bytes.clone()),
                 pub_key,
             ],
         ),

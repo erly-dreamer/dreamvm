@@ -233,10 +233,10 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
     };
 
     let resource = CountersResource::new(n).into_resource_ref();
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         atom(tag),
-        Term(Repr::Resource(resource)),
-    ])))
+        Term(Repr::Resource(Box::new(resource))),
+    ]))))
 }
 
 // ---------------------------------------------------------------------------

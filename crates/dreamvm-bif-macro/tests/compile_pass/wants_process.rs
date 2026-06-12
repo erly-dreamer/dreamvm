@@ -78,7 +78,7 @@ struct FakeTable;
 /// Case 1: arity = 0, no Erlang args between caller and table.
 #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
 fn bif_test_self(caller: &Pid, _table: &mut FakeTable) -> Result<Term, Exception> {
-    Ok(Term(Repr::Pid(caller.clone())))
+    Ok(Term(Repr::Pid(Box::new(caller.clone()))))
 }
 
 /// Case 2: arity = 1, one Erlang arg.

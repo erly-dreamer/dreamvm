@@ -130,11 +130,11 @@ fn badarg() -> Exception {
 }
 
 fn err_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_error(), reason]))
+    Term(Repr::Tuple(Box::new(vec![atom_error(), reason])))
 }
 
 fn ok_tuple(value: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_ok(), value]))
+    Term(Repr::Tuple(Box::new(vec![atom_ok(), value])))
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +303,7 @@ pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
         return Ok(err_tuple(atom_enotsup()));
     };
     let state = ShellState::new(fd_in, fd_out).into_resource_ref();
-    Ok(ok_tuple(Term(Repr::Resource(state))))
+    Ok(ok_tuple(Term(Repr::Resource(Box::new(state)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -471,10 +471,10 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
     with_state(&tty, |state| match termios::tcgetwinsize(state.fd_out()) {
-        Ok(ws) => Ok(ok_tuple(Term(Repr::Tuple(vec![
+        Ok(ws) => Ok(ok_tuple(Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(ws.ws_col as i64)),
             Term(Repr::Int(ws.ws_row as i64)),
-        ])))),
+        ]))))),
         Err(_) => Ok(err_tuple(atom_enotsup())),
     })
 }
@@ -572,12 +572,12 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let reader_ref = reader_ref.clone();
     handle.spawn(async move {
         if await_readable(std_borrowed_fd(fd_in_raw)).await {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 cached_atom!(SELECT, b"select"),
                 tty,
                 reader_ref,
                 cached_atom!(READY_INPUT, b"ready_input"),
-            ]));
+            ])));
             dreamvm_resources::inet_async_inbox::push(to, msg);
         }
         // Reactor registration failure / shutdown: deliver nothing. The
@@ -727,13 +727,13 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
         Ok(0) => (err_tuple(atom_closed()), false),
         Ok(n) => {
             buf.truncate(n);
-            (ok_tuple(Term(Repr::Binary(buf))), true)
+            (ok_tuple(Term(Repr::Binary(Box::new(buf)))), true)
         }
         // The C NIF maps both EAGAIN and EINTR to `res = 0`, returns
         // `{ok, <<>>}`, and still re-arms the select; the Erlang
         // reader_loop bounces back into its receive.
         Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-            (ok_tuple(Term(Repr::Binary(Vec::new()))), true)
+            (ok_tuple(Term(Repr::Binary(Box::default()))), true)
         }
         // Linux pty slave returns EIO when the master is closed rather
         // than the regular-file EOF=0 contract. Map to `{error, closed}`
@@ -932,10 +932,10 @@ pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
     if db.is_some() {
         Ok(atom_ok())
     } else {
-        Ok(err_tuple(Term(Repr::Tuple(vec![
+        Ok(err_tuple(Term(Repr::Tuple(Box::new(vec![
             atom_no_term(),
-            Term(Repr::Binary(b"setupterm".to_vec())),
-        ]))))
+            Term(Repr::Binary(Box::new(b"setupterm".to_vec()))),
+        ])))))
     }
 }
 
@@ -1019,7 +1019,7 @@ pub fn bif_prim_tty_tigetflag_nif(name: Term) -> Result<Term, Exception> {
 fn tigetstr_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
     match db.and_then(|d| d.raw(cap)) {
         Some(terminfo::capability::Value::String(bytes)) => {
-            ok_tuple(Term(Repr::Binary(bytes.clone())))
+            ok_tuple(Term(Repr::Binary(Box::new(bytes.clone()))))
         }
         _ => atom_false(),
     }
@@ -1062,7 +1062,7 @@ pub fn bif_prim_tty_tinfo_nif() -> Result<Term, Exception> {
         (num_atom, Term(Repr::Nil)),
         (str_atom, Term(Repr::Nil)),
     ];
-    Ok(Term(Repr::Map(SortedMap::new(entries))))
+    Ok(Term(Repr::Map(Box::new(SortedMap::new(entries)))))
 }
 
 /// `prim_tty:tputs_nif(CapStrWithNul, ArgList) -> {ok, Binary}`.
@@ -1127,7 +1127,7 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
         .expand(&mut out, &params, &mut ctx)
         .map_err(|_| badarg())?;
 
-    Ok(ok_tuple(Term(Repr::Binary(out))))
+    Ok(ok_tuple(Term(Repr::Binary(Box::new(out)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,7 +1290,7 @@ mod tests {
     #[test]
     fn flatten_iovec_rejects_int_tail() {
         let arg = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(b"a".to_vec())),
+            Term(Repr::Binary(Box::new(b"a".to_vec()))),
             Term(Repr::Int(5)),
         ))));
         assert!(flatten_iovec(&arg).is_err(), "int tail must badarg");
@@ -1347,7 +1347,7 @@ mod tests {
         // increments p1 and p2, so [10, 20] becomes 11;21.
         let cup = b"\x1b[%i%p1%d;%p2%dH";
         let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(cup.to_vec())),
+            Term(Repr::Binary(Box::new(cup.to_vec()))),
             Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
         ))));
         let params = Term(Repr::Cons(Box::new((
@@ -1369,7 +1369,7 @@ mod tests {
     fn tputs_zero_params_returns_cap_bytes() {
         let clear = b"\x1b[H\x1b[2J";
         let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(clear.to_vec())),
+            Term(Repr::Binary(Box::new(clear.to_vec()))),
             Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
         ))));
         let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term(Repr::Nil)).expect("BIF return");
@@ -1387,7 +1387,7 @@ mod tests {
     fn tputs_nif_oversized_param_returns_badarg() {
         let cap = b"\x1b[%p1%dH";
         let cap_with_nul = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(cap.to_vec())),
+            Term(Repr::Binary(Box::new(cap.to_vec()))),
             Term(Repr::Cons(Box::new((Term(Repr::Int(0)), Term(Repr::Nil))))),
         ))));
 
@@ -1821,7 +1821,7 @@ mod tests {
             (atom("output"), atom("raw")),
         ];
         let map = SortedMap::new(entries);
-        let opts = Term(Repr::Map(map));
+        let opts = Term(Repr::Map(Box::new(map)));
         let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
         // Cooked input must succeed even on a non-tty fd; that is the
         // catch-arm path `user_drv:init/1` (line 213) relies on to lift
@@ -1849,13 +1849,13 @@ mod tests {
             .expect("open /dev/null");
         let fd = std::os::fd::IntoRawFd::into_raw_fd(dev_null_fd);
         let state = ShellState::new(fd, fd);
-        let tty = Term(Repr::Resource(state.into_resource_ref()));
+        let tty = Term(Repr::Resource(Box::new(state.into_resource_ref())));
 
         let entries = vec![
             (atom("input"), atom("raw")),
             (atom("output"), atom("cooked")),
         ];
-        let opts = Term(Repr::Map(SortedMap::new(entries)));
+        let opts = Term(Repr::Map(Box::new(SortedMap::new(entries))));
         let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
         let Repr::Tuple(elems) = &r.0 else {
             panic!("expected error tuple, got {r:?}");

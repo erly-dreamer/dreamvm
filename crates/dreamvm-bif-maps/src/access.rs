@@ -92,7 +92,7 @@ pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
     match map_repr_get(&repr, &key) {
         Some(v) => {
             let ok_atom = atom_term("ok");
-            Ok(Term(Repr::Tuple(vec![ok_atom, v.clone()])))
+            Ok(Term(Repr::Tuple(Box::new(vec![ok_atom, v.clone()]))))
         }
         None => Ok(atom_term("error")),
     }
@@ -183,7 +183,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
                 let mut new_pairs = pairs.to_vec();
                 new_pairs.remove(idx);
                 let new_map = make_map_sorted(new_pairs);
-                Ok(Term(Repr::Tuple(vec![value, new_map])))
+                Ok(Term(Repr::Tuple(Box::new(vec![value, new_map]))))
             } else {
                 Ok(atom_term("error"))
             }
@@ -193,10 +193,10 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
             if let Some(value) = hamt.get(&key) {
                 let value = value.clone();
                 let new_hamt = hamt.without(&key);
-                Ok(Term(Repr::Tuple(vec![
+                Ok(Term(Repr::Tuple(Box::new(vec![
                     value,
-                    Term(Repr::HamtMap(new_hamt)),
-                ])))
+                    Term(Repr::HamtMap(Box::new(new_hamt))),
+                ]))))
             } else {
                 Ok(atom_term("error"))
             }

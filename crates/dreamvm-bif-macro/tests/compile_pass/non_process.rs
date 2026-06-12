@@ -118,7 +118,7 @@ fn main() {
     let _r = bif_reverse_bif::<TestPolicy, _>(&mut proc, &[list3()]);
 
     // Compound len() arithmetic over two binaries.
-    let bin = Term(Repr::Binary(vec![1, 2, 3, 4]));
+    let bin = Term(Repr::Binary(Box::new(vec![1, 2, 3, 4])));
     let _r = bif_zip_bif::<TestPolicy, _>(&mut proc, &[bin.clone(), bin]);
 
     // The shims are part of the generated surface; reference them so the

@@ -164,7 +164,7 @@ pub fn bif_neg(a: Term) -> Result<Term, Exception> {
                 Ok(Term::bigint_or_int(-NumBigInt::from(*x)))
             }
         }
-        Repr::BigInt(n) => Ok(Term::bigint_or_int(-n.clone())),
+        Repr::BigInt(n) => Ok(Term::bigint_or_int(-(**n).clone())),
         Repr::Float(f) => Ok(Term::from(-f)),
         _ => Err(Exception::badarith_no_interner()),
     }
@@ -278,7 +278,7 @@ pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
     }
     // Division by zero check.
     let b_is_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
     if b_is_zero {
         return Err(Exception::badarith_no_interner());
     }
@@ -318,7 +318,7 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
         return Err(Exception::badarith_no_interner());
     }
     let b_is_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
     if b_is_zero {
         return Err(Exception::badarith_no_interner());
     }

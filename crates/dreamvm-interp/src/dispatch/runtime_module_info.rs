@@ -53,7 +53,10 @@ pub(crate) fn module_info_answer(
     let pair_list = |pairs: Vec<(Term, u32)>| -> Term {
         let mut acc = Term(Repr::Nil);
         for (name, arity) in pairs.into_iter().rev() {
-            let pair = Term(Repr::Tuple(vec![name, Term::from(i64::from(arity))]));
+            let pair = Term(Repr::Tuple(Box::new(vec![
+                name,
+                Term::from(i64::from(arity)),
+            ])));
             acc = Term(Repr::Cons(Box::new((pair, acc))));
         }
         acc
@@ -119,7 +122,7 @@ pub(crate) fn module_info_answer(
         ];
         let mut list = Term(Repr::Nil);
         for (k, v) in pairs.into_iter().rev() {
-            let pair = Term(Repr::Tuple(vec![atom(k), v]));
+            let pair = Term(Repr::Tuple(Box::new(vec![atom(k), v])));
             list = Term(Repr::Cons(Box::new((pair, list))));
         }
         Ok(list)
@@ -161,7 +164,7 @@ pub(crate) fn extract_prepared_code_bytes(
     };
     let mod_atom = mod_atom_idx.atom().clone();
     match &elems[2].0 {
-        Repr::Binary(b) => Ok((b.clone(), mod_atom)),
+        Repr::Binary(b) => Ok(((**b).clone(), mod_atom)),
         _ => Err(()),
     }
 }

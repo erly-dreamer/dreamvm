@@ -448,14 +448,14 @@ fn parse_tuple(
 ) -> Result<dreamvm::Term, String> {
     let inner = inner.trim();
     if inner.is_empty() {
-        return Ok(dreamvm::Term(Repr::Tuple(vec![])));
+        return Ok(dreamvm::Term(Repr::Tuple(Box::default())));
     }
     let elems = split_elements(inner);
     let terms: Result<Vec<_>, _> = elems
         .iter()
         .map(|s| parse_term_arg(s, atom_table))
         .collect();
-    Ok(dreamvm::Term(Repr::Tuple(terms?)))
+    Ok(dreamvm::Term(Repr::Tuple(Box::new(terms?))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,7 +1021,7 @@ mod unit_tests {
     #[test]
     fn parse_empty_tuple() {
         let t = parse_one("{}").unwrap();
-        assert_eq!(t, Term(Repr::Tuple(vec![])));
+        assert_eq!(t, Term(Repr::Tuple(Box::default())));
     }
 
     #[test]
@@ -1029,7 +1029,10 @@ mod unit_tests {
         let t = parse_one("{1,2}").unwrap();
         assert_eq!(
             t,
-            Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]))
+            Term(Repr::Tuple(Box::new(vec![
+                Term::from(1i64),
+                Term::from(2i64)
+            ])))
         );
     }
 
@@ -1044,7 +1047,10 @@ mod unit_tests {
         let table = AtomTable::default();
         let t = parse_term_arg("{'a,b'}", &table).unwrap();
         let expected_atom = table.intern("a,b").unwrap();
-        assert_eq!(t, Term(Repr::Tuple(vec![Term(Repr::Atom(expected_atom))])));
+        assert_eq!(
+            t,
+            Term(Repr::Tuple(Box::new(vec![Term(Repr::Atom(expected_atom))])))
+        );
     }
 
     /// A quoted atom holding a comma sits correctly alongside other elements:

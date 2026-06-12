@@ -48,7 +48,7 @@ fn atom(s: &str) -> Term {
     Term::atom(s.parse::<Atom>().expect("atom"))
 }
 fn bin(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(b))
+    Term(Repr::Binary(Box::new(b)))
 }
 fn list2(a: Term, b: Term) -> Term {
     Term(Repr::Cons(Box::new((

@@ -409,19 +409,19 @@ mod tests {
         assert_eq!(payload_summary(&Term(Repr::Int(42))), "integer");
         assert_eq!(payload_summary(&atom("smeghead")), "atom:smeghead");
         assert_eq!(
-            payload_summary(&Term(Repr::Tuple(vec![
+            payload_summary(&Term(Repr::Tuple(Box::new(vec![
                 atom("io_request"),
                 Term(Repr::Int(1)),
                 Term(Repr::Int(2)),
                 Term(Repr::Nil),
-            ]))),
+            ])))),
             "tuple/4:io_request"
         );
         assert_eq!(
-            payload_summary(&Term(Repr::Tuple(vec![
+            payload_summary(&Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Int(3)),
                 Term(Repr::Int(4))
-            ]))),
+            ])))),
             "tuple/2"
         );
         assert_eq!(payload_summary(&Term(Repr::Nil)), "[]");
@@ -433,21 +433,24 @@ mod tests {
             "list"
         );
         assert_eq!(
-            payload_summary(&Term(Repr::Binary(vec![1, 2, 3]))),
+            payload_summary(&Term(Repr::Binary(Box::new(vec![1, 2, 3])))),
             "binary/3"
         );
 
         // Target summaries.
         assert_eq!(send_target_summary(&atom("rex")), "name:rex");
         assert_eq!(
-            send_target_summary(&Term(Repr::Tuple(vec![atom("rex"), atom("kryten")]))),
+            send_target_summary(&Term(Repr::Tuple(Box::new(vec![
+                atom("rex"),
+                atom("kryten")
+            ])))),
             "name:rex@kryten"
         );
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
             .expect("static node name is a valid atom");
-        let pid = Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
-            node, 79, 0, 0,
+        let pid = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+            erly_symbols::Pid::new(node, 79, 0, 0),
         ))));
         assert_eq!(send_target_summary(&pid), "pid<79>");
     }

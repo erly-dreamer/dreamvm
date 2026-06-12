@@ -187,17 +187,17 @@ fn blocking_pread_list(file: &File, pairs: &[(u64, usize)]) -> Term {
         };
         match read_result {
             Ok(None) => results.push(atom_eof()),
-            Ok(Some(data)) => results.push(Term(Repr::Binary(data))),
+            Ok(Some(data)) => results.push(Term(Repr::Binary(Box::new(data)))),
             Err(e) => return error_term(errno_to_atom(e)),
         }
     }
 
     // Build `{ok, [Result, ...]}`.
     let list = proper_list(results);
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
         list,
-    ]))
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -337,9 +337,9 @@ fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
         if let Err(reason) = result {
             // `{error, {SuccessCount, Reason}}` -- OTP `pwrite_list/3:412`.
             let count_term = Term::from(successes as i64);
-            let inner = Term(Repr::Tuple(vec![count_term, Term::atom(reason)]));
+            let inner = Term(Repr::Tuple(Box::new(vec![count_term, Term::atom(reason)])));
             let atom_error = Atom::from_utf8(b"error").expect("static atom");
-            return Term(Repr::Tuple(vec![Term::atom(atom_error), inner]));
+            return Term(Repr::Tuple(Box::new(vec![Term::atom(atom_error), inner])));
         }
     }
     atom_ok()
@@ -477,26 +477,26 @@ fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_siz
 
 /// Build `{ok, {Size, Pointer, Data}}`.
 fn ok_ipread_tuple(size: u64, pointer: u64, data: Vec<u8>) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term::from(size as i64),
             Term::from(pointer as i64),
-            Term(Repr::Binary(data)),
-        ])),
-    ]))
+            Term(Repr::Binary(Box::new(data))),
+        ]))),
+    ])))
 }
 
 /// Build `{ok, {Size, Pointer, eof}}` (zero-byte payload read at valid offset).
 fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term::from(size as i64),
             Term::from(pointer as i64),
             atom_eof(),
-        ])),
-    ]))
+        ]))),
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -581,29 +581,29 @@ fn closed_einval_term() -> Term {
 /// `{error, {SuccessCount, einval}}`; on a closed handle the first pair fails,
 /// so `SuccessCount` is 0 (`erts/preloaded/src/prim_file.erl:393-418`).
 fn closed_pwrite2_einval_term() -> Term {
-    let inner = Term(Repr::Tuple(vec![
+    let inner = Term(Repr::Tuple(Box::new(vec![
         Term::from(0i64),
         Term::atom(Atom::from_utf8(b"einval").expect("static atom")),
-    ]));
-    Term(Repr::Tuple(vec![
+    ])));
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"error").expect("static atom")),
         inner,
-    ]))
+    ])))
 }
 
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(atom_error),
         Term::atom(reason),
-    ]))
+    ])))
 }
 
 fn ok_binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term(Repr::Binary(bytes)),
-    ]))
+        Term(Repr::Binary(Box::new(bytes))),
+    ])))
 }
 
 fn proper_list(items: Vec<Term>) -> Term {
@@ -749,9 +749,15 @@ mod tests {
 
         // Read [{0,3}, {5,2}] -> {ok, [<<"abc">>, <<"fg">>]}
         let loc_nums = Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![Term::from(0i64), Term::from(3i64)])),
+            Term(Repr::Tuple(Box::new(vec![
+                Term::from(0i64),
+                Term::from(3i64),
+            ]))),
             Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![Term::from(5i64), Term::from(2i64)])),
+                Term(Repr::Tuple(Box::new(vec![
+                    Term::from(5i64),
+                    Term::from(2i64),
+                ]))),
                 Term(Repr::Nil),
             )))),
         ))));
@@ -773,7 +779,7 @@ mod tests {
 
         // pwrite at offset 6 -> "WORLD"
         let offset = Term::from(6i64);
-        let data = Term(Repr::Binary(b"WORLD".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"WORLD".to_vec())));
         let result = unwrap_bif(pwrite3(&fd, &offset, &data).expect("pwrite3 ok"));
         assert_eq!(term_tag(&result), "ok");
 
@@ -786,7 +792,7 @@ mod tests {
         // parse fails before I/O -- no runtime needed.
         let (fd, _tmp) = open_temp_fd();
         let offset = Term::from(-1i64);
-        let data = Term(Repr::Binary(b"x".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"x".to_vec())));
         assert!(
             pwrite3(&fd, &offset, &data).is_err(),
             "negative offset must be badarg"
@@ -924,15 +930,15 @@ mod tests {
         std::fs::write(tmp.path(), b"         ").expect("write spaces");
 
         let loc_bytes = Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term::from(0i64),
-                Term(Repr::Binary(b"foo".to_vec())),
-            ])),
+                Term(Repr::Binary(Box::new(b"foo".to_vec()))),
+            ]))),
             Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     Term::from(6i64),
-                    Term(Repr::Binary(b"bar".to_vec())),
-                ])),
+                    Term(Repr::Binary(Box::new(b"bar".to_vec()))),
+                ]))),
                 Term(Repr::Nil),
             )))),
         ))));
@@ -970,7 +976,7 @@ mod tests {
         crate::handles::extract_handle(&fd)
             .expect("extract handle")
             .force_close();
-        let data = Term(Repr::Binary(b"x".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"x".to_vec())));
         let result = unwrap_bif(pwrite3(&fd, &Term::from(0i64), &data).expect("no raise"));
         assert_eq!(result, closed_einval_term());
     }
@@ -988,10 +994,10 @@ mod tests {
             .expect("extract handle")
             .force_close();
         let loc_bytes = Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term::from(0i64),
-                Term(Repr::Binary(b"x".to_vec())),
-            ])),
+                Term(Repr::Binary(Box::new(b"x".to_vec()))),
+            ]))),
             Term(Repr::Nil),
         ))));
         let result = unwrap_bif(pwrite2(&fd, &loc_bytes).expect("no raise"));

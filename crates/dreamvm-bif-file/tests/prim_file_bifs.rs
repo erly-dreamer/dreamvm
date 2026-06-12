@@ -44,7 +44,7 @@ fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
 }
 
 fn binary_term(bytes: &[u8]) -> Term {
-    Term(Repr::Binary(bytes.to_vec()))
+    Term(Repr::Binary(Box::new(bytes.to_vec())))
 }
 
 fn atom(name: &str) -> Atom {
@@ -56,7 +56,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn tuple<I: IntoIterator<Item = Term>>(items: I) -> Term {
-    Term(Repr::Tuple(items.into_iter().collect()))
+    Term(Repr::Tuple(Box::new(items.into_iter().collect())))
 }
 
 fn list<I: IntoIterator<Item = Term>>(items: I) -> Term {
@@ -1312,7 +1312,10 @@ fn prim_file_read_line_single_line_with_newline() {
     let reply = expect_term((bif.func)(&[fd]).expect("read_line BIF body ok"));
     assert_eq!(
         reply,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"hello\n".to_vec()))]),
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"hello\n".to_vec())))
+        ]),
         "single line: expected {{ok, <<\"hello\\n\">>}}"
     );
 }
@@ -1343,11 +1346,17 @@ fn prim_file_read_line_multiple_lines_in_order() {
 
     assert_eq!(
         r1,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"line1\n".to_vec()))])
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"line1\n".to_vec())))
+        ])
     );
     assert_eq!(
         r2,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"line2\n".to_vec()))])
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"line2\n".to_vec())))
+        ])
     );
     assert_eq!(
         r3,
@@ -1405,7 +1414,10 @@ fn prim_file_read_line_no_trailing_newline_returns_partial() {
 
     assert_eq!(
         r1,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"hello".to_vec()))]),
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"hello".to_vec())))
+        ]),
         "no trailing newline: last partial line still returned as {{ok, Bin}}"
     );
     assert_eq!(r2, atom_term("eof"));
@@ -1436,12 +1448,18 @@ fn prim_file_read_line_crlf_normalized_to_lf() {
 
     assert_eq!(
         r1,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"line1\n".to_vec()))]),
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"line1\n".to_vec())))
+        ]),
         "CRLF line: \\r\\n must be normalised to \\n (OTP prim_file.erl:239)"
     );
     assert_eq!(
         r2,
-        tuple([atom_term("ok"), Term(Repr::Binary(b"line2\n".to_vec()))])
+        tuple([
+            atom_term("ok"),
+            Term(Repr::Binary(Box::new(b"line2\n".to_vec())))
+        ])
     );
 }
 

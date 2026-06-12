@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn next_on_already_decoded_triple_returns_it() {
-        let triple = Term(Repr::Tuple(vec![int(1), int(2), atom("none")]));
+        let triple = Term(Repr::Tuple(Box::new(vec![int(1), int(2), atom("none")])));
         let r = maps_next_inner(triple.clone()).unwrap();
         assert_eq!(r, triple);
     }

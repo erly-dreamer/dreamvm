@@ -53,7 +53,7 @@ fn atom(s: &str) -> Term {
     Term::atom(s.parse::<Atom>().expect("atom"))
 }
 fn bin(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(b))
+    Term(Repr::Binary(Box::new(b)))
 }
 fn list2(a: Term, b: Term) -> Term {
     Term(Repr::Cons(Box::new((
@@ -70,7 +70,7 @@ fn sign4(tbl: &BifTable, args: &[Term]) -> Result<Vec<u8>, Term> {
         .expect("crypto:sign/4 registered");
     match tbl.dispatch(bif, args) {
         Ok(BifReturn::Term(t)) => match &t.0 {
-            Repr::Binary(b) => Ok(b.clone()),
+            Repr::Binary(b) => Ok((**b).clone()),
             other => panic!("crypto:sign/4 returned non-binary: {other:?}"),
         },
         Ok(_) => panic!("crypto:sign/4 must not trap"),
@@ -235,7 +235,10 @@ fn ed25519_digest_tuple_is_unwrapped_to_message() {
     let tbl = BifTable::new();
     // OTP_SIG signs OTP_MSG (raw bytes). Passing {digest, OTP_MSG} must verify
     // true because the tuple is unwrapped to the same bytes.
-    let digest_form = Term(Repr::Tuple(vec![atom("digest"), bin(hex(OTP_MSG))]));
+    let digest_form = Term(Repr::Tuple(Box::new(vec![
+        atom("digest"),
+        bin(hex(OTP_MSG)),
+    ])));
     let r = verify5(
         &tbl,
         &[

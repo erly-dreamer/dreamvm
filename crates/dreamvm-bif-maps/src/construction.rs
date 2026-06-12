@@ -77,7 +77,7 @@ pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     if let Some(pairs) = as_map(&map) {
         let tuples: Vec<Term> = pairs
             .iter()
-            .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
+            .map(|(k, v)| Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()]))))
             .collect();
         return Ok(vec_to_list(tuples));
     }
@@ -95,7 +95,10 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
         match &stepped.0 {
             // {K, V, NextIter}: collect the pair, continue.
             Repr::Tuple(parts) if parts.len() == 3 => {
-                tuples.push(Term(Repr::Tuple(vec![parts[0].clone(), parts[1].clone()])));
+                tuples.push(Term(Repr::Tuple(Box::new(vec![
+                    parts[0].clone(),
+                    parts[1].clone(),
+                ]))));
                 cur = parts[2].clone();
             }
             // none: exhausted.

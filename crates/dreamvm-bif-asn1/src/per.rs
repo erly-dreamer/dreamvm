@@ -96,18 +96,18 @@ pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
     };
     if bytes.is_empty() {
         // OTP line 1214-1215: empty input -> empty binary.
-        return Ok(Term(Repr::Binary(vec![])));
+        return Ok(Term(Repr::Binary(Box::default())));
     }
     match per_complete(&bytes) {
-        Ok(out) => Ok(Term(Repr::Binary(out))),
+        Ok(out) => Ok(Term(Repr::Binary(Box::new(out)))),
         Err(()) => {
             // OTP lines 1220-1222: {error, '1'} = {error, 49} for ASN1_ERROR,
             // returned as a normal value.
             let error_atom = Term::atom("error".parse().expect("static atom"));
-            let tuple = Term(Repr::Tuple(vec![
+            let tuple = Term(Repr::Tuple(Box::new(vec![
                 error_atom,
                 Term(Repr::Int(PER_ASN1_ERROR_CODE)),
-            ]));
+            ])));
             Ok(tuple)
         }
     }
@@ -552,10 +552,10 @@ mod tests {
     /// Helper: run `encode_per_complete` over raw instruction bytes and return
     /// the output bytes, asserting success.
     fn complete(bytes: &[u8]) -> Vec<u8> {
-        let result = encode_per_complete_inner(Term(Repr::Binary(bytes.to_vec())))
+        let result = encode_per_complete_inner(Term(Repr::Binary(Box::new(bytes.to_vec()))))
             .expect("encode_per_complete must succeed");
         match result.into_repr() {
-            Repr::Binary(b) => b,
+            Repr::Binary(b) => *b,
             other => panic!("expected Binary, got {other:?}"),
         }
     }

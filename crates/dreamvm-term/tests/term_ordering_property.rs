@@ -191,7 +191,7 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
 
     // Recursive strategies.
     let tuple_strat = prop::collection::vec(term_strategy_depth(depth - 1), 0..4)
-        .prop_map(|elems| Term(Repr::Tuple(elems)));
+        .prop_map(|elems| Term(Repr::Tuple(Box::new(elems))));
 
     let cons_strat = (
         term_strategy_depth(depth - 1),

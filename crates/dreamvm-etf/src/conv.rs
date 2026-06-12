@@ -113,12 +113,12 @@ fn etf_to_dream_with(
 
         EtfTerm::Pid(p) => {
             let dream_pid = DreamPid::new(p.clone());
-            Ok(Term(Repr::Pid(dream_pid)))
+            Ok(Term(Repr::Pid(Box::new(dream_pid))))
         }
 
         EtfTerm::Reference(r) => {
             let dream_ref = DreamRef::new(r.clone());
-            Ok(Term(Repr::Ref(dream_ref)))
+            Ok(Term(Repr::Ref(Box::new(dream_ref))))
         }
 
         EtfTerm::Tuple(elems) => {
@@ -126,7 +126,7 @@ fn etf_to_dream_with(
                 .iter()
                 .map(|e| etf_to_dream_with(e, mk_atom))
                 .collect();
-            Ok(Term(Repr::Tuple(converted?)))
+            Ok(Term(Repr::Tuple(Box::new(converted?))))
         }
 
         EtfTerm::List { elements, tail } => {
@@ -144,7 +144,7 @@ fn etf_to_dream_with(
             Ok(result)
         }
 
-        EtfTerm::Binary(bytes) => Ok(Term(Repr::Binary(bytes.clone()))),
+        EtfTerm::Binary(bytes) => Ok(Term(Repr::Binary(Box::new(bytes.clone())))),
 
         // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
         // stores map pairs in a `Vec<(Term, Term)>`; `Term::map` canonicalises
@@ -209,7 +209,7 @@ fn etf_to_dream_with(
         // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 120/89.
         EtfTerm::Port(p) => {
             let dream_port = DreamPort::new(p.clone());
-            Ok(Term(Repr::Port(dream_port)))
+            Ok(Term(Repr::Port(Box::new(dream_port))))
         }
 
         // EXPORT_EXT (tag 113) -- an external `fun M:F/A` reference. Built as an
@@ -359,7 +359,7 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
             })
         }
 
-        Repr::Binary(bytes) => Ok(EtfTerm::Binary(bytes.clone())),
+        Repr::Binary(bytes) => Ok(EtfTerm::Binary((**bytes).clone())),
 
         // A sub-byte bitstring encodes to BIT_BINARY_EXT (tag 77;
         // `EtfTerm::BitBinary`). `to_canonical_bytes` normalises the view to an

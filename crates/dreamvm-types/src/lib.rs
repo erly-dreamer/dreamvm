@@ -517,7 +517,10 @@ mod tests {
 
     #[test]
     fn classify_tuple_arity() {
-        let t = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        let t = Term(Repr::Tuple(Box::new(vec![
+            Term::from(1i64),
+            Term::from(2i64),
+        ])));
         assert_eq!(classify(&t), Type::Tuple { arity: Some(2) });
     }
 
@@ -543,7 +546,7 @@ mod tests {
 
     #[test]
     fn classify_binary() {
-        let t = Term(Repr::Binary(vec![0xDE, 0xAD]));
+        let t = Term(Repr::Binary(Box::new(vec![0xDE, 0xAD])));
         assert_eq!(classify(&t), Type::Binary);
     }
 
@@ -752,7 +755,7 @@ mod tests {
 
     #[test]
     fn satisfies_tuple_arity() {
-        let t = Term(Repr::Tuple(vec![Term::from(1i64)]));
+        let t = Term(Repr::Tuple(Box::new(vec![Term::from(1i64)])));
         assert!(satisfies(&t, &Type::Tuple { arity: Some(1) }));
         assert!(!satisfies(&t, &Type::Tuple { arity: Some(2) }));
         assert!(satisfies(&t, &Type::tuple_any()));
@@ -841,7 +844,10 @@ mod tests {
         let pid_term = Term::from(Pid::new(pid_inner));
 
         // Tuple
-        let tuple_term = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        let tuple_term = Term(Repr::Tuple(Box::new(vec![
+            Term::from(1i64),
+            Term::from(2i64),
+        ])));
 
         // Map (small, <= 32 entries -> Repr::Map)
         let map_term = Term::map_from_pairs(vec![(Term::from(1i64), Term::from(2i64))]);
@@ -859,7 +865,7 @@ mod tests {
         let cons_term = Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil)))));
 
         // Binary
-        let binary_term = Term(Repr::Binary(vec![0xDE, 0xAD]));
+        let binary_term = Term(Repr::Binary(Box::new(vec![0xDE, 0xAD])));
 
         // NonValue -> Type::None; satisfies(_, None) is always false,
         // which IS correct: no real term inhabits Type::None.

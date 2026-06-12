@@ -363,7 +363,7 @@ pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Ex
         AtomicsMode::Unsigned
     };
     let resource = AtomicsResource::new(size, mode).into_resource_ref();
-    Ok(Term(Repr::Resource(resource)))
+    Ok(Term(Repr::Resource(Box::new(resource))))
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +552,7 @@ pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
         AtomicsMode::Unsigned
     };
     let resource = AtomicsResource::new(size, mode).into_resource_ref();
-    Ok(Term(Repr::Resource(resource)))
+    Ok(Term(Repr::Resource(Box::new(resource))))
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +872,7 @@ pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception>
         Repr::Map(pairs) => {
             // Keys are already in sorted order (Vec<(Term,Term)> sorted invariant).
             let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
-            Ok(Term(Repr::Tuple(keys)))
+            Ok(Term(Repr::Tuple(Box::new(keys))))
         }
         Repr::HamtMap(hamt) => {
             // OTP calls `erts_internal:map_to_tuple_keys` only on flatmap nodes;
@@ -885,7 +885,7 @@ pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception>
             // OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
             let mut keys: Vec<Term> = hamt.iter().map(|(k, _)| k.clone()).collect();
             keys.sort();
-            Ok(Term(Repr::Tuple(keys)))
+            Ok(Term(Repr::Tuple(Box::new(keys))))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -957,7 +957,7 @@ pub fn bif_erts_internal_beamfile_chunk(
     };
 
     match beam.chunk(&chunk_id) {
-        Some(raw) => Ok(Term(Repr::Binary(raw.data.to_vec()))),
+        Some(raw) => Ok(Term(Repr::Binary(Box::new(raw.data.to_vec())))),
         None => Ok(atom_undefined()),
     }
 }
@@ -984,7 +984,7 @@ pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, 
     };
 
     match ParsedBeam::parse(bytes) {
-        Ok(beam) => Ok(Term(Repr::Binary(beam.module_md5().to_vec()))),
+        Ok(beam) => Ok(Term(Repr::Binary(Box::new(beam.module_md5().to_vec())))),
         Err(_) => Ok(atom_undefined()),
     }
 }
@@ -1234,14 +1234,14 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
     const REJECTABLE: i64 = 8_396_866; // DFLAG_DIST_REJECTABLE
     const STRICT: i64 = 8_192; // DFLAG_DIST_STRICT_ORDER
 
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         atom_named("erts_dflags"),
         Term(Repr::Int(DFLT)),
         Term(Repr::Int(MANDATORY)),
         Term(Repr::Int(ADDABLE)),
         Term(Repr::Int(REJECTABLE)),
         Term(Repr::Int(STRICT)),
-    ])))
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,7 +1375,10 @@ pub fn bif_erts_internal_trace_info_3(
     if let Repr::Atom(a) = &item.0
         && a.atom().as_str() == "session"
     {
-        return Ok(Term(Repr::Tuple(vec![atom_named("session"), Term::nil()])));
+        return Ok(Term(Repr::Tuple(Box::new(vec![
+            atom_named("session"),
+            Term::nil(),
+        ]))));
     }
 
     // Resolve the session ID.  `any` is the session_info probe; treat it as
@@ -1560,14 +1563,17 @@ pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Ter
     // `{error, badfile}`.
     if dreamvm_loader::parse_beam(&bytes).is_err() {
         let badfile = atom_named("badfile");
-        return Ok(Term(Repr::Tuple(vec![atom_named("error"), badfile])));
+        return Ok(Term(Repr::Tuple(Box::new(vec![
+            atom_named("error"),
+            badfile,
+        ]))));
     }
 
     // Return the opaque sentinel tuple.  Same shape as erlang:prepare_loading/2
     // so that has_prepared_code_on_load/1 and finish_loading/1 can consume it
     // from either call path.
     let sentinel = atom_named("$dream_prepared_code");
-    Ok(Term(Repr::Tuple(vec![sentinel, module, code])))
+    Ok(Term(Repr::Tuple(Box::new(vec![sentinel, module, code]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,7 +1747,7 @@ pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
     // and build an erts_build_dhandle() equivalent.
     let conn_id = Term(Repr::Int(1));
     let dhandle = atom_named("dist_handle_placeholder");
-    Ok(Term(Repr::Tuple(vec![conn_id, dhandle])))
+    Ok(Term(Repr::Tuple(Box::new(vec![conn_id, dhandle]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,7 +1957,10 @@ pub fn bif_erts_internal_create_dist_channel(
     // v0.6 stub: return {ok, dist_channel_placeholder}.
     // Full impl: allocate/transition DistEntry, return {ok, real_dhandle}.
     let placeholder = atom_named("dist_channel_placeholder");
-    Ok(Term(Repr::Tuple(vec![atom_named("ok"), placeholder])))
+    Ok(Term(Repr::Tuple(Box::new(vec![
+        atom_named("ok"),
+        placeholder,
+    ]))))
 }
 
 // NOTE: `erts_internal:ets_raw_first/1` and `erts_internal:ets_raw_next/2`
@@ -2052,17 +2061,17 @@ pub fn bif_erts_internal_get_internal_state(key: Term) -> Result<Term, Exception
         "dist_buf_busy_limit" => Term(Repr::Int(DEFAULT_DIST_BUF_BUSY_LIMIT)),
         "node_and_dist_references" => {
             // {NodeRefs, DistRefs} -- both empty in DREAM (no dist connections).
-            Term(Repr::Tuple(vec![Term::nil(), Term::nil()]))
+            Term(Repr::Tuple(Box::new(vec![Term::nil(), Term::nil()])))
         }
         "monitor_size_limits" => {
             // {Min, Max} -- OTP defaults for internal monitor table limits.
             // OTP source: `erts/emulator/beam/erl_monitor_link.h` (no fixed
             // constant; callers use this for informational display only).
             // Values {1, 1_000_000} match the OTP internal defaults.
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Int(1)),
                 Term(Repr::Int(1_000_000)),
-            ]))
+            ])))
         }
         _ => atom_undefined(),
     };
@@ -2245,9 +2254,15 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 )]
 pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, Exception> {
     // {{input, 0}, {output, 0}}
-    let input_tuple = Term(Repr::Tuple(vec![atom_named("input"), Term(Repr::Int(0))]));
-    let output_tuple = Term(Repr::Tuple(vec![atom_named("output"), Term(Repr::Int(0))]));
-    Ok(Term(Repr::Tuple(vec![input_tuple, output_tuple])))
+    let input_tuple = Term(Repr::Tuple(Box::new(vec![
+        atom_named("input"),
+        Term(Repr::Int(0)),
+    ])));
+    let output_tuple = Term(Repr::Tuple(Box::new(vec![
+        atom_named("output"),
+        Term(Repr::Int(0)),
+    ])));
+    Ok(Term(Repr::Tuple(Box::new(vec![input_tuple, output_tuple]))))
 }
 
 /// `erts_internal:gather_sched_wall_time_result(Ref) -> [{SchedId, Active, Total}]`.
@@ -2808,7 +2823,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     fn atom_term(s: &str) -> Term {
@@ -2953,14 +2968,14 @@ mod tests {
 
     #[test]
     fn binary_to_integer_decimal() {
-        let b = Term(Repr::Binary(b"255".to_vec()));
+        let b = Term(Repr::Binary(Box::new(b"255".to_vec())));
         let r = bif_erts_internal_binary_to_integer_inner(b, int(10)).unwrap();
         assert_eq!(r, int(255));
     }
 
     #[test]
     fn binary_to_integer_hex() {
-        let b = Term(Repr::Binary(b"FF".to_vec()));
+        let b = Term(Repr::Binary(Box::new(b"FF".to_vec())));
         let r = bif_erts_internal_binary_to_integer_inner(b, int(16)).unwrap();
         assert_eq!(r, int(255));
     }
@@ -3329,7 +3344,7 @@ mod tests {
     fn prepare_loading_valid_beam_returns_handle() {
         let mod_name = atom_named("factorial");
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let beam_term = Term(Repr::Binary(bytes.to_vec()));
+        let beam_term = Term(Repr::Binary(Box::new(bytes.to_vec())));
         let r = bif_erts_internal_prepare_loading_inner(mod_name, beam_term).unwrap();
         // Must NOT be {error, _}.
         if let Repr::Tuple(elems) = &r.0 {
@@ -3350,7 +3365,7 @@ mod tests {
     #[test]
     fn prepare_loading_garbage_returns_error_badfile() {
         let mod_name = atom_named("whatever");
-        let junk = Term(Repr::Binary(b"not a beam file at all".to_vec()));
+        let junk = Term(Repr::Binary(Box::new(b"not a beam file at all".to_vec())));
         let r = bif_erts_internal_prepare_loading_inner(mod_name, junk).unwrap();
         if let Repr::Tuple(elems) = &r.0 {
             assert_eq!(elems.len(), 2);
@@ -3368,7 +3383,7 @@ mod tests {
     #[test]
     fn prepare_loading_non_atom_module_is_badarg() {
         let not_atom = int(42);
-        let junk = Term(Repr::Binary(b"irrelevant".to_vec()));
+        let junk = Term(Repr::Binary(Box::new(b"irrelevant".to_vec())));
         assert!(bif_erts_internal_prepare_loading_inner(not_atom, junk).is_err());
     }
 
@@ -3387,14 +3402,14 @@ mod tests {
     #[test]
     fn gather_alloc_histograms_returns_zero() {
         // OTP arg is a 6-tuple; DREAM ignores it and returns 0.
-        let dummy_arg = Term(Repr::Tuple(vec![
+        let dummy_arg = Term(Repr::Tuple(Box::new(vec![
             atom_named("sl_alloc"),
             int(0),
             int(18),
             int(128),
             int(0),
             nil(),
-        ]));
+        ])));
         let r = bif_erts_internal_gather_alloc_histograms_inner(dummy_arg).unwrap();
         assert_eq!(
             r,
@@ -3407,14 +3422,14 @@ mod tests {
     /// instrument:carriers/1 treats 0 as {error, not_enabled}.
     #[test]
     fn gather_carrier_info_returns_zero() {
-        let dummy_arg = Term(Repr::Tuple(vec![
+        let dummy_arg = Term(Repr::Tuple(Box::new(vec![
             atom_named("binary_alloc"),
             int(0),
             int(14),
             int(512),
             int(0),
             nil(),
-        ]));
+        ])));
         let r = bif_erts_internal_gather_carrier_info_inner(dummy_arg).unwrap();
         assert_eq!(r, int(0), "gather_carrier_info must return 0 (no messages)");
     }
@@ -3518,10 +3533,10 @@ mod tests {
     fn abort_pending_connection_any_args_returns_true() {
         // Non-atom conn_id (tuple shaped like real OTP output from new_connection)
         let node = atom_named("far_node@rack42");
-        let conn_id = Term(Repr::Tuple(vec![
+        let conn_id = Term(Repr::Tuple(Box::new(vec![
             int(7),
             atom_named("dist_handle_placeholder"),
-        ]));
+        ])));
         let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
         assert_eq!(
             r,
@@ -3606,9 +3621,9 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+            Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(erl_pid))))
         };
-        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        let opts = Term(Repr::Tuple(Box::new(vec![int(0), int(6)])));
         let r = bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, opts).unwrap();
         if let Repr::Tuple(elems) = &r.0 {
             assert_eq!(elems.len(), 2, "create_dist_channel must return a 2-tuple");
@@ -3629,9 +3644,9 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+            Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(erl_pid))))
         };
-        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        let opts = Term(Repr::Tuple(Box::new(vec![int(0), int(6)])));
         assert!(
             bif_erts_internal_create_dist_channel_inner(int(42), ctrlr_pid, opts).is_err(),
             "non-atom node must raise badarg"
@@ -3642,7 +3657,7 @@ mod tests {
     #[test]
     fn create_dist_channel_non_pid_port_ctrlr_is_badarg() {
         let node = atom_named("other_node@host");
-        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        let opts = Term(Repr::Tuple(Box::new(vec![int(0), int(6)])));
         assert!(
             bif_erts_internal_create_dist_channel_inner(node, int(99), opts).is_err(),
             "non-pid/non-port DistCtrlr must raise badarg"
@@ -3656,10 +3671,10 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+            Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(erl_pid))))
         };
         // 3-element tuple is not a valid 2-tuple opts.
-        let bad_opts = Term(Repr::Tuple(vec![int(0), int(6), int(1)]));
+        let bad_opts = Term(Repr::Tuple(Box::new(vec![int(0), int(6), int(1)])));
         assert!(
             bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, bad_opts).is_err(),
             "non-2-tuple opts must raise badarg"
@@ -3849,11 +3864,11 @@ mod tests {
     /// spawn_init/1 is a stub that returns ok.
     #[test]
     fn spawn_init_returns_ok() {
-        let mfa = Term(Repr::Tuple(vec![
+        let mfa = Term(Repr::Tuple(Box::new(vec![
             atom_named("my_mod"),
             atom_named("my_fun"),
             nil(),
-        ]));
+        ])));
         let r = bif_erts_internal_spawn_init_inner(mfa).unwrap();
         assert_eq!(r, atom_named("ok"), "spawn_init must return ok");
     }
@@ -4065,10 +4080,10 @@ mod tests {
     /// OTP source: `erts/preloaded/src/erts_internal.erl:183`.
     #[test]
     fn open_port_off_slot_stub_returns_badarg() {
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_named("spawn_executable"),
-            Term(Repr::Binary(b"/bin/true".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/bin/true".to_vec()))),
+        ])));
         let result = bif_erts_internal_open_port_inner(port_name, nil());
         assert!(
             result.is_err(),
@@ -4087,7 +4102,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let result = bif_erts_internal_port_close_inner(port_term);
         assert!(
             result.is_err(),
@@ -4105,10 +4120,10 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let result = bif_erts_internal_port_command_inner(
             port_term,
-            Term(Repr::Binary(b"hello".to_vec())),
+            Term(Repr::Binary(Box::new(b"hello".to_vec()))),
             nil(),
         );
         assert!(
@@ -4127,7 +4142,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let result = bif_erts_internal_port_info_2_inner(port_term, atom_named("id"));
         assert!(
             result.is_err(),
@@ -4148,9 +4163,12 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
-        let result =
-            bif_erts_internal_port_control_inner(port_term, int(0), Term(Repr::Binary(vec![])));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
+        let result = bif_erts_internal_port_control_inner(
+            port_term,
+            int(0),
+            Term(Repr::Binary(Box::default())),
+        );
         assert!(
             result.is_err(),
             "erts_internal:port_control/3 must return badarg (no driver substrate)"
@@ -4170,7 +4188,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let result = bif_erts_internal_port_call_inner(port_term, int(0), nil());
         assert!(
             result.is_err(),
@@ -4188,7 +4206,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let result = bif_erts_internal_port_info_1_inner(port_term);
         assert!(
             result.is_err(),
@@ -4227,11 +4245,11 @@ mod tests {
     /// OTP source: `erts/preloaded/src/erts_internal.erl:1197`.
     #[test]
     fn notify_breakpoint_hit_3_returns_ok() {
-        let mfa = Term(Repr::Tuple(vec![
+        let mfa = Term(Repr::Tuple(Box::new(vec![
             atom_named("my_module"),
             atom_named("my_fun"),
             Term(Repr::Int(0)),
-        ]));
+        ])));
         let line = Term(Repr::Int(42));
         let resume_action = atom_named("dummy_closure");
         let result =
@@ -4253,10 +4271,10 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let port_term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(fake_erl_port))));
         let n: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
-            n, 1, 0, 0,
+        let pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+            erly_symbols::Pid::new(n, 1, 0, 0),
         ))));
         let result = bif_erts_internal_port_connect_inner(port_term, pid_term);
         assert!(

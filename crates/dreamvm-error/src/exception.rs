@@ -248,7 +248,7 @@ impl Exception {
     /// `erts/emulator/beam/beam_common.c:754,766-768`.
     pub fn badmatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
         let tag = Term(Repr::Atom(interner.intern("badmatch")));
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 5)
     }
 
@@ -259,7 +259,7 @@ impl Exception {
     /// `erts/emulator/beam/beam_common.c:755,766-768`.
     pub fn case_clause<I: AtomInterner>(interner: &I, v: Term) -> Self {
         let tag = Term(Repr::Atom(interner.intern("case_clause")));
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 7)
     }
 
@@ -270,7 +270,7 @@ impl Exception {
     /// `erts/emulator/beam/beam_common.c:757,766-768`.
     pub fn badfun<I: AtomInterner>(interner: &I, v: Term) -> Self {
         let tag = Term(Repr::Atom(interner.intern("badfun")));
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 10)
     }
 
@@ -281,8 +281,8 @@ impl Exception {
     /// `erts/emulator/beam/beam_common.c:758,766-768`.
     pub fn badarity<I: AtomInterner>(interner: &I, fun: Term, args: Term) -> Self {
         let tag = Term(Repr::Atom(interner.intern("badarity")));
-        let inner = Term(Repr::Tuple(vec![fun, args]));
-        let value = Term(Repr::Tuple(vec![tag, inner]));
+        let inner = Term(Repr::Tuple(Box::new(vec![fun, args])));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, inner])));
         Self::error_with_code(value, 11)
     }
 
@@ -297,7 +297,7 @@ impl Exception {
     /// itself is a dispatch-loop mechanic in `dreamvm-interp`.
     pub fn nocatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
         let tag = Term(Repr::Atom(interner.intern("nocatch")));
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         // No pre-built code index; nocatch is a runtime promotion, not a
         // static BEAM exception code.
         let flags = ExceptionFlags::new()
@@ -330,7 +330,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badrecord").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 20)
     }
 
@@ -498,7 +498,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmatch").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 5)
     }
 
@@ -516,7 +516,7 @@ impl Exception {
             })
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 7)
     }
 
@@ -536,7 +536,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"try_clause").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 16)
     }
 
@@ -570,7 +570,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badfun").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, v]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, v])));
         Self::error_with_code(value, 10)
     }
 
@@ -587,8 +587,8 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badarity").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let inner = Term(Repr::Tuple(vec![fun, args]));
-        let value = Term(Repr::Tuple(vec![tag, inner]));
+        let inner = Term(Repr::Tuple(Box::new(vec![fun, args])));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, inner])));
         Self::error_with_code(value, 11)
     }
 
@@ -606,7 +606,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badkey").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, key]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, key])));
         Self::error_with_code(value, 19)
     }
 
@@ -624,7 +624,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmap").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term(Repr::Tuple(vec![tag, val]));
+        let value = Term(Repr::Tuple(Box::new(vec![tag, val])));
         Self::error_with_code(value, 18)
     }
 
@@ -779,7 +779,7 @@ impl Exception {
         // v0.1: stacktrace is always []. Full materialisation lands with
         // dreamvm-interp's try/catch implementation.
         let stacktrace = Term(Repr::Nil);
-        Term(Repr::Tuple(vec![class_atom, reason, stacktrace]))
+        Term(Repr::Tuple(Box::new(vec![class_atom, reason, stacktrace])))
     }
 }
 
@@ -869,7 +869,10 @@ mod tests {
         // valid, is_map()-true term. `SortedMap` has no `Default` impl so we
         // use a Tuple as a stand-in that is structurally distinguishable.
         // Actually Repr::Tuple with a tag is fine for round-trip identity.
-        let map = Term(Repr::Tuple(vec![Term(Repr::Int(99)), Term(Repr::Int(42))]));
+        let map = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Int(99)),
+            Term(Repr::Int(42)),
+        ])));
 
         let exc = Exception::error_3(reason.clone(), args.clone(), map.clone());
 

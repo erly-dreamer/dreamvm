@@ -19,7 +19,7 @@ use num_bigint::BigInt as NumBigInt;
 pub(crate) fn as_bigint(t: &Term) -> Option<NumBigInt> {
     match &t.0 {
         Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some(n.clone()),
+        Repr::BigInt(n) => Some((**n).clone()),
         _ => None,
     }
 }

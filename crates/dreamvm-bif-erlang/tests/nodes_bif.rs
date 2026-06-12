@@ -184,14 +184,20 @@ fn nodes_2_visible_with_empty_opts_is_empty() {
 fn nodes_2_this_wraps_self_with_empty_info_map() {
     let r = call("nodes", 2, &[atom_term("this"), empty_map()]).unwrap();
     // Expected: [{nonode@nohost, #{}}].
-    let entry = Term(Repr::Tuple(vec![atom_term("nonode@nohost"), empty_map()]));
+    let entry = Term(Repr::Tuple(Box::new(vec![
+        atom_term("nonode@nohost"),
+        empty_map(),
+    ])));
     assert_eq!(r, list_of(&[entry]));
 }
 
 #[test]
 fn nodes_2_known_wraps_self_with_empty_info_map() {
     let r = call("nodes", 2, &[atom_term("known"), empty_map()]).unwrap();
-    let entry = Term(Repr::Tuple(vec![atom_term("nonode@nohost"), empty_map()]));
+    let entry = Term(Repr::Tuple(Box::new(vec![
+        atom_term("nonode@nohost"),
+        empty_map(),
+    ])));
     assert_eq!(r, list_of(&[entry]));
 }
 

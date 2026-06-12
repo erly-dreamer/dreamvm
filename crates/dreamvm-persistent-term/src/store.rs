@@ -77,7 +77,7 @@ fn term_heap_words(term: &Term) -> usize {
             // OTP: `ERTS_TUPLE_SIZE(N) = N + 1`.
             Repr::Tuple(elems) => {
                 words += 1 + elems.len();
-                for e in elems {
+                for e in elems.iter() {
                     stack.push(e);
                 }
             }

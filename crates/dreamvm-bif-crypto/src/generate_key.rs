@@ -120,12 +120,12 @@ fn build_list(items: Vec<Term>) -> Term {
 
 /// Build a 2-tuple Term.
 fn make_tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b]))
+    Term(Repr::Tuple(Box::new(vec![a, b])))
 }
 
 /// Encode a `BigUint` as a big-endian binary `Term`.
 fn biguint_to_term(n: &BigUint) -> Term {
-    Term(Repr::Binary(n.to_bytes_be()))
+    Term(Repr::Binary(Box::new(n.to_bytes_be())))
 }
 
 /// Encode a `BigUint` as a fixed-width big-endian binary `Term`.
@@ -134,11 +134,11 @@ fn biguint_to_term(n: &BigUint) -> Term {
 fn biguint_to_fixed_term(n: &BigUint, width: usize) -> Term {
     let raw = n.to_bytes_be();
     if raw.len() >= width {
-        Term(Repr::Binary(raw))
+        Term(Repr::Binary(Box::new(raw)))
     } else {
         let mut padded = vec![0u8; width - raw.len()];
         padded.extend_from_slice(&raw);
-        Term(Repr::Binary(padded))
+        Term(Repr::Binary(Box::new(padded)))
     }
 }
 
@@ -185,7 +185,7 @@ fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
     } else {
         let bytes = match &priv_term.0 {
             Repr::Binary(b) => b.clone(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -200,7 +200,10 @@ fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
     let priv_term = biguint_to_fixed_term(&priv_scalar, 32);
 
-    Ok(make_tuple2(Term(Repr::Binary(pub_bytes)), priv_term))
+    Ok(make_tuple2(
+        Term(Repr::Binary(Box::new(pub_bytes))),
+        priv_term,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -216,7 +219,7 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
     } else {
         let bytes = match &priv_term.0 {
             Repr::Binary(b) => b.clone(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
         };
         SecretKey::from_slice(&bytes)
             .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
@@ -231,7 +234,10 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
     let priv_term = biguint_to_fixed_term(&priv_scalar, 48);
 
-    Ok(make_tuple2(Term(Repr::Binary(pub_bytes)), priv_term))
+    Ok(make_tuple2(
+        Term(Repr::Binary(Box::new(pub_bytes))),
+        priv_term,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +265,7 @@ fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
     } else {
         let bytes = match &priv_term.0 {
             Repr::Binary(b) => b.clone(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+            _ => Box::new(key_integer_to_biguint(priv_term)?.to_bytes_be()),
         };
         let arr: [u8; 32] = bytes
             .as_slice()
@@ -276,8 +282,8 @@ fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_bytes = secret.to_bytes().to_vec();
 
     Ok(make_tuple2(
-        Term(Repr::Binary(pub_bytes)),
-        Term(Repr::Binary(priv_bytes)),
+        Term(Repr::Binary(Box::new(pub_bytes))),
+        Term(Repr::Binary(Box::new(priv_bytes))),
     ))
 }
 
@@ -291,11 +297,11 @@ fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> 
 
     let pub_bytes = match &others_pub.0 {
         Repr::Binary(b) => b.clone(),
-        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
+        _ => Box::new(key_integer_to_biguint(others_pub)?.to_bytes_be()),
     };
     let priv_bytes = match &my_priv.0 {
         Repr::Binary(b) => b.clone(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
     };
 
     let pub_arr: [u8; 32] = pub_bytes
@@ -311,7 +317,7 @@ fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> 
     let their_pub = PublicKey::from(pub_arr);
     let shared = secret.diffie_hellman(&their_pub);
 
-    Ok(Term(Repr::Binary(shared.as_bytes().to_vec())))
+    Ok(Term(Repr::Binary(Box::new(shared.as_bytes().to_vec()))))
 }
 
 /// Compute the P-256 / P-384 ECDH shared secret: the raw X-coordinate of the
@@ -326,7 +332,7 @@ fn ecdh_p256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
 
     let priv_bytes = match &my_priv.0 {
         Repr::Binary(b) => b.clone(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
     };
     let pub_bytes = match &others_pub.0 {
         Repr::Binary(b) => b.clone(),
@@ -338,7 +344,9 @@ fn ecdh_p256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
     let pk = PublicKey::from_sec1_bytes(&pub_bytes)
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
     let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term(Repr::Binary(shared.raw_secret_bytes().to_vec())))
+    Ok(Term(Repr::Binary(Box::new(
+        shared.raw_secret_bytes().to_vec(),
+    ))))
 }
 
 fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
@@ -347,7 +355,7 @@ fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
 
     let priv_bytes = match &my_priv.0 {
         Repr::Binary(b) => b.clone(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+        _ => Box::new(key_integer_to_biguint(my_priv)?.to_bytes_be()),
     };
     let pub_bytes = match &others_pub.0 {
         Repr::Binary(b) => b.clone(),
@@ -359,7 +367,9 @@ fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
     let pk = PublicKey::from_sec1_bytes(&pub_bytes)
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
     let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term(Repr::Binary(shared.raw_secret_bytes().to_vec())))
+    Ok(Term(Repr::Binary(Box::new(
+        shared.raw_secret_bytes().to_vec(),
+    ))))
 }
 
 /// Left-pad a big-endian scalar to `width` bytes (OTP accepts key_integer()
@@ -432,7 +442,7 @@ fn rsa_generate(params: &Term) -> Result<Term, Exception> {
         // occur with a freshly-generated key.  If it does, produce zero bytes
         // (the private-key will be invalid, but we do not panic on a BIF).
         let qinv_bytes = qinv_bi.to_biguint().unwrap_or_default().to_bytes_be();
-        let c = Term(Repr::Binary(qinv_bytes));
+        let c = Term(Repr::Binary(Box::new(qinv_bytes)));
         build_list(vec![e, n, d, p1, p2, e1, e2, c])
     } else {
         build_list(vec![e, n, d])
@@ -525,7 +535,7 @@ fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
         seed
     } else {
         match &priv_term.0 {
-            Repr::Binary(b) => b.clone(),
+            Repr::Binary(b) => (**b).clone(),
             _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
         }
     };
@@ -541,8 +551,8 @@ fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_bytes = seed_bytes;
 
     Ok(make_tuple2(
-        Term(Repr::Binary(pub_bytes)),
-        Term(Repr::Binary(priv_bytes)),
+        Term(Repr::Binary(Box::new(pub_bytes))),
+        Term(Repr::Binary(Box::new(priv_bytes))),
     ))
 }
 

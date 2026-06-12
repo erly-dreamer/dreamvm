@@ -57,9 +57,9 @@ fn badarg() -> Exception {
 pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let data_atom = atom_term("data");
-    let bin_term = Term(Repr::Binary(data));
-    let inner = Term(Repr::Tuple(vec![data_atom, bin_term]));
-    Term(Repr::Tuple(vec![port_term, inner]))
+    let bin_term = Term(Repr::Binary(Box::new(data)));
+    let inner = Term(Repr::Tuple(Box::new(vec![data_atom, bin_term])));
+    Term(Repr::Tuple(Box::new(vec![port_term, inner])))
 }
 
 /// Build `{Port, eof}`.
@@ -68,7 +68,7 @@ pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>) -> Term {
 pub fn port_eof_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let eof = atom_term("eof");
-    Term(Repr::Tuple(vec![port_term, eof]))
+    Term(Repr::Tuple(Box::new(vec![port_term, eof])))
 }
 
 /// Build `{Port, closed}`.
@@ -77,7 +77,7 @@ pub fn port_eof_message(port_id: &ErlPort) -> Term {
 pub fn port_closed_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let closed = atom_term("closed");
-    Term(Repr::Tuple(vec![port_term, closed]))
+    Term(Repr::Tuple(Box::new(vec![port_term, closed])))
 }
 
 /// Build `{Port, {exit_status, N}}`.
@@ -87,8 +87,8 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let exit_status_atom = atom_term("exit_status");
     let status_term = Term::from(status as i64);
-    let inner = Term(Repr::Tuple(vec![exit_status_atom, status_term]));
-    Term(Repr::Tuple(vec![port_term, inner]))
+    let inner = Term(Repr::Tuple(Box::new(vec![exit_status_atom, status_term])));
+    Term(Repr::Tuple(Box::new(vec![port_term, inner])))
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 /// `opts` is a proper Erlang list of `{args, [...]}`, `{cd, Dir}`, `binary`,
 /// `eof`, `exit_status`. Unknown options raise `badarg`.
 ///
-/// Returns `Term(Repr::Port(...))` on success.
+/// Returns `Term(Repr::Port(Box::new(...)))` on success.
 ///
 /// Raises `error:badarg` on invalid arguments or if the OS process cannot be
 /// spawned.
@@ -422,7 +422,7 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
 
 /// Write `data` to a port's stdin.
 ///
-/// `port_term` must be a `Repr::Port(...)` term.
+/// `port_term` must be a `Repr::Port(Box::new(...))` term.
 /// `data` must be a binary or a proper iolist of binaries/bytes.
 ///
 /// Returns `Ok(BifReturn::Trap(future))` on the scheduler hot path (parks the
@@ -530,7 +530,9 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
         info_pair("id", Term::from(port.id.id() as i64)),
         info_pair(
             "connected",
-            Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
+            Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+                port.owner_pid.clone(),
+            )))),
         ),
         // input/output: bytes transferred.  DREAM does not yet instrument
         // per-port byte counters; stub as 0 (matching OTP's prt->bytes_in /
@@ -598,7 +600,9 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
         // `connected` -- owner pid.
         // OTP: `erl_bif_info.c` line 3779: `ERTS_PORT_GET_CONNECTED(prt)`.
-        "connected" => Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
+        "connected" => Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+            port.owner_pid.clone(),
+        )))),
 
         // `id` -- port index (the low-bits numeric ID).
         // OTP: `erl_bif_info.c` line 3668: `internal_port_index(prt->common.id)`.
@@ -745,7 +749,7 @@ pub fn port_connect(
 pub fn port_connected_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let connected = atom_term("connected");
-    Term(Repr::Tuple(vec![port_term, connected]))
+    Term(Repr::Tuple(Box::new(vec![port_term, connected])))
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,7 +1012,7 @@ fn extract_port_id(t: &Term) -> Result<u64, Exception> {
 /// Convert a `Term` to a `String` (accepts `Repr::Binary` or `Repr::Atom`).
 fn term_to_string(t: &Term) -> Result<String, Exception> {
     match &t.0 {
-        Repr::Binary(b) => String::from_utf8(b.clone()).map_err(|_| badarg()),
+        Repr::Binary(b) => String::from_utf8((**b).clone()).map_err(|_| badarg()),
         Repr::Atom(a) => Ok(a.atom().as_str().to_string()),
         // Charlist: a proper list of unicode codepoints (integers).
         // OTP's open_port accepts charlists for the path in
@@ -1084,7 +1088,7 @@ fn list_to_strings(t: &Term) -> Result<Vec<String>, Exception> {
 
 /// Build a `{Key, Value}` 2-tuple.
 fn info_pair(key: &str, value: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_term(key), value]))
+    Term(Repr::Tuple(Box::new(vec![atom_term(key), value])))
 }
 
 /// Build an Erlang charlist (proper list of unicode codepoint integers) from a
@@ -1124,10 +1128,10 @@ mod tests {
     }
 
     fn make_cat_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/bin/cat".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/bin/cat".to_vec()))),
+        ])));
         open_port(port_name, Term(Repr::Nil), test_owner(), table, handle).expect("open_port")
     }
 
@@ -1166,15 +1170,15 @@ mod tests {
     fn make_echo_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
         // {spawn_executable, "/bin/echo"} with {args, ["hello"]}
         let args_list = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(b"hello".to_vec())),
+            Term(Repr::Binary(Box::new(b"hello".to_vec()))),
             Term(Repr::Nil),
         ))));
-        let args_opt = Term(Repr::Tuple(vec![atom_term("args"), args_list]));
+        let args_opt = Term(Repr::Tuple(Box::new(vec![atom_term("args"), args_list])));
         let opts = Term(Repr::Cons(Box::new((args_opt, Term(Repr::Nil)))));
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/bin/echo".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/bin/echo".to_vec()))),
+        ])));
         open_port(port_name, opts, test_owner(), table, handle).expect("open_port echo")
     }
 
@@ -1199,10 +1203,10 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         // {bad_type, "/bin/cat"} is not a valid port name.
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("bad_type"),
-            Term(Repr::Binary(b"/bin/cat".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/bin/cat".to_vec()))),
+        ])));
         let result = open_port(
             port_name,
             Term(Repr::Nil),
@@ -1217,10 +1221,10 @@ mod tests {
     fn open_port_nonexistent_executable_raises_badarg() {
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/nonexistent/program".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/nonexistent/program".to_vec()))),
+        ])));
         let result = open_port(
             port_name,
             Term(Repr::Nil),
@@ -1236,10 +1240,10 @@ mod tests {
         // {spawn, "echo hello"} must invoke /bin/sh and produce "hello\n".
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn"),
-            Term(Repr::Binary(b"echo hello".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"echo hello".to_vec()))),
+        ])));
         let port_term = open_port(
             port_name,
             Term(Repr::Nil),
@@ -1282,17 +1286,17 @@ mod tests {
         // {args, [...]} with {spawn, Cmd} must raise badarg.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn"),
-            Term(Repr::Binary(b"echo hello".to_vec())),
-        ]));
-        let args_opt = Term(Repr::Tuple(vec![
+            Term(Repr::Binary(Box::new(b"echo hello".to_vec()))),
+        ])));
+        let args_opt = Term(Repr::Tuple(Box::new(vec![
             atom_term("args"),
             Term(Repr::Cons(Box::new((
-                Term(Repr::Binary(b"ignored".to_vec())),
+                Term(Repr::Binary(Box::new(b"ignored".to_vec()))),
                 Term(Repr::Nil),
             )))),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((args_opt, Term(Repr::Nil)))));
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
         assert!(
@@ -1314,10 +1318,10 @@ mod tests {
         // `erts/preloaded/src/erlang.erl` line 7960 `hide` option docs.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/bin/sh".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/bin/sh".to_vec()))),
+        ])));
         let hide_opt = atom_term("hide");
         let opts = Term(Repr::Cons(Box::new((hide_opt, Term(Repr::Nil)))));
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
@@ -1342,10 +1346,10 @@ mod tests {
         // `erts/preloaded/src/erlang.erl` line 7974.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn"),
-            Term(Repr::Binary(b"true".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"true".to_vec()))),
+        ])));
         let use_stdio_opt = atom_term("use_stdio");
         let opts = Term(Repr::Cons(Box::new((use_stdio_opt, Term(Repr::Nil)))));
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
@@ -1364,10 +1368,10 @@ mod tests {
         // `erts/preloaded/src/erlang.erl` line 7975.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn"),
-            Term(Repr::Binary(b"true".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"true".to_vec()))),
+        ])));
         let nouse_stdio_opt = atom_term("nouse_stdio");
         let opts = Term(Repr::Cons(Box::new((nouse_stdio_opt, Term(Repr::Nil)))));
         let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
@@ -1386,12 +1390,15 @@ mod tests {
         // OTP: `rebar_utils:sh/2` in the rebar3 source.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn"),
-            Term(Repr::Binary(b"true".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"true".to_vec()))),
+        ])));
         // Build the option list from the tail inward.
-        let line_opt = Term(Repr::Tuple(vec![atom_term("line"), Term::from(16384i64)]));
+        let line_opt = Term(Repr::Tuple(Box::new(vec![
+            atom_term("line"),
+            Term::from(16384i64),
+        ])));
         let opts = build_list(vec![
             atom_term("exit_status"),
             line_opt,
@@ -1421,17 +1428,17 @@ mod tests {
         // `erts/preloaded/src/erlang.erl` line 7960 `env` option.
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/usr/bin/env".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/usr/bin/env".to_vec()))),
+        ])));
         // Build [{env, [{"DREAM_TEST_VAR", "bar"}]}]
-        let kv_pair = Term(Repr::Tuple(vec![
-            Term(Repr::Binary(b"DREAM_TEST_VAR".to_vec())),
-            Term(Repr::Binary(b"bar".to_vec())),
-        ]));
+        let kv_pair = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Binary(Box::new(b"DREAM_TEST_VAR".to_vec()))),
+            Term(Repr::Binary(Box::new(b"bar".to_vec()))),
+        ])));
         let kv_list = Term(Repr::Cons(Box::new((kv_pair, Term(Repr::Nil)))));
-        let env_opt = Term(Repr::Tuple(vec![atom_term("env"), kv_list]));
+        let env_opt = Term(Repr::Tuple(Box::new(vec![atom_term("env"), kv_list])));
         let opts = Term(Repr::Cons(Box::new((env_opt, Term(Repr::Nil)))));
 
         let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
@@ -1480,17 +1487,17 @@ mod tests {
 
         let handle = local_handle();
         let mut table = PortTable::new();
-        let port_name = Term(Repr::Tuple(vec![
+        let port_name = Term(Repr::Tuple(Box::new(vec![
             atom_term("spawn_executable"),
-            Term(Repr::Binary(b"/usr/bin/env".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"/usr/bin/env".to_vec()))),
+        ])));
         // Build [{env, [{"PATH", false}]}]
-        let kv_pair = Term(Repr::Tuple(vec![
-            Term(Repr::Binary(b"PATH".to_vec())),
+        let kv_pair = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Binary(Box::new(b"PATH".to_vec()))),
             atom_term("false"),
-        ]));
+        ])));
         let kv_list = Term(Repr::Cons(Box::new((kv_pair, Term(Repr::Nil)))));
-        let env_opt = Term(Repr::Tuple(vec![atom_term("env"), kv_list]));
+        let env_opt = Term(Repr::Tuple(Box::new(vec![atom_term("env"), kv_list])));
         let opts = Term(Repr::Cons(Box::new((env_opt, Term(Repr::Nil)))));
 
         let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
@@ -1537,7 +1544,7 @@ mod tests {
         // Enter the runtime context so `trap_io` inside `Port::write` can
         // find the current handle and drive the write synchronously via
         // `block_on` (the off-slot fallback path).
-        let data = Term(Repr::Binary(b"ping\n".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"ping\n".to_vec())));
         let result = {
             let _guard = handle.enter();
             port_command(port_term, data, &mut table)
@@ -1568,7 +1575,7 @@ mod tests {
         };
         table.close_port(port_id, &handle);
 
-        let data = Term(Repr::Binary(b"hello".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"hello".to_vec())));
         let result = port_command(port_term, data, &mut table);
         assert!(
             result.is_err(),
@@ -1581,7 +1588,7 @@ mod tests {
         let mut table = PortTable::new();
         let result = port_command(
             atom_term("not_a_port"),
-            Term(Repr::Binary(b"data".to_vec())),
+            Term(Repr::Binary(Box::new(b"data".to_vec()))),
             &mut table,
         );
         assert!(result.is_err());
@@ -1786,7 +1793,9 @@ mod tests {
             let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
             erly_symbols::Pid::new(node, 42, 0, 0)
         };
-        let new_owner_term = Term(Repr::Pid(dreamvm_term::Pid::new(new_owner_pid.clone())));
+        let new_owner_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+            new_owner_pid.clone(),
+        ))));
 
         let (result, info) = port_connect(port_term.clone(), new_owner_term, &mut table)
             .expect("port_connect must succeed");
@@ -2062,7 +2071,7 @@ mod tests {
 
     #[test]
     fn flatten_iodata_binary() {
-        let t = Term(Repr::Binary(b"hello".to_vec()));
+        let t = Term(Repr::Binary(Box::new(b"hello".to_vec())));
         let result = flatten_iodata(t).expect("flatten binary");
         assert_eq!(result, b"hello");
     }
@@ -2070,9 +2079,9 @@ mod tests {
     #[test]
     fn flatten_iodata_list_of_binaries() {
         let list = Term(Repr::Cons(Box::new((
-            Term(Repr::Binary(b"hel".to_vec())),
+            Term(Repr::Binary(Box::new(b"hel".to_vec()))),
             Term(Repr::Cons(Box::new((
-                Term(Repr::Binary(b"lo".to_vec())),
+                Term(Repr::Binary(Box::new(b"lo".to_vec()))),
                 Term(Repr::Nil),
             )))),
         ))));
@@ -2099,7 +2108,7 @@ mod tests {
         // Simulate a scheduler slot.
         dreamvm_resources::async_bif::set_current_pid(fake_pid);
 
-        let data = Term(Repr::Binary(b"ping\n".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"ping\n".to_vec())));
         let result = {
             let _guard = handle.enter();
             port_command(port_term, data, &mut table)
@@ -2125,7 +2134,7 @@ mod tests {
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
 
-        let data = Term(Repr::Binary(b"ping\n".to_vec()));
+        let data = Term(Repr::Binary(Box::new(b"ping\n".to_vec())));
         let result = {
             let _guard = handle.enter();
             port_command(port_term, data, &mut table)
@@ -2179,16 +2188,16 @@ mod tests {
     }
 
     fn make_pid_term(pid: &ErlPid) -> Term {
-        Term(Repr::Pid(dreamvm_term::Pid::new(pid.clone())))
+        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid.clone()))))
     }
 
     /// Build the bang-op connect message: `{OldOwner, {connect, NewOwner}}`.
     fn connect_msg(old_owner: &ErlPid, new_owner: &ErlPid) -> Term {
-        let inner = Term(Repr::Tuple(vec![
+        let inner = Term(Repr::Tuple(Box::new(vec![
             atom_term("connect"),
             make_pid_term(new_owner),
-        ]));
-        Term(Repr::Tuple(vec![make_pid_term(old_owner), inner]))
+        ])));
+        Term(Repr::Tuple(Box::new(vec![make_pid_term(old_owner), inner])))
     }
 
     #[test]

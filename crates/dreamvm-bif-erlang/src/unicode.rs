@@ -317,7 +317,7 @@ fn flatten_chardata_latin1(data: &Term, out: &mut Vec<i64>) -> Result<(), Except
             Ok(())
         }
         Repr::Binary(bytes) => {
-            for &b in bytes {
+            for &b in bytes.iter() {
                 out.push(b as i64);
             }
             Ok(())
@@ -416,7 +416,7 @@ mod tests {
     /// OTP C source: `erts/emulator/beam/erl_unicode.c:unicode_bin_is_7bit_1`.
     #[test]
     fn bin_is_7bit_true_for_all_low_bytes() {
-        let bin = Term(Repr::Binary(vec![1u8, 2, 127]));
+        let bin = Term(Repr::Binary(Box::new(vec![1u8, 2, 127])));
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
@@ -430,7 +430,7 @@ mod tests {
     /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`.
     #[test]
     fn bin_is_7bit_false_for_high_byte() {
-        let bin = Term(Repr::Binary(vec![1u8, 2, 128]));
+        let bin = Term(Repr::Binary(Box::new(vec![1u8, 2, 128])));
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
@@ -444,7 +444,7 @@ mod tests {
     /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<>>)` -> `true`.
     #[test]
     fn bin_is_7bit_true_for_empty_binary() {
-        let bin = Term(Repr::Binary(vec![]));
+        let bin = Term(Repr::Binary(Box::default()));
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),
@@ -472,7 +472,7 @@ mod tests {
     /// `bin_is_7bit/1` returns `false` for byte value 128 (0x80, first high bit set).
     #[test]
     fn bin_is_7bit_false_for_byte_128() {
-        let bin = Term(Repr::Binary(vec![128u8]));
+        let bin = Term(Repr::Binary(Box::new(vec![128u8])));
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "false"),
@@ -484,7 +484,7 @@ mod tests {
     /// `bin_is_7bit/1` returns `true` for byte value 127 (0x7F, last 7-bit value).
     #[test]
     fn bin_is_7bit_true_for_byte_127() {
-        let bin = Term(Repr::Binary(vec![127u8]));
+        let bin = Term(Repr::Binary(Box::new(vec![127u8])));
         let r = bif_bin_is_7bit_1_inner(bin).unwrap();
         assert!(
             matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "true"),

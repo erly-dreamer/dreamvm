@@ -63,7 +63,7 @@ fn int(n: i64) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b]))
+    Term(Repr::Tuple(Box::new(vec![a, b])))
 }
 
 // ---------------------------------------------------------------------------

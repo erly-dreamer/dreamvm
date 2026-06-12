@@ -99,7 +99,7 @@ fn parse_arg_for_function(function: &str, s: &str) -> Term {
         "encode" => parse_encode_arg(s),
         "decode" => {
             // Decode arg is the raw JSON text; wrap as Binary.
-            Term(Repr::Binary(s.as_bytes().to_vec()))
+            Term(Repr::Binary(Box::new(s.as_bytes().to_vec())))
         }
         other => panic!("unknown function in oracle entry: {other}"),
     }
@@ -126,7 +126,7 @@ fn parse_encode_arg(s: &str) -> Term {
         return make_atom(rest);
     }
     if let Some(rest) = s.strip_prefix("binary:") {
-        return Term(Repr::Binary(rest.as_bytes().to_vec()));
+        return Term(Repr::Binary(Box::new(rest.as_bytes().to_vec())));
     }
     if let Some(rest) = s.strip_prefix("list_of_int:") {
         // Format: "[N1,N2,...]" -- parse comma-separated integers inside brackets.
@@ -154,7 +154,7 @@ fn parse_encode_arg(s: &str) -> Term {
                     .unwrap_or_else(|_| panic!("invalid byte in binary_bytes: {s}"))
             })
             .collect();
-        return Term(Repr::Binary(bytes));
+        return Term(Repr::Binary(Box::new(bytes)));
     }
     if let Some(rest) = s.strip_prefix("tuple_ints:") {
         let ints: Vec<Term> = rest
@@ -167,7 +167,7 @@ fn parse_encode_arg(s: &str) -> Term {
                 )
             })
             .collect();
-        return Term(Repr::Tuple(ints));
+        return Term(Repr::Tuple(Box::new(ints)));
     }
     if let Some(rest) = s.strip_prefix("bigint:") {
         let big = num_bigint::BigInt::from_str(rest)
@@ -202,7 +202,7 @@ fn parse_encode_arg(s: &str) -> Term {
         let val: i64 = val_str
             .parse()
             .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv: {s}"));
-        let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
+        let key = Term(Repr::Binary(Box::new(key_str.as_bytes().to_vec())));
         return Term::map_from_pairs(vec![(key, Term::from(val))]);
     }
     match s {
@@ -264,8 +264,11 @@ fn parse_expected_reason(s: &str) -> ExpectedReason {
         let (atom_name, text) = rest
             .split_once('=')
             .unwrap_or_else(|| panic!("invalid tuple_atom_binary reason: {s}"));
-        let detail = Term(Repr::Binary(text.as_bytes().to_vec()));
-        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), detail])));
+        let detail = Term(Repr::Binary(Box::new(text.as_bytes().to_vec())));
+        return ExpectedReason::Exact(Term(Repr::Tuple(Box::new(vec![
+            make_atom(atom_name),
+            detail,
+        ]))));
     }
     if let Some(rest) = s.strip_prefix("tuple_atom_binbytes:") {
         let (atom_name, bytes_str) = rest
@@ -279,8 +282,11 @@ fn parse_expected_reason(s: &str) -> ExpectedReason {
                     .unwrap_or_else(|_| panic!("invalid byte in tuple_atom_binbytes: {s}"))
             })
             .collect();
-        let detail = Term(Repr::Binary(bytes));
-        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), detail])));
+        let detail = Term(Repr::Binary(Box::new(bytes)));
+        return ExpectedReason::Exact(Term(Repr::Tuple(Box::new(vec![
+            make_atom(atom_name),
+            detail,
+        ]))));
     }
     if let Some(rest) = s.strip_prefix("tuple_atom_int:") {
         let (atom_name, int_str) = rest
@@ -289,7 +295,10 @@ fn parse_expected_reason(s: &str) -> ExpectedReason {
         let n: i64 = int_str
             .parse()
             .unwrap_or_else(|_| panic!("invalid int in tuple_atom_int: {s}"));
-        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), Term::from(n)])));
+        return ExpectedReason::Exact(Term(Repr::Tuple(Box::new(vec![
+            make_atom(atom_name),
+            Term::from(n),
+        ]))));
     }
     if let Some(rest) = s.strip_prefix("tuple_atom_bigint:") {
         let (atom_name, big_str) = rest
@@ -297,10 +306,10 @@ fn parse_expected_reason(s: &str) -> ExpectedReason {
             .unwrap_or_else(|| panic!("invalid tuple_atom_bigint reason: {s}"));
         let big = num_bigint::BigInt::from_str(big_str)
             .unwrap_or_else(|_| panic!("invalid bigint in tuple_atom_bigint: {s}"));
-        return ExpectedReason::Exact(Term(Repr::Tuple(vec![
+        return ExpectedReason::Exact(Term(Repr::Tuple(Box::new(vec![
             make_atom(atom_name),
             Term::bigint(big),
-        ])));
+        ]))));
     }
     if let Some(rest) = s.strip_prefix("tuple_atom_tuple_ints:") {
         let (atom_name, ints_str) = rest
@@ -316,8 +325,11 @@ fn parse_expected_reason(s: &str) -> ExpectedReason {
                 )
             })
             .collect();
-        let inner = Term(Repr::Tuple(ints));
-        return ExpectedReason::Exact(Term(Repr::Tuple(vec![make_atom(atom_name), inner])));
+        let inner = Term(Repr::Tuple(Box::new(ints)));
+        return ExpectedReason::Exact(Term(Repr::Tuple(Box::new(vec![
+            make_atom(atom_name),
+            inner,
+        ]))));
     }
     panic!("unsupported expected_reason notation {s:?} in jiffy oracle");
 }
@@ -368,7 +380,9 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
         "decode" => {
             // Expected is an Erlang term.
             if let Some(rest) = s.strip_prefix("binary:") {
-                return ExpectedOutcome::Term(Term(Repr::Binary(rest.as_bytes().to_vec())));
+                return ExpectedOutcome::Term(Term(Repr::Binary(Box::new(
+                    rest.as_bytes().to_vec(),
+                ))));
             }
             if let Some(rest) = s.strip_prefix("binary_bytes:") {
                 // Non-ASCII / non-printable binary: decimal byte values separated by '.'.
@@ -380,7 +394,7 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                         })
                     })
                     .collect();
-                return ExpectedOutcome::Term(Term(Repr::Binary(bytes)));
+                return ExpectedOutcome::Term(Term(Repr::Binary(Box::new(bytes))));
             }
             if let Some(rest) = s.strip_prefix("float:") {
                 let v: f64 = rest
@@ -398,7 +412,7 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                 let val: i64 = val_str
                     .parse()
                     .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
-                let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
+                let key = Term(Repr::Binary(Box::new(key_str.as_bytes().to_vec())));
                 return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, Term::from(val))]));
             }
             match s {
@@ -476,7 +490,7 @@ fn jiffy_oracle_passes() {
                 match outcome {
                     ExpectedOutcome::JsonBytes(expected_bytes) => {
                         let got_bytes = match &got.0 {
-                            Repr::Binary(b) => b.clone(),
+                            Repr::Binary(b) => (**b).clone(),
                             other => panic!(
                                 "oracle entry {:?}: expected Binary output, got {:?}",
                                 entry.name, other

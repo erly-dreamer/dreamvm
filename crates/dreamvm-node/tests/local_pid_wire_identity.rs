@@ -62,7 +62,7 @@ fn local_pid(id: u32) -> DreamPid {
 
 /// A DREAM `Term` wrapping a local pid, for nesting in a payload.
 fn pid_term(pid: &DreamPid) -> Term {
-    Term(Repr::Pid(pid.clone()))
+    Term(Repr::Pid(Box::new(pid.clone())))
 }
 
 /// An interned atom `Term` (interning so the index resolves; `dream_to_etf`
@@ -282,12 +282,12 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let tag = atom_term(&atom_table, "tag");
     let key = atom_term(&atom_table, "k"); // a non-pid map key, so the pid is the value
 
-    let payload = Term(Repr::Tuple(vec![
+    let payload = Term(Repr::Tuple(Box::new(vec![
         presence,
         Term::map_from_pairs(vec![(key, pid_term(&map_pid))]),
         Term(Repr::Cons(Box::new((pid_term(&list_pid), Term(Repr::Nil))))),
-        Term(Repr::Tuple(vec![tag, pid_term(&tuple_pid)])),
-    ]));
+        Term(Repr::Tuple(Box::new(vec![tag, pid_term(&tuple_pid)]))),
+    ])));
 
     let from = local_pid(20);
     node.send_reg(&peer_key, "peer_proc", &payload, &from)

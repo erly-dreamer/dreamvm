@@ -157,7 +157,7 @@ fn nolocal_exception(bad: Term) -> Exception {
         })
         .clone();
     let tag = Term::atom(tag_atom);
-    Exception::error(Term(Repr::Tuple(vec![tag, bad])))
+    Exception::error(Term(Repr::Tuple(Box::new(vec![tag, bad]))))
 }
 
 /// Build the DREAM-extension `error:{pg_error, <<msg>>}` exception for a
@@ -173,8 +173,8 @@ fn pg_error_exception(msg: &str) -> Exception {
         })
         .clone();
     let tag = Term::atom(tag_atom);
-    let msg = Term(Repr::Binary(msg.as_bytes().to_vec()));
-    Exception::error(Term(Repr::Tuple(vec![tag, msg])))
+    let msg = Term(Repr::Binary(Box::new(msg.as_bytes().to_vec())));
+    Exception::error(Term(Repr::Tuple(Box::new(vec![tag, msg]))))
 }
 
 fn rpc_exit_reason_is_badarg(reason: &erly_etf::Term) -> bool {

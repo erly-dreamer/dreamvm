@@ -233,10 +233,10 @@ fn error_einval() -> Term {
 }
 
 fn error_term(reason: Atom) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(Atom::from_utf8(b"error").expect("static atom")),
         Term::atom(reason),
-    ]))
+    ])))
 }
 
 fn errno_to_str(e: rustix::io::Errno) -> &'static str {

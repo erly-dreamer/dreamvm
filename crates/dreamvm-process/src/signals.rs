@@ -181,11 +181,11 @@ impl MonitorRef {
 /// `s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);`
 fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
     let exit_atom_idx = atom_table.intern("EXIT").expect("atom table cap exceeded");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(exit_atom_idx)),
-        Term(Repr::Pid(from_pid.clone())),
+        Term(Repr::Pid(Box::new(from_pid.clone()))),
         reason,
-    ]))
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +650,7 @@ fn is_down_for_ref(term: &Term, target_ref: &Ref) -> bool {
         {
             // Check the ref matches.
             if let Repr::Ref(r) = &elems[1].0
-                && r == target_ref
+                && r.as_ref() == target_ref
             {
                 return true;
             }
@@ -1320,13 +1320,13 @@ mod tests {
 
         // Inject a 5-tuple with the matching ref but a non-'DOWN' tag atom.
         let down_ref = dreamvm_term::Ref::new(r.clone());
-        let not_down = Term(Repr::Tuple(vec![
+        let not_down = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(at.intern("DEFINITELY_NOT_DOWN").unwrap())),
-            Term(Repr::Ref(down_ref)),
+            Term(Repr::Ref(Box::new(down_ref))),
             Term(Repr::Atom(at.intern("process").unwrap())),
-            Term(Repr::Pid(target.pid.clone())),
+            Term(Repr::Pid(Box::new(target.pid.clone()))),
             Term(Repr::Atom(at.intern("normal").unwrap())),
-        ]));
+        ])));
         observer.push_with_token(not_down, None);
         assert_eq!(observer.mailbox.len(), 1);
 
@@ -1350,13 +1350,13 @@ mod tests {
         // Manually inject a DOWN message into the observer's mailbox
         // (simulating what exit_process would do).
         let down_ref = dreamvm_term::Ref::new(r.clone());
-        let down = Term(Repr::Tuple(vec![
+        let down = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(at.intern("DOWN").unwrap())),
-            Term(Repr::Ref(down_ref)),
+            Term(Repr::Ref(Box::new(down_ref))),
             Term(Repr::Atom(at.intern("process").unwrap())),
-            Term(Repr::Pid(target.pid.clone())),
+            Term(Repr::Pid(Box::new(target.pid.clone()))),
             Term(Repr::Atom(at.intern("normal").unwrap())),
-        ]));
+        ])));
         observer.push_with_token(down, None);
         assert_eq!(observer.mailbox.len(), 1);
 

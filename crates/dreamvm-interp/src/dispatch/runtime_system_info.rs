@@ -56,7 +56,7 @@ fn charlist_from_str(s: &str) -> Term {
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1`.
 pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(Box::new(elems)));
 
     match key {
         "otp_release" => Some(charlist_from_str(PINNED_OTP_MAJOR)),
@@ -429,7 +429,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // carries the current OS clock reading in nanoseconds, matching what
         // OTP's `os_mtime` / `os_stime` snapshot provides.
         "os_monotonic_time_source" => {
-            let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
+            let pair = |k: &str, v: Term| Term(Repr::Tuple(Box::new(vec![atom(k), v])));
             let cons_list = |pairs: Vec<Term>| -> Term {
                 let mut acc = Term(Repr::Nil);
                 for p in pairs.into_iter().rev() {
@@ -457,7 +457,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             ]))
         }
         "os_system_time_source" => {
-            let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
+            let pair = |k: &str, v: Term| Term(Repr::Tuple(Box::new(vec![atom(k), v])));
             let cons_list = |pairs: Vec<Term>| -> Term {
                 let mut acc = Term(Repr::Nil);
                 for p in pairs.into_iter().rev() {

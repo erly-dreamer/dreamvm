@@ -1090,7 +1090,7 @@ impl Scheduler {
             ),
         ]);
 
-        let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
+        let row = Term(Repr::Tuple(Box::new(vec![primary_key, primary_config])));
 
         // insert is &self (per-table lock only): read lock.
         let tid_term = dreamvm_ets::TableId(tid.0).to_term();
@@ -1197,8 +1197,12 @@ impl Scheduler {
             .read()
             .expect("ets registry lock poisoned");
         for app_key in [ca_key, pop_key] {
-            let key_tuple = Term(Repr::Tuple(vec![env.clone(), kernel.clone(), app_key]));
-            let row = Term(Repr::Tuple(vec![key_tuple, true_term.clone()]));
+            let key_tuple = Term(Repr::Tuple(Box::new(vec![
+                env.clone(),
+                kernel.clone(),
+                app_key,
+            ])));
+            let row = Term(Repr::Tuple(Box::new(vec![key_tuple, true_term.clone()])));
             let _ = ets.insert(&tid_term, &owner, row);
         }
     }
@@ -2109,7 +2113,7 @@ mod tests {
         let timer_ref = sched.process_table_mut().timers_mut().start(
             now,
             0,
-            Term(Repr::Pid(Pid::new(target_pid.clone()))),
+            Term(Repr::Pid(Box::new(Pid::new(target_pid.clone())))),
             Term::from(99i64),
             dreamvm_timer::DeliveryKind::Wrapped,
         );
@@ -3837,10 +3841,10 @@ mod tests {
 
         // The host (C3) builds the {Tag, Reply} term; here we stand in with a
         // simple tagged tuple so the assertion does not depend on ref minting.
-        let reply_term = DreamTerm(Repr::Tuple(vec![
+        let reply_term = DreamTerm(Repr::Tuple(Box::new(vec![
             DreamTerm(Repr::Int(7)),
             DreamTerm(Repr::Int(99)),
-        ]));
+        ])));
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::Reply {

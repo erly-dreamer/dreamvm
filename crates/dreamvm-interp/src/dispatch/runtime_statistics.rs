@@ -55,7 +55,7 @@ mod stats_last_call {
 /// OTP source: `erts/emulator/beam/bif.c::statistics_1`.
 pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(Box::new(elems)));
     let int = |n: i64| Term::from(n);
 
     // Wall-clock: milliseconds since VM start (monotonic epoch).

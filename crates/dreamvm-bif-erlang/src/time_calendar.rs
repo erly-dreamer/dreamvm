@@ -56,28 +56,28 @@ use crate::process::is_builtin_by_idx;
 
 /// Build a `{Year, Month, Day}` tuple.
 fn date_tuple(y: i64, m: i64, d: i64) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int(y)),
         Term(Repr::Int(m)),
         Term(Repr::Int(d)),
-    ]))
+    ])))
 }
 
 /// Build a `{Hour, Minute, Second}` tuple.
 fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int(h)),
         Term(Repr::Int(mi)),
         Term(Repr::Int(s)),
-    ]))
+    ])))
 }
 
 /// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
 fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         date_tuple(y, mo, d),
         time_tuple(h, mi, s),
-    ]))
+    ])))
 }
 
 /// Extract the six integer fields from a `{{Y,M,D},{H,Mi,S}}` term, returning
@@ -231,11 +231,11 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
         }
     }
     let (mega, secs, micros) = us_to_triple(us);
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int(mega)),
         Term(Repr::Int(secs)),
         Term(Repr::Int(micros)),
-    ])))
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -255,11 +255,11 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
 pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
     let us = os_system_time_us();
     let (mega, secs, micros) = us_to_triple(us);
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int(mega)),
         Term(Repr::Int(secs)),
         Term(Repr::Int(micros)),
-    ])))
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -558,7 +558,7 @@ mod tests {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "now/0 must return a 3-tuple");
-        for e in elems {
+        for e in elems.iter() {
             assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
         }
     }
@@ -591,7 +591,7 @@ mod tests {
             panic!("expected tuple")
         };
         assert_eq!(elems.len(), 3, "timestamp/0 must return a 3-tuple");
-        for e in elems {
+        for e in elems.iter() {
             assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
         }
     }

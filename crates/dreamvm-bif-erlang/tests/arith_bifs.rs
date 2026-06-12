@@ -376,7 +376,11 @@ fn div_i64_min_by_negative_one_promotes_to_bigint() {
     );
     let expected = NumBigInt::from(i64::MIN).neg();
     if let Repr::BigInt(actual) = &result.0 {
-        assert_eq!(actual, &expected, "value should be -i64::MIN = 2^63");
+        assert_eq!(
+            actual.as_ref(),
+            &expected,
+            "value should be -i64::MIN = 2^63"
+        );
     } else {
         panic!("expected BigInt");
     }
@@ -477,7 +481,7 @@ fn neg_i64_min_promotes_to_bigint() {
     let result = call("-", 1, &[int(i64::MIN)]).unwrap();
     assert!(matches!(result.0, Repr::BigInt(_)));
     if let Repr::BigInt(n) = &result.0 {
-        assert_eq!(n, &NumBigInt::from(i64::MIN).neg());
+        assert_eq!(n.as_ref(), &NumBigInt::from(i64::MIN).neg());
     }
 }
 

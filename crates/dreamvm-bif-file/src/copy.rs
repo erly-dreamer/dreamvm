@@ -324,13 +324,16 @@ fn posix_atom(p: PosixError) -> Atom {
 
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(atom_error),
         Term::atom(reason),
-    ]))
+    ])))
 }
 
 fn ok_int(n: i64) -> Term {
     let atom_ok = Atom::from_utf8(b"ok").expect("static atom");
-    Term(Repr::Tuple(vec![Term::atom(atom_ok), Term::from(n)]))
+    Term(Repr::Tuple(Box::new(vec![
+        Term::atom(atom_ok),
+        Term::from(n),
+    ])))
 }

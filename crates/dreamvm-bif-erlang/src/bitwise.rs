@@ -94,7 +94,7 @@ pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
 pub fn bif_bnot(a: Term) -> Result<Term, Exception> {
     match &a.0 {
         Repr::Int(x) => Ok(Term::from(!x)),
-        Repr::BigInt(n) => Ok(Term::bigint_or_int(!n.clone())),
+        Repr::BigInt(n) => Ok(Term::bigint_or_int(!(**n).clone())),
         _ => Err(Exception::badarith_no_interner()),
     }
 }

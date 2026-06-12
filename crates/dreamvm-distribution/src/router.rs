@@ -1725,24 +1725,24 @@ pub fn apply_events_to_table(
 
                 let msg = if ok {
                     // {spawn_reply, Ref, ok, Pid}
-                    Term(Repr::Tuple(vec![
+                    Term(Repr::Tuple(Box::new(vec![
                         Term(Repr::Atom(spawn_reply_idx)),
-                        Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                        Term(Repr::Ref(Box::new(DreamRef::new(request_id.into_inner())))),
                         Term(Repr::Atom(ok_idx)),
-                        Term(Repr::Pid(DreamPid::new(pid.into_inner()))),
-                    ]))
+                        Term(Repr::Pid(Box::new(DreamPid::new(pid.into_inner())))),
+                    ])))
                 } else {
                     let reason = match atom_table.intern(&error_reason) {
                         Ok(idx) => Term(Repr::Atom(idx)),
                         Err(_) => Term(Repr::Atom(error_idx.clone())),
                     };
                     // {spawn_reply, Ref, error, Reason}
-                    Term(Repr::Tuple(vec![
+                    Term(Repr::Tuple(Box::new(vec![
                         Term(Repr::Atom(spawn_reply_idx)),
-                        Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                        Term(Repr::Ref(Box::new(DreamRef::new(request_id.into_inner())))),
                         Term(Repr::Atom(error_idx)),
                         reason,
-                    ]))
+                    ])))
                 };
 
                 if table.deliver_external(&key, msg) {
@@ -1869,10 +1869,10 @@ fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
     let reason_idx = atom_table
         .intern("malformed_reason")
         .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(error_idx)),
         Term(Repr::Atom(reason_idx)),
-    ]))
+    ])))
 }
 
 /// Convert a DREAM `Term` carrying an exit reason to [`ExitReason`].
@@ -1938,24 +1938,24 @@ fn deliver_nodeup(node: &str, table: &mut ProcessTable, atom_table: &Arc<AtomTab
         let bare_count = total.saturating_sub(with_info);
         for _ in 0..with_info {
             let info_list = Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(node_type_idx.clone())),
                     Term(Repr::Atom(visible_idx.clone())),
-                ])),
+                ]))),
                 Term(Repr::Nil),
             ))));
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodeup_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 info_list,
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodeup_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
     }
@@ -2093,32 +2093,32 @@ fn deliver_nodedown_subscribers(
 
         for _ in 0..with_reason {
             let info_list = Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(nodedown_reason_idx.clone())),
                     Term(Repr::Atom(reason_atom_idx.clone())),
-                ])),
+                ]))),
                 Term(Repr::Nil),
             ))));
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 info_list,
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..info_no_reason_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 Term(Repr::Nil),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
     }
@@ -3061,10 +3061,10 @@ fn malformed_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
     let reason_idx = atom_table
         .intern("malformed_reason")
         .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    ExitReason::Abnormal(Term(Repr::Tuple(vec![
+    ExitReason::Abnormal(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(error_idx)),
         Term(Repr::Atom(reason_idx)),
-    ])))
+    ]))))
 }
 
 /// Push an exit signal onto a local process's signal queue.

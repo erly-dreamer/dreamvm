@@ -127,11 +127,11 @@ impl Scheduler {
                 self.env.atom_table.intern(s).expect("atom table cap"),
             ))
         };
-        Some(Term(dreamvm_term::Repr::Tuple(vec![
+        Some(Term(dreamvm_term::Repr::Tuple(Box::new(vec![
             atom("application_terminated"),
             atom(&app_name),
             reason_term.clone(),
-        ])))
+        ]))))
     }
 
     /// Deliver `exit(Master, shutdown)` to every remaining running application

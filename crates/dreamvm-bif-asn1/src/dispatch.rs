@@ -188,7 +188,7 @@ mod tests {
             .lookup("asn1rt_nif", "decode_ber_tlv", 1)
             .expect("decode_ber_tlv must be registered");
         // Decode INTEGER zero: <<2, 1, 0>>.
-        let args = vec![Term(Repr::Binary(vec![0x02, 0x01, 0x00]))];
+        let args = vec![Term(Repr::Binary(Box::new(vec![0x02, 0x01, 0x00])))];
         let bif_return = table
             .dispatch(bif_ref, &args)
             .expect("dispatch must succeed");

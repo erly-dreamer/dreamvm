@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn trailing_bytes_are_ignored() {
         // Encode {a, 1} -> 8 ETF bytes after the version prefix.
-        let term = Term(Repr::Tuple(vec![atom("a"), Term::from(1i64)]));
+        let term = Term(Repr::Tuple(Box::new(vec![atom("a"), Term::from(1i64)])));
         let mut bytes = term_to_binary(&term).unwrap();
         // Append 20 bytes of zeros (simulating dets bucket padding).
         bytes.extend_from_slice(&[0u8; 20]);
@@ -929,7 +929,10 @@ mod tests {
 
     #[test]
     fn round_trip_nested() {
-        let inner = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        let inner = Term(Repr::Tuple(Box::new(vec![
+            Term::from(1i64),
+            Term::from(2i64),
+        ])));
         let term = Term(Repr::Cons(Box::new((
             atom("a"),
             Term(Repr::Cons(Box::new((inner, Term(Repr::Nil))))),
@@ -947,7 +950,7 @@ mod tests {
         use erly_symbols::{Atom as ErlAtom, Port as ErlPort};
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
         let erl_port = ErlPort::new(node, 99u64, 1u32);
-        let term = Term(Repr::Port(DreamPort::new(erl_port)));
+        let term = Term(Repr::Port(Box::new(DreamPort::new(erl_port))));
         let bytes = term_to_binary(&term).unwrap();
         // Version prefix (131) + V4_PORT_EXT tag (120)
         assert_eq!(bytes[0], 131, "missing ETF version prefix");
@@ -1178,7 +1181,7 @@ mod tests {
             Term(Repr::Cons(Box::new((
                 atom("val_atom"),
                 Term(Repr::Cons(Box::new((
-                    Term(Repr::Tuple(vec![atom("tup_atom")])),
+                    Term(Repr::Tuple(Box::new(vec![atom("tup_atom")]))),
                     Term(Repr::Nil),
                 )))),
             )))),
@@ -1220,7 +1223,7 @@ mod tests {
     fn nested_tuple(depth: usize) -> Term {
         let mut t = Term::from(1i64);
         for _ in 0..depth {
-            t = Term(Repr::Tuple(vec![Term::from(1i64), t]));
+            t = Term(Repr::Tuple(Box::new(vec![Term::from(1i64), t])));
         }
         t
     }
@@ -1270,7 +1273,7 @@ mod tests {
         let at = make_atom_table();
         // A 1 MB binary.
         let big: Vec<u8> = vec![0u8; 1024 * 1024];
-        let term = Term(Repr::Binary(big));
+        let term = Term(Repr::Binary(Box::new(big)));
         let bytes = term_to_binary(&term).unwrap();
         let limits = DecodeLimits {
             max_depth: 256,

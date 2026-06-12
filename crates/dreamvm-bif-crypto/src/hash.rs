@@ -262,7 +262,7 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
         }
     };
 
-    Ok(Term(Repr::Binary(digest_bytes)))
+    Ok(Term(Repr::Binary(Box::new(digest_bytes))))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +330,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
         }
     };
 
-    Ok(Term(Repr::Binary(digest_bytes)))
+    Ok(Term(Repr::Binary(Box::new(digest_bytes))))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,13 +347,13 @@ mod tests {
     }
 
     fn binary_term(b: &[u8]) -> Term {
-        Term(Repr::Binary(b.to_vec()))
+        Term(Repr::Binary(Box::new(b.to_vec())))
     }
 
     fn result_bytes(result: Result<Term, Exception>) -> Vec<u8> {
         let t = result.expect("hash must succeed");
         match &t.0 {
-            Repr::Binary(v) => v.clone(),
+            Repr::Binary(v) => (**v).clone(),
             other => panic!("expected Binary, got {other:?}"),
         }
     }

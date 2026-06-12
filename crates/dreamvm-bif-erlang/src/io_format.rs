@@ -349,26 +349,26 @@ fn format_and_write(
                 // MRef, Converted} and waits for {io_reply, MRef, Reply}.
                 let (erl_ref, reply_as_term) = fresh_reply_ref(table);
 
-                let from_term = Term(Repr::Pid(caller.clone()));
-                let chars_term = Term(Repr::Binary(s.into_bytes()));
-                let inner = Term(Repr::Tuple(vec![
+                let from_term = Term(Repr::Pid(Box::new(caller.clone())));
+                let chars_term = Term(Repr::Binary(Box::new(s.into_bytes())));
+                let inner = Term(Repr::Tuple(Box::new(vec![
                     term_atom("put_chars"),
                     term_atom("unicode"),
                     chars_term,
-                ]));
-                let msg = Term(Repr::Tuple(vec![
+                ])));
+                let msg = Term(Repr::Tuple(Box::new(vec![
                     term_atom("io_request"),
                     from_term,
                     reply_as_term,
                     inner,
-                ]));
+                ])));
 
                 // Keep a clone for monitor registration; gl_pid is moved into
                 // gl_term below.
                 let gl_erl_pid = gl_pid.clone();
 
                 // Deliver to the local GL.
-                let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+                let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_pid))));
                 let delivered = table
                     .deliver_send(caller.inner(), &gl_term, msg, true)
                     .ok()
@@ -426,20 +426,20 @@ fn format_and_write(
                 //
                 // OTP source: lib/stdlib/src/io.erl::execute_request/3.
                 let (_erl_ref, reply_as_term) = fresh_reply_ref(table);
-                let from_term = Term(Repr::Pid(caller.clone()));
-                let chars_term = Term(Repr::Binary(s.into_bytes()));
-                let inner = Term(Repr::Tuple(vec![
+                let from_term = Term(Repr::Pid(Box::new(caller.clone())));
+                let chars_term = Term(Repr::Binary(Box::new(s.into_bytes())));
+                let inner = Term(Repr::Tuple(Box::new(vec![
                     term_atom("put_chars"),
                     term_atom("unicode"),
                     chars_term,
-                ]));
-                let msg = Term(Repr::Tuple(vec![
+                ])));
+                let msg = Term(Repr::Tuple(Box::new(vec![
                     term_atom("io_request"),
                     from_term,
                     reply_as_term,
                     inner,
-                ]));
-                let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+                ])));
+                let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_pid))));
                 let _ = table.deliver_send(caller.inner(), &gl_term, msg, true);
                 Ok(BifReturn::Term(atom_ok()))
             }
@@ -540,7 +540,7 @@ fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
     let node = table.local_node().clone();
     let ids = [lo, hi, 0u32];
     let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
-    let term = Term(Repr::Ref(DreamRef::new(erl_ref.clone())));
+    let term = Term(Repr::Ref(Box::new(DreamRef::new(erl_ref.clone()))));
     (erl_ref, term)
 }
 
@@ -580,13 +580,13 @@ fn send_io_request_to_pid(
     let is_local = io_pid.inner().node() == table.local_node();
 
     let (erl_ref, reply_as_term) = fresh_reply_ref(table);
-    let from_term = Term(Repr::Pid(caller.clone()));
-    let msg = Term(Repr::Tuple(vec![
+    let from_term = Term(Repr::Pid(Box::new(caller.clone())));
+    let msg = Term(Repr::Tuple(Box::new(vec![
         term_atom("io_request"),
         from_term,
         reply_as_term,
         request,
-    ]));
+    ])));
 
     if !is_local {
         // Remote pid: best-effort fire-and-forget (no trap needed).
@@ -993,7 +993,7 @@ pub fn bif_io_setopts_2(
     if matches!(&io.0, Repr::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
         // setopts always returns ok; use IoReplyFuture (passthrough_reply = false).
-        let request = Term(Repr::Tuple(vec![term_atom("setopts"), opts]));
+        let request = Term(Repr::Tuple(Box::new(vec![term_atom("setopts"), opts])));
         return send_io_request_to_pid(caller, &io, request, false, table);
     }
     match resolve_io_device(&io, table) {
@@ -1001,7 +1001,7 @@ pub fn bif_io_setopts_2(
         IoDeviceTarget::LocalStore => apply_setopts(caller, &opts, table).map(BifReturn::Term),
         // Registered name: forward the io_request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
-            let request = Term(Repr::Tuple(vec![term_atom("setopts"), opts]));
+            let request = Term(Repr::Tuple(Box::new(vec![term_atom("setopts"), opts])));
             send_io_request_to_pid(caller, &pid, request, false, table)
         }
         // Unregistered/invalid device: OTP returns {error, arguments}.
@@ -1204,7 +1204,7 @@ fn default_getopts() -> Vec<(&'static str, Term)> {
 fn list_of_pairs(pairs: Vec<(AtomIndex, Term)>) -> Term {
     let mut acc = Term(Repr::Nil);
     for (k, v) in pairs.into_iter().rev() {
-        let pair = Term(Repr::Tuple(vec![Term(Repr::Atom(k)), v]));
+        let pair = Term(Repr::Tuple(Box::new(vec![Term(Repr::Atom(k)), v])));
         acc = Term(Repr::Cons(Box::new((pair, acc))));
     }
     acc
@@ -1244,7 +1244,7 @@ fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
             // error, matching OTP's request/3 -> whereis/1 -> {error, arguments}.
             _ => match table.whereis_name(a) {
                 Some(dreamvm_process::RegName::Pid(p)) => {
-                    IoDeviceTarget::Pid(Term(Repr::Pid(Pid::new(p))))
+                    IoDeviceTarget::Pid(Term(Repr::Pid(Box::new(Pid::new(p)))))
                 }
                 _ => IoDeviceTarget::Unknown,
             },
@@ -1265,10 +1265,10 @@ fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
 
 /// The OTP `{error, arguments}` reply for an unknown io device.
 fn io_error_arguments() -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         term_atom("error"),
         term_atom("arguments"),
-    ]))
+    ])))
 }
 
 /// Build an `AtomIndex` for a literal name via a fresh `AtomTable`.
@@ -1353,15 +1353,15 @@ fn send_input_request(
             // Local GL: synchronous round-trip via trap future.
             let (erl_ref, reply_as_term) = fresh_reply_ref(table);
 
-            let from_term = Term(Repr::Pid(caller.clone()));
-            let msg = Term(Repr::Tuple(vec![
+            let from_term = Term(Repr::Pid(Box::new(caller.clone())));
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 term_atom("io_request"),
                 from_term,
                 reply_as_term,
                 request_inner,
-            ]));
+            ])));
 
-            let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+            let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_pid))));
             let delivered = table
                 .deliver_send(caller.inner(), &gl_term, msg, true)
                 .ok()
@@ -1412,11 +1412,11 @@ pub fn bif_io_get_line_1(
     prompt: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    let request_inner = Term(Repr::Tuple(vec![
+    let request_inner = Term(Repr::Tuple(Box::new(vec![
         term_atom("get_line"),
         term_atom("unicode"),
         prompt,
-    ]));
+    ])));
     send_input_request(caller, table, request_inner)
 }
 
@@ -1442,11 +1442,11 @@ pub fn bif_io_get_line_2(
     prompt: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    let request_inner = Term(Repr::Tuple(vec![
+    let request_inner = Term(Repr::Tuple(Box::new(vec![
         term_atom("get_line"),
         term_atom("unicode"),
         prompt,
-    ]));
+    ])));
 
     // When the device is an explicit Pid (e.g. a file_io_server returned by
     // file:open/2), route the io_request directly to that Pid. This matches
@@ -1467,13 +1467,13 @@ pub fn bif_io_get_line_2(
         // Local device Pid: standard io_request round-trip (same protocol as
         // the local GL path in send_input_request's IoServer arm).
         let (erl_ref, reply_as_term) = fresh_reply_ref(table);
-        let from_term = Term(Repr::Pid(caller.clone()));
-        let msg = Term(Repr::Tuple(vec![
+        let from_term = Term(Repr::Pid(Box::new(caller.clone())));
+        let msg = Term(Repr::Tuple(Box::new(vec![
             term_atom("io_request"),
             from_term,
             reply_as_term,
             request_inner,
-        ]));
+        ])));
         let device_term = device.clone();
         let delivered = table
             .deliver_send(caller.inner(), &device_term, msg, true)
@@ -1530,12 +1530,12 @@ pub fn bif_io_get_chars_2(
         Repr::Int(n) if *n >= 0 => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let request_inner = Term(Repr::Tuple(vec![
+    let request_inner = Term(Repr::Tuple(Box::new(vec![
         term_atom("get_chars"),
         term_atom("unicode"),
         prompt,
         count,
-    ]));
+    ])));
     send_input_request(caller, table, request_inner)
 }
 
@@ -1561,12 +1561,12 @@ pub fn bif_io_get_chars_3(
         Repr::Int(n) if *n >= 0 => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let request_inner = Term(Repr::Tuple(vec![
+    let request_inner = Term(Repr::Tuple(Box::new(vec![
         term_atom("get_chars"),
         term_atom("unicode"),
         prompt,
         count,
-    ]));
+    ])));
     send_input_request(caller, table, request_inner)
 }
 
@@ -1597,7 +1597,7 @@ fn enotsup_tuple() -> Term {
     let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("error is valid atom"));
     let enotsup =
         Term::atom(erly_symbols::Atom::from_utf8(b"enotsup").expect("enotsup is valid atom"));
-    Term(Repr::Tuple(vec![error, enotsup]))
+    Term(Repr::Tuple(Box::new(vec![error, enotsup])))
 }
 
 /// `io:rows/0` -- return `{error, enotsup}` (headless / non-tty DREAM node).
@@ -1755,7 +1755,7 @@ mod tests {
     #[test]
     fn tilde_p_tuple_otp_shape() {
         // OTP's `~p` of {ok, 1} renders as "{ok,1}" (no inner spaces).
-        let tuple = Term(Repr::Tuple(vec![atom("ok"), Term::from(1i64)]));
+        let tuple = Term(Repr::Tuple(Box::new(vec![atom("ok"), Term::from(1i64)])));
         assert_eq!(fmt("~p", vec![tuple]).unwrap(), "{ok,1}");
     }
 
@@ -1774,7 +1774,7 @@ mod tests {
 
     #[test]
     fn tilde_s_binary() {
-        let bin = Term(Repr::Binary(b"world".to_vec()));
+        let bin = Term(Repr::Binary(Box::new(b"world".to_vec())));
         assert_eq!(fmt("~s", vec![bin]).unwrap(), "world");
     }
 
@@ -1789,7 +1789,7 @@ mod tests {
         let nested = elist(vec![
             estr("ab"),
             Term::from('c' as i64),
-            Term(Repr::Binary(b"de".to_vec())),
+            Term(Repr::Binary(Box::new(b"de".to_vec()))),
         ]);
         assert_eq!(fmt("~s", vec![nested]).unwrap(), "abcde");
     }
@@ -1885,7 +1885,7 @@ mod tests {
 
     #[test]
     fn binary_format_string() {
-        let bin = Term(Repr::Binary(b"~w!".to_vec()));
+        let bin = Term(Repr::Binary(Box::new(b"~w!".to_vec())));
         assert_eq!(
             format_to_string(&bin, &elist(vec![Term::from(7i64)])).unwrap(),
             "7!"
@@ -2025,7 +2025,10 @@ mod phase4_iter_tests {
     #[test]
     fn io_setopts_2_stores_and_returns_ok() {
         let (mut table, caller) = make_table_with_caller();
-        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let opts = elist(vec![Term(Repr::Tuple(Box::new(vec![
+            atom("binary"),
+            atom("true"),
+        ])))]);
         let r = unwrap_term(bif_io_setopts_2_inner(
             &caller,
             atom("standard_io"),
@@ -2045,7 +2048,10 @@ mod phase4_iter_tests {
     #[test]
     fn setopts_then_getopts_round_trips() {
         let (mut table, caller) = make_table_with_caller();
-        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let opts = elist(vec![Term(Repr::Tuple(Box::new(vec![
+            atom("binary"),
+            atom("true"),
+        ])))]);
         bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
         let reply = unwrap_term(bif_io_getopts_1_inner(
             &caller,
@@ -2089,7 +2095,10 @@ mod phase4_iter_tests {
         // a bare `list` atom into `{binary, false}`.
         let (mut table, caller) = make_table_with_caller();
         // First set binary -> true, then `list` should flip it back to false.
-        let opts1 = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let opts1 = elist(vec![Term(Repr::Tuple(Box::new(vec![
+            atom("binary"),
+            atom("true"),
+        ])))]);
         bif_io_setopts_1_inner(&caller, opts1, &mut table).unwrap();
         let opts2 = elist(vec![atom("list")]);
         bif_io_setopts_1_inner(&caller, opts2, &mut table).unwrap();
@@ -2112,7 +2121,10 @@ mod phase4_iter_tests {
         // `standard_io` is one of DREAM's recognised per-process devices; it
         // stores opts on the caller and reads them back via getopts.
         let (mut table, caller) = make_table_with_caller();
-        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let opts = elist(vec![Term(Repr::Tuple(Box::new(vec![
+            atom("binary"),
+            atom("true"),
+        ])))]);
         let r = unwrap_term(bif_io_setopts_2_inner(
             &caller,
             atom("standard_io"),
@@ -2135,7 +2147,10 @@ mod phase4_iter_tests {
         // is registered under that name (io.erl:653-654,1656-1661). An unknown
         // atom device must NOT silently mutate the caller's option store.
         let (mut table, caller) = make_table_with_caller();
-        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let opts = elist(vec![Term(Repr::Tuple(Box::new(vec![
+            atom("binary"),
+            atom("true"),
+        ])))]);
         let r = unwrap_term(bif_io_setopts_2_inner(
             &caller,
             atom("not_a_real_device"),
@@ -2144,7 +2159,10 @@ mod phase4_iter_tests {
         ));
         assert_eq!(
             r,
-            Term(Repr::Tuple(vec![atom("error"), atom("arguments")])),
+            Term(Repr::Tuple(Box::new(vec![
+                atom("error"),
+                atom("arguments")
+            ]))),
             "unknown atom device must return {{error, arguments}}"
         );
     }
@@ -2159,7 +2177,10 @@ mod phase4_iter_tests {
         ));
         assert_eq!(
             r,
-            Term(Repr::Tuple(vec![atom("error"), atom("arguments")])),
+            Term(Repr::Tuple(Box::new(vec![
+                atom("error"),
+                atom("arguments")
+            ]))),
             "unknown atom device must return {{error, arguments}}"
         );
     }
@@ -2381,7 +2402,7 @@ mod gl_routing_tests {
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
         // From is the caller pid.
-        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[1], Term(Repr::Pid(Box::new(caller.clone()))));
         // ReplyAs is a ref (not the caller pid -- that was the Phase A shape).
         assert!(
             matches!(&fields[2].0, Repr::Ref(_)),
@@ -2394,7 +2415,7 @@ mod gl_routing_tests {
         assert_eq!(inner[0], atom("put_chars"));
         assert_eq!(inner[1], atom("unicode"));
         // The rendered string "hi" should be in the binary payload.
-        assert_eq!(inner[2], Term(Repr::Binary(b"hi".to_vec())));
+        assert_eq!(inner[2], Term(Repr::Binary(Box::new(b"hi".to_vec()))));
     }
 
     #[test]
@@ -2439,7 +2460,7 @@ mod gl_routing_tests {
         let Repr::Tuple(inner) = &fields[3].0 else {
             panic!("expected inner tuple");
         };
-        assert_eq!(inner[2], Term(Repr::Binary(b"99".to_vec())));
+        assert_eq!(inner[2], Term(Repr::Binary(Box::new(b"99".to_vec()))));
     }
 
     #[test]
@@ -2575,7 +2596,7 @@ mod gl_routing_tests {
         };
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
-        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[1], Term(Repr::Pid(Box::new(caller.clone()))));
         // ReplyAs is a fresh ref, not the caller pid.
         assert!(
             matches!(&fields[2].0, Repr::Ref(_)),
@@ -2587,7 +2608,7 @@ mod gl_routing_tests {
         };
         assert_eq!(inner[0], atom("put_chars"));
         assert_eq!(inner[1], atom("unicode"));
-        assert_eq!(inner[2], Term(Repr::Binary(b"hello".to_vec())));
+        assert_eq!(inner[2], Term(Repr::Binary(Box::new(b"hello".to_vec()))));
     }
 
     // --- Phase B: synchronous io_request round-trip test ---------------------
@@ -2656,11 +2677,11 @@ mod gl_routing_tests {
 
         // GL sends {io_reply, ReplyAs, ok} back to the caller.
         // This is exactly what dreamvm_user_io::reply/2 does.
-        let reply_msg = Term(Repr::Tuple(vec![
+        let reply_msg = Term(Repr::Tuple(Box::new(vec![
             atom("io_reply"),
             reply_as_term,
             atom("ok"),
-        ]));
+        ])));
         // deliver via send_with_token (which fires the waiter slot).
         table.send_with_token(&caller_erl, reply_msg.clone(), None);
 
@@ -2713,24 +2734,27 @@ mod gl_routing_tests {
     fn tilde_p_map_otp_shape() {
         // OTP's ~p of #{a => 1} renders as "#{a => 1}".
         use dreamvm_term::SortedMap;
-        let map = Term(Repr::Map(SortedMap::new(vec![(
+        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![(
             atom("a"),
             Term::from(1i64),
-        )])));
+        )]))));
         assert_eq!(fmt("~p", vec![map]).unwrap(), "#{a => 1}");
     }
 
     #[test]
     fn tilde_p_empty_tuple() {
         // OTP: ~p of {} -> "{}".
-        assert_eq!(fmt("~p", vec![Term(Repr::Tuple(vec![]))]).unwrap(), "{}");
+        assert_eq!(
+            fmt("~p", vec![Term(Repr::Tuple(Box::default()))]).unwrap(),
+            "{}"
+        );
     }
 
     #[test]
     fn tilde_p_nested_tuple() {
         // {ok, {error, 3}} renders as "{ok,{error,3}}".
-        let inner = Term(Repr::Tuple(vec![atom("error"), Term::from(3i64)]));
-        let outer = Term(Repr::Tuple(vec![atom("ok"), inner]));
+        let inner = Term(Repr::Tuple(Box::new(vec![atom("error"), Term::from(3i64)])));
+        let outer = Term(Repr::Tuple(Box::new(vec![atom("ok"), inner])));
         assert_eq!(fmt("~p", vec![outer]).unwrap(), "{ok,{error,3}}");
     }
 
@@ -2820,7 +2844,7 @@ mod gl_routing_tests {
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
         // From field: must be the caller pid.
-        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[1], Term(Repr::Pid(Box::new(caller.clone()))));
         // ReplyAs field: must be a fresh ref, never the caller pid.
         assert!(
             matches!(&fields[2].0, Repr::Ref(_)),
@@ -2830,7 +2854,7 @@ mod gl_routing_tests {
         // The ref must differ from any pid representation.
         assert_ne!(
             fields[2],
-            Term(Repr::Pid(caller.clone())),
+            Term(Repr::Pid(Box::new(caller.clone()))),
             "F10: ReplyAs must not be the caller pid"
         );
     }
@@ -2919,7 +2943,10 @@ mod gl_routing_tests {
             .and_then(|p| p.io_reply_waiters.remove(&ref_id));
         let slot = waiter_slot.expect("io_reply_waiters slot must exist when DOWN arrives");
         {
-            let error_term = Term(Repr::Tuple(vec![atom("error"), atom("terminated")]));
+            let error_term = Term(Repr::Tuple(Box::new(vec![
+                atom("error"),
+                atom("terminated"),
+            ])));
             *slot.lock().unwrap() = Some(error_term);
         }
 
@@ -3000,7 +3027,11 @@ mod get_line_get_chars_tests {
             return false;
         }
         let reply_as = fields[2].clone();
-        let reply_msg = Term(Repr::Tuple(vec![atom("io_reply"), reply_as, atom("eof")]));
+        let reply_msg = Term(Repr::Tuple(Box::new(vec![
+            atom("io_reply"),
+            reply_as,
+            atom("eof"),
+        ])));
         table.send_with_token(caller, reply_msg, None);
         true
     }
@@ -3106,7 +3137,7 @@ mod get_line_get_chars_tests {
         };
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
-        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[1], Term(Repr::Pid(Box::new(caller.clone()))));
         assert!(
             matches!(&fields[2].0, Repr::Ref(_)),
             "ReplyAs must be a Ref"
@@ -3274,11 +3305,11 @@ mod prim_file_fd_routing_tests {
         // placeholder since classify_device only inspects the first two elements.
         //
         // OTP source: erts/preloaded/src/prim_file.erl -- fd record shape.
-        let fd_term = Term(Repr::Tuple(vec![
+        let fd_term = Term(Repr::Tuple(Box::new(vec![
             atom("file_descriptor"),
             atom("prim_file"),
             Term::int(0), // placeholder; real usage has Repr::Resource here
-        ]));
+        ])));
         let dev = classify_device(&fd_term);
         assert!(
             matches!(dev, Device::PrimFileFd(_)),
@@ -3290,11 +3321,11 @@ mod prim_file_fd_routing_tests {
     fn classify_device_does_not_match_wrong_module() {
         // {file_descriptor, raw_file_io, _} -- a different module -- must not
         // classify as PrimFileFd; fall through to Stdout.
-        let fd_term = Term(Repr::Tuple(vec![
+        let fd_term = Term(Repr::Tuple(Box::new(vec![
             atom("file_descriptor"),
             atom("raw_file_io"),
             Term::int(0),
-        ]));
+        ])));
         let dev = classify_device(&fd_term);
         assert!(
             matches!(dev, Device::Stdout),
@@ -3305,11 +3336,11 @@ mod prim_file_fd_routing_tests {
     #[test]
     fn classify_device_does_not_match_wrong_tag() {
         // {file_handle, prim_file, _} -- wrong tag atom.
-        let fd_term = Term(Repr::Tuple(vec![
+        let fd_term = Term(Repr::Tuple(Box::new(vec![
             atom("file_handle"),
             atom("prim_file"),
             Term::int(0),
-        ]));
+        ])));
         let dev = classify_device(&fd_term);
         assert!(
             matches!(dev, Device::Stdout),
@@ -3320,10 +3351,10 @@ mod prim_file_fd_routing_tests {
     #[test]
     fn classify_device_does_not_match_two_element_tuple() {
         // A 2-element tuple is not a valid fd shape.
-        let fd_term = Term(Repr::Tuple(vec![
+        let fd_term = Term(Repr::Tuple(Box::new(vec![
             atom("file_descriptor"),
             atom("prim_file"),
-        ]));
+        ])));
         let dev = classify_device(&fd_term);
         assert!(matches!(dev, Device::Stdout));
     }
@@ -3333,11 +3364,11 @@ mod prim_file_fd_routing_tests {
         // classify_device_3 delegates to classify_device for non-standard_io atoms.
         // A prim_file fd in position 1 of io:format/3 must produce PrimFileFd.
         let (table, caller) = make_table_with_caller();
-        let fd_term = Term(Repr::Tuple(vec![
+        let fd_term = Term(Repr::Tuple(Box::new(vec![
             atom("file_descriptor"),
             atom("prim_file"),
             Term::int(0),
-        ]));
+        ])));
         let dev = classify_device_3(&fd_term, &caller, &table);
         assert!(
             matches!(dev, Device::PrimFileFd(_)),

@@ -137,7 +137,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
                 "element 0 must be the atom `tcp`"
             );
             assert!(
-                matches!(&elems[2].0, Repr::Binary(b) if b == b"ping"),
+                matches!(&elems[2].0, Repr::Binary(b) if b.as_slice() == b"ping"),
                 "element 2 must be the payload binary"
             );
         }
@@ -329,7 +329,7 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
     assert!(
         matches!(&msg.0, Repr::Tuple(e) if e.len() == 3
             && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "ssl")
-            && matches!(&e[2].0, Repr::Binary(b) if b == b"tls")),
+            && matches!(&e[2].0, Repr::Binary(b) if b.as_slice() == b"tls")),
         "expected {{ssl, Socket, <<\"tls\">>}}, got {msg:?}"
     );
 
@@ -406,7 +406,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
         );
         if let Repr::Tuple(inner) = &e[1].0 {
             assert!(
-                matches!(&inner[1].0, Repr::Binary(b) if b == b"pong\n"),
+                matches!(&inner[1].0, Repr::Binary(b) if b.as_slice() == b"pong\n"),
                 "data payload must be `pong\\n`"
             );
         }

@@ -142,7 +142,7 @@ fn term_to_string(term: &Term) -> Option<String> {
 
 fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
     match &term.0 {
-        Repr::Binary(bytes) => Some(bytes.clone()),
+        Repr::Binary(bytes) => Some((**bytes).clone()),
         Repr::Nil => Some(Vec::new()),
         Repr::Cons(_) => term_to_string(term).map(String::into_bytes),
         _ => None,
@@ -154,11 +154,11 @@ fn atom_named(s: &str) -> Term {
 }
 
 fn ok_tuple(value: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_named("ok"), value]))
+    Term(Repr::Tuple(Box::new(vec![atom_named("ok"), value])))
 }
 
 fn error_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_named("error"), reason]))
+    Term(Repr::Tuple(Box::new(vec![atom_named("error"), reason])))
 }
 
 // ---------------------------------------------------------------------------
@@ -542,7 +542,9 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
 
     match builder.build() {
         Ok(re) => {
-            let mp = Term(Repr::Resource(CompiledRegex::new(re).into_resource_ref()));
+            let mp = Term(Repr::Resource(Box::new(
+                CompiledRegex::new(re).into_resource_ref(),
+            )));
             Ok(ok_tuple(mp))
         }
         Err(e) => Ok(error_tuple(Term::binary(e.to_string().into_bytes()))),
@@ -702,7 +704,7 @@ fn run_with_regex(regex: &Regex, subject_bytes: &[u8], opts: &RunOptions) -> Ter
                 .into_iter()
                 .rev()
                 .fold(Term::nil(), |acc, m| Term(Repr::Cons(Box::new((m, acc)))));
-            Term(Repr::Tuple(vec![atom_named("match"), list]))
+            Term(Repr::Tuple(Box::new(vec![atom_named("match"), list])))
         }
     } else {
         match regex.captures(subject_bytes) {
@@ -711,7 +713,10 @@ fn run_with_regex(regex: &Regex, subject_bytes: &[u8], opts: &RunOptions) -> Ter
                     atom_named("match")
                 } else {
                     let captures_term = build_captures_term(&caps, opts);
-                    Term(Repr::Tuple(vec![atom_named("match"), captures_term]))
+                    Term(Repr::Tuple(Box::new(vec![
+                        atom_named("match"),
+                        captures_term,
+                    ])))
                 }
             }
             None => atom_named("nomatch"),
@@ -878,10 +883,10 @@ fn build_captures_term(caps: &regex::bytes::Captures<'_>, opts: &RunOptions) -> 
 fn format_capture(m: Option<regex::bytes::Match<'_>>, ty: CaptureType) -> Term {
     match m {
         Some(mat) => match ty {
-            CaptureType::Index => Term(Repr::Tuple(vec![
+            CaptureType::Index => Term(Repr::Tuple(Box::new(vec![
                 Term::int(mat.start() as i64),
                 Term::int((mat.end() - mat.start()) as i64),
-            ])),
+            ]))),
             CaptureType::Binary => Term::binary(mat.as_bytes().to_vec()),
             CaptureType::List => {
                 let s = String::from_utf8_lossy(mat.as_bytes());
@@ -891,7 +896,7 @@ fn format_capture(m: Option<regex::bytes::Match<'_>>, ty: CaptureType) -> Term {
             }
         },
         None => match ty {
-            CaptureType::Index => Term(Repr::Tuple(vec![Term::int(-1), Term::int(0)])),
+            CaptureType::Index => Term(Repr::Tuple(Box::new(vec![Term::int(-1), Term::int(0)]))),
             CaptureType::Binary => Term::binary(Vec::new()),
             CaptureType::List => Term::nil(),
         },
@@ -1474,7 +1479,10 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
                 .into_iter()
                 .rev()
                 .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
-            Ok(Term(Repr::Tuple(vec![atom_named("namelist"), list])))
+            Ok(Term(Repr::Tuple(Box::new(vec![
+                atom_named("namelist"),
+                list,
+            ]))))
         } else {
             Err(Exception::badarg_no_interner())
         }
@@ -1579,10 +1587,10 @@ mod tests {
     fn run_named_captures_returns_index_tuples() {
         let opts = list(vec![
             atom("global"),
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 atom("capture"),
                 list(vec![atom("head"), atom("tail")]),
-            ])),
+            ]))),
         ]);
         // Pattern with two named zero-width captures around a $word.
         let pattern = bin(r"(?<head>)\$[a-z]+(?<tail>)");
@@ -1602,13 +1610,13 @@ mod tests {
         // "hello" + an empty options list. The header and encoded blob
         // bytes are placeholders -- DREAM ignores them (Rust regex is
         // RE2, not PCRE) and re-compiles via the OrigBin/OrigOpts pair.
-        let exported = Term(Repr::Tuple(vec![
+        let exported = Term(Repr::Tuple(Box::new(vec![
             atom("re_exported_pattern"),
             bin("placeholder-header"),
             bin("hello"),
             Term::nil(),
             bin("placeholder-encoded-blob"),
-        ]));
+        ])));
         let mp = bif_re_import_1_inner(exported).unwrap();
         assert!(matches!(&mp.0, Repr::Resource(_)));
         // Confirm the resource is a usable, real (matching) regex.
@@ -1625,13 +1633,13 @@ mod tests {
     fn re_import_respects_compile_options_in_4th_element() {
         // OrigOpts = [caseless] -- the re-compiled MP should match
         // case-insensitively.
-        let exported = Term(Repr::Tuple(vec![
+        let exported = Term(Repr::Tuple(Box::new(vec![
             atom("re_exported_pattern"),
             bin("placeholder-header"),
             bin("hello"),
             list(vec![atom("caseless")]),
             bin("placeholder-encoded-blob"),
-        ]));
+        ])));
         let mp = bif_re_import_1_inner(exported).unwrap();
         let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
         match &r.0 {
@@ -1649,13 +1657,13 @@ mod tests {
         // exported tuple's OrigOpts contains `:export`. Compile_inner
         // would reject it as unsupported -- re:import must drop it
         // before re-compiling.
-        let exported = Term(Repr::Tuple(vec![
+        let exported = Term(Repr::Tuple(Box::new(vec![
             atom("re_exported_pattern"),
             bin("placeholder-header"),
             bin("hello"),
             list(vec![atom("export"), atom("caseless")]),
             bin("placeholder-encoded-blob"),
-        ]));
+        ])));
         let mp = bif_re_import_1_inner(exported).expect("import must succeed despite :export");
         // The caseless option must still flow through.
         let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
@@ -1669,19 +1677,22 @@ mod tests {
 
     #[test]
     fn re_import_badarg_on_wrong_arity() {
-        let bad = Term(Repr::Tuple(vec![atom("re_exported_pattern"), bin("hello")]));
+        let bad = Term(Repr::Tuple(Box::new(vec![
+            atom("re_exported_pattern"),
+            bin("hello"),
+        ])));
         assert!(bif_re_import_1_inner(bad).is_err());
     }
 
     #[test]
     fn re_import_badarg_on_wrong_head_atom() {
-        let bad = Term(Repr::Tuple(vec![
+        let bad = Term(Repr::Tuple(Box::new(vec![
             atom("re_pattern"),
             bin("hdr"),
             bin("hello"),
             Term::nil(),
             bin("blob"),
-        ]));
+        ])));
         assert!(bif_re_import_1_inner(bad).is_err());
     }
 
@@ -1737,7 +1748,10 @@ mod tests {
         let r = bif_re_run_3_inner(
             bin("hello world"),
             mp,
-            list(vec![Term(Repr::Tuple(vec![atom("capture"), atom("all")]))]),
+            list(vec![Term(Repr::Tuple(Box::new(vec![
+                atom("capture"),
+                atom("all"),
+            ])))]),
         )
         .unwrap();
         // Should be {match, [FullMatch]} -- exactly one entry (no sub-captures).
@@ -1763,10 +1777,10 @@ mod tests {
         let r = bif_re_run_3_inner(
             bin("hello"),
             mp,
-            list(vec![Term(Repr::Tuple(vec![
+            list(vec![Term(Repr::Tuple(Box::new(vec![
                 atom("capture"),
                 list(vec![atom("word")]),
-            ]))]),
+            ])))]),
         )
         .unwrap();
         match &r.0 {
@@ -1908,11 +1922,11 @@ mod tests {
             let r = bif_re_run_3_inner(
                 bin(subj),
                 mp,
-                list(vec![Term(Repr::Tuple(vec![
+                list(vec![Term(Repr::Tuple(Box::new(vec![
                     atom("capture"),
                     atom("first"),
                     atom("binary"),
-                ]))]),
+                ])))]),
             )
             .unwrap();
             match &r.0 {
@@ -2005,7 +2019,7 @@ mod tests {
     /// Helper: extract the binary content from a binary Term.
     fn bin_content(t: &Term) -> Vec<u8> {
         match &t.0 {
-            Repr::Binary(b) => b.clone(),
+            Repr::Binary(b) => (**b).clone(),
             _ => panic!("expected binary, got {:?}", t),
         }
     }
@@ -2024,7 +2038,7 @@ mod tests {
     fn replace_global_replaces_all_matches() {
         let opts = list(vec![
             atom("global"),
-            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
+            Term(Repr::Tuple(Box::new(vec![atom("return"), atom("binary")]))),
         ]);
         let r = bif_re_replace_4_inner(bin("aabbcc"), bin("[bc]"), bin("X"), opts).unwrap();
         assert_eq!(bin_content(&r), b"aaXXXX");
@@ -2036,10 +2050,10 @@ mod tests {
     fn replace_backreference_group_1() {
         // Pattern: `([a-z]+)` -- group 1 = the word.
         // Replacement: `[\1]` -- wraps the word in brackets.
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_replace_4_inner(bin("hello"), bin("([a-z]+)"), bin(r"[\1]"), opts).unwrap();
         assert_eq!(bin_content(&r), b"[hello]");
     }
@@ -2048,10 +2062,10 @@ mod tests {
     // OTP stdlib/src/re.erl precomp_repl line 1513: `$&` -> group 0.
     #[test]
     fn replace_ampersand_whole_match() {
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_replace_4_inner(bin("abcd"), bin("c"), bin("[&]"), opts).unwrap();
         // OTP docs example: re:replace("abcd","c","[&]",[{return,list}]) -> "ab[c]d"
         assert_eq!(bin_content(&r), b"ab[c]d");
@@ -2061,10 +2075,10 @@ mod tests {
     // OTP stdlib/src/re.erl precomp_repl line 1502: `\\X` where X < '1' -> literal X.
     #[test]
     fn replace_escaped_ampersand_is_literal() {
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_replace_4_inner(bin("abcd"), bin("c"), bin(r"[\&]"), opts).unwrap();
         // OTP docs example: re:replace("abcd","c","[\\&]",[{return,list}]) -> "ab[&]d"
         assert_eq!(bin_content(&r), b"ab[&]d");
@@ -2073,10 +2087,10 @@ mod tests {
     // No match: subject returned unchanged.
     #[test]
     fn replace_no_match_returns_subject_unchanged() {
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_replace_4_inner(bin("hello"), bin("xyz"), bin("ZZZ"), opts).unwrap();
         assert_eq!(bin_content(&r), b"hello");
     }
@@ -2095,7 +2109,7 @@ mod tests {
                 Repr::Cons(cell) => {
                     let (head, tail) = *cell;
                     match &head.0 {
-                        Repr::Binary(b) => out.push(b.clone()),
+                        Repr::Binary(b) => out.push((**b).clone()),
                         _ => panic!("expected binary element, got {:?}", head),
                     }
                     cur = tail;
@@ -2110,10 +2124,10 @@ mod tests {
     // OTP stdlib/src/re.erl line 914: split(Subject, RE).
     #[test]
     fn split_basic_on_whitespace() {
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_split_3_inner(bin("foo bar baz"), bin(r"\s+"), opts).unwrap();
         let parts = collect_binaries(&r);
         assert_eq!(
@@ -2127,8 +2141,8 @@ mod tests {
     #[test]
     fn split_with_parts_limit() {
         let opts = list(vec![
-            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
-            Term(Repr::Tuple(vec![atom("parts"), Term::int(2)])),
+            Term(Repr::Tuple(Box::new(vec![atom("return"), atom("binary")]))),
+            Term(Repr::Tuple(Box::new(vec![atom("parts"), Term::int(2)]))),
         ]);
         let r = bif_re_split_3_inner(bin("Erlang"), bin("[lg]"), opts).unwrap();
         let parts = collect_binaries(&r);
@@ -2146,7 +2160,7 @@ mod tests {
         // "a,,b,," split on "," gives ["a", "", "b", "", ""] without trim.
         // With trim the trailing empties are dropped: ["a", "", "b"].
         let opts_trim = list(vec![
-            Term(Repr::Tuple(vec![atom("return"), atom("binary")])),
+            Term(Repr::Tuple(Box::new(vec![atom("return"), atom("binary")]))),
             atom("trim"),
         ]);
         let r = bif_re_split_3_inner(bin("a,,b,,"), bin(","), opts_trim).unwrap();
@@ -2157,10 +2171,10 @@ mod tests {
     // Split with no matches returns the whole subject as a single part.
     #[test]
     fn split_no_match_returns_whole_subject() {
-        let opts = list(vec![Term(Repr::Tuple(vec![
+        let opts = list(vec![Term(Repr::Tuple(Box::new(vec![
             atom("return"),
             atom("binary"),
-        ]))]);
+        ])))]);
         let r = bif_re_split_3_inner(bin("hello"), bin("xyz"), opts).unwrap();
         let parts = collect_binaries(&r);
         assert_eq!(parts, vec![b"hello".to_vec()]);

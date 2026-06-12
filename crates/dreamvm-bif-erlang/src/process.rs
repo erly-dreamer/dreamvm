@@ -334,7 +334,7 @@ macro_rules! cached_atom {
     wants_process = true
 )]
 fn bif_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
-    Ok(Term(Repr::Pid(caller.clone())))
+    Ok(Term(Repr::Pid(Box::new(caller.clone()))))
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +568,7 @@ fn bif_port_to_list_proc(
 /// Returns None on non-string (non-charlist, non-binary) input or invalid UTF-8.
 fn charlist_to_string(term: &Term) -> Option<String> {
     match &term.0 {
-        Repr::Binary(b) => String::from_utf8(b.clone()).ok(),
+        Repr::Binary(b) => String::from_utf8((**b).clone()).ok(),
         Repr::Nil => Some(String::new()),
         Repr::Cons(_) => {
             let mut s = String::new();
@@ -640,7 +640,9 @@ fn bif_list_to_port_proc(
         table,
     )?;
     let erl_port = erly_symbols::Port::new(node_atom, num, 0);
-    Ok(Term(Repr::Port(dreamvm_term::Port::new(erl_port))))
+    Ok(Term(Repr::Port(Box::new(dreamvm_term::Port::new(
+        erl_port,
+    )))))
 }
 
 /// `erlang:list_to_ref/1` -- parse "#Ref<N.X.Y.Z>" into a Ref term.
@@ -707,7 +709,7 @@ fn bif_list_to_ref_proc(
 
     let erl_ref =
         erly_symbols::Ref::new(node_atom, 0, &ids).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref))))
+    Ok(Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(erl_ref)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +800,7 @@ fn bif_list_to_pid_proc(
     // Creation is not represented in the text form; use 0 (OTP's local fast
     // path creation value; matches what pid_to_list produces for local pids).
     let erl_pid = erly_symbols::Pid::new(node_atom, id, serial, 0);
-    Ok(Term(Repr::Pid(Pid::new(erl_pid))))
+    Ok(Term(Repr::Pid(Box::new(Pid::new(erl_pid)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,7 +1108,7 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
         Ok(pid) => pid,
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
-    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+    let child_pid_term = Term(Repr::Pid(Box::new(Pid::new(child_erl.clone()))));
 
     // Arity-0 fun: dispatch directly into the closure's defining function
     // with the captured environment as the initial argument set. Arity-N
@@ -1257,7 +1259,7 @@ fn bif_spawn_link_1(
         Ok(None) => return Err(Exception::badarg_no_interner()),
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
-    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+    let child_pid_term = Term(Repr::Pid(Box::new(Pid::new(child_erl.clone()))));
 
     // Record the spawn intent: dispatch the closure body with its captured env.
     if let Some(proc) = table.get_mut(&child_erl) {
@@ -1346,7 +1348,7 @@ fn spawn_mfa(
     );
 
     let term_pid = Pid::new(erl_pid);
-    Ok(Term(Repr::Pid(term_pid)))
+    Ok(Term(Repr::Pid(Box::new(term_pid))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1429,7 @@ fn bif_erts_internal_spawn_system_process(
     let caller_erl = caller.inner().clone();
     maybe_emit_spawn_trace(table, &caller_erl, &erl_pid, &module, &function, args);
 
-    Ok(Term(Repr::Pid(Pid::new(erl_pid))))
+    Ok(Term(Repr::Pid(Box::new(Pid::new(erl_pid)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,7 +1599,7 @@ fn bif_spawn_opt_4(
         });
     }
 
-    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+    let child_pid_term = Term(Repr::Pid(Box::new(Pid::new(child_erl.clone()))));
 
     // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
     maybe_emit_spawn_trace(
@@ -1612,10 +1614,10 @@ fn bif_spawn_opt_4(
     if do_monitor {
         // Place a monitor from caller onto the child.
         let mref = fresh_ref();
-        let mref_term = Term(Repr::Ref(Ref::new(mref.clone())));
+        let mref_term = Term(Repr::Ref(Box::new(Ref::new(mref.clone()))));
         table.monitor(&caller_erl, &child_erl, mref);
         // Return {Pid, Ref}.
-        Ok(Term(Repr::Tuple(vec![child_pid_term, mref_term])))
+        Ok(Term(Repr::Tuple(Box::new(vec![child_pid_term, mref_term]))))
     } else {
         Ok(child_pid_term)
     }
@@ -1771,13 +1773,13 @@ fn bif_spawn_opt_2(
         }
     };
 
-    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+    let child_pid_term = Term(Repr::Pid(Box::new(Pid::new(child_erl.clone()))));
 
     // Establish the requested monitor BEFORE any potential exit so the
     // DOWN message fires through the regular monitor-propagation path.
     let mref_term = if do_monitor {
         let mref = fresh_ref();
-        let term = Term(Repr::Ref(Ref::new(mref.clone())));
+        let term = Term(Repr::Ref(Box::new(Ref::new(mref.clone()))));
         table.monitor(&caller_erl, &child_erl, mref);
         Some(term)
     } else {
@@ -1826,7 +1828,7 @@ fn bif_spawn_opt_2(
     }
 
     match mref_term {
-        Some(term) => Ok(Term(Repr::Tuple(vec![child_pid_term, term]))),
+        Some(term) => Ok(Term(Repr::Tuple(Box::new(vec![child_pid_term, term])))),
         None => Ok(child_pid_term),
     }
 }
@@ -2418,7 +2420,7 @@ fn bif_monitor_2(
             return Err(Exception::badarg_no_interner());
         }
         let mref = fresh_ref();
-        return Ok(Term(Repr::Ref(Ref::new(mref))));
+        return Ok(Term(Repr::Ref(Box::new(Ref::new(mref)))));
     }
     if !is_atom_named(&monitor_type, "process") {
         return Err(Exception::badarg_no_interner());
@@ -2441,7 +2443,7 @@ fn bif_monitor_2(
     // immediate `noproc` DOWN, which init's `receive` matches as
     // success ("there is no on_load handler process").
     let mref = fresh_ref();
-    let term_ref = Term(Repr::Ref(Ref::new(mref.clone())));
+    let term_ref = Term(Repr::Ref(Box::new(Ref::new(mref.clone()))));
     let caller_erl = caller.inner().clone();
     let resolved: Result<ErlPid, Term> = match &target.0 {
         Repr::Pid(p) => Ok(p.inner().clone()),
@@ -2984,7 +2986,10 @@ fn monitor_node_impl(
         // Non-local node, not currently connected: deliver `{nodedown, Node}`
         // immediately, mirroring OTP's `dmonitor_node(Node, Flag, [])` path
         // (`erlang.erl:12546`): `erlang:self() ! {nodedown, Node}, true`.
-        let nodedown_msg = Term(Repr::Tuple(vec![cached_atom!("nodedown"), node.clone()]));
+        let nodedown_msg = Term(Repr::Tuple(Box::new(vec![
+            cached_atom!("nodedown"),
+            node.clone(),
+        ])));
         let caller_erl = caller.inner().clone();
         table.send(&caller_erl, nodedown_msg);
     }
@@ -3294,7 +3299,7 @@ fn bif_process_flag(
                 let mut size: Option<usize> = proc.flags.max_heap_size; // keep existing if absent
                 let mut kill = proc.flags.max_heap_size_kill;
                 let mut error_logger = proc.flags.max_heap_size_error_logger;
-                for (k, v) in map {
+                for (k, v) in map.iter() {
                     if is_atom_named(k, "size") {
                         if let Repr::Int(n) = &v.0 {
                             size = if *n == 0 { None } else { Some(*n as usize) };
@@ -3319,7 +3324,7 @@ fn bif_process_flag(
                 let mut size: Option<usize> = proc.flags.max_heap_size;
                 let mut kill = proc.flags.max_heap_size_kill;
                 let mut error_logger = proc.flags.max_heap_size_error_logger;
-                for (k, v) in hamt {
+                for (k, v) in hamt.iter() {
                     if is_atom_named(k, "size") {
                         if let Repr::Int(n) = &v.0 {
                             size = if *n == 0 { None } else { Some(*n as usize) };
@@ -3620,7 +3625,7 @@ fn bif_process_info(
         return match table.name_of_pid(&target_erl) {
             Some(name_idx) => {
                 let name_term = Term(Repr::Atom(name_idx));
-                Ok(Term(Repr::Tuple(vec![key, name_term])))
+                Ok(Term(Repr::Tuple(Box::new(vec![key, name_term]))))
             }
             None => Ok(Term(Repr::Nil)),
         };
@@ -3640,15 +3645,15 @@ fn bif_process_info(
         // at v0.3 we can peek without drain.
         let msgs: Vec<Term> = proc.mailbox.peek_all();
         let list = terms_to_list(msgs);
-        Ok(Term(Repr::Tuple(vec![key, list])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, list]))))
     } else if is_atom_named(&key, "links") {
         let pids: Vec<Term> = proc
             .links
             .iter()
-            .map(|p| Term(Repr::Pid(Pid::new(p.clone()))))
+            .map(|p| Term(Repr::Pid(Box::new(Pid::new(p.clone())))))
             .collect();
         let list = terms_to_list(pids);
-        Ok(Term(Repr::Tuple(vec![key, list])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, list]))))
     } else if is_atom_named(&key, "monitors") {
         // Return list of {process, Pid} for each monitored process.
         // OTP: process_info(Pid, monitors) returns [{process, Pid}] for
@@ -3657,24 +3662,24 @@ fn bif_process_info(
             .monitors_out
             .values()
             .map(|p| {
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     cached_atom!("process"),
-                    Term(Repr::Pid(Pid::new(p.clone()))),
-                ]))
+                    Term(Repr::Pid(Box::new(Pid::new(p.clone())))),
+                ])))
             })
             .collect();
         let list = terms_to_list(mon_list);
-        Ok(Term(Repr::Tuple(vec![key, list])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, list]))))
     } else if is_atom_named(&key, "priority") {
         let prio = priority_to_term(proc.flags.priority);
-        Ok(Term(Repr::Tuple(vec![key, prio])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, prio]))))
     } else if is_atom_named(&key, "trap_exit") {
         let val = if proc.flags.trap_exit {
             cached_atom!("true")
         } else {
             cached_atom!("false")
         };
-        Ok(Term(Repr::Tuple(vec![key, val])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, val]))))
     } else if is_atom_named(&key, "status") {
         // OTP: `{status, Atom}` where Atom in
         // `running | runnable | waiting | suspended | garbage_collecting | exiting`.
@@ -3707,12 +3712,15 @@ fn bif_process_info(
             ProcessStatus::Hibernated | ProcessStatus::Suspended => cached_atom!("suspended"),
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => cached_atom!("exiting"),
         };
-        Ok(Term(Repr::Tuple(vec![key, status_atom])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, status_atom]))))
     } else if is_atom_named(&key, "message_queue_len") {
         // OTP: returns `{message_queue_len, N}` -- count of messages in the
         // mailbox. Used by OTP introspection and system_monitor.
         let count = proc.mailbox.len() as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(count))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(count)),
+        ]))))
     } else if is_atom_named(&key, "current_stacktrace") {
         // Reached only for a *cross-process* target -- the `self()` case is
         // served by the interpreter intercept (see the module doc comment).
@@ -3726,7 +3734,7 @@ fn bif_process_info(
         // with no frames executed yet.
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_stacktrace`.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     } else if is_atom_named(&key, "current_function") || is_atom_named(&key, "current_location") {
         // Reached only for a *cross-process* target (self served by interp).
         //
@@ -3736,7 +3744,10 @@ fn bif_process_info(
         // for a process that has not yet entered identifiable user code.
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_function`.
-        Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            cached_atom!("undefined"),
+        ]))))
     } else if is_atom_named(&key, "dictionary") {
         // OTP: `process_info(Pid, dictionary)` returns
         // `{dictionary, [{Key, Value}, ...]}` of the process dictionary.
@@ -3748,7 +3759,7 @@ fn bif_process_info(
         // (the empty proper list is a valid pdict snapshot for a
         // process whose dictionary is empty or unreachable).
         // OTP source: `erts/emulator/beam/erl_bif_info.c` ERTS_PI_IX_DICTIONARY.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     } else if is_atom_named(&key, "heap_size") {
         // OTP: `{heap_size, N}` -- N is the ALLOCATED size of the young heap
         // in WORDS (not the count of live terms; the capacity).  BEAM reports
@@ -3761,7 +3772,10 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_HEAP_SIZE` reads
         // `HEAP_SIZE(rp)`.
         let heap_words = proc.heap.young_limit() as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(heap_words))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(heap_words)),
+        ]))))
     } else if is_atom_named(&key, "total_heap_size") {
         // OTP: `{total_heap_size, N}` -- young + old generation capacity in
         // words, plus the message buffer fragments (`mbuf_sz`) and, for
@@ -3776,7 +3790,10 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_TOTAL_HEAP_SIZE`:
         // `rp->heap_sz + (old_hend - old_heap) + rp->mbuf_sz`.
         let total_words = (proc.heap.young_limit() + proc.heap.old_limit()) as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(total_words))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(total_words)),
+        ]))))
     } else if is_atom_named(&key, "stack_size") {
         // OTP: `{stack_size, N}` -- words used by the process stack (the
         // BEAM "E"-pointer region: call frames, Y-slots).  OTP computes
@@ -3793,7 +3810,7 @@ fn bif_process_info(
         // a hard-coded 0 for monitoring tools.
         //
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_STACK_SIZE`.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Int(0))]))))
     } else if is_atom_named(&key, "reductions") {
         // OTP: `{reductions, N}` -- total reductions consumed since spawn.
         //
@@ -3805,7 +3822,10 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_REDUCTIONS` reads
         // `rp->reds + erts_current_reductions(c_p, rp)`.
         let reds = proc.reductions as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(reds))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(reds)),
+        ]))))
     } else if is_atom_named(&key, "memory") {
         // OTP: `{memory, N}` -- approximate total bytes the process holds.
         // OTP's `erts_process_memory` sums: heap words * sizeof(Eterm),
@@ -3824,7 +3844,10 @@ fn bif_process_info(
         let heap_bytes = (proc.heap.young_limit() + proc.heap.old_limit()) * WORD_BYTES;
         let mailbox_bytes = proc.mailbox.len() * WORD_BYTES;
         let total_bytes = (heap_bytes + mailbox_bytes) as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(total_bytes))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(total_bytes)),
+        ]))))
     } else if is_atom_named(&key, "garbage_collection") {
         // OTP: `{garbage_collection, [{minor_gcs, N}, {fullsweep_after, M},
         //   {min_heap_size, X}, {min_bin_vheap_size, Y}, {max_heap_size, Z}]}`.
@@ -3852,29 +3875,29 @@ fn bif_process_info(
         };
 
         let items = vec![
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 cached_atom!("minor_gcs"),
                 Term(Repr::Int(minor_gcs)),
-            ])),
-            Term(Repr::Tuple(vec![
+            ]))),
+            Term(Repr::Tuple(Box::new(vec![
                 cached_atom!("fullsweep_after"),
                 Term(Repr::Int(fullsweep_after)),
-            ])),
-            Term(Repr::Tuple(vec![
+            ]))),
+            Term(Repr::Tuple(Box::new(vec![
                 cached_atom!("min_heap_size"),
                 Term(Repr::Int(min_heap_size)),
-            ])),
-            Term(Repr::Tuple(vec![
+            ]))),
+            Term(Repr::Tuple(Box::new(vec![
                 cached_atom!("min_bin_vheap_size"),
                 Term(Repr::Int(min_bin_vheap)),
-            ])),
-            Term(Repr::Tuple(vec![
+            ]))),
+            Term(Repr::Tuple(Box::new(vec![
                 cached_atom!("max_heap_size"),
                 max_heap_val,
-            ])),
+            ]))),
         ];
         let gc_list = terms_to_list(items);
-        Ok(Term(Repr::Tuple(vec![key, gc_list])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, gc_list]))))
     } else if is_atom_named(&key, "error_handler") {
         // OTP: `{error_handler, Module}` -- the module responsible for
         // handling `Module:undefined_function/_` traps for this process.
@@ -3902,7 +3925,7 @@ fn bif_process_info(
             Some(idx) => Term(Repr::Atom(idx.clone())),
             None => cached_atom!("error_handler"),
         };
-        Ok(Term(Repr::Tuple(vec![key, handler_term])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, handler_term]))))
     } else if is_atom_named(&key, "initial_call") {
         // OTP: `{initial_call, {M, F, A}}` -- the MFA the process was spawned
         // with.  Persisted as `Process::initial_call` at spawn time by
@@ -3913,14 +3936,17 @@ fn bif_process_info(
         // `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
         match proc.initial_call.as_ref() {
             Some((m, f, a)) => {
-                let mfa = Term(Repr::Tuple(vec![
+                let mfa = Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(m.clone())),
                     Term(Repr::Atom(f.clone())),
                     Term(Repr::Int(*a as i64)),
-                ]));
-                Ok(Term(Repr::Tuple(vec![key, mfa])))
+                ])));
+                Ok(Term(Repr::Tuple(Box::new(vec![key, mfa]))))
             }
-            None => Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")]))),
+            None => Ok(Term(Repr::Tuple(Box::new(vec![
+                key,
+                cached_atom!("undefined"),
+            ])))),
         }
     } else if is_atom_named(&key, "monitored_by") {
         // OTP: `{monitored_by, [Pid]}` -- list of pids that are monitoring this
@@ -3931,10 +3957,10 @@ fn bif_process_info(
         let pids: Vec<Term> = proc
             .monitors_in
             .values()
-            .map(|p| Term(Repr::Pid(Pid::new(p.clone()))))
+            .map(|p| Term(Repr::Pid(Box::new(Pid::new(p.clone())))))
             .collect();
         let list = terms_to_list(pids);
-        Ok(Term(Repr::Tuple(vec![key, list])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, list]))))
     } else if is_atom_named(&key, "backtrace") {
         // OTP: `{backtrace, BinaryText}` -- a human-readable text backtrace
         // as a binary.  This is the proc_lib / crash-report path for the
@@ -3952,8 +3978,8 @@ fn bif_process_info(
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c`
         // `process_info_aux` `ERTS_PI_IX_BACKTRACE`.
-        let empty_bin = Term(Repr::Binary(Vec::new()));
-        Ok(Term(Repr::Tuple(vec![key, empty_bin])))
+        let empty_bin = Term(Repr::Binary(Box::default()));
+        Ok(Term(Repr::Tuple(Box::new(vec![key, empty_bin]))))
     } else if is_atom_named(&key, "last_calls") {
         // OTP: `{last_calls, false | [{M, F, A}, ...]}`.
         //
@@ -3973,16 +3999,16 @@ fn bif_process_info(
             // OTP returns oldest-first as well.
             let mut list = Term(Repr::Nil);
             for (m, f, a) in proc.last_calls.iter().rev() {
-                let mfa = Term(Repr::Tuple(vec![
+                let mfa = Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(m.clone())),
                     Term(Repr::Atom(f.clone())),
                     Term(Repr::Int(*a as i64)),
-                ]));
+                ])));
                 list = Term(Repr::Cons(Box::new((mfa, list))));
             }
             list
         };
-        Ok(Term(Repr::Tuple(vec![key, last_calls_val])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, last_calls_val]))))
     } else if is_atom_named(&key, "group_leader") {
         // OTP: `{group_leader, Pid}` -- the group leader of the process.
         // Returns the process's group_leader Pid, falling back to the process's
@@ -3992,10 +4018,10 @@ fn bif_process_info(
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_GROUP_LEADER` --
         //   `res = STORE_NC(&hp, ..., rp->group_leader)`.
         let gl_term = match proc.group_leader {
-            Some(ref gl_pid) => Term(Repr::Pid(Pid::new(gl_pid.clone()))),
-            None => Term(Repr::Pid(Pid::new(target_erl.clone()))),
+            Some(ref gl_pid) => Term(Repr::Pid(Box::new(Pid::new(gl_pid.clone())))),
+            None => Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
         };
-        Ok(Term(Repr::Tuple(vec![key, gl_term])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, gl_term]))))
     } else if is_atom_named(&key, "suspending") {
         // OTP: `{suspending, [{Pid, Active, Pending}]}` -- the list of processes
         // that this process is currently suspending (via `erlang:suspend_process/1`).
@@ -4005,7 +4031,7 @@ fn bif_process_info(
         // monitor tree. An empty list is correct when no processes are suspended.
         //
         // OTP source: `erl_bif_info.c:1903` `ERTS_PI_IX_SUSPENDING`.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     // --- Keys added in the OTP-parity audit (erl_bif_info.c ERTS_PI_IX_* 19-40) ---
     } else if is_atom_named(&key, "trace") {
         // OTP: `{trace, N}` -- integer bitmask of active trace flags for the
@@ -4014,7 +4040,10 @@ fn bif_process_info(
         // DREAM stores the raw trace-flag word on `Process::flags.trace_flags`.
         // Real-impl: returns the current trace_flags bitmask.
         let flags = proc.flags.trace_flags as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(flags))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            Term(Repr::Int(flags)),
+        ]))))
     } else if is_atom_named(&key, "binary") {
         // OTP: `{binary, [{Ptr, Size, RefCount}]}` -- list of off-heap binaries
         // referenced by this process.  OTP source: `erl_bif_info.c:2135`
@@ -4023,7 +4052,7 @@ fn bif_process_info(
         // are stored inline in `Repr::Binary`.  Return `[]`: a process with no
         // off-heap binary references is a valid state.
         // Stub: callers (observer, crashdump) treat this as opaque list metadata.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     } else if is_atom_named(&key, "sequential_trace_token") {
         // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`
         // -- the active sequential trace token or `[]` when none is set.
@@ -4040,7 +4069,7 @@ fn bif_process_info(
         // accessible here). Return `[]` (correct OTP absent-token sentinel); the
         // full live-token path is deferred until cross-process exec-state is
         // reachable from layer 6. See docs/crates/dreamvm-bif-erlang.md *Deferred*.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     } else if is_atom_named(&key, "catchlevel") {
         // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
         // process stack.  OTP source: `erl_bif_info.c:2168`
@@ -4048,23 +4077,23 @@ fn bif_process_info(
         // DREAM's catch depth is a stack frame attribute inside `ProcessImpl`
         // (layer 7), not accessible from this layer.
         // Honest-error: return `not_implemented`.
-        Ok(Term(Repr::Tuple(vec![
+        Ok(Term(Repr::Tuple(Box::new(vec![
             key,
             cached_atom!("not_implemented"),
-        ])))
+        ]))))
     } else if is_atom_named(&key, "min_heap_size") {
         // OTP: `{min_heap_size, N}` -- minimum heap size in words.
         // OTP source: `erl_bif_info.c:1998` `ERTS_PI_IX_MIN_HEAP_SIZE`.
         // Real-impl: `flags.min_heap_size` is set by `process_flag(min_heap_size, N)`.
         let n = proc.flags.min_heap_size as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Int(n))]))))
     } else if is_atom_named(&key, "min_bin_vheap_size") {
         // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
         // OTP source: `erl_bif_info.c:2006` `ERTS_PI_IX_MIN_BIN_VHEAP_SIZE`.
         // Real-impl: `flags.min_bin_vheap_size` is tracked for process_flag
         // read-back; DREAM has no separate binary vheap at v0.6.
         let n = proc.flags.min_bin_vheap_size as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Int(n))]))))
     } else if is_atom_named(&key, "max_heap_size") {
         // OTP: `{max_heap_size, #{size => N, kill => Bool, error_logger => Bool}}`.
         // OTP source: `erl_bif_info.c:2014` `ERTS_PI_IX_MAX_HEAP_SIZE` calls
@@ -4074,7 +4103,7 @@ fn bif_process_info(
         let kill = proc.flags.max_heap_size_kill;
         let error_logger = proc.flags.max_heap_size_error_logger;
         let map = build_max_heap_size_map(size, kill, error_logger);
-        Ok(Term(Repr::Tuple(vec![key, map])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, map]))))
     } else if is_atom_named(&key, "message_queue_data") {
         // OTP: `{message_queue_data, off_heap | on_heap}` -- the mailbox storage
         // policy set by `process_flag(message_queue_data, Mode)`.
@@ -4085,7 +4114,7 @@ fn bif_process_info(
         } else {
             cached_atom!("on_heap")
         };
-        Ok(Term(Repr::Tuple(vec![key, mode])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, mode]))))
     } else if is_atom_named(&key, "garbage_collection_info") {
         // OTP: `{garbage_collection_info, [{atom(), non_neg_integer()}]}` --
         // detailed GC counters (heap_block_size, old_heap_block_size,
@@ -4094,33 +4123,33 @@ fn bif_process_info(
         // DREAM's `ProcessHeap` does not track the full set of OTP GC counters.
         // Honest-error: return `not_implemented`.  Callers are crash-dump
         // tooling and observer; neither crashes on a non-list value.
-        Ok(Term(Repr::Tuple(vec![
+        Ok(Term(Repr::Tuple(Box::new(vec![
             key,
             cached_atom!("not_implemented"),
-        ])))
+        ]))))
     } else if is_atom_named(&key, "magic_ref") {
         // OTP: `{magic_ref, [Ref]}` -- list of NIF magic reference binaries held
         // by this process.  OTP source: `erl_bif_info.c:2274`
         // `ERTS_PI_IX_MAGIC_REF` -- walks `MSO(rp)` for `ERL_MAGIC_REF_THING`.
         // DREAM does not have a NIF magic-ref layer; return `[]`.
         // Stub: same contract as `binary` -- an empty list is a valid state.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Nil)]))))
     } else if is_atom_named(&key, "fullsweep_after") {
         // OTP: `{fullsweep_after, N}` -- maximum minor GC count before a forced
         // full sweep.  OTP source: `erl_bif_info.c:1990`
         // `ERTS_PI_IX_FULLSWEEP_AFTER` -- reads `MAX_GEN_GCS(rp)`.
         // Real-impl: `proc.heap.max_minor_gcs()` maps to the same concept.
         let n = proc.heap.max_minor_gcs() as i64;
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, Term(Repr::Int(n))]))))
     } else if is_atom_named(&key, "parent") {
         // OTP: `{parent, Pid | undefined}` -- the spawning process.
         // OTP source: `erl_bif_info.c:2256` `ERTS_PI_IX_PARENT`.
         // Real-impl: `proc.parent` is set at spawn time.
         let parent_term = match &proc.parent {
-            Some(p) => Term(Repr::Pid(Pid::new(p.clone()))),
+            Some(p) => Term(Repr::Pid(Box::new(Pid::new(p.clone())))),
             None => cached_atom!("undefined"),
         };
-        Ok(Term(Repr::Tuple(vec![key, parent_term])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, parent_term]))))
     } else if is_atom_named(&key, "async_dist") {
         // OTP: `{async_dist, Bool}` -- the per-process async-distribution flag.
         // OTP source: `erl_bif_info.c:2270` `ERTS_PI_IX_ASYNC_DIST`.
@@ -4130,7 +4159,7 @@ fn bif_process_info(
         } else {
             cached_atom!("false")
         };
-        Ok(Term(Repr::Tuple(vec![key, val])))
+        Ok(Term(Repr::Tuple(Box::new(vec![key, val]))))
     } else if is_atom_named(&key, "label") {
         // OTP: `{label, Term | undefined}` -- the process label set by
         // `proc_lib:set_label/1`, stored as `'$process_label'` in the process
@@ -4141,10 +4170,10 @@ fn bif_process_info(
         // Honest-error: return `not_implemented`.  `proc_lib:get_label/1` wraps
         // the call in a `catch` and returns `undefined` for any non-matching
         // result, so this will not crash callers.
-        Ok(Term(Repr::Tuple(vec![
+        Ok(Term(Repr::Tuple(Box::new(vec![
             key,
             cached_atom!("not_implemented"),
-        ])))
+        ]))))
     } else if is_atom_named(&key, "priority_messages") {
         // OTP: `{priority_messages, Bool}` -- whether the process has a
         // priority message queue enabled (OTP 28+).
@@ -4152,7 +4181,10 @@ fn bif_process_info(
         // `rp->sig_qs.flags & FS_PRIO_MQ ? am_true : am_false`.
         // DREAM does not implement a priority message queue at v0.6.
         // Stub: return `false` (the default OTP state for all standard processes).
-        Ok(Term(Repr::Tuple(vec![key, cached_atom!("false")])))
+        Ok(Term(Repr::Tuple(Box::new(vec![
+            key,
+            cached_atom!("false"),
+        ]))))
     } else if matches!(&key.0, Repr::Tuple(elems) if elems.len() == 2) {
         // Tuple-key form: OTP `process_info/2` accepts `{dictionary, Key}` to
         // look up a single entry in the process dictionary.
@@ -4178,7 +4210,10 @@ fn bif_process_info(
             _ => false,
         };
         if is_dict_lookup {
-            Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
+            Ok(Term(Repr::Tuple(Box::new(vec![
+                key,
+                cached_atom!("undefined"),
+            ]))))
         } else {
             Err(Exception::badarg_no_interner())
         }
@@ -4243,7 +4278,7 @@ fn bif_process_info(
                     // = !is_atom(opt))`.
                     let wrapped = match &single.0 {
                         Repr::Tuple(_) => single,
-                        _ => Term(Repr::Tuple(vec![inner_key_for_wrap, single])),
+                        _ => Term(Repr::Tuple(Box::new(vec![inner_key_for_wrap, single]))),
                     };
                     result.push(wrapped);
                     cur = &pair.1;
@@ -4341,7 +4376,7 @@ fn bif_process_info_1(
         // OTP source: `erl_bif_info.c:1274` -- `always_wrap = !is_atom(opt)`.
         let wrapped = match &val.0 {
             Repr::Tuple(_) => val,
-            _ => Term(Repr::Tuple(vec![key, val])),
+            _ => Term(Repr::Tuple(Box::new(vec![key, val]))),
         };
         result.push(wrapped);
     }
@@ -4655,7 +4690,11 @@ fn timer_access_result(
         cached_atom!("read_timer")
     };
     let result = timer_remaining_term(remaining);
-    let msg = Term(Repr::Tuple(vec![tag_atom, timer_ref.clone(), result]));
+    let msg = Term(Repr::Tuple(Box::new(vec![
+        tag_atom,
+        timer_ref.clone(),
+        result,
+    ])));
     let caller_pid = caller.inner().clone();
     if table.send(&caller_pid, msg) {
         table.pending_wakeups.push(caller_pid);
@@ -4846,7 +4885,7 @@ fn bif_start_timer_3(
         msg,
         dreamvm_timer::DeliveryKind::Wrapped,
     );
-    Ok(Term(Repr::Ref(Ref::new(r))))
+    Ok(Term(Repr::Ref(Box::new(Ref::new(r)))))
 }
 
 /// `erlang:start_timer/4` -- start a timer with options
@@ -4912,7 +4951,7 @@ fn bif_start_timer_4(
             dreamvm_timer::DeliveryKind::Wrapped,
         )
     };
-    Ok(Term(Repr::Ref(Ref::new(r))))
+    Ok(Term(Repr::Ref(Box::new(Ref::new(r)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -4954,7 +4993,7 @@ fn bif_send_after_3(
     let r = table
         .timers_mut()
         .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare);
-    Ok(Term(Repr::Ref(Ref::new(r))))
+    Ok(Term(Repr::Ref(Box::new(Ref::new(r)))))
 }
 
 /// `erlang:send_after/4` -- start a bare-delivery timer with options.
@@ -5005,7 +5044,7 @@ fn bif_send_after_4(
             .timers_mut()
             .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare)
     };
-    Ok(Term(Repr::Ref(Ref::new(r))))
+    Ok(Term(Repr::Ref(Box::new(Ref::new(r)))))
 }
 
 /// Extract a non-negative relative-delay (ms) from a `Time` term.
@@ -5212,8 +5251,8 @@ fn bif_whereis(_caller: &Pid, name: Term, table: &mut ProcessTable) -> Result<Te
     // OTP `erts_whereis_name_to_id` returns either a pid (`rp->p->common.id`)
     // or a port (`rp->pt->common.id`); `am_undefined` when not registered.
     match table.whereis_name(&name_idx) {
-        Some(RegName::Pid(erl_pid)) => Ok(Term(Repr::Pid(Pid::new(erl_pid)))),
-        Some(RegName::Port(erl_port)) => Ok(Term(Repr::Port(Port::new(erl_port)))),
+        Some(RegName::Pid(erl_pid)) => Ok(Term(Repr::Pid(Box::new(Pid::new(erl_pid))))),
+        Some(RegName::Port(erl_port)) => Ok(Term(Repr::Port(Box::new(Port::new(erl_port))))),
         None => Ok(cached_atom!("undefined")),
     }
 }
@@ -5272,7 +5311,7 @@ fn bif_registered(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Excep
 fn bif_processes(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let pids: Vec<Term> = table
         .iter_pids()
-        .map(|p| Term(Repr::Pid(Pid::new(p))))
+        .map(|p| Term(Repr::Pid(Box::new(Pid::new(p)))))
         .collect();
     Ok(terms_to_list(pids))
 }
@@ -5337,12 +5376,15 @@ fn bif_erts_internal_processes_next(
     // the returned IterRef (1), which hits the `ref_val != 0` branch above.
     let pids: Vec<Term> = table
         .iter_pids()
-        .map(|p| Term(Repr::Pid(Pid::new(p))))
+        .map(|p| Term(Repr::Pid(Box::new(Pid::new(p)))))
         .collect();
     let pid_list = terms_to_list(pids);
 
     // Return {1, [pid1, pid2, ...]} -- IterRef=1 marks "batch delivered".
-    Ok(Term(Repr::Tuple(vec![Term(Repr::Int(1)), pid_list])))
+    Ok(Term(Repr::Tuple(Box::new(vec![
+        Term(Repr::Int(1)),
+        pid_list,
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -5358,7 +5400,10 @@ fn bif_erts_internal_processes_next(
 /// OTP source: `erts/preloaded/src/erlang.erl::processes_iterator/0`.
 #[bif(module = "erlang", name = "processes_iterator", arity = 0, cost = 1)]
 pub fn bif_processes_iterator_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Tuple(vec![Term(Repr::Int(0)), Term(Repr::Nil)])))
+    Ok(Term(Repr::Tuple(Box::new(vec![
+        Term(Repr::Int(0)),
+        Term(Repr::Nil),
+    ]))))
 }
 
 /// `erlang:processes_next/1(IterRef)` -- consume the OTP-shaped iterator
@@ -5399,10 +5444,10 @@ fn bif_processes_next_1(
             if !matches!(head.0, Repr::Pid(_)) {
                 return Err(Exception::badarg_no_interner());
             }
-            Ok(Term(Repr::Tuple(vec![
+            Ok(Term(Repr::Tuple(Box::new(vec![
                 head,
-                Term(Repr::Tuple(vec![iter_ref_term, tail])),
-            ])))
+                Term(Repr::Tuple(Box::new(vec![iter_ref_term, tail]))),
+            ]))))
         }
         Repr::Nil => {
             // Refill from erts_internal:processes_next/1.
@@ -5419,17 +5464,17 @@ fn bif_processes_next_1(
                     match pid_list.into_repr() {
                         Repr::Cons(cell) => {
                             let (head, tail) = *cell;
-                            Ok(Term(Repr::Tuple(vec![
+                            Ok(Term(Repr::Tuple(Box::new(vec![
                                 head,
-                                Term(Repr::Tuple(vec![new_iter_ref, tail])),
-                            ])))
+                                Term(Repr::Tuple(Box::new(vec![new_iter_ref, tail]))),
+                            ]))))
                         }
                         // Refill returned an empty list -- recurse with new iter
                         // (matches OTP's processes_next({IterRef, []}) recursive
                         // call).
                         Repr::Nil => bif_processes_next_1_inner(
                             caller,
-                            Term(Repr::Tuple(vec![new_iter_ref, Term(Repr::Nil)])),
+                            Term(Repr::Tuple(Box::new(vec![new_iter_ref, Term(Repr::Nil)]))),
                             table,
                         ),
                         _ => Err(Exception::badarg_no_interner()),
@@ -5478,7 +5523,7 @@ fn bif_group_leader_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Ex
         // fall back to self() as the GL.
         caller_erl
     };
-    Ok(Term(Repr::Pid(Pid::new(gl_pid))))
+    Ok(Term(Repr::Pid(Box::new(Pid::new(gl_pid)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -5814,8 +5859,11 @@ fn bif_erts_internal_dist_spawn_request_4(
         });
 
     // Return {Ref, false}  -- false means no monitor option.
-    let ref_term = Term(Repr::Ref(dreamvm_term::Ref::new(request_ref)));
-    Ok(Term(Repr::Tuple(vec![ref_term, cached_atom!("false")])))
+    let ref_term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(request_ref))));
+    Ok(Term(Repr::Tuple(Box::new(vec![
+        ref_term,
+        cached_atom!("false"),
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -6017,7 +6065,7 @@ fn deliver_immediate_down(
     deliver_immediate_down_term(
         caller,
         mref,
-        &Term(Repr::Pid(Pid::new(dead_pid.clone()))),
+        &Term(Repr::Pid(Box::new(Pid::new(dead_pid.clone())))),
         reason,
         table,
     );
@@ -6041,13 +6089,13 @@ fn deliver_immediate_down_term(
         let reason_atom =
             erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
         let reason_term = Term(Repr::Atom(dreamvm_term::AtomIndex::pack(reason_atom, 0, 0)));
-        let down = Term(Repr::Tuple(vec![
+        let down = Term(Repr::Tuple(Box::new(vec![
             cached_atom!("DOWN"),
-            Term(Repr::Ref(Ref::new(mref.clone()))),
+            Term(Repr::Ref(Box::new(Ref::new(mref.clone())))),
             cached_atom!("process"),
             target.clone(),
             reason_term,
-        ]));
+        ])));
         caller_proc.push_with_token(down, None);
         if caller_proc.status == ProcessStatus::Waiting {
             caller_proc.status = ProcessStatus::Runnable;
@@ -6298,7 +6346,7 @@ fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
 /// Returns the alias as a `Repr::Ref` term.
 fn create_alias(caller: &Pid, table: &mut ProcessTable) -> Term {
     let erl_ref = fresh_ref();
-    let alias_term = Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref.clone())));
+    let alias_term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(erl_ref.clone()))));
     table.alias_table.insert(erl_ref, caller.inner().clone());
     alias_term
 }
@@ -6920,7 +6968,7 @@ fn bif_erts_internal_is_process_alive_2(
 
     // Inject {Ref, true|false} into the caller's mailbox. The caller is
     // parked in `receive {Ref, Res} -> Res end` (erts_internal.erl:815).
-    let reply = Term(Repr::Tuple(vec![ref_term, result_atom]));
+    let reply = Term(Repr::Tuple(Box::new(vec![ref_term, result_atom])));
     let caller_erl = caller.inner().clone();
     if let Some(proc) = table.get_mut(&caller_erl) {
         proc.push_with_token(reply, None);
@@ -7994,7 +8042,7 @@ mod tests {
         let caller = make_pid();
         let result = bif_self_inner(&caller, &mut pt).unwrap();
         assert!(
-            matches!(&result.0, Repr::Pid(p) if p == &caller),
+            matches!(&result.0, Repr::Pid(p) if p.as_ref() == &caller),
             "self/0 must return the caller's pid"
         );
     }
@@ -8035,7 +8083,7 @@ mod tests {
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(ref_val))));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), "#Ref<0.3.2.1>");
@@ -8053,7 +8101,7 @@ mod tests {
             .index();
         let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(ref_val))));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(
@@ -8077,7 +8125,7 @@ mod tests {
             .index();
         let node: erly_symbols::Atom = non_ascii.parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(ref_val))));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         let s = charlist_to_string(&result);
@@ -8096,7 +8144,7 @@ mod tests {
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 0, &[10, 20, 30]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val.clone())));
+        let term = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(ref_val.clone()))));
         let caller = make_pid();
         // ref_to_list emits ids high-to-low: #Ref<0.30.20.10>
         let list = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
@@ -8114,7 +8162,7 @@ mod tests {
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 42, 0, 0);
-        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid))));
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), "<0.42.0>");
@@ -8131,7 +8179,7 @@ mod tests {
             .index();
         let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 7, 1, 1);
-        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid))));
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), format!("<{}.7.1>", remote_idx));
@@ -8142,7 +8190,7 @@ mod tests {
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let port = erly_symbols::Port::new(node, 3, 0);
-        let term = Term(Repr::Port(dreamvm_term::Port::new(port)));
+        let term = Term(Repr::Port(Box::new(dreamvm_term::Port::new(port))));
         let caller = make_pid();
         let result = bif_port_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), "#Port<0.3>");
@@ -8153,7 +8201,7 @@ mod tests {
         let mut pt = make_table();
         let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 5, 0, 0);
-        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid))));
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), "<0.5.0>");
@@ -8190,7 +8238,7 @@ mod tests {
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 7, 3, 0);
-        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid))));
         let caller = make_pid();
 
         let list = bif_pid_to_list_proc_inner(&caller, pid_term.clone(), &mut pt).unwrap();
@@ -8261,7 +8309,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl_pid = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl_pid.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl_pid.clone()))));
         let msg = Term::from(42i64);
 
         let result = bif_send_inner(&caller, target_term, msg.clone(), &mut pt).unwrap();
@@ -8276,7 +8324,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let ghost_pid = make_pid();
-        let ghost_term = Term(Repr::Pid(ghost_pid.clone()));
+        let ghost_term = Term(Repr::Pid(Box::new(ghost_pid.clone())));
         let msg = Term::from(99i64);
 
         let result = bif_send_inner(&caller, ghost_term, msg.clone(), &mut pt).unwrap();
@@ -8304,7 +8352,7 @@ mod tests {
 
         let remote_node: erly_symbols::Atom = "n2@host".parse().unwrap();
         let remote_pid = erly_symbols::Pid::new(remote_node, 42, 0, 1);
-        let target_term = Term(Repr::Pid(Pid::new(remote_pid.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(remote_pid.clone()))));
         let msg = Term::from(7i64);
 
         let result = bif_send_inner(&caller, target_term, msg.clone(), &mut pt).unwrap();
@@ -8332,10 +8380,10 @@ mod tests {
 
         let name_idx = at.intern("phoenix_pubsub").unwrap();
         let node_idx = at.intern("n2@host").unwrap();
-        let target_term = Term(Repr::Tuple(vec![
+        let target_term = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(name_idx.clone())),
             Term(Repr::Atom(node_idx.clone())),
-        ]));
+        ])));
         let msg = Term::from(11i64);
 
         let _ = bif_send_inner(&caller, target_term, msg.clone(), &mut pt).unwrap();
@@ -8367,10 +8415,10 @@ mod tests {
         pt.register_name(name_idx.clone(), target_erl.clone())
             .unwrap();
 
-        let target_term = Term(Repr::Tuple(vec![
+        let target_term = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(name_idx)),
             Term(Repr::Atom(node_idx)),
-        ]));
+        ])));
         let msg = Term::from(13i64);
 
         let _ = bif_send_inner(&caller, target_term, msg.clone(), &mut pt).unwrap();
@@ -8395,7 +8443,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let msg = Term::from(7i64);
         let noconnect = atom_term(&at, "noconnect");
         let opts = Term(Repr::Cons(Box::new((noconnect, Term(Repr::Nil)))));
@@ -8411,7 +8459,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let msg = Term::from(1i64);
         let bad_opt = atom_term(&at, "bogus_option");
         let opts = Term(Repr::Cons(Box::new((bad_opt, Term(Repr::Nil)))));
@@ -8523,7 +8571,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         bif_link_inner(&a, b_term, &mut pt).unwrap();
 
@@ -8536,7 +8584,7 @@ mod tests {
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let self_term = Term(Repr::Pid(a.clone()));
+        let self_term = Term(Repr::Pid(Box::new(a.clone())));
         let result = bif_link_inner(&a, self_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
         assert!(pt.get(&a_erl).unwrap().links.is_empty());
@@ -8552,7 +8600,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         bif_link_inner(&a, b_term.clone(), &mut pt).unwrap();
         bif_link_inner(&a, b_term, &mut pt).unwrap();
@@ -8583,7 +8631,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         pt.link(&a_erl, &b_erl);
         let result = bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
@@ -8622,7 +8670,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         let result = bif_unlink_inner(&a, b_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
@@ -8645,7 +8693,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         pt.link(&a_erl, &b_erl);
         bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
@@ -8676,7 +8724,7 @@ mod tests {
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
-        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+        let b_term = Term(Repr::Pid(Box::new(Pid::new(b_erl.clone()))));
 
         pt.link(&a_erl, &b_erl);
         // Kill b so it is no longer alive.
@@ -8713,7 +8761,7 @@ mod tests {
             let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
             erly_symbols::Pid::new(node, 9999, 9999, 0)
         };
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl.clone())));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl.clone()))));
 
         let result = bif_link_inner(&caller, dead_term, &mut pt).unwrap();
         assert!(
@@ -8794,7 +8842,10 @@ mod tests {
 
         let at = AtomTable::default();
         let reason_term = Term(Repr::Atom(at.intern("normal").unwrap()));
-        let args = vec![Term(Repr::Pid(Pid::new(target_erl.clone()))), reason_term];
+        let args = vec![
+            Term(Repr::Pid(Box::new(Pid::new(target_erl.clone())))),
+            reason_term,
+        ];
 
         // Drive through the shim (same code path as the interp dispatch).
         shim_exit_2(&caller, &args, &mut pt).unwrap();
@@ -8931,7 +8982,7 @@ mod tests {
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result = bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
         assert!(
@@ -8948,7 +8999,7 @@ mod tests {
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
 
@@ -8969,7 +9020,7 @@ mod tests {
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
         // Dead PID: never registered.
         let dead_erl = PidGenerator::local().next();
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
 
         bif_monitor_2_inner(&caller, process_atom, dead_term, &mut pt).unwrap();
 
@@ -8989,7 +9040,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let port_atom = Term(Repr::Atom(at.intern("port").unwrap()));
-        let target = Term(Repr::Pid(Pid::new(PidGenerator::local().next())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(PidGenerator::local().next()))));
 
         let err = bif_monitor_2_inner(&caller, port_atom, target, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
@@ -9007,7 +9058,7 @@ mod tests {
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let mref_term = bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
         bif_demonitor_1_inner(&caller, mref_term, &mut pt).unwrap();
@@ -9027,7 +9078,7 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         // A ref that was never a monitor.
         let r = ErlRef::new(nonode_atom().clone(), 0, &[9999, 0, 0]).unwrap();
-        let mref_term = Term(Repr::Ref(Ref::new(r)));
+        let mref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
         let info_opt = Term(Repr::Cons(Box::new((
             cached_atom!("info"),
             Term(Repr::Nil),
@@ -9201,7 +9252,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = make_pid();
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let key = Term(Repr::Atom(at.intern("trap_exit").unwrap()));
 
         let result = bif_process_info_inner(&caller, target_term, key.clone(), &mut pt).unwrap();
@@ -9219,7 +9270,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let dead_erl = PidGenerator::local().next();
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
         let key = cached_atom!("trap_exit");
 
         let result = bif_process_info_inner(&caller, dead_term, key, &mut pt).unwrap();
@@ -9235,7 +9286,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let live_erl = pt.spawn(SpawnOpts::default());
-        let live_term = Term(Repr::Pid(Pid::new(live_erl)));
+        let live_term = Term(Repr::Pid(Box::new(Pid::new(live_erl))));
         let result = bif_is_process_alive_inner(&caller, live_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
     }
@@ -9246,7 +9297,7 @@ mod tests {
         let caller = make_pid();
         // Generate a pid that was never registered in the table.
         let unknown = PidGenerator::local().next();
-        let term = Term(Repr::Pid(Pid::new(unknown)));
+        let term = Term(Repr::Pid(Box::new(Pid::new(unknown))));
         let result = bif_is_process_alive_inner(&caller, term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "false"));
     }
@@ -9267,7 +9318,7 @@ mod tests {
                 dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
             );
         }
-        let term = Term(Repr::Pid(Pid::new(target_erl)));
+        let term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
         let result = bif_is_process_alive_inner(&caller, term, &mut pt).unwrap();
         assert!(
             is_atom_named(&result, "false"),
@@ -9292,7 +9343,7 @@ mod tests {
         let caller = make_pid();
         let remote_node: erly_symbols::Atom = "other_node@host".parse().unwrap();
         let remote_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
-        let remote_term = Term(Repr::Pid(dreamvm_term::Pid::new(remote_erl)));
+        let remote_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(remote_erl))));
         let result = bif_is_process_alive_inner(&caller, remote_term, &mut pt).unwrap();
         assert!(
             is_atom_named(&result, "false"),
@@ -9329,7 +9380,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = make_exiting_pid(&mut pt);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         // Every key the BIF supports must short-circuit to `undefined`
         // when the target is in Exiting -- not just the registered_name
@@ -9367,7 +9418,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let target_erl = make_exiting_pid(&mut pt);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let result = bif_link_inner(&caller, target_term, &mut pt).unwrap();
         assert!(
@@ -9389,7 +9440,7 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         let target_erl = make_exiting_pid(&mut pt);
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
 
@@ -9407,7 +9458,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
         let target_erl = make_exiting_pid(&mut pt);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result = bif_unlink_inner(&caller, target_term, &mut pt).unwrap();
         assert!(
@@ -9453,7 +9504,7 @@ mod tests {
         let b_erl = pt.spawn(SpawnOpts::default());
         pt.link(&a_erl, &b_erl);
         let caller = make_pid();
-        let a_term = Term(Repr::Pid(Pid::new(a_erl.clone())));
+        let a_term = Term(Repr::Pid(Box::new(Pid::new(a_erl.clone()))));
         let key = cached_atom!("links");
 
         let result = bif_process_info_inner(&caller, a_term, key.clone(), &mut pt).unwrap();
@@ -9485,7 +9536,7 @@ mod tests {
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
         let caller = make_pid();
-        let a_term = Term(Repr::Pid(Pid::new(a_erl.clone())));
+        let a_term = Term(Repr::Pid(Box::new(Pid::new(a_erl.clone()))));
 
         // Build the same key list proc_lib uses.
         let keys_atoms = [
@@ -9565,7 +9616,7 @@ mod tests {
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
         let caller = make_pid();
-        let a_term = Term(Repr::Pid(Pid::new(a_erl.clone())));
+        let a_term = Term(Repr::Pid(Box::new(Pid::new(a_erl.clone()))));
 
         // [registered_name, 42] -- 42 is not a valid key.
         let reg_name =
@@ -9598,7 +9649,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         for key_name in &[
             "parent",
@@ -9629,7 +9680,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let key = cached_atom_dyn("parent");
 
         let result = bif_process_info_inner(&caller, target, key, &mut pt).unwrap();
@@ -9659,7 +9710,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         for key_name in &["catchlevel", "garbage_collection_info", "label"] {
             let key = cached_atom_dyn(key_name);
@@ -9692,11 +9743,11 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let dict_atom = cached_atom_dyn("dictionary");
         let lookup_key = cached_atom_dyn("some_key");
-        let tuple_key = Term(Repr::Tuple(vec![dict_atom, lookup_key]));
+        let tuple_key = Term(Repr::Tuple(Box::new(vec![dict_atom, lookup_key])));
 
         let result = bif_process_info_inner(&caller, target, tuple_key, &mut pt)
             .expect("{dictionary, Key} form must not raise badarg");
@@ -9728,12 +9779,12 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         // Build `[{dictionary, mykey}]`.
         let dict_atom = cached_atom_dyn("dictionary");
         let mykey = cached_atom_dyn("mykey");
-        let tuple_key = Term(Repr::Tuple(vec![dict_atom, mykey]));
+        let tuple_key = Term(Repr::Tuple(Box::new(vec![dict_atom, mykey])));
         let key_list = Term(Repr::Cons(Box::new((tuple_key, Term(Repr::Nil)))));
 
         let result = bif_process_info_inner(&caller, target, key_list, &mut pt)
@@ -9790,13 +9841,13 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         // Build `[{unknown_key, value}]` -- not `{dictionary, _}`, so badarg.
-        let bad_tuple = Term(Repr::Tuple(vec![
+        let bad_tuple = Term(Repr::Tuple(Box::new(vec![
             cached_atom_dyn("unknown_key"),
             cached_atom_dyn("value"),
-        ]));
+        ])));
         let bad_list = Term(Repr::Cons(Box::new((bad_tuple, Term(Repr::Nil)))));
 
         let err = bif_process_info_inner(&caller, target, bad_list, &mut pt)
@@ -9889,7 +9940,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
 
         let result = bif_cancel_timer_inner(&caller, ref_term, Term(Repr::Nil), &mut pt).unwrap();
         assert!(
@@ -9920,11 +9971,11 @@ mod tests {
         let caller = make_pid();
         let at = AtomTable::default();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
         // Build [{async, true}] option list.
         let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
         let true_atom = Term(Repr::Atom(at.intern("true").unwrap()));
-        let opt = Term(Repr::Tuple(vec![async_atom, true_atom]));
+        let opt = Term(Repr::Tuple(Box::new(vec![async_atom, true_atom])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
@@ -9942,10 +9993,10 @@ mod tests {
         let caller = make_pid();
         let at = AtomTable::default();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
         let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
         let false_atom = Term(Repr::Atom(at.intern("false").unwrap()));
-        let opt = Term(Repr::Tuple(vec![async_atom, false_atom]));
+        let opt = Term(Repr::Tuple(Box::new(vec![async_atom, false_atom])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
@@ -9963,7 +10014,7 @@ mod tests {
     /// table for the wheel-level round-trip; delivery is tested at the
     /// scheduler layer).
     fn dest_pid_term() -> Term {
-        Term(Repr::Pid(make_pid()))
+        Term(Repr::Pid(Box::new(make_pid())))
     }
 
     #[test]
@@ -10052,10 +10103,10 @@ mod tests {
         let caller = Pid::new(caller_pid.clone());
         let at = AtomTable::default();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
         let async_atom = Term(Repr::Atom(at.intern("async").unwrap()));
         let true_atom = Term(Repr::Atom(at.intern("true").unwrap()));
-        let opt = Term(Repr::Tuple(vec![async_atom, true_atom]));
+        let opt = Term(Repr::Tuple(Box::new(vec![async_atom, true_atom])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
 
         let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
@@ -10092,12 +10143,12 @@ mod tests {
         let caller = Pid::new(caller_pid.clone());
         let at = AtomTable::default();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
         let mk = |k: &str, v: &str| {
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(at.intern(k).unwrap())),
                 Term(Repr::Atom(at.intern(v).unwrap())),
-            ]))
+            ])))
         };
         let opts = Term(Repr::Cons(Box::new((
             mk("async", "true"),
@@ -10120,11 +10171,11 @@ mod tests {
         let caller = make_pid();
         let at = AtomTable::default();
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
-        let bogus = Term(Repr::Tuple(vec![
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
+        let bogus = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(at.intern("bogus").unwrap())),
             Term(Repr::Atom(at.intern("true").unwrap())),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((bogus, Term(Repr::Nil)))));
         let err = bif_read_timer_inner(&caller, ref_term, opts, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
@@ -10198,10 +10249,10 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let at = AtomTable::default();
-        let abs_opt = Term(Repr::Tuple(vec![
+        let abs_opt = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(at.intern("abs").unwrap())),
             Term(Repr::Atom(at.intern("true").unwrap())),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((abs_opt, Term(Repr::Nil)))));
         let before = pt.timers_mut().len();
         let r = bif_send_after_4_inner(
@@ -10329,7 +10380,7 @@ mod tests {
         let mut pt = make_named_table("canceltest@host");
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let dest = Term(Repr::Pid(Pid::new(caller_erl.clone())));
+        let dest = Term(Repr::Pid(Box::new(Pid::new(caller_erl.clone()))));
 
         let r = bif_start_timer_3_inner(
             &caller,
@@ -10394,7 +10445,7 @@ mod tests {
         let inner = wrapped.inner();
         let stamped = erly_symbols::Ref::new(inner.node().clone(), creation, inner.ids())
             .expect("re-minting with the same id words must succeed");
-        Term(Repr::Ref(dreamvm_term::Ref::new(stamped)))
+        Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(stamped))))
     }
 
     /// Install a fresh per-test VM registry seeded with `creation`, mirroring
@@ -10552,7 +10603,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let name = Term(Repr::Atom(at.intern("my_server").unwrap()));
 
         // register/2 returns true.
@@ -10580,7 +10631,7 @@ mod tests {
         let caller = make_pid();
         let node = "nonode@nohost".parse::<Atom>().unwrap();
         let erl_port = ErlPort::new(node, 42, 0);
-        let port_term = Term(Repr::Port(Port::new(erl_port.clone())));
+        let port_term = Term(Repr::Port(Box::new(Port::new(erl_port.clone()))));
         let name = Term(Repr::Atom(at.intern("my_port").unwrap()));
 
         // register/2 with a port returns true.
@@ -10605,7 +10656,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let name_atom = at.intern("my_server").unwrap();
         let name = Term(Repr::Atom(name_atom.clone()));
 
@@ -10636,13 +10687,18 @@ mod tests {
         bif_register_inner(
             &caller,
             name.clone(),
-            Term(Repr::Pid(Pid::new(p1_erl.clone()))),
+            Term(Repr::Pid(Box::new(Pid::new(p1_erl.clone())))),
             &mut pt,
         )
         .unwrap();
 
-        let err = bif_register_inner(&caller, name, Term(Repr::Pid(Pid::new(p2_erl))), &mut pt)
-            .unwrap_err();
+        let err = bif_register_inner(
+            &caller,
+            name,
+            Term(Repr::Pid(Box::new(Pid::new(p2_erl)))),
+            &mut pt,
+        )
+        .unwrap_err();
         assert!(
             matches!(err.class, dreamvm_error::Class::Error),
             "double-register must raise badarg"
@@ -10656,7 +10712,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = || Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = || Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let name1 = Term(Repr::Atom(at.intern("name_one").unwrap()));
         let name2 = Term(Repr::Atom(at.intern("name_two").unwrap()));
 
@@ -10678,7 +10734,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
         let undef = Term(Repr::Atom(at.intern("undefined").unwrap()));
 
         let err = bif_register_inner(&caller, undef, target_term, &mut pt).unwrap_err();
@@ -10694,7 +10750,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let err = bif_register_inner(&caller, Term::from(42i64), target_term, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
@@ -10722,7 +10778,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let dead_erl = PidGenerator::local().next();
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
         let name = Term(Repr::Atom(at.intern("ghost").unwrap()));
 
         let err = bif_register_inner(&caller, name, dead_term, &mut pt).unwrap_err();
@@ -10796,8 +10852,20 @@ mod tests {
         let name1 = Term(Repr::Atom(at.intern("alpha").unwrap()));
         let name2 = Term(Repr::Atom(at.intern("beta").unwrap()));
 
-        bif_register_inner(&caller, name1, Term(Repr::Pid(Pid::new(p1))), &mut pt).unwrap();
-        bif_register_inner(&caller, name2, Term(Repr::Pid(Pid::new(p2))), &mut pt).unwrap();
+        bif_register_inner(
+            &caller,
+            name1,
+            Term(Repr::Pid(Box::new(Pid::new(p1)))),
+            &mut pt,
+        )
+        .unwrap();
+        bif_register_inner(
+            &caller,
+            name2,
+            Term(Repr::Pid(Box::new(Pid::new(p2)))),
+            &mut pt,
+        )
+        .unwrap();
 
         let result = bif_registered_inner(&caller, &mut pt).unwrap();
         // Collect the list elements.
@@ -10837,7 +10905,7 @@ mod tests {
                 Repr::Nil => break,
                 Repr::Cons(cell) => {
                     if let Repr::Pid(p) = &cell.0.0 {
-                        pids.push(p.clone());
+                        pids.push((**p).clone());
                     }
                     cur = &cell.1;
                 }
@@ -10861,7 +10929,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let name = Term(Repr::Atom(at.intern("dying_server").unwrap()));
 
         bif_register_inner(&caller, name.clone(), target_term, &mut pt).unwrap();
@@ -10893,7 +10961,7 @@ mod tests {
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = || Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = || Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let key = Term(Repr::Atom(at.intern("registered_name").unwrap()));
 
         // Before registration: returns `[]`.
@@ -10961,7 +11029,7 @@ mod tests {
 
         let name = Term(Repr::Atom(at.intern("shard_server").unwrap()));
         let registrar_pid = Pid::new(registrar_erl.clone());
-        let target_term = Term(Repr::Pid(Pid::new(registrar_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(registrar_erl.clone()))));
 
         // The registrar process calls erlang:register/2.
         let reg_result = bif_register_inner(&registrar_pid, name.clone(), target_term, &mut pt)
@@ -11236,7 +11304,7 @@ mod tests {
     fn process_info_heap_size_returns_nonneg_integer() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("heap_size", target_term, &mut pt);
         match &val.0 {
@@ -11250,7 +11318,7 @@ mod tests {
     fn process_info_total_heap_size_gte_heap_size() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let hs = match &pi_value("heap_size", target_term.clone(), &mut pt).0 {
             Repr::Int(n) => *n,
@@ -11271,7 +11339,7 @@ mod tests {
     fn process_info_memory_returns_positive_integer() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("memory", target_term, &mut pt);
         match &val.0 {
@@ -11287,7 +11355,7 @@ mod tests {
     fn process_info_garbage_collection_returns_proplist() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let gc_list = pi_value("garbage_collection", target_term, &mut pt);
 
@@ -11356,7 +11424,7 @@ mod tests {
     fn process_info_status_returns_known_atom() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("status", target_term, &mut pt);
         let name = match &val.0 {
@@ -11379,7 +11447,7 @@ mod tests {
     fn process_info_reductions_returns_nonneg_integer() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("reductions", target_term, &mut pt);
         match &val.0 {
@@ -11393,7 +11461,7 @@ mod tests {
     fn process_info_stack_size_returns_nonneg_integer() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("stack_size", target_term, &mut pt);
         match &val.0 {
@@ -11408,7 +11476,7 @@ mod tests {
     fn process_info_reductions_reflects_accumulated_count() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         // Manually bump the counter as the scheduler would after a slot.
         pt.get_mut(&target_erl).unwrap().reductions = 1234;
@@ -11738,12 +11806,12 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
 
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         // Build opts: [{alias, demonitor}]
         let alias_atom = Term(Repr::Atom(at.intern("alias").unwrap()));
         let demonitor_atom = Term(Repr::Atom(at.intern("demonitor").unwrap()));
-        let alias_tuple = Term(Repr::Tuple(vec![alias_atom, demonitor_atom]));
+        let alias_tuple = Term(Repr::Tuple(Box::new(vec![alias_atom, demonitor_atom])));
         let opts = Term(Repr::Cons(Box::new((alias_tuple, Term(Repr::Nil)))));
 
         let mref_term =
@@ -11779,7 +11847,7 @@ mod tests {
         let caller = Pid::new(caller_erl);
 
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         // Build opts: [priority]
         let priority_atom = Term(Repr::Atom(at.intern("priority").unwrap()));
@@ -11809,11 +11877,11 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
 
         let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let alias_atom = Term(Repr::Atom(at.intern("alias").unwrap()));
         let demonitor_atom = Term(Repr::Atom(at.intern("demonitor").unwrap()));
-        let alias_tuple = Term(Repr::Tuple(vec![alias_atom, demonitor_atom]));
+        let alias_tuple = Term(Repr::Tuple(Box::new(vec![alias_atom, demonitor_atom])));
         let opts = Term(Repr::Cons(Box::new((alias_tuple, Term(Repr::Nil)))));
 
         let mref_term =
@@ -12001,8 +12069,8 @@ mod tests {
         let gl_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
 
-        let gl_term = Term(Repr::Pid(Pid::new(gl_erl.clone())));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_erl.clone()))));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, target_term, &mut pt).unwrap();
@@ -12029,8 +12097,8 @@ mod tests {
         let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
         let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
 
-        let gl_term = Term(Repr::Pid(Pid::new(gl_erl)));
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_erl))));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
 
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, dead_term, &mut pt).unwrap();
@@ -12048,7 +12116,7 @@ mod tests {
         let gl_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
 
-        let gl_term = Term(Repr::Pid(Pid::new(gl_erl)));
+        let gl_term = Term(Repr::Pid(Box::new(Pid::new(gl_erl))));
         let non_pid = Term(Repr::Int(42));
 
         let result =
@@ -12084,7 +12152,7 @@ mod tests {
             other => panic!("spawn_system_process must return a Pid, got {other:?}"),
         };
 
-        let child_term = Term(Repr::Pid(Pid::new(child_erl)));
+        let child_term = Term(Repr::Pid(Box::new(Pid::new(child_erl))));
         let is_sys =
             bif_erts_internal_is_system_process_inner(&caller, child_term, &mut pt).unwrap();
         assert_eq!(
@@ -12113,7 +12181,7 @@ mod tests {
             other => panic!("spawn must return a Pid, got {other:?}"),
         };
 
-        let child_term = Term(Repr::Pid(Pid::new(child_erl)));
+        let child_term = Term(Repr::Pid(Box::new(Pid::new(child_erl))));
         let is_sys =
             bif_erts_internal_is_system_process_inner(&caller, child_term, &mut pt).unwrap();
         assert_eq!(
@@ -12131,12 +12199,12 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
 
-        let unknown_pid = Term(Repr::Pid(Pid::new(erly_symbols::Pid::new(
+        let unknown_pid = Term(Repr::Pid(Box::new(Pid::new(erly_symbols::Pid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             9999,
             0,
             0,
-        ))));
+        )))));
 
         let is_sys =
             bif_erts_internal_is_system_process_inner(&caller, unknown_pid, &mut pt).unwrap();
@@ -12154,10 +12222,10 @@ mod tests {
     /// Helper: build a `{garbage_collect, RequestId}` request tuple where
     /// `RequestId` is a small integer for easy assertion.
     fn make_gc_request(req_id: i64) -> Term {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap()),
             Term(Repr::Int(req_id)),
-        ]))
+        ])))
     }
 
     /// Helper: build a `normal` priority atom term.
@@ -12176,7 +12244,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let request = make_gc_request(42);
         let result = bif_erts_internal_request_system_task_3_inner(
@@ -12217,7 +12285,7 @@ mod tests {
             0,
             0,
         );
-        let dead_term = Term(Repr::Pid(Pid::new(dead_pid)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_pid))));
         let request = make_gc_request(1);
 
         let result = bif_erts_internal_request_system_task_3_inner(
@@ -12263,7 +12331,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         // A bare atom is not a valid request tuple.
         let bad_request = Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap());
@@ -12288,8 +12356,8 @@ mod tests {
         let requester_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let requester_term = Term(Repr::Pid(Pid::new(requester_erl.clone())));
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let requester_term = Term(Repr::Pid(Box::new(Pid::new(requester_erl.clone()))));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let request = make_gc_request(7);
         let result = bif_erts_internal_request_system_task_4_inner(
@@ -12323,7 +12391,7 @@ mod tests {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = make_pid();
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
 
@@ -12368,7 +12436,7 @@ mod tests {
         let mut pt = make_table();
         let caller = make_pid();
         let dead_erl = PidGenerator::local().next();
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
 
         let result = bif_process_info_1_inner(&caller, dead_term, &mut pt).unwrap();
         assert!(
@@ -12382,7 +12450,7 @@ mod tests {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = make_pid();
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
 
@@ -12423,7 +12491,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let empty_opts = Term(Repr::Nil);
 
         let result = bif_link_2_inner(&caller, target_term, empty_opts, &mut pt).unwrap();
@@ -12443,7 +12511,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         // opts = [priority]
         let opts = Term(Repr::Cons(Box::new((
             cached_atom!("priority"),
@@ -12469,7 +12537,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
         // opts = [unknown_option]
         let opts = Term(Repr::Cons(Box::new((
             cached_atom!("unknown_option"),
@@ -12499,7 +12567,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let flag = cached_atom!("save_calls");
 
         // Set depth to 10; prior depth is 0 (disabled).
@@ -12577,7 +12645,7 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
         let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
 
         let result = bif_erts_internal_process_flag_3_inner(
             &caller,
@@ -12602,7 +12670,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let result = bif_erts_internal_process_flag_3_inner(
             &caller,
@@ -12632,7 +12700,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
 
         let result = bif_erts_internal_suspend_process_2_inner(
             &caller,
@@ -12657,7 +12725,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl.clone()))));
         let opt_unless = cached_atom!("unless_suspending");
         let opts = Term(Repr::Cons(Box::new((opt_unless, Term(Repr::Nil)))));
 
@@ -12680,7 +12748,7 @@ mod tests {
         let caller = Pid::new(caller_erl);
         // Pre-suspend the target.
         pt.get_mut(&target_erl).unwrap().status = ProcessStatus::Suspended;
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
         let opt_unless = cached_atom!("unless_suspending");
         let opts = Term(Repr::Cons(Box::new((opt_unless, Term(Repr::Nil)))));
 
@@ -12701,7 +12769,7 @@ mod tests {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let self_term = Term(Repr::Pid(Pid::new(caller_erl)));
+        let self_term = Term(Repr::Pid(Box::new(Pid::new(caller_erl))));
 
         let result =
             bif_erts_internal_suspend_process_2_inner(&caller, self_term, Term(Repr::Nil), &mut pt)
@@ -12727,10 +12795,10 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r.clone())));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r.clone()))));
 
         let result =
             bif_erts_internal_is_process_alive_2_inner(&caller, target_term, ref_term, &mut pt)
@@ -12766,10 +12834,10 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
         let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
-        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+        let dead_term = Term(Repr::Pid(Box::new(Pid::new(dead_erl))));
 
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r.clone())));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r.clone()))));
 
         let result =
             bif_erts_internal_is_process_alive_2_inner(&caller, dead_term, ref_term, &mut pt)
@@ -12797,7 +12865,7 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
         let r = fresh_ref();
-        let ref_term = Term(Repr::Ref(Ref::new(r)));
+        let ref_term = Term(Repr::Ref(Box::new(Ref::new(r))));
 
         let err = bif_erts_internal_is_process_alive_2_inner(
             &caller,
@@ -12831,7 +12899,7 @@ mod tests {
     fn process_info_sequential_trace_token_returns_empty_list() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let val = pi_value("sequential_trace_token", target_term, &mut pt);
         assert!(
@@ -12853,7 +12921,7 @@ mod tests {
     fn process_info_max_heap_size_map_has_include_shared_binaries() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let map_term = pi_value("max_heap_size", target_term, &mut pt);
 
@@ -12892,7 +12960,7 @@ mod tests {
     fn process_info_garbage_collection_max_heap_size_map_has_include_shared_binaries() {
         let mut pt = make_table();
         let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let target_term = Term(Repr::Pid(Box::new(Pid::new(target_erl))));
 
         let gc_list = pi_value("garbage_collection", target_term, &mut pt);
 

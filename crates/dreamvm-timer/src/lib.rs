@@ -424,12 +424,12 @@ mod tests {
 
     /// A pid destination `Term` for tests.
     fn pid(id: u32) -> Term {
-        Term(Repr::Pid(Pid::new(ErlPid::new(
+        Term(Repr::Pid(Box::new(Pid::new(ErlPid::new(
             nonode_atom().clone(),
             id,
             0,
             0,
-        ))))
+        )))))
     }
 
     fn int_msg(n: i64) -> Term {

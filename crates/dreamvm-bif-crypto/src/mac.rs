@@ -203,7 +203,7 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
         }
     };
 
-    Ok(Term(Repr::Binary(mac_bytes)))
+    Ok(Term(Repr::Binary(Box::new(mac_bytes))))
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +278,7 @@ fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
 
-    Ok(Term(Repr::Binary(mac_bytes)))
+    Ok(Term(Repr::Binary(Box::new(mac_bytes))))
 }
 
 fn cmac_aes128(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
@@ -328,5 +328,5 @@ fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
     let mut mac = Poly1305::new(key_arr.into());
     UniversalHash::update_padded(&mut mac, &data_bytes);
     let result = mac.finalize();
-    Ok(Term(Repr::Binary(result.as_slice().to_vec())))
+    Ok(Term(Repr::Binary(Box::new(result.as_slice().to_vec()))))
 }

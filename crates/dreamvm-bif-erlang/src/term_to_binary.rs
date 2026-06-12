@@ -160,17 +160,17 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
                 let old = p.inner();
                 let new_erl =
                     erly_symbols::Pid::new(live.clone(), old.id(), old.serial(), old.creation());
-                Term(Repr::Pid(dreamvm_term::Pid::new(new_erl)))
+                Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(new_erl))))
             } else {
                 term.clone()
             }
         }
-        Repr::Tuple(elems) => Term(Repr::Tuple(
+        Repr::Tuple(elems) => Term(Repr::Tuple(Box::new(
             elems
                 .iter()
                 .map(|e| rewrite_pids_inner(e, nonode, live))
                 .collect(),
-        )),
+        ))),
         Repr::Cons(cell) => {
             let h = rewrite_pids_inner(&cell.0, nonode, live);
             let t = rewrite_pids_inner(&cell.1, nonode, live);
@@ -283,7 +283,7 @@ fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Ve
 pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
     let opts = T2bOptions::default();
     let bytes = encode_term(&term, &opts)?;
-    Ok(Term(Repr::Binary(bytes)))
+    Ok(Term(Repr::Binary(Box::new(bytes))))
 }
 
 /// `erlang:term_to_binary/2` -- serialise with options.
@@ -298,7 +298,7 @@ pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
         parse_t2b_option(opt, &mut parsed)?;
     }
     let bytes = encode_term(&term, &parsed)?;
-    Ok(Term(Repr::Binary(bytes)))
+    Ok(Term(Repr::Binary(Box::new(bytes))))
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +332,7 @@ pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
 pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
     let opts = T2bOptions::default();
     let bytes = encode_term(&term, &opts)?;
-    let bin = Term(Repr::Binary(bytes));
+    let bin = Term(Repr::Binary(Box::new(bytes)));
     // Single-element proper list: [bin].
     Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
 }
@@ -354,7 +354,7 @@ pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
         parse_t2b_option_iovec(opt, &mut parsed)?;
     }
     let bytes = encode_term(&term, &parsed)?;
-    let bin = Term(Repr::Binary(bytes));
+    let bin = Term(Repr::Binary(Box::new(bytes)));
     Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
 }
 
@@ -587,7 +587,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     // --- term_to_binary/1 round-trips through binary_to_term/1 ---
@@ -621,7 +621,7 @@ mod tests {
     fn round_trip_float_atom_binary() {
         rt(Term(Repr::Float(-1.5)));
         rt(atom("hello"));
-        rt(Term(Repr::Binary(vec![1, 2, 3, 255, 0])));
+        rt(Term(Repr::Binary(Box::new(vec![1, 2, 3, 255, 0]))));
     }
 
     #[test]
@@ -650,7 +650,7 @@ mod tests {
     fn binary_to_term_malformed_is_badarg() {
         // Empty binary, wrong version, truncated.
         for bad in [vec![], vec![130, 97, 1], vec![131, 97]] {
-            let r = bif_binary_to_term_1_inner(Term(Repr::Binary(bad)));
+            let r = bif_binary_to_term_1_inner(Term(Repr::Binary(Box::new(bad))));
             assert!(r.is_err(), "malformed bytes must be badarg");
         }
     }
@@ -703,7 +703,7 @@ mod tests {
         // compressed and round-trips correctly.
         // Use a large repeated binary to ensure compression actually wins.
         let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-        let term = Term(Repr::Binary(big));
+        let term = Term(Repr::Binary(Box::new(big)));
         let bin = bif_term_to_binary_2_inner(
             term.clone(),
             list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
@@ -845,7 +845,7 @@ mod tests {
         // Build a 15-deep tuple nest: {1, {1, {1, ... 1 ...}}}.
         let mut t = Term::from(1i64);
         for _ in 0..15 {
-            t = Term(Repr::Tuple(vec![Term::from(1i64), t]));
+            t = Term(Repr::Tuple(Box::new(vec![Term::from(1i64), t])));
         }
         let bin = bif_term_to_binary_1_inner(t).unwrap();
         let result = b2t_2(
@@ -865,7 +865,7 @@ mod tests {
     fn b2t_2_max_term_size_rejects_large_binary() {
         // 100 KB binary.
         let big: Vec<u8> = vec![0u8; 100 * 1024];
-        let bin = bif_term_to_binary_1_inner(Term(Repr::Binary(big))).unwrap();
+        let bin = bif_term_to_binary_1_inner(Term(Repr::Binary(Box::new(big)))).unwrap();
         let result = b2t_2(
             bin,
             list(vec![tuple(vec![atom("max_term_size"), Term::from(64i64)])]),
@@ -891,19 +891,19 @@ mod tests {
     /// A test `Pid` term (`nonode@nohost`, id=1, serial=0, creation=0).
     fn test_pid() -> Term {
         let erl_pid = ErlPid::new(nonode(), 1, 0, 0);
-        Term(Repr::Pid(Pid::new(erl_pid)))
+        Term(Repr::Pid(Box::new(Pid::new(erl_pid))))
     }
 
     /// A test `Ref` term (`nonode@nohost`, creation=0, ids=[42, 0, 0]).
     fn test_ref() -> Term {
         let erl_ref = ErlRef::new(nonode(), 0, &[42, 0, 0]).expect("valid ref construction");
-        Term(Repr::Ref(Ref::new(erl_ref)))
+        Term(Repr::Ref(Box::new(Ref::new(erl_ref))))
     }
 
     /// A test `Port` term (`nonode@nohost`, id=7, creation=0).
     fn test_port() -> Term {
         let erl_port = ErlPort::new(nonode(), 7, 0);
-        Term(Repr::Port(Port::new(erl_port)))
+        Term(Repr::Port(Box::new(Port::new(erl_port))))
     }
 
     #[test]
@@ -960,7 +960,7 @@ mod tests {
         // A Pid embedded in a tuple also round-trips: locks that the ETF codec
         // handles Pids recursively (important for monitor DOWN messages etc.).
         let pid = test_pid();
-        let tup = Term(Repr::Tuple(vec![atom("ok"), pid]));
+        let tup = Term(Repr::Tuple(Box::new(vec![atom("ok"), pid])));
         let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
         let out = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(out, tup);
@@ -1002,7 +1002,7 @@ mod tests {
         for term in [
             Term::from(42i64),
             atom("hello"),
-            Term(Repr::Binary(vec![1, 2, 3])),
+            Term(Repr::Binary(Box::new(vec![1, 2, 3]))),
             tuple(vec![Term::from(1i64), atom("ok")]),
         ] {
             let expected = bif_term_to_binary_1_inner(term.clone()).unwrap();
@@ -1012,7 +1012,7 @@ mod tests {
             let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
             let flat = flatten_iovec(iovec);
             assert_eq!(
-                flat, *expected_bytes,
+                flat, **expected_bytes,
                 "iovec flattened bytes must match term_to_binary for {term:?}"
             );
         }
@@ -1025,7 +1025,7 @@ mod tests {
     #[test]
     fn term_to_iovec_2_with_compressed_equals_term_to_binary_2() {
         let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-        let term = Term(Repr::Binary(big));
+        let term = Term(Repr::Binary(Box::new(big)));
         let opts = list(vec![atom("compressed")]);
         let expected = bif_term_to_binary_2_inner(term.clone(), opts.clone()).unwrap();
         let Repr::Binary(ref expected_bytes) = expected.0 else {
@@ -1034,7 +1034,7 @@ mod tests {
         let iovec = bif_term_to_iovec_2_inner(term, opts).unwrap();
         let flat = flatten_iovec(iovec);
         assert_eq!(
-            flat, *expected_bytes,
+            flat, **expected_bytes,
             "iovec with compressed must match term_to_binary with compressed"
         );
     }
@@ -1061,11 +1061,11 @@ mod tests {
         let term = tuple(vec![
             Term::from(1i64),
             atom("ok"),
-            Term(Repr::Binary(vec![7, 8, 9])),
+            Term(Repr::Binary(Box::new(vec![7, 8, 9]))),
         ]);
         let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
         let flat = flatten_iovec(iovec);
-        let bin = Term(Repr::Binary(flat));
+        let bin = Term(Repr::Binary(Box::new(flat)));
         let decoded = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(decoded, term);
     }

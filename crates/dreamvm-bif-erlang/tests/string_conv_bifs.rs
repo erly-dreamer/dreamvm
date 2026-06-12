@@ -39,7 +39,7 @@ fn cons(head: Term, tail: Term) -> Term {
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(bytes))
+    Term(Repr::Binary(Box::new(bytes)))
 }
 
 /// Build a proper list from a slice of Terms.
@@ -376,7 +376,10 @@ fn nif_error_1_raises_error_with_reason() {
 #[test]
 fn nif_error_1_raises_error_with_tuple_reason() {
     // OTP: nif_error({badarg, foo}) raises error:{badarg, foo}
-    let reason = Term(Repr::Tuple(vec![atom_term("badarg"), atom_term("foo")]));
+    let reason = Term(Repr::Tuple(Box::new(vec![
+        atom_term("badarg"),
+        atom_term("foo"),
+    ])));
     let err = call("nif_error", 1, std::slice::from_ref(&reason)).unwrap_err();
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, reason);

@@ -278,7 +278,7 @@ fn rt_atom_unicode() {
 #[test]
 fn rt_empty_tuple() {
     let at = atom_table();
-    let t = Term(Repr::Tuple(vec![]));
+    let t = Term(Repr::Tuple(Box::default()));
     let (_, out) = round_trip(&t, &at);
     let Repr::Tuple(ref elems) = out.0 else {
         panic!("expected Tuple repr");
@@ -289,8 +289,11 @@ fn rt_empty_tuple() {
 #[test]
 fn rt_nested_tuple() {
     let at = atom_table();
-    let inner = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]));
-    let outer = Term(Repr::Tuple(vec![inner, Term::from(3i64)]));
+    let inner = Term(Repr::Tuple(Box::new(vec![
+        Term::from(1i64),
+        Term::from(2i64),
+    ])));
+    let outer = Term(Repr::Tuple(Box::new(vec![inner, Term::from(3i64)])));
     let (_, out) = round_trip(&outer, &at);
     let Repr::Tuple(ref elems) = out.0 else {
         panic!("expected Tuple repr");
@@ -334,7 +337,7 @@ fn rt_improper_list() {
 #[test]
 fn rt_empty_binary() {
     let at = atom_table();
-    let t = Term(Repr::Binary(vec![]));
+    let t = Term(Repr::Binary(Box::default()));
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -342,7 +345,7 @@ fn rt_empty_binary() {
 #[test]
 fn rt_binary() {
     let at = atom_table();
-    let t = Term(Repr::Binary(vec![1, 2, 3, 255, 0]));
+    let t = Term(Repr::Binary(Box::new(vec![1, 2, 3, 255, 0])));
     let (_, out) = round_trip(&t, &at);
     assert_eq!(out, t);
 }
@@ -656,7 +659,7 @@ fn bytes_nil_is_single_tag_byte() {
 fn bytes_empty_tuple_is_small_tuple_ext() {
     // SMALL_TUPLE_EXT: version(1) + tag(1) + arity(1) = 3 bytes for empty tuple.
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Tuple(vec![])), &at).unwrap();
+    let etf = dream_to_etf(&Term(Repr::Tuple(Box::default())), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 3);
     assert_eq!(bytes[0], VERSION_BYTE);
@@ -668,7 +671,7 @@ fn bytes_empty_tuple_is_small_tuple_ext() {
 fn bytes_empty_binary() {
     // BINARY_EXT: version(1) + tag(1) + len_u32_be(4) + 0 bytes = 6 total.
     let at = atom_table();
-    let etf = dream_to_etf(&Term(Repr::Binary(vec![])), &at).unwrap();
+    let etf = dream_to_etf(&Term(Repr::Binary(Box::default())), &at).unwrap();
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 6);
     assert_eq!(bytes[0], VERSION_BYTE);

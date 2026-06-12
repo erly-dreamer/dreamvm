@@ -68,7 +68,7 @@ pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
 /// any other Term shape.
 fn path_bytes(arg: &Term) -> Option<Vec<u8>> {
     match &arg.0 {
-        Repr::Binary(bytes) => Some(bytes.clone()),
+        Repr::Binary(bytes) => Some((**bytes).clone()),
         Repr::Atom(a) => Some(a.atom().as_str().as_bytes().to_vec()),
         Repr::Nil => Some(Vec::new()),
         Repr::Cons(_) => {

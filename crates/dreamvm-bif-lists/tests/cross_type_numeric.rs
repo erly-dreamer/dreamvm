@@ -43,7 +43,7 @@ fn list(elems: Vec<Term>) -> Term {
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 
 fn atom(name: &str) -> Term {

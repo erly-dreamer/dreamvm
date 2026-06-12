@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn bare_binary() {
-        let t = Term(Repr::Binary(vec![1, 2, 3]));
+        let t = Term(Repr::Binary(Box::new(vec![1, 2, 3])));
         assert_eq!(flatten_iolist(&t), Some(vec![1, 2, 3]));
     }
 
@@ -94,7 +94,7 @@ mod tests {
             Term(Repr::Int(1)),
             Term(Repr::Int(1)),
             inner,
-            Term(Repr::Binary(vec![1, 1, 1, 1])),
+            Term(Repr::Binary(Box::new(vec![1, 1, 1, 1]))),
         ]);
         assert_eq!(flatten_iolist(&t), Some(vec![1, 1, 1, 1, 1, 1, 1, 1]));
     }
@@ -104,7 +104,7 @@ mod tests {
         // [1 | <<2>>] -> [1, 2]
         let t = Term(Repr::Cons(Box::new((
             Term(Repr::Int(1)),
-            Term(Repr::Binary(vec![2])),
+            Term(Repr::Binary(Box::new(vec![2]))),
         ))));
         assert_eq!(flatten_iolist(&t), Some(vec![1, 2]));
     }

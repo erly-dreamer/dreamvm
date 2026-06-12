@@ -322,11 +322,11 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
 
         // Send a pg `discover` term to the scope name on the peer.
         let from = DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1));
-        let discover = Term(Repr::Tuple(vec![
+        let discover = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(AtomIndex::pack(erl_atom("discover"), 0, 0))),
-            Term(Repr::Pid(from.clone())),
+            Term(Repr::Pid(Box::new(from.clone()))),
             Term(Repr::Int(1)),
-        ]));
+        ])));
         node.send_pg_protocol(peer_node, SCOPE, &discover, &from)
             .await
             .expect("send_pg_protocol flushes a REG_SEND");

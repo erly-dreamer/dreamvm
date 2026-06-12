@@ -43,7 +43,7 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
     for elem in elements {
         terms.push(eval_operand(elem, process)?);
     }
-    let tuple = Term(Repr::Tuple(terms));
+    let tuple = Term(Repr::Tuple(Box::new(terms)));
     store_register(dst, tuple, process)?;
     process.ip += 1;
     Ok(())

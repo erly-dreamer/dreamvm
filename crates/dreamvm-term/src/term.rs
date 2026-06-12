@@ -377,7 +377,10 @@ pub enum Repr {
     /// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus` --
     /// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` check gates whether
     /// the sum is returned as a small integer or boxed as a bignum.
-    BigInt(NumBigInt),
+    ///
+    /// Boxed (narrow-Term chunk N0): `NumBigInt` is 32 bytes; boxing keeps the
+    /// rare bignum payload off the inline `Repr` footprint.
+    BigInt(Box<NumBigInt>),
     /// An IEEE 754 double. BEAM's `NEW_FLOAT_EXT` (tag 70).
     Float(f64),
 
@@ -387,7 +390,11 @@ pub enum Repr {
 
     // --- ref rank (rank 2) ---
     /// An Erlang reference. BEAM's `NEWER_REFERENCE_EXT` (tag 90).
-    Ref(Ref),
+    ///
+    /// Boxed (narrow-Term chunk N0): `Ref` is 48 bytes (the `[u32; 5]` id array
+    /// plus the node `Atom`) -- the single widest variant, so it set the old
+    /// 56-byte enum width. Boxing it is the largest contributor to the shrink.
+    Ref(Box<Ref>),
 
     // --- fun rank (rank 3) ---
     /// A closure (fun term). Created by `make_fun3`; called by `call_fun` /
@@ -404,7 +411,10 @@ pub enum Repr {
 
     // --- port rank (rank 4) ---
     /// An Erlang port identifier. BEAM's `V4_PORT_EXT` (tag 120).
-    Port(Port),
+    ///
+    /// Boxed (narrow-Term chunk N0): `Port` is 32 bytes (carries the node
+    /// `Atom`); boxing keeps it off the inline `Repr` footprint.
+    Port(Box<Port>),
 
     // --- resource (rank 2, with references) ---
     /// A resource term: an opaque, reference-counted handle to a Rust value.
@@ -439,15 +449,26 @@ pub enum Repr {
     /// resource-vs-ref ordering to Erlang comparison operators, so the
     /// sub-rank tiebreak is a deterministic DREAM choice consistent with the
     /// `Ord`/`Eq` contract.
-    Resource(ResourceRef),
+    ///
+    /// Boxed (narrow-Term chunk N0): `ResourceRef` is 32 bytes; boxing keeps
+    /// the rare resource payload off the inline `Repr` footprint.
+    Resource(Box<ResourceRef>),
 
     // --- pid rank (rank 5) ---
     /// An Erlang process identifier. BEAM's `NEW_PID_EXT` (tag 88).
-    Pid(Pid),
+    ///
+    /// Boxed (narrow-Term chunk N0): `Pid` is 32 bytes (carries the node
+    /// `Atom`); boxing keeps it off the inline `Repr` footprint. N3 will make
+    /// local pids immediate via the dense node-index table.
+    Pid(Box<Pid>),
 
     // --- tuple rank (rank 6) ---
     /// A tuple of arbitrary arity. BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`.
-    Tuple(Vec<Term>),
+    ///
+    /// Boxed (narrow-Term chunk N0): the `Vec<Term>` handle is 24 bytes; boxing
+    /// it shrinks the inline `Repr` footprint at the cost of one pointer
+    /// indirection (the element storage was already heap-allocated).
+    Tuple(Box<Vec<Term>>),
 
     // --- map rank (rank 7) ---
     /// A small map term (up to `MAP_SMALL_MAP_LIMIT` = 32 entries).
@@ -468,7 +489,10 @@ pub enum Repr {
     /// OTP uses `flatmap_t` (a sorted key-tuple + values array) for maps
     /// with <= `MAP_SMALL_MAP_LIMIT` (32) entries.
     /// (`erts/emulator/beam/erl_map.h`, `MAP_SMALL_MAP_LIMIT` = 32.)
-    Map(SortedMap),
+    ///
+    /// Boxed (narrow-Term chunk N0): the `SortedMap` handle is 24 bytes; boxing
+    /// it shrinks the inline `Repr` footprint (entry storage was already heap).
+    Map(Box<SortedMap>),
 
     // --- map rank (rank 7) -- HAMT for >32 entries ---
     /// A large map term (more than `MAP_SMALL_MAP_LIMIT` = 32 entries).
@@ -484,7 +508,10 @@ pub enum Repr {
     ///
     /// OTP uses a HAMT (`hashmap_t`) for maps with > 32 entries.
     /// (`erts/emulator/beam/erl_map.h` `hashmap_head_t`.)
-    HamtMap(imbl::HashMap<Term, Term>),
+    ///
+    /// Boxed (narrow-Term chunk N0): the `imbl::HashMap` handle is 32 bytes;
+    /// boxing keeps the large-map payload off the inline `Repr` footprint.
+    HamtMap(Box<imbl::HashMap<Term, Term>>),
 
     // --- nil rank (rank 8) ---
     /// The empty list, `[]`. BEAM's `NIL_EXT` (tag 106).
@@ -503,7 +530,10 @@ pub enum Repr {
     /// The `Vec<u8>` is a minimal placeholder carrying the raw bytes.
     /// The full heap-binary / refc-binary / sub-binary representation
     /// lands at v0.2 with `dreamvm-gc`.
-    Binary(Vec<u8>),
+    ///
+    /// Boxed (narrow-Term chunk N0): the `Vec<u8>` handle is 24 bytes; boxing
+    /// it shrinks the inline `Repr` footprint (byte storage was already heap).
+    Binary(Box<Vec<u8>>),
 
     // --- binary rank (rank 10) -- bit-granular bitstring ---
     /// A bit-granular bitstring: a `bit_len`-bit view starting at
@@ -528,7 +558,10 @@ pub enum Repr {
     /// As of bit-binary chunk 1 nothing constructs a sub-byte `BitBinary`
     /// (the match/construct sites are chunks 2-3), so no genuinely sub-byte
     /// value flows through the term layer yet.
-    BitBinary(BitBinary),
+    ///
+    /// Boxed (narrow-Term chunk N0): `BitBinary` is 32 bytes; boxing keeps the
+    /// rare sub-byte bitstring payload off the inline `Repr` footprint.
+    BitBinary(Box<BitBinary>),
 
     // --- internal sentinel -- not a BEAM term ---
     /// Internal sentinel: not a valid BEAM term.
@@ -572,6 +605,38 @@ pub enum Repr {
     /// variants stay small.
     MatchContext(Box<BinaryMatchContext>),
 }
+
+// ---------------------------------------------------------------------------
+// Repr / Term size assertion -- narrow-Term chunk N0 (ADR 0013).
+// ---------------------------------------------------------------------------
+//
+// N0 ("shrink the enum") boxes every rare/large `Repr` variant so the inline
+// enum footprint drops from the pre-N0 56 bytes toward ADR 0013's ~16-byte
+// target. The realised bound is 32 bytes, not 16: the floor is set by the
+// `Atom(AtomIndex)` variant, which carries the canonical `erly_symbols::Atom`
+// (an `Arc<str>`, 16 bytes) plus a packed `u64` (8 bytes) = 24 bytes inline.
+// Boxing `Atom` is rejected for N0 -- atoms are on the dispatch hot path, and a
+// heap allocation per atom term would be a real regression, the opposite of
+// what N0 banks. The remaining inline variants (`Int(i64)`, `Float(f64)`,
+// `Nil`, `NonValue`) are all <= 8 bytes; `Cons`, `Fun`, `MatchContext` were
+// already boxed. Reaching 8 bytes is N3's job (the tagged `u64` word, which
+// makes the atom *immediate* via its packed index -- impossible without the
+// unsafe representation flip). N0 is the safe down payment: 56 -> 32 banks the
+// per-process memory axis (X-register file, young-heap floor, mailbox slots)
+// with zero `unsafe` and no semantic change.
+//
+// This assertion locks the win in: a future variant that re-widens the inline
+// enum past 32 bytes fails the build instead of silently regressing the
+// per-process memory budget.
+const _: () = assert!(
+    std::mem::size_of::<Repr>() <= 32,
+    "Repr must stay <= 32 bytes (narrow-Term N0). A new large variant must be \
+     boxed; see ADR 0013 and the size-assertion comment in term.rs."
+);
+const _: () = assert!(
+    std::mem::size_of::<Term>() == std::mem::size_of::<Repr>(),
+    "Term is #[repr(transparent)] over Repr; sizes must match."
+);
 
 // Manual Debug to give clean output even for the boxed variants.
 impl std::fmt::Debug for Repr {
@@ -757,7 +822,7 @@ impl Term {
     pub fn bigint(n: NumBigInt) -> Term {
         match n.to_i64() {
             Some(i) => Term(Repr::Int(i)),
-            None => Term(Repr::BigInt(n)),
+            None => Term(Repr::BigInt(Box::new(n))),
         }
     }
 
@@ -992,7 +1057,7 @@ impl Term {
     /// `dreamvm_resources::Resource<T>::as_resource_ref()`.
     #[inline]
     pub fn resource(r: ResourceRef) -> Term {
-        Term(Repr::Resource(r))
+        Term(Repr::Resource(Box::new(r)))
     }
 
     /// Returns `true` iff this term is a resource term.
@@ -1055,9 +1120,9 @@ impl Term {
         let sm = SortedMap::new(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term(Repr::HamtMap(hamt))
+            Term(Repr::HamtMap(Box::new(hamt)))
         } else {
-            Term(Repr::Map(sm))
+            Term(Repr::Map(Box::new(sm)))
         }
     }
 
@@ -1085,9 +1150,9 @@ impl Term {
         let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
-            Term(Repr::HamtMap(hamt))
+            Term(Repr::HamtMap(Box::new(hamt)))
         } else {
-            Term(Repr::Map(sm))
+            Term(Repr::Map(Box::new(sm)))
         }
     }
 
@@ -1100,7 +1165,7 @@ impl Term {
     /// materialise extracted sub-binaries.
     #[inline]
     pub fn binary(bytes: Vec<u8>) -> Term {
-        Term(Repr::Binary(bytes))
+        Term(Repr::Binary(Box::new(bytes)))
     }
 
     /// Construct a bitstring `Term` from a bit-granular view, demoting to the
@@ -1134,9 +1199,11 @@ impl Term {
         if bit_offset.is_multiple_of(8) && bit_len.is_multiple_of(8) {
             let start = (bit_offset / 8) as usize;
             let end = start + (bit_len / 8) as usize;
-            Term(Repr::Binary(data[start..end].to_vec()))
+            Term(Repr::Binary(Box::new(data[start..end].to_vec())))
         } else {
-            Term(Repr::BitBinary(BitBinary::new(data, bit_offset, bit_len)))
+            Term(Repr::BitBinary(Box::new(BitBinary::new(
+                data, bit_offset, bit_len,
+            ))))
         }
     }
 
@@ -1260,8 +1327,8 @@ impl Term {
             (Repr::BigInt(a), Repr::Float(b)) => compare_bigint_to_float(a, *b) == Ordering::Equal,
             (Repr::Float(a), Repr::BigInt(b)) => compare_bigint_to_float(b, *a) == Ordering::Equal,
             // BigInt vs Int cross-type: numeric equality (same rank).
-            (Repr::Int(a), Repr::BigInt(b)) => NumBigInt::from(*a) == *b,
-            (Repr::BigInt(a), Repr::Int(b)) => *a == NumBigInt::from(*b),
+            (Repr::Int(a), Repr::BigInt(b)) => NumBigInt::from(*a) == **b,
+            (Repr::BigInt(a), Repr::Int(b)) => **a == NumBigInt::from(*b),
             // All other cases: strict equality (`=:=`), same as Rust `==`.
             _ => self == other,
         }
@@ -1878,10 +1945,10 @@ mod display_tests {
         Term(Repr::Cons(Box::new((h, t))))
     }
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
     fn binary(bytes: Vec<u8>) -> Term {
-        Term(Repr::Binary(bytes))
+        Term(Repr::Binary(Box::new(bytes)))
     }
 
     fn display(t: &Term) -> String {
@@ -2980,11 +3047,11 @@ impl Ord for Term {
             // (line ~2340): converts small to bignum then does big_comp.
             (Repr::Int(a), Repr::BigInt(b)) => {
                 let a_big = NumBigInt::from(*a);
-                a_big.cmp(b)
+                a_big.cmp(b.as_ref())
             }
             (Repr::BigInt(a), Repr::Int(b)) => {
                 let b_big = NumBigInt::from(*b);
-                a.cmp(&b_big)
+                a.as_ref().cmp(&b_big)
             }
             // Float/Float: numeric order first; on IEEE tie (covers +/-0.0),
             // use bit-pattern ordering to stay consistent with Eq (which
@@ -3926,21 +3993,21 @@ impl From<AtomIndex> for Term {
 impl From<Pid> for Term {
     /// Construct a pid `Term` from a `Pid`.
     fn from(p: Pid) -> Self {
-        Self(Repr::Pid(p))
+        Self(Repr::Pid(Box::new(p)))
     }
 }
 
 impl From<Ref> for Term {
     /// Construct a ref `Term` from a `Ref`.
     fn from(r: Ref) -> Self {
-        Self(Repr::Ref(r))
+        Self(Repr::Ref(Box::new(r)))
     }
 }
 
 impl From<Port> for Term {
     /// Construct a port `Term` from a `Port`.
     fn from(p: Port) -> Self {
-        Self(Repr::Port(p))
+        Self(Repr::Port(Box::new(p)))
     }
 }
 
@@ -4012,7 +4079,7 @@ impl TryFrom<Term> for Pid {
 
     fn try_from(mut t: Term) -> Result<Self, Self::Error> {
         match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Pid(p) => Ok(p),
+            Repr::Pid(p) => Ok(*p),
             _ => Err(TermExtractError::WrongType { expected: "Pid" }),
         }
     }
@@ -4023,7 +4090,7 @@ impl TryFrom<Term> for Ref {
 
     fn try_from(mut t: Term) -> Result<Self, Self::Error> {
         match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Ref(r) => Ok(r),
+            Repr::Ref(r) => Ok(*r),
             _ => Err(TermExtractError::WrongType { expected: "Ref" }),
         }
     }
@@ -4034,7 +4101,7 @@ impl TryFrom<Term> for Port {
 
     fn try_from(mut t: Term) -> Result<Self, Self::Error> {
         match std::mem::replace(&mut t.0, Repr::Nil) {
-            Repr::Port(p) => Ok(p),
+            Repr::Port(p) => Ok(*p),
             _ => Err(TermExtractError::WrongType { expected: "Port" }),
         }
     }
@@ -4067,7 +4134,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     fn cons(head: Term, tail: Term) -> Term {

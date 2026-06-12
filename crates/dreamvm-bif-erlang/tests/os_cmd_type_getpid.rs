@@ -33,7 +33,7 @@ fn charlist(s: &str) -> Term {
 }
 
 fn map_term(pairs: Vec<(Term, Term)>) -> Term {
-    Term(Repr::Map(dreamvm_term::SortedMap::new(pairs)))
+    Term(Repr::Map(Box::new(dreamvm_term::SortedMap::new(pairs))))
 }
 
 fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
@@ -95,7 +95,7 @@ fn cmd_1_echo_hello_returns_charlist_with_newline() {
 #[test]
 fn cmd_1_binary_command_arg_is_accepted() {
     let t = BifTable::new();
-    let cmd = Term(Repr::Binary(b"echo binary".to_vec()));
+    let cmd = Term(Repr::Binary(Box::new(b"echo binary".to_vec())));
     let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with binary");
     let s = flatten_charlist(&got).expect("charlist");
     assert_eq!(s, "binary\n");
@@ -193,7 +193,7 @@ fn cmd_2_return_binary_yields_binary_term() {
     let got = call_os(&t, "cmd", &[charlist("echo binout"), opts]).expect("cmd/2 return binary");
     match got.into_repr() {
         Repr::Binary(b) => {
-            assert_eq!(b, b"binout\n");
+            assert_eq!(b.as_slice(), b"binout\n");
         }
         other => panic!("expected Binary, got {other:?}"),
     }

@@ -505,7 +505,8 @@ impl Scheduler {
                         atom_undefined_from_table(&self.env.atom_table)
                     };
                     let elapsed_ms = slot_elapsed.as_millis() as u64;
-                    let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid.clone())));
+                    let pid_term =
+                        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(erl_pid.clone()))));
                     // OTP emits {in, InMfa} for the entry mfa and {out,
                     // undefined} until the long_schedule end-fire (which
                     // DREAM doesn't track separately yet). v7 F4: previously
@@ -1233,10 +1234,10 @@ impl Scheduler {
                 // value (Throw / Exit class, or no stack captured).
                 let reason_term = match (&exc.class, exc.captured_stack.as_deref()) {
                     (ExceptionClass::Error, Some(stack)) => {
-                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
                             exc.value.clone(),
                             stack.clone(),
-                        ]))
+                        ])))
                     }
                     _ => exc.value.clone(),
                 };

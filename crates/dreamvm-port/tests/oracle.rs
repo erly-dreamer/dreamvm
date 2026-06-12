@@ -289,7 +289,7 @@ fn integration_cat_echo() {
     // `trap_io` inside `Port::write` can find the handle and fall back to
     // the synchronous `block_on` path (off-slot test mode).
     let port_term = Term::from(dreamvm_term::Port::new(erl_port_id.clone()));
-    let data = Term(Repr::Binary(b"line\n".to_vec()));
+    let data = Term(Repr::Binary(Box::new(b"line\n".to_vec())));
     let result = {
         let _guard = handle.enter();
         port_command(port_term, data, &mut table)

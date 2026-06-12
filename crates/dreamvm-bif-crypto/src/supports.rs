@@ -79,7 +79,7 @@ fn t_list(elements: Vec<Term>) -> Term {
 
 /// A 2-tuple `{Key, Value}` term.
 fn t_pair(key: Term, value: Term) -> Term {
-    Term(Repr::Tuple(vec![key, value]))
+    Term(Repr::Tuple(Box::new(vec![key, value])))
 }
 
 fn hash_atoms() -> Vec<Term> {

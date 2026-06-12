@@ -60,11 +60,11 @@ fn atom_term(interner: &MockInterner, name: &str) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b]))
+    Term(Repr::Tuple(Box::new(vec![a, b])))
 }
 
 fn tuple3(a: Term, b: Term, c: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b, c]))
+    Term(Repr::Tuple(Box::new(vec![a, b, c])))
 }
 
 // ---------------------------------------------------------------------------

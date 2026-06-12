@@ -1863,7 +1863,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
                 .iter()
                 .map(|ex| eval_expr(ex, obj, bindings, env))
                 .collect::<Option<Vec<_>>>()?;
-            Some(Term(Repr::Tuple(elems)))
+            Some(Term(Repr::Tuple(Box::new(elems))))
         }
         // `[Head | Tail]` -- build a cons cell from the evaluated CAR and CDR.
         // OTP's `dmc_list` emits matchConsA/matchConsB; the result is the same
@@ -2227,7 +2227,7 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
                 .iter()
                 .map(|ex| eval_expr_body(ex, obj, bindings, env))
                 .collect();
-            Term(Repr::Tuple(elems))
+            Term(Repr::Tuple(Box::new(elems)))
         }
         // Cons cell `[Head | Tail]`: build the cons even when head or tail
         // fails. OTP: matchConsA/matchConsB proceed through both sides with
@@ -2260,7 +2260,7 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
 fn as_bigint_opt(t: &Term) -> Option<NumBigInt> {
     match &t.0 {
         Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some(n.clone()),
+        Repr::BigInt(n) => Some((**n).clone()),
         _ => None,
     }
 }
@@ -2385,7 +2385,7 @@ fn arith_idiv(a: Term, b: Term) -> Option<Term> {
         return None;
     }
     let b_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
     if b_zero {
         return None;
     }
@@ -2413,7 +2413,7 @@ fn arith_rem(a: Term, b: Term) -> Option<Term> {
         return None;
     }
     let b_zero =
-        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if **n == NumBigInt::ZERO);
     if b_zero {
         return None;
     }
@@ -2444,7 +2444,7 @@ fn arith_neg(a: Term) -> Option<Term> {
                 Some(Term::bigint_or_int(-NumBigInt::from(*x)))
             }
         }
-        Repr::BigInt(n) => Some(Term::bigint_or_int(-n.clone())),
+        Repr::BigInt(n) => Some(Term::bigint_or_int(-(**n).clone())),
         Repr::Float(f) => Some(Term(Repr::Float(-f))),
         _ => None,
     }
@@ -2508,7 +2508,7 @@ fn bitwise_bxor(a: Term, b: Term) -> Option<Term> {
 fn bitwise_bnot(a: Term) -> Option<Term> {
     match &a.0 {
         Repr::Int(x) => Some(Term(Repr::Int(!x))),
-        Repr::BigInt(n) => Some(Term::bigint_or_int(!n.clone())),
+        Repr::BigInt(n) => Some(Term::bigint_or_int(!(**n).clone())),
         _ => None,
     }
 }
@@ -2616,7 +2616,7 @@ fn binary_part(bin: &Term, pos: &Term, len: &Term) -> Option<Term> {
     if end > bytes.len() {
         return None; // out of bounds -> badarg
     }
-    Some(Term(Repr::Binary(bytes[start..end].to_vec())))
+    Some(Term(Repr::Binary(Box::new(bytes[start..end].to_vec()))))
 }
 
 /// Extract a non-negative `usize` from an integer term (OTP `term_to_Uint`):
@@ -2876,7 +2876,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     fn nil() -> Term {
@@ -3807,8 +3807,8 @@ mod tests {
     #[test]
     fn ets_guard_is_binary_agrees_with_term_is_binary_on_all_shapes() {
         let cases: &[(Term, bool)] = &[
-            (Term(Repr::Binary(b"hello".to_vec())), true),
-            (Term(Repr::Binary(vec![])), true),
+            (Term(Repr::Binary(Box::new(b"hello".to_vec()))), true),
+            (Term(Repr::Binary(Box::default())), true),
             (int(1), false),
             (atom("foo"), false),
             (nil(), false),
@@ -4310,8 +4310,8 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let b5 = Term(Repr::Binary(b"hello".to_vec()));
-        let b3 = Term(Repr::Binary(b"hi!".to_vec()));
+        let b5 = Term(Repr::Binary(Box::new(b"hello".to_vec())));
+        let b3 = Term(Repr::Binary(Box::new(b"hi!".to_vec())));
         assert!(spec.run(&tuple(vec![b5])).is_some());
         assert!(spec.run(&tuple(vec![b3])).is_none());
         assert!(spec.run(&tuple(vec![int(5)])).is_none()); // not a binary
@@ -4326,10 +4326,10 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let b3 = Term(Repr::Binary(b"abc".to_vec()));
+        let b3 = Term(Repr::Binary(Box::new(b"abc".to_vec())));
         assert!(spec.run(&tuple(vec![b3])).is_some());
         assert!(
-            spec.run(&tuple(vec![Term(Repr::Binary(b"ab".to_vec()))]))
+            spec.run(&tuple(vec![Term(Repr::Binary(Box::new(b"ab".to_vec())))]))
                 .is_none()
         );
     }
@@ -4367,7 +4367,7 @@ mod tests {
         );
         // 3-byte binary.
         assert!(
-            spec.run(&tuple(vec![Term(Repr::Binary(b"abc".to_vec()))]))
+            spec.run(&tuple(vec![Term(Repr::Binary(Box::new(b"abc".to_vec())))]))
                 .is_some()
         );
         // wrong sizes.
@@ -5320,14 +5320,14 @@ mod tests {
     // =======================================================================
 
     fn binary(bytes: &[u8]) -> Term {
-        Term(Repr::Binary(bytes.to_vec()))
+        Term(Repr::Binary(Box::new(bytes.to_vec())))
     }
 
     /// A pid Term on the given node atom with the given id.
     fn pid_on(node: &str, id: u32) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().unwrap();
-        Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
-            node_atom, id, 0, 0,
+        Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+            erly_symbols::Pid::new(node_atom, id, 0, 0),
         ))))
     }
 

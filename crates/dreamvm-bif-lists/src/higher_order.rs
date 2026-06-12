@@ -669,9 +669,10 @@ mod tests {
                 Repr::Int(4) => {
                     // filtermap: {true, X*2}
                     match &args[0].0 {
-                        Repr::Int(v) => {
-                            Ok(Term(Repr::Tuple(vec![true_term(), Term(Repr::Int(v * 2))])))
-                        }
+                        Repr::Int(v) => Ok(Term(Repr::Tuple(Box::new(vec![
+                            true_term(),
+                            Term(Repr::Int(v * 2)),
+                        ])))),
                         _ => Err(Exception::badarg_no_interner()),
                     }
                 }
@@ -694,7 +695,10 @@ mod tests {
                 Repr::Int(8) => Ok(atom_term("ok")), // non-boolean return
                 Repr::Int(9) => {
                     // bad filtermap two-tuple: {ok, X}
-                    Ok(Term(Repr::Tuple(vec![atom_term("ok"), args[0].clone()])))
+                    Ok(Term(Repr::Tuple(Box::new(vec![
+                        atom_term("ok"),
+                        args[0].clone(),
+                    ]))))
                 }
                 _ => Err(Exception::badarg_no_interner()),
             }
@@ -975,7 +979,10 @@ mod tests {
     /// Assert the exception is `error:{case_clause, ExpectedValue}`.
     fn assert_case_clause(exc: &Exception, expected_value: Term) {
         assert_eq!(exc.class, Class::Error, "class must be error");
-        let expected = Term(Repr::Tuple(vec![atom_term("case_clause"), expected_value]));
+        let expected = Term(Repr::Tuple(Box::new(vec![
+            atom_term("case_clause"),
+            expected_value,
+        ])));
         assert_eq!(
             exc.value, expected,
             "reason must be {{case_clause, V}} carrying the bad fun return"
@@ -1056,7 +1063,7 @@ mod tests {
     fn filtermap_2_bad_tuple_return_raises_case_clause() {
         let mut proc = StubProcess;
         let err = lists_filtermap_2_inner(&mut proc, None, &fun(9), &list(vec![1])).unwrap_err();
-        let expected = Term(Repr::Tuple(vec![atom_term("ok"), int(1)]));
+        let expected = Term(Repr::Tuple(Box::new(vec![atom_term("ok"), int(1)])));
         assert_case_clause(&err, expected);
     }
 }

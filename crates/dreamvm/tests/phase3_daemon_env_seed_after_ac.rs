@@ -152,11 +152,11 @@ fn phase3_daemon_env_seed_after_ac() {
     };
 
     let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom")));
-    let lookup_key = Term(Repr::Tuple(vec![
+    let lookup_key = Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(atoms.intern("env").expect("atom"))),
         Term(Repr::Atom(atoms.intern("myapp").expect("atom"))),
         Term(Repr::Atom(atoms.intern("mykey").expect("atom"))),
-    ]));
+    ])));
 
     let (_ctrl, ets_lock) = sched.application_env_mut();
     let ets = ets_lock.read().expect("ets registry lock poisoned");

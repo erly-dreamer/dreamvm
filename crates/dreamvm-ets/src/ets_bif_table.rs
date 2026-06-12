@@ -1026,7 +1026,7 @@ fn shim_tab2file_2(
 
     // Build {tab2file_v1, Info, Objects}
     let tag = atom_term("tab2file_v1");
-    let payload = Term(Repr::Tuple(vec![tag, info_term, objects_term]));
+    let payload = Term(Repr::Tuple(Box::new(vec![tag, info_term, objects_term])));
 
     // Encode to ETF bytes.
     let etf_bytes = term_to_file_bytes(&payload)?;
@@ -1048,10 +1048,10 @@ fn shim_tab2file_2(
             })
             .clone();
         // OTP: {error, Reason}
-        let err_pair = Term(Repr::Tuple(vec![
+        let err_pair = Term(Repr::Tuple(Box::new(vec![
             atom_term("error"),
             Term::atom(reason_atom),
-        ]));
+        ])));
         Exception::error(err_pair)
     })?;
 
@@ -1081,33 +1081,53 @@ fn shim_file2tab_1(
 
     // Read the file.
     let file_content = std::fs::read(&filename)
-        .map_err(|_| Term(Repr::Tuple(vec![atom_term("error"), atom_term("enoent")])))
         .map_err(|_| {
-            let err_pair = Term(Repr::Tuple(vec![atom_term("error"), atom_term("enoent")]));
+            Term(Repr::Tuple(Box::new(vec![
+                atom_term("error"),
+                atom_term("enoent"),
+            ])))
+        })
+        .map_err(|_| {
+            let err_pair = Term(Repr::Tuple(Box::new(vec![
+                atom_term("error"),
+                atom_term("enoent"),
+            ])));
             Exception::error(err_pair)
         })?;
 
     if file_content.len() < 8 {
-        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        let err = Term(Repr::Tuple(Box::new(vec![
+            atom_term("error"),
+            atom_term("badfile"),
+        ])));
         return Err(Exception::error(err));
     }
 
     // Check magic.
     let magic = u32::from_be_bytes(file_content[0..4].try_into().unwrap());
     if magic != TAB2FILE_MAGIC {
-        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        let err = Term(Repr::Tuple(Box::new(vec![
+            atom_term("error"),
+            atom_term("badfile"),
+        ])));
         return Err(Exception::error(err));
     }
 
     let len = u32::from_be_bytes(file_content[4..8].try_into().unwrap()) as usize;
     if file_content.len() < 8 + len {
-        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        let err = Term(Repr::Tuple(Box::new(vec![
+            atom_term("error"),
+            atom_term("badfile"),
+        ])));
         return Err(Exception::error(err));
     }
 
     // Decode the payload.
     let payload = file_bytes_to_term(&file_content[8..8 + len]).map_err(|_| {
-        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        let err = Term(Repr::Tuple(Box::new(vec![
+            atom_term("error"),
+            atom_term("badfile"),
+        ])));
         Exception::error(err)
     })?;
 
@@ -1118,12 +1138,18 @@ fn shim_file2tab_1(
                 (elems[1].clone(), elems[2].clone())
             }
             _ => {
-                let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+                let err = Term(Repr::Tuple(Box::new(vec![
+                    atom_term("error"),
+                    atom_term("badfile"),
+                ])));
                 return Err(Exception::error(err));
             }
         },
         _ => {
-            let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+            let err = Term(Repr::Tuple(Box::new(vec![
+                atom_term("error"),
+                atom_term("badfile"),
+            ])));
             return Err(Exception::error(err));
         }
     };
@@ -1157,14 +1183,17 @@ fn shim_file2tab_1(
                 cur = tail;
             }
             _ => {
-                let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+                let err = Term(Repr::Tuple(Box::new(vec![
+                    atom_term("error"),
+                    atom_term("badfile"),
+                ])));
                 return Err(Exception::error(err));
             }
         }
     }
     drop(reg);
 
-    Ok(Term(Repr::Tuple(vec![atom_term("ok"), tid_term])))
+    Ok(Term(Repr::Tuple(Box::new(vec![atom_term("ok"), tid_term]))))
 }
 
 /// Look up a `{key, Value}` pair in an `ets:info/1` keyword list.
@@ -1234,28 +1263,28 @@ fn build_opts_from_info(info: &Term) -> (Term, Term) {
         opts.push(atom_term("named_table"));
     }
     if info_flag(info, "read_concurrency") {
-        opts.push(Term(Repr::Tuple(vec![
+        opts.push(Term(Repr::Tuple(Box::new(vec![
             atom_term("read_concurrency"),
             atom_term("true"),
-        ])));
+        ]))));
     }
     if info_flag(info, "write_concurrency") {
-        opts.push(Term(Repr::Tuple(vec![
+        opts.push(Term(Repr::Tuple(Box::new(vec![
             atom_term("write_concurrency"),
             atom_term("true"),
-        ])));
+        ]))));
     }
     if info_flag(info, "decentralized_counters") {
-        opts.push(Term(Repr::Tuple(vec![
+        opts.push(Term(Repr::Tuple(Box::new(vec![
             atom_term("decentralized_counters"),
             atom_term("true"),
-        ])));
+        ]))));
     }
     if let Some(Repr::Int(n)) = info_lookup(info, "keypos").map(|v| &v.0) {
-        opts.push(Term(Repr::Tuple(vec![
+        opts.push(Term(Repr::Tuple(Box::new(vec![
             atom_term("keypos"),
             Term(Repr::Int(*n)),
-        ])));
+        ]))));
     }
 
     (name, list_from_vec(opts))
@@ -2275,7 +2304,7 @@ mod tests {
     }
 
     fn tuple_arg(items: Vec<Term>) -> Term {
-        Term(Repr::Tuple(items))
+        Term(Repr::Tuple(Box::new(items)))
     }
 
     /// `build_opts_from_info` reconstructs every table option from a captured

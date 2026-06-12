@@ -81,7 +81,7 @@ fn nil() -> Term {
 }
 
 fn binary_term(b: &[u8]) -> Term {
-    Term(Repr::Binary(b.to_vec()))
+    Term(Repr::Binary(Box::new(b.to_vec())))
 }
 
 fn list1(a: Term) -> Term {

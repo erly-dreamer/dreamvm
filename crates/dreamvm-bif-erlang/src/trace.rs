@@ -322,7 +322,7 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// Allocate a new session entry in the current VM's `SessionMap`.
 ///
 /// Inserts an empty `TraceRegistry` under the new ID, returns a
-/// `Term(Repr::Resource(...))` carrying the `TraceSessionHandle` that
+/// `Term(Repr::Resource(Box::new(...)))` carrying the `TraceSessionHandle` that
 /// Erlang callers receive as the opaque session term.
 ///
 /// Called by `erts_internal:trace_session_create/3`.
@@ -337,7 +337,7 @@ pub fn trace_session_allocate() -> Term {
     let handle = Arc::new(TraceSessionHandle { id });
     let erased: Arc<dyn ErasedResource> = handle;
     let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
-    Term(Repr::Resource(res))
+    Term(Repr::Resource(Box::new(res)))
 }
 
 /// Destroy a session by removing its entry from the current VM's `SessionMap`.
@@ -1044,7 +1044,10 @@ pub(crate) fn trace_info_body(
                         // Destroyed session -- OTP raises badarg; DREAM returns
                         // undefined per the task spec (single-tenant; no
                         // badarg-with-session-info infrastructure yet).
-                        Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()])))
+                        Ok(Term(Repr::Tuple(Box::new(vec![
+                            item.clone(),
+                            atom_undefined(),
+                        ]))))
                     }
                     Some(reg) => {
                         let (flags, tracer) = match reg.tracees.get(&pid) {
@@ -1064,7 +1067,10 @@ pub(crate) fn trace_info_body(
                 let tracer = proc.flags.tracer.clone();
                 return trace_info_pid_item(&item_name, flags, tracer);
             }
-            Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()])))
+            Ok(Term(Repr::Tuple(Box::new(vec![
+                item.clone(),
+                atom_undefined(),
+            ]))))
         }
 
         Repr::Tuple(elems) if elems.len() == 3 => {
@@ -1098,10 +1104,16 @@ pub(crate) fn trace_info_body(
         }
 
         Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
-            Ok(Term(Repr::Tuple(vec![item.clone(), atom_named("false")])))
+            Ok(Term(Repr::Tuple(Box::new(vec![
+                item.clone(),
+                atom_named("false"),
+            ]))))
         }
 
-        Repr::Atom(_) => Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()]))),
+        Repr::Atom(_) => Ok(Term(Repr::Tuple(Box::new(vec![
+            item.clone(),
+            atom_undefined(),
+        ])))),
 
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -1118,12 +1130,12 @@ fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result
             list
         }
         "tracer" => match tracer {
-            Some(pid) => Term(Repr::Pid(DreamPid::new(pid.clone()))),
+            Some(pid) => Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
             None => term_nil(),
         },
         _ => atom_undefined(),
     };
-    Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
+    Ok(Term(Repr::Tuple(Box::new(vec![atom_named(item), value]))))
 }
 
 fn trace_info_mfa_item_with_key(
@@ -1157,7 +1169,7 @@ fn trace_info_mfa_item_with_key(
         "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
         _ => atom_undefined(),
     };
-    Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
+    Ok(Term(Repr::Tuple(Box::new(vec![atom_named(item), value]))))
 }
 
 /// `erts_internal:trace_info(Target, Item) -> {Item, Value}`.
@@ -1242,13 +1254,13 @@ pub fn bif_trace_delivered(
     });
     let ids = [lo, hi, 0u32];
     let er = ErlRef::new(node, 0, &ids).expect("valid ref");
-    let ref_term = Term(Repr::Ref(Ref::new(er)));
+    let ref_term = Term(Repr::Ref(Box::new(Ref::new(er))));
 
-    let msg = Term(Repr::Tuple(vec![
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace_delivered"),
         tracee,
         ref_term.clone(),
-    ]));
+    ])));
 
     let caller_pid = caller.inner().clone();
     table.send(&caller_pid, msg);
@@ -1274,10 +1286,10 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
     let guard = profile_store().read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
-        Some((pid, opts)) => Ok(Term(Repr::Tuple(vec![
-            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+        Some((pid, opts)) => Ok(Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
             opts.clone(),
-        ]))),
+        ])))),
     }
 }
 
@@ -1289,10 +1301,10 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     let mut guard = profile_store().write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((pid, opts)) => Term(Repr::Tuple(vec![
-            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+        Some((pid, opts)) => Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
             opts.clone(),
-        ])),
+        ]))),
     };
     match &profiler_pid.0 {
         Repr::Atom(a) if a.atom().as_str() == "undefined" => {
@@ -1323,10 +1335,10 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
     let mut guard = monitor_store().write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((p, o)) => Term(Repr::Tuple(vec![
-            Term(Repr::Pid(DreamPid::new(p.clone()))),
+        Some((p, o)) => Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Pid(Box::new(DreamPid::new(p.clone())))),
             o.clone(),
-        ])),
+        ]))),
     };
     match pid {
         None => *guard = None,
@@ -1342,10 +1354,10 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
     let guard = monitor_store().read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
-        Some((pid, opts)) => Ok(Term(Repr::Tuple(vec![
-            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+        Some((pid, opts)) => Ok(Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Pid(Box::new(DreamPid::new(pid.clone())))),
             opts.clone(),
-        ]))),
+        ])))),
     }
 }
 
@@ -1632,17 +1644,17 @@ pub fn emit_call_event(
         return;
     }
 
-    let mfa_tuple = Term(Repr::Tuple(vec![
+    let mfa_tuple = Term(Repr::Tuple(Box::new(vec![
         atom_named(module),
         atom_named(function),
         args_list,
-    ]));
-    let msg = Term(Repr::Tuple(vec![
+    ])));
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named("call"),
         mfa_tuple,
-    ]));
+    ])));
 
     // Deliver to all session tracers.  Duplicates are possible if two sessions
     // share the same tracer; OTP has the same behaviour (each session fires
@@ -1672,17 +1684,17 @@ pub fn emit_return_to_event(
     function: &str,
     arity: u32,
 ) {
-    let mfa = Term(Repr::Tuple(vec![
+    let mfa = Term(Repr::Tuple(Box::new(vec![
         atom_named(module),
         atom_named(function),
         Term(Repr::Int(arity as i64)),
-    ]));
-    let msg = Term(Repr::Tuple(vec![
+    ])));
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named("return_to"),
         mfa,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1704,13 +1716,13 @@ pub fn emit_send_event(
     msg: Term,
     to: Term,
 ) {
-    let event_msg = Term(Repr::Tuple(vec![
+    let event_msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named("send"),
         msg,
         to,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, event_msg);
 }
@@ -1726,12 +1738,12 @@ pub fn emit_send_event(
 ///
 /// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
 pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
-    let event_msg = Term(Repr::Tuple(vec![
+    let event_msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named("receive"),
         msg,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, event_msg);
 }
@@ -1755,18 +1767,18 @@ pub fn emit_spawn_event(
     function: &str,
     args: Term,
 ) {
-    let mfa = Term(Repr::Tuple(vec![
+    let mfa = Term(Repr::Tuple(Box::new(vec![
         atom_named(module),
         atom_named(function),
         args,
-    ]));
-    let msg = Term(Repr::Tuple(vec![
+    ])));
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(parent.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(parent.clone())))),
         atom_named("spawn"),
-        Term(Repr::Pid(DreamPid::new(child.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(child.clone())))),
         mfa,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1785,12 +1797,12 @@ pub fn emit_spawn_event(
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
 pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, reason: Term) {
-    let msg = Term(Repr::Tuple(vec![
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named("exit"),
         reason,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -1818,17 +1830,17 @@ pub fn emit_gc_event(
     heap_words: usize,
 ) {
     // Build `[{heap_size, N}]`.
-    let kv = Term(Repr::Tuple(vec![
+    let kv = Term(Repr::Tuple(Box::new(vec![
         atom_named("heap_size"),
         Term(Repr::Int(heap_words as i64)),
-    ]));
+    ])));
     let info = Term(Repr::Cons(Box::new((kv, Term::nil()))));
-    let msg = Term(Repr::Tuple(vec![
+    let msg = Term(Repr::Tuple(Box::new(vec![
         atom_named("trace"),
-        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone())))),
         atom_named(what),
         info,
-    ]));
+    ])));
     // Use `deliver_external` so a Waiting tracer process is woken up.
     table.deliver_external(tracer, msg);
 }
@@ -2102,7 +2114,7 @@ mod tests {
         let m = atom("lists");
         let f = atom("sort");
         let a = Term(Repr::Int(1));
-        let mfa = Term(Repr::Tuple(vec![m, f, a]));
+        let mfa = Term(Repr::Tuple(Box::new(vec![m, f, a])));
         let result =
             apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT).unwrap();
         assert!(matches!(result.0, Repr::Int(1)));
@@ -2225,7 +2237,7 @@ mod tests {
     #[test]
     fn emit_send_event_delivers_correct_shape() {
         let (mut table, tracee, tracer) = make_table_with_two_pids();
-        let to_pid = Term(Repr::Pid(DreamPid::new(tracer.clone())));
+        let to_pid = Term(Repr::Pid(Box::new(DreamPid::new(tracer.clone()))));
         emit_send_event(&mut table, &tracee, &tracer, Term(Repr::Int(42)), to_pid);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let Repr::Tuple(elems) = &msg.0 {
@@ -2312,7 +2324,11 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     fn mfa_tuple(m: &str, f: &str, a: i64) -> Term {
-        Term(Repr::Tuple(vec![atom(m), atom(f), Term(Repr::Int(a))]))
+        Term(Repr::Tuple(Box::new(vec![
+            atom(m),
+            atom(f),
+            Term(Repr::Int(a)),
+        ])))
     }
 
     fn call_count_list() -> Term {
@@ -2337,11 +2353,11 @@ mod tests {
         let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_zero"),
             atom("fun_zero"),
             Term(Repr::Int(1)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2362,11 +2378,11 @@ mod tests {
         apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
             .unwrap();
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_off"),
             atom("fun_off"),
             Term(Repr::Int(1)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2396,11 +2412,11 @@ mod tests {
             maybe_increment_call_count("cc_mod_incr2", "fun_incr2", 2);
         }
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_incr2"),
             atom("fun_incr2"),
             Term(Repr::Int(2)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2433,11 +2449,11 @@ mod tests {
             args,
         );
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_emit_sep"),
             atom("fun_emit_sep"),
             Term(Repr::Int(1)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2457,11 +2473,11 @@ mod tests {
         // returns immediately without touching the registry.
         maybe_increment_call_count("cc_mod_fast_path", "fun_fast_path", 0);
         // No assertion needed -- the point is it does not panic and writes nothing.
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_fast_path"),
             atom("fun_fast_path"),
             Term(Repr::Int(0)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2489,11 +2505,11 @@ mod tests {
             maybe_increment_call_count("cc_mod_multi_proc", "fun_multi_proc", 3);
         }
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("cc_mod_multi_proc"),
             atom("fun_multi_proc"),
             Term(Repr::Int(3)),
-        ]));
+        ])));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
@@ -2908,7 +2924,7 @@ mod tests {
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
-        let target = Term(Repr::Pid(DreamPid::new(tracee.clone())));
+        let target = Term(Repr::Pid(Box::new(DreamPid::new(tracee.clone()))));
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
         // Must be {flags, [...]} where the list contains at least `call`.
@@ -2976,11 +2992,11 @@ mod tests {
             *reg.call_counts.entry(key).or_insert(0) += 7;
         }
 
-        let info_target = Term(Repr::Tuple(vec![
+        let info_target = Term(Repr::Tuple(Box::new(vec![
             atom("ti3_mod"),
             atom("ti3_fn"),
             Term(Repr::Int(2)),
-        ]));
+        ])));
         let result = trace_info_body(None, &info_target, &atom("call_count"), sid).unwrap();
         let val = tuple_value(&result);
         assert!(
@@ -3027,7 +3043,7 @@ mod tests {
 
         // After destruction the registry entry is gone; trace_info_body must
         // return {flags, undefined} rather than panicking or returning stale data.
-        let target = Term(Repr::Pid(DreamPid::new(tracee)));
+        let target = Term(Repr::Pid(Box::new(DreamPid::new(tracee))));
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
         if let Repr::Tuple(elems) = &result.0 {

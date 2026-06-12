@@ -361,7 +361,7 @@ where
 // ---------------------------------------------------------------------------
 
 fn binary_term(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(bytes))
+    Term(Repr::Binary(Box::new(bytes)))
 }
 
 // ---------------------------------------------------------------------------
@@ -660,7 +660,7 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
                     }
                     FlushKind::None => {
                         // Buffer only; return empty binary per OTP contract.
-                        Ok(Term(Repr::Binary(Vec::new())))
+                        Ok(Term(Repr::Binary(Box::default())))
                     }
                     FlushKind::Sync | FlushKind::Full => {
                         let full_input = std::mem::take(&mut ds.pending);
@@ -917,14 +917,14 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                             is.pending.clear();
                             let finished = make_atom("finished");
                             let empty_list = Term(Repr::Nil);
-                            return Ok(Term(Repr::Tuple(vec![finished, empty_list])));
+                            return Ok(Term(Repr::Tuple(Box::new(vec![finished, empty_list]))));
                         }
                     }
                 } else if is.eos {
                     // No pending input; already finished.
                     let finished = make_atom("finished");
                     let empty_list = Term(Repr::Nil);
-                    return Ok(Term(Repr::Tuple(vec![finished, empty_list])));
+                    return Ok(Term(Repr::Tuple(Box::new(vec![finished, empty_list]))));
                 }
 
                 let chunk = std::mem::take(&mut is.pending);
@@ -972,7 +972,7 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                     Term(Repr::Cons(Box::new((bin, Term(Repr::Nil)))))
                 };
 
-                Ok(Term(Repr::Tuple(vec![tag, output_list])))
+                Ok(Term(Repr::Tuple(Box::new(vec![tag, output_list]))))
             }
             StreamState::Uninit => Err(not_initialized()),
             StreamState::Closed => Err(badarg()),
@@ -1399,10 +1399,10 @@ fn need_dictionary_error_2(adler: u32) -> Exception {
             erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom")
         })
         .clone();
-    let reason = Term(Repr::Tuple(vec![
+    let reason = Term(Repr::Tuple(Box::new(vec![
         Term::atom(atom),
         Term(Repr::Int(adler as i64)),
-    ]));
+    ])));
     Exception::error(reason)
 }
 
@@ -1418,11 +1418,11 @@ fn need_dictionary_error_3(adler: u32) -> Exception {
             erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom")
         })
         .clone();
-    let reason = Term(Repr::Tuple(vec![
+    let reason = Term(Repr::Tuple(Box::new(vec![
         Term::atom(atom),
         Term(Repr::Int(adler as i64)),
         Term(Repr::Nil),
-    ]));
+    ])));
     Exception::error(reason)
 }
 
@@ -1457,7 +1457,8 @@ mod tests {
     #[test]
     fn compress_uncompress_roundtrip() {
         let input = b"hello zlib world!";
-        let compressed = bif_zlib_compress_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let compressed =
+            bif_zlib_compress_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
         let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
         match &decompressed.0 {
             Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
@@ -1468,7 +1469,7 @@ mod tests {
     #[test]
     fn zip_unzip_roundtrip() {
         let input = b"raw deflate test";
-        let zipped = bif_zlib_zip_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let zipped = bif_zlib_zip_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
         let unzipped = bif_zlib_unzip_inner(zipped).unwrap();
         match &unzipped.0 {
             Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
@@ -1479,7 +1480,7 @@ mod tests {
     #[test]
     fn gzip_gunzip_roundtrip() {
         let input = b"gzip test content";
-        let gzipped = bif_zlib_gzip_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let gzipped = bif_zlib_gzip_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
         let gunzipped = bif_zlib_gunzip_inner(gzipped).unwrap();
         match &gunzipped.0 {
             Repr::Binary(b) => assert_eq!(b.as_slice(), input.as_slice()),
@@ -1500,9 +1501,12 @@ mod tests {
         // deflate with finish.
         let finish_atom =
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed =
-            bif_zlib_deflate_3_inner(z.clone(), Term(Repr::Binary(input.to_vec())), finish_atom)
-                .unwrap();
+        let compressed = bif_zlib_deflate_3_inner(
+            z.clone(),
+            Term(Repr::Binary(Box::new(input.to_vec()))),
+            finish_atom,
+        )
+        .unwrap();
 
         // deflateEnd.
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
@@ -1540,9 +1544,11 @@ mod tests {
         bif_zlib_deflate_init_1_inner(z.clone()).unwrap();
 
         // Set dictionary; must return the adler32 of the dict.
-        let adler_term =
-            bif_zlib_deflate_set_dictionary_inner(z.clone(), Term(Repr::Binary(dict.to_vec())))
-                .unwrap();
+        let adler_term = bif_zlib_deflate_set_dictionary_inner(
+            z.clone(),
+            Term(Repr::Binary(Box::new(dict.to_vec()))),
+        )
+        .unwrap();
         match &adler_term.0 {
             Repr::Int(n) => assert_eq!(*n as u32, expected_adler),
             _ => panic!("expected integer adler32"),
@@ -1551,9 +1557,12 @@ mod tests {
         // Compress with the preset dict.
         let finish_atom =
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed =
-            bif_zlib_deflate_3_inner(z.clone(), Term(Repr::Binary(input.to_vec())), finish_atom)
-                .unwrap();
+        let compressed = bif_zlib_deflate_3_inner(
+            z.clone(),
+            Term(Repr::Binary(Box::new(input.to_vec()))),
+            finish_atom,
+        )
+        .unwrap();
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
@@ -1574,7 +1583,8 @@ mod tests {
     fn safe_inflate_returns_finished_on_complete_stream() {
         // Prepare compressed data using one-shot compress.
         let input = b"HPACK-style header data goes here, repeated repeated repeated";
-        let compressed_term = bif_zlib_compress_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let compressed_term =
+            bif_zlib_compress_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
         let compressed_bytes = match &compressed_term.0 {
             Repr::Binary(b) => b.clone(),
             _ => panic!("expected binary"),
@@ -1633,7 +1643,8 @@ mod tests {
     fn safe_inflate_continue_on_empty_input() {
         // Compress something to get valid zlib bytes.
         let input = b"incremental test";
-        let compressed_term = bif_zlib_compress_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let compressed_term =
+            bif_zlib_compress_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
         let compressed_bytes = match &compressed_term.0 {
             Repr::Binary(b) => b.clone(),
             _ => panic!("expected binary"),
@@ -1645,9 +1656,9 @@ mod tests {
         // First call with real data -- may return continue or finished.
         let _first = bif_zlib_safe_inflate_inner(
             z.clone(),
-            Term(Repr::Binary(
+            Term(Repr::Binary(Box::new(
                 compressed_bytes[..compressed_bytes.len() / 2].to_vec(),
-            )),
+            ))),
         )
         .unwrap();
 
@@ -1696,7 +1707,7 @@ mod tests {
         let sync_atom = Term::atom(erly_symbols::Atom::from_utf8(b"sync").expect("sync atom"));
         bif_zlib_deflate_3_inner(
             z.clone(),
-            Term(Repr::Binary(b"first message".to_vec())),
+            Term(Repr::Binary(Box::new(b"first message".to_vec()))),
             sync_atom,
         )
         .unwrap();
@@ -1713,7 +1724,7 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
         let compressed = bif_zlib_deflate_3_inner(
             z.clone(),
-            Term(Repr::Binary(b"second message".to_vec())),
+            Term(Repr::Binary(Box::new(b"second message".to_vec()))),
             finish_atom,
         )
         .unwrap();
@@ -1754,8 +1765,10 @@ mod tests {
     /// inflateReset -> inflate(stream2) -> "second stream".
     #[test]
     fn inflate_reset_decompresses_independent_streams() {
-        let c1 = bif_zlib_compress_inner(Term(Repr::Binary(b"first stream".to_vec()))).unwrap();
-        let c2 = bif_zlib_compress_inner(Term(Repr::Binary(b"second stream".to_vec()))).unwrap();
+        let c1 = bif_zlib_compress_inner(Term(Repr::Binary(Box::new(b"first stream".to_vec()))))
+            .unwrap();
+        let c2 = bif_zlib_compress_inner(Term(Repr::Binary(Box::new(b"second stream".to_vec()))))
+            .unwrap();
 
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
@@ -1814,7 +1827,7 @@ mod tests {
         let sync_atom = Term::atom(erly_symbols::Atom::from_utf8(b"sync").expect("sync atom"));
         bif_zlib_deflate_3_inner(
             z.clone(),
-            Term(Repr::Binary(b"data before params".to_vec())),
+            Term(Repr::Binary(Box::new(b"data before params".to_vec()))),
             sync_atom,
         )
         .unwrap();
@@ -1832,7 +1845,7 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
         let compressed = bif_zlib_deflate_3_inner(
             z.clone(),
-            Term(Repr::Binary(b"data after params".to_vec())),
+            Term(Repr::Binary(Box::new(b"data after params".to_vec()))),
             finish_atom,
         )
         .unwrap();
@@ -1887,13 +1900,19 @@ mod tests {
         // Deflate side: set dict, compress.
         let enc = bif_zlib_open_inner().unwrap();
         bif_zlib_deflate_init_1_inner(enc.clone()).unwrap();
-        bif_zlib_deflate_set_dictionary_inner(enc.clone(), Term(Repr::Binary(dict.to_vec())))
-            .unwrap();
+        bif_zlib_deflate_set_dictionary_inner(
+            enc.clone(),
+            Term(Repr::Binary(Box::new(dict.to_vec()))),
+        )
+        .unwrap();
         let finish_atom =
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed =
-            bif_zlib_deflate_3_inner(enc.clone(), Term(Repr::Binary(input.to_vec())), finish_atom)
-                .unwrap();
+        let compressed = bif_zlib_deflate_3_inner(
+            enc.clone(),
+            Term(Repr::Binary(Box::new(input.to_vec()))),
+            finish_atom,
+        )
+        .unwrap();
         bif_zlib_deflate_end_inner(enc.clone()).unwrap();
         bif_zlib_close_inner(enc).unwrap();
 
@@ -1924,12 +1943,18 @@ mod tests {
         // Re-compress to get a fresh copy of the compressed bytes.
         let enc2 = bif_zlib_open_inner().unwrap();
         bif_zlib_deflate_init_1_inner(enc2.clone()).unwrap();
-        bif_zlib_deflate_set_dictionary_inner(enc2.clone(), Term(Repr::Binary(dict.to_vec())))
-            .unwrap();
+        bif_zlib_deflate_set_dictionary_inner(
+            enc2.clone(),
+            Term(Repr::Binary(Box::new(dict.to_vec()))),
+        )
+        .unwrap();
         let finish2 = Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed2 =
-            bif_zlib_deflate_3_inner(enc2.clone(), Term(Repr::Binary(input.to_vec())), finish2)
-                .unwrap();
+        let compressed2 = bif_zlib_deflate_3_inner(
+            enc2.clone(),
+            Term(Repr::Binary(Box::new(input.to_vec()))),
+            finish2,
+        )
+        .unwrap();
         bif_zlib_deflate_end_inner(enc2.clone()).unwrap();
         bif_zlib_close_inner(enc2).unwrap();
 
@@ -1951,13 +1976,18 @@ mod tests {
         // Re-compress for fresh bytes.
         let enc3 = bif_zlib_open_inner().unwrap();
         bif_zlib_deflate_init_1_inner(enc3.clone()).unwrap();
-        let _adler3 =
-            bif_zlib_deflate_set_dictionary_inner(enc3.clone(), Term(Repr::Binary(dict.to_vec())))
-                .unwrap();
+        let _adler3 = bif_zlib_deflate_set_dictionary_inner(
+            enc3.clone(),
+            Term(Repr::Binary(Box::new(dict.to_vec()))),
+        )
+        .unwrap();
         let finish3 = Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed3 =
-            bif_zlib_deflate_3_inner(enc3.clone(), Term(Repr::Binary(input.to_vec())), finish3)
-                .unwrap();
+        let compressed3 = bif_zlib_deflate_3_inner(
+            enc3.clone(),
+            Term(Repr::Binary(Box::new(input.to_vec()))),
+            finish3,
+        )
+        .unwrap();
         bif_zlib_deflate_end_inner(enc3.clone()).unwrap();
         bif_zlib_close_inner(enc3).unwrap();
 
@@ -1970,9 +2000,11 @@ mod tests {
         // in need_dict state. Per flate2/zlib-rs contract, set_dictionary is
         // valid after Z_NEED_DICT. After the error, the stream position has
         // been rewound by the failed decompress; set the dict and try again.
-        let set_ok =
-            bif_zlib_inflate_set_dictionary_inner(dec.clone(), Term(Repr::Binary(dict.to_vec())))
-                .unwrap();
+        let set_ok = bif_zlib_inflate_set_dictionary_inner(
+            dec.clone(),
+            Term(Repr::Binary(Box::new(dict.to_vec()))),
+        )
+        .unwrap();
         match &set_ok.0 {
             Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
             _ => panic!("inflateSetDictionary did not return ok"),
@@ -2115,7 +2147,8 @@ mod tests {
     #[test]
     fn inflate_init_3_allows_inflate_after_init() {
         let input = b"inflate_init_3 test";
-        let compressed = bif_zlib_compress_inner(Term(Repr::Binary(input.to_vec()))).unwrap();
+        let compressed =
+            bif_zlib_compress_inner(Term(Repr::Binary(Box::new(input.to_vec())))).unwrap();
 
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();

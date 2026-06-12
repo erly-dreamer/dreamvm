@@ -236,7 +236,7 @@ impl PgHostBifDispatch {
     fn host_err(e: HostRuntimeError) -> PgBifError {
         match e {
             HostRuntimeError::PidNotLocal { pid } => {
-                PgBifError::NotLocal(Term(Repr::Pid(dreamvm_term::Pid::new(pid))))
+                PgBifError::NotLocal(Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid)))))
             }
             other => PgBifError::Host(other.to_string()),
         }
@@ -333,10 +333,10 @@ impl PgHostBifDispatch {
             pairs.push((group, etf_pids_to_dream_list(pids)));
         }
         let snapshot_map = Term::map_from_pairs(pairs);
-        Ok(Term(Repr::Tuple(vec![
+        Ok(Term(Repr::Tuple(Box::new(vec![
             erl_ref_to_dream(ref_),
             snapshot_map,
-        ])))
+        ]))))
     }
 
     // -----------------------------------------------------------------------
@@ -363,10 +363,10 @@ impl PgHostBifDispatch {
 
         self.subscriber_map.insert(ref_.clone(), caller_pid.clone());
 
-        Ok(Term(Repr::Tuple(vec![
+        Ok(Term(Repr::Tuple(Box::new(vec![
             erl_ref_to_dream(ref_),
             etf_pids_to_dream_list(members),
-        ])))
+        ]))))
     }
 
     // -----------------------------------------------------------------------

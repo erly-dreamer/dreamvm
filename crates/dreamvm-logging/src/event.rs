@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn render_string_message() {
         // {string, <<"hello">>}
-        let msg = Term(Repr::Tuple(vec![atom("string"), binary("hello")]));
+        let msg = Term(Repr::Tuple(Box::new(vec![atom("string"), binary("hello")])));
         assert_eq!(render_msg(&msg), "hello");
     }
 
@@ -234,10 +234,10 @@ mod tests {
         // An atom arg renders unambiguously via Display (a small-int list
         // would render as its printable-codepoint string per OTP `~p`, which
         // is correct but not what this test is checking).
-        let msg = Term(Repr::Tuple(vec![
+        let msg = Term(Repr::Tuple(Box::new(vec![
             binary("value=~p"),
             list(vec![atom("an_atom")]),
-        ]));
+        ])));
         // The format string and the arg list are both present; the format
         // directives are not expanded at this layer.
         let s = render_msg(&msg);
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn render_format_with_empty_args_is_just_the_format() {
         // {<<"plain">>, []}
-        let msg = Term(Repr::Tuple(vec![binary("plain"), Term::nil()]));
+        let msg = Term(Repr::Tuple(Box::new(vec![binary("plain"), Term::nil()])));
         assert_eq!(render_msg(&msg), "plain");
     }
 
@@ -259,7 +259,7 @@ mod tests {
             (atom("id"), Term::int(7)),
             (atom("what"), atom("crash")),
         ]);
-        let msg = Term(Repr::Tuple(vec![atom("report"), report]));
+        let msg = Term(Repr::Tuple(Box::new(vec![atom("report"), report])));
         let s = render_msg(&msg);
         assert!(s.contains("id: 7"), "got {s:?}");
         assert!(s.contains("what: crash"), "got {s:?}");
@@ -269,10 +269,10 @@ mod tests {
     fn render_report_proplist() {
         // {report, [{tag1, data1}, a_term]}
         let report = list(vec![
-            Term(Repr::Tuple(vec![atom("tag1"), atom("data1")])),
+            Term(Repr::Tuple(Box::new(vec![atom("tag1"), atom("data1")]))),
             atom("a_term"),
         ]);
-        let msg = Term(Repr::Tuple(vec![atom("report"), report]));
+        let msg = Term(Repr::Tuple(Box::new(vec![atom("report"), report])));
         let s = render_msg(&msg);
         assert!(s.contains("tag1: data1"), "got {s:?}");
         assert!(s.contains("a_term"), "got {s:?}");
@@ -281,10 +281,10 @@ mod tests {
     #[test]
     fn char_code_list_renders_as_text() {
         // "hi" as a char-code list [104, 105]
-        let msg = Term(Repr::Tuple(vec![
+        let msg = Term(Repr::Tuple(Box::new(vec![
             atom("string"),
             list(vec![Term::int(104), Term::int(105)]),
-        ]));
+        ])));
         assert_eq!(render_msg(&msg), "hi");
     }
 

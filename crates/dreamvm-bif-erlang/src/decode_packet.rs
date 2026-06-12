@@ -102,7 +102,7 @@ pub fn bif_decode_packet_3(
 
     // Bin must be a binary.
     let bytes: Vec<u8> = match &bin_term.0 {
-        Repr::Binary(b) => b.clone(),
+        Repr::Binary(b) => (**b).clone(),
         Repr::Nil => Vec::new(),
         _ => return Err(Exception::badarg_no_interner()),
     };
@@ -184,7 +184,7 @@ fn parse_raw(bytes: &[u8]) -> Result<Term, Exception> {
     if bytes.is_empty() {
         return Ok(more_undefined());
     }
-    Ok(ok_packet(Term(Repr::Binary(bytes.to_vec())), b""))
+    Ok(ok_packet(Term(Repr::Binary(Box::new(bytes.to_vec()))), b""))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,16 +228,16 @@ fn parse_sized(bytes: &[u8], hlen: usize, packet_size: Option<usize>) -> Result<
     let total = hlen + plen;
     if bytes.len() < total {
         // {more, total} -- we know how many bytes we need.
-        return Ok(Term(Repr::Tuple(vec![
+        return Ok(Term(Repr::Tuple(Box::new(vec![
             atom_named("more"),
             Term::int(total as i64),
-        ])));
+        ]))));
     }
 
     // Full packet available. Packet = body (without header), rest = remainder.
     let body = &bytes[hlen..total];
     let rest = &bytes[total..];
-    Ok(ok_packet(Term(Repr::Binary(body.to_vec())), rest))
+    Ok(ok_packet(Term(Repr::Binary(Box::new(body.to_vec()))), rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ fn parse_line(bytes: &[u8], packet_size: Option<usize>) -> Result<Term, Exceptio
 
     let line = &bytes[..len];
     let rest = &bytes[len..];
-    Ok(ok_packet(Term(Repr::Binary(line.to_vec())), rest))
+    Ok(ok_packet(Term(Repr::Binary(Box::new(line.to_vec()))), rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +353,7 @@ static KNOWN_HTTP_HEADERS: &[&str] = &[
 /// sub-binary / new binary for the binary form.
 fn build_http_string(bytes: &[u8], binary_form: bool) -> Term {
     if binary_form {
-        Term(Repr::Binary(bytes.to_vec()))
+        Term(Repr::Binary(Box::new(bytes.to_vec())))
     } else {
         // Charlist: a proper list of integer codepoints.
         bytes_to_charlist(bytes)
@@ -456,12 +456,12 @@ fn parse_http_request_line(
     };
 
     let request_target = parse_request_target(target, method, binary_form);
-    let packet = Term(Repr::Tuple(vec![
+    let packet = Term(Repr::Tuple(Box::new(vec![
         atom_named("http_request"),
         method_term,
         request_target,
         version,
-    ]));
+    ])));
     Ok(ok_packet(packet, &bytes[rest_start..]))
 }
 
@@ -474,10 +474,10 @@ fn parse_http_version(s: &[u8]) -> Option<Term> {
     let dot = rest.iter().position(|&b| b == b'.')?;
     let major: u32 = std::str::from_utf8(&rest[..dot]).ok()?.parse().ok()?;
     let minor: u32 = std::str::from_utf8(&rest[dot + 1..]).ok()?.parse().ok()?;
-    Some(Term(Repr::Tuple(vec![
+    Some(Term(Repr::Tuple(Box::new(vec![
         Term::int(i64::from(major)),
         Term::int(i64::from(minor)),
-    ])))
+    ]))))
 }
 
 /// Decode the request-target into one of OTP's tagged forms. Bandit's
@@ -525,19 +525,19 @@ fn parse_request_target(target: &[u8], method: &[u8], binary_form: bool) -> Term
                 Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("static")),
             ),
         };
-        return Term(Repr::Tuple(vec![
+        return Term(Repr::Tuple(Box::new(vec![
             atom_named("absoluteURI"),
             Term::atom(erly_symbols::Atom::from_utf8(scheme).expect("scheme atom")),
             build_http_string(host_bytes, binary_form),
             port_term,
             build_http_string(path, binary_form),
-        ]));
+        ])));
     }
     // Default: abs_path
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         atom_named("abs_path"),
         build_http_string(target, binary_form),
-    ]))
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -594,13 +594,13 @@ fn parse_http_header(
     let oname_term = build_http_string(field, binary_form);
     let value_term = build_http_string(value, binary_form);
 
-    let packet = Term(Repr::Tuple(vec![
+    let packet = Term(Repr::Tuple(Box::new(vec![
         atom_named("http_header"),
         bit_term,
         name_term,
         oname_term,
         value_term,
-    ]));
+    ])));
     Ok(ok_packet(packet, &bytes[rest_start..]))
 }
 
@@ -664,34 +664,34 @@ fn atom_named(s: &str) -> Term {
 
 /// `{ok, Packet, RestBin}` -- the success shape.
 fn ok_packet(packet: Term, rest: &[u8]) -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         atom_named("ok"),
         packet,
-        Term(Repr::Binary(rest.to_vec())),
-    ]))
+        Term(Repr::Binary(Box::new(rest.to_vec()))),
+    ])))
 }
 
 /// `{more, undefined}` -- the "need more data, unknown total" shape.
 fn more_undefined() -> Term {
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         atom_named("more"),
         Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("static")),
-    ]))
+    ])))
 }
 
 /// `{error, Reason}` shape.
 fn error_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(vec![atom_named("error"), reason]))
+    Term(Repr::Tuple(Box::new(vec![atom_named("error"), reason])))
 }
 
 /// `{ok, {:http_error, Line}, Rest}` -- OTP's tagged-malformed shape.
 /// The line is encoded as binary or charlist per `binary_form`.
 /// OTP source: `erl_bif_port.c:1435-1439` (`http_error_erl`).
 fn ok_http_error_tuple(line: &[u8], rest: &[u8], binary_form: bool) -> Term {
-    let packet = Term(Repr::Tuple(vec![
+    let packet = Term(Repr::Tuple(Box::new(vec![
         atom_named("http_error"),
         build_http_string(line, binary_form),
-    ]));
+    ])));
     ok_packet(packet, rest)
 }
 
@@ -700,7 +700,7 @@ mod tests {
     use super::*;
 
     fn binary(s: &[u8]) -> Term {
-        Term(Repr::Binary(s.to_vec()))
+        Term(Repr::Binary(Box::new(s.to_vec())))
     }
     fn type_atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static"))
@@ -1259,7 +1259,10 @@ mod tests {
         let mut buf = vec![10u8];
         buf.extend_from_slice(b"0123456789");
         let opts = Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![type_atom("packet_size"), Term::int(5)])),
+            Term(Repr::Tuple(Box::new(vec![
+                type_atom("packet_size"),
+                Term::int(5),
+            ]))),
             Term(Repr::Nil),
         ))));
         let result = bif_decode_packet_3_inner(Term::int(1), binary(&buf), opts).expect("ok");

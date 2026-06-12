@@ -91,8 +91,14 @@ fn map_answer_42() -> Term {
 /// List of integer tuples for `from_list`.
 fn list_two_pairs() -> Term {
     // [{1, 10}, {2, 20}]
-    let pair1 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(10i64)]));
-    let pair2 = Term(Repr::Tuple(vec![Term::from(2i64), Term::from(20i64)]));
+    let pair1 = Term(Repr::Tuple(Box::new(vec![
+        Term::from(1i64),
+        Term::from(10i64),
+    ])));
+    let pair2 = Term(Repr::Tuple(Box::new(vec![
+        Term::from(2i64),
+        Term::from(20i64),
+    ])));
     let nil = Term(Repr::Nil);
     let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
     Term(Repr::Cons(Box::new((pair1, c2))))
@@ -101,8 +107,14 @@ fn list_two_pairs() -> Term {
 /// List with duplicate key for `from_list` (last wins).
 fn list_dedup_pairs() -> Term {
     // [{1, 10}, {1, 99}] -- key 1 appears twice; last value 99 wins
-    let pair1 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(10i64)]));
-    let pair2 = Term(Repr::Tuple(vec![Term::from(1i64), Term::from(99i64)]));
+    let pair1 = Term(Repr::Tuple(Box::new(vec![
+        Term::from(1i64),
+        Term::from(10i64),
+    ])));
+    let pair2 = Term(Repr::Tuple(Box::new(vec![
+        Term::from(1i64),
+        Term::from(99i64),
+    ])));
     let nil = Term(Repr::Nil);
     let c2 = Term(Repr::Cons(Box::new((pair2, nil))));
     Term(Repr::Cons(Box::new((pair1, c2))))
@@ -489,7 +501,7 @@ fn map_get_key(t: &Term, key: i64) -> Term {
     match &t.0 {
         Repr::Map(pairs) => {
             let k = Term::from(key);
-            for (kk, vv) in pairs {
+            for (kk, vv) in pairs.iter() {
                 if *kk == k {
                     return vv.clone();
                 }

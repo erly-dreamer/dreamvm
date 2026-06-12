@@ -347,7 +347,7 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
         let key = Term(Repr::Atom(atoms.intern("shutdown_func").expect("intern")));
         let mod_atom = Term(Repr::Atom(mod_idx));
         let fun_atom = Term(Repr::Atom(atoms.intern("run").expect("intern")));
-        let val = Term(Repr::Tuple(vec![mod_atom, fun_atom]));
+        let val = Term(Repr::Tuple(Box::new(vec![mod_atom, fun_atom])));
         let (mut ctrl, ets_lock) = sched.application_env_mut();
         ctrl.ac.set_env(
             "kernel",

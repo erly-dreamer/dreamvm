@@ -115,15 +115,15 @@ fn counter_add(a: &Term, b: &Term) -> Term {
             }
         }
         (Repr::Int(x), Repr::BigInt(y)) => {
-            let big = NumBigInt::from(*x) + y;
+            let big = NumBigInt::from(*x) + y.as_ref();
             Term::bigint(big)
         }
         (Repr::BigInt(x), Repr::Int(y)) => {
-            let big = x + NumBigInt::from(*y);
+            let big = x.as_ref() + NumBigInt::from(*y);
             Term::bigint(big)
         }
         (Repr::BigInt(x), Repr::BigInt(y)) => {
-            let big = x + y;
+            let big = x.as_ref() + y.as_ref();
             Term::bigint(big)
         }
         // Callers are responsible for passing only integer terms.
@@ -139,7 +139,7 @@ fn counter_add(a: &Term, b: &Term) -> Term {
 fn counter_term_is_negative(t: &Term) -> bool {
     match &t.0 {
         Repr::Int(n) => *n < 0,
-        Repr::BigInt(n) => *n < NumBigInt::ZERO,
+        Repr::BigInt(n) => **n < NumBigInt::ZERO,
         _ => false,
     }
 }
@@ -1483,7 +1483,7 @@ pub(crate) fn atom_term(s: &'static str) -> Term {
 
 // Helper to construct a Pid Term from an ErlPid.
 pub(crate) fn pid_term(p: ErlPid) -> Term {
-    Term(Repr::Pid(Pid::new(p)))
+    Term(Repr::Pid(Box::new(Pid::new(p))))
 }
 
 /// Return `true` if `t` is the atom `true`.
@@ -1513,10 +1513,10 @@ mod tests {
     }
 
     fn tuple_obj(key: i64, val: i64) -> Term {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(key)),
             Term(Repr::Int(val)),
-        ]))
+        ])))
     }
 
     fn key(n: i64) -> Term {
@@ -1633,10 +1633,10 @@ mod tests {
     }
 
     fn float_obj(key: f64, val: i64) -> Term {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Float(key)),
             Term(Repr::Int(val)),
-        ]))
+        ])))
     }
 
     fn float_key(n: f64) -> Term {

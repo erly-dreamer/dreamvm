@@ -104,7 +104,7 @@ fn getenv_1_accepts_binary_var_name() {
         return;
     };
     let t = BifTable::new();
-    let arg = Term(Repr::Binary(b"PATH".to_vec()));
+    let arg = Term(Repr::Binary(Box::new(b"PATH".to_vec())));
     let got = call_os(&t, "getenv", &[arg]).expect("getenv/1");
     assert_eq!(flatten_charlist(&got).as_deref(), Some(host_path.as_str()));
 }

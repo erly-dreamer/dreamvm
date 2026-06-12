@@ -41,11 +41,11 @@ fn cons(head: Term, tail: Term) -> Term {
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 
 fn binary(bytes: Vec<u8>) -> Term {
-    Term(Repr::Binary(bytes))
+    Term(Repr::Binary(Box::new(bytes)))
 }
 
 /// Build a proper list from a slice of Terms.

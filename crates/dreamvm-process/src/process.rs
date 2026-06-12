@@ -650,13 +650,13 @@ impl SeqTraceToken {
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
             | ts_bits;
-        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+        dreamvm_term::Term(dreamvm_term::Repr::Tuple(Box::new(vec![
             dreamvm_term::Term(dreamvm_term::Repr::Int(flags)),
             dreamvm_term::Term(dreamvm_term::Repr::Int(self.label)),
             dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_curr)),
-            dreamvm_term::Term(dreamvm_term::Repr::Pid(sender_pid.clone())),
+            dreamvm_term::Term(dreamvm_term::Repr::Pid(Box::new(sender_pid.clone()))),
             dreamvm_term::Term(dreamvm_term::Repr::Int(self.serial_prev)),
-        ]))
+        ])))
     }
 
     /// Decode from the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.

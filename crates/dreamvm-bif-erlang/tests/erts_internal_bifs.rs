@@ -72,7 +72,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary(b: &[u8]) -> Term {
-    Term(Repr::Binary(b.to_vec()))
+    Term(Repr::Binary(Box::new(b.to_vec())))
 }
 
 fn nil() -> Term {
@@ -190,7 +190,7 @@ fn term_type_list_returns_list() {
 #[test]
 fn term_type_tuple_returns_tuple() {
     let t = BifTable::new();
-    let tup = Term(Repr::Tuple(vec![atom_term("a"), atom_term("b")]));
+    let tup = Term(Repr::Tuple(Box::new(vec![atom_term("a"), atom_term("b")])));
     let result = ei_call(&t, "term_type", &[tup]).expect("term_type(tuple)");
     assert_eq!(
         result,
@@ -540,7 +540,10 @@ fn erts_internal_atomics_new_unknown_opts_bit_is_badarg() {
 fn atomics_new_signed_opts_list() {
     let t = BifTable::new();
     // OTP wrapper shape: [{signed, Bool}]
-    let opt = Term(Repr::Tuple(vec![atom_term("signed"), atom_term("true")]));
+    let opt = Term(Repr::Tuple(Box::new(vec![
+        atom_term("signed"),
+        atom_term("true"),
+    ])));
     let opts = list(vec![opt]);
     let result = call(&t, "atomics", "new", &[int(3), opts]).expect("atomics:new signed");
     assert!(
@@ -553,7 +556,10 @@ fn atomics_new_signed_opts_list() {
 #[test]
 fn atomics_new_unsigned_opts_list() {
     let t = BifTable::new();
-    let opt = Term(Repr::Tuple(vec![atom_term("signed"), atom_term("false")]));
+    let opt = Term(Repr::Tuple(Box::new(vec![
+        atom_term("signed"),
+        atom_term("false"),
+    ])));
     let opts = list(vec![opt]);
     let result = call(&t, "atomics", "new", &[int(3), opts]).expect("atomics:new unsigned");
     assert!(
@@ -574,7 +580,10 @@ fn atomics_new_unsigned_opts_list() {
 // ---------------------------------------------------------------------------
 
 fn new_atomics_ref(t: &BifTable) -> Term {
-    let opt = Term(Repr::Tuple(vec![atom_term("signed"), atom_term("true")]));
+    let opt = Term(Repr::Tuple(Box::new(vec![
+        atom_term("signed"),
+        atom_term("true"),
+    ])));
     let opts = list(vec![opt]);
     call(t, "atomics", "new", &[int(3), opts]).expect("atomics:new")
 }
@@ -691,7 +700,10 @@ fn map_get_key<'a>(m: &'a Term, key: &str) -> Option<&'a Term> {
 #[test]
 fn atomics_info_signed_returns_correct_map_shape() {
     let t = BifTable::new();
-    let opt = Term(Repr::Tuple(vec![atom_term("signed"), atom_term("true")]));
+    let opt = Term(Repr::Tuple(Box::new(vec![
+        atom_term("signed"),
+        atom_term("true"),
+    ])));
     let opts = list(vec![opt]);
     let r = call(&t, "atomics", "new", &[int(5), opts]).expect("new");
     let info = call(&t, "atomics", "info", &[r]).expect("info");
@@ -751,7 +763,7 @@ fn prim_buffer_write_with_singleton_binary_list_otp_wrapper_shape() {
     let t = BifTable::new();
     let buf = new_buf(&t);
     // OTP prim_file.erl passes [Data] where Data is a binary.
-    let iovec = list(vec![Term(Repr::Binary(b"hello".to_vec()))]);
+    let iovec = list(vec![Term(Repr::Binary(Box::new(b"hello".to_vec())))]);
     let result = pb_call(&t, "write", &[buf.clone(), iovec]).expect("write([binary])");
     assert_eq!(result, atom_term("ok"), "write([binary]) must return ok");
     // Verify the data was written.
@@ -771,8 +783,8 @@ fn prim_buffer_write_with_multi_binary_iovec_otp_wrapper_shape() {
     let t = BifTable::new();
     let buf = new_buf(&t);
     let iovec = list(vec![
-        Term(Repr::Binary(b"foo".to_vec())),
-        Term(Repr::Binary(b"bar".to_vec())),
+        Term(Repr::Binary(Box::new(b"foo".to_vec()))),
+        Term(Repr::Binary(Box::new(b"bar".to_vec()))),
     ]);
     let result = pb_call(&t, "write", &[buf.clone(), iovec]).expect("write([b1,b2])");
     assert_eq!(result, atom_term("ok"), "write([b1,b2]) must return ok");

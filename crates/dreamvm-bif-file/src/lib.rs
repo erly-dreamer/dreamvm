@@ -112,7 +112,7 @@ pub fn write_prim_file_fd(
     fd_term: &dreamvm_term::Term,
     bytes: &[u8],
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-    let data_term = dreamvm_term::Term(dreamvm_term::Repr::Binary(bytes.to_vec()));
+    let data_term = dreamvm_term::Term(dreamvm_term::Repr::Binary(Box::new(bytes.to_vec())));
     handles::write(fd_term, &data_term)
 }
 

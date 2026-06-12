@@ -1601,9 +1601,9 @@ mod tests {
 
     /// Build a binary Term carrying a filesystem path.
     fn path_arg(p: &std::path::Path) -> Term {
-        Term(dreamvm_term::Repr::Binary(
+        Term(dreamvm_term::Repr::Binary(Box::new(
             p.as_os_str().as_encoded_bytes().to_vec(),
-        ))
+        )))
     }
 
     fn build_file_bif_vm() -> Vm {

@@ -73,7 +73,7 @@ fn atom_term(name: &str) -> Term {
 }
 
 fn binary_term(s: &str) -> Term {
-    Term(Repr::Binary(s.as_bytes().to_vec()))
+    Term(Repr::Binary(Box::new(s.as_bytes().to_vec())))
 }
 
 fn local_pid(id: u32) -> ErlPid {
@@ -81,7 +81,7 @@ fn local_pid(id: u32) -> ErlPid {
 }
 
 fn local_pid_term(id: u32) -> Term {
-    Term(Repr::Pid(DreamPid::new(local_pid(id))))
+    Term(Repr::Pid(Box::new(DreamPid::new(local_pid(id)))))
 }
 
 fn caller_pid() -> ErlPid {

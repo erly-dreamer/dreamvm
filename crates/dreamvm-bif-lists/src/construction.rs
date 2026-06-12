@@ -80,7 +80,7 @@ fn add_terms(acc: &Term, elem: &Term) -> Result<Term, Exception> {
 fn as_bigint(t: &Term) -> Option<NumBigInt> {
     match &t.0 {
         Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(b) => Some(b.clone()),
+        Repr::BigInt(b) => Some((**b).clone()),
         _ => None,
     }
 }
@@ -831,7 +831,7 @@ pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
     let pairs: Vec<Term> = xs_vec
         .into_iter()
         .zip(ys_vec)
-        .map(|(x, y)| Term(Repr::Tuple(vec![x, y])))
+        .map(|(x, y)| Term(Repr::Tuple(Box::new(vec![x, y]))))
         .collect();
     Ok(vec_to_list(pairs))
 }
@@ -863,7 +863,7 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     }
     let list_xs = vec_to_list(xs);
     let list_ys = vec_to_list(ys);
-    Ok(Term(Repr::Tuple(vec![list_xs, list_ys])))
+    Ok(Term(Repr::Tuple(Box::new(vec![list_xs, list_ys]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -886,7 +886,7 @@ pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
         .into_iter()
         .zip(ys_vec)
         .zip(zs_vec)
-        .map(|((x, y), z)| Term(Repr::Tuple(vec![x, y, z])))
+        .map(|((x, y), z)| Term(Repr::Tuple(Box::new(vec![x, y, z]))))
         .collect();
     Ok(vec_to_list(triples))
 }
@@ -920,5 +920,5 @@ pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {
     let list_xs = vec_to_list(xs);
     let list_ys = vec_to_list(ys);
     let list_zs = vec_to_list(zs);
-    Ok(Term(Repr::Tuple(vec![list_xs, list_ys, list_zs])))
+    Ok(Term(Repr::Tuple(Box::new(vec![list_xs, list_ys, list_zs]))))
 }

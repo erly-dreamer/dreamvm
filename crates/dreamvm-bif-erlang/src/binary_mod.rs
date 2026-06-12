@@ -139,7 +139,7 @@ enum PatternArg {
 /// OTP source: `erl_bif_binary.c` inline unwrap at ~line 1253.
 fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
     match &pattern.0 {
-        Repr::Binary(b) => Some(PatternArg::Raw(vec![b.clone()])),
+        Repr::Binary(b) => Some(PatternArg::Raw(vec![(**b).clone()])),
         Repr::Nil => Some(PatternArg::Raw(Vec::new())),
         Repr::Cons(_) => Some(PatternArg::Raw(extract_raw_pattern_list(pattern)?)),
         Repr::Tuple(items) if items.len() == 2 => {
@@ -156,7 +156,7 @@ fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
             if res.type_name() != std::any::type_name::<CompiledPattern>() {
                 return None;
             }
-            Some(PatternArg::Compiled(res.clone()))
+            Some(PatternArg::Compiled((**res).clone()))
         }
         _ => None,
     }
@@ -171,7 +171,7 @@ fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
                 match &head.0 {
-                    Repr::Binary(b) => out.push(b.clone()),
+                    Repr::Binary(b) => out.push((**b).clone()),
                     _ => return None,
                 }
                 cur = tail;
@@ -266,10 +266,10 @@ pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
     let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
     let cp = CompiledPattern::build(&slices).ok_or_else(Exception::badarg_no_interner)?;
     let resource_ref = cp.into_resource_ref();
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         atom_named(tag),
-        Term(Repr::Resource(resource_ref)),
-    ])))
+        Term(Repr::Resource(Box::new(resource_ref))),
+    ]))))
 }
 
 /// Decompose the compile_pattern argument into a tag and raw byte patterns.
@@ -286,7 +286,7 @@ fn normalise_compile_pattern_arg(
             if b.is_empty() {
                 return Err(Exception::badarg_no_interner());
             }
-            Ok(("bm", vec![b.clone()]))
+            Ok(("bm", vec![(**b).clone()]))
         }
         Repr::Cons(_) => {
             let pats =
@@ -409,10 +409,10 @@ fn match_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
     match find_matches(&bytes, &arg, false).first() {
-        Some(&(s, l)) => Ok(Term(Repr::Tuple(vec![
+        Some(&(s, l)) => Ok(Term(Repr::Tuple(Box::new(vec![
             Term::int(s as i64),
             Term::int(l as i64),
-        ]))),
+        ])))),
         None => Ok(atom_named("nomatch")),
     }
 }
@@ -445,7 +445,12 @@ fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
     validate_non_empty(&arg)?;
     let items: Vec<Term> = find_matches(&bytes, &arg, true)
         .into_iter()
-        .map(|(s, l)| Term(Repr::Tuple(vec![Term::int(s as i64), Term::int(l as i64)])))
+        .map(|(s, l)| {
+            Term(Repr::Tuple(Box::new(vec![
+                Term::int(s as i64),
+                Term::int(l as i64),
+            ])))
+        })
         .collect();
     Ok(build_list(items))
 }
@@ -458,7 +463,7 @@ fn matches_inner(subject: &Term, pattern: &Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 1, cost = 1)]
 pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
     match &subject.0 {
-        Repr::Binary(b) => Ok(Term::binary(b.clone())),
+        Repr::Binary(b) => Ok(Term::binary((**b).clone())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -544,7 +549,7 @@ pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<Term, Exception>
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
                 match head.into_repr() {
-                    Repr::Binary(b) => bs.push(b),
+                    Repr::Binary(b) => bs.push(*b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -633,7 +638,7 @@ fn replace_inner(
 
     let ms = find_matches(&bytes, &arg, global);
     if ms.is_empty() {
-        return Ok(Term::binary(bytes));
+        return Ok(Term::binary(*bytes));
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -707,7 +712,7 @@ pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<Term, Except
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
                 match head.into_repr() {
-                    Repr::Binary(b) => parts.push(b),
+                    Repr::Binary(b) => parts.push(*b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -775,7 +780,7 @@ pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<
 fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exception> {
     let magnitude: NumBigInt = match &unsigned.0 {
         Repr::Int(n) if *n >= 0 => NumBigInt::from(*n),
-        Repr::BigInt(n) if n.sign() != Sign::Minus => n.clone(),
+        Repr::BigInt(n) if n.sign() != Sign::Minus => (**n).clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -960,7 +965,7 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
                 match head.into_repr() {
-                    Repr::Binary(b) => bs.push(b),
+                    Repr::Binary(b) => bs.push(*b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
@@ -1005,7 +1010,7 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
 //   Non-binary argument: badarg.
 //
 // DREAM does not yet have sub-binary / refc-binary repr tracking. All binaries
-// are stored as flat heap binaries (`Repr::Binary(Vec<u8>)`). For this repr,
+// are stored as flat heap binaries (`Repr::Binary(Box::new(Vec<u8>))`). For this repr,
 // `referenced_byte_size` must return the binary's own byte size -- the same
 // value as `byte_size/1`. This is the correct observable behaviour for the
 // DREAM flat repr (no sub-binary slicing means there is no larger backing
@@ -1126,7 +1131,10 @@ mod tests {
     fn compiled_single_match_found() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"the rain in Spain"), cp).unwrap();
-        assert_eq!(result, Term(Repr::Tuple(vec![Term::int(4), Term::int(4)])));
+        assert_eq!(
+            result,
+            Term(Repr::Tuple(Box::new(vec![Term::int(4), Term::int(4)])))
+        );
     }
 
     /// Single-pattern compiled search: not found.
@@ -1155,7 +1163,10 @@ mod tests {
         let pat = list_of_bins(&[b"ab", b"abc"]);
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"xabcy"), cp).unwrap();
-        let expected = build_list(vec![Term(Repr::Tuple(vec![Term::int(1), Term::int(2)]))]);
+        let expected = build_list(vec![Term(Repr::Tuple(Box::new(vec![
+            Term::int(1),
+            Term::int(2),
+        ])))]);
         assert_eq!(result, expected);
     }
 
@@ -1169,9 +1180,9 @@ mod tests {
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"foobarfoo"), cp).unwrap();
         let expected = build_list(vec![
-            Term(Repr::Tuple(vec![Term::int(0), Term::int(3)])),
-            Term(Repr::Tuple(vec![Term::int(3), Term::int(3)])),
-            Term(Repr::Tuple(vec![Term::int(6), Term::int(3)])),
+            Term(Repr::Tuple(Box::new(vec![Term::int(0), Term::int(3)]))),
+            Term(Repr::Tuple(Box::new(vec![Term::int(3), Term::int(3)]))),
+            Term(Repr::Tuple(Box::new(vec![Term::int(6), Term::int(3)]))),
         ]);
         assert_eq!(result, expected);
     }
@@ -1181,7 +1192,10 @@ mod tests {
     fn compiled_pattern_found_in_input() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"ell")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
-        assert_eq!(result, Term(Repr::Tuple(vec![Term::int(1), Term::int(3)])));
+        assert_eq!(
+            result,
+            Term(Repr::Tuple(Box::new(vec![Term::int(1), Term::int(3)])))
+        );
     }
 
     /// Pattern not present in input.

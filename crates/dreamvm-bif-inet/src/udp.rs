@@ -210,11 +210,14 @@ pub(crate) fn try_udp_active_mode(rref: &dreamvm_term::ResourceRef) -> Option<Ac
 // ---------------------------------------------------------------------------
 
 fn ok_tuple(inner: Term) -> Term {
-    Term(Repr::Tuple(vec![Term::atom(atom_ok()), inner]))
+    Term(Repr::Tuple(Box::new(vec![Term::atom(atom_ok()), inner])))
 }
 
 fn error_tuple(reason: Term) -> Term {
-    Term(Repr::Tuple(vec![Term::atom(atom_error()), reason]))
+    Term(Repr::Tuple(Box::new(vec![
+        Term::atom(atom_error()),
+        reason,
+    ])))
 }
 
 fn badarg() -> Exception {
@@ -1009,26 +1012,26 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
     let ip_tuple = match from.ip() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term::from(o[0] as i64),
                 Term::from(o[1] as i64),
                 Term::from(o[2] as i64),
                 Term::from(o[3] as i64),
-            ]))
+            ])))
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            Term(Repr::Tuple(
+            Term(Repr::Tuple(Box::new(
                 segs.iter().map(|&s| Term::from(s as i64)).collect(),
-            ))
+            )))
         }
     };
     let port_term = Term::from(from.port() as i64);
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         ip_tuple,
         port_term,
-        Term(Repr::Binary(data)),
-    ]))
+        Term(Repr::Binary(Box::new(data))),
+    ])))
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,7 +1049,7 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
-        (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
+        (Repr::Resource(r), Repr::Pid(p)) => ((**r).clone(), (**p).clone()),
         _ => return Err(badarg()),
     };
 
@@ -1481,32 +1484,32 @@ fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
         Term(Repr::Cons(Box::new((ip_tuple, tail))))
     });
 
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(hostent_atom),
         name_term,
         Term(Repr::Nil), // Aliases = []
         Term::atom(inet_atom),
         Term::from(addr_len),
         addr_list,
-    ]))
+    ])))
 }
 
 fn ip_addr_to_tuple(ip: IpAddr) -> Term {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term::from(o[0] as i64),
                 Term::from(o[1] as i64),
                 Term::from(o[2] as i64),
                 Term::from(o[3] as i64),
-            ]))
+            ])))
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            Term(Repr::Tuple(
+            Term(Repr::Tuple(Box::new(
                 segs.iter().map(|&s| Term::from(s as i64)).collect(),
-            ))
+            )))
         }
     }
 }
@@ -1539,7 +1542,7 @@ mod tests {
     }
 
     fn binary(b: &[u8]) -> Term {
-        Term(Repr::Binary(b.to_vec()))
+        Term(Repr::Binary(Box::new(b.to_vec())))
     }
 
     fn nil() -> Term {
@@ -1554,7 +1557,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     fn term_of(br: BifReturn) -> Term {
@@ -1864,7 +1867,7 @@ mod tests {
 
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
         let pid_inner = erly_symbols::Pid::new(node, 42, 0, 0);
-        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(pid_inner)));
+        let pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(pid_inner))));
 
         let result = bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
             .expect("must not raise");
@@ -1903,8 +1906,10 @@ mod tests {
 
         // pid B (a non-owner) attempts the transfer -> {error, not_owner}.
         async_bif::set_current_pid(pid_at(5002));
-        let result =
-            bif_udp_controlling_process_2_inner(socket_term.clone(), Term(Repr::Pid(pid_at(5003))));
+        let result = bif_udp_controlling_process_2_inner(
+            socket_term.clone(),
+            Term(Repr::Pid(Box::new(pid_at(5003)))),
+        );
         async_bif::clear_current_pid();
 
         let term = result.expect("must not raise");
@@ -1932,7 +1937,7 @@ mod tests {
         let _g = rt.enter();
 
         let result = term_of(
-            bif_gethostbyname_1_inner(Term(Repr::Binary(b"localhost".to_vec())))
+            bif_gethostbyname_1_inner(Term(Repr::Binary(Box::new(b"localhost".to_vec()))))
                 .expect("must not raise"),
         );
         match &result.0 {
@@ -1958,8 +1963,10 @@ mod tests {
         let _g = rt.enter();
 
         let result = term_of(
-            bif_gethostbyname_1_inner(Term(Repr::Binary(b"no-such-host.invalid".to_vec())))
-                .expect("must not raise"),
+            bif_gethostbyname_1_inner(Term(Repr::Binary(Box::new(
+                b"no-such-host.invalid".to_vec(),
+            ))))
+            .expect("must not raise"),
         );
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
@@ -1988,7 +1995,7 @@ mod tests {
         // An IP literal resolves locally with no DNS, so h_name is
         // deterministic: the literal string as supplied.
         let result = term_of(
-            bif_gethostbyname_1_inner(Term(Repr::Binary(b"127.0.0.1".to_vec())))
+            bif_gethostbyname_1_inner(Term(Repr::Binary(Box::new(b"127.0.0.1".to_vec()))))
                 .expect("must not raise"),
         );
         let hostent = match &result.0 {
@@ -2192,7 +2199,7 @@ mod tests {
         let open_result = bif_udp_open_1_inner(int(0)).expect("open");
         assert!(is_ok(&open_result));
         let socket_term = rref_of(&open_result);
-        let pid_term = Term(Repr::Pid(owner_pid.clone()));
+        let pid_term = Term(Repr::Pid(Box::new(owner_pid.clone())));
 
         bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
             .expect("controlling_process must not raise");
@@ -2236,10 +2243,16 @@ mod tests {
         let open_a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
         let open_b = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
 
-        bif_udp_controlling_process_2_inner(open_a.clone(), Term(Repr::Pid(owner_a.clone())))
-            .unwrap();
-        bif_udp_controlling_process_2_inner(open_b.clone(), Term(Repr::Pid(owner_b.clone())))
-            .unwrap();
+        bif_udp_controlling_process_2_inner(
+            open_a.clone(),
+            Term(Repr::Pid(Box::new(owner_a.clone()))),
+        )
+        .unwrap();
+        bif_udp_controlling_process_2_inner(
+            open_b.clone(),
+            Term(Repr::Pid(Box::new(owner_b.clone()))),
+        )
+        .unwrap();
 
         let handle = rt.handle().clone();
         let closed = close_owned_udp_for_owner(&owner_a, &handle);

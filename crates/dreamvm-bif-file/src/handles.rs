@@ -173,7 +173,7 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
                 return Ok(error_posix_term(PosixError::Eisdir));
             }
             let handle = PrimFileHandle::new(file);
-            let resource = Term(Repr::Resource(handle.into_resource_ref()));
+            let resource = Term(Repr::Resource(Box::new(handle.into_resource_ref())));
             Ok(ok_file_descriptor(resource))
         }
         Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),
@@ -365,16 +365,16 @@ fn atom_error() -> Term {
 
 /// `{ok, {file_descriptor, prim_file, Resource}}`.
 fn ok_file_descriptor(resource: Term) -> Term {
-    let fd = Term(Repr::Tuple(vec![
+    let fd = Term(Repr::Tuple(Box::new(vec![
         atom_file_descriptor(),
         atom_prim_file(),
         resource,
-    ]));
-    Term(Repr::Tuple(vec![atom_ok(), fd]))
+    ])));
+    Term(Repr::Tuple(Box::new(vec![atom_ok(), fd])))
 }
 
 /// `{error, Posix}`.
 fn error_posix_term(p: PosixError) -> Term {
     let posix_atom = Term::atom(Atom::from_utf8(p.to_atom_str().as_bytes()).expect("posix atom"));
-    Term(Repr::Tuple(vec![atom_error(), posix_atom]))
+    Term(Repr::Tuple(Box::new(vec![atom_error(), posix_atom])))
 }

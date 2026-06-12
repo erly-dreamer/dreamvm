@@ -72,7 +72,7 @@ pub(crate) fn key_integer_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 
 fn biguint_to_term(n: &BigUint) -> Term {
     let bytes = n.to_bytes_be();
-    Term(Repr::Binary(bytes))
+    Term(Repr::Binary(Box::new(bytes)))
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +209,7 @@ pub fn bif_public_encrypt_4(
         }
     };
 
-    Ok(Term(Repr::Binary(ct)))
+    Ok(Term(Repr::Binary(Box::new(ct))))
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +250,7 @@ pub fn bif_private_decrypt_4(
         }
     };
 
-    Ok(Term(Repr::Binary(pt)))
+    Ok(Term(Repr::Binary(Box::new(pt))))
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +740,7 @@ fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excepti
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
 
-    Ok(Term(Repr::Binary(sig)))
+    Ok(Term(Repr::Binary(Box::new(sig))))
 }
 
 fn rsa_verify(
@@ -1038,7 +1038,7 @@ fn rsa_sign_with_options(
                 PssSaltLen::Auto => unreachable!("Auto salt only valid for verify"),
             };
             let sig = rsa_pss_sign(&dt, salt, &input, priv_key)?;
-            Ok(Term(Repr::Binary(sig)))
+            Ok(Term(Repr::Binary(Box::new(sig))))
         }
     }
 }
@@ -1186,7 +1186,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
         }
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
-    Ok(Term(Repr::Binary(der)))
+    Ok(Term(Repr::Binary(Box::new(der))))
 }
 
 /// ECDSA verify. As with `ecdsa_sign`, the digest type is independent of the
@@ -1221,7 +1221,7 @@ fn ecdsa_verify(
     }
     let point_bytes = match &items[0].0 {
         Repr::Binary(b) => b.clone(),
-        _ => key_integer_to_biguint(&items[0])?.to_bytes_be(),
+        _ => Box::new(key_integer_to_biguint(&items[0])?.to_bytes_be()),
     };
     let curve = match &items[1].0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -1299,7 +1299,7 @@ fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             let sk = SigningKey::from_bytes(&seed);
             let sig = sk.sign(&msg);
-            Ok(Term(Repr::Binary(sig.to_bytes().to_vec())))
+            Ok(Term(Repr::Binary(Box::new(sig.to_bytes().to_vec()))))
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }

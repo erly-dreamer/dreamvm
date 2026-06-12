@@ -122,7 +122,10 @@ pub(crate) fn dispatch_memory_0(ctx: &mut ProcessBifCtx<'_>) -> Option<Result<Te
         .iter()
         .map(|cat| {
             let bytes = memory_bytes(cat, ctx);
-            Term(Repr::Tuple(vec![atom(cat), Term::from(bytes as i64)]))
+            Term(Repr::Tuple(Box::new(vec![
+                atom(cat),
+                Term::from(bytes as i64),
+            ])))
         })
         .collect();
     // Build proplist in reverse so cons-building preserves order.
@@ -171,12 +174,12 @@ pub(crate) fn dispatch_memory_1(
                             return Some(Err(Exception::badarg_no_interner()));
                         }
                         let bytes = memory_bytes(&cat, ctx);
-                        pairs.push(Term(Repr::Tuple(vec![
+                        pairs.push(Term(Repr::Tuple(Box::new(vec![
                             Term::atom(
                                 erly_symbols::Atom::from_utf8(cat.as_bytes()).expect("atom"),
                             ),
                             Term::from(bytes as i64),
-                        ])));
+                        ]))));
                         cur = tail;
                     }
                     _ => return Some(Err(Exception::badarg_no_interner())),

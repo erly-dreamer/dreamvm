@@ -87,7 +87,7 @@ fn json_to_term(value: serde_json::Value) -> Result<Term, Exception> {
         serde_json::Value::String(s) => {
             // JSON strings decode to Binary (UTF-8 bytes). This matches jiffy's
             // default behaviour (without the `return_maps` / `return_binary` options).
-            Ok(Term(Repr::Binary(s.into_bytes())))
+            Ok(Term(Repr::Binary(Box::new(s.into_bytes()))))
         }
         serde_json::Value::Array(items) => json_array_to_term(items),
         serde_json::Value::Object(obj) => json_object_to_term(obj),
@@ -168,7 +168,7 @@ fn json_array_to_term(items: Vec<serde_json::Value>) -> Result<Term, Exception> 
 fn json_object_to_term(obj: serde_json::Map<String, serde_json::Value>) -> Result<Term, Exception> {
     let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(obj.len());
     for (k, v) in obj {
-        let key = Term(Repr::Binary(k.into_bytes()));
+        let key = Term(Repr::Binary(Box::new(k.into_bytes())));
         let val = json_to_term(v)?;
         pairs.push((key, val));
     }

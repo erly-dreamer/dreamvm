@@ -43,7 +43,7 @@ pub fn encode_term(term: Term) -> Result<Term, Exception> {
     // built ourselves cannot fail except under allocation faults; jiffy treats
     // an encoder fault as `{invalid_ejson, Term}`.
     let json_str = serde_json::to_string(&value).map_err(|_| jiffy_error::invalid_ejson(term))?;
-    Ok(Term(Repr::Binary(json_str.into_bytes())))
+    Ok(Term(Repr::Binary(Box::new(json_str.into_bytes()))))
 }
 
 // ---------------------------------------------------------------------------
@@ -72,7 +72,7 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
             // Encode as a JSON string. The binary must be valid UTF-8.
             match std::str::from_utf8(&bytes) {
                 Ok(s) => Ok(serde_json::Value::String(s.to_string())),
-                Err(_) => Err(jiffy_error::invalid_string(bytes)),
+                Err(_) => Err(jiffy_error::invalid_string(*bytes)),
             }
         }
         Repr::Nil => Ok(serde_json::Value::Array(vec![])),
@@ -134,7 +134,7 @@ fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception>
         let key_str = match k.into_repr() {
             Repr::Binary(bytes) => match std::str::from_utf8(&bytes) {
                 Ok(s) => s.to_string(),
-                Err(_) => return Err(jiffy_error::invalid_string(bytes)),
+                Err(_) => return Err(jiffy_error::invalid_string(*bytes)),
             },
             Repr::Atom(a) => a.atom().as_str().to_string(),
             other => return Err(jiffy_error::invalid_object_member_key(Term(other))),

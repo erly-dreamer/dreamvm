@@ -53,7 +53,7 @@ pub fn bif_exor_2(a: Term, b: Term) -> Result<Term, Exception> {
         .map(|(x, y)| x ^ y)
         .collect();
 
-    Ok(Term(Repr::Binary(result)))
+    Ok(Term(Repr::Binary(Box::new(result))))
 }
 
 #[cfg(test)]
@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     fn binary(s: &[u8]) -> Term {
-        Term(Repr::Binary(s.to_vec()))
+        Term(Repr::Binary(Box::new(s.to_vec())))
     }
 
     /// Build a proper Erlang list term from a slice of element terms.

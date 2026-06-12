@@ -137,26 +137,29 @@ pub(super) fn mfa_term_at_ip(module: &DreamModule, ip: usize, atom_table: &AtomT
         ));
     };
     let arity_term = Term(Repr::Int(func_ir.arity as i64));
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(module.name.clone())),
         Term(Repr::Atom(func_ir.name.clone())),
         arity_term,
-    ]))
+    ])))
 }
 
 /// Build a `{timeout, T}` 2-tuple.
 pub(super) fn timeout_pair(ms: u64, atom_table: &AtomTable) -> Term {
     let tmo_atom = atom_table.intern("timeout").expect("atom table cap");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(tmo_atom)),
         Term(Repr::Int(ms as i64)),
-    ]))
+    ])))
 }
 
 /// Build a `{Key, Value}` 2-tuple with an atom key from the atom table.
 pub(super) fn kv_pair(key: &str, value: Term, atom_table: &AtomTable) -> Term {
     let key_atom = atom_table.intern(key).expect("atom table cap");
-    Term(Repr::Tuple(vec![Term(Repr::Atom(key_atom)), value]))
+    Term(Repr::Tuple(Box::new(vec![
+        Term(Repr::Atom(key_atom)),
+        value,
+    ])))
 }
 
 /// Build a proplist term from a slice of `(key, value)` pairs.
@@ -192,7 +195,9 @@ pub(super) fn emit_gc_monitor_messages(
         None => return,
     };
 
-    let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(subject_pid.clone())));
+    let pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+        subject_pid.clone(),
+    ))));
 
     // Heap stat pairs shared by large_heap and long_gc messages.
     //
@@ -238,12 +243,12 @@ pub(super) fn emit_gc_monitor_messages(
             let props = make_proplist(heap_stat_pairs, atom_table);
             let lh_atom = atom_table.intern("large_heap").expect("atom table cap");
             let mon_atom = atom_table.intern("monitor").expect("atom table cap");
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(mon_atom)),
                 pid_term.clone(),
                 Term(Repr::Atom(lh_atom)),
                 props,
-            ]));
+            ])));
             deliver_monitor_msg(table, mon_pid, msg);
         }
     }
@@ -264,12 +269,12 @@ pub(super) fn emit_gc_monitor_messages(
 
         let lg_atom = atom_table.intern("long_gc").expect("atom table cap");
         let mon_atom = atom_table.intern("monitor").expect("atom table cap");
-        let msg = Term(Repr::Tuple(vec![
+        let msg = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(mon_atom)),
             pid_term,
             Term(Repr::Atom(lg_atom)),
             props,
-        ]));
+        ])));
         deliver_monitor_msg(table, mon_pid, msg);
     }
 }
@@ -288,15 +293,18 @@ pub(super) fn build_long_schedule_msg(
     let in_atom = atom_table.intern("in").expect("atom table cap");
     let out_atom = atom_table.intern("out").expect("atom table cap");
 
-    let tmo_pair = Term(Repr::Tuple(vec![
+    let tmo_pair = Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(tmo_atom)),
         Term(Repr::Int(elapsed_ms as i64)),
-    ]));
-    let in_pair = Term(Repr::Tuple(vec![Term(Repr::Atom(in_atom)), in_mfa.clone()]));
-    let out_pair = Term(Repr::Tuple(vec![
+    ])));
+    let in_pair = Term(Repr::Tuple(Box::new(vec![
+        Term(Repr::Atom(in_atom)),
+        in_mfa.clone(),
+    ])));
+    let out_pair = Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(out_atom)),
         out_mfa.clone(),
-    ]));
+    ])));
 
     // Build list: [{timeout,T},{in,InMfa},{out,OutMfa}]
     let nil = Term::nil();
@@ -306,12 +314,12 @@ pub(super) fn build_long_schedule_msg(
 
     let ls_atom = atom_table.intern("long_schedule").expect("atom table cap");
     let mon_atom = atom_table.intern("monitor").expect("atom table cap");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(mon_atom)),
         pid_term.clone(),
         Term(Repr::Atom(ls_atom)),
         l1,
-    ]))
+    ])))
 }
 
 /// Queue a system monitor message to `mon_pid`'s mailbox.
@@ -412,24 +420,24 @@ pub(super) fn apply_nodeup_to_subscribers(
         let bare_count = total.saturating_sub(with_info);
         for _ in 0..with_info {
             let info_list = Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(node_type_atom_idx.clone())),
                     Term(Repr::Atom(visible_atom_idx.clone())),
-                ])),
+                ]))),
                 Term(Repr::Nil),
             ))));
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodeup_atom_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 info_list,
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodeup_atom_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
     }
@@ -597,32 +605,32 @@ pub(super) fn apply_nodedown_subscriber_messages(
 
         for _ in 0..with_reason {
             let info_list = Term(Repr::Cons(Box::new((
-                Term(Repr::Tuple(vec![
+                Term(Repr::Tuple(Box::new(vec![
                     Term(Repr::Atom(nodedown_reason_atom_idx.clone())),
                     Term(Repr::Atom(reason_atom_idx.clone())),
-                ])),
+                ]))),
                 Term(Repr::Nil),
             ))));
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_atom_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 info_list,
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..info_no_reason_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_atom_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
                 Term(Repr::Nil),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
         for _ in 0..bare_count {
-            let msg = Term(Repr::Tuple(vec![
+            let msg = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Atom(nodedown_atom_idx.clone())),
                 Term(Repr::Atom(node_atom_idx.clone())),
-            ]));
+            ])));
             table.deliver_external(&pid, msg);
         }
     }

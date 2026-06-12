@@ -123,7 +123,7 @@ fn extract_scope_atom_rejects_non_atom() {
 /// Binary term (not an atom) returns `ScopeNotAtom`.
 #[test]
 fn extract_scope_atom_rejects_binary() {
-    let t = Term(Repr::Binary(b"pg".to_vec()));
+    let t = Term(Repr::Binary(Box::new(b"pg".to_vec())));
     let err = extract_scope_atom(&t).unwrap_err();
     assert!(
         matches!(err, dreamvm_bif_pg::PgBifError::ScopeNotAtom),
@@ -154,7 +154,7 @@ fn dream_to_etf_group_integer() {
 /// Binary term converts to ETF Binary.
 #[test]
 fn dream_to_etf_group_binary() {
-    let t = Term(Repr::Binary(b"my_topic".to_vec()));
+    let t = Term(Repr::Binary(Box::new(b"my_topic".to_vec())));
     let etf = dream_to_etf_group(&t).expect("convert binary group");
     assert_eq!(etf, EtfTerm::Binary(b"my_topic".to_vec()));
 }
@@ -333,7 +333,7 @@ fn etf_groups_to_dream_list_binary_group() {
     match result.into_repr() {
         Repr::Cons(cell) => {
             assert!(
-                matches!(&cell.0.0, Repr::Binary(b) if b == b"my_channel"),
+                matches!(&cell.0.0, Repr::Binary(b) if b.as_slice() == b"my_channel"),
                 "head must be Binary(my_channel), got {:?}",
                 cell.0
             );
@@ -571,7 +571,10 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
     let bif_return = dispatch
         .dispatch(
             id,
-            &[Term(Repr::Binary(b"pg".to_vec())), atom_term("workers")],
+            &[
+                Term(Repr::Binary(Box::new(b"pg".to_vec()))),
+                atom_term("workers"),
+            ],
         )
         .expect("non-atom Scope must return [] not raise");
 
@@ -653,7 +656,7 @@ fn dream_to_etf_group_non_finite_float_is_unsupported() {
 fn dream_to_etf_group_bigint_converts() {
     use num_bigint::BigInt as NumBigInt;
     let big = NumBigInt::parse_bytes(b"123456789012345678901234567890", 10).expect("bigint");
-    let t = Term(Repr::BigInt(big.clone()));
+    let t = Term(Repr::BigInt(Box::new(big.clone())));
     let etf = dream_to_etf_group(&t).expect("bigint group is a valid term()");
     match etf {
         EtfTerm::BigInt(b) => {
@@ -670,7 +673,7 @@ fn dream_to_etf_group_bigint_converts() {
 fn dream_to_etf_group_ref_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_ref = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("test ref");
-    let t = Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref.clone())));
+    let t = Term(Repr::Ref(Box::new(dreamvm_term::Ref::new(erl_ref.clone()))));
     let etf = dream_to_etf_group(&t).expect("ref group is a valid term()");
     match etf {
         EtfTerm::Reference(r) => assert_eq!(r, erl_ref),
@@ -683,7 +686,9 @@ fn dream_to_etf_group_ref_converts() {
 fn dream_to_etf_group_port_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_port = erly_symbols::Port::new(node, 7, 1);
-    let t = Term(Repr::Port(dreamvm_term::Port::new(erl_port.clone())));
+    let t = Term(Repr::Port(Box::new(dreamvm_term::Port::new(
+        erl_port.clone(),
+    ))));
     let etf = dream_to_etf_group(&t).expect("port group is a valid term()");
     match etf {
         EtfTerm::Port(p) => assert_eq!(p, erl_port),
@@ -745,9 +750,9 @@ fn etf_to_dream_group_round_trips_map_key() {
 fn etf_to_dream_group_round_trips_port_key() {
     let table = fresh_atom_table();
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
-    let original = Term(Repr::Port(dreamvm_term::Port::new(
+    let original = Term(Repr::Port(Box::new(dreamvm_term::Port::new(
         erly_symbols::Port::new(node, 7, 1),
-    )));
+    ))));
     let etf = dream_to_etf_group(&original).expect("port group encodes");
     let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("port group decodes");
     match decoded.into_repr() {

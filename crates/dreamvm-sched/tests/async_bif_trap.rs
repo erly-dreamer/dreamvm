@@ -452,7 +452,7 @@ fn blocking_send_traps_and_resumes_ok() {
             function: s_fun,
             args: vec![
                 server_sock,
-                Term(Repr::Binary(b"hello-from-server".to_vec())),
+                Term(Repr::Binary(Box::new(b"hello-from-server".to_vec()))),
             ],
         },
         SpawnOpts::default(),
@@ -502,7 +502,7 @@ fn blocking_connect_traps_and_resumes_ok() {
         EntryPoint {
             function: c_fun,
             args: vec![
-                Term(Repr::Binary(b"127.0.0.1".to_vec())),
+                Term(Repr::Binary(Box::new(b"127.0.0.1".to_vec()))),
                 Term::from(port as i64),
                 Term(Repr::Nil),
             ],
@@ -838,7 +838,7 @@ fn blocking_recv_parks_until_data_arrives() {
                 "recv resumes with {{ok, Data}}, got {result:?}"
             );
             assert!(
-                matches!(&t[1].0, Repr::Binary(b) if b == b"payload"),
+                matches!(&t[1].0, Repr::Binary(b) if b.as_slice() == b"payload"),
                 "recv must deliver the bytes the client sent"
             );
         }

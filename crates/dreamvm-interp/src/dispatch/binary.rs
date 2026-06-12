@@ -1211,7 +1211,7 @@ fn apply_segment<P: SchedulingPolicy>(
                 let taken = take_register(*reg, process)?;
                 match taken.into_repr() {
                     Repr::Binary(bytes) => {
-                        *builder = BinaryBuilder::from_vec(bytes);
+                        *builder = BinaryBuilder::from_vec(*bytes);
                         return Ok(None);
                     }
                     Repr::BitBinary(bb) => {

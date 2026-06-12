@@ -24,25 +24,40 @@ identity remains in erly.
   universal currency type across the BEAM-facing surface (BIFs,
   interpreter, mailbox, distribution).
 - **`Repr` enum** -- the v0.1 representation extended through v0.4. Boxed-tagged
-  variant per the term-representation design. Variants cover the BEAM term universe:
-  - `Atom(AtomIndex)`
-  - `Int(i64)` (small integers)
-  - `BigInt(num_bigint::BigInt)` -- arbitrary-precision integer (v0.4 P2). Arithmetic
-    BIFs promote `Int` to `BigInt` on overflow and demote back to `Int` when the result
-    fits in `i64`, matching OTP's normalize-to-small behaviour. OTP source:
-    `erl_arith.c` `IS_SSMALL` check.
-  - `Float(f64)`
-  - `Pid(Pid)`, `Ref(Ref)`, `Port(Port)`
-  - `Resource(ResourceRef)` -- opaque resource handle (v0.4 P1). Identity-compared;
-    not ETF-serialisable. Ranks with references (rank 2) in the term ordering,
-    matching OTP's magic-reference implementation of NIF resources.
-  - `Cons(Box<(Term, Term)>)` -- list cell
-  - `Nil`
-  - `Tuple(Vec<Term>)`
-  - `Map(...)` -- representation per the map-representation
-    follow-on
-  - `Binary(Vec<u8>)` -- the byte-aligned, owned binary fast path.
-  - `BitBinary(BitBinary)` -- a bit-granular bitstring: a `bit_len`-bit
+  variant per the term-representation design. Variants cover the BEAM term universe.
+
+  **Narrow-Term chunk N0 (ADR 0013):** every rare/large variant is boxed so the
+  inline enum footprint dropped from 56 bytes to **32 bytes** (`size_of::<Repr>()`
+  == `size_of::<Term>()` == 32). A `const` static assertion in `term.rs` locks the
+  32-byte bound in -- a future variant that re-widens the enum fails the build.
+  The 32-byte floor is set by the *unboxed* `Atom(AtomIndex)` variant (a 16-byte
+  `Arc<str>` plus a packed `u64`); boxing `Atom` is rejected for N0 because atoms
+  are on the dispatch hot path. Reaching OTP's 8-byte word is N3 (the tagged-`u64`
+  flip, which makes the atom immediate via its packed index). The inline variants
+  are `Int(i64)`, `Float(f64)`, `Atom(AtomIndex)`, `Nil`, `NonValue`; every other
+  variant holds a `Box<...>`. The boxing is a pure storage change -- the public
+  `Term` API and all observable semantics are unchanged.
+
+  - `Atom(AtomIndex)` -- inline (the 32-byte floor; see N0 note above)
+  - `Int(i64)` (small integers) -- inline
+  - `BigInt(Box<num_bigint::BigInt>)` -- arbitrary-precision integer (v0.4 P2; boxed
+    at N0). Arithmetic BIFs promote `Int` to `BigInt` on overflow and demote back to
+    `Int` when the result fits in `i64`, matching OTP's normalize-to-small behaviour.
+    OTP source: `erl_arith.c` `IS_SSMALL` check.
+  - `Float(f64)` -- inline
+  - `Pid(Box<Pid>)`, `Ref(Box<Ref>)`, `Port(Box<Port>)` -- all boxed at N0
+  - `Resource(Box<ResourceRef>)` -- opaque resource handle (v0.4 P1; boxed at N0).
+    Identity-compared; not ETF-serialisable. Ranks with references (rank 2) in the
+    term ordering, matching OTP's magic-reference implementation of NIF resources.
+  - `Cons(Box<(Term, Term)>)` -- list cell (already boxed pre-N0)
+  - `Nil` -- inline
+  - `Tuple(Box<Vec<Term>>)` -- boxed at N0
+  - `Map(Box<SortedMap>)` / `HamtMap(Box<imbl::HashMap<Term, Term>>)` --
+    small/large map representations, both boxed at N0 (per the
+    map-representation follow-on)
+  - `Binary(Box<Vec<u8>>)` -- the byte-aligned, owned binary fast path
+    (boxed at N0).
+  - `BitBinary(Box<BitBinary>)` -- a bit-granular bitstring (boxed at N0): a `bit_len`-bit
     view at `bit_offset` over shared `Arc<[u8]>` backing bytes (OTP's
     `ErlSubBits` + `BinRef` fused; `erl_bits.h:60`/`:135`). Ranks with
     `Binary` (rank 10) and compares against it by bits then bit length
@@ -497,12 +512,13 @@ layer-5 dreamvm-resources). Key decisions:
 
 Items deferred from v0.3/v0.4 that need v0.5 attention.
 
-- **Per-process memory floor: 32KB/process for X-register file
-  alone** (post-mortem A). `Vec<Term>` length 1024 × ~32-byte Term.
-  At 10k procs that's 320MB just for register files. OTP packs
-  far tighter via NaN-boxing / tagged-pointer rep. v0.6-IN
-  performance-parity gap (required for comparable-or-better perf vs
-  C BEAM on LiveView-scale workloads).
+- **Per-process memory floor: X-register file** (post-mortem A).
+  `Vec<Term>` length 1024 × `size_of::<Term>()`. PARTIALLY ADDRESSED by
+  narrow-Term chunk N0 (ADR 0013): `Term` dropped 56 -> 32 bytes, so the
+  1024-slot X-register file dropped 57 kB -> 32 kB and the young-heap floor
+  shrank proportionally. The remaining gap to OTP's 8-byte `Eterm` (8 kB
+  X-reg) is N3 (the tagged-`u64` flip). OTP packs tighter via tagged-pointer
+  rep; v0.6-IN performance-parity continues through N1-N3.
 - **Binary cloning on send** (post-mortem B). `Repr::Binary(Vec<u8>)`
   is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
   refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML

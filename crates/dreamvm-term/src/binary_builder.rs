@@ -457,7 +457,7 @@ impl BinaryBuilder {
 fn integer_value(value: &Term) -> Option<NumBigInt> {
     match &value.0 {
         Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some(n.clone()),
+        Repr::BigInt(n) => Some((**n).clone()),
         _ => None,
     }
 }
@@ -1049,7 +1049,7 @@ mod tests {
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
             vec = match b.finish().into_repr() {
-                crate::Repr::Binary(bytes) => bytes,
+                crate::Repr::Binary(bytes) => *bytes,
                 _ => panic!("finish() must return a binary"),
             };
         }
@@ -1064,7 +1064,7 @@ mod tests {
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
             slow_acc = match b.finish().into_repr() {
-                crate::Repr::Binary(bytes) => bytes,
+                crate::Repr::Binary(bytes) => *bytes,
                 _ => panic!("finish() must return a binary"),
             };
         }

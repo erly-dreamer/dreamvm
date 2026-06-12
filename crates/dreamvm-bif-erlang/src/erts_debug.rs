@@ -328,7 +328,7 @@ pub fn bif_erts_debug_map_info_1(map: Term) -> Result<Term, Exception> {
             let size = hm.len() as i64;
             let key = atom_str(b"size");
             let val = Term(Repr::Int(size));
-            let pair = Term(Repr::Tuple(vec![key, val]));
+            let pair = Term(Repr::Tuple(Box::new(vec![key, val])));
             Ok(Term(Repr::Cons(Box::new((pair, Term(Repr::Nil))))))
         }
         Repr::Map(_) => {
@@ -509,7 +509,10 @@ mod tests {
     #[test]
     fn flat_size_tuple_of_two_ints_is_four() {
         // Tuple header (2) + 2 int words = 4
-        let t = Term(Repr::Tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]));
+        let t = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Int(1)),
+            Term(Repr::Int(2)),
+        ])));
         let res = bif_erts_debug_flat_size_1_inner(t).unwrap();
         assert!(matches!(res.0, Repr::Int(4)));
     }
@@ -530,10 +533,10 @@ mod tests {
 
     #[test]
     fn size_returns_same_as_flat_size() {
-        let t = Term(Repr::Tuple(vec![
+        let t = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(1)),
-            Term(Repr::Binary(b"hello".to_vec())),
-        ]));
+            Term(Repr::Binary(Box::new(b"hello".to_vec()))),
+        ])));
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let sized = bif_erts_debug_size_1_inner(t).unwrap();
         assert_eq!(flat, sized);
@@ -574,7 +577,10 @@ mod tests {
 
     #[test]
     fn size_shared_equals_flat_size() {
-        let t = Term(Repr::Tuple(vec![Term(Repr::Int(1)), Term(Repr::Int(2))]));
+        let t = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Int(1)),
+            Term(Repr::Int(2)),
+        ])));
         let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
         let shared = bif_erts_debug_size_shared_1_inner(t).unwrap();
         assert_eq!(flat, shared);
@@ -582,7 +588,7 @@ mod tests {
 
     #[test]
     fn copy_shared_returns_term_unchanged() {
-        let t = Term(Repr::Tuple(vec![Term(Repr::Int(99))]));
+        let t = Term(Repr::Tuple(Box::new(vec![Term(Repr::Int(99))])));
         let flag = atom("false");
         let res = bif_erts_debug_copy_shared_2_inner(t.clone(), flag).unwrap();
         assert_eq!(res, t);

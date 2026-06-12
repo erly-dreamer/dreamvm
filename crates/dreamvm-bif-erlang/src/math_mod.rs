@@ -527,7 +527,7 @@ mod tests {
     fn bigint_in_range_works() {
         // 2^60 fits comfortably in f64. log(2^60) ~= 41.589.
         use num_bigint::BigInt as NumBigInt;
-        let big = Term(Repr::BigInt(NumBigInt::from(1u64) << 60));
+        let big = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 60)));
         let r = unwrap_float(bif_math_log_1_inner(big).unwrap());
         assert!((r - 60.0 * std::f64::consts::LN_2).abs() < 1e-10);
     }
@@ -538,7 +538,7 @@ mod tests {
         // the math function is invoked, mirroring OTP's big_to_double
         // returning -1.
         use num_bigint::BigInt as NumBigInt;
-        let huge = Term(Repr::BigInt(NumBigInt::from(1u64) << 2000));
+        let huge = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 2000)));
         let err = bif_math_tanh_1_inner(huge).unwrap_err();
         assert_reason(&err, "badarith");
     }
@@ -745,7 +745,7 @@ mod tests {
         // 2^2000 overflows f64; coerce_f64 should raise badarith
         // before erf_impl is invoked, mirroring math:tanh behaviour.
         use num_bigint::BigInt as NumBigInt;
-        let huge = Term(Repr::BigInt(NumBigInt::from(1u64) << 2000));
+        let huge = Term(Repr::BigInt(Box::new(NumBigInt::from(1u64) << 2000)));
         let err = bif_math_erf_1_inner(huge).unwrap_err();
         assert_reason(&err, "badarith");
     }

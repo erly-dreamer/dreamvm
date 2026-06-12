@@ -54,7 +54,7 @@ fn bigint(n: NumBigInt) -> Term {
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 
 fn nil() -> Term {
@@ -1059,7 +1059,7 @@ fn oracle_select_body_value_bifs_unchanged() {
 // ---------------------------------------------------------------------------
 
 fn binary_term(bytes: &[u8]) -> Term {
-    Term(Repr::Binary(bytes.to_vec()))
+    Term(Repr::Binary(Box::new(bytes.to_vec())))
 }
 
 #[test]
@@ -1196,7 +1196,7 @@ fn oracle_select_node_self_and_node_of_pid() {
     let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
     let tid = id.to_term();
     // Store a pid so node/1 has a node container to read.
-    let stored_pid = Term(Repr::Pid(dreamvm_term::Pid::new(make_pid(7))));
+    let stored_pid = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(make_pid(7)))));
     reg.insert(&tid, &owner, tuple(vec![stored_pid.clone()]))
         .unwrap();
 
@@ -1232,7 +1232,7 @@ fn oracle_select_self_returns_caller_pid() {
     // select the caller is the owner, so {self} == owner's pid term.
     let mut reg = EtsRegistry::new();
     let owner = make_pid(3);
-    let owner_pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(owner.clone())));
+    let owner_pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(owner.clone()))));
     let opts = TableOptions {
         access: AccessMode::Public,
         ..TableOptions::default()
@@ -1242,7 +1242,7 @@ fn oracle_select_self_returns_caller_pid() {
     // Two rows: one holding the owner's pid, one holding a different pid.
     reg.insert(&tid, &owner, tuple(vec![owner_pid_term.clone()]))
         .unwrap();
-    let other_pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(make_pid(99))));
+    let other_pid_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(make_pid(99)))));
     reg.insert(&tid, &owner, tuple(vec![other_pid_term]))
         .unwrap();
 

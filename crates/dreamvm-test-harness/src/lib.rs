@@ -958,7 +958,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Term(dreamvm_term::Repr::Tuple(vec![])));
+            return Ok(Term(dreamvm_term::Repr::Tuple(Box::default())));
         }
         let mut elems: Vec<Term> = Vec::new();
         loop {
@@ -981,7 +981,7 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError("unterminated tuple: expected '}'".to_string())),
             }
         }
-        Ok(Term(dreamvm_term::Repr::Tuple(elems)))
+        Ok(Term(dreamvm_term::Repr::Tuple(Box::new(elems))))
     }
 
     // -----------------------------------------------------------------------
@@ -1793,7 +1793,7 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_parses_empty_tuple() {
         let result = parse_term_notation("{}").unwrap();
-        assert_eq!(result, Term(dreamvm_term::Repr::Tuple(vec![])));
+        assert_eq!(result, Term(dreamvm_term::Repr::Tuple(Box::default())));
     }
 
     #[test]
@@ -1801,7 +1801,7 @@ expected_exception = "error"
         let result = parse_term_notation("{42}").unwrap();
         assert_eq!(
             result,
-            Term(dreamvm_term::Repr::Tuple(vec![Term::from(42i64)]))
+            Term(dreamvm_term::Repr::Tuple(Box::new(vec![Term::from(42i64)])))
         );
     }
 
@@ -1810,24 +1810,24 @@ expected_exception = "error"
         let result = parse_term_notation("{ok, 42}").unwrap();
         assert_eq!(
             result,
-            Term(dreamvm_term::Repr::Tuple(vec![
+            Term(dreamvm_term::Repr::Tuple(Box::new(vec![
                 make_atom_term("ok").unwrap(),
                 Term::from(42i64),
-            ]))
+            ])))
         );
     }
 
     #[test]
     fn parse_term_notation_parses_nested_tuple() {
         let result = parse_term_notation("{ok, {error, 1}}").unwrap();
-        let inner = Term(dreamvm_term::Repr::Tuple(vec![
+        let inner = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
             make_atom_term("error").unwrap(),
             Term::from(1i64),
-        ]));
-        let expected = Term(dreamvm_term::Repr::Tuple(vec![
+        ])));
+        let expected = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
             make_atom_term("ok").unwrap(),
             inner,
-        ]));
+        ])));
         assert_eq!(result, expected);
     }
 
@@ -2017,11 +2017,11 @@ expected_exception = "error"
             Term::from(pid0),
             cons_pid1,
         ))));
-        let expected = Term(dreamvm_term::Repr::Tuple(vec![
+        let expected = Term(dreamvm_term::Repr::Tuple(Box::new(vec![
             make_atom_term("ok").unwrap(),
             cons_pid0,
             Term::from(42i64),
-        ]));
+        ])));
         assert_eq!(result, expected);
     }
 

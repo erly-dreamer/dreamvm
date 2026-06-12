@@ -226,7 +226,7 @@ fn call_raise_3(class: Term, reason: Term, stacktrace: Term) -> dreamvm_error::E
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 
 fn cons(head: Term, tail: Term) -> Term {

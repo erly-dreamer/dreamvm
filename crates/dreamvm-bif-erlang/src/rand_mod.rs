@@ -1096,11 +1096,11 @@ fn state_tuple(alg: Alg, words: [u64; 2]) -> Term {
         (atom_named("bits"), Term(Repr::Int(58))),
         (atom_named("max"), Term(Repr::Int((1i64 << 58) - 1))),
     ]);
-    let alg_state = Term(Repr::Tuple(vec![
+    let alg_state = Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int(words[0] as i64)),
         Term(Repr::Int(words[1] as i64)),
-    ]));
-    Term(Repr::Tuple(vec![handler, alg_state]))
+    ])));
+    Term(Repr::Tuple(Box::new(vec![handler, alg_state])))
 }
 
 fn packed_to_tuple(s: &[u64; 4]) -> Term {
@@ -1313,11 +1313,11 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
         None => Ok(atom_named("undefined")),
         Some(s) => {
             let alg_atom = atom_named(alg_of_packed(&s).atom_name());
-            let alg_state = Term(Repr::Tuple(vec![
+            let alg_state = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Int(s[0] as i64)),
                 Term(Repr::Int(s[1] as i64)),
-            ]));
-            Ok(Term(Repr::Tuple(vec![alg_atom, alg_state])))
+            ])));
+            Ok(Term(Repr::Tuple(Box::new(vec![alg_atom, alg_state]))))
         }
     }
 }
@@ -1374,10 +1374,10 @@ pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> 
 pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
     let f = next_float(&mut s);
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Float(f)),
         packed_to_tuple(&s),
-    ])))
+    ]))))
 }
 
 /// `rand:uniform_s/2` -- `{Int, NewState}` from `(N, State)`.
@@ -1391,10 +1391,10 @@ pub fn bif_rand_uniform_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
     };
     let mut s = decode_state_tuple(&s_term)?;
     let v = next_u64_val(&mut s);
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Int((v % n) as i64 + 1)),
         packed_to_tuple(&s),
-    ])))
+    ]))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,10 +1504,10 @@ pub fn normal_s_impl(s: &mut [u64; 4]) -> f64 {
 pub fn bif_rand_normal_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Float(x)),
         packed_to_tuple(&s),
-    ])))
+    ]))))
 }
 
 /// `rand:normal_s/3` -- N(mean, variance) state-passing.
@@ -1533,10 +1533,10 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
     let result = mean_f + var_f.sqrt() * x;
-    Ok(Term(Repr::Tuple(vec![
+    Ok(Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Float(result)),
         packed_to_tuple(&s),
-    ])))
+    ]))))
 }
 
 /// `rand:normal/0` -- standard normal via pdict state.
@@ -1635,11 +1635,11 @@ mod tests {
 
     #[test]
     fn otp_parity_exsss_seed_1_2_3_floats() {
-        let seed = Term(Repr::Tuple(vec![
+        let seed = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(1)),
             Term(Repr::Int(2)),
             Term(Repr::Int(3)),
-        ]));
+        ])));
         let mut s =
             bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
 
@@ -1679,11 +1679,11 @@ mod tests {
     ///    298474,  37519, 890324, 700913, 388939]
     #[test]
     fn otp_parity_exsss_seed_1_2_3_ints() {
-        let seed = Term(Repr::Tuple(vec![
+        let seed = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(1)),
             Term(Repr::Int(2)),
             Term(Repr::Int(3)),
-        ]));
+        ])));
         let mut s =
             bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
 
@@ -1869,11 +1869,11 @@ mod tests {
     fn seed_2_accepts_three_tuple_seed() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let three = Term(Repr::Tuple(vec![
+        let three = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(1)),
             Term(Repr::Int(2)),
             Term(Repr::Int(3)),
-        ]));
+        ])));
         let result =
             bif_rand_seed_2_inner(&caller, atom_named("exsss"), three, &mut table).unwrap();
         let Repr::Tuple(_) = &result.0 else {
@@ -2181,11 +2181,11 @@ mod tests {
 
     #[test]
     fn exsplus_triple_seed_reproducible() {
-        let seed = Term(Repr::Tuple(vec![
+        let seed = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Int(10)),
             Term(Repr::Int(20)),
             Term(Repr::Int(30)),
-        ]));
+        ])));
         let s0 = bif_rand_seed_s_2_inner(atom_named("exsplus"), seed.clone()).unwrap();
         let s1 = bif_rand_seed_s_2_inner(atom_named("exsplus"), seed).unwrap();
         let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();

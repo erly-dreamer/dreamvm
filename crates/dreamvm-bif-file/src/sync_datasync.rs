@@ -156,10 +156,10 @@ fn atom_einval() -> Atom {
 
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term::atom(atom_error),
         Term::atom(reason),
-    ]))
+    ])))
 }
 
 /// Map a `rustix::io::Errno` to a posix `Atom`.

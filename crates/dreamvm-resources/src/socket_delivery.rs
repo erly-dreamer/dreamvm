@@ -576,33 +576,33 @@ where
         SocketKind::Udp => ("udp", "udp_closed", "udp_error"),
     };
     match &delivery.message {
-        SocketMessage::Data(bytes) => Term(Repr::Tuple(vec![
+        SocketMessage::Data(bytes) => Term(Repr::Tuple(Box::new(vec![
             atom(data_atom),
             delivery.socket_term.clone(),
-            Term(Repr::Binary(bytes.clone())),
-        ])),
+            Term(Repr::Binary(Box::new(bytes.clone()))),
+        ]))),
         SocketMessage::Datagram { from, data } => {
             // OTP: `{udp, Socket, IP, Port, Data}`
             // `lib/kernel/src/gen_udp.erl` active-mode message shape.
             let ip_tuple = sockaddr_ip_to_term(from.ip());
             let port_term = Term(Repr::Int(from.port() as i64));
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 atom(data_atom),
                 delivery.socket_term.clone(),
                 ip_tuple,
                 port_term,
-                Term(Repr::Binary(data.clone())),
-            ]))
+                Term(Repr::Binary(Box::new(data.clone()))),
+            ])))
         }
-        SocketMessage::Closed => Term(Repr::Tuple(vec![
+        SocketMessage::Closed => Term(Repr::Tuple(Box::new(vec![
             atom(closed_atom),
             delivery.socket_term.clone(),
-        ])),
-        SocketMessage::Error(reason) => Term(Repr::Tuple(vec![
+        ]))),
+        SocketMessage::Error(reason) => Term(Repr::Tuple(Box::new(vec![
             atom(error_atom),
             delivery.socket_term.clone(),
             atom(reason),
-        ])),
+        ]))),
     }
 }
 
@@ -614,18 +614,18 @@ fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            Term(Repr::Tuple(vec![
+            Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Int(o[0] as i64)),
                 Term(Repr::Int(o[1] as i64)),
                 Term(Repr::Int(o[2] as i64)),
                 Term(Repr::Int(o[3] as i64)),
-            ]))
+            ])))
         }
         std::net::IpAddr::V6(v6) => {
             let segs = v6.segments();
-            Term(Repr::Tuple(
+            Term(Repr::Tuple(Box::new(
                 segs.iter().map(|&s| Term(Repr::Int(s as i64))).collect(),
-            ))
+            )))
         }
     }
 }
@@ -646,10 +646,10 @@ where
         SocketKind::Ssl => "ssl_passive",
         SocketKind::Udp => "udp_passive",
     };
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         atom(passive_atom),
         delivery.socket_term.clone(),
-    ]))
+    ])))
 }
 
 #[cfg(test)]

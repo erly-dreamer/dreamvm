@@ -29,7 +29,7 @@ fn atom_term(s: &str) -> Term {
 }
 
 fn bin_term(b: Vec<u8>) -> Term {
-    Term(Repr::Binary(b))
+    Term(Repr::Binary(Box::new(b)))
 }
 
 fn nil() -> Term {
@@ -45,7 +45,7 @@ fn list2(a: Term, b: Term) -> Term {
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
-    Term(Repr::Tuple(vec![a, b]))
+    Term(Repr::Tuple(Box::new(vec![a, b])))
 }
 
 fn unwrap_term(r: Result<BifReturn, Exception>, context: &str) -> Term {
@@ -68,7 +68,7 @@ fn unpack_tuple2(t: Term, context: &str) -> (Term, Term) {
 
 fn binary_bytes(t: Term, context: &str) -> Vec<u8> {
     match t.into_repr() {
-        Repr::Binary(b) => b,
+        Repr::Binary(b) => *b,
         other => panic!("{context}: expected Binary, got {other:?}"),
     }
 }

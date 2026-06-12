@@ -375,12 +375,12 @@ fn put_env(
     val: Term,
 ) {
     let tid_term = ensure_ac_tab(ets, atoms, controller_pid);
-    let env_tuple = Term(Repr::Tuple(vec![
+    let env_tuple = Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(atoms.intern("env").expect("atom cap"))),
         atom_term(atoms, app),
         key,
-    ]));
-    let object = Term(Repr::Tuple(vec![env_tuple, val]));
+    ])));
+    let object = Term(Repr::Tuple(Box::new(vec![env_tuple, val])));
     ets.insert(&tid_term, controller_pid, object)
         .expect("ac_tab insert must succeed");
 }
@@ -440,11 +440,11 @@ mod tests {
     ) -> Option<Term> {
         // Use the atom name as tid (named-table resolution in EtsRegistry).
         let tid = Term(Repr::Atom(atoms.intern("ac_tab").unwrap()));
-        let env_key = Term(Repr::Tuple(vec![
+        let env_key = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(atoms.intern("env").unwrap())),
             Term(Repr::Atom(atoms.intern(app).unwrap())),
             Term(Repr::Atom(atoms.intern(key).unwrap())),
-        ]));
+        ])));
         let objects = ets.lookup(&tid, controller_pid, env_key).ok()?;
         let mut cur = &objects;
         while let Repr::Cons(pair) = &cur.0 {

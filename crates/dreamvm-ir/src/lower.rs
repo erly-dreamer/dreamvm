@@ -3069,7 +3069,9 @@ fn lower_operand_val(
         DisasmOperand::String(bytes) => {
             // Inline binary string (from bs_put_string / move of a binary literal).
             // Represented as a Binary term.
-            Ok(Operand::Literal(Term(Repr::Binary(bytes.clone()))))
+            Ok(Operand::Literal(Term(Repr::Binary(Box::new(
+                bytes.clone(),
+            )))))
         }
         DisasmOperand::Lambda(lambda) => {
             // Fun/lambda reference. Lowered to a FunClosure literal so it
@@ -3592,13 +3594,13 @@ fn convert_etf_to_term(
             Ok(Term(Repr::Atom(atom_idx)))
         }
         E::Nil => Ok(term_nil()),
-        E::Binary(bytes) => Ok(Term(Repr::Binary(bytes.clone()))),
+        E::Binary(bytes) => Ok(Term(Repr::Binary(Box::new(bytes.clone())))),
         E::Tuple(elems) => {
             let dream_elems: Result<Vec<Term>, IrError> = elems
                 .iter()
                 .map(|e| convert_etf_to_term(ctx, e, atom_table))
                 .collect();
-            Ok(Term(Repr::Tuple(dream_elems?)))
+            Ok(Term(Repr::Tuple(Box::new(dream_elems?))))
         }
         E::List { elements, tail } => {
             // Build a cons-chain from the list elements.

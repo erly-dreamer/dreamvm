@@ -111,7 +111,7 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
         match &elem.0 {
             Repr::Tuple(v) if v.len() >= n_int => {
                 if v[n_int - 1].cmp_equiv_eq(&key) {
-                    let result = Term(Repr::Tuple(vec![value_atom_term(), elem]));
+                    let result = Term(Repr::Tuple(Box::new(vec![value_atom_term(), elem])));
                     return Ok(result);
                 }
             }

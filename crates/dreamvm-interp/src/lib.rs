@@ -2083,7 +2083,7 @@ fn dispatch_init<P: SchedulingPolicy>(
             // the tuple (escript banners, error reports) expect the OTP shape.
             let name_term = charlist_from_str("Erlang/OTP");
             let rel_term = charlist_from_str("29");
-            Some(Ok(Term(Repr::Tuple(vec![name_term, rel_term]))))
+            Some(Ok(Term(Repr::Tuple(Box::new(vec![name_term, rel_term])))))
         }
         // init:run_on_load_handlers() -> ok
         //
@@ -2137,7 +2137,10 @@ fn dispatch_init<P: SchedulingPolicy>(
         ("get_status", 0) => {
             let started =
                 Term::atom(erly_symbols::Atom::from_utf8(b"started").expect("started atom"));
-            Some(Ok(Term(Repr::Tuple(vec![started.clone(), started]))))
+            Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                started.clone(),
+                started,
+            ])))))
         }
         _ => None,
     }
@@ -2274,22 +2277,22 @@ fn init_get_argument_answer(
     // Helper: shape `{ok, [[Value]]}` -- the one-sublist-of-one-value form
     // every `init:get_argument/1` caller in OTP destructures into.
     let ok_one_value = |value: Term| {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             atom("ok"),
             Term(Repr::Cons(Box::new((
                 Term(Repr::Cons(Box::new((value, Term(Repr::Nil))))),
                 Term(Repr::Nil),
             )))),
-        ]))
+        ])))
     };
 
     // Helper: shape `{ok, [[]]}` -- a flag that is present but has no
     // associated value (boolean-style flags like `-nouser`, `-noshell`).
     let ok_empty_value = || {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             atom("ok"),
             Term(Repr::Cons(Box::new((Term(Repr::Nil), Term(Repr::Nil))))),
-        ]))
+        ])))
     };
 
     // Helper: shape `{ok, [[V1, V2, ...], [V1, V2, ...], ...]}` -- the
@@ -2314,7 +2317,7 @@ fn init_get_argument_answer(
         for inner in outer.into_iter().rev() {
             outer_term = Term(Repr::Cons(Box::new((inner, outer_term))));
         }
-        Term(Repr::Tuple(vec![atom("ok"), outer_term]))
+        Term(Repr::Tuple(Box::new(vec![atom("ok"), outer_term])))
     };
 
     // Synthesised defaults: OTP-equivalent shapes for flags DREAM owns at the
@@ -2498,7 +2501,7 @@ fn dispatch_erl_prim_loader(
             for d in dirs.into_iter().rev() {
                 list = Term(Repr::Cons(Box::new((d, list))));
             }
-            Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+            Some(Term(Repr::Tuple(Box::new(vec![atom("ok"), list]))))
         }
         // erl_prim_loader:read_file_info(Filename) -> {ok, FileInfo} | error
         //
@@ -2547,12 +2550,12 @@ fn dispatch_erl_prim_loader(
                     rw.write().unwrap().clear_primary_archive();
                 }
                 let empty_list = Term(Repr::Nil);
-                return Some(Term(Repr::Tuple(vec![atom("ok"), empty_list])));
+                return Some(Term(Repr::Tuple(Box::new(vec![atom("ok"), empty_list]))));
             }
 
             // Arg 1: ArchiveBin -- Repr::Binary carrying the zip bytes.
             let archive_bytes = match &args[1].0 {
-                Repr::Binary(b) => b.clone(),
+                Repr::Binary(b) => (**b).clone(),
                 _ => return Some(atom("error")),
             };
 
@@ -2562,21 +2565,24 @@ fn dispatch_erl_prim_loader(
             // resolve modules from virtual paths under the archive root.
             if let Some(rw) = ctx.code_path.as_ref() {
                 let mut cp = rw.write().unwrap();
-                cp.set_primary_archive(archive_path, archive_bytes.clone());
+                cp.set_primary_archive(archive_path, archive_bytes);
                 let ebin_dirs = cp.enumerate_archive_ebin_dirs();
                 // Build {ok, [Charlist...]} from the ebin dir list.
                 let mut list = Term(Repr::Nil);
                 for dir in ebin_dirs.into_iter().rev() {
                     list = Term(Repr::Cons(Box::new((charlist(&dir), list))));
                 }
-                Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+                Some(Term(Repr::Tuple(Box::new(vec![atom("ok"), list]))))
             } else {
                 // No code path configured: the registration would be silently
                 // discarded, leaving subsequent archive lookups empty. Real
                 // boot always supplies a code path; any caller that omits it
                 // and expects a useful registration is misconfigured. Return
                 // an error so the problem surfaces loudly rather than silently.
-                Some(Term(Repr::Tuple(vec![atom("error"), atom("no_code_path")])))
+                Some(Term(Repr::Tuple(Box::new(vec![
+                    atom("error"),
+                    atom("no_code_path"),
+                ]))))
             }
         }
         _ => None,
@@ -2649,25 +2655,36 @@ fn dispatch_file_bif(
                     Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
                         Repr::Binary(b) => b.clone(),
                         _ => {
-                            return Some(Ok(Term(Repr::Tuple(vec![
+                            return Some(Ok(Term(Repr::Tuple(Box::new(vec![
                                 atom("error"),
                                 atom("badarg"),
-                            ]))));
+                            ])))));
                         }
                     },
                     Repr::Atom(a) if a.atom().as_str() == "error" => {
                         return Some(Ok(t.clone()));
                     }
                     _ => {
-                        return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                        return Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                            atom("error"),
+                            atom("badarg"),
+                        ])))));
                     }
                 },
                 _ => {
-                    return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                    return Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                        atom("error"),
+                        atom("badarg"),
+                    ])))));
                 }
             },
             Some(Err(e)) => return Some(Err(e)),
-            None => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+            None => {
+                return Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                    atom("error"),
+                    atom("undef"),
+                ])))));
+            }
         };
         // Apply byte limit: slice to min(limit, len).
         let bytes = match byte_limit {
@@ -2675,20 +2692,25 @@ fn dispatch_file_bif(
                 let cap = limit.min(bytes.len() as u64) as usize;
                 bytes[..cap].to_vec()
             }
-            None => bytes,
+            None => *bytes,
         };
         let byte_count = bytes.len() as i64;
-        let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
+        let write_args = vec![dest.clone(), Term(Repr::Binary(Box::new(bytes)))];
         match delegate(bif_table, "write_file", &write_args) {
             Some(Ok(t)) => match &t.0 {
-                Repr::Atom(a) if a.atom().as_str() == "ok" => Some(Ok(Term(Repr::Tuple(vec![
-                    atom("ok"),
-                    Term::from(byte_count),
-                ])))),
+                Repr::Atom(a) if a.atom().as_str() == "ok" => {
+                    Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                        atom("ok"),
+                        Term::from(byte_count),
+                    ])))))
+                }
                 _ => Some(Ok(t.clone())),
             },
             Some(Err(e)) => Some(Err(e)),
-            None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+            None => Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                atom("error"),
+                atom("undef"),
+            ]))))),
         }
     }
 
@@ -2795,7 +2817,10 @@ fn dispatch_file_bif(
                     let atom = |s: &str| {
                         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
                     };
-                    return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                    return Some(Ok(Term(Repr::Tuple(Box::new(vec![
+                        atom("error"),
+                        atom("badarg"),
+                    ])))));
                 }
             };
             copy_path_to_path(&args[0], &args[1], byte_limit, bif_table)
@@ -2854,7 +2879,10 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // Phase A of `docs/process/user-drv-remsh-investigation.md`.
     let mut entries: Vec<Term> = Vec::new();
     if let Some(r) = root {
-        entries.push(Term(Repr::Tuple(vec![atom("root"), singleton_charlist(r)])));
+        entries.push(Term(Repr::Tuple(Box::new(vec![
+            atom("root"),
+            singleton_charlist(r),
+        ]))));
     }
     let mode_value = init_args
         .and_then(|a| a.get("mode"))
@@ -2862,10 +2890,10 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         .and_then(|vals| vals.first())
         .map(String::as_str)
         .unwrap_or("embedded");
-    entries.push(Term(Repr::Tuple(vec![
+    entries.push(Term(Repr::Tuple(Box::new(vec![
         atom("mode"),
         singleton_charlist(mode_value),
-    ])));
+    ]))));
     // Synthesise `user -> ["dreamvm_user_io"]` only when the operator did
     // not pass an explicit `-user` flag (an explicit flag is appended from
     // init_args in the loop below, which already wins by position in
@@ -2880,10 +2908,10 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         .unwrap_or(false);
     let interactive_shell = init_args.is_some_and(|a| a.interactive_shell);
     if !explicit_user && !interactive_shell {
-        entries.push(Term(Repr::Tuple(vec![
+        entries.push(Term(Repr::Tuple(Box::new(vec![
             atom("user"),
             singleton_charlist("dreamvm_user_io"),
-        ])));
+        ]))));
     }
 
     // Append every command-line flag the operator passed. OTP's
@@ -2903,7 +2931,10 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
                 for v in values.iter().rev() {
                     value_list = Term(Repr::Cons(Box::new((charlist(v), value_list))));
                 }
-                entries.push(Term(Repr::Tuple(vec![flag_atom.clone(), value_list])));
+                entries.push(Term(Repr::Tuple(Box::new(vec![
+                    flag_atom.clone(),
+                    value_list,
+                ]))));
             }
         }
     }
@@ -2962,7 +2993,10 @@ fn dispatch_file_consult(
     let bytes = match read_result {
         None => {
             // prim_file:read_file not registered -- fall back to {error, enoent}.
-            return Ok(Term(Repr::Tuple(vec![atom("error"), atom("enoent")])));
+            return Ok(Term(Repr::Tuple(Box::new(vec![
+                atom("error"),
+                atom("enoent"),
+            ]))));
         }
         Some(t) => match &t.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
@@ -2971,17 +3005,32 @@ fn dispatch_file_consult(
                         // {ok, Binary} -- extract the binary bytes.
                         match &elems[1].0 {
                             Repr::Binary(b) => b.clone(),
-                            _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+                            _ => {
+                                return Ok(Term(Repr::Tuple(Box::new(vec![
+                                    atom("error"),
+                                    atom("badarg"),
+                                ]))));
+                            }
                         }
                     }
                     Repr::Atom(a) if a.atom().as_str() == "error" => {
                         // {error, Reason} -- propagate the reason verbatim.
                         return Ok(t.clone());
                     }
-                    _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+                    _ => {
+                        return Ok(Term(Repr::Tuple(Box::new(vec![
+                            atom("error"),
+                            atom("badarg"),
+                        ]))));
+                    }
                 }
             }
-            _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+            _ => {
+                return Ok(Term(Repr::Tuple(Box::new(vec![
+                    atom("error"),
+                    atom("badarg"),
+                ]))));
+            }
         },
     };
 
@@ -2995,8 +3044,8 @@ fn dispatch_file_consult(
             // {error, {parse_error, Reason}} -- mirrors file.erl's
             // {error, {Line, Mod, Term}} for parse failures.
             let reason = charlist_from_str(&format!("{e}"));
-            let detail = Term(Repr::Tuple(vec![atom("parse_error"), reason]));
-            return Ok(Term(Repr::Tuple(vec![atom("error"), detail])));
+            let detail = Term(Repr::Tuple(Box::new(vec![atom("parse_error"), reason])));
+            return Ok(Term(Repr::Tuple(Box::new(vec![atom("error"), detail]))));
         }
     };
 
@@ -3007,8 +3056,8 @@ fn dispatch_file_consult(
             Ok(t) => dream_terms.push(t),
             Err(e) => {
                 let reason = charlist_from_str(&format!("{e}"));
-                let detail = Term(Repr::Tuple(vec![atom("parse_error"), reason]));
-                return Ok(Term(Repr::Tuple(vec![atom("error"), detail])));
+                let detail = Term(Repr::Tuple(Box::new(vec![atom("parse_error"), reason])));
+                return Ok(Term(Repr::Tuple(Box::new(vec![atom("error"), detail]))));
             }
         }
     }
@@ -3018,7 +3067,7 @@ fn dispatch_file_consult(
     for t in dream_terms.into_iter().rev() {
         list = Term(Repr::Cons(Box::new((t, list))));
     }
-    Ok(Term(Repr::Tuple(vec![atom("ok"), list])))
+    Ok(Term(Repr::Tuple(Box::new(vec![atom("ok"), list]))))
 }
 
 /// Read an Erlang string/charlist OR atom argument into a Rust `String`.
@@ -3068,7 +3117,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         .map(|i| process.x_regs[i].clone())
         .collect();
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(Box::new(elems)));
 
     // The module-name argument as an `erly_symbols::Atom` (for ensure_loaded /
     // which / load_file). Returns the badarg outcome for a non-atom.
@@ -3195,11 +3244,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }
                     Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
                         let mod_term = Term::atom(m.clone());
-                        errors.push(Term(Repr::Tuple(vec![mod_term, atom("nofile")])));
+                        errors.push(Term(Repr::Tuple(Box::new(vec![mod_term, atom("nofile")]))));
                     }
                     Err(_) => {
                         let mod_term = Term::atom(m.clone());
-                        errors.push(Term(Repr::Tuple(vec![mod_term, atom("badfile")])));
+                        errors.push(Term(Repr::Tuple(Box::new(vec![mod_term, atom("badfile")]))));
                     }
                 }
             }
@@ -3727,7 +3776,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                                 // violation, not a per-module error.
                                 match (&elems[0].0, &elems[1].0, &elems[2].0) {
                                     (Repr::Atom(m), Repr::Cons(_) | Repr::Nil, Repr::Binary(b)) => {
-                                        Some(Entry::Bin(m.atom().clone(), b.clone()))
+                                        Some(Entry::Bin(m.atom().clone(), (**b).clone()))
                                     }
                                     _ => None,
                                 }
@@ -3763,7 +3812,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 for pair in names.windows(2) {
                     if pair[0] == pair[1] {
                         let mod_t = Term::atom((*pair[0]).clone());
-                        dup_errors.insert(0, Term(Repr::Tuple(vec![mod_t, atom("duplicated")])));
+                        dup_errors.insert(
+                            0,
+                            Term(Repr::Tuple(Box::new(vec![mod_t, atom("duplicated")]))),
+                        );
                     }
                 }
                 if !dup_errors.is_empty() {
@@ -3796,7 +3848,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     Ok(r) => r,
                     Err(_) => {
                         let mod_t = Term::atom(mod_atom);
-                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                        errors.push(Term(Repr::Tuple(Box::new(vec![mod_t, atom("badfile")]))));
                         return;
                     }
                 };
@@ -3807,7 +3859,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         // still a bad object file from the caller's view;
                         // OTP's closed reason set has no finer bucket.
                         let mod_t = Term::atom(mod_atom);
-                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                        errors.push(Term(Repr::Tuple(Box::new(vec![mod_t, atom("badfile")]))));
                     }
                 }
             };
@@ -3823,7 +3875,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     // No path hit, or a hit that cannot be read: nofile.
                     Some(Err(_)) | None => {
                         let mod_t = Term::atom(m);
-                        errors.push(Term(Repr::Tuple(vec![mod_t, atom("nofile")])));
+                        errors.push(Term(Repr::Tuple(Box::new(vec![mod_t, atom("nofile")]))));
                         continue;
                     }
                 };
@@ -3849,7 +3901,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     })
                     .map(|(m, _, _)| {
                         let mod_t = Term::atom(m.clone());
-                        Term(Repr::Tuple(vec![mod_t, atom("on_load_not_allowed")]))
+                        Term(Repr::Tuple(Box::new(vec![
+                            mod_t,
+                            atom("on_load_not_allowed"),
+                        ])))
                     })
                     .collect();
                 if !onload_errors.is_empty() {
@@ -3870,7 +3925,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     .filter(|(m, _, _)| server.has_old_code(m))
                     .map(|(m, _, _)| {
                         let mod_t = Term::atom(m.clone());
-                        Term(Repr::Tuple(vec![mod_t, atom("not_purged")]))
+                        Term(Repr::Tuple(Box::new(vec![mod_t, atom("not_purged")])))
                     })
                     .collect();
                 if !np_errors.is_empty() {
@@ -4004,7 +4059,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         Some(p) => charlist_from_str(&p.to_string_lossy()),
                         None => atom("preloaded"),
                     };
-                    Term(Repr::Tuple(vec![mod_term, loaded]))
+                    Term(Repr::Tuple(Box::new(vec![mod_term, loaded])))
                 })
                 .collect();
             // Build a proper list from the collected pairs.
@@ -4045,7 +4100,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     let mod_term = Term::atom(name.clone());
                     let status_term =
                         Term::atom(erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"));
-                    Term(Repr::Tuple(vec![mod_term, status_term]))
+                    Term(Repr::Tuple(Box::new(vec![mod_term, status_term])))
                 })
                 .collect();
             let mut acc = Term(Repr::Nil);
@@ -4242,13 +4297,13 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
         Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
         _ => None,
     }) else {
-        return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]));
+        return Term(Repr::Tuple(Box::new(vec![atom("error"), atom("bad_name")])));
     };
     let path_arc = ctx.code_path.clone();
     let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
     let path = match path_guard.as_deref() {
         Some(p) => p,
-        None => return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")])),
+        None => return Term(Repr::Tuple(Box::new(vec![atom("error"), atom("bad_name")]))),
     };
     // The app's lib dir is the parent of an `ebin` dir whose grandparent dir
     // name is `<App>` or `<App>-<vsn>`.
@@ -4270,7 +4325,7 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
             return charlist_from_str(&dir.to_string_lossy());
         }
     }
-    Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]))
+    Term(Repr::Tuple(Box::new(vec![atom("error"), atom("bad_name")])))
 }
 
 /// Intercept an `erlang:Func/Arity` external call that needs scheduler-owned
@@ -4554,7 +4609,7 @@ fn inline_load_module(
 fn term_to_string(term: &Term) -> Option<String> {
     match &term.0 {
         Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
-        Repr::Binary(b) => String::from_utf8(b.clone()).ok(),
+        Repr::Binary(b) => String::from_utf8((**b).clone()).ok(),
         Repr::Nil => Some(String::new()),
         Repr::Cons(_) => {
             // charlist -> String
@@ -4760,7 +4815,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn pdict_to_list(&self) -> Term {
         let mut list = Term(Repr::Nil);
         for (k, v) in self.pdict.iter().rev() {
-            let pair = Term(Repr::Tuple(vec![k.clone(), v.clone()]));
+            let pair = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()])));
             list = Term(Repr::Cons(Box::new((pair, list))));
         }
         list
@@ -7989,7 +8044,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("ports", 0) if module_name == "erlang" => {
                     let port_terms: Vec<Term> = port_table
                         .port_erl_ids()
-                        .map(|erl_port| Term(Repr::Port(DreamPort::new(erl_port))))
+                        .map(|erl_port| Term(Repr::Port(Box::new(DreamPort::new(erl_port)))))
                         .collect();
                     let mut list = Term(Repr::Nil);
                     for pt in port_terms.into_iter().rev() {
@@ -12001,8 +12056,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // `deliver_result(prt, prt->common.id, from, am_connected)`
                             // -> `{Port, connected}` to the old owner.
                             let ack = dreamvm_port::port_connected_message(&port);
-                            let old_owner_term =
-                                Term(Repr::Pid(dreamvm_term::Pid::new(old_owner.clone())));
+                            let old_owner_term = Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(
+                                old_owner.clone(),
+                            ))));
                             // deliver_send with the old owner as target.
                             if let Ok(Some(target)) =
                                 ctx.table
@@ -12014,7 +12070,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         BangOpResult::PortClosed { port, owner } => {
                             // OTP: `{Port, closed}` delivered to owner on bang-op close.
                             let closed_msg = dreamvm_port::ops::port_closed_message(&port);
-                            let owner_term = Term(Repr::Pid(dreamvm_term::Pid::new(owner.clone())));
+                            let owner_term =
+                                Term(Repr::Pid(Box::new(dreamvm_term::Pid::new(owner.clone()))));
                             if let Ok(Some(target)) =
                                 ctx.table
                                     .deliver_send(&caller_pid, &owner_term, closed_msg, false)
@@ -12862,14 +12919,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let reason = self.process.x_regs[1].clone();
                 let inner = if is_error {
                     // {Reason, Stacktrace} -- X[2] holds the trace.
-                    Term(Repr::Tuple(vec![reason, self.process.x_regs[2].clone()]))
+                    Term(Repr::Tuple(Box::new(vec![
+                        reason,
+                        self.process.x_regs[2].clone(),
+                    ])))
                 } else {
                     reason
                 };
-                self.process.x_regs[0] = Term(Repr::Tuple(vec![
+                self.process.x_regs[0] = Term(Repr::Tuple(Box::new(vec![
                     dreamvm_term::Term::atom(exit_atom),
                     inner,
-                ]));
+                ])));
             }
         }
         self.process.ip += 1;
@@ -15113,7 +15173,7 @@ fn drain_signals(
                             .intern("error")
                             .expect("atom table cap exceeded"),
                     ));
-                    let error_term = Term(Repr::Tuple(vec![error_atom, terminated_atom]));
+                    let error_term = Term(Repr::Tuple(Box::new(vec![error_atom, terminated_atom])));
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(error_term);
                     }
@@ -15257,7 +15317,7 @@ fn drain_signals(
                     .intern("ok")
                     .expect("atom table cap exceeded");
                 let ok_term = Term(Repr::Atom(ok_atom_idx));
-                let reply = Term(Repr::Tuple(vec![request_id, ok_term]));
+                let reply = Term(Repr::Tuple(Box::new(vec![request_id, ok_term])));
 
                 let requester_erl = requester.inner().clone();
                 if let Some(req_proc) = ctx.table.get_mut(&requester_erl) {
@@ -15623,12 +15683,12 @@ fn build_stacktrace_term(
                 None => Term(Repr::Int(func.arity as i64)),
             };
             let info_term = extra_proplist.unwrap_or(Term(Repr::Nil));
-            frames.push(Term(Repr::Tuple(vec![
+            frames.push(Term(Repr::Tuple(Box::new(vec![
                 mod_term,
                 fun_term,
                 arity_or_args,
                 info_term,
-            ])));
+            ]))));
         }
     };
 
@@ -15649,7 +15709,7 @@ fn build_stacktrace_term(
         });
         let ei_term = Term::atom(ei_atom.clone());
         Some(Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![ei_term, map.clone()])),
+            Term(Repr::Tuple(Box::new(vec![ei_term, map.clone()]))),
             Term(Repr::Nil),
         )))))
     } else if with_ip_diagnostic {
@@ -15662,7 +15722,10 @@ fn build_stacktrace_term(
         });
         let ip_term = Term::atom(ip_atom.clone());
         Some(Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![ip_term, Term::from(cur_ip as i64)])),
+            Term(Repr::Tuple(Box::new(vec![
+                ip_term,
+                Term::from(cur_ip as i64),
+            ]))),
             Term(Repr::Nil),
         )))))
     } else {
@@ -15679,12 +15742,12 @@ fn build_stacktrace_term(
     // `[{Mod, Fun, Args, _} | _]` to detect "callback isn't exported"
     // versus "callback genuinely crashed".
     if let Some((m, f, args_or_arity)) = synthetic_top_frame {
-        frames.push(Term(Repr::Tuple(vec![
+        frames.push(Term(Repr::Tuple(Box::new(vec![
             m.clone(),
             f.clone(),
             args_or_arity.clone(),
             Term(Repr::Nil),
-        ])));
+        ]))));
     }
 
     // Raise-site frame. error/2 supplies the arglist here. When a
@@ -15785,7 +15848,7 @@ fn process_info_self_exec_state(
                 // Result is `{{dictionary, LookupKey}, Value}` -- the outer
                 // 2-tuple wraps the 2-tuple key per the ALWAYS_WRAP contract
                 // used in the list-form loop in `bif_process_info_inner`.
-                return Some(Term(Repr::Tuple(vec![key.clone(), val])));
+                return Some(Term(Repr::Tuple(Box::new(vec![key.clone(), val]))));
             }
         }
         // Non-dictionary tuple key -- not handled by this intercept.
@@ -15808,7 +15871,7 @@ fn process_info_self_exec_state(
             // slot stays empty (no `with_ip_diagnostic`).
             let trace =
                 build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false, None);
-            Some(Term(Repr::Tuple(vec![key.clone(), trace])))
+            Some(Term(Repr::Tuple(Box::new(vec![key.clone(), trace]))))
         }
         "current_function" | "current_location" => {
             // Derive the top frame's MFA from the running position.
@@ -15823,10 +15886,15 @@ fn process_info_self_exec_state(
                     let f_term = Term(Repr::Atom(func.name.clone()));
                     let a_term = Term(Repr::Int(func.arity as i64));
                     if key_str == "current_function" {
-                        Term(Repr::Tuple(vec![m_term, f_term, a_term]))
+                        Term(Repr::Tuple(Box::new(vec![m_term, f_term, a_term])))
                     } else {
                         // current_location: {M, F, A, []}.
-                        Term(Repr::Tuple(vec![m_term, f_term, a_term, Term(Repr::Nil)]))
+                        Term(Repr::Tuple(Box::new(vec![
+                            m_term,
+                            f_term,
+                            a_term,
+                            Term(Repr::Nil),
+                        ])))
                     }
                 }
                 // No identifiable frame: OTP returns `undefined`.
@@ -15842,7 +15910,7 @@ fn process_info_self_exec_state(
                     dreamvm_term::Term::atom(undef)
                 }
             };
-            Some(Term(Repr::Tuple(vec![key.clone(), value])))
+            Some(Term(Repr::Tuple(Box::new(vec![key.clone(), value]))))
         }
         "dictionary" => {
             // `process_info(self(), dictionary)` reads the LIVE process dictionary
@@ -15858,10 +15926,10 @@ fn process_info_self_exec_state(
             // `rp->dictionary` and returns the elements as a list of `{K, V}` tuples.
             let mut list = Term(Repr::Nil);
             for (k, v) in pdict.iter().rev() {
-                let pair = Term(Repr::Tuple(vec![k.clone(), v.clone()]));
+                let pair = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()])));
                 list = Term(Repr::Cons(Box::new((pair, list))));
             }
-            Some(Term(Repr::Tuple(vec![key.clone(), list])))
+            Some(Term(Repr::Tuple(Box::new(vec![key.clone(), list]))))
         }
         "backtrace" => {
             // `{backtrace, BinaryText}` -- human-readable text backtrace as a
@@ -15919,8 +15987,8 @@ fn process_info_self_exec_state(
                     frames_written += 1;
                 }
             }
-            let bin = Term(Repr::Binary(buf.into_bytes()));
-            Some(Term(Repr::Tuple(vec![key.clone(), bin])))
+            let bin = Term(Repr::Binary(Box::new(buf.into_bytes())));
+            Some(Term(Repr::Tuple(Box::new(vec![key.clone(), bin]))))
         }
         _ => None,
     }
@@ -15930,7 +15998,7 @@ fn process_info_self_exec_state(
 /// serving the execution-state `process_info` keys from the interpreter.
 fn process_info_targets_self(pid_term: &Term, self_pid: &Pid) -> bool {
     match &pid_term.0 {
-        Repr::Pid(p) => p == self_pid,
+        Repr::Pid(p) => p.as_ref() == self_pid,
         _ => false,
     }
 }
@@ -16195,9 +16263,9 @@ mod tests {
         let cases = vec![
             Term::from(42i64),
             Term::binary(b"home".to_vec()),
-            Term(Repr::Tuple(vec![Term::atom(
+            Term(Repr::Tuple(Box::new(vec![Term::atom(
                 erly_symbols::Atom::from_utf8(b"user").unwrap(),
-            )])),
+            )]))),
             Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil))))),
             Term(Repr::Nil),
         ];
@@ -17004,7 +17072,7 @@ mod tests {
     // OTP source: init.erl stop/1 catch-all.
     #[test]
     fn init_stop_1_binary_status_raises_badarg() {
-        let status = Term(Repr::Binary(b"binary reason".to_vec()));
+        let status = Term(Repr::Binary(Box::new(b"binary reason".to_vec())));
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
             matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
@@ -17019,7 +17087,7 @@ mod tests {
     fn init_stop_1_tuple_status_raises_badarg() {
         let error_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap());
         let reason_atom = Term::atom(erly_symbols::Atom::from_utf8(b"reason").unwrap());
-        let status = Term(Repr::Tuple(vec![error_atom, reason_atom]));
+        let status = Term(Repr::Tuple(Box::new(vec![error_atom, reason_atom])));
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
             matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
@@ -17353,7 +17421,7 @@ mod tests {
         let vsn_atom = Term::atom(Sym::from_utf8(b"vsn").unwrap());
         let vsn_list = Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil)))));
         let attributes = Some(Term(Repr::Cons(Box::new((
-            Term(Repr::Tuple(vec![vsn_atom, vsn_list])),
+            Term(Repr::Tuple(Box::new(vec![vsn_atom, vsn_list]))),
             Term(Repr::Nil),
         )))));
 
@@ -18184,11 +18252,11 @@ mod tests {
     fn is_integer_passes_for_bignum() {
         let _atom_table = make_atom_table();
         let bif_table = BifTable::new();
-        let big = Term(Repr::BigInt(
+        let big = Term(Repr::BigInt(Box::new(
             "99999999999999999999999999"
                 .parse::<num_bigint::BigInt>()
                 .unwrap(),
-        ));
+        )));
 
         let module = minimal_module(vec![
             Instruction::IsInteger {
@@ -19025,7 +19093,7 @@ mod tests {
 
         // The result must be a Pid equal to the caller's Pid.
         assert!(
-            matches!(&result.0, Repr::Pid(p) if p == &caller_pid),
+            matches!(&result.0, Repr::Pid(p) if p.as_ref() == &caller_pid),
             "dispatch_loop ProcessBifTable fallback for erlang:self/0 must return the caller Pid; \
              got: {result:?}"
         );
@@ -19238,7 +19306,7 @@ mod tests {
         }];
 
         // The error_info map: an empty map #{} is a valid EEP-54 map term.
-        let map = Term(Repr::Map(SortedMap::new(vec![])));
+        let map = Term(Repr::Map(Box::new(SortedMap::new(vec![]))));
 
         let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, Some(&map));
 
@@ -19397,7 +19465,7 @@ mod tests {
         let key = Term(Repr::Atom(atom_table.intern("current_function").unwrap()));
 
         let mut process = make_process();
-        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[0] = Term(Repr::Pid(Box::new(process.pid.clone())));
         process.x_regs[1] = key;
         process.ip = 0;
 
@@ -19440,7 +19508,7 @@ mod tests {
         let key = Term(Repr::Atom(atom_table.intern("current_location").unwrap()));
 
         let mut process = make_process();
-        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[0] = Term(Repr::Pid(Box::new(process.pid.clone())));
         process.x_regs[1] = key;
         process.ip = 0;
 
@@ -19479,7 +19547,7 @@ mod tests {
         let key = Term(Repr::Atom(atom_table.intern("current_stacktrace").unwrap()));
 
         let mut process = make_process();
-        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
+        process.x_regs[0] = Term(Repr::Pid(Box::new(process.pid.clone())));
         process.x_regs[1] = key;
         process.ip = 0;
 
@@ -19546,8 +19614,8 @@ mod tests {
         // Seed the pdict with mykey -> 42.
         process.pdict_put(mykey.clone(), myval.clone());
         // X[0] = self(), X[1] = {dictionary, mykey}.
-        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
-        process.x_regs[1] = Term(Repr::Tuple(vec![dict_atom, mykey.clone()]));
+        process.x_regs[0] = Term(Repr::Pid(Box::new(process.pid.clone())));
+        process.x_regs[1] = Term(Repr::Tuple(Box::new(vec![dict_atom, mykey.clone()])));
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
@@ -19595,8 +19663,8 @@ mod tests {
 
         let mut process = make_process();
         // pdict is empty -- absent_key is not present.
-        process.x_regs[0] = Term(Repr::Pid(process.pid.clone()));
-        process.x_regs[1] = Term(Repr::Tuple(vec![dict_atom, absent_key.clone()]));
+        process.x_regs[0] = Term(Repr::Pid(Box::new(process.pid.clone())));
+        process.x_regs[1] = Term(Repr::Tuple(Box::new(vec![dict_atom, absent_key.clone()])));
         process.ip = 0;
 
         let result = run(&mut process, &module, &bif_table, None).unwrap();
@@ -20082,7 +20150,7 @@ mod tests {
     #[test]
     fn is_tuple_falls_through_on_tuple_branches_on_non_tuple() {
         let bif_table = BifTable::new();
-        let tuple_val = Term(Repr::Tuple(vec![Term::from(1i64)]));
+        let tuple_val = Term(Repr::Tuple(Box::new(vec![Term::from(1i64)])));
         let module = minimal_module(vec![
             Instruction::IsTuple {
                 fail: Label(1),
@@ -20214,7 +20282,7 @@ mod tests {
 
         // arity 1 -> 100
         let mut p = make_process();
-        p.x_regs[0] = Term(Repr::Tuple(vec![Term::from(0i64)]));
+        p.x_regs[0] = Term(Repr::Tuple(Box::new(vec![Term::from(0i64)])));
         p.ip = 0;
         assert_eq!(
             run(&mut p, &module, &bif_table, None).unwrap(),
@@ -20223,7 +20291,10 @@ mod tests {
 
         // arity 2 -> 200
         let mut p2 = make_process();
-        p2.x_regs[0] = Term(Repr::Tuple(vec![Term::from(0i64), Term::from(1i64)]));
+        p2.x_regs[0] = Term(Repr::Tuple(Box::new(vec![
+            Term::from(0i64),
+            Term::from(1i64),
+        ])));
         p2.ip = 0;
         assert_eq!(
             run(&mut p2, &module, &bif_table, None).unwrap(),
@@ -20232,11 +20303,11 @@ mod tests {
 
         // arity 3 -> fail (-1)
         let mut p3 = make_process();
-        p3.x_regs[0] = Term(Repr::Tuple(vec![
+        p3.x_regs[0] = Term(Repr::Tuple(Box::new(vec![
             Term::from(0i64),
             Term::from(1i64),
             Term::from(2i64),
-        ]));
+        ])));
         p3.ip = 0;
         assert_eq!(
             run(&mut p3, &module, &bif_table, None).unwrap(),
@@ -20372,11 +20443,11 @@ mod tests {
     fn update_record_copies_tuple_with_updated_fields() {
         let bif_table = BifTable::new();
         // Source tuple: {a, b, c} as integers {1, 2, 3}
-        let src_tuple = Term(Repr::Tuple(vec![
+        let src_tuple = Term(Repr::Tuple(Box::new(vec![
             Term::from(1i64),
             Term::from(2i64),
             Term::from(3i64),
-        ]));
+        ])));
         // update_record: size=3, offset=2 (1-based), new_val=99
         let module = minimal_module(vec![
             Instruction::UpdateRecord {
@@ -20475,7 +20546,7 @@ mod tests {
 
     #[test]
     fn fixture_select_arity_one() {
-        let t1 = Term(Repr::Tuple(vec![Term::from(0i64)]));
+        let t1 = Term(Repr::Tuple(Box::new(vec![Term::from(0i64)])));
         let result = run_fixture("select_arity_test", "arity", &[t1]).unwrap();
         let atom_table = make_atom_table();
         let one_idx = atom_table.intern("one").unwrap();
@@ -20484,7 +20555,10 @@ mod tests {
 
     #[test]
     fn fixture_select_arity_two() {
-        let t2 = Term(Repr::Tuple(vec![Term::from(0i64), Term::from(1i64)]));
+        let t2 = Term(Repr::Tuple(Box::new(vec![
+            Term::from(0i64),
+            Term::from(1i64),
+        ])));
         let result = run_fixture("select_arity_test", "arity", &[t2]).unwrap();
         let atom_table = make_atom_table();
         let two_idx = atom_table.intern("two").unwrap();
@@ -20507,12 +20581,12 @@ mod tests {
         // Record tuple: {point, 1, 2, 3}
         let atom_table = make_atom_table();
         let point_idx = atom_table.intern("point").unwrap();
-        let src = Term(Repr::Tuple(vec![
+        let src = Term(Repr::Tuple(Box::new(vec![
             Term(Repr::Atom(point_idx)),
             Term::from(1i64),
             Term::from(2i64),
             Term::from(3i64),
-        ]));
+        ])));
         let result = run_fixture("update_record_test", "shift_x", &[src, Term::from(10i64)]);
         match result {
             Ok(t) => match &t.0 {
@@ -21873,7 +21947,7 @@ mod tests {
                     elems[2]
                 );
                 assert!(
-                    matches!(&elems[3].0, Repr::Pid(p) if p == &sender_pid),
+                    matches!(&elems[3].0, Repr::Pid(p) if p.as_ref() == &sender_pid),
                     "element 3 must be the sender Pid; got {:?}",
                     elems[3]
                 );
@@ -22004,7 +22078,7 @@ mod tests {
                     elems[0]
                 );
                 assert!(
-                    matches!(&elems[1].0, Repr::Pid(p) if p == &sender),
+                    matches!(&elems[1].0, Repr::Pid(p) if p.as_ref() == &sender),
                     "EXIT From must match sender; got {:?}",
                     elems[1]
                 );
@@ -22455,7 +22529,7 @@ mod tests {
                                 elems[0]
                             );
                             assert!(
-                                matches!(&elems[1].0, Repr::Pid(p) if p == &sender),
+                                matches!(&elems[1].0, Repr::Pid(p) if p.as_ref() == &sender),
                                 "{label}: From must be the sender; got {:?}",
                                 elems[1]
                             );
@@ -24037,10 +24111,10 @@ mod tests {
 
         // Insert three key-value pairs.  Key is always element 1 of the tuple.
         for k in 1..=3i64 {
-            let obj = Term(Repr::Tuple(vec![
+            let obj = Term(Repr::Tuple(Box::new(vec![
                 Term(Repr::Int(k)),
                 Term(Repr::Int(k * 10)),
-            ]));
+            ])));
             reg.read()
                 .unwrap()
                 .insert(&tid_term, &owner_erl, obj)
@@ -24097,7 +24171,10 @@ mod tests {
         let tid_term = tid.to_term();
 
         // Insert one entry with key 42.
-        let obj = Term(Repr::Tuple(vec![Term(Repr::Int(42)), Term(Repr::Int(0))]));
+        let obj = Term(Repr::Tuple(Box::new(vec![
+            Term(Repr::Int(42)),
+            Term(Repr::Int(0)),
+        ])));
         reg.read()
             .unwrap()
             .insert(&tid_term, &owner_erl, obj)
@@ -24584,7 +24661,7 @@ mod tests {
     #[test]
     fn dispatch_file_bif_copy2_pid_source_falls_through() {
         let bif_table = BifTable::new();
-        let pid_term = Term(Repr::Pid(test_pid()));
+        let pid_term = Term(Repr::Pid(Box::new(test_pid())));
         let dest_term = Term::atom(erly_symbols::Atom::from_utf8(b"/dev/null").unwrap());
         let args = vec![pid_term, dest_term];
         let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
@@ -24599,7 +24676,7 @@ mod tests {
     fn dispatch_file_bif_copy2_pid_dest_falls_through() {
         let bif_table = BifTable::new();
         let src_term = Term::atom(erly_symbols::Atom::from_utf8(b"/dev/null").unwrap());
-        let pid_term = Term(Repr::Pid(test_pid()));
+        let pid_term = Term(Repr::Pid(Box::new(test_pid())));
         let args = vec![src_term, pid_term];
         let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
         assert!(
@@ -24621,7 +24698,9 @@ mod tests {
         std::fs::write(&src, content).expect("write src");
 
         let mk_binary_path = |p: &std::path::Path| -> Term {
-            Term(Repr::Binary(p.to_str().unwrap().as_bytes().to_vec()))
+            Term(Repr::Binary(Box::new(
+                p.to_str().unwrap().as_bytes().to_vec(),
+            )))
         };
         let args = vec![
             mk_binary_path(&src),
@@ -24665,7 +24744,9 @@ mod tests {
         std::fs::write(&src, content).expect("write src");
 
         let mk_binary_path = |p: &std::path::Path| -> Term {
-            Term(Repr::Binary(p.to_str().unwrap().as_bytes().to_vec()))
+            Term(Repr::Binary(Box::new(
+                p.to_str().unwrap().as_bytes().to_vec(),
+            )))
         };
         let args = vec![
             mk_binary_path(&src),
@@ -24727,9 +24808,9 @@ mod tests {
         // reaching the zip-enumeration code.
         let args = vec![
             mk_atom("/some/archive.ez"),
-            Term(Repr::Binary(vec![])), // ArchiveBin (empty -- never parsed)
-            mk_atom("undefined"),       // FileInfo placeholder
-            mk_atom("undefined"),       // ParserFun placeholder
+            Term(Repr::Binary(Box::default())), // ArchiveBin (empty -- never parsed)
+            mk_atom("undefined"),               // FileInfo placeholder
+            mk_atom("undefined"),               // ParserFun placeholder
         ];
 
         let result =

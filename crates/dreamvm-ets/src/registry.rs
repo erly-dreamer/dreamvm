@@ -797,7 +797,7 @@ impl EtsRegistry {
         let items = t.info_items();
         let pairs: Vec<Term> = items
             .into_iter()
-            .map(|(k, v)| Term(Repr::Tuple(vec![atom_term(k), v])))
+            .map(|(k, v)| Term(Repr::Tuple(Box::new(vec![atom_term(k), v]))))
             .collect();
         Ok(vec_to_list(pairs))
     }
@@ -1874,7 +1874,7 @@ impl EtsRegistry {
         compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
         // Return an opaque wrapper: {'$dream_ms', OriginalSpec}.
         let tag = atom_term(COMPILED_MS_TAG);
-        Ok(Term(Repr::Tuple(vec![tag, spec_term.clone()])))
+        Ok(Term(Repr::Tuple(Box::new(vec![tag, spec_term.clone()]))))
     }
 
     // -----------------------------------------------------------------------
@@ -2105,7 +2105,7 @@ fn key_lookup_pair(t: &Table, key: Option<Term>) -> Term {
     match key {
         Some(k) => {
             let objects = vec_to_list(t.lookup(&k));
-            Term(Repr::Tuple(vec![k, objects]))
+            Term(Repr::Tuple(Box::new(vec![k, objects])))
         }
         None => end_of_table(),
     }
@@ -2131,7 +2131,7 @@ fn ets_transfer_msg(id: TableId, from: ErlPid, data: Term) -> Term {
     let tag = atom_term("ETS-TRANSFER");
     let tid_term = id.to_term();
     let from_term = pid_term(from);
-    Term(Repr::Tuple(vec![tag, tid_term, from_term, data]))
+    Term(Repr::Tuple(Box::new(vec![tag, tid_term, from_term, data])))
 }
 
 /// Internal tag atom for the compiled match-spec opaque wrapper returned by
@@ -2206,13 +2206,13 @@ fn batch_results(results: Vec<Term>, limit: usize) -> Term {
     let cont = if short_page {
         atom_term("$end_of_table")
     } else {
-        Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(Box::new(vec![
             atom_term(SELECT_CONT_TAG),
             vec_to_list(remaining),
             Term(Repr::Int(limit as i64)),
-        ]))
+        ])))
     };
-    Term(Repr::Tuple(vec![vec_to_list(batch), cont]))
+    Term(Repr::Tuple(Box::new(vec![vec_to_list(batch), cont])))
 }
 
 /// Decode a `select/1` continuation produced by [`batch_results`].
@@ -2413,7 +2413,11 @@ fn is_dollar_var(name: &str) -> bool {
 /// `[{Pattern, [], [true]}]`.
 fn build_match_delete_spec(pattern: &Term) -> Term {
     let body = vec_to_list(vec![atom_term("true")]);
-    let clause = Term(Repr::Tuple(vec![pattern.clone(), Term(Repr::Nil), body]));
+    let clause = Term(Repr::Tuple(Box::new(vec![
+        pattern.clone(),
+        Term(Repr::Nil),
+        body,
+    ])));
     vec_to_list(vec![clause])
 }
 
@@ -2421,7 +2425,11 @@ fn build_match_delete_spec(pattern: &Term) -> Term {
 fn build_dollar_dollar_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
     let body = atom_term("$$");
-    let clause = Term(Repr::Tuple(vec![pattern.clone(), Term(Repr::Nil), body]));
+    let clause = Term(Repr::Tuple(Box::new(vec![
+        pattern.clone(),
+        Term(Repr::Nil),
+        body,
+    ])));
     vec_to_list(vec![clause])
 }
 
@@ -2429,7 +2437,11 @@ fn build_dollar_dollar_spec(pattern: &Term) -> Term {
 fn build_dollar_underscore_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
     let body = atom_term("$_");
-    let clause = Term(Repr::Tuple(vec![pattern.clone(), Term(Repr::Nil), body]));
+    let clause = Term(Repr::Tuple(Box::new(vec![
+        pattern.clone(),
+        Term(Repr::Nil),
+        body,
+    ])));
     vec_to_list(vec![clause])
 }
 
@@ -2750,7 +2762,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term(Repr::Tuple(elems))
+        Term(Repr::Tuple(Box::new(elems)))
     }
 
     fn list_term(v: Vec<Term>) -> Term {
@@ -3387,7 +3399,7 @@ mod tests {
 
     #[test]
     fn parse_table_options_keypos() {
-        let kp = Term(Repr::Tuple(vec![atom("keypos"), int(2)]));
+        let kp = Term(Repr::Tuple(Box::new(vec![atom("keypos"), int(2)])));
         let opts_term = list_term(vec![kp]);
         let opts = parse_table_options(&opts_term).unwrap();
         assert_eq!(opts.keypos, 2);

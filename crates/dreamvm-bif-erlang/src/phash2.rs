@@ -490,7 +490,7 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
         Repr::BigInt(ref b) => {
             // A BigInt whose value happens to fit OTP's small range hashes
             // as a small; classify by value, not by Repr variant.
-            if let Ok(v) = i64::try_from(b)
+            if let Ok(v) = i64::try_from(b.as_ref())
                 && is_otp_small(v)
             {
                 hash_small_int(h, v);
@@ -770,7 +770,7 @@ pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
     // 2^32 is the documented special case meaning "no modulus" (full hash).
     let range_u: u64 = match &range.0 {
         Repr::Int(v) if *v >= 1 => *v as u64,
-        Repr::BigInt(b) => match u64::try_from(b) {
+        Repr::BigInt(b) => match u64::try_from(b.as_ref()) {
             Ok(u) if u >= 1 => u,
             _ => return Err(Exception::badarg_no_interner()),
         },

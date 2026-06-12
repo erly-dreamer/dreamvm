@@ -573,14 +573,14 @@ fn large_nested_term() -> Term {
     use dreamvm_term::Term;
     let atom_a = atom("some_atom");
     // 10-byte binary
-    let bin = Term(Repr::Binary(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+    let bin = Term(Repr::Binary(Box::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10])));
     // list [1, 2, 3, 4, 5]
     let mut list = Term(Repr::Nil);
     for i in (1i64..=5).rev() {
         list = Term(Repr::Cons(Box::new((int(i), list))));
     }
     // outer tuple {atom, bin, list}
-    Term(Repr::Tuple(vec![atom_a, bin, list]))
+    Term(Repr::Tuple(Box::new(vec![atom_a, bin, list])))
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn info0_memory_is_content_proportional_not_flat() {
     );
 
     // Also check that adding a bigger term increases the memory figure.
-    let big_tuple: Term = Term(Repr::Tuple((0i64..50).map(int).collect()));
+    let big_tuple: Term = Term(Repr::Tuple(Box::new((0i64..50).map(int).collect())));
     call(&t, "put", 2, &[atom("k_big_tuple"), big_tuple]).unwrap();
     let r2 = call(&t, "info", 0, &[]).unwrap();
     let map2 = expect_term(r2);

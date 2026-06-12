@@ -113,7 +113,10 @@ fn parse_expected(spec: &str) -> Term {
         .unwrap_or_else(|| panic!("expected term must be a tuple: {spec:?}"));
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     assert_eq!(parts.len(), 2, "expected a 2-tuple: {spec:?}");
-    Term(Repr::Tuple(vec![atom_term(parts[0]), atom_term(parts[1])]))
+    Term(Repr::Tuple(Box::new(vec![
+        atom_term(parts[0]),
+        atom_term(parts[1]),
+    ])))
 }
 
 fn build_args(entry: &SslEntry) -> Vec<Term> {

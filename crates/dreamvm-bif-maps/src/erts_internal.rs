@@ -236,7 +236,7 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result
     // Build the nested-tuple chain in reverse.
     let mut acc = none_atom_owned();
     for (k, v) in ordered_pairs.into_iter().rev() {
-        acc = Term(Repr::Tuple(vec![k, v, acc]));
+        acc = Term(Repr::Tuple(Box::new(vec![k, v, acc])));
     }
     Ok(acc)
 }
@@ -266,7 +266,7 @@ fn build_iterator_chain(pairs: &[(Term, Term)], start: usize) -> Term {
     let mut acc = none_atom();
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        acc = Term(Repr::Tuple(vec![k.clone(), v.clone(), acc]));
+        acc = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone(), acc])));
     }
     acc
 }
@@ -279,7 +279,7 @@ fn build_list_prefix(pairs: &[(Term, Term)], start: usize, acc: Term) -> Term {
     let mut result = acc;
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        let tup = Term(Repr::Tuple(vec![k.clone(), v.clone()]));
+        let tup = Term(Repr::Tuple(Box::new(vec![k.clone(), v.clone()])));
         result = Term(Repr::Cons(Box::new((tup, result))));
     }
     result

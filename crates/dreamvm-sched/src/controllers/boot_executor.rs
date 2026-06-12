@@ -380,7 +380,7 @@ fn build_mfa_term(
 
 /// Construct a tuple term.
 fn tuple(elems: Vec<Term>) -> Term {
-    Term(Repr::Tuple(elems))
+    Term(Repr::Tuple(Box::new(elems)))
 }
 
 /// Construct a proper Erlang list term (cons cells terminated by nil) from a

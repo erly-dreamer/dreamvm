@@ -426,13 +426,13 @@ pub fn down_message(
     let process_idx = atom_table
         .intern("process")
         .expect("atom table cap exceeded");
-    Term(Repr::Tuple(vec![
+    Term(Repr::Tuple(Box::new(vec![
         Term(Repr::Atom(down_idx)),
-        Term(Repr::Ref(Ref::new(ref_id.clone()))),
+        Term(Repr::Ref(Box::new(Ref::new(ref_id.clone())))),
         Term(Repr::Atom(process_idx)),
-        Term(Repr::Pid(pid.clone())),
+        Term(Repr::Pid(Box::new(pid.clone()))),
         reason,
-    ]))
+    ])))
 }
 
 // ---------------------------------------------------------------------------

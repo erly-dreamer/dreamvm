@@ -1581,7 +1581,7 @@ mod tests {
     #[test]
     fn parse_halt_status_rejects_binary() {
         // OTP halt_2 does not accept binaries -- only charlists and integers.
-        let result = parse_halt_status(&Term(Repr::Binary(b"msg".to_vec())));
+        let result = parse_halt_status(&Term(Repr::Binary(Box::new(b"msg".to_vec()))));
         assert!(result.is_err(), "binary must be badarg for halt status");
     }
 
@@ -1605,14 +1605,20 @@ mod tests {
 
     #[test]
     fn parse_halt_options_flush_true_returns_true() {
-        let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("true")]));
+        let opt = Term(Repr::Tuple(Box::new(vec![
+            atom_term("flush"),
+            atom_term("true"),
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         assert!(parse_halt_options(&opts).unwrap());
     }
 
     #[test]
     fn parse_halt_options_flush_false_returns_false() {
-        let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("false")]));
+        let opt = Term(Repr::Tuple(Box::new(vec![
+            atom_term("flush"),
+            atom_term("false"),
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         assert!(
             !parse_halt_options(&opts).unwrap(),
@@ -1622,10 +1628,10 @@ mod tests {
 
     #[test]
     fn parse_halt_options_flush_timeout_integer_keeps_flush_default() {
-        let opt = Term(Repr::Tuple(vec![
+        let opt = Term(Repr::Tuple(Box::new(vec![
             atom_term("flush_timeout"),
             Term::from(5000i64),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         // flush_timeout alone does not change the flush flag.
         assert!(parse_halt_options(&opts).unwrap());
@@ -1633,10 +1639,10 @@ mod tests {
 
     #[test]
     fn parse_halt_options_flush_timeout_infinity_is_ok() {
-        let opt = Term(Repr::Tuple(vec![
+        let opt = Term(Repr::Tuple(Box::new(vec![
             atom_term("flush_timeout"),
             atom_term("infinity"),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         assert!(parse_halt_options(&opts).is_ok());
     }
@@ -1644,17 +1650,20 @@ mod tests {
     #[test]
     fn parse_halt_options_rejects_flush_with_non_bool_value() {
         // {flush, 42} -- value must be true or false.
-        let opt = Term(Repr::Tuple(vec![atom_term("flush"), Term::from(42i64)]));
+        let opt = Term(Repr::Tuple(Box::new(vec![
+            atom_term("flush"),
+            Term::from(42i64),
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         assert!(parse_halt_options(&opts).is_err());
     }
 
     #[test]
     fn parse_halt_options_rejects_unknown_key() {
-        let opt = Term(Repr::Tuple(vec![
+        let opt = Term(Repr::Tuple(Box::new(vec![
             atom_term("unknown_opt"),
             atom_term("true"),
-        ]));
+        ])));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         assert!(
             parse_halt_options(&opts).is_err(),
