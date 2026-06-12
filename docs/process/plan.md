@@ -53,23 +53,25 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 ## Now
 
 **Parallel backlog batch -- dispatch, supervise, integrate** (per
-`orchestration.md`; rolling waves of 4 builders + investigators).
+`orchestration.md`). Concurrency cap: **2 agents** (maintainer
+directive after the 6-way experiment; ENOSPC + supervision load).
 
-Wave 1 INTEGRATED (preflight green on main): timer cross-node refs
-(creation-stamp normalization), `DREAM_LOG_FILE`, d1c precedence-test
-reshape, plus the two investigation-driven fixes landed inline --
-`demonitor [flush]` on fired monitors (boot is clean of the
-supervisor DOWN report) and the init:stop halt-drain (`q().` prints
-`ok` + prompt before exit, byte-identical to OTP).
+Wave 1 INTEGRATED (preflight green): timer cross-node refs,
+`DREAM_LOG_FILE`, d1c precedence-test reshape, `demonitor [flush]`
+fired-monitor fix (boot clean of the DOWN report), init:stop
+halt-drain (`q().` prints `ok` + prompt, OTP-identical).
 
-Wave 2 IN FLIGHT:
-- slot-1: dispatch-trace blind spots (process-BIF sites + gated
-  send-op target) -- the gap that has now cost three debug sessions
-- slot-2 (still from wave 1): ETS match-spec `is_record/2,3` guards
-- slot-3: shell-mode banner hygiene (daemon chatter -> tracing; one
-  kept DREAM banner)
-- investigator: `system_info(version)` / Eshell banner compat
-  recommendation (ERTS-shaped vs DREAM-versioned)
+Wave 2 INTEGRATED so far (gate-green per pick; preflight pending at
+wave close): ETS match-spec `is_record/3` guard (+ the empirical
+finding that is_record/2 does NOT exist in guard_tab), shell-mode
+banner hygiene (boot is OTP-shaped to the byte),
+`system_info(version)` -> emulated ERTS version ("Eshell V17.0.1"),
+the default-tracing-filter fix (bare "notice" used to drop ALL
+events), dispatch-trace process-BIF + send streams (469 + 74 events
+where boot showed zero).
+
+Still in flight (1 of 2 slots): slot-4 match-spec body-position
+guard BIFs (DBIF_ALL set).
 
 DoD per wave: every slot branch reviewed, integrated
 ff-only/cherry-pick, `just preflight` green on main, slots reset,
