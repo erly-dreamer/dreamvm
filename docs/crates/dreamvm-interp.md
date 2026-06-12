@@ -78,6 +78,40 @@ arguments.
 
 OTP source: `erts/emulator/beam/erl_trace.c::erts_trace_call`.
 
+## v0.6 -- dynamic-apply interp intercepts
+
+The `CallExt` / `CallExtOnly` path resolves runtime-state BIFs
+(`erlang:system_info/1`, `memory`, `statistics`, the code-loading arms) and
+the process-dictionary BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+`get_keys/{0,1}`) through interp-level intercepts that run *before* the
+static `BifTable` lookup -- the registered bodies for these MFAs are stubs
+(`nif_error(undefined)` for runtime-state; `error:dream_pdict_misroute` for
+pdict) kept only for `is_builtin/3` / IR-lowering bookkeeping. The
+**dynamic-apply** sites -- the `Apply` / `ApplyLast` opcodes, the call_fun
+external-fun branch (`dispatch_call_fun_term`), and the `erlang:apply/2`
+(`try_intercept_apply2`) + `erlang:apply/3` (`try_intercept_apply3`)
+intercepts -- need the same treatment, because erl_eval routes every shell
+call through apply.
+
+- **`Dispatcher::dispatch_runtime_bif_for_apply`** routes the runtime-state
+  family at all five sites (no `&mut self.process` needed).
+- **`Dispatcher::dispatch_pdict_bif_for_apply`** is the `&mut self.process`
+  sibling for the pdict family (`put` / `erase` mutate the dictionary). Both
+  are checked before the static `BifTable` lookup at each site so they
+  preempt the stub. Returns `None` for non-matching MFAs (fall through
+  unchanged). The pdict ops never raise (any term is a valid key/value), so
+  the helper returns `Option<Term>` rather than `Option<Result<...>>`.
+
+**Known gap:** the native HO-BIF `apply_fun` path -- an external
+`fun erlang:erase/1` / `fun erlang:system_info/1` dispatched by a *native*
+higher-order BIF (`lists:foreach`, `lists:map`, `maps:map`) -- bypasses these
+interp-level intercepts: `lists:foreach/2` is a native HO BIF whose
+`apply_fun` call is wrapped by the scheduler-side `BifProcess` impl, so the
+external fun never reaches the `ProcessImpl::apply_fun_inner` intercept point.
+Tracked in `backlog.md` ("interp-level intercepts unreachable via dynamic
+apply"); the ignored test `pdict_via_higher_order_bif_apply_fun` in
+`dreamvm-sched/tests/erlang_runtime_bifs.rs` reproduces it.
+
 ## What this crate is
 
 The bytecode interpreter -- DREAM's sole execution backend for v0.1 through

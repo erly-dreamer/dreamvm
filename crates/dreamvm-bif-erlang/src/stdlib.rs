@@ -1534,9 +1534,12 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 // erase/{0,1}, get_keys/{0,1} -- are registered here even though their
 // bodies cannot run: a pure `#[bif]` body has no process handle, and the
 // pdict lives on the interpreted process. `dreamvm-interp` serves every
-// compiled-code call site (Bif0/Bif1/Bif2 via try_pdict_bif_{0,1,2};
-// call_ext / call_ext_only via dispatch_pdict_intercept) against the live
-// process state before the BIF table is consulted.
+// call site against the live process state before the BIF table is
+// consulted: the compiled-code sites (Bif0/Bif1/Bif2 via
+// try_pdict_bif_{0,1,2}; call_ext / call_ext_only via
+// dispatch_pdict_intercept) and the dynamic-apply sites (the Apply/ApplyLast
+// opcodes, the erlang:apply/2,3 intercepts, the call_fun external-fun branch
+// via dispatch_pdict_bif_for_apply).
 //
 // The registrations exist for three reasons:
 //
@@ -1551,18 +1554,19 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 //    is built from these registrations; a missing entry silently drops
 //    that MFA from the set (and warns at startup).
 //
-// Known gap (dreamvm-interp): the dynamic-apply sites (`Apply`/`ApplyLast`
-// opcodes, the erlang:apply/2,/3 intercepts, the call_fun external-fun
-// branch) consult `bif_table.lookup` directly without routing the pdict
-// intercept first, so `apply(erlang, get, [K])` -- including every pdict
-// call typed into the shell, which erl_eval routes through apply --
-// reaches these bodies. Until the interp routes pdict through those sites
-// (mirror the dispatch_runtime_bif_for_apply wiring), the bodies return a
-// typed `error:dream_pdict_misroute` -- loud, greppable, and catchable.
-// They MUST NOT panic: `BifTable::dispatch` runs the registry shim, which
-// does not `catch_unwind` (only the pool wrapper does), so a panic here
-// takes down the scheduler thread and the whole VM. That was a live crash:
-// `put(foo, bar).` in the dream erl REPL produced a crashdump.
+// These bodies are unreached in practice: `dreamvm-interp` routes pdict
+// through `dispatch_pdict_bif_for_apply` at every dynamic-apply site
+// (`Apply`/`ApplyLast`, the erlang:apply/2,/3 intercepts, the call_fun
+// external-fun branch) just as `dispatch_pdict_intercept` does on the
+// CallExt path, so `apply(erlang, get, [K])` -- including every pdict call
+// typed into the shell, which erl_eval routes through apply -- reaches the
+// live process dictionary, not these stubs. If a body IS reached, it is a
+// dispatch bug: it raises a typed `error:dream_pdict_misroute` -- loud,
+// greppable, and catchable. The bodies MUST NOT panic: `BifTable::dispatch`
+// runs the registry shim, which does not `catch_unwind` (only the pool
+// wrapper does), so a panic here takes down the scheduler thread and the
+// whole VM. That was a live crash: `put(foo, bar).` in the dream erl REPL
+// produced a crashdump.
 // ---------------------------------------------------------------------------
 
 /// The typed error a pdict BIF body raises when a dispatch path misroutes

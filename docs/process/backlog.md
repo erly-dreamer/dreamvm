@@ -989,20 +989,32 @@ direction already settled.
   init / file / port / persistent_term / pdict CallExt intercepts)
   are still unreachable via dynamic apply -- e.g.
   `apply(persistent_term, get, [K])` from erl_eval. Sweep those
-  families the same way. **The pdict family is now the sharpest
-  case** (2026-06-12 registration fix): all seven pdict BIFs are
-  registered, so the dynamic-apply sites find them in the BifTable
-  and run the stub bodies -- which now raise a typed
-  `error:dream_pdict_misroute` instead of panicking the VM (the
-  pre-fix behavior: `put(foo, bar).` in the REPL panicked the
-  scheduler and wedged the daemon). The fix is to route the pdict
-  intercept at the same five dynamic-apply sites
-  `dispatch_runtime_bif_for_apply` covers (the pdict intercept needs
-  `&mut self.process`, so it is a sibling helper, not the same one).
-  Until then shell pdict calls fail loud-but-wrong. After fixing,
-  re-check the REPL wedge the pdict triage saw (evaluator death
-  mid-apply hung the shell; `timeout` needs `-k` to kill it -- the
-  signal drain handler eats plain SIGTERM).
+  families the same way. **The pdict family was the sharpest case**
+  (2026-06-12) and is now RESOLVED at the five proc_ctx-bearing
+  sites: `Dispatcher::dispatch_pdict_bif_for_apply` (the
+  `&mut self.process` sibling of `dispatch_runtime_bif_for_apply`)
+  is wired at the `Apply`/`ApplyLast` opcodes, the call_fun
+  external-fun branch, and the erlang:apply/2 + /3 intercepts,
+  checked BEFORE the static BifTable lookup so it preempts the
+  misroute stub. `dream erl` now serves `put/get/erase/get_keys`
+  through the apply path with OTP-correct values, and the
+  evaluator-death shell wedge is resolved (the shell stays
+  responsive and `halt().` exits cleanly without needing
+  `timeout -k`). Tests:
+  `crates/dreamvm-sched/tests/erlang_runtime_bifs.rs` (six
+  `pdict_*_via_*` fixtures, one per site, red-before-green verified).
+  **Remaining pdict gap (NEW, ignored test):** the HO-BIF path -- an
+  external `fun erlang:erase/1` dispatched by a *native* HO BIF
+  (`lists:foreach`, `lists:map`, `maps:map`) -- still raises. It is
+  NOT a pre-check in `ProcessImpl::apply_fun_inner` (verified: the
+  intercept point is never reached for this path); `lists:foreach/2`
+  is a native HO BIF whose `apply_fun` call is wrapped by the
+  scheduler-side `BifProcess` impl, so the external fun routes around
+  the interp-level intercept. Same gap (a) above covers the
+  runtime-state family. The ignored test
+  `pdict_via_higher_order_bif_apply_fun` reproduces it (OTP 29.0.1:
+  `[1, undefined]`); un-ignore when the HO-BIF apply_fun dispatch
+  path is investigated and the intercept is placed correctly.
 - **Match-spec `IsFunctionArity` requires a literal N at compile
   time.** OTP compiles guard-BIF args as general expressions, so
   `{is_function, '$1', '$2'}` is plausibly legal there but a DREAM

@@ -2299,3 +2299,338 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Process-dictionary BIFs through the dynamic-apply dispatch sites
+// ---------------------------------------------------------------------------
+//
+// The seven pdict MFAs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+// `get_keys/{0,1}`) live on the live interpreted process, served against
+// `Process::pdict_*` by `dispatch_pdict_intercept` on the CallExt path. The
+// pdict BIFs are also *registered* in the static BifTable -- as misroute
+// stubs that raise `error:dream_pdict_misroute` -- for `is_builtin/3` BEAM
+// compat and IR-lowering bookkeeping. The dynamic-apply sites (`Apply` /
+// `ApplyLast` opcodes, the external-fun `call_fun` branch, the
+// `erlang:apply/2,3` intercepts) consulted the registries first, so a pdict
+// call routed via apply resolved to the stub and RAISED where OTP serves the
+// dictionary. erl_eval routes every shell call through apply, so the gap made
+// `put(foo, bar).` in the `dream erl` REPL raise -- a BEAM divergence.
+//
+// `dispatch_pdict_bif_for_apply` (the `&mut self.process` sibling of
+// `dispatch_runtime_bif_for_apply`) closes the gap at all five sites. Each
+// fixture passes the target module atom as a RUNTIME ARGUMENT so OTP 29 erlc
+// cannot constant-fold the dynamic call into a `call_ext` (verified via
+// `erlc -S`: the shapes emit `{apply,N}`, `{apply_last,N,D}`, `call_fun2`,
+// and `call_ext apply/{2,3}` respectively).
+//
+// OTP return shapes probed empirically against OTP 29.0.1:
+//   put(K,V) new -> undefined; put(K,V) existing -> old value
+//   get(K) hit -> value; get(K) miss -> undefined
+//   erase(K) hit -> value; erase(K) miss -> undefined
+
+/// An atom term from a UTF-8 name.
+fn atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom"))
+}
+
+/// A single-element list `[T]`.
+fn list1(t: Term) -> Term {
+    Term(Repr::Cons(Box::new((t, Term(Repr::Nil)))))
+}
+
+/// `Apply` opcode (non-tail): `M:put(...)` and `M:get(...)` both emit
+/// `{apply, N}`. The get result feeds an arithmetic op, pinning the read in
+/// non-tail position. Round-trips a put + get back through the live pdict.
+#[test]
+fn pdict_round_trip_via_apply_opcode() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-apply-op");
+    compile(
+        &erlc,
+        &dir,
+        "pd_apply_op",
+        "-module(pd_apply_op).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             M:put(counter, 41),\n\
+             V = M:get(counter),\n\
+             V + 1.\n",
+    );
+    let value = drive_caller_with_args(&dir, "pd_apply_op", vec![erlang_atom()]);
+    match &value.0 {
+        Repr::Int(n) => assert_eq!(*n, 42, "Apply opcode: get(counter) + 1 must be 42"),
+        other => panic!("Apply opcode: expected 42, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ApplyLast` opcode (tail): a `phash2` call before the tail `M:get/1`
+/// forces a live Y-frame, so the read emits `{apply_last, 1, 1}` (dealloc 1).
+#[test]
+fn pdict_round_trip_via_apply_last_opcode() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-applylast");
+    compile(
+        &erlc,
+        &dir,
+        "pd_applylast",
+        "-module(pd_applylast).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             M:put(slot, ready),\n\
+             _ = erlang:phash2(M),\n\
+             M:get(slot).\n",
+    );
+    let value = drive_caller_with_args(&dir, "pd_applylast", vec![erlang_atom()]);
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "ready",
+            "ApplyLast opcode: get(slot) must return 'ready'"
+        ),
+        other => panic!("ApplyLast opcode: expected 'ready', got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `call_fun` external-fun branch: `fun M:put/2` / `fun M:get/1` with runtime
+/// M go through `erlang:make_fun/3` + `call_fun2`; the closure dispatch
+/// resolves the external pdict MFA at call time.
+#[test]
+fn pdict_round_trip_via_external_fun_call() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-extfun");
+    compile(
+        &erlc,
+        &dir,
+        "pd_extfun",
+        "-module(pd_extfun).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             Fput = fun M:put/2,\n\
+             Fget = fun M:get/1,\n\
+             Fput(key1, hello),\n\
+             case Fget(key1) of V -> V end.\n",
+    );
+    let value = drive_caller_with_args(&dir, "pd_extfun", vec![erlang_atom()]);
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "hello",
+            "call_fun (external): get(key1) must return 'hello'"
+        ),
+        other => panic!("call_fun (external): expected 'hello', got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:apply/2` intercept: an external `fun M:get/1` applied with a
+/// RUNTIME args list stays `{call_ext, 2, apply/2}` (a literal list folds to
+/// `call_fun2`). This is erl_eval's path for `apply(fun erlang:get/1, [K]).`
+#[test]
+fn pdict_round_trip_via_apply2_intercept() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-apply2");
+    compile(
+        &erlc,
+        &dir,
+        "pd_apply2",
+        "-module(pd_apply2).\n\
+         -export([run/2]).\n\
+         run(M, GetArgs) ->\n\
+             Fput = fun M:put/2,\n\
+             Fput(box, 7),\n\
+             Fget = fun M:get/1,\n\
+             V = erlang:apply(Fget, GetArgs),\n\
+             {ok, V}.\n",
+    );
+    let value = drive_caller_with_args(&dir, "pd_apply2", vec![erlang_atom(), list1(atom("box"))]);
+    match &value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+            (Repr::Atom(k), Repr::Int(n)) => {
+                assert_eq!(k.atom().as_str(), "ok");
+                assert_eq!(*n, 7, "apply/2: get(box) must return 7");
+            }
+            _ => panic!("apply/2: expected {{ok, 7}}, got {value:?}"),
+        },
+        other => panic!("apply/2: expected 2-tuple, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:apply/3` intercept: `erlang:apply(M, put, PutArgs)` with a RUNTIME
+/// args list stays `{call_ext, 3, apply/3}` (a literal list folds to the
+/// `apply` opcode). Round-trips put through apply/3, reads back via the
+/// `apply` opcode.
+#[test]
+fn pdict_round_trip_via_apply3_intercept() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-apply3");
+    compile(
+        &erlc,
+        &dir,
+        "pd_apply3",
+        "-module(pd_apply3).\n\
+         -export([run/2]).\n\
+         run(M, PutArgs) ->\n\
+             erlang:apply(M, put, PutArgs),\n\
+             V = erlang:apply(M, get, [pin]),\n\
+             {got, V}.\n",
+    );
+    // PutArgs = [pin, done] -- runtime so apply/3 does not fold.
+    let put_args = Term(Repr::Cons(Box::new((
+        atom("pin"),
+        Term(Repr::Cons(Box::new((atom("done"), Term(Repr::Nil))))),
+    ))));
+    let value = drive_caller_with_args(&dir, "pd_apply3", vec![erlang_atom(), put_args]);
+    match &value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+            (Repr::Atom(k), Repr::Atom(v)) => {
+                assert_eq!(k.atom().as_str(), "got");
+                assert_eq!(
+                    v.atom().as_str(),
+                    "done",
+                    "apply/3: get(pin) must return 'done'"
+                );
+            }
+            _ => panic!("apply/3: expected {{got, done}}, got {value:?}"),
+        },
+        other => panic!("apply/3: expected 2-tuple, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pdict semantics through apply: `put` returns the prior value (or
+/// `undefined`), `erase` returns the value (or `undefined`), `get_keys/0`
+/// lists all keys, `get/0` lists all `{K,V}` pairs. Probed against OTP
+/// 29.0.1. All calls route through the `apply` opcode (runtime M).
+#[test]
+fn pdict_return_shapes_match_otp_via_apply() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-shapes");
+    compile(
+        &erlc,
+        &dir,
+        "pd_shapes",
+        "-module(pd_shapes).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             P0 = M:put(k, v1),\n\
+             P1 = M:put(k, v2),\n\
+             E1 = M:erase(k),\n\
+             Emiss = M:erase(k),\n\
+             {P0, P1, E1, Emiss}.\n",
+    );
+    let value = drive_caller_with_args(&dir, "pd_shapes", vec![erlang_atom()]);
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 4-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 4);
+    // P0: put of a new key returns 'undefined'.
+    match &elems[0].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undefined", "put(new) must be undefined"),
+        other => panic!("put(new) must be undefined, got {other:?}"),
+    }
+    // P1: put of an existing key returns the prior value 'v1'.
+    match &elems[1].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "v1", "put(existing) must return prior"),
+        other => panic!("put(existing) must return 'v1', got {other:?}"),
+    }
+    // E1: erase of a present key returns its value 'v2'.
+    match &elems[2].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "v2", "erase(hit) must return value"),
+        other => panic!("erase(hit) must return 'v2', got {other:?}"),
+    }
+    // Emiss: erase of an absent key returns 'undefined'.
+    match &elems[3].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "erase(miss) must be undefined"
+        ),
+        other => panic!("erase(miss) must be undefined, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// KNOWN GAP (ignored): pdict via a native higher-order BIF. An external
+/// `fun erlang:erase/1` / `get/1` dispatched through `lists:foreach` /
+/// `lists:map` does NOT reach the live process dictionary -- it routes into
+/// the BifTable misroute stub and raises, where C BEAM serves the dictionary.
+/// This is a sixth dynamic-dispatch path, distinct from the five
+/// `dispatch_runtime_bif_for_apply` siblings this chunk wired. It is NOT a
+/// simple pre-check in `ProcessImpl::apply_fun_inner`: `lists:foreach/2` is a
+/// native HO BIF whose `apply_fun` call is wrapped by the scheduler-side
+/// `BifProcess` impl, so the external fun never reaches the interp-level
+/// intercept point. Closing it needs its own investigation of the HO-BIF
+/// apply_fun dispatch path; the runtime-state intercepts have the same gap.
+/// Rides the backlog entry "Interp-level intercepts unreachable via dynamic
+/// apply" (extended to cover pdict). OTP 29.0.1 expected: `[1, undefined]`.
+#[test]
+#[ignore = "HO-BIF apply_fun pdict gap -- backlog: interp-level intercepts unreachable via dynamic apply"]
+fn pdict_via_higher_order_bif_apply_fun() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pdict-hofun");
+    compile(
+        &erlc,
+        &dir,
+        "pd_hofun",
+        "-module(pd_hofun).\n\
+         -export([run/1]).\n\
+         run(M) ->\n\
+             M:put(a, 1),\n\
+             M:put(b, 2),\n\
+             Ferase = fun M:erase/1,\n\
+             lists:foreach(Ferase, [b]),\n\
+             Fget = fun M:get/1,\n\
+             lists:map(Fget, [a, b]).\n",
+    );
+    // OTP 29.0.1: a=1 (live), b=undefined (erased through the HO-BIF fun).
+    // The `M:put/2` calls go through the (already-wired) apply opcode; the
+    // `fun M:erase/1` / `fun M:get/1` dispatched by lists:foreach / lists:map
+    // exercise the apply_fun_inner external-fun path.
+    let value = drive_caller_with_args(&dir, "pd_hofun", vec![erlang_atom()]);
+    let mut got: Vec<i64> = Vec::new();
+    let mut undefined_seen = false;
+    let mut cur = &value;
+    while let Repr::Cons(pair) = &cur.0 {
+        match &pair.0.0 {
+            Repr::Int(n) => got.push(*n),
+            Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+                got.push(-1);
+                undefined_seen = true;
+            }
+            other => panic!("list element must be int or 'undefined', got {other:?}"),
+        }
+        cur = &pair.1;
+    }
+    assert_eq!(
+        got,
+        vec![1, -1],
+        "HO-BIF pdict: lists:map(fun erlang:get/1, [a,b]) after erasing b \
+         must be [1, undefined]"
+    );
+    assert!(undefined_seen, "erased key b must read as 'undefined'");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -52,21 +52,17 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Dynamic-apply pdict intercept wiring** (NOT started -- the named
-next item after the 2026-06-12 parallel batch paused). The pdict
-registration fix made all seven pdict BIFs visible to the BifTable,
-so the five dynamic-apply sites (`Apply`/`ApplyLast` opcodes,
-call_fun external-fun branch, erlang:apply/2 + /3 intercepts) now
-run the stub bodies -- a typed `error:dream_pdict_misroute` instead
-of the pre-fix VM panic, but still a BEAM divergence: `put(foo,
-bar).` in the REPL raises where OTP serves the pdict. DoD: route the
-pdict intercept at the same five sites `dispatch_runtime_bif_for_apply`
-covers (sibling helper -- the pdict intercept needs `&mut
-self.process`); failing tests first per dispatch site (the
-`erlang_runtime_bifs.rs` dynamic-apply fixtures are the template);
-REPL `put/get/erase` round-trip works; re-check the evaluator-death
-shell wedge afterward. Full detail in `backlog.md` ("interp-level
-intercepts unreachable via dynamic apply").
+**Pick the next item from `backlog.md`.** The dynamic-apply pdict
+intercept wiring just completed (see *Last completed*). Candidate
+follow-on in the same class: extend the dynamic-apply intercept
+sweep to the other interp-level families (code / init / file / port
+/ persistent_term), and the HO-BIF `apply_fun` gap the pdict fix
+surfaced (an external `fun erlang:erase/1` dispatched by a native HO
+BIF still raises -- the scheduler-side `BifProcess::apply_fun` wraps
+the dispatch, so the interp-level intercept is bypassed; ignored test
+`pdict_via_higher_order_bif_apply_fun` reproduces it). Both ride the
+"interp-level intercepts unreachable via dynamic apply" backlog
+entry.
 
 ## Up next
 
@@ -80,6 +76,28 @@ intercepts unreachable via dynamic apply").
    `mix release --mode embedded` flow once Chain A AC lands.
 
 ## Last completed
+
+**Dynamic-apply pdict intercept wiring (2026-06-12).** Routed the
+seven pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+`get_keys/{0,1}`) through all five dynamic-apply dispatch sites via
+`Dispatcher::dispatch_pdict_bif_for_apply` (the `&mut self.process`
+sibling of `dispatch_runtime_bif_for_apply`): the `Apply`/`ApplyLast`
+opcodes, the call_fun external-fun branch, and the erlang:apply/2 +
+/3 intercepts. The check is placed BEFORE the static BifTable lookup
+at each site so it preempts the misroute stub (all seven pdict BIFs
+are registered as `error:dream_pdict_misroute` stubs for is_builtin/3
++ IR-lowering bookkeeping). Six red-before-green fixtures in
+`erlang_runtime_bifs.rs`, one per site (module atom passed as a
+runtime spawn arg to defeat erlc constant-folding; opcode shapes
+verified via `erlc -S`). `dream erl` now serves
+`put/get/erase/get_keys` with OTP-correct values and the
+evaluator-death shell wedge is RESOLVED (shell stays responsive,
+`halt().` exits cleanly without `timeout -k`). Three stale interp
+comments + the stdlib pdict section comment resynced. Fresh-eyes
+reviewed. KNOWN GAP (ignored test + backlog): the HO-BIF
+`apply_fun` path -- an external `fun erlang:erase/1` dispatched by a
+native HO BIF -- still raises; the scheduler-side `BifProcess::apply_fun`
+wraps the dispatch around the interp-level intercept point.
 
 **Parallel backlog batch (3 waves, 2026-06-12), all integrated,
 preflight green.** Concurrency cap now **2 agents** (maintainer

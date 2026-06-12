@@ -4929,14 +4929,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // BIF wins so the boot does not die on the first
         // `fun lists:member/2` invoked through a HO path.
         //
-        // Known gap: runtime-state intercepts (`dispatch_runtime_bif`:
-        // system_info, memory, ...) are NOT reachable here -- this helper
-        // has no `ProcessBifCtx`, so a `fun erlang:system_info/1`
-        // dispatched by a native HO BIF still routes into the stub and
-        // raises undef. The five proc_ctx-bearing dynamic-apply sites
-        // route them via `dispatch_runtime_bif_for_apply`; this one rides
-        // the backlog entry "Interp-level intercepts unreachable via
-        // dynamic apply".
+        // Known gap: interp-level intercepts -- runtime-state
+        // (`dispatch_runtime_bif`: system_info, memory, ...) AND the pdict
+        // MFAs -- are NOT reachable through this external-fun path. A
+        // `fun erlang:system_info/1` or `fun erlang:erase/1` dispatched by a
+        // native HO BIF (`lists:foreach`, `maps:map`, ...) routes into the
+        // BifTable stub and raises (undef / dream_pdict_misroute). The five
+        // proc_ctx-bearing dynamic-apply sites route both families
+        // (`Dispatcher::dispatch_pdict_bif_for_apply` +
+        // `dispatch_runtime_bif_for_apply`), but the HO-BIF path is more
+        // involved: the scheduler-side `BifProcess::apply_fun` wraps the
+        // dispatch, so a pre-check here does not fire. Closing it needs its
+        // own investigation; rides the backlog entry "Interp-level intercepts
+        // unreachable via dynamic apply" (extended to cover pdict).
         if closure.fun_label == u32::MAX {
             let bif_table = match self.bif_table.as_ref() {
                 Some(b) => Arc::clone(b),
@@ -6999,12 +7004,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Callers must have already verified `is_pdict_intercept(func_name, arity)`
     /// returns true (the unmatched arm panics).
     ///
-    /// The /0 forms have no BIF-table entries (they need process state and
-    /// cannot be expressed as stateless BIFs). The /1+ forms have BIF-table
-    /// registrations kept for IR-lowering BifRef (`get/1`) and
-    /// `erlang:is_builtin/3` BEAM compat (`get/1`, `put/2`); their bodies
-    /// are `unreachable!()` because this intercept always fires before
-    /// `bif_table.dispatch` / `bif_table.lookup` is reached.
+    /// All seven pdict MFAs have BIF-table registrations -- misroute stubs
+    /// kept for IR-lowering BifRef (`get/1`) and `erlang:is_builtin/3` /
+    /// `function_exported/3` BEAM compat. Those stubs cannot serve the call (a
+    /// pure `#[bif]` body has no process handle), so they raise
+    /// `error:dream_pdict_misroute`; this intercept fires before
+    /// `bif_table.dispatch` / `bif_table.lookup` is reached on the CallExt
+    /// path, and `dispatch_pdict_bif_for_apply` does the same at the
+    /// dynamic-apply sites, so the stubs stay unreached in practice.
     /// OTP: `bif.c` get_0 / get_1 / put_2 / erase_0 / erase_1 / get_keys_0 /
     /// get_keys_1 in `erts/emulator/beam/bif.c`.
     fn dispatch_pdict_intercept(&mut self, func_name: &str, arity: u32) {
@@ -7531,6 +7538,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Process-dictionary dispatch for the dynamic-apply sites -- the
+    /// `&mut self.process` sibling of [`Self::dispatch_runtime_bif_for_apply`].
+    ///
+    /// The seven pdict MFAs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+    /// `get_keys/{0,1}`) live on the interpreted process, served by
+    /// `dispatch_pdict_intercept` on the CallExt path. The dynamic sites
+    /// (`Apply` / `ApplyLast` opcodes, the external-fun `call_fun` branch, the
+    /// `erlang:apply/2,3` intercepts) resolved MFAs through the BIF registries
+    /// and module table only, so a pdict call routed via apply fell through to
+    /// the `dreamvm-bif-erlang` registration stub, which raises
+    /// `error:dream_pdict_misroute` (a pure `#[bif]` body has no process
+    /// handle, so the stub cannot serve the call). erl_eval routes every shell
+    /// call through apply, so the gap made `put(foo, bar).` in the `dream erl`
+    /// REPL raise where OTP serves the dictionary -- a BEAM divergence.
+    ///
+    /// A separate helper from `dispatch_runtime_bif_for_apply` because the
+    /// pdict ops need `&mut self.process` (`put` / `erase` mutate the
+    /// dictionary) whereas the runtime-info dispatcher does not. Returns
+    /// `Some(value)` for a recognised pdict MFA (pdict ops never raise --
+    /// `put` / `get` / `erase` accept any term as key/value), `None` otherwise
+    /// so the caller falls through unchanged.
+    ///
+    /// Takes `args` as a slice (not from x_regs) so the apply sites can hold
+    /// the expanded argument list before any register splat, matching the
+    /// runtime-info sibling.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` -- `get_0`, `get_1`, `put_2`,
+    /// `erase_0`, `erase_1`, `get_keys_0`, `get_keys_1`.
+    fn dispatch_pdict_bif_for_apply(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        args: &[Term],
+    ) -> Option<Term> {
+        if module_name != "erlang" {
+            return None;
+        }
+        match (func_name, arity) {
+            ("get", 0) => Some(self.process.pdict_to_list()),
+            ("get", 1) => Some(self.process.pdict_get(&args[0])),
+            ("put", 2) => Some(self.process.pdict_put(args[0].clone(), args[1].clone())),
+            ("erase", 0) => Some(self.process.pdict_erase_all()),
+            ("erase", 1) => Some(self.process.pdict_erase(&args[0])),
+            ("get_keys", 0) => Some(self.process.pdict_keys()),
+            ("get_keys", 1) => Some(self.process.pdict_keys_for_value(&args[0])),
+            _ => None,
+        }
+    }
+
     /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
     /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
     /// `erts_internal:*` forms that back them.
@@ -7897,6 +7954,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let eff_arity = expanded.len() as u32;
         let target_mod_name = m_idx.atom().as_str().to_owned();
         let target_fun_name = f_idx.atom().as_str().to_owned();
+        // Pdict intercept: the seven `erlang:{get,put,erase,get_keys}` MFAs
+        // live on the live process, served against `self.process.pdict_*`.
+        // Checked BEFORE the BIF lookup below because the pdict BIFs ARE
+        // registered in the static BifTable (as misroute stubs for
+        // is_builtin/3 + IR-lowering bookkeeping); without this the lookup
+        // resolves `static_bif_ref` to the stub and dispatches it, raising
+        // `error:dream_pdict_misroute`. Mirrors the CallExt ordering, where
+        // `dispatch_pdict_intercept` runs before `bif_table.dispatch`.
+        if let Some(value) = self.dispatch_pdict_bif_for_apply(
+            &target_mod_name,
+            &target_fun_name,
+            eff_arity,
+            &expanded,
+        ) {
+            trace_dispatch(
+                trace_label,
+                &target_mod_name,
+                &target_fun_name,
+                eff_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
         // Module-level intercepts: check before BIF lookup and autoload so
         // we short-circuit without loading the target module's beam.
         // `standard_error:start_link/0` -> `ignore` (see
@@ -8331,6 +8411,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if proper && args.len() as u32 == closure.arity {
                 let mod_name = closure.module.atom().as_str().to_owned();
                 let fun_name = closure.function.atom().as_str().to_owned();
+                // Pdict intercept (apply/2 external fun): a `fun erlang:put/2`
+                // built at runtime and applied via apply/2 must reach the live
+                // process dictionary, not the misroute stub. See
+                // `dispatch_pdict_bif_for_apply`.
+                if let Some(value) =
+                    self.dispatch_pdict_bif_for_apply(&mod_name, &fun_name, closure.arity, &args)
+                {
+                    trace_dispatch(
+                        trace_label,
+                        &mod_name,
+                        &fun_name,
+                        closure.arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    return Some(self.finish_intercept_value(value, is_tail));
+                }
                 if let Some(rt_result) =
                     self.dispatch_runtime_bif_for_apply(&mod_name, &fun_name, closure.arity, &args)
                 {
@@ -8635,11 +8731,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         }
         // Pdict intercept: erlang:{get,put,erase,get_keys}. All arities are
-        // handled here before the BIF table is consulted. The /0 forms have
-        // no BIF-table entries. The /1+ forms have BIF-table entries whose
-        // registrations are kept for IR-lowering BifRef (get/1) and
-        // erlang:is_builtin/3 BEAM compat (get/1, put/2); their bodies are
-        // unreachable!() because this intercept always fires first.
+        // handled here before the BIF table is consulted. All seven MFAs have
+        // BIF-table registrations kept for IR-lowering BifRef (get/1) and
+        // erlang:is_builtin/3 / function_exported/3 BEAM compat; the
+        // registered bodies are misroute stubs that raise
+        // dream_pdict_misroute (a pure #[bif] body has no process handle), so
+        // this intercept must fire first. The dynamic-apply sites route pdict
+        // via dispatch_pdict_bif_for_apply for the same reason.
         // Helper is shared with op_call_ext_only's tail-call path.
         if module_name == "erlang" && Self::is_pdict_intercept(func_name, dest.arity) {
             self.dispatch_pdict_intercept(func_name, dest.arity);
@@ -10673,11 +10771,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Route a `Bif0` opcode dispatching the zero-arg pdict BIFs
     /// (`erlang:get/0`, `erlang:erase/0`, `erlang:get_keys/0`) through
-    /// `self.process.pdict_*` instead of the BifTable stubs (which
-    /// return `undefined` without observing or mutating per-process
-    /// state). Returns `Some(result)` if the call was a pdict BIF and
-    /// has been handled; `None` to fall through to the regular BIF
-    /// table. Iter 43.
+    /// `self.process.pdict_*` instead of the BifTable stubs (which cannot
+    /// observe or mutate per-process state and so raise
+    /// `error:dream_pdict_misroute`). Returns `Some(result)` if the call was
+    /// a pdict BIF and has been handled; `None` to fall through to the
+    /// regular BIF table. Iter 43.
     fn try_pdict_bif_0(&mut self, mod_name: &str, fun_name: &str) -> Option<Term> {
         if mod_name != "erlang" {
             return None;
@@ -12498,7 +12596,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if closure.fun_label == u32::MAX {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
-            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, arity) {
+            // Pdict intercept (external-fun call): checked before the static
+            // BifTable lookup because the pdict BIFs ARE registered there as
+            // misroute stubs; a `fun erlang:put/2` applied via call_fun must
+            // reach the live process dictionary. See
+            // `dispatch_pdict_bif_for_apply`.
+            let pdict_value = {
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                self.dispatch_pdict_bif_for_apply(&mod_name, &fun_name, arity, &args)
+            };
+            if let Some(value) = pdict_value {
+                trace_dispatch(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                    DispatchOutcome::Intercept,
+                );
+                self.process.x_regs[0] = value;
+                self.process.ip += 1;
+            } else if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, arity) {
                 trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Bif);
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
@@ -12789,7 +12908,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity_usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
+        // Pdict intercept (Apply opcode): checked before the static BifTable
+        // lookup because the pdict BIFs ARE registered there as misroute
+        // stubs; `apply(erlang, put, [K, V])` must reach the live process
+        // dictionary. See `dispatch_pdict_bif_for_apply`. Apply is non-tail:
+        // result lands in X[0], IP advances (mirrors the native-BIF arm).
+        if let Some(value) =
+            self.dispatch_pdict_bif_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+        {
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Intercept,
+            );
+            self.process.x_regs[0] = value;
+            self.process.ip += 1;
+        } else if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
             trace_dispatch(
                 "Apply",
                 &mod_name_str,
@@ -13068,6 +13204,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             false
         };
+        // Pdict intercept (ApplyLast opcode, tail): checked before the
+        // dealloc + static BifTable dispatch below because the pdict BIFs ARE
+        // registered there as misroute stubs (so `is_native_bif` is true and
+        // the runtime-bif arm below is skipped). A tail `apply(erlang, get,
+        // [K])` must reach the live process dictionary. See
+        // `dispatch_pdict_bif_for_apply`. Mirrors the native-BIF tail arms:
+        // deallocate the caller's Y-slots, then return through the frame.
+        {
+            let args: Vec<Term> = (0..arity_usize)
+                .map(|i| self.process.x_regs[i].clone())
+                .collect();
+            if let Some(value) =
+                self.dispatch_pdict_bif_for_apply(&mod_name_str, &fun_name_str, *arity, &args)
+            {
+                trace_dispatch(
+                    "ApplyLast",
+                    &mod_name_str,
+                    &fun_name_str,
+                    *arity,
+                    DispatchOutcome::Intercept,
+                );
+                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                self.process.x_regs[0] = value;
+                return self.tail_return_step();
+            }
+        }
         // Runtime-state intercept (system_info, memory, statistics, ...):
         // the dispatcher CallExt consults, reachable here so erl_eval's
         // tail `apply(erlang, F, As)` works in the shell. Checked before
