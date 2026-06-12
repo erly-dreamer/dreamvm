@@ -156,10 +156,19 @@ is deferred.
   Equality is split per OTP: `==`/`/=` are ARITHMETIC (number-coercing,
   `1 == 1.0` is true) via `Term::cmp_equiv_eq` (OTP `CMP_EQ`,
   `erl_db_util.h:47`); `=:=`/`=/=` are EXACT (no coercion, `1 =:= 1.0` is
-  false) via `Term`'s `PartialEq`. Ordering guards (`<`/`>`/`=<`/`>=`) use
-  BEAM total term order via `Term`'s `Ord` (number < atom < reference < fun <
-  port < pid < tuple < map < nil < list < binary; arithmetic order within
-  numbers). Head patterns: wildcard `_`, variable `$N`, literal, tuple.
+  false) via `Term`'s `PartialEq`. Ordering guards (`<`/`>`/`=<`/`>=`) use the
+  ARITHMETIC order via the `arith_cmp` helper (OTP's `erts_cmp(A, B, 0, 0)`,
+  the `exact=0` form): two NUMBERS compare by VALUE, so `1` and `1.0` are
+  EQUAL (`1 < 1.0` is false, `1 =< 1.0` is true), while cross-type pairs
+  follow the standard term-type rank (number < atom < reference < fun < port <
+  pid < tuple < map < nil < list < binary). `arith_cmp` short-circuits the
+  mixed int/float numeric tie via `Term::cmp_equiv_eq` and otherwise delegates
+  to `Term`'s `Ord` (the total order, which agrees with the arithmetic order
+  for unequal-value or cross-type pairs); `min/2`/`max/2` share the same
+  `arith_cmp` home. OTP: `guard_tab[]` points the comparators at
+  `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`), each
+  `CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE` (`erl_utils.h:125-130`). Head patterns:
+  wildcard `_`, variable `$N`, literal, tuple.
   List construction in expr position (`dmc_list`, `erl_db_util.c:4269`,
   dispatched from `dmc_expr` line 5610) compiles EACH element recursively
   via the same expression compiler, for both proper and improper lists, in
@@ -262,16 +271,14 @@ is deferred.
   **Known semantic divergences** (probed on OTP 29.0.1, queued in
   `backlog.md`): OTP body evaluation runs under `do_catch` and
   substitutes `'EXIT'` per failing instruction while keeping the row
-  (DREAM excludes the row). Separately, the ordering comparators
-  (`<`/`>`/`=<`/`>=`) compare via `Term: Ord` (the BEAM total order, which
-  breaks a mixed int/float tie `1 < 1.0`), whereas OTP's match-spec
-  comparators use the ARITHMETIC `erts_cmp` where `1` and `1.0` are equal
-  (probed: OTP `[{'<','$1',1.0}]` over `{1}` selects nothing). `min/2`/`max/2`
-  side-step this by using `cmp_equiv_eq` for the tie and `Ord` otherwise, so
-  they match OTP exactly; the comparator divergence itself is a separate
-  pre-existing bug (recorded in `backlog.md`). The `matchTrue` truthiness
-  divergence and the `and`/`or` short-circuit + guard-compiled-operand
-  divergences are RESOLVED (truth-semantics chunk).
+  (DREAM excludes the row). The `matchTrue` truthiness divergence, the
+  `and`/`or` short-circuit + guard-compiled-operand divergences (truth-
+  semantics chunk), and the ordering-comparator arithmetic-vs-total-order
+  divergence (comparator-arithmetic chunk) are all RESOLVED. The comparators
+  (`<`/`>`/`=<`/`>=`) now use the arithmetic order via `arith_cmp`
+  (`erts_cmp(A,B,0,0)`): a mixed int/float numeric tie is EQUAL, matching OTP
+  (`[{'<','$1',1.0}]` over `{1}` selects nothing, `[{'=<','$1',1.0}]` selects
+  `1`); `min/2`/`max/2` share the same `arith_cmp` home.
 - **`Guard::IsBinary`/`IsBitstring` vs OTP bitstring semantics.** Both test
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
   for non-byte-aligned bitstrings while `is_bitstring/1` is the superset; the
@@ -355,8 +362,17 @@ is deferred.
       handles Phoenix.Tracker `not_in/2` `{rep}` guards (B5 chunk).
 - [x] Guard `==`/`/=` are arithmetic (number-coercing) and `=:=`/`=/=` are
       exact, split per OTP (previously collapsed). `==` reuses
-      `Term::cmp_equiv_eq`; `=:=` uses `Term`'s `PartialEq`. Ordering guards
-      use BEAM total term order (`Term`'s `Ord`), verified to match.
+      `Term::cmp_equiv_eq`; `=:=` uses `Term`'s `PartialEq`.
+- [x] Ordering comparators (`<`/`>`/`=<`/`>=`) use the ARITHMETIC order
+      (`erts_cmp(A,B,0,0)`, `exact=0`) via the `arith_cmp` helper, NOT the BEAM
+      total order: a mixed int/float numeric tie (`1` vs `1.0`) is EQUAL, so
+      `1 < 1.0` is false and `1 =< 1.0` is true (previously a silent wrong
+      result under `Term: Ord`). Cross-type pairs still follow the term-type
+      rank. `min/2`/`max/2` share `arith_cmp`. OTP: `guard_tab[]` ->
+      `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`),
+      `CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE` (`erl_utils.h:125-130`).
+      Probed live vs OTP 29.0.1; 5 oracle entries + 7 unit/oracle tests;
+      red-before-green confirmed.
 - [x] `is_integer`/`is_number` guards match stored bignums. Under DREAM's
       eager-demote invariant `Repr::BigInt` only holds out-of-i64-range values,
       so both guard arms include `Repr::BigInt`; previously a stored `1 bsl 65`
@@ -473,7 +489,10 @@ is deferred.
   variadic `and`/`or`, `andalso`/`orelse` passthrough, strict `not`/`xor`)
   + 5 `dmc_list` list-construction entries (bound-value substitution in
   proper/improper lists, call-form elements, guard-position list compare,
-  and bare-tuple/unbound-var elements raising `badarg`),
+  and bare-tuple/unbound-var elements raising `badarg`)
+  + 5 comparator-arithmetic entries (`<`/`>`/`=<`/`>=` int-vs-equal-float
+  numeric tie + an unequal-value cross-int/float order, proving the
+  arithmetic `erts_cmp(exact=0)` order rather than the BEAM total order),
   every `otp_verification` script run verbatim on OTP 29.0.1). The artifact is parsed and pinned to
   OTP 29.0.1 by the `ets_oracle_artifact_matches` test; the B5 correctness
   vectors are also live-verified by `gen-ets-oracle` spot-checks 10-12.

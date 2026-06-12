@@ -2644,6 +2644,91 @@ fn oracle_guard_cross_type_atom_lt_tuple() {
     assert_eq!(term_to_list_vec(&r), vec![atom_term("matched")]);
 }
 
+// ---------------------------------------------------------------------------
+// Ordering comparators are ARITHMETIC (erts_cmp exact=0), not the BEAM total
+// order. A mixed int/float numeric tie (1 vs 1.0) is EQUAL, so `1 < 1.0` is
+// false and `1 =< 1.0` is true -- previously a silent wrong result under
+// `Term: Ord`. Cross-type ordering (number < atom) is preserved (see the
+// oracle_guard_cross_type_* tests above). Every expected value probed live on
+// OTP 29.0.1 via ets:match_spec_run; see the ets_oracle.toml entries
+// guard_{lt,le,gt,ge}_int_vs_equal_float_*.
+// ---------------------------------------------------------------------------
+
+/// Run `[{ {'$1','_'}, [{Op, '$1', Rhs}], [matched] }]` over a single-row
+/// ordered_set `{1, a}`; returns true iff the row is selected.
+fn select_cmp_row(op: &str, rhs: Term) -> bool {
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![atom_term(op), atom_term("$1"), rhs]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    !matches!(r.0, Repr::Nil)
+}
+
+#[test]
+fn oracle_guard_comparators_int_vs_equal_float_are_arithmetic() {
+    // OTP 29.0.1, row {1}: 1 and 1.0 are arithmetically equal, so the strict
+    // comparators are false and the non-strict ones are true.
+    let float_one = Term(Repr::Float(1.0));
+    assert!(
+        !select_cmp_row("<", float_one.clone()),
+        "1 < 1.0 must be false (arithmetic order)"
+    );
+    assert!(
+        !select_cmp_row(">", float_one.clone()),
+        "1 > 1.0 must be false (arithmetic order)"
+    );
+    assert!(
+        select_cmp_row("=<", float_one.clone()),
+        "1 =< 1.0 must be true (arithmetic order)"
+    );
+    assert!(
+        select_cmp_row(">=", float_one),
+        "1 >= 1.0 must be true (arithmetic order)"
+    );
+}
+
+#[test]
+fn oracle_guard_comparators_unequal_float_order_by_value() {
+    // OTP 29.0.1: unequal numeric values order by arithmetic value across
+    // int/float; the tie handling does not disturb this.
+    assert!(
+        select_cmp_row("<", Term(Repr::Float(2.0))),
+        "1 < 2.0 must be true"
+    );
+    assert!(
+        !select_cmp_row("<", Term(Repr::Float(0.5))),
+        "1 < 0.5 must be false"
+    );
+}
+
+#[test]
+fn oracle_guard_comparators_cross_type_term_order_preserved() {
+    // OTP 29.0.1: the arithmetic tie applies only between two NUMBERS. A
+    // number vs an atom still orders by the standard term-type rank
+    // (number < atom), so `1 < a` is true and `1 >= a` is false.
+    assert!(
+        select_cmp_row("<", atom_term("a")),
+        "1 < a must be true (number < atom)"
+    );
+    assert!(
+        select_cmp_row("=<", atom_term("a")),
+        "1 =< a must be true (number < atom)"
+    );
+    assert!(
+        !select_cmp_row(">=", atom_term("a")),
+        "1 >= a must be false (number < atom)"
+    );
+}
+
 #[test]
 fn oracle_bare_tuple_in_expr_position_raises_badarg() {
     // OTP: a bare {'$1','$2'} body raises badarg ("tuples are written

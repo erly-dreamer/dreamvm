@@ -912,13 +912,16 @@ expected_value = "[]"
 # ---------------------------------------------------------------------------
 # Cross-type term ordering in guards.
 #
-# Guard ordering operators (<, >, =<, >=) use BEAM's total term order:
+# Guard ordering operators (<, >, =<, >=) order by the standard term-type
+# rank for CROSS-TYPE pairs:
 #   number < atom < reference < fun < port < pid < tuple < map < nil
 #   < list < binary
-# (and arithmetic order within numbers, mixing int/float). So `1 < a` (number
-# < atom) and `a < {x}` (atom < tuple) are both true.
+# So `1 < a` (number < atom) and `a < {x}` (atom < tuple) are both true.
+# (Two NUMBERS of equal arithmetic value but different type -- 1 vs 1.0 --
+# are EQUAL under the comparators; see the arithmetic-order section below.)
 #
-# OTP source: erts/emulator/beam/utils.c compare_terms (the type-rank table).
+# OTP source: erts/emulator/beam/utils.c compare_terms (the type-rank table)
+# via erts_cmp(A, B, 0, 0).
 #
 # Verified against OTP 29.0.1:
 #   num_lt_atom=[matched]   atom_lt_tuple=[matched]
@@ -943,6 +946,79 @@ otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, {1, a}),
 [matched] = ets:select(T, [{{'_','$2'}, [{'<', '$2', {{x}}}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+# ---------------------------------------------------------------------------
+# Ordering comparators are ARITHMETIC (erts_cmp exact=0), NOT the BEAM total
+# order. The difference is ONLY on a mixed int/float numeric tie: under the
+# total order an equal-value int sorts before an equal-value float (so
+# `1 < 1.0` would be true), but OTP's match-spec `<`/`>`/`=<`/`>=` compare two
+# numbers by VALUE, so `1` and `1.0` are EQUAL -- `1 < 1.0` is FALSE and
+# `1 =< 1.0` is TRUE. DREAM previously used `Term: Ord` (the total order) and
+# returned the wrong result here: a SILENT divergence on pure-BEAM input.
+#
+# OTP source: erl_db_util.c guard_tab[] points <,>,=<,>= at
+# slt_2/sgt_2/sle_2/sge_2 (erl_bif_guard.c), each CMP_LT/CMP_GT/CMP_LE/CMP_GE
+# (erl_utils.h:125-130) over the arithmetic erts_cmp(A, B, 0, 0).
+#
+# Verified against OTP 29.0.1 via ets:match_spec_run (escript probe matrix):
+#   '<'  1 1.0 -> false   '=<' 1 1.0 -> true
+#   '>'  1 1.0 -> false   '>=' 1 1.0 -> true
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "guard_lt_int_vs_equal_float_is_false"
+bif = "select"
+description = "guard {'<','$1',1.0} does NOT match int 1: arithmetic order, 1 < 1.0 is false"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[] = ets:select(T, [{{'$1','_'}, [{'<', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "guard_le_int_vs_equal_float_is_true"
+bif = "select"
+description = "guard {'=<','$1',1.0} matches int 1: arithmetic order, 1 =< 1.0 is true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'$1','_'}, [{'=<', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+[[entries]]
+name = "guard_gt_int_vs_equal_float_is_false"
+bif = "select"
+description = "guard {'>','$1',1.0} does NOT match int 1: arithmetic order, 1 > 1.0 is false"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[] = ets:select(T, [{{'$1','_'}, [{'>', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "guard_ge_int_vs_equal_float_is_true"
+bif = "select"
+description = "guard {'>=','$1',1.0} matches int 1: arithmetic order, 1 >= 1.0 is true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'$1','_'}, [{'>=', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+[[entries]]
+name = "guard_lt_int_vs_unequal_float_orders_by_value"
+bif = "select"
+description = "guard {'<','$1',2.0} matches int 1: 1 < 2.0 by arithmetic value (cross-type int/float)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'$1','_'}, [{'<', '$1', 2.0}], [matched]}]).
 """
 expected_value = "[matched]"
 

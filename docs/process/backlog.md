@@ -1075,18 +1075,16 @@ direction already settled.
   (OTP runs `match_spec_run` in the calling process). See below for the
   comparator divergence this chunk surfaced.
 - **Match-spec ordering comparators use total-order, OTP uses
-  arithmetic `erts_cmp`.** `<`/`>`/`=<`/`>=` in match-spec guards/bodies
-  compare via DREAM's `Term: Ord` (the BEAM total order, which breaks a
-  mixed int/float numeric tie so `1 < 1.0`). OTP's match-spec comparators
-  (`sgt_2`/`slt_2`/...) wrap the ARITHMETIC `erts_cmp(A,B,0,0)` where `1`
-  and `1.0` are EQUAL: probed on 29.0.1, `[{'<','$1',1.0}]` over `{1}`
-  selects nothing and `[{'=<','$1',1.0}]` selects `1`. Pre-existing
-  (predates this chunk; surfaced while wiring `min/2`/`max/2`, which DO
-  match OTP by using `cmp_equiv_eq` for the tie). Fix = give the
-  comparator arms an arithmetic-order helper (the same tie-break
-  `min/max` use). Probe-first chunk; low blast radius (mixed int/float
-  match-spec comparisons are rare). Cite `erl_utils.h:125-130`
-  (`CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE`) + `erl_bif_guard.c` `sgt_2` etc.
+  arithmetic `erts_cmp`.** RESOLVED (comparator-arithmetic chunk). The
+  `<`/`>`/`=<`/`>=` guard/body comparators now use the arithmetic order
+  via an `arith_cmp` helper (`erts_cmp(A,B,0,0)`): a mixed int/float
+  numeric tie is EQUAL, so `1 < 1.0` is false and `1 =< 1.0` is true,
+  while cross-type pairs keep the standard term-type rank. `min/2`/`max/2`
+  share the same `arith_cmp` home. Probed live on OTP 29.0.1 (the full
+  `<`/`>`/`=<`/`>=`/`==`/`/=` x case matrix); red-before-green confirmed;
+  5 oracle entries + 7 unit/oracle tests; scope doc + DoD updated. Cited
+  `erl_utils.h:125-130` (`CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE`) +
+  `erl_bif_guard.c` `slt_2`/`sgt_2`/`sle_2`/`sge_2`.
 - **`xtask gen-ets-oracle` spot-checks are hardcoded 1-13.** An
   is_record spot-check (entry 14) would extend coverage; xtask was
   outside the is_record chunk's crate constraint.

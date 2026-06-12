@@ -1591,7 +1591,38 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
 // Guard evaluation
 // ---------------------------------------------------------------------------
 
+/// The ARITHMETIC ordering of two terms, matching OTP's match-spec
+/// comparators (`erts_cmp(a, b, 0, 0)` -- the `exact = 0` form).
+///
+/// This differs from DREAM's `Term: Ord` (the BEAM TOTAL order) on exactly
+/// one case: a mixed int/float numeric *tie*. Under the total order an
+/// equal-value integer sorts before an equal-value float (so `1 < 1.0`), but
+/// `erts_cmp(exact=0)` compares two numbers by VALUE, so `1` and `1.0` are
+/// EQUAL. For every other pair -- two numbers of unequal value, or any
+/// cross-type pair (number vs atom, etc.) -- the total order already agrees
+/// with the arithmetic order, so we fall through to `Ord`.
+///
+/// `Term::cmp_equiv_eq` is the canonical numeric-tie test (it returns `true`
+/// only for arithmetically-equal numbers and `=:=`-equal terms otherwise);
+/// the `min/2`/`max/2` arms use the same helper, so the comparators and
+/// min/max share one home for the arithmetic-tie semantics.
+///
+/// OTP source: `erl_db_util.c` `guard_tab[]` points `<`/`>`/`=<`/`>=` at
+/// `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`), each of which is
+/// `CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE` (`erl_utils.h:125-130`) over the
+/// arithmetic `erts_cmp(A, B, 0, 0)`. Probed live on OTP 29.0.1:
+/// `[{'<','$1',1.0}]` over `{1}` selects nothing; `[{'=<','$1',1.0}]`
+/// selects `1`.
+fn arith_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
+    if a.cmp_equiv_eq(b) {
+        std::cmp::Ordering::Equal
+    } else {
+        a.cmp(b)
+    }
+}
+
 fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) -> Option<bool> {
+    use std::cmp::Ordering;
     match g {
         // `==` / `/=` are ARITHMETIC (number-coercing): `1 == 1.0` is true.
         // Reuse `Term::cmp_equiv_eq`, the canonical OTP `==` helper in
@@ -1628,17 +1659,30 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             let bv = eval_expr(b, obj, bindings, env)?;
             Some(av != bv)
         }
+        // Ordering comparators use ARITHMETIC order (erts_cmp exact=0), NOT
+        // the BEAM total order: a mixed int/float numeric tie (`1` vs `1.0`)
+        // is EQUAL, so `1 < 1.0` is false and `1 =< 1.0` is true. Cross-type
+        // and unequal-value pairs fall through to the total order. See
+        // `arith_cmp` for the full citation.
         Guard::Lt(a, b) => {
-            Some(eval_expr(a, obj, bindings, env)? < eval_expr(b, obj, bindings, env)?)
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(arith_cmp(&av, &bv) == Ordering::Less)
         }
         Guard::Gt(a, b) => {
-            Some(eval_expr(a, obj, bindings, env)? > eval_expr(b, obj, bindings, env)?)
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(arith_cmp(&av, &bv) == Ordering::Greater)
         }
         Guard::Le(a, b) => {
-            Some(eval_expr(a, obj, bindings, env)? <= eval_expr(b, obj, bindings, env)?)
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(arith_cmp(&av, &bv) != Ordering::Greater)
         }
         Guard::Ge(a, b) => {
-            Some(eval_expr(a, obj, bindings, env)? >= eval_expr(b, obj, bindings, env)?)
+            let av = eval_expr(a, obj, bindings, env)?;
+            let bv = eval_expr(b, obj, bindings, env)?;
+            Some(arith_cmp(&av, &bv) != Ordering::Less)
         }
         // Type-test guards delegate to Term::is_* helpers -- the single source
         // of truth for type predicates, shared with the erlang:is_*/1 BIFs.
@@ -2046,21 +2090,15 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // OTP: min_2/max_2 (erl_bif_guard.c:475/481) use `CMP_GT`/`CMP_LT`
         // (erl_utils.h:125-130), which wrap `erts_cmp(A,B,0,0)` -- the
         // ARITHMETIC comparison where `1` and `1.0` are EQUAL (probed: OTP
-        // `min(1,1.0)` is `1`, the first arg). DREAM's `Term: Ord` is the BEAM
-        // total order, which differs from the arithmetic order ONLY on a
-        // mixed int/float numeric tie (it breaks `1` < `1.0`). So: when the
-        // two are arithmetically equal (`cmp_equiv_eq`), `CMP_GT`/`CMP_LT` are
-        // false and the FIRST arg wins; otherwise the total order agrees with
-        // the arithmetic order and `Ord` is exact.
-        //
-        // (The plain `<`/`>`/`=<`/`>=` match-spec guards have the same
-        // arithmetic-vs-total-order divergence on mixed numbers -- a separate
-        // pre-existing bug, recorded in plan.md / dreamvm-ets.md, not fixed
-        // here.)
+        // `min(1,1.0)` is `1`, the first arg). So the FIRST arg wins on a
+        // numeric tie. This is the SAME arithmetic order the `<`/`>`/`=<`/`>=`
+        // comparator guards use; `arith_cmp` is the shared home for it
+        // (`min(A,B) = A` unless `A > B` arithmetically; `max(A,B) = A`
+        // unless `A < B`).
         Expr::Min(a, b) => {
             let av = eval_expr(a, obj, bindings, env)?;
             let bv = eval_expr(b, obj, bindings, env)?;
-            Some(if !av.cmp_equiv_eq(&bv) && av > bv {
+            Some(if arith_cmp(&av, &bv) == std::cmp::Ordering::Greater {
                 bv
             } else {
                 av
@@ -2069,7 +2107,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::Max(a, b) => {
             let av = eval_expr(a, obj, bindings, env)?;
             let bv = eval_expr(b, obj, bindings, env)?;
-            Some(if !av.cmp_equiv_eq(&bv) && av < bv {
+            Some(if arith_cmp(&av, &bv) == std::cmp::Ordering::Less {
                 bv
             } else {
                 av
@@ -2761,6 +2799,10 @@ mod tests {
         Term(Repr::Int(n))
     }
 
+    fn float(f: f64) -> Term {
+        Term(Repr::Float(f))
+    }
+
     fn atom(s: &str) -> Term {
         Term(Repr::Atom(dreamvm_term::AtomIndex::pack(
             s.parse::<erly_symbols::Atom>().unwrap(),
@@ -2905,6 +2947,85 @@ mod tests {
         assert!(spec.run(&tuple(vec![int(5)])).is_some());
         assert!(spec.run(&tuple(vec![int(10)])).is_none());
         assert!(spec.run(&tuple(vec![int(15)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Ordering comparators use arithmetic order (erts_cmp(exact=0)), NOT the
+    // BEAM total order. The difference is ONLY on a mixed int/float numeric
+    // tie: under the total order an equal-value int sorts before an equal-
+    // value float, so `1 < 1.0` would be true; OTP's `sgt_2`/`slt_2`/... wrap
+    // `erts_cmp(A, B, 0, 0)` where `1` and `1.0` are EQUAL, so `1 < 1.0` is
+    // false and `1 =< 1.0` is true. Cross-type ordering (number vs atom)
+    // still follows the standard term order. Every expected value probed live
+    // on OTP 29.0.1 (escript over `ets:match_spec_run`).
+    //
+    // OTP source: `erl_db_util.c` `guard_tab[]` points the comparators at
+    // `sgt_2`/`slt_2`/`sge_2`/`sle_2` (`erl_bif_guard.c`), each of which is
+    // `CMP_GT`/`CMP_LT`/`CMP_GE`/`CMP_LE` (`erl_utils.h:125-130`) wrapping the
+    // arithmetic `erts_cmp(A, B, 0, 0)` (the `exact=0` form).
+    // -----------------------------------------------------------------------
+
+    /// Run a single-comparator spec `[{ {'$1'}, [{Op, '$1', Rhs}], ['$1'] }]`
+    /// against row `{V}`; `true` iff the row is selected.
+    fn cmp_row(op: &str, v: Term, rhs: Term) -> bool {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom(op), atom("$1"), rhs]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        spec.run(&tuple(vec![v])).is_some()
+    }
+
+    #[test]
+    fn cmp_int_vs_equal_float_is_arithmetic() {
+        // OTP 29.0.1, row {1}, RHS 1.0 (and the float-LHS mirror, row {1.0},
+        // RHS 1): the two numbers are arithmetically equal, so the strict
+        // comparators are false and the non-strict ones are true.
+        assert!(!cmp_row("<", int(1), float(1.0)), "1 < 1.0 must be false");
+        assert!(!cmp_row(">", int(1), float(1.0)), "1 > 1.0 must be false");
+        assert!(cmp_row("=<", int(1), float(1.0)), "1 =< 1.0 must be true");
+        assert!(cmp_row(">=", int(1), float(1.0)), "1 >= 1.0 must be true");
+
+        assert!(!cmp_row("<", float(1.0), int(1)), "1.0 < 1 must be false");
+        assert!(!cmp_row(">", float(1.0), int(1)), "1.0 > 1 must be false");
+        assert!(cmp_row("=<", float(1.0), int(1)), "1.0 =< 1 must be true");
+        assert!(cmp_row(">=", float(1.0), int(1)), "1.0 >= 1 must be true");
+    }
+
+    #[test]
+    fn cmp_int_vs_unequal_float_orders_by_value() {
+        // OTP 29.0.1: unequal numeric values order by arithmetic value
+        // regardless of int/float type.
+        assert!(cmp_row("<", int(1), float(2.0)), "1 < 2.0");
+        assert!(!cmp_row("<", int(2), float(1.0)), "not 2 < 1.0");
+        assert!(cmp_row(">", int(2), float(1.0)), "2 > 1.0");
+        assert!(cmp_row("=<", int(1), float(2.0)), "1 =< 2.0");
+        assert!(cmp_row(">=", int(2), float(1.0)), "2 >= 1.0");
+    }
+
+    #[test]
+    fn cmp_cross_type_preserves_term_order() {
+        // OTP 29.0.1: number < atom under the standard term order; the
+        // arithmetic tie only applies between two NUMBERS, so cross-type
+        // ordering is unchanged.
+        assert!(cmp_row("<", int(1), atom("a")), "1 < a (number < atom)");
+        assert!(!cmp_row("<", atom("a"), int(1)), "not a < 1");
+        assert!(cmp_row(">", atom("a"), int(1)), "a > 1");
+        assert!(cmp_row("=<", int(1), atom("a")), "1 =< a");
+        assert!(!cmp_row(">=", int(1), atom("a")), "not 1 >= a");
+        // Equal atoms: non-strict true, strict false.
+        assert!(cmp_row("=<", atom("a"), atom("a")), "a =< a");
+        assert!(cmp_row(">=", atom("a"), atom("a")), "a >= a");
+        assert!(!cmp_row("<", atom("a"), atom("a")), "not a < a");
+    }
+
+    #[test]
+    fn cmp_same_type_unchanged() {
+        // Same-type comparisons are untouched by the numeric-tie handling.
+        assert!(cmp_row("<", int(1), int(2)), "1 < 2");
+        assert!(!cmp_row("<", int(2), int(1)), "not 2 < 1");
+        assert!(cmp_row("<", float(1.0), float(2.0)), "1.0 < 2.0");
+        assert!(cmp_row("=<", int(1), int(1)), "1 =< 1");
+        assert!(!cmp_row("<", int(1), int(1)), "not 1 < 1");
     }
 
     // -----------------------------------------------------------------------
