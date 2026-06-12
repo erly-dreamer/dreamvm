@@ -1,0 +1,298 @@
+//! ADR 0015 C11 proof: a dist node-up/down event forwards through the scheduler
+//! into the `net_kernel` host, which delivers `{nodeup, Node}` / `{nodedown,
+//! Node}` to a host-registered `monitor_nodes` subscriber.
+//!
+//! The full seam against the REAL pieces, no mocks:
+//!
+//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
+//!   `drain_host_ops` AND the C11 `forward_node_event_to_net_kernel` producer
+//!   both run end-to-end);
+//! - the real `dreamvm_host_runtime::SupervisedNetKernelHost` drive task on a
+//!   real tokio runtime;
+//! - the real `Scheduler::apply_dist_events` node-up/down producer path the
+//!   node coordinator drives.
+//!
+//! The legs:
+//!
+//! 1. A caller `gen_server:call(net_kernel, {monitor_nodes, true})` -> `ok`
+//!    subscribes the caller at the HOST layer (the C11 substrate-side
+//!    subscription, distinct from the emulator process flag).
+//! 2. `apply_dist_events([NodeUp{peer}])` -> the scheduler forwards a
+//!    `{'$nodeup', peer}` sentinel into net_kernel's mailbox; the host lifts it
+//!    to `SubstrateEvent::NodeUp` and sends `{nodeup, peer}` to the subscriber.
+//! 3. `apply_dist_events([NodeDown{peer}])` -> symmetric `{nodedown, peer}`.
+//! 4. A `nodename` gen_call -> the node name (the state-query surface).
+
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{SubstrateWiring, SupervisedNetKernelHost};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_resources::DistEvent;
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use tokio::runtime::Runtime;
+
+const NODE: &str = "dream@127.0.0.1";
+const PEER: &str = "peer@127.0.0.1";
+const NET_TICKTIME: i32 = 60;
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn atom_term(s: &str) -> DreamTerm {
+    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+}
+
+/// A multi-thread runtime so the drive task makes progress while the test thread
+/// polls `run_one` / drives the host.
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+/// Build `{'$gen_call', {CallerPid, Mref}, Request}` and send it to net_kernel.
+fn send_gen_call(
+    sched: &mut Scheduler,
+    server: &ErlPid,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    request: DreamTerm,
+) {
+    let envelope = DreamTerm::tuple(vec![
+        atom_term("$gen_call"),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        request,
+    ]);
+    assert!(
+        sched.process_table_mut().send(server, envelope),
+        "gen_call must enqueue into net_kernel's mailbox"
+    );
+}
+
+/// Poll `run_one` until the caller's mailbox holds a message, returning the
+/// `{Mref, Reply}` reply's `Reply` element.
+fn poll_for_reply(
+    sched: &mut Scheduler,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    tries: usize,
+) -> DreamTerm {
+    for _ in 0..tries {
+        let _ = sched.run_one();
+        let has_msg = sched
+            .process_table()
+            .get(caller)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if has_msg {
+            let proc = sched
+                .process_table_mut()
+                .get_mut(caller)
+                .expect("caller alive");
+            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.mailbox.try_receive(|t| {
+                // Only consume the {Mref, Reply} reply tuple, not a later
+                // {nodeup,_} fan-out message (the subscriber is the same pid).
+                matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                    && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+            }) {
+                let ReprView::Tuple(pair) = msg.view() else {
+                    panic!("reply must be a 2-tuple {{Mref, Reply}}, got {msg:?}");
+                };
+                return pair[1].clone();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("net_kernel reply never reached the caller within {tries} slots");
+}
+
+/// Poll `run_one` until the subscriber's mailbox holds a `{Tag, Node}` message
+/// whose tag atom is `expect_tag`, returning the node atom string. Drives the
+/// host each iteration so a forwarded sentinel gets serviced.
+fn poll_for_node_message(
+    sched: &mut Scheduler,
+    host: &mut dyn FnMut(&mut Scheduler),
+    subscriber: &ErlPid,
+    expect_tag: &str,
+    tries: usize,
+) -> String {
+    for _ in 0..tries {
+        host(sched);
+        let _ = sched.run_one();
+        let proc = sched
+            .process_table_mut()
+            .get_mut(subscriber)
+            .expect("subscriber alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.mailbox.try_receive(|t| {
+            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == expect_tag))
+        }) {
+            let ReprView::Tuple(pair) = msg.view() else {
+                unreachable!("matched a 2-tuple")
+            };
+            match pair[1].view() {
+                ReprView::Atom(a) => return a.atom().as_str().to_string(),
+                other => panic!("{expect_tag} node element must be an atom, got {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("subscriber never received a {{{expect_tag}, Node}} within {tries} slots");
+}
+
+#[test]
+fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
+    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervisor_pid, mut host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedNetKernelHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            query_tx: None,
+        },
+        atom(NODE),
+        NET_TICKTIME,
+        true,
+        rt.handle(),
+    );
+
+    // Drain the HostOp::Register so net_kernel resolves.
+    let _ = sched.run_one();
+    let server_pid =
+        match sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("net_kernel"), 0, 0))
+        {
+            Some(RegName::Pid(p)) => p,
+            other => panic!("net_kernel must resolve to a pid, got {other:?}"),
+        };
+    assert_eq!(
+        server_pid, supervisor_pid,
+        "net_kernel must bind to the supervisor pid (the driven mailbox)"
+    );
+
+    // A caller/subscriber that parks on each reply.
+    let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    // --- Leg 1: {monitor_nodes, true} -> ok (host-layer subscribe) ---
+    let mref1 = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("ref");
+    sched
+        .process_table_mut()
+        .get_mut(&subscriber)
+        .unwrap()
+        .status = ProcessStatus::Waiting;
+    send_gen_call(
+        &mut sched,
+        &server_pid,
+        &subscriber,
+        &mref1,
+        DreamTerm::tuple(vec![atom_term("monitor_nodes"), atom_term("true")]),
+    );
+    let _ = host.drive(sched.process_table_mut());
+    let reply1 = poll_for_reply(&mut sched, &subscriber, &mref1, 300);
+    assert!(
+        matches!(reply1.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "monitor_nodes(true) must reply `ok`, got {reply1:?}"
+    );
+
+    // --- Leg 2: NodeUp forwards into net_kernel -> {nodeup, peer} to subscriber.
+    sched.apply_dist_events(vec![DistEvent::NodeUp {
+        node: PEER.to_string(),
+    }]);
+    let mut drive_host = {
+        // Borrow the host across the poll loop to service the forwarded sentinel.
+        move |s: &mut Scheduler| {
+            let _ = host.drive(s.process_table_mut());
+        }
+    };
+    let up_node = poll_for_node_message(&mut sched, &mut drive_host, &subscriber, "nodeup", 300);
+    assert_eq!(up_node, PEER, "subscriber must receive {{nodeup, peer}}");
+
+    // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
+    sched.apply_dist_events(vec![DistEvent::NodeDown {
+        node: PEER.to_string(),
+        cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+        link_pairs: Vec::new(),
+        local_monitors: Vec::new(),
+    }]);
+    let down_node =
+        poll_for_node_message(&mut sched, &mut drive_host, &subscriber, "nodedown", 300);
+    assert_eq!(
+        down_node, PEER,
+        "subscriber must receive {{nodedown, peer}}"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn nodename_gen_call_returns_the_node_name() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervisor_pid, mut host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+    SupervisedNetKernelHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            query_tx: None,
+        },
+        atom(NODE),
+        NET_TICKTIME,
+        true,
+        rt.handle(),
+    );
+    let _ = sched.run_one();
+    let server_pid =
+        match sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("net_kernel"), 0, 0))
+        {
+            Some(RegName::Pid(p)) => p,
+            other => panic!("net_kernel must resolve, got {other:?}"),
+        };
+
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
+    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    send_gen_call(
+        &mut sched,
+        &server_pid,
+        &caller,
+        &mref,
+        atom_term("nodename"),
+    );
+    let _ = host.drive(sched.process_table_mut());
+    let reply = poll_for_reply(&mut sched, &caller, &mref, 300);
+    assert!(
+        matches!(reply.view(), ReprView::Atom(a) if a.atom().as_str() == NODE),
+        "nodename must reply the node name atom, got {reply:?}"
+    );
+
+    drop(rt);
+}

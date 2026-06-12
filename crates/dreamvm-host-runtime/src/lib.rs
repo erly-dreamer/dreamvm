@@ -56,6 +56,7 @@ mod file_host;
 mod global_host;
 mod handle;
 mod io_host;
+mod net_kernel_host;
 mod task;
 
 pub use code_host::{CodeHostInbound, SupervisedCodeHost};
@@ -65,6 +66,11 @@ pub use file_host::{FileHostInbound, SubstrateWiring, SupervisedFileHost};
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost};
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
 pub use io_host::{IoHostInbound, SupervisedIoHost};
+// ADR 0015 C11: the net_kernel host. The nodeup/nodedown forwarding sentinels
+// the scheduler's `forward_node_event_to_net_kernel` producer must match live on
+// the seam crate (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` /
+// `NODEDOWN_FORWARD_SENTINEL`) so both sides share one contract.
+pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost};
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

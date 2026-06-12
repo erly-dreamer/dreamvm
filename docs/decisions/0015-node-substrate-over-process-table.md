@@ -193,7 +193,11 @@ section. This amendment is the binding record.
    force exactly one new capability (C9 erpc forces 2b; **C10 global -- LANDED
    -- forced the `SubstrateQuery` request/reply escape hatch for authoritative
    `is_process_alive`/`whereis` and resolved the C5 GAP 2 name-target monitor
-   DOWN object + noproc**; C11 net_kernel forces nodeup/nodedown forwarding)
+   DOWN object + noproc**; **C11 net_kernel -- LANDED -- forced
+   nodeup/nodedown forwarding: the scheduler's dist `NodeUp`/`NodeDown`
+   drain forwards a substrate-event sentinel into the registered
+   `net_kernel` host mailbox, additive to the existing emulator
+   `monitor_nodes` fan-out**)
    -> Tier 3 C12 supervisor + gen_server, the convergence payoff. **pg
    stays at the BIF layer and is not on this seam** (it never crosses the
    mailbox-reply boundary). Full table + per-host seam delta in the design

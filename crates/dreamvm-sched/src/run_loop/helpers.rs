@@ -784,3 +784,75 @@ pub(super) fn apply_nodedown_subscriber_messages(
         }
     }
 }
+
+/// Forward a dist node-up/down event into the `net_kernel` host's mailbox as a
+/// substrate-event sentinel (ADR 0015 C11).
+///
+/// This is the C11 seam delta: the net_kernel host (a `NodeSubstrate` host,
+/// `dreamvm-host-runtime`) consumes the inbound `SubstrateEvent::NodeUp` /
+/// `NodeDown` surface. DREAM's dist layer detects node up/down at the
+/// connection / handshake / disconnect path and surfaces it as a
+/// `DistEvent::NodeUp` / `NodeDown`; the scheduler's slot-boundary drain already
+/// fans `{nodeup, Node}` / `{nodedown, Node}` to the EMULATOR `monitor_nodes`
+/// subscribers (the authoritative path, untouched). This forwards the SAME event
+/// the OTHER direction: into the registered `net_kernel` process's mailbox as a
+/// `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel, so the host
+/// lifts it to a `SubstrateEvent` and serves its own substrate-side subscribers.
+///
+/// The sentinel tags are the shared contract on the seam crate
+/// (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` /
+/// `NODEDOWN_FORWARD_SENTINEL`) so producer and consumer cannot drift. A no-op
+/// when no `net_kernel` host is registered (the common single-process / no-host
+/// case): the host is optional, the emulator fan-out is the floor.
+///
+/// `up` selects nodeup (`true`) vs nodedown (`false`); `reason` is the nodedown
+/// cause atom name (ignored for nodeup), matching the `nodedown_reason` the
+/// emulator subscriber fan-out uses.
+pub(super) fn forward_node_event_to_net_kernel(
+    node: &str,
+    up: bool,
+    reason: &str,
+    table: &mut ProcessTable,
+    atom_table: &AtomTable,
+) {
+    use dreamvm_node_substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
+    use dreamvm_process::RegName;
+
+    let net_kernel_idx = match atom_table.intern("net_kernel") {
+        Ok(idx) => idx,
+        Err(_) => return,
+    };
+    let Some(RegName::Pid(host_pid)) = table.whereis_name(&net_kernel_idx) else {
+        // No net_kernel host registered: the emulator fan-out already ran; the
+        // host forward is purely additive, so a missing host is a silent no-op.
+        return;
+    };
+
+    let Ok(node_atom_idx) = atom_table.intern(node) else {
+        return;
+    };
+
+    let sentinel = if up {
+        let Ok(tag_idx) = atom_table.intern(NODEUP_FORWARD_SENTINEL) else {
+            return;
+        };
+        Term::tuple(vec![
+            Term::atom_indexed(tag_idx),
+            Term::atom_indexed(node_atom_idx),
+        ])
+    } else {
+        let Ok(tag_idx) = atom_table.intern(NODEDOWN_FORWARD_SENTINEL) else {
+            return;
+        };
+        let Ok(reason_idx) = atom_table.intern(reason) else {
+            return;
+        };
+        Term::tuple(vec![
+            Term::atom_indexed(tag_idx),
+            Term::atom_indexed(node_atom_idx),
+            Term::atom_indexed(reason_idx),
+        ])
+    };
+
+    table.deliver_external(&host_pid, sentinel);
+}

@@ -22,7 +22,7 @@ use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, collect_list_terms,
-    term_to_exit_reason_sched,
+    forward_node_event_to_net_kernel, term_to_exit_reason_sched,
 };
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
@@ -1301,6 +1301,16 @@ impl Scheduler {
                 // `{nodeup, Node, Info}` to each monitor_nodes/2 subscriber.
                 DistEvent::NodeUp { node } => {
                     apply_nodeup_to_subscribers(&node, &mut self.table, &self.env.atom_table);
+                    // ADR 0015 C11: also forward the event into the net_kernel
+                    // host's mailbox (additive; a no-op when no host is
+                    // registered).
+                    forward_node_event_to_net_kernel(
+                        &node,
+                        true,
+                        "",
+                        &mut self.table,
+                        &self.env.atom_table,
+                    );
                 }
 
                 // NodeDown -- synthesize EXIT signals (links), DOWN signals
@@ -1326,6 +1336,28 @@ impl Scheduler {
                         cause,
                         link_pairs,
                         local_monitors,
+                        &mut self.table,
+                        &self.env.atom_table,
+                    );
+                    // ADR 0015 C11: forward the nodedown into the net_kernel
+                    // host's mailbox carrying the wire-level cause atom (the same
+                    // `nodedown_reason` the emulator subscriber fan-out uses).
+                    let reason = match cause {
+                        dreamvm_resources::DistInboxNodeDownCause::NetTickTimeout => {
+                            "net_tick_timeout"
+                        }
+                        dreamvm_resources::DistInboxNodeDownCause::SendNetTickFailed => {
+                            "send_net_tick_failed"
+                        }
+                        dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed
+                        | dreamvm_resources::DistInboxNodeDownCause::BadFrame => {
+                            "connection_closed"
+                        }
+                    };
+                    forward_node_event_to_net_kernel(
+                        &node,
+                        false,
+                        reason,
                         &mut self.table,
                         &self.env.atom_table,
                     );

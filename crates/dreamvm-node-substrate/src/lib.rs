@@ -54,6 +54,27 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
 pub use query::SubstrateQuery;
 
+/// The mailbox-sentinel message tag the scheduler forwards a dist node-UP event
+/// under, for the net_kernel host to lift to a
+/// [`erly_node_substrate::SubstrateEvent::NodeUp`] (ADR 0015 C11).
+///
+/// The wire shape is `{'$nodeup', NodeAtom}`. This is the shared contract
+/// between the PRODUCER (the scheduler's `forward_node_event_to_net_kernel`,
+/// `dreamvm-sched`) and the CONSUMER (the net_kernel host drive task,
+/// `dreamvm-host-runtime`); it lives here, on the seam crate both sides depend
+/// on, so the tag cannot drift between them. The `$` prefix is OTP's convention
+/// for an internal, non-user-visible message tag (cf. `'$gen_call'`), so a
+/// forwarded sentinel never collides with a real `net_kernel` protocol call.
+pub const NODEUP_FORWARD_SENTINEL: &str = "$nodeup";
+
+/// The mailbox-sentinel message tag the scheduler forwards a dist node-DOWN
+/// event under, for the net_kernel host to lift to a
+/// [`erly_node_substrate::SubstrateEvent::NodeDown`] (ADR 0015 C11).
+///
+/// The wire shape is `{'$nodedown', NodeAtom, Reason}`. See
+/// [`NODEUP_FORWARD_SENTINEL`] for why the contract lives here.
+pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
+
 /// The error a [`DreamSubstrateTx`] op can fail with.
 ///
 /// The push-only ops have exactly one failure mode: the scheduler-side drain

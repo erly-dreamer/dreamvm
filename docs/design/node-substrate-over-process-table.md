@@ -1080,19 +1080,55 @@ hook guards it.
   behaviour). Seam needs: **the `SubstrateQuery` hatch + the monitor-by-name
   DOWN fix** -- both landed here.
 
-- **C11 -- net_kernel host (`erly-net-kernel`).** The connection-setup /
-  `nodeup`/`nodedown` / tick service. It consumes
-  `SubstrateEvent::{NodeUp, NodeDown}` and the monitor/registry surface.
+- **C11 -- net_kernel host -- LANDED.** The connection-state query +
+  `nodeup`/`nodedown` host. It consumes `SubstrateEvent::{NodeUp,
+  NodeDown}` and serves a host-level `monitor_nodes` subscription.
   DREAM already runs distribution (the dist daemon, epmd, the handshake)
   outside this seam; net_kernel-as-a-host is the convergence step that
   moves the OTP `net_kernel` gen_server onto the substrate rather than
-  DREAM's bespoke dist control. Lowest urgency -- DREAM's existing dist
-  control works -- so it is last; it lands when the north-star
-  convergence (every kernel service a substrate host) is the active
-  goal, with its own trigger. Seam needs: confirm `NodeUp`/`NodeDown`
-  `SubstrateEvent` delivery is wired (it is, in the event surface; the
-  drive task must forward the dist daemon's nodeup/nodedown into the
-  host mailbox).
+  DREAM's bespoke dist control.
+
+  **What landed (the C11 seam delta -- nodeup/nodedown forwarding):**
+  there is NO `erly-net-kernel-host-core` crate (erly's `erly-net-kernel`
+  is a sans-io *codec*, not a substrate host loop), so the net_kernel
+  gen_server protocol lives in the DREAM drive task (the global-host
+  pattern -- the host owns its protocol decode). `SupervisedNetKernelHost`
+  (`dreamvm-host-runtime/src/net_kernel_host.rs`) mirrors the global / io
+  supervisors: a `RustProcess` registered as `net_kernel`, a tokio drive
+  task owning a `DreamSubstrateTx` + the live-node set + the host's
+  `monitor_nodes` subscribers. **The producer wiring:** the scheduler's
+  `DistEvent::NodeUp`/`NodeDown` drain arm
+  (`dreamvm-sched/src/run_loop/drain.rs`) now ALSO calls
+  `forward_node_event_to_net_kernel` (in `helpers.rs`), which delivers a
+  `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel into the
+  registered `net_kernel` mailbox -- additive to (not replacing) the
+  existing emulator `monitor_nodes` fan-out, and a no-op when no host is
+  registered. The sentinel tags are the shared contract on the seam crate
+  (`dreamvm_node_substrate::{NODEUP_FORWARD_SENTINEL,
+  NODEDOWN_FORWARD_SENTINEL}`) so producer + consumer cannot drift. The
+  host lifts the sentinel to a `SubstrateEvent::NodeUp`/`NodeDown`, updates
+  its node set, and fans `{nodeup, Node}` / `{nodedown, Node}` to each
+  host subscriber via `HostOp::Send`. Forwarding reuses the existing
+  mailbox-delivery primitive (delivered under `&mut ProcessTable` at the
+  existing drain arm), so it adds no new scheduler channel and stays
+  ADR-0014-safe. The state-query surface `nodename` / `get_state` /
+  `ticktime` / `get_net_ticktime` / `longnames` is served from host
+  config. Proof: `crates/dreamvm-host-runtime/tests/net_kernel_roundtrip.rs`
+  drives the real scheduler `apply_dist_events([NodeUp/NodeDown])` ->
+  forward -> host -> `{nodeup/nodedown, peer}` to a real subscriber.
+
+  **Deferred (replied `{error, not_supported}`, never faked or hung):**
+  the connection-*control* surface (`{connect, ...}` / `{disconnect,
+  Node}` / `{new_ticktime, ...}` / `setopts` / `getopts` / `{allow,
+  Nodes}` / the kernel-spawn calls). DREAM's existing dist control owns
+  connection lifecycle + tick management today; moving those onto the host
+  is a follow-on once a consumer needs net_kernel-as-controller. The
+  `{nodeup, Node, Info}` / `{nodedown, Node, Info}` info-list form
+  (`monitor_nodes/2` options) stays on the EMULATOR path (the scheduler's
+  `apply_nodeup_to_subscribers` info fan-out) and is not re-implemented at
+  the host layer -- `monitor_nodes` is an emulator feature in OTP
+  (`net_kernel.erl:468`), so the host form is DREAM's additive
+  substrate-side subscription, not a replacement.
 
 **Tier 3 -- the host-loop convergence (post-Tier-1 proof).**
 
@@ -1119,7 +1155,7 @@ hook guards it.
 | C8 (done) | io (group_leader device) | `HostOp::Send { from }` (Decision 2a) -- LANDED | C5 |
 | C9 | erpc | `reply_spawn_request(requester)` (Decision 2b, erly) | C5 + 2-node test |
 | C10 (done) | global | `SubstrateQuery` hatch + name-target monitor DOWN (C5 gap) -- LANDED | C5 |
-| C11 | net_kernel | `NodeUp`/`NodeDown` forwarding | C10 |
+| C11 (done) | net_kernel | `NodeUp`/`NodeDown` forwarding -- LANDED | C10 |
 | C12 | supervisor + gen_server | none | C5, C7, C8 |
 
 C6 (pidgen) is independent of the conformance hook and can land in

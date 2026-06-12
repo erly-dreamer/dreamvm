@@ -382,6 +382,50 @@ all against a REAL `Scheduler` + REAL erly `GlobalHost` + REAL query-wired
 `dreamvm-node-substrate/tests/substrate_query.rs`. Dev-dep on `dreamvm-sched`
 only, as C3/C7/C8.
 
+#### C11 -- `net_kernel` host + nodeup/nodedown forwarding: LANDED
+
+`SupervisedNetKernelHost` (`src/net_kernel_host.rs`) is the C11 wiring: the OTP
+`net_kernel` gen_server moved onto the substrate, the host that forces the
+inbound node-up/down `SubstrateEvent` surface. The supervisor + drive-task
+topology mirrors the global host (a `RustProcess` whose pid `net_kernel` binds
+to, a tokio drive task owning a `DreamSubstrateTx` + the live-node set + the
+host's `monitor_nodes` subscribers). C11 specifics:
+
+- **No `erly-net-kernel-host-core` crate exists.** erly's `erly-net-kernel` is a
+  sans-io *codec* over the query surface, not a substrate host loop. So -- like
+  the global host -- the drive task owns the net_kernel gen_server protocol
+  itself: it serves the read-only state queries (`nodename` / `get_state` /
+  `ticktime` / `get_net_ticktime` / `longnames`) from host config, plus a
+  host-level `{monitor_nodes, Flag}` subscribe/unsubscribe. The
+  connection-control surface (`connect` / `disconnect` / `new_ticktime` /
+  `setopts` / `getopts` / `allow` / kernel-spawn) replies `{error,
+  not_supported}` -- loud, never a silent hang -- and stays owned by DREAM's
+  existing dist control until a consumer needs net_kernel-as-controller.
+
+- **The seam delta -- nodeup/nodedown forwarding (the producer wiring).** The
+  scheduler's `DistEvent::NodeUp`/`NodeDown` drain arm
+  (`dreamvm-sched/src/run_loop/{drain,helpers}.rs`,
+  `forward_node_event_to_net_kernel`) delivers a `{'$nodeup', Node}` /
+  `{'$nodedown', Node, Reason}` sentinel into the registered `net_kernel`
+  mailbox, additive to (not replacing) the existing emulator `monitor_nodes`
+  fan-out, and a no-op when no host is registered. The tags are the shared
+  contract on the seam crate (`dreamvm_node_substrate::{NODEUP_FORWARD_SENTINEL,
+  NODEDOWN_FORWARD_SENTINEL}`). The host lifts the sentinel to a
+  `SubstrateEvent::NodeUp`/`NodeDown`, updates its node set, and fans
+  `{nodeup, Node}` / `{nodedown, Node}` to each host subscriber via
+  `HostOp::Send`. Reuses the existing mailbox-delivery primitive (applied under
+  `&mut ProcessTable` at the existing drain arm), so no new scheduler channel
+  and ADR-0014-safe. `SubstrateWiring.query_tx` is `None` (push-only host).
+
+**Real round-trip proof.** `tests/net_kernel_roundtrip.rs` drives a
+`{monitor_nodes, true}` -> `ok` host subscribe, then a real
+`Scheduler::apply_dist_events([NodeUp{peer}])` -> forward -> host ->
+`{nodeup, peer}` to the subscriber, and the symmetric `NodeDown` ->
+`{nodedown, peer}`, plus a `nodename` state query -- all against a REAL
+`Scheduler` + REAL `SupervisedNetKernelHost` drive task. Dev-deps on
+`dreamvm-sched` + `dreamvm-resources` (the `DistEvent` producer input), as
+C3/C7/C8/C10.
+
 - **Host-task overload protection / backpressure tuning.** Engineering reason:
   the acceptance workload (counter + PubSub + Presence, DB-free) does not push
   the pg host into overload; a backpressure policy with no load to validate it

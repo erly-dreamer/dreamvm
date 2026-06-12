@@ -75,6 +75,11 @@ dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # exempt from check-layers per ADR 0001.
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+# ADR 0015 C11 round-trip test: the DistEvent::NodeUp/NodeDown the node
+# coordinator pushes, fed through Scheduler::apply_dist_events (the real
+# producer path) to prove the net_kernel forward. Dev-only; the 8->5 edge is
+# downward and exempt from check-layers per ADR 0001.
+dreamvm-resources = { path = "../dreamvm-resources" }
 
 [lints]
 workspace = true

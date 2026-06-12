@@ -1,0 +1,502 @@
+//! The `net_kernel` host drive task + supervisor (ADR 0015 C11).
+//!
+//! This is the C11 leg of the `NodeSubstrate`-over-`ProcessTable` seam: it moves
+//! the OTP `net_kernel` gen_server onto DREAM's
+//! [`dreamvm_node_substrate::DreamSubstrateTx`], registering `net_kernel` and
+//! serving the connection-state query surface (`nodename` / `get_state` /
+//! `ticktime` / `longnames`) plus a host-level `monitor_nodes` subscription.
+//!
+//! # The one new seam capability: nodeup/nodedown forwarding
+//!
+//! `net_kernel` is the convergence step that turns DREAM's bespoke dist control
+//! into a substrate host. DREAM already runs distribution outside this seam (the
+//! dist daemon, epmd, the handshake), and when a peer connects/disconnects the
+//! node coordinator pushes a `DistEvent::NodeUp` / `DistEvent::NodeDown` onto the
+//! dist inbox. The scheduler's slot-boundary drain already fans
+//! `{nodeup, Node}` / `{nodedown, Node}` out to every BEAM process whose
+//! `monitor_nodes` *emulator* flag is set (OTP moved `monitor_nodes` into the
+//! emulator -- `net_kernel.erl:468`), which is the authoritative path for plain
+//! BEAM subscribers and is untouched here.
+//!
+//! C11's seam delta is the OTHER direction: the scheduler ALSO forwards each
+//! node-up/down event INTO this host's mailbox as a sentinel term
+//! (`{'$nodeup', Node}` / `{'$nodedown', Node, Reason}`, see
+//! [`dreamvm_sched`]'s `forward_node_event_to_net_kernel`), so the host loop
+//! lifts it to a [`SubstrateEvent::NodeUp`] / [`SubstrateEvent::NodeDown`]. This
+//! is the `NodeSubstrate` contract's inbound node-up/down surface -- the
+//! capability the design doc names for C11 -- letting a host serve its own
+//! node-list view and `monitor_nodes` subscribers off the substrate event
+//! stream rather than off the emulator flag. The host fans the
+//! `{nodeup, Node}` / `{nodedown, Node}` message to each subscriber it holds via
+//! `HostOp::Send`.
+//!
+//! Forwarding reuses the existing mailbox-delivery primitive (the scheduler
+//! delivers the sentinel into `net_kernel`'s registered mailbox under its
+//! `&mut ProcessTable`, exactly where it already delivers everything else), so
+//! C11 adds no new scheduler channel and stays ADR-0014-safe.
+//!
+//! # The shape (mirrors `SupervisedGlobalHost`, C10)
+//!
+//! There is NO `erly-net-kernel-host-core` crate: erly's `erly-net-kernel` is a
+//! sans-io *codec* over the query surface, not a substrate host loop. So -- as
+//! the global host owns its registry-protocol decode -- THIS drive task owns the
+//! net_kernel gen_server protocol: it lifts each inbound `'$gen_call'` envelope
+//! to a [`NetKernelRequest`], answers from its own state, and replies via
+//! `reply_gen_call`; and it lifts each forwarded node-event sentinel to a
+//! [`SubstrateEvent`] and fans the subscriber messages.
+//!
+//! - [`SupervisedNetKernelHost`] -- a `RustProcess` whose `ProcessTable` pid is
+//!   the one `net_kernel` resolves to. A caller's `gen_server:call(net_kernel,
+//!   Req)` (and the forwarded node-event sentinels) land in this process's
+//!   mailbox; the scheduler drives them through [`Self::handle_message`], which
+//!   forwards each to the tokio drive task. On exit, `Drop` closes the inbound
+//!   channel so the task ends.
+//!
+//! - The tokio drive task ([`drive`], private) -- owns the net_kernel state +
+//!   a [`DreamSubstrateTx`]. It `recv().await`s each inbound term and routes:
+//!   a node-event sentinel updates the live-node set + fans subscriber sends; a
+//!   `'$gen_call'` envelope answers a state query or a `monitor_nodes`
+//!   register/unregister.
+//!
+//! # What lands vs what is deferred
+//!
+//! LANDED: the host skeleton + registration; the nodeup/nodedown forwarding
+//! (the C11 seam delta) end to end; the host-level `monitor_nodes` subscribe /
+//! unsubscribe + `{nodeup, Node}` / `{nodedown, Node}` fan-out; and the
+//! read-only state queries `nodename` / `get_state` / `ticktime` /
+//! `get_net_ticktime` / `longnames`.
+//!
+//! DEFERRED (replied `{error, not_supported}`, never faked or hung): the
+//! connection-*control* surface (`{connect, ...}` / `{disconnect, Node}` /
+//! `{new_ticktime, ...}` / `setopts` / `getopts` / `{allow, Nodes}` /
+//! the kernel-spawn calls). DREAM's existing dist control owns connection
+//! lifecycle + tick management today; moving those onto the host is a follow-on
+//! once a consumer needs net_kernel-as-controller (the same "no consumer yet"
+//! trigger the design doc's lowest-urgency note records). The
+//! `{nodeup, Node, Info}` / `{nodedown, Node, Info}` info-list form (the
+//! `monitor_nodes/2` options) is served by the EMULATOR path (the scheduler's
+//! `apply_nodeup_to_subscribers` info fan-out) and is not re-implemented at the
+//! host layer.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::mpsc::Sender as StdSender;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_etf::dream_to_etf;
+use dreamvm_node_substrate::{
+    DreamSubstrateTx, HostOp, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
+};
+use dreamvm_process::PidGenerator;
+use dreamvm_term::Term as DreamTerm;
+use erly_etf::Term as EtfTerm;
+use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::SubstrateWiring;
+
+/// The OTP name the net_kernel host registers under.
+const NET_KERNEL: &[u8] = b"net_kernel";
+
+/// The `RustProcess` that supervises the `net_kernel` host drive task.
+///
+/// Its `ProcessTable` pid is the identity `net_kernel` resolves to, so inbound
+/// `'$gen_call'` envelopes AND the scheduler-forwarded node-event sentinels land
+/// in this process's mailbox; the scheduler drives them through
+/// [`Self::handle_message`], which forwards each to the tokio task. Its
+/// lifecycle owns the task's: on exit, `Drop` closes the inbound channel and the
+/// drive loop ends.
+///
+/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
+/// the supervisor pid) then [`Self::start`] (after, to register the name and
+/// launch the drive task), the mint-then-Register window of the code / io /
+/// global hosts.
+pub struct SupervisedNetKernelHost {
+    /// The inbound bridge to the drive task: each mailbox message (a
+    /// `'$gen_call'` envelope or a node-event sentinel) is forwarded here.
+    inbound_tx: UnboundedSender<DreamTerm>,
+}
+
+/// The receiver half of the inbound bridge, returned by
+/// [`SupervisedNetKernelHost::new`] and consumed by
+/// [`SupervisedNetKernelHost::start`].
+pub struct NetKernelHostInbound {
+    rx: UnboundedReceiver<DreamTerm>,
+}
+
+impl SupervisedNetKernelHost {
+    /// Build the inbound bridge and return the supervisor `RustProcess` plus the
+    /// inbound receiver.
+    ///
+    /// No tokio task runs yet: the supervisor pid is not known until
+    /// `spawn_rust_process` registers the returned `RustProcess`. Call
+    /// [`Self::start`] with that pid + the returned [`NetKernelHostInbound`] to
+    /// launch the drive task.
+    #[must_use]
+    pub fn new() -> (Self, NetKernelHostInbound) {
+        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        (Self { inbound_tx }, NetKernelHostInbound { rx })
+    }
+
+    /// Register `net_kernel -> supervisor_pid` and launch the drive task.
+    ///
+    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
+    /// `RustProcess` under -- the one with the driven mailbox, so the name binds
+    /// where inbound envelopes + forwarded node-event sentinels actually land.
+    /// `inbound` is the receiver half from [`Self::new`].
+    ///
+    /// `wiring` bundles the scheduler-side inputs; the net_kernel host is
+    /// push-only (it answers state queries from its own snapshot + the node-event
+    /// stream, never gating on an authoritative arbitrary-pid liveness read), so
+    /// `wiring.query_tx` is unused.
+    ///
+    /// `node_name` is this node's name -- the reply to `nodename` / the `name`
+    /// field of `get_state`. `net_ticktime` is the configured net tick time in
+    /// SECONDS (the reply to `ticktime` / `get_net_ticktime`; OTP's default is
+    /// 60). `longnames` records whether this node uses long names (the `get_state`
+    /// `name_domain` + the `longnames` reply).
+    pub fn start(
+        supervisor_pid: ErlPid,
+        inbound: NetKernelHostInbound,
+        wiring: SubstrateWiring,
+        node_name: Atom,
+        net_ticktime: i32,
+        longnames: bool,
+        runtime: &Handle,
+    ) {
+        let SubstrateWiring {
+            host_op_tx,
+            pid_gen,
+            atom_table,
+            // The net_kernel host is push-only (no authoritative-read hatch).
+            query_tx: _,
+        } = wiring;
+
+        // Bind net_kernel -> the supervisor's (real, mailbox-backed) pid FIRST,
+        // so it wins any registration race. A closed channel here means the
+        // scheduler is already gone; the host is then inert, the correct degraded
+        // behaviour.
+        let name = Atom::from_utf8(NET_KERNEL).expect("static atom 'net_kernel'");
+        let _ = host_op_tx.send(HostOp::Register {
+            name,
+            pid: supervisor_pid,
+        });
+
+        let config = NetKernelConfig {
+            node_name,
+            net_ticktime,
+            longnames,
+        };
+        runtime.spawn(drive(inbound.rx, host_op_tx, pid_gen, atom_table, config));
+    }
+}
+
+impl Drop for SupervisedNetKernelHost {
+    /// On process exit, drop the inbound sender so the drive task's
+    /// `recv().await` returns `None` and the loop ends -- tying the host task's
+    /// lifetime to this process (exactly as the code / io / global hosts).
+    fn drop(&mut self) {
+        // Dropping `inbound_tx` is the signal; the struct holds the only sender.
+    }
+}
+
+impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
+    /// Forward an inbound term (a `'$gen_call'` envelope or a node-event
+    /// sentinel) to the drive task.
+    ///
+    /// We do NOT decode here: the decode + the etf conversion + the protocol op
+    /// belong on the tokio task, next to the host, so the scheduler thread does
+    /// the least work. A send failure means the drive task already ended (the
+    /// host is shutting down), so the message is dropped. Returns no inline
+    /// replies: the reply path is the `HostOp` channel.
+    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
+        let _ = self.inbound_tx.send(msg);
+        Vec::new()
+    }
+}
+
+/// The static net_kernel configuration the host answers state queries from.
+struct NetKernelConfig {
+    /// This node's name (the `nodename` reply + the `get_state` `name`).
+    node_name: Atom,
+    /// The configured net tick time in seconds (the `ticktime` reply).
+    net_ticktime: i32,
+    /// Whether this node uses long names (the `get_state` `name_domain`).
+    longnames: bool,
+}
+
+/// The net_kernel host's mutable state: the live-node set + the monitor_nodes
+/// subscribers, both maintained off the forwarded node-event stream.
+struct NetKernelState {
+    /// The set of currently-connected peer node names, updated on each
+    /// forwarded `NodeUp` / `NodeDown`. Sorted (a `BTreeSet`) so the host can
+    /// answer a deterministic node list. Does NOT include this node itself
+    /// (OTP's `nodes/0` excludes `node()`).
+    live_nodes: BTreeSet<Atom>,
+    /// The processes subscribed via the host's `{monitor_nodes, true}` call.
+    /// Each receives `{nodeup, Node}` / `{nodedown, Node}` as a forwarded event
+    /// arrives. A `{monitor_nodes, false}` removes the subscriber.
+    subscribers: BTreeSet<ErlPid>,
+}
+
+impl NetKernelState {
+    fn new() -> Self {
+        Self {
+            live_nodes: BTreeSet::new(),
+            subscribers: BTreeSet::new(),
+        }
+    }
+}
+
+/// The tokio drive loop: owns the net_kernel state + the `DreamSubstrateTx`,
+/// routes each inbound term, and replies / fans subscriber sends via the
+/// substrate.
+///
+/// Runs until the inbound channel closes (the supervisor dropped its sender on
+/// exit). Each inbound term is one of: a forwarded node-event sentinel (lifted
+/// to a [`SubstrateEvent`] and applied), a `'$gen_call'` (served + replied), or
+/// anything else (dropped without reply, like any non-protocol info message).
+async fn drive(
+    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    host_op_tx: StdSender<HostOp>,
+    pid_gen: Arc<PidGenerator>,
+    atom_table: Arc<AtomTable>,
+    config: NetKernelConfig,
+) {
+    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut state = NetKernelState::new();
+
+    while let Some(dream_term) = inbound_rx.recv().await {
+        // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
+        // term that does not convert is dropped (a non-protocol info message
+        // gets no reply).
+        let Ok(etf_term) = dream_to_etf(&dream_term, &atom_table) else {
+            continue;
+        };
+
+        // A forwarded node-event sentinel? Apply it (the C11 seam delta).
+        if let Some(event) = node_event_of(&etf_term) {
+            handle_node_event(&mut state, &mut tx, event);
+            continue;
+        }
+
+        // A '$gen_call'? Serve + reply. reply_gen_call -> HostOp::Reply,
+        // delivered into the caller's mailbox + unpark by C2's drain. An Err is
+        // a closed HostOp channel (scheduler gone); the next recv() then also
+        // ends the loop, so continue.
+        if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
+            let reply = serve(&mut state, &config, &envelope);
+            let _ = tx.reply_gen_call(&envelope, reply);
+            continue;
+        }
+
+        // Anything else: a non-protocol info message; drop it silently.
+    }
+}
+
+/// Lift a forwarded node-event sentinel term to a [`SubstrateEvent`].
+///
+/// Recognises the two forwarded sentinels (`{'$nodeup', Node}` /
+/// `{'$nodedown', Node, Reason}`). Returns `None` for any other shape (the
+/// caller then tries the gen_call decode).
+fn node_event_of(term: &EtfTerm) -> Option<SubstrateEvent> {
+    let EtfTerm::Tuple(elems) = term else {
+        return None;
+    };
+    let EtfTerm::Atom(tag) = elems.first()? else {
+        return None;
+    };
+    match (tag.as_str(), elems.len()) {
+        // {'$nodeup', NodeAtom}
+        (NODEUP_FORWARD_SENTINEL, 2) => Some(SubstrateEvent::NodeUp(node_name_of(&elems[1])?)),
+        // {'$nodedown', NodeAtom, Reason}
+        (NODEDOWN_FORWARD_SENTINEL, 3) => Some(SubstrateEvent::NodeDown {
+            node: node_name_of(&elems[1])?,
+            reason: elems[2].clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Lift a node-name atom `Term` to a [`NodeName`]. Returns `None` for a non-atom
+/// or a non-parseable node name (the forwarded sentinel always carries a valid
+/// node atom, so this is the fail-loud guard, not an expected miss).
+fn node_name_of(term: &EtfTerm) -> Option<NodeName> {
+    let EtfTerm::Atom(a) = term else {
+        return None;
+    };
+    NodeName::parse(a.as_str()).ok()
+}
+
+/// Apply a forwarded node-up/down event: update the live-node set and fan the
+/// `{nodeup, Node}` / `{nodedown, Node}` message to each host subscriber.
+///
+/// This is the C11 convergence: a `SubstrateEvent::NodeUp` / `NodeDown` (the
+/// inbound `NodeSubstrate` contract surface) drives the host's own node-list
+/// view + subscriber fan-out, off the substrate event stream. The bare 2-tuple
+/// form is delivered (the `monitor_nodes/2` info-list form is the emulator
+/// path, served by the scheduler's `apply_nodeup_to_subscribers`).
+fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, event: SubstrateEvent) {
+    let (node, msg_tag) = match event {
+        SubstrateEvent::NodeUp(node) => {
+            let node_atom = node_atom(&node);
+            state.live_nodes.insert(node_atom.clone());
+            (node_atom, "nodeup")
+        }
+        SubstrateEvent::NodeDown { node, .. } => {
+            let node_atom = node_atom(&node);
+            state.live_nodes.remove(&node_atom);
+            (node_atom, "nodedown")
+        }
+        // The host is fed only node events here; any other event is ignored.
+        _ => return,
+    };
+
+    // Snapshot the subscribers so a closed-channel mid-fan does not leave the
+    // set half-walked (the Tx send only fails on scheduler shutdown anyway).
+    let subscribers: Vec<ErlPid> = state.subscribers.iter().cloned().collect();
+    for pid in subscribers {
+        // erly's NodeSubstrate::send is the typed send: it crosses the etf
+        // boundary and routes a SendTarget::LocalPid onto HostOp::Send {
+        // LocalPid }, which C2 delivers into the subscriber's mailbox + unparks
+        // it. An Err is a closed HostOp channel (scheduler gone), so stop fanning.
+        let message = EtfTerm::Tuple(vec![atom(msg_tag), EtfTerm::Atom(node.clone())]);
+        if tx.send(SendTarget::LocalPid(pid), message).is_err() {
+            return;
+        }
+    }
+}
+
+/// A decoded `net_kernel` `'$gen_call'` request (the subset the host serves).
+///
+/// OTP source: `lib/kernel/src/net_kernel.erl` `handle_call` clauses. The
+/// connection-control clauses are not decoded here (see the module doc's
+/// "deferred" note).
+enum NetKernelRequest {
+    /// `nodename` -> this node's name (`net_kernel.erl:1242`).
+    Nodename,
+    /// `get_state` -> the `#{started, name_type, name, name_domain}` map
+    /// (`net_kernel.erl:1322`).
+    GetState,
+    /// `ticktime` / `get_net_ticktime` -> the net tick time in seconds
+    /// (`net_kernel.erl:1256`).
+    Ticktime,
+    /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
+    Longnames,
+    /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
+    /// the caller for `{nodeup, Node}` / `{nodedown, Node}` host fan-out. (OTP
+    /// routes `monitor_nodes` through the emulator process flag; the host form
+    /// is DREAM's substrate-side subscription -- the C11 capability.)
+    MonitorNodes { flag: bool },
+}
+
+impl NetKernelRequest {
+    /// Decode a `'$gen_call'` request payload into a [`NetKernelRequest`].
+    ///
+    /// Returns `None` for any shape this host does not serve (the
+    /// connection-control calls + malformed terms) -- the drive task replies
+    /// `{error, not_supported}` so the caller's `gen_server:call` resolves
+    /// rather than hanging, and the unsupported surface stays visible.
+    fn decode(request: &EtfTerm) -> Option<Self> {
+        match request {
+            EtfTerm::Atom(a) => match a.as_str() {
+                "nodename" => Some(NetKernelRequest::Nodename),
+                "get_state" => Some(NetKernelRequest::GetState),
+                // OTP's gen_server call is `ticktime`; net_kernel:get_net_ticktime/0
+                // is the public wrapper. Accept both spellings as the same query.
+                "ticktime" | "get_net_ticktime" => Some(NetKernelRequest::Ticktime),
+                "longnames" => Some(NetKernelRequest::Longnames),
+                _ => None,
+            },
+            EtfTerm::Tuple(elems) => {
+                let EtfTerm::Atom(tag) = elems.first()? else {
+                    return None;
+                };
+                match (tag.as_str(), elems.len()) {
+                    ("monitor_nodes", 2) => {
+                        let flag = bool_of(&elems[1])?;
+                        Some(NetKernelRequest::MonitorNodes { flag })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Decode an Erlang boolean atom (`true` / `false`) to a Rust `bool`.
+fn bool_of(term: &EtfTerm) -> Option<bool> {
+    match term {
+        EtfTerm::Atom(a) => match a.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Dispatch a decoded request to the net_kernel state and build the OTP wire
+/// reply term.
+fn serve(
+    state: &mut NetKernelState,
+    config: &NetKernelConfig,
+    envelope: &GenCallEnvelope,
+) -> EtfTerm {
+    let Some(req) = NetKernelRequest::decode(&envelope.request) else {
+        // Unsupported (connection-control or malformed): reply loud, never hang.
+        return EtfTerm::Tuple(vec![atom("error"), atom("not_supported")]);
+    };
+    match req {
+        // net_kernel.erl:1242 -- handle_call(nodename, ...) -> State#state.node.
+        NetKernelRequest::Nodename => EtfTerm::Atom(config.node_name.clone()),
+        // net_kernel.erl:1256 -- handle_call(ticktime, ...) -> T (seconds).
+        NetKernelRequest::Ticktime => EtfTerm::Integer(config.net_ticktime),
+        // net_kernel.erl:1239 -- handle_call(longnames, ...) -> get(longnames).
+        NetKernelRequest::Longnames => atom(if config.longnames { "true" } else { "false" }),
+        // net_kernel.erl:1322 -- handle_call(get_state, ...) -> the state map.
+        NetKernelRequest::GetState => get_state_map(config),
+        NetKernelRequest::MonitorNodes { flag } => {
+            // Subscribe / unsubscribe the CALLER (the gen_call's from_pid).
+            if flag {
+                state.subscribers.insert(envelope.from_pid.clone());
+            } else {
+                state.subscribers.remove(&envelope.from_pid);
+            }
+            atom("ok")
+        }
+    }
+}
+
+/// Build the `get_state` reply map per `net_kernel.erl:1322-1344`.
+///
+/// `#{started => static, name_type => static, name => Node,
+///    name_domain => longnames|shortnames}`. DREAM nodes are statically named
+/// (the dynamic-node-name path is not a v0.6 target), so `started` /
+/// `name_type` are `static`.
+fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
+    let name_domain = if config.longnames {
+        "longnames"
+    } else {
+        "shortnames"
+    };
+    EtfTerm::Map(vec![
+        (atom("started"), atom("static")),
+        (atom("name_type"), atom("static")),
+        (atom("name"), EtfTerm::Atom(config.node_name.clone())),
+        (atom("name_domain"), atom(name_domain)),
+    ])
+}
+
+/// Build an `erly_etf::Term` atom from a static ASCII name (reply tags).
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("static reply atom is valid"))
+}
+
+/// Re-stamp a `NodeName` as the canonical node `Atom`.
+fn node_atom(node: &NodeName) -> Atom {
+    Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always a valid atom")
+}

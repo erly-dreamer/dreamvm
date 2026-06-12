@@ -1,6 +1,6 @@
 # dreamvm-node-substrate
 
-Status: in progress (ADR 0015). C1-C8 + C10 landed: the push-only
+Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
   `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp` wire enum +
   `reply_gen_call` term construction (C1); the scheduler `drain_host_ops`
   (C2); the file-host drive task + `file_server_2` (C3); the real-`.beam`
@@ -23,8 +23,15 @@ Status: in progress (ADR 0015). C1-C8 + C10 landed: the push-only
   `deliver_immediate_named_down`); the conformance battery's two name-target
   scenarios are re-enabled. `dreamvm-sched` + `erly-node-substrate-conformance`
   are dev-dependencies (the consumer-side `sched` edge is dev-only,
-  check-layers-exempt, exactly as C3's host-runtime -> sched dev edge). C9
-  (erpc) + C11 (net_kernel) + C12 (supervisor/gen_server) remain.
+  check-layers-exempt, exactly as C3's host-runtime -> sched dev edge).
+  **C11 (net_kernel) landed the nodeup/nodedown forwarding seam:** the shared
+  sentinel-tag contract `NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`
+  lives here (both the scheduler producer and the host consumer depend on this
+  crate, so the tags cannot drift); the scheduler's dist `NodeUp`/`NodeDown`
+  drain forwards a `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel
+  into the registered `net_kernel` host mailbox, additive to the existing
+  emulator `monitor_nodes` fan-out. C9 (erpc) + C12 (supervisor/gen_server)
+  remain.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate
