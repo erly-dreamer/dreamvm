@@ -113,14 +113,23 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
         return Ok(());
     }
 
-    match value.as_binary() {
-        Some(bytes) => {
-            let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::from(bytes.to_vec()));
-            store_register(dst, Term::match_context(ctx), process)?;
-            process.ip += 1;
-            Ok(())
-        }
-        None => branch_fail(process, module, fail),
+    // A byte-aligned binary (Repr::Binary, or a byte-aligned BitBinary that
+    // cannot exist post-demotion but as_binary stays total over) seeds a fresh
+    // byte context. A genuine sub-byte BitBinary (re-matching a bitstring tail)
+    // seeds the context from its bit view -- the chunk-2 path that makes
+    // `<<_:3, T/bitstring>>` then matching `T` work.
+    if let Some(bytes) = value.as_binary() {
+        let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::from(bytes.to_vec()));
+        store_register(dst, Term::match_context(ctx), process)?;
+        process.ip += 1;
+        Ok(())
+    } else if let Some(bb) = value.as_bit_binary() {
+        let ctx = BinaryMatchContext::from_bitstring(bb);
+        store_register(dst, Term::match_context(ctx), process)?;
+        process.ip += 1;
+        Ok(())
+    } else {
+        branch_fail(process, module, fail)
     }
 }
 
@@ -181,11 +190,11 @@ enum CommandOutcome {
 
 /// Execute a single `bs_match` command against the working context.
 ///
-/// `NotEnoughBits` maps to a match failure (branch). `Unaligned` (a
-/// non-byte-aligned binary/tail result that DREAM's byte-granular
-/// `Repr::Binary` cannot represent) surfaces as an `UnsupportedInstruction`
-/// error rather than silently returning wrong bytes -- a documented deferral
-/// pending the bit-level binary representation.
+/// `NotEnoughBits` maps to a match failure (branch). A non-byte-aligned
+/// binary/tail result is no longer an error: chunk 2's `slice_bits` returns a
+/// sub-byte `Repr::BitBinary` for it (demoting a byte-aligned result back to
+/// `Repr::Binary`), so the only remaining bit-extraction failure here is the
+/// length shortfall.
 fn run_command(
     ctx: &mut BinaryMatchContext,
     cmd: &BsMatchCommand,
@@ -228,7 +237,6 @@ fn run_command(
                     Ok(CommandOutcome::Continue)
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
-                Err(BitExtractError::Unaligned) => unreachable!("integers are never byte-sliced"),
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_integer never returns InvalidUtf8")
                 }
@@ -254,10 +262,6 @@ fn run_command(
                     Ok(CommandOutcome::Continue)
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
-                Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-                    opcode: 182, // bs_match
-                    name: "bs_match binary: non-byte-aligned sub-binary (bitstring deferred)",
-                }),
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_binary never returns InvalidUtf8")
                 }
@@ -291,10 +295,6 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-                opcode: 182, // bs_match
-                name: "bs_match utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
-            }),
             Err(BitExtractError::InvalidFloatSize) => {
                 unreachable!("get_utf8 never returns InvalidFloatSize")
             }
@@ -308,10 +308,6 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-                opcode: 182, // bs_match
-                name: "bs_match utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
-            }),
             Err(BitExtractError::InvalidFloatSize) => {
                 unreachable!("get_utf16 never returns InvalidFloatSize")
             }
@@ -325,10 +321,6 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-                opcode: 182, // bs_match
-                name: "bs_match utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
-            }),
             Err(BitExtractError::InvalidFloatSize) => {
                 unreachable!("get_utf32 never returns InvalidFloatSize")
             }
@@ -346,10 +338,6 @@ fn run_command(
                     Ok(CommandOutcome::Continue)
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
-                Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-                    opcode: 182, // bs_match
-                    name: "bs_match get_tail: non-byte-aligned tail (bitstring deferred)",
-                }),
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_tail never returns InvalidUtf8")
                 }
@@ -378,12 +366,6 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
             })?;
         match ctx.get_tail() {
             Ok(t) => t,
-            Err(BitExtractError::Unaligned) => {
-                return Err(InterpError::UnsupportedInstruction {
-                    opcode: 165, // bs_get_tail
-                    name: "bs_get_tail: non-byte-aligned tail (bitstring deferred)",
-                });
-            }
             Err(BitExtractError::NotEnoughBits) => unreachable!("get_tail consumes all remaining"),
             Err(BitExtractError::InvalidUtf8) => unreachable!("get_tail never returns InvalidUtf8"),
             Err(BitExtractError::InvalidFloatSize) => {
@@ -519,9 +501,11 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
 /// working against a mutable borrow and writing the advanced context back
 /// only after the read succeeds.
 ///
-/// `flags` is carried for completeness; for a binary extract only layout
-/// bits matter and DREAM's `Repr::Binary` is byte-granular, so the flags
-/// have no observable effect at v0.5.
+/// `flags` is carried for completeness; a binary segment has no signed or
+/// endianness interpretation (only integer/float segments do), so the flags
+/// have no observable effect on the extracted bytes. A non-byte-aligned size
+/// or offset now yields a sub-byte `Repr::BitBinary` (chunk 2) rather than an
+/// error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_binary2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -584,10 +568,6 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
             Ok(())
         }
         Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 119, // bs_get_binary2
-            name: "bs_get_binary2: non-byte-aligned sub-binary (bitstring deferred)",
-        }),
         Err(BitExtractError::InvalidUtf8) => {
             unreachable!("get_binary/get_tail never return InvalidUtf8")
         }
@@ -643,7 +623,6 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
             Ok(())
         }
         Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
-        Err(BitExtractError::Unaligned) => unreachable!("integers are never byte-sliced"),
         Err(BitExtractError::InvalidUtf8) => unreachable!("get_integer never returns InvalidUtf8"),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("get_integer never returns InvalidFloatSize")
@@ -696,7 +675,6 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidFloatSize) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => unreachable!("floats are not byte-sliced"),
         Err(BitExtractError::InvalidUtf8) => unreachable!("get_float never returns InvalidUtf8"),
     }
 }
@@ -859,10 +837,6 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 138, // bs_get_utf8
-            name: "bs_get_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("get_utf8 never returns InvalidFloatSize")
         }
@@ -903,10 +877,6 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 139, // bs_skip_utf8
-            name: "bs_skip_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("skip_utf8 never returns InvalidFloatSize")
         }
@@ -949,10 +919,6 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 141, // bs_skip_utf16
-            name: "bs_skip_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("skip_utf16 never returns InvalidFloatSize")
         }
@@ -997,10 +963,6 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 143, // bs_skip_utf32
-            name: "bs_skip_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("skip_utf32 never returns InvalidFloatSize")
         }
@@ -1042,10 +1004,6 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 140, // bs_get_utf16
-            name: "bs_get_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("get_utf16 never returns InvalidFloatSize")
         }
@@ -1087,10 +1045,6 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
-            opcode: 142, // bs_get_utf32
-            name: "bs_get_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
-        }),
         Err(BitExtractError::InvalidFloatSize) => {
             unreachable!("get_utf32 never returns InvalidFloatSize")
         }

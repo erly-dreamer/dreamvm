@@ -310,6 +310,18 @@ static TELEMETRY_ATTACH_MANY_PROBE_BEAM: &[u8] =
 static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 bit-binary chunk 2: the MATCH side returns sub-byte BitBinary tails.
+// Clauses that bind a genuinely non-byte-aligned sub-binary (<<Tag:3,
+// Rest/bitstring>>) and re-match it. Before chunk 2 every such clause raised
+// UnsupportedInstruction ("bitstring deferred"); now the tail is a real
+// Repr::BitBinary. Drives bs_match Binary/get_tail, bs_get_binary2 (fixed
+// sub-byte), bs_start_match4 seeding from a BitBinary, and the transitively
+// unblocked bs_get_integer2 (unaligned) / bs_get_utf8 / bs_get_utf16 /
+// bs_get_float2 in a clause that also binds a sub-byte tail.
+// ---------------------------------------------------------------------------
+static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
@@ -803,6 +815,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
+        // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
+        "bin_match_bits" => BIN_MATCH_BITS_BEAM,
         // v0.6 opcode 121: bs_test_tail2 standalone tail-size assertion.
         "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
         // v0.5 A2 binary construction.
@@ -964,6 +978,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bignum_literal",
         "bin_construct",
         "bin_match",
+        "bin_match_bits",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
         "cfg_reload_cb",

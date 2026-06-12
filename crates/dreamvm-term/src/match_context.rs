@@ -8,28 +8,28 @@
 //!
 //! # Representation note
 //!
-//! DREAM's `Repr::Binary` is byte-granular (`Vec<u8>`): it cannot represent a
-//! bitstring whose length is not a whole number of bytes, nor a sub-binary
-//! that starts at a non-byte-aligned bit offset. The full bit-level
-//! heap-binary / refc-binary / sub-binary representation lands with the GC
-//! binary rework (the same work that owns binary *construction*, chunk A2).
-//!
-//! Consequently the match context tracks bit-level offsets internally (so the
-//! extraction math is exactly BEAM's), but the *terms it produces*
-//! (`get_tail`, fixed-size `binary` extraction) are only representable when
-//! the result is byte-aligned and a whole number of bytes. A non-byte-aligned
-//! binary/tail result raises a documented error rather than silently
-//! returning wrong bytes; see [`BitExtractError::Unaligned`].
+//! The match context tracks bit-level offsets internally (so the extraction
+//! math is exactly BEAM's). As of bit-binary chunk 2 the *terms it produces*
+//! are bit-granular too: a fixed-size `binary` extraction or a `get_tail` that
+//! lands on a non-byte boundary returns a sub-byte `Repr::BitBinary` via
+//! [`crate::Term::bitstring`], the exact analogue of OTP's
+//! `erts_bs_get_binary_2` building an `ErlSubBits` that references the same
+//! base (`erl_bits.c:401`). A byte-aligned, whole-byte result is demoted by
+//! the `Term::bitstring` constructor back to the `Repr::Binary` fast path, so
+//! existing byte-aligned matches are byte-for-byte unchanged.
 //!
 //! The base bytes are shared via `Arc<[u8]>` so a match context and any
 //! sub-binaries it spawns alias the original storage without copying -- no
-//! `unsafe`, no per-field clone of the underlying bytes.
+//! `unsafe`, no per-field clone of the underlying bytes. A context can also be
+//! seeded *from* a sub-byte bitstring (re-matching a `BitBinary` tail) via
+//! [`BinaryMatchContext::from_bitstring`].
 
 use std::sync::Arc;
 
 use num_bigint::BigInt as NumBigInt;
 
 use crate::Term;
+use crate::bit_binary::BitBinary;
 
 /// Field flags for a binary-match segment.
 ///
@@ -104,11 +104,6 @@ pub enum BitExtractError {
     /// `THE_NON_VALUE` from `erts_bs_get_integer_2` when
     /// `sb->end - sb->start < num_bits`.
     NotEnoughBits,
-    /// The requested binary/tail result is not byte-aligned or not a whole
-    /// number of bytes, so it cannot be represented by DREAM's byte-granular
-    /// `Repr::Binary`. Tracked as a deferral pending the bit-level binary
-    /// representation (the GC binary rework / chunk A2).
-    Unaligned,
     /// The bytes at the current position are not a valid UTF-8 encoding of a
     /// Unicode code point: the first byte's high bits do not name a sequence
     /// length, a continuation byte's top two bits are not `10`, the code
@@ -135,6 +130,27 @@ impl BinaryMatchContext {
         BinaryMatchContext {
             base: bytes,
             bit_pos: 0,
+            bit_len,
+        }
+    }
+
+    /// Build a match context spanning a sub-byte bitstring (`BitBinary`).
+    ///
+    /// Re-matching a bitstring tail (`<<_:3, T/bitstring>>` then matching `T`)
+    /// starts a fresh context whose cursor is seeded at the view's first
+    /// significant bit and whose end is the view's last significant bit, both
+    /// measured absolutely against the shared backing bytes. The `Arc` base is
+    /// cloned (cheap, refcount-only) so the new context aliases the same
+    /// storage -- no byte copy.
+    ///
+    /// OTP analogue: `erts_bs_start_match_3` (`erl_bits.c:81`) over an existing
+    /// `ErlSubBits`: `start = src->start`, `end = src->end`.
+    pub fn from_bitstring(source: &BitBinary) -> Self {
+        let bit_pos = source.bit_offset() as usize;
+        let bit_len = bit_pos + source.bit_len() as usize;
+        BinaryMatchContext {
+            base: Arc::clone(source.data()),
+            bit_pos,
             bit_len,
         }
     }
@@ -330,27 +346,30 @@ impl BinaryMatchContext {
     /// Extract a fixed-size sub-binary of `num_bits` bits and advance.
     ///
     /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) builds a
-    /// sub-bitstring referencing the same base. DREAM can only materialise a
-    /// byte-aligned, whole-byte result into `Repr::Binary`; otherwise it
-    /// returns [`BitExtractError::Unaligned`].
+    /// sub-bitstring referencing the same base. DREAM mirrors this via
+    /// [`Term::bitstring`]: a byte-aligned, whole-byte result is demoted to the
+    /// `Repr::Binary` fast path, a genuine sub-byte slice becomes a
+    /// `Repr::BitBinary` view over the shared base.
     pub fn get_binary(&mut self, num_bits: usize) -> Result<Term, BitExtractError> {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);
         }
-        let bytes = self.slice_bytes(self.bit_pos, num_bits)?;
+        let term = self.slice_bits(self.bit_pos, num_bits);
         self.bit_pos += num_bits;
-        Ok(Term::binary(bytes))
+        Ok(term)
     }
 
     /// Build a sub-binary from all remaining bits (`bs_get_tail`) and advance
     /// the position to the end.
     ///
-    /// OTP analogue: `i_bs_get_tail` (`bs_instrs.tab`).
+    /// OTP analogue: `i_bs_get_tail` (`bs_instrs.tab`). Returns a sub-byte
+    /// `Repr::BitBinary` when the remaining bits are not a whole number of
+    /// bytes, a `Repr::Binary` otherwise (via [`Term::bitstring`] demotion).
     pub fn get_tail(&mut self) -> Result<Term, BitExtractError> {
         let remaining = self.bits_remaining();
-        let bytes = self.slice_bytes(self.bit_pos, remaining)?;
+        let term = self.slice_bits(self.bit_pos, remaining);
         self.bit_pos = self.bit_len;
-        Ok(Term::binary(bytes))
+        Ok(term)
     }
 
     /// Extract one UTF-8-encoded Unicode code point and advance the position.
@@ -672,18 +691,21 @@ impl BinaryMatchContext {
         }
     }
 
-    /// Materialise `[start_bit, start_bit + num_bits)` as a byte vector.
+    /// Build a bitstring term viewing `[start_bit, start_bit + num_bits)` of
+    /// the shared base.
     ///
-    /// Returns [`BitExtractError::Unaligned`] when the slice is not
-    /// byte-aligned (`start_bit % 8 != 0` or `num_bits % 8 != 0`), the only
-    /// case DREAM's byte-granular `Repr::Binary` cannot represent.
-    fn slice_bytes(&self, start_bit: usize, num_bits: usize) -> Result<Vec<u8>, BitExtractError> {
-        if !start_bit.is_multiple_of(8) || !num_bits.is_multiple_of(8) {
-            return Err(BitExtractError::Unaligned);
-        }
-        let start_byte = start_bit / 8;
-        let num_bytes = num_bits / 8;
-        Ok(self.base[start_byte..start_byte + num_bytes].to_vec())
+    /// The `Arc` base is cloned (refcount-only) so the result aliases the same
+    /// storage without copying. [`Term::bitstring`] then demotes a byte-aligned
+    /// whole-byte view to the `Repr::Binary` fast path (copying just that slice
+    /// out -- the correctness-first choice for v0.6; a zero-copy byte-aligned
+    /// sub-binary is the refc-binary follow-on) and keeps a genuine sub-byte
+    /// view as `Repr::BitBinary`.
+    ///
+    /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) building an
+    /// `ErlSubBits` with `start = self.bit_pos`, `end = start + num_bits` over
+    /// the same backing `BinRef`.
+    fn slice_bits(&self, start_bit: usize, num_bits: usize) -> Term {
+        Term::bitstring(Arc::clone(&self.base), start_bit as u64, num_bits as u64)
     }
 }
 
@@ -841,11 +863,55 @@ mod tests {
     }
 
     #[test]
-    fn binary_extraction_unaligned_errors() {
+    fn binary_extraction_unaligned_returns_bitstring() {
+        // Chunk 2: a non-byte-aligned slice no longer errors -- it returns a
+        // sub-byte BitBinary view over the shared base. Consume 4 bits, then
+        // ask for 8 bits: the slice starts at bit offset 4, so it cannot demote
+        // to Repr::Binary and stays a BitBinary.
         let mut c = ctx(&[0xDE, 0xAD]);
-        // consume 4 bits, then ask for a byte-binary: not byte-aligned.
         c.skip(4).unwrap();
-        assert_eq!(c.get_binary(8), Err(BitExtractError::Unaligned));
+        let term = c.get_binary(8).unwrap();
+        let bb = term
+            .as_bit_binary()
+            .expect("offset-4 slice is a sub-byte BitBinary, not a byte-aligned binary");
+        assert_eq!(bb.bit_len(), 8);
+        // Bits 4..12 of 0xDE,0xAD = low nibble of DE (0xE) then high nibble of
+        // AD (0xA) = 0xEA. Read the eight significant bits MSB-first.
+        let (bytes, tail_bits) = bb.to_canonical_bytes();
+        assert_eq!(bytes, vec![0xEA]);
+        assert_eq!(tail_bits, 0, "8 significant bits fill exactly one byte");
+        assert_eq!(c.bits_remaining(), 4);
+    }
+
+    #[test]
+    fn sub_byte_tail_returns_bitstring() {
+        // <<_:3, T/bitstring>> over a single byte: the 5-bit tail is sub-byte.
+        let mut c = ctx(&[0b101_01101]);
+        c.skip(3).unwrap();
+        let term = c.get_tail().unwrap();
+        let bb = term.as_bit_binary().expect("5-bit tail is a BitBinary");
+        assert_eq!(bb.bit_len(), 5);
+        let (bytes, tail_bits) = bb.to_canonical_bytes();
+        // The 5 significant bits 0b01101 packed MSB-first into one byte's top
+        // bits: 0b01101_000 = 0x68.
+        assert_eq!(bytes, vec![0x68]);
+        assert_eq!(tail_bits, 5);
+    }
+
+    #[test]
+    fn from_bitstring_round_trips_a_subbyte_tail() {
+        // Bind a sub-byte tail, then re-seed a context from it and read the
+        // bits back as an integer -- the re-match path chunk 2 enables.
+        let mut c = ctx(&[0b001_10110]);
+        c.skip(3).unwrap();
+        let tail = c.get_tail().unwrap();
+        let bb = tail.as_bit_binary().expect("5-bit tail is a BitBinary");
+        let mut c2 = BinaryMatchContext::from_bitstring(bb);
+        assert_eq!(c2.bits_remaining(), 5);
+        let v = c2.get_integer(5, FieldFlags::default()).unwrap();
+        // The 5 tail bits 0b10110 = 22.
+        assert_eq!(v, Term::int(0b10110));
+        assert_eq!(c2.bits_remaining(), 0);
     }
 
     #[test]

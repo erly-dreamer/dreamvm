@@ -167,16 +167,21 @@ identity remains in erly.
   `bs_match` command sequence, and discarded at match end. The base is
   shared via `Arc<[u8]>` so the context and any sub-binaries it spawns alias
   the original storage without copying, and without `unsafe`. Mirrors OTP's
-  `ErlSubBits` (`erl_bits.c:81`). Methods: `from_bytes`, `bits_remaining`,
-  `bit_pos`/`bit_len`/`set_bit_pos`, `get_integer`, `get_binary`,
-  `get_tail`, `skip`, `match_eq`.
+  `ErlSubBits` (`erl_bits.c:81`). Methods: `from_bytes`, `from_bitstring`
+  (seed a context from a sub-byte `BitBinary` -- the re-match path),
+  `bits_remaining`, `bit_pos`/`bit_len`/`set_bit_pos`, `get_integer`,
+  `get_binary`, `get_tail`, `skip`, `match_eq`. `get_binary`/`get_tail`
+  return a `Repr::BitBinary` view for a sub-byte result and a `Repr::Binary`
+  for a byte-aligned one, via the `Term::bitstring` demotion (bit-binary
+  chunk 2).
 - **`pub struct FieldFlags`** -- decoded `BSF_*` field flags
   (`little`/`signed`/`native`), per `erl_bits.h:461-465`. `native` resolves
   to the host byte order at extraction time.
 - **`pub enum BitExtractError`** -- `NotEnoughBits` (maps to a match
-  failure / branch, per OTP's `THE_NON_VALUE` return) and `Unaligned` (a
-  non-byte-aligned binary/tail result DREAM's byte-granular `Repr::Binary`
-  cannot represent; see Deferred).
+  failure / branch, per OTP's `THE_NON_VALUE` return), `InvalidUtf8`, and
+  `InvalidFloatSize`. The former `Unaligned` variant was removed in
+  bit-binary chunk 2: a non-byte-aligned binary/tail result is now a
+  representable `Repr::BitBinary`, not an error.
 
   Integer extraction is bit-exact against `erts_bs_get_integer_2`
   (`erl_bits.c:170`): MSB-first bit order, big-endian byte assembly,

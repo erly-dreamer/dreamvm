@@ -750,17 +750,22 @@ Opcodes implemented:
 - `bs_get_position` / `bs_set_position` -- save/restore the bit offset as a
   small integer (backtracking / cross-function resume).
 
-**Deferred (with engineering reason) -- v0.6-IN:**
-- **Non-byte-aligned binary/tail results.** DREAM's `Repr::Binary` is
-  byte-granular (`Vec<u8>`); it cannot represent a bitstring whose length is
-  not a whole number of bytes or a sub-binary starting at a non-byte-aligned
-  bit offset. The bit-extraction *math* is exact (sub-byte integer fields
-  work), but a `binary`/`get_tail` command that would produce a
-  non-byte-aligned result raises `UnsupportedInstruction` rather than
-  returning wrong bytes. v0.6-IN. *Engineering reason:* the bit-level
-  heap-binary/sub-binary representation is owned by the GC binary rework;
-  the common HTTP/header/proc_lib/logger shape
-  (`<<Len:16, Type:8, Rest/binary>>`) is byte-aligned and fully supported.
+**Landed -- bit-binary chunk 2 (match side):**
+- **Non-byte-aligned binary/tail results.** A `binary`/`get_tail` command (and
+  the standalone `bs_get_binary2` / `bs_get_tail`) that produces a sub-byte
+  result now returns a `Repr::BitBinary` view over the shared base via
+  `Term::bitstring/3`, not `UnsupportedInstruction`. A byte-aligned result is
+  demoted back to `Repr::Binary` by the constructor, so the byte-aligned
+  HTTP/header/proc_lib/logger shape (`<<Len:16, Type:8, Rest/binary>>`) is
+  byte-for-byte unchanged. `start_match` also seeds a context *from* a
+  `BitBinary` (re-matching a bitstring tail). The transitively-unblocked
+  codepoint/int/float reads in a clause that also binds a sub-byte tail
+  (`bs_get_integer2` unaligned, `bs_get_utf8`/`utf16`, `bs_get_float2`) now
+  succeed because the clause as a whole is representable. Fixture:
+  `bin_match_bits.beam`. The construct side (`bs_create_bin` sub-byte result,
+  `BuildError::Unaligned`) remains deferred to chunk 3, and the
+  `is_binary`/`is_bitstring`/`bit_size`/`byte_size` BIFs over a `BitBinary` to
+  chunk 4 (see `docs/design/bit-level-binary-representation.md`).
 - **`utf8`/`utf16`/`utf32` match segments.** These do *not* appear in the
   OTP 28 `bs_match` command set -- the compiler emits separate
   `bs_get_utf8`/`bs_get_utf16`/`bs_get_utf32` opcodes for them. Those

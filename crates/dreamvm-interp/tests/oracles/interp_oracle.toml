@@ -1297,6 +1297,101 @@ args = ["<<9,1,2,3>>"]
 expected_value = "<<1,2,3>>"
 
 # ---------------------------------------------------------------------------
+# bin_match_bits fixture: bit-binary chunk 2 -- the MATCH side returns sub-byte
+# BitBinary tails.
+#
+# Each clause binds a genuinely non-byte-aligned sub-binary and re-matches it.
+# Before chunk 2 these hit BitExtractError::Unaligned -> UnsupportedInstruction
+# ("bitstring deferred"); after chunk 2 the tail is a real Repr::BitBinary that
+# a second bs_start_match seeds a context from. The functions return only
+# integers / tuples / byte-aligned binaries (no bit_size/byte_size on a
+# BitBinary -- those size BIFs over BitBinary are chunk 4), so the harness
+# parser can express every expected value.
+#
+# Verified against OTP 29.0.1 (the pinned toolchain), running the committed
+# bin_match_bits.beam:
+#   bin_match_bits:tag3_remask(<<5,6,7>>)              = {0,[1,2,0,3,0,0,7]}
+#   bin_match_bits:flags_then_tail(<<170,5,6>>)        = {1,0,5,64,160,6}
+#   bin_match_bits:int12_then_tail(<<16#AB,16#CD,16#EF>>) = {2748,3567}
+#   bin_match_bits:utf8_then_tail(<<65,16#A5>>)        = {65,5,5}
+#   bin_match_bits:utf16_then_tail(<<0,65,16#A5>>)     = {65,5,5}
+#   bin_match_bits:float16_then_tail(<<16#3C,16#00,16#A5>>) = {1.0,5,5}
+#   bin_match_bits:fixed_subbyte_binary(<<16#AB,16#CD,16#EF>>) = {10,377,1519}
+#   bin_match_bits:single_bit_flag(<<200>>)            = {1,72}
+#   bin_match_bits:byte_aligned_tail(<<1,2,3>>)        = {<<2,3>>,true}
+#
+# Opcodes driven directly: bs_match Binary command (sub-byte size, see
+# fixed_subbyte_binary's {binary,_,_,9,1,_}), bs_get_tail (sub-byte tail),
+# bs_start_match4 seeding a context from a BitBinary (the re-match).
+# Transitively unblocked (codepoint/int/float reads in a clause that ALSO
+# binds a sub-byte tail): bs_get_integer2 unaligned (int12_then_tail),
+# bs_get_utf8 (utf8_then_tail), bs_get_utf16 (utf16_then_tail),
+# bs_get_float2 (float16_then_tail).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bin_match_bits_tag3_remask"
+fixture = "bin_match_bits"
+function = "tag3_remask"
+args = ["<<5,6,7>>"]
+expected_value = "{0, [1,2,0,3,0,0,7]}"
+
+[[entries]]
+name = "bin_match_bits_flags_then_tail"
+fixture = "bin_match_bits"
+function = "flags_then_tail"
+args = ["<<170,5,6>>"]
+expected_value = "{1, 0, 5, 64, 160, 6}"
+
+[[entries]]
+name = "bin_match_bits_int12_then_tail"
+fixture = "bin_match_bits"
+function = "int12_then_tail"
+args = ["<<171,205,239>>"]
+expected_value = "{2748, 3567}"
+
+[[entries]]
+name = "bin_match_bits_utf8_then_tail"
+fixture = "bin_match_bits"
+function = "utf8_then_tail"
+args = ["<<65,165>>"]
+expected_value = "{65, 5, 5}"
+
+[[entries]]
+name = "bin_match_bits_utf16_then_tail"
+fixture = "bin_match_bits"
+function = "utf16_then_tail"
+args = ["<<0,65,165>>"]
+expected_value = "{65, 5, 5}"
+
+[[entries]]
+name = "bin_match_bits_float16_then_tail"
+fixture = "bin_match_bits"
+function = "float16_then_tail"
+args = ["<<60,0,165>>"]
+expected_value = "{1.0, 5, 5}"
+
+[[entries]]
+name = "bin_match_bits_fixed_subbyte_binary"
+fixture = "bin_match_bits"
+function = "fixed_subbyte_binary"
+args = ["<<171,205,239>>"]
+expected_value = "{10, 377, 1519}"
+
+[[entries]]
+name = "bin_match_bits_single_bit_flag"
+fixture = "bin_match_bits"
+function = "single_bit_flag"
+args = ["<<200>>"]
+expected_value = "{1, 72}"
+
+[[entries]]
+name = "bin_match_bits_byte_aligned_tail"
+fixture = "bin_match_bits"
+function = "byte_aligned_tail"
+args = ["<<1,2,3>>"]
+expected_value = "{<<2,3>>, true}"
+
+# ---------------------------------------------------------------------------
 # bs_test_tail2_fixture: opcode 121 (bs_test_tail2) -- standalone tail-size
 # assertion (v0.6 opcode coverage).
 #
