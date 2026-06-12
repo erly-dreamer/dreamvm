@@ -22,21 +22,23 @@
 //!   4. Runs a probe module that calls `recon_trace:calls({lists, seq, 2}, 5)`.
 //!   5. Invokes `lists:seq(1, 3)` to trigger a trace event.
 //!
-//! ## Current status: DEFERRED (process-tracer delivery not wired)
+//! ## Current status: process-tracer delivery WORKS; ignored only on packaging
 //!
 //! `recon_trace` spawns a receiver process and passes it to `erlang:trace/3`
-//! as `{tracer, ReceiverPid}`. DREAM's `erlang:trace/3` substrate has landed,
-//! but the `{tracer, Pid}` delivery path is not yet wired: trace messages
-//! go to an in-process sink rather than being delivered to an external process.
+//! as `{tracer, ReceiverPid}`. As of observability O5, DREAM's `erlang:trace/3`
+//! public BIF (and the `erts_internal:trace/{3,4}` substrate it forwards to)
+//! delivers trace messages to that external receiver process via
+//! `ProcessTable::deliver_external` -- waking a parked receiver. The
+//! `{tracer, Pid}` delivery path that this probe needs is the SAME path the O5
+//! oracle (`dreamvm-sched/tests/dbg_trace_smoke_oracle.rs`) pins
+//! message-for-message against OTP 29.0.1, using the identical
+//! `erlang:trace_pattern/3` + `erlang:trace(Pid, true, [call, {tracer, T}])`
+//! surface `recon_trace` drives. So the VM-side blocker is GONE.
 //!
-//! Consequence: `recon_trace:calls/2` completes without error, but no trace
-//! output is printed. The call-setup half works; the delivery half does not.
-//!
-//! The same gap affects `:dbg` and `:eprof`. All three unblock when
-//! process-tracer delivery is wired in `erlang:trace/3`.
-//!
-//! See `docs/profilers-guide.md` -- "recon_trace:calls/2" section for the
-//! full status, workaround, and timeline.
+//! This probe stays `#[ignore]`d for one remaining reason only: fetching
+//! `recon` from hex.pm requires rebar3 + network, which the standard
+//! `cargo test` environment does not provide. Run it manually via
+//! `bash scripts/recon_probe.sh`.
 //!
 //! ## What this test would prove (green-state contract)
 //!
@@ -65,12 +67,11 @@
 //! runs this probe.
 
 #[test]
-#[ignore = "recon_trace:calls/2 deferred: requires rebar3 + network (fetch recon \
-            from hex.pm); process-tracer delivery in erlang:trace/3 {tracer,Pid} \
-            is not yet wired -- trace messages go to an in-process sink, not the \
-            recon_trace receiver. Run manually: bash scripts/recon_probe.sh. \
-            Un-ignore when {tracer,Pid} delivery lands and scripts/recon_probe.sh \
-            reports at least one trace line printed."]
+#[ignore = "recon_trace:calls/2 needs rebar3 + network (fetch recon from \
+            hex.pm), unavailable in the standard cargo test env. The VM-side \
+            {tracer,Pid} delivery in erlang:trace/3 IS wired (O5) and pinned by \
+            dbg_trace_smoke_oracle.rs against OTP 29.0.1. Run manually: \
+            bash scripts/recon_probe.sh."]
 fn recon_trace_calls_delivers_trace_messages() {
     // This body is never reached while the test is #[ignore]d.
     //
@@ -88,11 +89,11 @@ fn recon_trace_calls_delivers_trace_messages() {
 }
 
 #[test]
-#[ignore = "redbug deferred: same {tracer,Pid} delivery gap as recon_trace. \
-            redbug (https://hex.pm/packages/redbug) is an alternative tracing \
-            front-end built on erlang:trace/3 with a similar receiver-process \
-            model. Both unblock with process-tracer delivery. \
-            Run manually after the erlang:trace/3 {tracer,Pid} substrate lands."]
+#[ignore = "redbug needs rebar3 + network (fetch redbug from hex.pm), like \
+            recon. redbug (https://hex.pm/packages/redbug) is an alternative \
+            tracing front-end built on the same erlang:trace/3 receiver-process \
+            model, whose VM-side delivery is wired + oracle-pinned as of O5. \
+            Run manually after fetching the package."]
 fn redbug_trace_delivers_trace_messages() {
     // Mirrors recon_trace_calls_delivers_trace_messages above.
     // redbug API: redbug:start("lists:seq/2 -> return", [{msgs, 5}]).

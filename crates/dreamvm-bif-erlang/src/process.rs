@@ -124,8 +124,8 @@ use crate::rand_mod::{
 // OTP source: `erts_internal:trace/{3,4}` delegate path for `erlang:trace/3`
 // and `kernel:trace:process/4` (OTP 27+).
 use crate::trace::{
-    bif_erlang_trace_info_shim, bif_erts_internal_trace_3_shim, bif_erts_internal_trace_4_shim,
-    bif_erts_internal_trace_info_2_shim, bif_trace_delivered_shim,
+    bif_erlang_trace_3_shim, bif_erlang_trace_info_shim, bif_erts_internal_trace_3_shim,
+    bif_erts_internal_trace_4_shim, bif_erts_internal_trace_info_2_shim, bif_trace_delivered_shim,
 };
 // `erts_internal:trace_info/3` is `wants_process = true` and lives in
 // `crate::erts_internal` (not `crate::trace`) because it delegates to
@@ -7661,6 +7661,21 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: 4,
         func: bif_erts_internal_trace_4_shim,
+    },
+    // --- erlang:trace/3 --- the public process-trace API forwarder.
+    //
+    // The documented surface `:dbg:p` / `recon_trace` / `redbug` drive.
+    // `wants_process = true` (it writes `Process.flags.trace_flags` / `tracer`
+    // and reads the caller pid for the default-tracer fallback), so it is wired
+    // here rather than auto-registered by the `#[bif]` macro.
+    //
+    // OTP source: `erlang.erl:6679` -> `erts_internal:trace/3`.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "trace",
+        arity: 3,
+        cost: 4,
+        func: bif_erlang_trace_3_shim,
     },
     // --- erts_internal:trace_info/2 + erlang:trace_info/2 ---
     //

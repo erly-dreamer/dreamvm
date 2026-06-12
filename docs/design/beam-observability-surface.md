@@ -30,9 +30,12 @@ backlog entries suggested. Verified against the tree on
 
 | Surface                                   | State   |
 | ----------------------------------------- | ------- |
-| `erlang:trace/3` (legacy + `all`/`new`/`existing`) | LANDED  |
+| `erlang:trace/3` (legacy + `all`/`new`/`existing`) | LANDED (public BIF forwarder -- O5; substrate `erts_internal:trace/3`) |
 | `erlang:trace/4` (OTP-27 sessions)        | LANDED  |
-| `erlang:trace_pattern/3,4`                | LANDED (match-spec stored AND evaluated -- O1) |
+| `erlang:trace_pattern/2,3,4`              | LANDED (match-spec stored AND evaluated -- O1; public `/2,/3` BIF forwarders -- O5) |
+| Session tracer routing (`trace:session_create(_, Tracer, _)`) | LANDED (O5 -- stored + resolved so events reach the dedicated tracer process, not the API caller) |
+| `:dbg` / `recon_trace` end-to-end (tracer PROCESS) | LANDED (O5 -- full `dbg:tpl`+`dbg:p`+traced-call flow green; sequence pinned vs OTP 29.0.1) |
+| `:dbg` IP-tracer port (remote client attach) | ABSENT (O5 follow-on -- a `Repr::Resource` port-substrate chunk) |
 | `erlang:trace_info/2`                     | LANDED  |
 | Trace flags emitting end-to-end: `call`, `return_to`, `send`, `receive`, `procs` (spawn+exit), `gc` (minor+major) | LANDED  |
 | `call_count` accumulator (`:tprof`/`:cprof`) | LANDED  |
@@ -283,23 +286,31 @@ The acid test for "drop-in observable" is: can a stock
 work? Breakdown:
 
 - **`:dbg`** -- pure Erlang on top of `erlang:trace/3` +
-  `trace_pattern/3` (LANDED) + a tracer process or IP-tracer port. The
-  verification probe (`dbg_tracer_probe.rs`) passes through trace/4 +
-  trace_pattern/4; the remaining blocker is the match-spec evaluation
-  (section 1) for `dbg:tp` patterns and the **IP-tracer port** (the
-  `dbg:trace_port(ip, ...)` backend that streams trace events over a
-  socket to a remote `:dbg` client). v0.6-IN: match-spec eval is
-  shared work; the IP-tracer port is a `Repr::Resource` port type that
-  serializes trace events in OTP's binary trace format
-  (`erly-trace-events` / `erly-tracer-client` are the ERLY-OWNED
-  codec + client; DREAM wires the port).
+  `trace_pattern/3` + a tracer process (or IP-tracer port). **LANDED
+  end-to-end with a tracer PROCESS (O5):** `dbg_tracer_probe.rs`'s full
+  `dbg:tracer/0` -> `dbg:p(all,[call])` -> `dbg:tpl(M,F,A,[])` ->
+  traced-call flow runs green against the OTP `dbg.beam`, and the
+  delivered trace sequence is pinned against OTP 29.0.1 by
+  `dbg_trace_smoke_oracle.rs`. Match-spec eval is O1; the session-tracer
+  routing + the public `erlang:trace*` forwarders are O5. The remaining
+  piece is the **IP-tracer port** (the `dbg:trace_port(ip, ...)` backend
+  that streams trace events over a socket to a REMOTE `:dbg` client) --
+  a `Repr::Resource` port type serializing OTP's binary trace format
+  (`erly-trace-events` / `erly-tracer-client` are the ERLY-OWNED codec +
+  client; DREAM wires the port). v0.6-IN, a distinct port-substrate
+  chunk; no message-shape work owed (same tuples O5 already delivers).
 
 - **`observer_cli`** (community curses TUI) + **`:recon`** -- pure
   Erlang driving the introspection BIFs (`process_info`, `statistics`,
   `system_info`, `ets:info`) plus `erlang:trace/3` for `recon_trace`.
   The `observer_cli_bif_surface.rs` probe confirms the polled BIFs
-  return correct shapes today. v0.6-IN; gated on the `process_info`
-  completeness (section 4) and match-spec eval. The package-
+  return correct shapes today. `recon_trace`'s tracing half (the
+  `erlang:trace(Pid, true, [call, {tracer, Receiver}])` + match-spec
+  surface) is wired + oracle-pinned as of O5 -- the same delivery path
+  `dbg_trace_smoke_oracle.rs` exercises -- so `recon_probe.rs` /
+  `redbug` stay `#[ignore]`d only on the rebar3 + network package fetch,
+  not a VM gap. v0.6-IN; the introspection-poll half is gated on the
+  `process_info` completeness (section 4). The package-
   availability constraint (needs a hex.pm fetch) is a test-harness
   concern, not a VM gap.
 
@@ -417,7 +428,9 @@ ADR-0008 regeneration-is-audited rule.
    via the shared layer-7 snapshot mechanism.
 8. **`statistics(garbage_collection|io)` real counters.**
 9. **IP-tracer port** (`dbg:trace_port(ip, ...)` backend) so a remote
-   `:dbg` client can attach.
+   `:dbg` client can attach. *The tracer-PROCESS half of `:dbg` / `recon`
+   LANDED (O5); this remaining item is the port-substrate backend for
+   REMOTE client attach -- a distinct chunk, no message-shape work owed.*
 10. **`sys:get_state/get_status` shape verification** (oracle, no BIF
     change expected).
 11. **The trace differential oracle** (section 7).
@@ -581,12 +594,51 @@ real-`.beam`-fixture gate. Dependencies noted.
   `soft_purge`/`check_process_code` live-frame item. Gate: cross-process
   `process_info` differential + a running-old-code purge test.
   *Architectural (XL); the highest-leverage substrate chunk.*
-- **O5 -- IP-tracer port + `:dbg` smoke.** Wire the `dbg:trace_port(ip,...)`
-  backend as a `Repr::Resource` port serializing OTP binary trace
-  format (consume `erly-trace-events`/`erly-tracer-client`). Full
-  `dbg_tracer_probe` smoke (all steps), `recon` smoke. *Depends on:
-  O1 (match specs), O4e (the `{process_dump}` action -- LANDED; it turned
-  out a self-read at the trace dispatch site, not a layer-7 snapshot).*
+- **O5 -- `:dbg` / `recon` end-to-end smoke. LANDED (process-tracer
+  half).** The validation chunk that proves O1 (match-spec eval) + O2
+  (event shapes) + O4e (`caller`/`process_dump` actions) COMPOSE into a
+  working `:dbg` / `recon` surface driven through the real public BIFs
+  from BEAM bytecode. Two pieces landed:
+  - **The public API forwarders** `erlang:trace_pattern/2,3` and
+    `erlang:trace/3` -- thin wrappers over the `erts_internal:*`
+    substrate (mirroring OTP's `erlang.erl:6679/10292/10340` forwarders),
+    so any `.beam` (or `:dbg` / `:recon` / `:redbug`) drives the
+    documented surface without the OTP `erlang.beam` forwarder loaded.
+    `erlang:trace/3` is `wants_process = true` (writes the tracee PCB),
+    wired into `PROCESS_BIF_REGISTRY`.
+  - **The session-tracer fix** (the gap the full `dbg_tracer_probe`
+    surfaced): `erts_internal:trace_session_create/3` dropped its
+    `Tracer` argument, so a `trace:process(Session, Pid, true, [call])`
+    call with no `{tracer,_}` in the flag list routed events to the API
+    caller (the `:dbg` server) instead of the session's dedicated tracer
+    process -- `:dbg` then reported "** dbg got garbage" for every
+    well-formed trace message. The session tracer is now stored at create
+    time (`TraceRegistry::session_tracer`) and resolved in
+    `apply_trace_spec` when the flag list omits one. The default session
+    (legacy `erlang:trace/3`) keeps the caller-as-tracer fallback,
+    matching OTP.
+
+  Gate: `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` runs the committed
+  `dbg_trace_smoke.beam` fixture (whose `run/0` spawns a tracer, installs
+  a `[{'_',[],[{return_trace},{message,traced}]}]` pattern via
+  `erlang:trace_pattern/3`, enables `call` tracing with `{tracer, T}` via
+  `erlang:trace/3`, runs the workload, and collects the tracer's mailbox)
+  and asserts the 6-message call+return_from sequence message-for-message
+  against OTP 29.0.1. The full `dbg_tracer_probe::dbg_tracer_tpl_and_traced_call`
+  (the OTP `dbg.beam` front-end: `tracer/0` -> `p/2` -> `tpl/4` ->
+  traced `lists:sort`) is un-`#[ignore]`'d and green. `recon_trace` /
+  `redbug` ride the identical `{tracer, Pid}` delivery path the oracle
+  pins, so their VM-side blocker is gone (`recon_probe` stays `#[ignore]`d
+  only on the rebar3 + network package fetch, not a VM gap).
+
+  *Depends on: O1 (match specs), O4e (`{process_dump}` -- LANDED).*
+  *Follow-on (sequenced, not deferred): the **IP-tracer port**
+  (`dbg:trace_port(ip,...)` -- a `Repr::Resource` port serializing OTP
+  binary trace format, consuming `erly-trace-events`/`erly-tracer-client`)
+  so a REMOTE `:dbg` client can attach over a socket. It is a distinct
+  port-substrate chunk (out of the interp/bif-erlang trace lane) with no
+  message-shape work owed -- the trace tuples it serializes are the same
+  ones this chunk delivers to a local tracer process. Tracked as IN item 9.*
 - **O6 -- `seq_trace` cross-node.** `DOP_SEQ_TRACE_TOKEN` on the dist
   wire (send-side emit + receive-side reconstruct). Gate: a 2-node
   differential bouncing a token through a peer.

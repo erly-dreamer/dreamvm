@@ -597,6 +597,7 @@ static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe
 // Source: sources/dets_probe.erl.
 // Compiled against OTP 29.0.1 (mise-pinned).
 // ---------------------------------------------------------------------------
+static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke.beam");
 static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 
 // ---------------------------------------------------------------------------
@@ -984,6 +985,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
         // ct_util startup probe (v0.6 re-investigation after B1-B4 fixes).
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
+        // :dbg / recon-style end-to-end trace smoke (observability O5).
+        "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // dets readiness probe (v0.6 investigation).
         "dets_probe" => DETS_PROBE_BEAM,
         // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
@@ -1093,6 +1096,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_callee",
         "cross_module_try_caller",
         "ct_util_probe",
+        "dbg_trace_smoke",
         "dets_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().

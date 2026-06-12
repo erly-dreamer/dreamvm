@@ -1307,10 +1307,19 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
 )]
 pub fn bif_erts_internal_trace_session_create(
     _name: Term,
-    _tracer: Term,
+    tracer: Term,
     _opts: Term,
 ) -> Result<Term, Exception> {
-    Ok(crate::trace::trace_session_allocate())
+    // The session-level tracer. DREAM routes events to a tracer *process*; a
+    // pid binds the session to that process. A tracer-module `{Module, State}`
+    // tuple or a port (OTP's other tracer forms) is not wired here, so we leave
+    // the session tracer `None` -- events then fall through to the API caller,
+    // preserving the prior behaviour for those forms.
+    let tracer_pid = match tracer.view() {
+        ReprView::Pid(p) => Some(p.inner().clone()),
+        _ => None,
+    };
+    Ok(crate::trace::trace_session_allocate(tracer_pid))
 }
 
 /// `erts_internal:trace_session_destroy(Session) -> true | false`.

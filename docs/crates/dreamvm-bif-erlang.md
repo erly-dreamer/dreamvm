@@ -1306,6 +1306,40 @@ callers can store and destroy it without failing. All other calls accept their
 arguments and return safe defaults (0 for counts, `{Item, undefined}` for
 queries, `{undefined, []}` for system_monitor state).
 
+> **Superseded by the v0.6 observability arc (O1-O5).** The trace surface is no
+> longer a stub: `trace_pattern` stores AND evaluates match specs via the
+> shared ETS engine (O1), the full event-shape set is emitted (O2), and the
+> `:dbg` / `recon` flow works end-to-end with a tracer process (O5). The
+> session stubs below are kept for history; see the O5 note next.
+
+### Landed: `:dbg` / `recon` public trace surface (observability O5)
+
+The documented `erlang:*` trace API is now a real BIF surface, not only the
+`erts_internal:*` substrate:
+
+- **`erlang:trace_pattern/2,3`** and **`erlang:trace/3`** are thin public
+  forwarders to the `erts_internal:*` bodies (mirroring OTP's `erlang.erl`
+  forwarders at `:6679/10292/10340`), so any `.beam` -- and `:dbg` / `:recon` /
+  `:redbug` -- can drive the documented surface without the OTP `erlang.beam`
+  forwarder loaded. `erlang:trace/3` is `wants_process = true` (it mutates the
+  tracee PCB), so it is wired into `PROCESS_BIF_REGISTRY` rather than
+  auto-registered by the `#[bif]` inventory.
+
+- **Session tracer storage + routing.** `erts_internal:trace_session_create/3`
+  now stores its `Tracer` pid on `TraceRegistry::session_tracer`, and
+  `apply_trace_spec` resolves it when a `trace:process(Session, Pid, true,
+  Flags)` call carries no `{tracer,_}` in `Flags`. This is the routing `:dbg`
+  relies on: `dbg:tracer/0` binds a dedicated tracer process to the session,
+  then `dbg:p(all,[call])` enables tracing with no explicit tracer. Before the
+  fix, events fell through to the API caller (the `dbg` server), which reported
+  "** dbg got garbage". The default session (legacy `erlang:trace/3`) keeps the
+  caller-as-tracer fallback, matching OTP.
+
+Gate: `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (differential vs OTP
+29.0.1) + the un-`#[ignore]`'d `dreamvm/tests/dbg_tracer_probe.rs` full
+`dbg:tpl` flow. The IP-tracer port (remote `:dbg` client attach) is the one
+remaining `:dbg` piece -- a separate port-substrate chunk.
+
 ### Landed: `erl_debugger` stubs (OTP 28+)
 
 `erts_internal:breakpoint/4` and `erts_internal:notify_breakpoint_hit/3`

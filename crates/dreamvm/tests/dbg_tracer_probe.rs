@@ -22,51 +22,29 @@
 //!    `rpc:call(node(), trace, function, [Session, {lists,sort,1}, [], [local]])` ->
 //!    `erts_internal:trace_pattern/4`.
 //!
-//! ## Known gap blocking step 4 (why the full test is #[ignore])
+//! ## Both former blockers are CLOSED (observability O5)
 //!
-//! `dbg:tpl/4` calls `dbg:get_trace_session(Node)`, which calls:
-//!   ```erlang
-//!   erlang:process_info(ensure(), [{dictionary, Node}])
-//!   ```
-//! This uses the 2-tuple item form `{dictionary, Key}` in `process_info/2`'s
-//! list-of-items argument.  OTP documents this as ERTS_PI_FLAG_KEY_TUPLE2
-//! in `erts/emulator/beam/erl_bif_info.c:852`:
-//!   ```c
-//!   {am_dictionary, 3, ERTS_PI_FLAG_FORCE_SIG_SEND|ERTS_PI_FLAG_KEY_TUPLE2, ...}
-//!   ```
-//! which allows `{dictionary, Key}` to look up a specific entry from the
-//! process dictionary rather than returning the whole dict.
+//! Step 4 (`dbg:tpl/4`) used to be `#[ignore]`d on two gaps, both now fixed:
 //!
-//! DREAM's `process_info/2` list form only accepts atom keys (line 3736 in
-//! `dreamvm-bif-erlang::process::bif_process_info`):
-//!   ```rust
-//!   if !matches!(inner_key.0, Repr::Atom(_)) {
-//!       return Err(Exception::badarg_no_interner());
-//!   }
-//!   ```
-//! The 2-tuple `{dictionary, Node}` is not an atom, so DREAM raises `badarg`.
+//! 1. **`process_info(Pid, [{dictionary, Key}])`** -- `dbg:get_trace_session/1`
+//!    calls `erlang:process_info(ensure(), [{dictionary, Node}])`, the 2-tuple
+//!    item form (OTP `ERTS_PI_FLAG_KEY_TUPLE2`, `erl_bif_info.c`). DREAM now
+//!    accepts the `{dictionary, Key}` tuple-key in both the single and list
+//!    forms of `process_info/2`, returning `{{dictionary, Key}, undefined}` for
+//!    a cross-process target (the OTP-correct "key absent" sentinel).
 //!
-//! ## Fix required to green the full probe
-//!
-//! In `dreamvm-bif-erlang::process::bif_process_info`, extend the list-form
-//! dispatch to handle `{dictionary, Key}` tuple items by looking up `Key` in
-//! the target process's process dictionary. The return shape must be:
-//!   `[{{dictionary, Key}, Value}]`
-//! (i.e. the key is the 2-tuple `{dictionary, Key}`, not the atom `dictionary`,
-//! and the value is the associated dictionary value or `undefined`).
-//!
-//! OTP source for the return shape:
-//!   `erts/emulator/beam/erl_bif_info.c` `process_info_2` + `process_info_aux`
-//!   ERTS_PI_IX_DICTIONARY case with ERTS_PI_FLAG_KEY_TUPLE2.
-//!
-//! Note: implementing this also requires cross-process pdict access from the
-//! BIF layer. The pdict currently lives in the interpreter's `ProcessImpl`
-//! (layer 7), not in the `Process` struct accessible from layer 6 BIFs.
-//! The fix must either:
-//!   (a) expose the pdict snapshot via a scheduler-level API, or
-//!   (b) intercept `{dictionary, Key}` process_info lookups in the interp
-//!       dispatch path (similar to how `current_function` and `current_location`
-//!       are intercepted via `process_info_self_exec_state`).
+//! 2. **The session tracer** -- `dbg:tracer/0` calls
+//!    `trace:session_create(dbg, TracerPid, [])`, binding a *dedicated* tracer
+//!    process to the session. `dbg:p(all,[call])` then calls
+//!    `trace:process(Session, all, true, [call])` with NO `{tracer,_}` in the
+//!    flag list, relying on the session tracer to route events. DREAM's
+//!    `erts_internal:trace_session_create/3` previously dropped its `Tracer`
+//!    argument, so events fell through to the API caller (the `dbg` server)
+//!    and `dbg` reported "** dbg got garbage" for every (well-formed) trace
+//!    tuple. The session tracer is now stored at create time and resolved in
+//!    `apply_trace_spec`, so events reach the dedicated tracer process. See
+//!    `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` for the differential
+//!    that pins the delivered sequence against OTP 29.0.1.
 //!
 //! ## OTP citation
 //!
@@ -260,44 +238,39 @@ fn dbg_tracer_and_p_work() {
 }
 
 // ---------------------------------------------------------------------------
-// Probe: full path (blocked by process_info {dictionary, Key} gap)
+// Probe: full path (the complete dbg:tpl/4 + traced-call flow -- O5)
 // ---------------------------------------------------------------------------
 
 /// `:dbg` standard tracer full end-to-end probe.
 ///
-/// ## BLOCKED -- `process_info(Pid, [{dictionary, Key}])` not yet implemented
+/// Drives the complete `:dbg` flow against the OTP `dbg.beam`:
+/// `dbg:tracer/0` -> `dbg:p(all,[call])` -> `dbg:tpl(lists, sort, 1, [])` ->
+/// `lists:sort([3,1,2])`. This exercises the entire `:dbg` machine:
+/// `trace:session_create/3` with a dedicated tracer process,
+/// `dbg:get_trace_session/1` reading the session out of the `dbg` server's
+/// process dictionary via `process_info(Pid, [{dictionary, Node}])`, the
+/// `trace:function/4` pattern install, and the `trace:process/4` flag set.
 ///
-/// `dbg:tpl/4` calls `dbg:get_trace_session(Node)`, which calls:
-///   ```erlang
-///   erlang:process_info(ensure(), [{dictionary, Node}])
-///   ```
-/// This uses the 2-tuple item form `{dictionary, Key}` in the list-of-items
-/// argument of `process_info/2`. OTP supports this via `ERTS_PI_FLAG_KEY_TUPLE2`
-/// (`erts/emulator/beam/erl_bif_info.c:852`).
+/// ## Formerly blocked (now green -- observability O5)
 ///
-/// DREAM's `process_info/2` list form only accepts atom keys. The 2-tuple
-/// `{dictionary, Node}` is not an atom, so DREAM raises `badarg`.
+/// This test was `#[ignore]`d on two gaps, both fixed in the O5 chunk (see the
+/// module-level comment): the `process_info(Pid, [{dictionary, Key}])` 2-tuple
+/// item form, and the session tracer being dropped by
+/// `erts_internal:trace_session_create/3` (which made `dbg` report
+/// "** dbg got garbage" for every trace message it received on the server pid
+/// instead of the dedicated tracer process). With both closed, the full flow
+/// runs without raising and `dbg` stays registered + alive.
 ///
-/// ## Fix required
+/// The exact trace-message *sequence* delivered to a dedicated tracer is pinned
+/// against OTP 29.0.1 by `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (a
+/// self-contained `.beam` driving the same `erlang:trace_pattern/3` +
+/// `erlang:trace/3` surface); this probe proves the OTP `dbg.beam` front-end
+/// drives that surface end-to-end without error.
 ///
-/// Extend `dreamvm-bif-erlang::process::bif_process_info` list-form dispatch
-/// to handle `{dictionary, Key}` 2-tuple items. The response shape per OTP is:
-///   `[{{dictionary, Key}, Value}]`
-///
-/// This also requires cross-process pdict read access from the BIF layer.
-/// The pdict currently lives in the interpreter's `ProcessImpl` (layer 7).
-/// Options:
-///   (a) Expose a pdict snapshot via a scheduler-level API (like how
-///       current_function is exposed), or
-///   (b) Intercept `{dictionary, Key}` lookups in the interp dispatch path.
-///
-/// OTP source: `lib/runtime_tools/src/dbg.erl` -> `get_trace_session/1`
-///             `erts/emulator/beam/erl_bif_info.c:852` (ERTS_PI_FLAG_KEY_TUPLE2).
+/// OTP source: `lib/runtime_tools/src/dbg.erl` (`tracer/0`, `p/2`, `tpl/4`,
+/// `get_trace_session/1`), `erts/emulator/beam/erl_bif_info.c`
+/// (ERTS_PI_FLAG_KEY_TUPLE2).
 #[test]
-#[ignore = "blocked: process_info(Pid, [{dictionary, Key}]) 2-tuple item form \
-            not implemented; dbg:tpl/4 -> dbg:get_trace_session/1 raises badarg. \
-            Fix: extend list-form dispatch in bif_process_info to handle \
-            {dictionary, Key} tuples with cross-process pdict read access."]
 fn dbg_tracer_tpl_and_traced_call() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping dbg_tracer_tpl_and_traced_call: mise OTP 29.0.1 not installed");

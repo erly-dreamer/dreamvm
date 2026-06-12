@@ -119,6 +119,22 @@ pub struct TraceRegistry {
     pub new_process_flags: u32,
     /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.
     pub new_process_tracer: Option<ErlPid>,
+    /// The session-level tracer, set at `trace:session_create(Name, Tracer, [])`
+    /// (OTP 27+). When `erts_internal:trace/4` is called on a session whose
+    /// flag list carries no explicit `{tracer, Pid}`, this is the tracer the
+    /// events route to.
+    ///
+    /// `None` for the default session (the legacy `erlang:trace/3` path, where
+    /// the tracer defaults to the calling process). `:dbg` / `:recon` /
+    /// `:redbug` all create a session with a dedicated tracer process and then
+    /// call `trace:process(Session, Pid, true, [call])` with no `{tracer,_}` in
+    /// the flag list, relying on this session tracer to route events to that
+    /// dedicated process rather than to the API caller.
+    ///
+    /// OTP analog: the `tracer` field on `ErtsTraceSession`
+    /// (`erts/emulator/beam/erl_trace.h`), seeded by
+    /// `erts_internal:trace_session_create/3`.
+    pub session_tracer: Option<ErlPid>,
     /// MFAs for which call-count tracking is enabled.
     ///
     /// Set by `trace_pattern(MFA, MatchSpec, [call_count])`. Cleared when
@@ -257,6 +273,15 @@ impl SessionMap {
             None => (0, None),
         }
     }
+
+    /// The session-level tracer for `session_id`, set at `session_create`
+    /// time. `None` when the session has no state yet or was created without
+    /// a tracer (the legacy default-session path).
+    pub fn session_tracer(&self, session_id: u64) -> Option<ErlPid> {
+        self.0
+            .get(&session_id)
+            .and_then(|r| r.session_tracer.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -333,13 +358,20 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// Erlang callers receive as the opaque session term.
 ///
 /// Called by `erts_internal:trace_session_create/3`.
-pub fn trace_session_allocate() -> Term {
+///
+/// `tracer` is the session-level tracer process seeded at create time. OTP's
+/// `trace:session_create(Name, Tracer, [])` binds the tracer to the session so
+/// that later `trace:process(Session, Pid, true, Flags)` calls (which carry no
+/// `{tracer,_}` in `Flags`) route events to it. Pass `None` for the legacy
+/// default-session path where the tracer defaults to the calling process.
+pub fn trace_session_allocate(tracer: Option<ErlPid>) -> Term {
     let id = next_session_id();
-    // Pre-insert an empty registry so the session is visible immediately.
+    // Pre-insert an empty registry so the session is visible immediately,
+    // seeding the session-level tracer.
     {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
-        map.0.entry(id).or_default();
+        map.0.entry(id).or_default().session_tracer = tracer;
     }
     let handle = Arc::new(TraceSessionHandle { id });
     let erased: Arc<dyn ErasedResource> = handle;
@@ -542,6 +574,27 @@ fn apply_trace_spec(
     let spec_name = match spec.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => String::new(),
+    };
+
+    // Resolve the effective tracer. An explicit `{tracer, Pid}` in the flag
+    // list (already parsed into `tracer`) wins. Otherwise, for a non-default
+    // session, fall back to the session-level tracer seeded at
+    // `trace:session_create(Name, Tracer, [])`. This is the path `:dbg` /
+    // `:recon` / `:redbug` take: they create a session bound to a dedicated
+    // tracer process, then call `trace:process(Session, Pid, true, [call])`
+    // with no `{tracer,_}`, expecting events to route to that process. Without
+    // this resolution the events would fall through to the API caller (the
+    // `:dbg` server itself), which then reports "** dbg got garbage". The
+    // default session (legacy `erlang:trace/3`) keeps `None` so the per-pid
+    // fallback below resolves to the calling process, matching OTP.
+    let tracer = match tracer {
+        Some(t) => Some(t),
+        None if session_id != SESSION_DEFAULT => {
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            map.session_tracer(session_id)
+        }
+        None => None,
     };
 
     match spec_name.as_str() {
@@ -997,6 +1050,80 @@ pub fn bif_erts_internal_trace_pattern_3(
     flag_list: Term,
 ) -> Result<Term, Exception> {
     apply_trace_pattern_body(&mfa, &match_spec, &flag_list, SESSION_DEFAULT)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:trace_pattern/2,3 + erlang:trace/3 -- public API forwarders
+// ---------------------------------------------------------------------------
+//
+// In OTP, `erlang:trace_pattern/2,3` and `erlang:trace/3` are themselves BIFs;
+// the `erlang.erl` source also carries thin forwarders to the `erts_internal`
+// forms (`erlang.erl:10292/10340/6679`). DREAM implements the substrate as the
+// `erts_internal:*` BIFs above; these public wrappers let a `.beam` (or
+// `:dbg` / `:recon` / `:redbug`) call the documented `erlang:*` surface
+// directly without the OTP `erlang.beam` forwarder being loaded. Each is a
+// one-line forward to the session-less (`SESSION_DEFAULT`) body, matching the
+// arity-3 `erts_internal` form OTP forwards to.
+
+/// `erlang:trace_pattern(MFAorEvent, MatchSpec) -> integer()`.
+///
+/// Equivalent to `trace_pattern(MFAorEvent, MatchSpec, [])`.
+/// OTP source: `erlang.erl:10292` -> `erts_internal:trace_pattern(MFA, MS, [])`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "trace_pattern", arity = 2, cost = 4)]
+pub fn bif_erlang_trace_pattern_2(mfa: Term, match_spec: Term) -> Result<Term, Exception> {
+    apply_trace_pattern_body(&mfa, &match_spec, &Term::nil(), SESSION_DEFAULT)
+}
+
+/// `erlang:trace_pattern(MFAorEvent, MatchSpec, FlagList) -> integer()`.
+///
+/// The public `:dbg:tpl` / `recon_trace` pattern surface.
+/// OTP source: `erlang.erl:10340` -> `erts_internal:trace_pattern(MFA, MS, Flags)`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "trace_pattern", arity = 3, cost = 4)]
+pub fn bif_erlang_trace_pattern_3(
+    mfa: Term,
+    match_spec: Term,
+    flag_list: Term,
+) -> Result<Term, Exception> {
+    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, SESSION_DEFAULT)
+}
+
+/// `erlang:trace(PidPortSpec, How, FlagList) -> integer()`.
+///
+/// The public `:dbg:p` / `recon_trace` process-trace surface. `{tracer, Pid}`
+/// in `FlagList` routes events to a dedicated tracer process (the
+/// `recon_trace` model). OTP source: `erlang.erl:6679` ->
+/// `erts_internal:trace(PidPortSpec, How, FlagList)`.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace",
+    arity = 3,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erlang_trace_3(
+    caller: &DreamPid,
+    pid_port_spec: Term,
+    how: Term,
+    flag_list: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let how_bool = match how.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let caller_pid = caller.inner().clone();
+    let count = apply_trace_spec(
+        table,
+        &pid_port_spec,
+        flags,
+        tracer,
+        &caller_pid,
+        how_bool,
+        SESSION_DEFAULT,
+    )?;
+    Ok(Term::int(count as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -3101,7 +3228,7 @@ mod tests {
     fn session_patterns_are_independent() {
         let _vm = VmGuard::new();
         // Session A: trace lists:map/2
-        let session_a = trace_session_allocate();
+        let session_a = trace_session_allocate(None);
         let sid_a = session_id_from_term(&session_a).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("lists", "map_session_a", 2),
@@ -3112,7 +3239,7 @@ mod tests {
         .unwrap();
 
         // Session B: trace lists:filter/2
-        let session_b = trace_session_allocate();
+        let session_b = trace_session_allocate(None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("lists", "filter_session_b", 2),
@@ -3185,7 +3312,7 @@ mod tests {
         .unwrap();
 
         // Create a custom session and verify it doesn't see the legacy pattern.
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         let vm = trace_vm();
@@ -3211,7 +3338,7 @@ mod tests {
     #[test]
     fn session_destroy_removes_registry() {
         let _vm = VmGuard::new();
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         // Write something into the session.
@@ -3288,9 +3415,9 @@ mod tests {
         let tracer_a = table.spawn(SpawnOpts::default());
         let tracer_b = table.spawn(SpawnOpts::default());
 
-        let session_a = trace_session_allocate();
+        let session_a = trace_session_allocate(None);
         let sid_a = session_id_from_term(&session_a).expect("valid handle A");
-        let session_b = trace_session_allocate();
+        let session_b = trace_session_allocate(None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
 
         // Session A: pattern for fn_a/1; Session B: pattern for fn_b/1.
@@ -3375,7 +3502,7 @@ mod tests {
         let tracer_default = table.spawn(SpawnOpts::default());
         let tracer_custom = table.spawn(SpawnOpts::default());
 
-        let session_custom = trace_session_allocate();
+        let session_custom = trace_session_allocate(None);
         let sid_custom = session_id_from_term(&session_custom).expect("valid handle");
 
         // Both sessions trace the same MFA `dual_s:shared_fn/0`.
@@ -3442,7 +3569,7 @@ mod tests {
     fn call_trace_active_fires_for_custom_session_pattern() {
         let _vm = VmGuard::new();
         // Register a pattern only on a fresh custom session.
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("cta_custom", "fn_cta", 1),
@@ -3493,7 +3620,7 @@ mod tests {
         let tracer = table.spawn(SpawnOpts::default());
 
         // Allocate a custom session and register the tracee with TRACE_CALLS.
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
@@ -3519,7 +3646,7 @@ mod tests {
 
         // A *different* session must see empty flags for the same pid (it has
         // no tracees entry for it).
-        let session_b = trace_session_allocate();
+        let session_b = trace_session_allocate(None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
         let result_b = trace_info_body(Some(&mut table), &target, &atom("flags"), sid_b).unwrap();
         if let ReprView::Tuple(elems) = result_b.view() {
@@ -3546,7 +3673,7 @@ mod tests {
     fn trace_info_3_mfa_call_count_returns_session_count() {
         let _vm = VmGuard::new();
         // Allocate a fresh session and register a call_count pattern on it.
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         let mfa = mfa_tuple("ti3_mod", "ti3_fn", 2);
@@ -3604,7 +3731,7 @@ mod tests {
         let mut table = dreamvm_process::ProcessTable::new(atom_table);
         let tracee = table.spawn(SpawnOpts::default());
 
-        let session = trace_session_allocate();
+        let session = trace_session_allocate(None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         // Destroy the session.
