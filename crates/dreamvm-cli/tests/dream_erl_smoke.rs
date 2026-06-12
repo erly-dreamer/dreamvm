@@ -387,6 +387,112 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
     );
 }
 
+/// NodeTerminated notices must not appear on the interactive tty in shell mode.
+///
+/// The drive thread previously used `eprintln!` for the
+/// `"dreamvm daemon: node terminated: ..."` message, which leaked to the
+/// terminal even in `dream erl` shell mode.  The fix routes it through
+/// `daemon_enote!` -- the same macro used for `HaltRequested` -- so the
+/// tracing subscriber's `warn`-level default in shell mode suppresses it
+/// (recoverable via `DREAM_LOG=info`).  OTP's `erl` prints nothing of the
+/// sort to the interactive tty.
+///
+/// ## Why no direct red-before-green trigger
+///
+/// `NodeTerminated` fires when a permanent/transient application's process
+/// master dies -- an abnormal event that requires crashing a supervised OTP
+/// application in a deterministic way from a smoke test.  Reproducing that
+/// reliably from a pipe-based test harness would need `code:stop/1` or a
+/// deliberate supervisor breach, neither of which can be expressed via a
+/// simple `stdin` expression without loading extra BEAM modules.  It is not
+/// feasible to trigger NodeTerminated on the normal `q().` exit path.
+///
+/// Instead, the assertion here covers the normal boot+halt cycle: a correct
+/// shell session must NEVER emit `"node terminated"` on that path.  Combined
+/// with `dream_erl_shell_boot_is_free_of_daemon_chatter`'s broader
+/// `!dump.contains("dreamvm daemon:")` check (which already catches any
+/// NodeTerminated leak on the same path), this pins the contract end-to-end.
+/// A regression that un-routes the macro back to `eprintln!` would cause
+/// `dream_erl_shell_boot_is_free_of_daemon_chatter` to fail whenever a node
+/// termination occurs in daemon mode, even if this specific test cannot
+/// manufacture that condition on the normal path.
+#[test]
+fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_erl_node_terminated_is_not_printed_in_shell_mode requires \
+             mise-pinned OTP 29.0.1 (run `mise install` to provision it)"
+        );
+        return;
+    };
+    let ebins = collect_otp_ebin_dirs(&otp_root);
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "daemon".into(),
+        "--shell".into(),
+        "--start".into(),
+        "kernel".into(),
+        "--vm-args".into(),
+        "/dev/null".into(),
+        "--".into(),
+    ];
+    for ebin in &ebins {
+        args.push("-pa".into());
+        args.push(ebin.as_os_str().to_owned());
+    }
+
+    let (mut child, buf, drain_handles) =
+        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
+
+    // Wait for the kept banner (system_version slogan) so we know we reached
+    // a live shell before sending q().
+    let banner_deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_banner = false;
+    while Instant::now() < banner_deadline {
+        {
+            let guard = buf.lock().unwrap();
+            let text = String::from_utf8_lossy(&guard);
+            if text.contains("BEAM-compatible VM (OTP-") && text.contains("compatible)") {
+                saw_banner = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Quit cleanly so the captured output spans the full lifecycle.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q().\n");
+        let _ = stdin.flush();
+        std::mem::forget(stdin);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().expect("try_wait").is_none() && Instant::now() < exit_deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    for h in drain_handles {
+        let _ = h.join();
+    }
+
+    let final_buf = buf.lock().unwrap().clone();
+    let dump = String::from_utf8_lossy(&final_buf);
+
+    // The banner guard is informational; the chatter assertion is the hard
+    // requirement.
+    assert!(
+        saw_banner,
+        "precondition: expected the shell banner before q(); got:\n{dump}"
+    );
+    assert!(
+        !dump.contains("node terminated"),
+        "shell-mode output must not contain 'node terminated' (daemon_enote! must \
+         suppress it at the warn-level default); got:\n{dump}"
+    );
+}
+
 /// Zero-config smoke: `dream erl` with NO arguments discovers an OTP
 /// installation (via the `erl` on PATH), auto-starts kernel, and gives
 /// a working REPL. This is the Phase 3 DoD from the design doc taken

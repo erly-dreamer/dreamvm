@@ -3405,7 +3405,13 @@ async fn drive_scheduler_until_signal(
                             break;
                         }
                         RunResult::NodeTerminated(reason) => {
-                            eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                            // Operational notice: an app crash triggered node
+                            // termination.  Route through daemon_enote! so
+                            // shell mode stays quiet by default (recoverable
+                            // via DREAM_LOG=info); daemon operators see it on
+                            // stderr as before.  OTP's erl prints nothing for
+                            // this event on the interactive tty.
+                            daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
                             finish(Some(1));
                             return;
                         }
@@ -3786,7 +3792,11 @@ async fn run_until_signal(
                         break;
                     }
                     RunResult::NodeTerminated(reason) => {
-                        eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                        // Same routing as the drive_scheduler_until_signal
+                        // site above: operational notice, not a usage error,
+                        // so daemon_enote! (suppressed on the interactive tty
+                        // in shell mode, recoverable via DREAM_LOG=info).
+                        daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
                         stop_code = Some(1); // application crash -> exit 1
                         break;
                     }

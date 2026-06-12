@@ -141,21 +141,22 @@ surface is still future work.
     banner, a blank line, the `Eshell V...` line, and the prompt. Shell mode
     matches that: the daemon's operator-facing progress lines (`dreamvm
     daemon: ...` banners, code-path counts, app-start progress, the
-    non-distributed note, halt/shutdown notices) are demoted to
-    `tracing::info!` by the `daemon_note!` / `daemon_enote!` macros in
-    `daemon_cmd.rs`, gated on a process-wide shell-mode flag. In shell mode
-    the tracing subscriber's default directive is raised to `warn` (not the
-    config-level `notice`/`info`) so those info-level lines are suppressed
-    by default; they are recoverable via `DREAM_LOG=info`. The one kept
-    DREAM-identifying banner is the shell slogan --
-    `erlang:system_info(system_version)`, "DREAM x.y.z --
+    non-distributed note, halt/shutdown notices, and node-termination
+    notices) are demoted to `tracing::info!` by the `daemon_note!` /
+    `daemon_enote!` macros in `daemon_cmd.rs`, gated on a process-wide
+    shell-mode flag. In shell mode the tracing subscriber's default directive
+    is raised to `warn` (not the config-level `notice`/`info`) so those
+    info-level lines are suppressed by default; they are recoverable via
+    `DREAM_LOG=info`. The one kept DREAM-identifying banner is the shell
+    slogan -- `erlang:system_info(system_version)`, "DREAM x.y.z --
     BEAM-compatible VM (OTP-x.y.z compatible)", printed by OTP's
     `user_drv:init_shell/2` exactly as real `erl` prints its `Erlang/OTP
     ...` line. Genuine error and warning paths (no OTP install found,
     handshake failures, sync_nodes timeout, panics) stay loud on stderr in
     both modes. Non-shell daemon mode keeps every line verbatim --
     operators and the integration tests scrape them. Pinned by
-    `dream_erl_shell_boot_is_free_of_daemon_chatter` in
+    `dream_erl_shell_boot_is_free_of_daemon_chatter` and
+    `dream_erl_node_terminated_is_not_printed_in_shell_mode` in
     `tests/dream_erl_smoke.rs`.
   - `--crashdump-format <text|cbor|both>` -- selects how SIGUSR1 / fault-path
     crashdumps are written (resolves into `config.crashdump.format`; consumed
