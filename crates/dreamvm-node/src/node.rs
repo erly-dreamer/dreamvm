@@ -1612,6 +1612,7 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `erts/emulator/beam/dist.c` spawn-reply send path.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
         peer_node: &str,
@@ -1620,6 +1621,7 @@ impl DreamNode {
         result_pid: Option<ErlPid>,
         error_reason: &str,
         link_setup: bool,
+        monitor_setup: bool,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(peer_node) {
@@ -1634,6 +1636,21 @@ impl DreamNode {
             if link_setup && let Some(child) = result_pid.as_ref() {
                 peer.conn.dist_links.insert(child.clone(), to.clone());
             }
+            // Parallel to the link path: a successful SPAWN_REQUEST-with-monitor
+            // establishes a monitor from the remote requester (`to`) on the new
+            // local child (`result_pid`), keyed on the spawn ref (`request_ref`).
+            // The `(spawn_ref, child, remote_watcher)` triple in `dist_monitors`
+            // drives the reverse DOP_MONITOR_P_EXIT when the child later exits
+            // (`PeerConnection::notify_local_exit` drains `dist_monitors`).
+            // Mirrors the single-peer `route_events` path, which inserts the same
+            // triple from `ApplyOutcome::spawn_monitors`. OTP:
+            // `erts_monitor_dist_insert` on the child's DIST_PROC monitor keyed
+            // on the spawn ref (`erl_process.c:13073-13077`).
+            if monitor_setup && let Some(child) = result_pid.as_ref() {
+                peer.conn
+                    .dist_monitors
+                    .insert(request_ref.clone(), child.clone(), to.clone());
+            }
             peer.conn
                 .send_spawn_reply(
                     to,
@@ -1641,6 +1658,7 @@ impl DreamNode {
                     result_pid,
                     error_reason,
                     link_setup,
+                    monitor_setup,
                     local_id.as_ref(),
                 )
                 .await

@@ -4516,6 +4516,7 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
                 entry.result.clone(),
                 &entry.error_reason,
                 entry.link_setup,
+                entry.monitor_setup,
             )
             .await;
         match res {

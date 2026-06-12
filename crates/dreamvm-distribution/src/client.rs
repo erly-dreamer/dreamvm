@@ -728,7 +728,9 @@ impl PeerConnection {
                     // drained scheduler-side by `drain_dist_inbox`, which parks
                     // a `PendingDistSpawnReply`; the daemon's
                     // `flush_pending_dist_spawn_req_replies` flushes the wire
-                    // reply and records the dist-side link. It is NOT dropped.
+                    // reply and records the dist-side link (`dist_links`) and/or
+                    // monitor (`dist_monitors`) in `DreamNode::send_spawn_reply`.
+                    // It is NOT dropped.
                 }
                 DistEvent::Closed { reason } => {
                     let cause = match reason {
@@ -1068,7 +1070,15 @@ impl PeerConnection {
     /// Called by the daemon after the scheduler processes a `DistEvent::SpawnRequest`
     /// and parks a `PendingDistSpawnReply`. This sends the wire-level reply.
     ///
+    /// `link_setup` / `monitor_setup` encode the reply flags (bit 0 / bit 1):
+    /// the requesting peer reads them to learn whether the link and/or monitor
+    /// it asked for were established (OTP `dist.h:185-186`,
+    /// `erl_process.c:13099` `dsflags |= ERTS_DIST_SPAWN_FLAG_*`). The matching
+    /// connection-level `dist_links` / `dist_monitors` entries are inserted by
+    /// the daemon caller (`DreamNode::send_spawn_reply`) before this sends.
+    ///
     /// OTP source: `erts/emulator/beam/dist.c` spawn-reply send path.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
         to: &ErlPid,
@@ -1076,13 +1086,18 @@ impl PeerConnection {
         result_pid: Option<ErlPid>,
         error_reason: &str,
         link_setup: bool,
+        monitor_setup: bool,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         let to_resolved = match local_id {
             Some(id) => id.resolve_pid(to.clone()),
             None => to.clone(),
         };
-        let flags_raw: u64 = if link_setup { 1 } else { 0 };
+        // Bit 0 (link) per `dist.h:185` ERTS_DIST_SPAWN_FLAG_LINK, bit 1
+        // (monitor) per `dist.h:186` ERTS_DIST_SPAWN_FLAG_MONITOR. Mirrors the
+        // single-peer `route_events` reply encoding in `router.rs`
+        // (`u64::from(link_setup) | (u64::from(monitor_setup) << 1)`).
+        let flags_raw: u64 = u64::from(link_setup) | (u64::from(monitor_setup) << 1);
         let result = match result_pid {
             Some(pid) => erly_erldist::SpawnResult::Spawned(pid),
             None => {

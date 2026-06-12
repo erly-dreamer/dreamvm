@@ -19,7 +19,10 @@ Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hoo
   the caller's own task, off the daemon tick budget; the registered identity is
   cached so send paths keep working while the listener is detached);
   v0.5 C9 (DreamNode::dial_seeds: dial each unconnected seed + reconnect, the
-  cluster-mesh formation primitive the daemon drives on boot + on a timer)
+  cluster-mesh formation primitive the daemon drives on boot + on a timer);
+  v0.6 (DreamNode::send_spawn_reply threads monitor_setup: inserts the
+  (spawn_ref, child, watcher) triple into the peer's dist_monitors + encodes
+  reply bit 1, the daemon mirror of the link_setup -> dist_links wiring)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -545,11 +548,26 @@ protocol consists of non-reproducible nonces and port assignments.
   `monitor_nodes` subscriber bookkeeping (idempotent subscribe, demonitor) and
   the `{nodedown, Node}` / `{nodedown, Node, Info}` message shapes + reason
   mapping independently of a live socket.
+- **Daemon-path spawn-reply monitor wiring (v0.6 dist follow-up)**:
+  `tests/daemon_spawn_reply_monitor.rs` runs a real private `epmd`; DREAM
+  accepts one inbound erly initiator into the pool, then drives the
+  daemon's `DreamNode::send_spawn_reply(.., monitor_setup = true)` path
+  directly (the call `flush_pending_dist_spawn_req_replies` makes). It
+  asserts (1) the initiator observes the SPAWN_REPLY with flag bit 1
+  (`ERTS_DIST_SPAWN_FLAG_MONITOR`) set + bit 0 clear, and (2) the
+  locally-spawned child's exit (`exit_local_process`) fires a
+  `DOP_MONITOR_P_EXIT` to the remote watcher -- proving `send_spawn_reply`
+  recorded the `(spawn_ref, child, watcher)` triple in the connection's
+  `dist_monitors` (which `notify_local_exit` drains). A `[link, monitor]`
+  variant asserts both reply flag bits ride one reply. This is the daemon
+  mirror of the single-peer `route_events` monitor wiring; the
+  `dist_links` daemon path was already covered. Self-skips when `epmd` is
+  absent.
 - **Shared EPMD harness**: the private-`epmd` daemon harness (`EpmdGuard`,
   `free_port`, `otp_command`, `epmd_available`, `initiator_identity`) lives in
   the dedicated `dreamvm-test-epmd` dev-dependency, shared by `epmd_visible_node`,
-  `multi_peer_pool`, `concurrent_drive`, `nodedown_fanout`, and the pg-wiring
-  tests. This replaced the earlier per-crate `tests/common/mod.rs` duplicate (the
+  `multi_peer_pool`, `concurrent_drive`, `nodedown_fanout`,
+  `daemon_spawn_reply_monitor`, and the pg-wiring tests. This replaced the earlier per-crate `tests/common/mod.rs` duplicate (the
   C2 review flagged the per-file duplication; the follow-up extracted the harness
   into a shared crate so `dreamvm-node` and `dreamvm-distribution` consume one
   copy).

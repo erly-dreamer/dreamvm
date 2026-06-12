@@ -111,7 +111,8 @@ surface is still future work.
   `[dist] epmd` address) when a node name is set; dial the configured
   `[cluster] seed_nodes` on boot; print the banner; run the unified drive loop
   (K1 reductions + dist poll/net-tick + the C8 off-tick inbound accept + the C9
-  periodic seed reconnect) until SIGTERM/SIGINT; then shut down cleanly
+  periodic seed reconnect + the pending-dist-spawn-request/reply flush) until
+  SIGTERM/SIGINT; then shut down cleanly
   (`stop_listening` -> EPMD unregister, disconnect peers). The cluster-mesh
   details (seed-dial, off-tick handshake) are the **C8/C9** additions below.
   Options:

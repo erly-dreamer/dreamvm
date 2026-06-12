@@ -216,14 +216,19 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   tables populated). OTP: `erl_process.c:13071-13083` (`erts_monitor_create` /
   `erts_monitor_dist_insert` on `SPO_MONITOR`), `:13099-13103` (reply
   `dsflags |= ERTS_DIST_SPAWN_FLAG_MONITOR`), `dist.h:186`.
-  **Daemon-path monitor wiring is the remaining gap.** The live daemon uses the
-  inbox-drain + `DreamNode::send_spawn_reply` path (not `route_events`). The
-  scheduler now carries `monitor_setup` to `PendingDistSpawnReply.monitor_setup`,
-  but `dreamvm-node::send_spawn_reply` (+ its `dreamvm-cli` flush call site +
-  `PeerConnection::send_spawn_reply`'s flag encoding) must thread it through to
-  insert `dist_monitors` and set reply bit 1 -- the exact mirror of the existing
-  `link_setup` -> `dist_links.insert` wiring already in `DreamNode::send_spawn_reply`.
-  That node/cli wiring + a 2-node daemon differential is the backlog follow-up.
+  **Daemon-path monitor wiring is DONE.** The live daemon uses the inbox-drain +
+  `DreamNode::send_spawn_reply` path (not `route_events`). The scheduler carries
+  `monitor_setup` to `PendingDistSpawnReply.monitor_setup`; the daemon path now
+  mirrors the link wiring exactly -- `DreamNode::send_spawn_reply` inserts the
+  `(spawn_ref, child, remote_watcher)` triple into the peer connection's
+  `dist_monitors` when `monitor_setup`, the `dreamvm-cli` flush passes
+  `entry.monitor_setup`, and `PeerConnection::send_spawn_reply` encodes the reply
+  flags as `u64::from(link_setup) | (u64::from(monitor_setup) << 1)` (the same
+  encoding the single-peer `route_events` path uses). Child exit -> inbound
+  `DOP_MONITOR_P_EXIT` on the daemon path falls out of the existing
+  `notify_local_exit` `dist_monitors` drain. Covered by the `dreamvm-node`
+  `daemon_spawn_reply_monitor` loopback test (red-before-green verified). A true
+  2-node daemon differential remains the deferred backlog follow-up.
   **Arity-vs-arglist:** OTP does NOT cross-check the spawn-request `arity` against
   the arg-list length at the dist-receive layer (`dist.c:2918-2928` validates the
   MFA shape + that arity is a small only); a mismatch surfaces as a runtime
