@@ -53,6 +53,19 @@ redefine it.
   `Result<Term, Exception>` output lets an async BIF inject an exception at
   resume (not possible with the old `TrapResult = Term` channel). New processes
   start with `pending_trap: None`.
+- **pending_introspect** (`Vec<PendingIntrospect>`, observability O4a / ADR
+  0016): parked cross-process `process_info(ThisPid, SnapshotKey)` requests
+  issued by *another* process. The value (live `call_stack` / `pdict` / `ip`)
+  lives in this process's layer-7 `ProcessImpl`, reachable only from its own
+  dispatch context -- so the requester parks a `PendingIntrospect { requester,
+  req_ref, items, reply }` here (directly at N=1, or via the
+  `CrossSchedSignal::IntrospectRequest` drain at N>1) and traps; the interpreter
+  drains this vec at a yield-safe slot point, snapshots this process's own state
+  via the shared `process_info_self_exec_state` builder, and delivers each reply
+  through the `IntrospectReply` cell. The cross-process sibling of
+  `pending_pdict_writes` / `pending_apply_fun` -- a layer-6 field the layer-7
+  interpreter drains. New processes start empty (`Vec::new`, no allocation until
+  the first request). See `docs/design/observability-o4-introspection.md`.
 
 `ProcessImpl<P>` in `dreamvm-interp` (layer 7) holds execution state (registers, instruction pointer, `fcalls`). The scheduler (B2, layer 7) composes both. This keeps `dreamvm-process` at layer 6 without a layer violation.
 

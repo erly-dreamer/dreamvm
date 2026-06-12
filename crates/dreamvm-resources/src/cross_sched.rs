@@ -146,6 +146,127 @@ pub enum CrossSchedSignal {
         /// The new group-leader pid.
         group_leader: Pid,
     },
+    /// An introspection request (`erlang:process_info(OtherPid, Key)` for a
+    /// snapshot key) routed to the target's owning scheduler (observability
+    /// O4a, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+    ///
+    /// Unlike every other variant -- all fire-and-forget -- this is the first
+    /// *request/reply* signal. The target's owning scheduler does NOT answer it
+    /// at the drain (the live `call_stack`/`pdict`/`ip` live in the layer-7
+    /// `ProcessImpl`, materialised only when the interpreter runs the target's
+    /// slot). Instead the drain PARKS it onto the target `Process`'s
+    /// `pending_introspect` field; the interpreter drains that at the target's
+    /// next slot, snapshots its own state via `process_info_self_exec_state`
+    /// (the SAME builder the self-case uses -- one builder, two entry points,
+    /// OTP's invariant), and delivers the result back.
+    ///
+    /// This variant carries only the layer-4 `Pid`/`Ref` identity + a compact
+    /// item set, so it stays `Send` + `Clone` and cheap on the inbox (the
+    /// layer-note discipline). The reply transport is NOT in this enum: at N=1
+    /// the interpreter elides the inbox hop and parks directly onto the local
+    /// target with an [`IntrospectReply`] cell the trapped requester polls; the
+    /// N>1 reply-routing (a mailbox `{req_ref, Result}` via `table.send`) is the
+    /// R6 pickup (the drain arm + this variant lie dormant at N=1, exactly as
+    /// the other variants do today).
+    IntrospectRequest {
+        /// The process to introspect (owning-scheduler-local).
+        target: Pid,
+        /// The process that gets the reply (the trapped requester).
+        requester: Pid,
+        /// Correlates the reply to the requester's trapped `process_info` BIF.
+        req_ref: Ref,
+        /// Which snapshot keys to compute.
+        items: IntrospectItems,
+    },
+}
+
+/// Which execution-state snapshot keys an [`CrossSchedSignal::IntrospectRequest`]
+/// asks the target to compute -- the DREAM analogue of OTP's `item_ix[]` array
+/// (`erl_proc_sig_queue.c` process-info request).
+///
+/// O4a ships exactly one key (`current_stacktrace`) to prove the request /
+/// serve / reply round-trip end-to-end. O4b/O4c extend this set
+/// (`dictionary`, `stack_size`, `catchlevel`, `current_function`,
+/// `garbage_collection_info`, ...); the variant is `#[non_exhaustive]`-free
+/// per ADR 0007 (pre-1.0, no API hardening) and grows additively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntrospectItems {
+    /// `process_info(Pid, current_stacktrace)` -- the O4a proof key.
+    CurrentStacktrace,
+}
+
+/// The on-scheduler-thread reply transport for an introspection request
+/// (observability O4a).
+///
+/// At N=1 the requester and target share one scheduler thread. The requester's
+/// `process_info` BIF traps on a future that polls this cell; the target's
+/// interpreter slot fills it via [`IntrospectReply::deliver`]. The scheduler
+/// polls the trap future at each slot boundary (`resume_completed_traps`, the
+/// landed trap substrate) with a noop waker, so no real waker wiring is needed
+/// -- a filled cell is observed on the next poll.
+///
+/// # Why a hand-rolled `Arc<Mutex<Option<Term>>>` and not `tokio::sync::oneshot`
+///
+/// `dreamvm-resources` is layer 5 and stays tokio-free so its loom suite
+/// compiles under `--cfg loom` (the same reason `CrossSchedSignal` lives here).
+/// A `std::sync::Mutex` cell is loom-model-checkable; a tokio oneshot is not.
+/// The cell is the reply analogue of the [`Channel`] request transport.
+///
+/// # N>1 (R6) note
+///
+/// At N>1 a cross-scheduler requester cannot share an `Arc` poll-cell with a
+/// target on another thread and have the trap resume cheaply (the requester's
+/// scheduler must observe the fill). The N>1 reply route is a mailbox
+/// `{req_ref, Result}` message via `table.send` (the existing cross-sched Send
+/// path) plus a `req_ref` -> trapped-requester resume registry. That wiring is
+/// the documented R6 pickup; O4a's cell is the N=1-correct transport and the
+/// loom round-trip proof.
+#[derive(Clone)]
+pub struct IntrospectReply {
+    cell: Arc<Mutex<Option<Term>>>,
+}
+
+impl IntrospectReply {
+    /// Create an empty reply cell. The requester holds one clone (its trap
+    /// future polls it); the parked request on the target holds the other (the
+    /// serve point fills it).
+    pub fn new() -> Self {
+        IntrospectReply {
+            cell: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Fill the cell with the computed result. Called by the target's
+    /// interpreter slot once it has snapshotted its own execution state. A
+    /// second `deliver` overwrites (never happens: one request, one serve).
+    pub fn deliver(&self, result: Term) {
+        *self.cell.lock().expect("introspect reply cell poisoned") = Some(result);
+    }
+
+    /// Take the result if it has been delivered, leaving the cell empty.
+    /// Returns `None` while the request is still in flight; the trap future
+    /// returns `Poll::Pending` and is re-polled next slot.
+    pub fn take(&self) -> Option<Term> {
+        self.cell
+            .lock()
+            .expect("introspect reply cell poisoned")
+            .take()
+    }
+}
+
+impl Default for IntrospectReply {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for IntrospectReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pending = self.cell.lock().map(|g| g.is_none()).unwrap_or(true);
+        f.debug_struct("IntrospectReply")
+            .field("pending", &pending)
+            .finish()
+    }
 }
 
 impl CrossSchedSignal {
@@ -162,7 +283,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Demonitor { target, .. }
             | CrossSchedSignal::MonitorDown { target, .. }
             | CrossSchedSignal::Exit { target, .. }
-            | CrossSchedSignal::GroupLeader { target, .. } => target,
+            | CrossSchedSignal::GroupLeader { target, .. }
+            | CrossSchedSignal::IntrospectRequest { target, .. } => target,
         }
     }
 }
@@ -284,5 +406,44 @@ mod tests {
         tx.send(10);
         tx2.send(20);
         assert_eq!(rx.drain(), vec![10, 20]);
+    }
+
+    #[test]
+    fn introspect_request_target_matches_constructed_pid() {
+        let target = test_pid(7);
+        let requester = test_pid(8);
+        let req_ref = Ref::new(
+            erly_symbols::Ref::new(
+                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
+                0,
+                &[1, 0, 0],
+            )
+            .expect("valid ref"),
+        );
+        let sig = CrossSchedSignal::IntrospectRequest {
+            target: target.clone(),
+            requester,
+            req_ref,
+            items: IntrospectItems::CurrentStacktrace,
+        };
+        // The router picks the target's home scheduler -- never the requester's.
+        assert_eq!(sig.target(), &target);
+    }
+
+    #[test]
+    fn introspect_reply_round_trips_the_result() {
+        let reply = IntrospectReply::new();
+        // In flight: nothing delivered yet, so the trap future would poll Pending.
+        assert!(reply.take().is_none());
+
+        // The serve point fills the cell; the requester (a clone, modelling the
+        // cross-thread share) observes it exactly once.
+        let serve_side = reply.clone();
+        serve_side.deliver(Term::int(42));
+
+        let got = reply.take().expect("delivered result must be observable");
+        assert_eq!(got, Term::int(42));
+        // Taken once: the cell is now empty again (no double-resume).
+        assert!(reply.take().is_none());
     }
 }

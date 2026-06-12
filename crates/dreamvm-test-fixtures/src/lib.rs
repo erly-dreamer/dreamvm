@@ -522,6 +522,12 @@ static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_
 /// OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
 static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
 
+/// Cross-process `process_info(B, current_stacktrace)` snapshot oracle
+/// (observability O4a, ADR 0016). A introspects B parked in a known
+/// non-tail call chain; the reply is served via the O4a introspection signal.
+static PROCESS_INFO_CROSS_STACKTRACE_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_cross_stacktrace.beam");
+
 /// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
@@ -903,6 +909,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.6 process-model fixtures.
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
+        "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         // v0.6 system_monitor production hooks.
@@ -1065,6 +1072,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "error_handler_flag",
+        "process_info_cross_stacktrace",
         "ets_basic_test",
         "ets_foldl_receive_park_test",
         "exceptions",

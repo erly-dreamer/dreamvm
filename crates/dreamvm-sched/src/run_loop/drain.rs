@@ -392,6 +392,47 @@ impl Scheduler {
                     self.table.pending_wakeups.push(key);
                 }
             }
+
+            // Observability O4a (ADR 0016): a cross-process introspection
+            // request. The drain does NOT answer it -- the snapshot values
+            // (call_stack / pdict / ip) live in the layer-7 `ProcessImpl`,
+            // materialised only when the interpreter runs the target's slot.
+            // Park it onto the target `Process`'s `pending_introspect` field and
+            // wake the target; the interpreter drains it at its next slot,
+            // snapshots its own state, and delivers the reply through the
+            // request's reply cell. This is a *two-phase deferred signal*, the
+            // one variant that parks-not-applies (mirroring how OTP queues the
+            // process-info request signal for the target to self-serve).
+            //
+            // # N=1 note
+            //
+            // At N=1 this arm is dormant: the interpreter elides the inbox hop
+            // and parks the request onto the local target directly (the routing
+            // function returns FIRST for every pid). This arm becomes live at
+            // N>1 (R6), where it carries the request across schedulers. The
+            // reply at N>1 routes back via a mailbox `{req_ref, Result}` message
+            // (the R6 pickup); the per-request `IntrospectReply` cell is created
+            // fresh here so the serve point has a uniform delivery target. The
+            // requester-side trap that consumes a cross-scheduler reply is wired
+            // with the R6 outbox install.
+            CrossSchedSignal::IntrospectRequest {
+                target,
+                requester,
+                req_ref,
+                items,
+            } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.pending_introspect
+                        .push(dreamvm_process::PendingIntrospect {
+                            requester,
+                            req_ref,
+                            items,
+                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                        });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
         }
     }
 

@@ -444,23 +444,38 @@ Each chunk is a cohesive commit (or small series) gated by a
 real-`.beam`-fixture differential oracle (ADR 0008). Sequenced so the
 substrate (O4a) lands first and the keys hang off it.
 
-- **O4a -- introspection-signal substrate.** Add
-  `CrossSchedSignal::IntrospectRequest` (the request/reply variant);
-  add the `pending_introspect` deferral field + accessor to `Process`
-  (mirroring `pending_pdict_writes`); add the `apply_cross_sched_signal`
-  drain arm that parks (not answers); add the interp-side drain at a
-  yield-safe slot point that calls the shared
-  `process_info_self_exec_state` builder and replies `{req_ref, Result}`;
-  add the requester-side trap+resume keyed on `req_ref`; route via the
-  N=1-eliding home-scheduler path. **No new keys yet** -- prove the
-  round-trip with one already-buildable key (`current_stacktrace`,
-  which the self-builder already produces) on a *non-self* pid.
-  *Gate:* a `.beam` fixture spawning two processes where A calls
-  `process_info(B, current_stacktrace)` while B sits in a known call
-  chain; differential against OTP 29.0.1 (stacktrace MFA list pinned
-  structurally; pids pinned by position per the section-7 oracle
-  discipline of the observability doc). **+ loom harness** for the
-  request/reply round-trip.
+- **O4a -- introspection-signal substrate. LANDED.** Added
+  `CrossSchedSignal::IntrospectRequest` (the first request/reply variant)
+  + `IntrospectItems` (the snapshot-key set, `CurrentStacktrace` only at
+  O4a) + `IntrospectReply` (the on-scheduler-thread reply cell) in
+  `dreamvm-resources::cross_sched`; added the `pending_introspect:
+  Vec<PendingIntrospect>` deferral field to `Process` (mirroring
+  `pending_pdict_writes`); added the `apply_cross_sched_signal` drain arm
+  that parks (not answers); added the interp-side serve at a yield-safe
+  slot point (top of `Dispatcher::run`, before any reduction) that calls
+  the shared `process_info_self_exec_state` builder
+  (`serve_introspect_items`) and delivers the reply; added the
+  requester-side intercept `try_process_info_cross_intercept` that mints a
+  ref, parks the request onto the live local target, and TRAPS via the
+  landed `pending_trap` substrate (an `IntrospectReply`-polling future,
+  resumed by `resume_completed_traps`). At N=1 the inbox hop is elided:
+  the intercept parks directly onto the local target (the routing
+  function returns FIRST for every pid), so the drain arm lies dormant.
+  *Reply transport decision:* the N=1 reply rides an `IntrospectReply`
+  cell (an `Arc<Mutex<Option<Term>>>` the trap future polls) rather than a
+  mailbox message -- it reuses the existing trap-resume path exactly (no
+  new "BIF parks on a selective receive" primitive) and stays on-thread.
+  The mailbox `{req_ref, Result}` route the design sketched is the N>1
+  (R6) pickup; the observable `process_info/2` value is identical, only
+  the internal route differs (the oracle pins the term, not the route).
+  *Gate (green):* `process_info_cross_stacktrace.beam` -- A spawns B in a
+  known NON-TAIL call chain (`worker_loop -> deeper -> innermost`, parked
+  in a receive), then `process_info(B, current_stacktrace)`; differential
+  against OTP 29.0.1 (MFA chain `[innermost/1, deeper/1, worker_loop/1]`
+  exact; B's pid by position; the per-frame location slot a list -- DREAM
+  emits `[]`, an additive structural difference). **+ loom harness**
+  (`loom_introspect_reply.rs`) for the request/reply round-trip (no-loss
+  + exactly-once on the reply cell).
   *Depends on:* R1, R2 (landed). N=1.
 
 - **O4b -- stack + dictionary keys.** Route `dictionary`,

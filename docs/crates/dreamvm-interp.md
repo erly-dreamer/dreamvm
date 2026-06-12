@@ -1078,12 +1078,22 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   `bs_start_match3/4`, `bs_get_tail`, `bs_get/set_position`). See the
   "v0.5 A1: real binary pattern matching" section above for what landed
   and what is deferred (non-byte-aligned results, UTF segments).
-- **Remote-process stacktrace stubbed** (A.9 residual). `process_info(Pid,
-  current_stacktrace)` returns real frames for self / the running process
-  but a stub for a remote pid. *Engineering reason:* reading another
-  process's saved interpreter frames needs per-process saved-stack
-  substrate DREAM lacks at v0.4 (the process table holds no saved stack
-  for parked processes). v0.5 substrate.
+- **Cross-process `process_info` snapshot keys** (A.9 residual --
+  RESOLVED for `current_stacktrace` by observability O4a, ADR 0016).
+  `process_info(Pid, current_stacktrace)` for a *non-self* live pid now
+  serves real frames via the O4a introspection-signal substrate: the
+  requester intercept (`try_process_info_cross_intercept`) parks the
+  request onto the target's `pending_introspect` field and traps; the
+  target's slot serves it at a yield-safe point (`serve_pending_introspect`
+  at the top of `Dispatcher::run`) by calling the SAME
+  `process_info_self_exec_state` builder the self-case uses
+  (`serve_introspect_items`), then delivers the reply through the trap
+  cell. One builder, two entry points -- OTP's `erts_process_info`
+  invariant. The remaining snapshot keys (`dictionary`, `stack_size`,
+  `catchlevel`, `current_function`/`current_location`,
+  `garbage_collection_info`, `backtrace`, `label`) ride the SAME substrate
+  -- they are O4b/O4c (extend `IntrospectItems` + the shared builder). See
+  `docs/design/observability-o4-introspection.md`.
 - **Long HO BIFs unyieldable + shallow closure-recursion cap** (A.18
   residual). Nested `apply_fun` is non-preemptible (correct per BIF) and
   re-entry is capped at 256, so (a) `lists:foreach`/`foldl` over a huge

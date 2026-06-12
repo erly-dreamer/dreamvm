@@ -6213,6 +6213,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// yet wired into the interpreter (BifTable still routes through the shim),
     /// but the slot-entry drain is already correct for it when it lands.
     pub fn run(mut self) -> Result<Term, InterpError> {
+        // Serve any parked cross-process introspection requests (observability
+        // O4a) before running the slot body. This is the yield-safe serve point:
+        // the target's live `call_stack` / `pdict` / `ip` are in hand here (the
+        // self-intercept reads the same fields), and it runs once per slot entry
+        // BEFORE any reduction executes -- so the snapshot reflects the target's
+        // resume position, matching OTP's "serve the process-info signal at the
+        // next reduction with a consistent stack". The reply is delivered to the
+        // requester's trap cell; the requester resumes at its next slot.
+        self.serve_pending_introspect();
+
         // Drain any exception that was stashed on the process before this slot
         // started (e.g. by `resume_completed_traps` when a trap future resolved
         // with Err). Route it through `raise_exception` so catch/try frames are
@@ -9160,6 +9170,161 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
+    /// Serve any parked cross-process introspection requests against THIS
+    /// process's live execution state (observability O4a).
+    ///
+    /// Runs at the top of every slot (`Dispatcher::run`), the yield-safe serve
+    /// point: this process's `call_stack` / `pdict` / `ip` are in hand here.
+    /// For each parked [`PendingIntrospect`] on the layer-6 `Process` (reached
+    /// via `ctx.table`), it builds the reply via the SHARED
+    /// `serve_introspect_items` builder (the same one the self-intercept uses)
+    /// and delivers it to the requester's trap cell. The requester's trapped
+    /// `process_info` BIF resolves on its next slot.
+    ///
+    /// Common case (no parked requests): a single `Vec::is_empty` check on the
+    /// `Process`, no allocation, no work -- so this is byte-identical for every
+    /// process that is not being introspected.
+    fn serve_pending_introspect(&mut self) {
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        let self_erl = self.process.pid.inner();
+        let parked: Vec<dreamvm_process::PendingIntrospect> = match ctx.table.get_mut(self_erl) {
+            Some(p) if !p.pending_introspect.is_empty() => p.pending_introspect.drain(..).collect(),
+            _ => return,
+        };
+        for req in parked {
+            let result = serve_introspect_items(
+                &req.items,
+                &self.cur_module,
+                self.process.ip,
+                &self.process.call_stack,
+                &self.process.pdict,
+            );
+            // Deliver to the requester's trap cell (N=1 on-thread transport).
+            // No explicit wakeup needed: `resume_completed_traps` polls EVERY
+            // TrapWaiting process with a pending_trap at every slot boundary
+            // (it scans `iter_pids`, independent of the wakeup list), so the
+            // requester's trap resolves on the next slot. Pushing the requester
+            // onto `wakeups` would risk waking a `TrapWaiting` process out of
+            // band, which the K1 trap contract forbids (only
+            // `resume_completed_traps` exits `TrapWaiting`). `req.requester` is
+            // carried for the N>1 mailbox reply route (R6); unused on this path.
+            req.reply.deliver(result);
+        }
+    }
+
+    /// Try the `erlang:process_info(OtherPid, Key)` cross-process snapshot
+    /// intercept (observability O4a). Returns `Some(Err(Trapped))` when the
+    /// MFA is `process_info/2`, the target is a *live, non-self* pid, and `Key`
+    /// is a snapshot key the interpreter serves cross-process. The request is
+    /// parked onto the target and this process traps until the reply lands.
+    ///
+    /// Returns `None` (fall through to generic BIF dispatch) when:
+    /// - the MFA is not `process_info/2`,
+    /// - the target is `self` (served by `try_process_info_self_intercept`),
+    /// - the target is not a live local pid (the generic BIF returns
+    ///   `undefined` for a dead/exiting target, OTP-faithful), or
+    /// - `Key` is not a snapshot key (local keys served by the layer-6 BIF).
+    ///
+    /// # N=1 elision
+    ///
+    /// At N=1 the target is owned by this scheduler, so the request is parked
+    /// directly onto the local target `Process` -- the
+    /// `CrossSchedSignal::IntrospectRequest` inbox hop is elided (the routing
+    /// function returns `SchedulerId::FIRST` for every pid). The drain arm that
+    /// would carry it cross-scheduler lies dormant at N=1 and becomes live at
+    /// R6 with no change here.
+    fn try_process_info_cross_intercept(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" || func_name != "process_info" || arity != 2 {
+            return None;
+        }
+        // Self is served by the value-returning intercept, never here.
+        if process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
+            return None;
+        }
+        let target_erl = match &self.process.x_regs[0].0 {
+            Repr::Pid(p) => p.inner().clone(),
+            _ => return None,
+        };
+        // Map the key to a snapshot item set. O4a: current_stacktrace only.
+        let items = match &self.process.x_regs[1].0 {
+            Repr::Atom(idx) if idx.atom().as_str() == "current_stacktrace" => {
+                dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace
+            }
+            _ => return None,
+        };
+
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        // Only trap for a live LOCAL target. A dead/exiting/unknown target
+        // falls through so the generic BIF returns OTP's `undefined`.
+        if !ctx.table.is_alive(&target_erl) {
+            return None;
+        }
+
+        // Mint a correlation ref (same 3-word shape as erlang:make_ref/0).
+        let req_ref = {
+            let counter = dreamvm_term::next_ref_counter();
+            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+            let node = self.process.pid.inner().node().clone();
+            let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+                .expect("3-word ids array is a valid ref");
+            dreamvm_term::Ref::new(r)
+        };
+
+        // Create the reply cell; the trap future polls it, the serve point fills
+        // it. Park the request onto the target (N=1 direct: inbox hop elided).
+        let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
+        let requester = self.process.pid.clone();
+        if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
+            target_proc
+                .pending_introspect
+                .push(dreamvm_process::PendingIntrospect {
+                    requester,
+                    req_ref,
+                    items,
+                    reply: reply.clone(),
+                });
+            // Wake the target so it gets a slot to serve the request.
+            ctx.wakeups.push(target_erl);
+        } else {
+            // Lost the race (alive a moment ago, gone now): no trap, fall
+            // through to the generic BIF (-> undefined).
+            return None;
+        }
+
+        // Build the trap future: it resolves once the serve point fills the
+        // reply cell. Polled each slot by `resume_completed_traps` with a noop
+        // waker; a filled cell is observed on the next poll (the landed trap
+        // substrate -- no real waker wiring needed).
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            std::future::poll_fn(move |_cx| match reply.take() {
+                Some(result) => std::task::Poll::Ready(Ok(result)),
+                None => std::task::Poll::Pending,
+            })
+            .await
+        });
+
+        // Tail call: no return frame to pop -- on resume the process returns to
+        // its caller via the tail-return sentinel (same convention as the port
+        // async-write trap). Non-tail: resume at the instruction after the call.
+        let resume_ip = if is_tail {
+            APPLY_FUN_RETURN_SENTINEL
+        } else {
+            self.process.ip + 1
+        };
+        Some(Err(InterpError::Trapped {
+            resume_ip,
+            future: dreamvm_process::DebugFuture(trap_future),
+        }))
+    }
+
     /// Try the `erlang:get_stacktrace/0` intercept.
     ///
     /// Returns `Some(stacktrace)` when `module == "erlang"`, `func == "get_stacktrace"`,
@@ -9329,6 +9494,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // with op_call_ext_only's tail-call path; see helper.
             self.process.x_regs[0] = reply;
             self.process.ip += 1;
+        } else if let Some(res) =
+            self.try_process_info_cross_intercept(module_name, func_name, dest.arity, false)
+        {
+            // erlang:process_info(OtherPid, SnapshotKey) cross-process intercept
+            // (call path, observability O4a): parks the request onto the target
+            // and traps until the reply lands. Returns Err(Trapped) on success.
+            return res;
         } else if let Some(res) =
             self.try_intercept_apply2(module_name, func_name, dest.arity, false)
         {
@@ -10197,6 +10369,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Shared with op_call_ext; tail pops same as Return.
             self.process.x_regs[0] = reply;
             return self.tail_return_step();
+        } else if let Some(res) =
+            self.try_process_info_cross_intercept(module_name, func_name, dest.arity, true)
+        {
+            // erlang:process_info(OtherPid, SnapshotKey) cross-process intercept
+            // (tail-call path, observability O4a): parks + traps; resumes via the
+            // tail-return sentinel.
+            return res;
         } else if let Some(res) =
             self.try_intercept_apply2(module_name, func_name, dest.arity, true)
         {
@@ -16145,6 +16324,45 @@ fn process_info_self_exec_state(
             Some(Term::tuple(vec![key.clone(), bin]))
         }
         _ => None,
+    }
+}
+
+/// Serve one [`IntrospectItems`] request against the *target's own* live
+/// execution state (observability O4a).
+///
+/// This is the cross-process responder's per-item builder. It runs inside the
+/// target process's dispatch slot (the only place its `call_stack` / `pdict` /
+/// `ip` are in hand), reusing the EXACT same [`process_info_self_exec_state`]
+/// builder the self-intercept uses -- one builder, two entry points, OTP's
+/// invariant (`erts_process_info` is one function, called on `c_p` whether the
+/// request is self or arrived as a signal). Returns the `{Key, Value}` reply
+/// tuple, identical in shape to `process_info/2`'s single-key form so the
+/// trapped requester BIF returns it directly.
+///
+/// O4a ships the `current_stacktrace` item; O4b/O4c add the rest by extending
+/// this match alongside `IntrospectItems` and `process_info_self_exec_state`.
+fn serve_introspect_items(
+    items: &dreamvm_resources::cross_sched::IntrospectItems,
+    cur_module: &DreamModule,
+    cur_ip: usize,
+    call_stack: &[ReturnFrame],
+    pdict: &[(Term, Term)],
+) -> Term {
+    use dreamvm_resources::cross_sched::IntrospectItems;
+    match items {
+        IntrospectItems::CurrentStacktrace => {
+            let key = Term::atom(
+                erly_symbols::Atom::from_utf8(b"current_stacktrace")
+                    .expect("current_stacktrace is a valid ASCII atom"),
+            );
+            // The self-builder yields `{current_stacktrace, [...]}` -- the same
+            // shape OTP delivers for the cross-process request. `None` is
+            // unreachable for this key (the builder always handles it), but
+            // degrade to an empty stacktrace rather than panic on user-facing
+            // infrastructure (resilience.md).
+            process_info_self_exec_state(&key, cur_module, cur_ip, call_stack, pdict)
+                .unwrap_or_else(|| Term::tuple(vec![key, Term(Repr::Nil)]))
+        }
     }
 }
 

@@ -86,7 +86,17 @@ becomes a priority.
   `--cfg loom` because `tokio::net` is `#![cfg(not(loom))]`). The
   scheduler-layer routing function (`home_scheduler`) lives in `dreamvm-sched`,
   which re-exports these types. See ADR 0014 /
-  `docs/design/multi-scheduler-runtime.md` (R1).
+  `docs/design/multi-scheduler-runtime.md` (R1). Observability O4a (ADR 0016)
+  added the first *request/reply* variant `IntrospectRequest { target,
+  requester, req_ref, items }` (a cross-process `process_info` snapshot
+  request) plus its companions: `IntrospectItems` (the snapshot-key set --
+  `CurrentStacktrace` at O4a, grows additively for O4b/O4c) and
+  `IntrospectReply` (the on-scheduler-thread reply cell, an
+  `Arc<Mutex<Option<Term>>>` the trapped requester's future polls and the
+  target's serve point fills -- a hand-rolled cell, not tokio oneshot, to stay
+  loom-buildable). Loom-checked by `tests/loom_introspect_reply.rs` (no-loss +
+  exactly-once on the reply cell). See
+  `docs/design/observability-o4-introspection.md`.
 - `inet_async_inbox` module (v0.5): a process-global MPSC buffer for
   `prim_inet:async_accept/2` completions (`{inet_async, ...}` terms), drained
   by the scheduler at slot entry. See below.
@@ -312,6 +322,10 @@ model-checking harness. No other DREAM-crate dependencies.
   `Channel<CrossSchedSignal>` -- two producers + a concurrent consumer
   drain asserting no-loss / no-dup + per-sender FIFO (the cross-scheduler
   inbox seam, design loom DoD harness #1).
+- [x] Loom concurrency harness (`tests/loom_introspect_reply.rs`,
+  observability O4a): 1 model-checked test over `IntrospectReply` --
+  a target serve `deliver` racing a requester trap `take`, asserting
+  no-loss + exactly-once (the cross-process introspection reply seam).
 - [x] ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
 
 ## Performance budget

@@ -158,6 +158,47 @@ pub struct PendingApplyFun {
     pub resume_ip: usize,
 }
 
+/// A parked cross-process introspection request (observability O4a, ADR 0016 /
+/// `docs/design/observability-o4-introspection.md`).
+///
+/// `process_info(OtherPid, Key)` for a snapshot key (`current_stacktrace`, ...)
+/// cannot be answered where it is requested: the value lives in the *target's*
+/// layer-7 `ProcessImpl` (`call_stack` / `pdict` / `ip`), reachable only while
+/// the interpreter runs the target's slot. So the requester parks one of these
+/// onto the target `Process` (this field's vec) and traps; the interpreter
+/// drains it at the target's next slot, snapshots the target's own execution
+/// state via the SAME `process_info_self_exec_state` builder the self-case
+/// uses, and delivers the result through [`Self::reply`].
+///
+/// This is the cross-process sibling of [`PendingApplyFun`] /
+/// `pending_pdict_writes`: a layer-6 `Process` field the layer-7 interpreter
+/// drains at a yield-safe slot point.
+///
+/// # N=1 vs N>1
+///
+/// At N=1 the requester's `process_info` BIF (running on the same scheduler)
+/// parks this directly onto the local target -- the cross-scheduler inbox hop
+/// is elided (the routing function returns `SchedulerId::FIRST` for every pid).
+/// At N>1 the drain of `CrossSchedSignal::IntrospectRequest` creates the parked
+/// entry on the target's scheduler, and the reply routes back via a mailbox
+/// message (the R6 pickup); the `reply` cell is the N=1-correct on-thread
+/// transport.
+#[derive(Debug)]
+pub struct PendingIntrospect {
+    /// The process that gets the reply (the trapped requester). Carried for the
+    /// N>1 reply-routing (mailbox `{req_ref, Result}` via `table.send`); unused
+    /// on the N=1 fast path, where `reply` is the transport.
+    pub requester: Pid,
+    /// Correlates the reply to the requester's trapped `process_info` BIF (the
+    /// N>1 mailbox `{req_ref, Result}` tag; the N=1 path resolves via `reply`).
+    pub req_ref: dreamvm_term::Ref,
+    /// Which snapshot keys to compute.
+    pub items: dreamvm_resources::cross_sched::IntrospectItems,
+    /// The on-scheduler-thread reply transport. The trapped requester holds a
+    /// clone and polls it; the serve point fills it via `reply.deliver(result)`.
+    pub reply: dreamvm_resources::cross_sched::IntrospectReply,
+}
+
 // ---------------------------------------------------------------------------
 // ProcessStatus
 // ---------------------------------------------------------------------------
@@ -1339,6 +1380,21 @@ pub struct Process {
     /// case at the call site.
     pub pending_pdict_writes: Vec<(Term, Term)>,
 
+    /// Parked cross-process introspection requests (observability O4a).
+    ///
+    /// `process_info(ThisPid, Key)` issued by *another* process for a snapshot
+    /// key parks a [`PendingIntrospect`] here (directly at N=1, or via the
+    /// `CrossSchedSignal::IntrospectRequest` drain at N>1). The interpreter
+    /// drains this vec at a yield-safe slot point when it next runs THIS
+    /// process, snapshots this process's own `ProcessImpl` execution state, and
+    /// replies to each requester. See [`PendingIntrospect`].
+    ///
+    /// Invariant: empty at scheduling boundaries for processes that are not
+    /// being introspected (the common case allocates nothing -- `Vec::new` is a
+    /// null pointer until first push). Mirrors `pending_pdict_writes`: the
+    /// interpreter drains it inline at slot entry.
+    pub pending_introspect: Vec<PendingIntrospect>,
+
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
     /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
@@ -1513,6 +1569,7 @@ impl Process {
             pending_apply_fun: Vec::new(),
             rand_state: None,
             pending_pdict_writes: Vec::new(),
+            pending_introspect: Vec::new(),
             initial_call: None,
             reductions: 0,
             last_calls: VecDeque::new(),

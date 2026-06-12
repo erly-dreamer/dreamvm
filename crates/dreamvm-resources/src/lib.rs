@@ -54,7 +54,9 @@ mod resource;
 mod resource_ref;
 pub mod socket_delivery;
 
-pub use cross_sched::{Channel, CrossSchedSignal, Receiver, Sender};
+pub use cross_sched::{
+    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender,
+};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender,

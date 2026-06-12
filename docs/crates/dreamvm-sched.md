@@ -101,7 +101,14 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   `Link`/`Unlink`/`Monitor`/`Demonitor`/`MonitorDown`/`Exit`/`GroupLeader`
   -> the matching `Signal::*` push + wakeup, with the raw-`Term` `Exit`
   reason converted to `ExitReason` at the drain site via
-  `term_to_exit_reason_sched`). The routing fast path lives on
+  `term_to_exit_reason_sched`). Observability O4a (ADR 0016) added the
+  `IntrospectRequest` arm -- the one *park-not-apply* arm: it does not answer
+  the request (the snapshot value lives in the target's layer-7 `ProcessImpl`)
+  but parks a `PendingIntrospect` onto the target's `pending_introspect` field
+  + wakes it, for the interpreter to self-serve at the target's next slot. This
+  arm lies dormant at N=1 (the interp elides the inbox hop and parks directly
+  onto the local target); it carries the request cross-scheduler at R6. The
+  routing fast path lives on
   `ProcessTable`: `install_cross_sched_outbox` wires the sibling-sender
   vector + the pid-home resolver, and `try_route_cross_sched` enqueues onto
   the owning sibling's inbox (returning `true` when it routed, so the caller

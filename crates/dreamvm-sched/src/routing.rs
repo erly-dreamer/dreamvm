@@ -51,7 +51,9 @@ use crate::SchedulerId;
 
 // Re-export the cross-scheduler payload + transport from their layer-5 home so
 // callers reach the whole routing surface through `dreamvm_sched::routing`.
-pub use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal, Receiver, Sender};
+pub use dreamvm_resources::cross_sched::{
+    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender,
+};
 
 /// Resolve a pid to the [`SchedulerId`] of the scheduler that owns it.
 ///
