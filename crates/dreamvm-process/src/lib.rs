@@ -69,7 +69,7 @@ pub use process::{
 pub use signal_queue::{Signal, SignalQueue, SystemTaskKind};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
-    DistSendTarget, NameRegError, PendingDistDemonitor, PendingDistMonitor, PendingDistSend,
-    PendingDistSpawnReply, PendingDistSpawnRequest, ProcessSnapshot, ProcessTable, RegName,
-    SendError, SpawnLimitError,
+    DistSendTarget, DistSpawnOutcome, NameRegError, PendingDistDemonitor, PendingDistMonitor,
+    PendingDistSend, PendingDistSpawnReply, PendingDistSpawnRequest, ProcessSnapshot, ProcessTable,
+    RegName, SendError, SpawnLimitError,
 };

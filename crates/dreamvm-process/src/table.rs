@@ -81,6 +81,43 @@ impl std::fmt::Display for SpawnLimitError {
 impl std::error::Error for SpawnLimitError {}
 
 // ---------------------------------------------------------------------------
+// DistSpawnOutcome -- transport-neutral result of applying a remote
+// DOP_SPAWN_REQUEST to the local process table.
+// ---------------------------------------------------------------------------
+
+/// The outcome of [`ProcessTable::apply_dist_spawn_request`].
+///
+/// Transport-neutral: the two SPAWN_REQUEST adapters (the distribution
+/// single-peer `apply_events_to_table` path and the sched inbox-drain path)
+/// each map this to their own reply shape (`DistMessage::SpawnReply` vs
+/// `PendingDistSpawnReply`). Converging the spawn-application logic here keeps
+/// the two adapters in agreement -- they previously carried duplicated handler
+/// bodies that had diverged (different error atoms for the same failure).
+///
+/// OTP citation: `erts/emulator/beam/erl_process.c::erl_create_process` (the
+/// child-creation + `SPO_LINK` dist-link insertion at ~13061) and
+/// `dist.c case DOP_SPAWN_REQUEST` (~2898). On success OTP replies with
+/// `{DOP_SPAWN_REPLY, Ref, To, Flags, Pid}` where `Flags` bit 0
+/// (`ERTS_DIST_SPAWN_FLAG_LINK`, `dist.h:185`) is set when the link was
+/// established. The only failure the receiver can hit after option parsing is
+/// `am_system_limit` from a failed `erl_create_process` (`dist.c:3003`).
+#[derive(Debug, Clone)]
+pub enum DistSpawnOutcome {
+    /// The child was created locally. `link_setup` is `true` when the request
+    /// carried the link option and the remote parent was recorded in the
+    /// child's link set (driving the reverse DOP_EXIT on the child's death).
+    Spawned {
+        /// The newly spawned local child pid.
+        child: ErlPid,
+        /// Whether a link to the remote parent was established (reply bit 0).
+        link_setup: bool,
+    },
+    /// Spawn failed: the `+P` process-table limit was hit. The reply carries
+    /// `am_system_limit` (matching OTP `dist.c:3003`).
+    Failed,
+}
+
+// ---------------------------------------------------------------------------
 // ProcessSnapshot -- plain-data crashdump snapshot of one process
 // ---------------------------------------------------------------------------
 
@@ -1064,6 +1101,84 @@ impl ProcessTable {
         }
         let child_pid = self.spawn_impl(Some(parent_pid.clone()), opts, true)?;
         Ok(Some(child_pid))
+    }
+
+    /// Apply an inbound `DOP_SPAWN_REQUEST` from a remote node: spawn the child
+    /// locally, record the MFA spawn intent + the wire-supplied group leader,
+    /// and -- when the request carried the link option -- record the remote
+    /// parent in the child's link set so the reverse `DOP_EXIT` fires on the
+    /// child's death.
+    ///
+    /// This is the transport-neutral application step shared by both
+    /// SPAWN_REQUEST adapters (the distribution single-peer path and the sched
+    /// inbox-drain path). It does **not** flush the wire reply; the caller maps
+    /// the returned [`DistSpawnOutcome`] to its own reply shape and is also
+    /// responsible for inserting the `(child, remote_parent)` pair into the
+    /// per-connection `dist_links` table when `link_setup` is `true` (that
+    /// table lives in the dist layer, which the process table cannot reach).
+    ///
+    /// # Why a remote parent is not required in the local table
+    ///
+    /// The requester pid is on the *remote* node, so it is never in this
+    /// node's process table. [`Self::try_spawn_link`] requires the parent
+    /// locally and would return `Ok(None)` for a remote pid, rejecting every
+    /// remote spawn-link. OTP instead creates the child unconditionally and
+    /// records an external (`ERTS_LNK_TYPE_DIST_PROC`) link to the remote
+    /// parent. We mirror that: spawn with no local parent, set the wire group
+    /// leader, then insert the remote pid into the child's link set.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/erl_process.c::erl_create_process` -- on
+    /// `SPO_LINK` it calls `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC,
+    /// child_id, parent_id)`, inserts into the child's link tree
+    /// (`ERTS_P_LINKS(p)`) AND the dist link table (`erts_link_dist_insert`),
+    /// then replies with `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK` (~13061-13110).
+    /// `dist.c case DOP_SPAWN_REQUEST` sets `so.parent_id = from` (the remote
+    /// pid) and `so.group_leader = gl` from the wire (~2983-2999).
+    pub fn apply_dist_spawn_request(
+        &mut self,
+        remote_parent: &ErlPid,
+        group_leader: ErlPid,
+        module: AtomIndex,
+        function: AtomIndex,
+        args: Vec<Term>,
+        link: bool,
+    ) -> DistSpawnOutcome {
+        let child = match self.try_spawn(SpawnOpts::default()) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return DistSpawnOutcome::Failed,
+        };
+
+        if let Some(proc) = self.processes.get_mut(&child) {
+            proc.spawn_intent = Some(crate::process::SpawnIntent::Mfa {
+                module,
+                function,
+                args,
+            });
+            // The wire frame carries the requester's group leader; the child
+            // runs under it, same as a local spawn inheriting the parent's GL.
+            // OTP: `dist.c` SPAWN_REQUEST sets `so.group_leader = gl`;
+            // `erl_create_process` applies it.
+            proc.group_leader = Some(group_leader);
+            // Record the remote parent in the child's link set so a link-exit
+            // from the child propagates back across dist. The reverse
+            // DOP_EXIT is driven by the per-connection `dist_links` table,
+            // which the caller populates; this local entry mirrors OTP's
+            // insertion into the child's `ERTS_P_LINKS` tree and lets the
+            // child observe a `Signal::Exit` if the remote parent later dies
+            // (delivered via the inbound DistEvent::Exit path).
+            if link {
+                proc.links.insert(remote_parent.clone());
+            }
+        }
+
+        self.pending_wakeups.push(child.clone());
+
+        DistSpawnOutcome::Spawned {
+            child,
+            link_setup: link,
+        }
     }
 
     /// Internal spawn: issues PID, creates process, optionally links to parent.
@@ -3517,6 +3632,170 @@ mod tests {
             result,
             Err(SpawnLimitError),
             "try_spawn_link must return Err at limit"
+        );
+    }
+
+    /// A pid on a *remote* node, as carried by an inbound DOP_SPAWN_REQUEST.
+    fn remote_parent_pid() -> ErlPid {
+        let node = "peer@host".parse::<Atom>().expect("static atom is valid");
+        ErlPid::new(node, 99, 0, 0)
+    }
+
+    /// REGRESSION (BEAM-compat): a SPAWN_REQUEST carrying the link option from
+    /// a *remote* parent must spawn the child and record the link.
+    ///
+    /// Before this fix both SPAWN_REQUEST adapters called
+    /// `try_spawn_link(remote_parent, ...)`, which requires the parent in the
+    /// LOCAL table and so returned `Ok(None)` for every remote pid -- the link
+    /// arm was rejected and `spawn_link(Node, M, F, A)` from a C BEAM peer
+    /// never succeeded. `apply_dist_spawn_request` spawns unconditionally and
+    /// records the remote parent in the child's link set.
+    ///
+    /// OTP: `erl_process.c::erl_create_process` creates the child and inserts a
+    /// DIST_PROC link to the remote parent (~13061).
+    #[test]
+    fn apply_dist_spawn_request_with_remote_parent_links_child() {
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+
+        // Sanity: the old path rejects a remote parent (the bug).
+        assert_eq!(
+            t.try_spawn_link(&remote, SpawnOpts::default()),
+            Ok(None),
+            "try_spawn_link must reject a remote parent (Ok(None)) -- the bug \
+             that made remote spawn_link fail"
+        );
+
+        let outcome = t.apply_dist_spawn_request(
+            &remote,
+            gl,
+            module.clone(),
+            function.clone(),
+            vec![Term(Repr::Int(7))],
+            true,
+        );
+
+        let DistSpawnOutcome::Spawned { child, link_setup } = outcome else {
+            panic!("expected Spawned, got {outcome:?}");
+        };
+        assert!(
+            link_setup,
+            "link_setup must be true for a link spawn-request"
+        );
+
+        let proc = t.get(&child).expect("child must be in the table");
+        assert!(
+            proc.links.contains(&remote),
+            "child's link set must contain the remote parent pid"
+        );
+        assert!(
+            matches!(&proc.spawn_intent, Some(crate::process::SpawnIntent::Mfa { module: m, function: f, args })
+                if *m == module && *f == function && args.len() == 1),
+            "child must carry the MFA spawn intent from the request"
+        );
+        assert_eq!(
+            proc.group_leader.as_ref(),
+            Some(&remote),
+            "child must run under the wire-supplied group leader"
+        );
+    }
+
+    /// A SPAWN_REQUEST WITHOUT the link option spawns the child but records no
+    /// link, and reports `link_setup = false`.
+    #[test]
+    fn apply_dist_spawn_request_no_link_records_no_link() {
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+
+        let outcome = t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), false);
+
+        let DistSpawnOutcome::Spawned { child, link_setup } = outcome else {
+            panic!("expected Spawned, got {outcome:?}");
+        };
+        assert!(
+            !link_setup,
+            "no-link request must report link_setup = false"
+        );
+        assert!(
+            t.get(&child).expect("child present").links.is_empty(),
+            "no-link spawn must leave the child's link set empty"
+        );
+    }
+
+    /// `apply_dist_spawn_request` reports `Failed` (-> reply `system_limit`)
+    /// when the `+P` table limit is hit.
+    #[test]
+    fn apply_dist_spawn_request_reports_failed_at_limit() {
+        let mut t = table();
+        t.set_max_processes(1);
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+
+        // Fill the table.
+        t.try_spawn(SpawnOpts::default()).expect("fill spawn ok");
+
+        let outcome = t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), true);
+        assert!(
+            matches!(outcome, DistSpawnOutcome::Failed),
+            "spawn at the +P limit must report Failed, got {outcome:?}"
+        );
+    }
+
+    /// A remote-linked child's exit at the process-table layer is clean: the
+    /// child leaves the table and its remote-parent link triggers no panic
+    /// (the local link-propagation loop skips the remote pid -- it has no local
+    /// process to signal).
+    ///
+    /// This is the *process-table half* of the BEAM-compat contract. The
+    /// reverse `DOP_EXIT` to the remote parent is NOT driven from here: it is
+    /// the per-connection `DistLinkTable` (`links_to_notify`), a layer up in
+    /// `dreamvm-distribution`, populated from `DistSpawnOutcome::link_setup`.
+    /// That outbound-exit wiring is covered there
+    /// (`dist_link_table.rs::link_table_notify_emits_dop_exit_per_peer` +
+    /// the router `apply_spawn_request_with_link_*` tests that assert the
+    /// surfaced `(child, remote_parent)` pair). This test only proves the local
+    /// exit does not mishandle a remote link entry.
+    ///
+    /// OTP: `erl_process.c:13065` `erts_link_dist_insert`; the reverse exit is
+    /// `erts_proc_sig_send_dist_link_exit` on local-process death.
+    #[test]
+    fn remote_linked_child_exit_is_clean_at_table_layer() {
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+
+        let DistSpawnOutcome::Spawned { child, link_setup } =
+            t.apply_dist_spawn_request(&remote, gl, module, function, Vec::new(), true)
+        else {
+            panic!("spawn must succeed");
+        };
+        assert!(link_setup);
+        assert!(
+            t.get(&child)
+                .expect("child present")
+                .links
+                .contains(&remote),
+            "child must hold the remote-parent link before exit"
+        );
+
+        // Child exits. The local link-propagation loop walks `proc.links` and
+        // only signals links it finds in the LOCAL table; the remote parent is
+        // not local, so it is skipped here (the outbound DOP_EXIT is the dist
+        // layer's job). This must not panic and the child must be gone.
+        t.exit_process(&child, ExitReason::from(Term(Repr::Int(42))));
+        assert!(
+            t.get(&child).is_none(),
+            "child must be removed from the table after exit"
         );
     }
 

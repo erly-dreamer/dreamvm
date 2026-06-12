@@ -79,6 +79,19 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   subscribers and routing SEND/signal events to the process table.
   NodeUp/NodeDown delivery now flows through this inbox; the former
   `drain_pending_nodeups` path on `DreamNode` is deleted.
+  The `DistEvent::SpawnRequest` arm applies the request via the shared
+  `ProcessTable::apply_dist_spawn_request` (the same transport-neutral entry the
+  distribution single-peer `apply_events_to_table` path uses) and parks a
+  `PendingDistSpawnReply` for the daemon to flush. **Remote-parent link arm
+  (BEAM-compat fix):** the arm no longer calls `try_spawn_link(remote_parent, ...)`
+  (which returns `Ok(None)` for a remote pid and rejected every cross-node
+  `spawn_link`); `apply_dist_spawn_request` spawns the child unconditionally,
+  records the remote parent in the child's link set, and reports `link_setup`.
+  The reverse `DOP_EXIT` on the child's death is wired in the daemon's
+  `send_spawn_reply`, which inserts the `(child, remote_parent)` pair into the
+  peer's `dist_links` when `link_setup` is true. This also closed the prior
+  divergence where this arm replied `system_limit` and the router arm replied
+  `badarg` for the same `Ok(None)` rejection.
 - Reduction-budget preemption: `fcalls` is reset to `SLOT_BUDGET` at
   the start of each slot; the result of `Dispatcher::run()` determines
   whether the process exits, raises, or (at v0.3+) yields mid-run.

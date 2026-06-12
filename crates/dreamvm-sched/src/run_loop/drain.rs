@@ -552,110 +552,66 @@ impl Scheduler {
                     link,
                     ..
                 } => {
-                    use dreamvm_process::{
-                        PendingDistSpawnReply, SpawnIntent, SpawnLimitError, SpawnOpts,
-                    };
+                    use dreamvm_process::{DistSpawnOutcome, PendingDistSpawnReply};
 
                     let peer_node = from.inner().node().as_str().to_string();
                     let from_inner = from.inner().clone();
 
-                    let module_idx = match self.env.atom_table.intern(&module) {
-                        Ok(idx) => idx,
-                        Err(_) => {
-                            self.table
-                                .pending_dist_spawn_req_replies
-                                .push(PendingDistSpawnReply {
-                                    peer_node,
-                                    to: from_inner,
-                                    request_id: request_id.into_inner(),
-                                    result: None,
-                                    error_reason: "system_limit".to_owned(),
-                                    link_setup: false,
-                                });
-                            continue;
-                        }
-                    };
-                    let func_idx = match self.env.atom_table.intern(&function) {
-                        Ok(idx) => idx,
-                        Err(_) => {
-                            self.table
-                                .pending_dist_spawn_req_replies
-                                .push(PendingDistSpawnReply {
-                                    peer_node,
-                                    to: from_inner,
-                                    request_id: request_id.into_inner(),
-                                    result: None,
-                                    error_reason: "system_limit".to_owned(),
-                                    link_setup: false,
-                                });
-                            continue;
-                        }
-                    };
-
-                    let child_erl = if link {
-                        match self.table.try_spawn_link(&from_inner, SpawnOpts::default()) {
-                            Ok(Some(pid)) => pid,
-                            _ => {
-                                self.table.pending_dist_spawn_req_replies.push(
-                                    PendingDistSpawnReply {
-                                        peer_node,
-                                        to: from_inner,
-                                        request_id: request_id.into_inner(),
-                                        result: None,
-                                        error_reason: "system_limit".to_owned(),
-                                        link_setup: false,
-                                    },
-                                );
-                                continue;
-                            }
-                        }
-                    } else {
-                        match self.table.try_spawn(SpawnOpts::default()) {
-                            Ok(pid) => pid,
-                            Err(SpawnLimitError) => {
-                                self.table.pending_dist_spawn_req_replies.push(
-                                    PendingDistSpawnReply {
-                                        peer_node,
-                                        to: from_inner,
-                                        request_id: request_id.into_inner(),
-                                        result: None,
-                                        error_reason: "system_limit".to_owned(),
-                                        link_setup: false,
-                                    },
-                                );
-                                continue;
-                            }
-                        }
+                    // Atom-table exhaustion is the one pre-spawn failure: a
+                    // flooding peer cannot mint unbounded module/function atoms.
+                    // OTP replies `system_limit` on `erl_create_process`
+                    // failure (`dist.c:3003`); an interning failure here is the
+                    // same class of resource-cap failure.
+                    let (Ok(module_idx), Ok(func_idx)) = (
+                        self.env.atom_table.intern(&module),
+                        self.env.atom_table.intern(&function),
+                    ) else {
+                        self.table
+                            .pending_dist_spawn_req_replies
+                            .push(PendingDistSpawnReply {
+                                peer_node,
+                                to: from_inner,
+                                request_id: request_id.into_inner(),
+                                result: None,
+                                error_reason: "system_limit".to_owned(),
+                                link_setup: false,
+                            });
+                        continue;
                     };
 
                     let spawn_args = collect_list_terms(&args);
-                    if let Some(proc) = self.table.get_mut(&child_erl) {
-                        proc.spawn_intent = Some(SpawnIntent::Mfa {
-                            module: module_idx,
-                            function: func_idx,
-                            args: spawn_args,
-                        });
-                        // DOP_SPAWN_REQUEST carries the requester's group
-                        // leader on the wire; the child runs under it, same
-                        // as a local spawn inheriting the parent's GL.
-                        //
-                        // OTP: `dist.c` SPAWN_REQUEST `{29, ReqId, From, GL,
-                        // MFA, OptList}`; `erl_create_process` applies
-                        // `so->group_leader`.
-                        proc.group_leader = Some(group_leader.into_inner());
-                    }
-                    self.table.pending_wakeups.push(child_erl.clone());
+                    let outcome = self.table.apply_dist_spawn_request(
+                        &from_inner,
+                        group_leader.into_inner(),
+                        module_idx,
+                        func_idx,
+                        spawn_args,
+                        link,
+                    );
 
-                    self.table
-                        .pending_dist_spawn_req_replies
-                        .push(PendingDistSpawnReply {
+                    let reply = match outcome {
+                        DistSpawnOutcome::Spawned { child, link_setup } => PendingDistSpawnReply {
                             peer_node,
                             to: from_inner,
                             request_id: request_id.into_inner(),
-                            result: Some(child_erl),
+                            result: Some(child),
                             error_reason: String::new(),
-                            link_setup: link,
-                        });
+                            // The daemon's `send_spawn_reply` inserts the
+                            // (child, remote_parent) pair into the peer's
+                            // `dist_links` when `link_setup` is true, wiring the
+                            // reverse DOP_EXIT on the child's death.
+                            link_setup,
+                        },
+                        DistSpawnOutcome::Failed => PendingDistSpawnReply {
+                            peer_node,
+                            to: from_inner,
+                            request_id: request_id.into_inner(),
+                            result: None,
+                            error_reason: "system_limit".to_owned(),
+                            link_setup: false,
+                        },
+                    };
+                    self.table.pending_dist_spawn_req_replies.push(reply);
                 }
 
                 // SpawnReply -- a remote spawn we requested completed.

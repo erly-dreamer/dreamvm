@@ -178,14 +178,27 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY` (opcodes 29-32). DONE.** Both
   directions are implemented: `collect_dist_events` maps `DistMessage::SpawnRequest`
   / `SpawnReply` to `DistEvent::SpawnRequest` / `SpawnReply`; `apply_events_to_table`
-  spawns the local process (optionally linked), records the MFA spawn intent, and
+  applies the request via the shared `ProcessTable::apply_dist_spawn_request`
+  (spawn child, record MFA intent + wire group leader, optionally link) and
   parks a `DOP_SPAWN_REPLY` in `ApplyOutcome::replies`; `DistClient::send_spawn_request`
   emits outbound `DOP_SPAWN_REQUEST` frames. The loopback acceptor test
   (`tests/loopback_acceptor.rs`) exercises the request/reply round-trip.
-  Option coverage is currently narrow: only the `link` option is honoured on
-  receive; `monitor`, group-leader threading, arity validation, and outbound
-  spawn options are not yet wired (the spawn-option substrate lives in the
-  process model; tracked for the full `spawn_request/5` + `erpc` surface).
+  **Remote-parent link arm (BEAM-compat fix):** the spawn-application no longer
+  requires the remote requester in the local process table. The old path called
+  `try_spawn_link(remote_parent, ...)`, which returns `Ok(None)` for a remote pid
+  and rejected every `spawn_link(Node, M, F, A)` from a peer. The two SPAWN_REQUEST
+  adapters (this crate's single-peer `apply_events_to_table` path and the sched
+  inbox-drain path) now converge on `apply_dist_spawn_request`, which spawns
+  unconditionally and records the remote parent in the child's link set; the reply
+  carries `link_setup` (bit 0, `ERTS_DIST_SPAWN_FLAG_LINK`) when established. The
+  reverse `DOP_EXIT` on the child's death is driven by the per-connection
+  `dist_links` table: this path records the `(child, remote_parent)` pair from
+  `ApplyOutcome::spawn_links`; the daemon path records it in `send_spawn_reply`.
+  OTP: `erl_process.c:13061-13110` (`erts_link_external_create` /
+  `erts_link_dist_insert` on `SPO_LINK`; reply `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK`),
+  `dist.h:185`. Option coverage is otherwise narrow: only the `link` option is
+  honoured on receive; `monitor`, arity validation, and outbound spawn options are
+  not yet wired (tracked for the full `spawn_request/5` + `erpc` surface).
 
 - **`DOP_ALIAS_SEND` (opcodes 33-34). DONE.** Wire-level alias delivery is
   implemented: `collect_dist_events` converts `DistMessage::AliasSend` to

@@ -472,6 +472,17 @@ impl PeerConnection {
                         // `RouteOutcome::Dropped` accounting.
                         routed += outcome.delivered;
 
+                        // Record the dist-side reverse link for every
+                        // SPAWN_REQUEST-with-link that spawned a child. This is
+                        // the same `dist_links` insert a DOP_LINK performs above
+                        // (Q2 recording) -- it drives the reverse DOP_EXIT when
+                        // the local child later exits. Without it the link is
+                        // cosmetic (child-side only). OTP: `erts_link_dist_insert`
+                        // on the child's DIST_PROC link (`erl_process.c:13065`).
+                        for (child, remote_parent) in outcome.spawn_links {
+                            self.dist_links.insert(child, remote_parent);
+                        }
+
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
                         //
@@ -487,8 +498,11 @@ impl PeerConnection {
                         // Message was skipped (deferred op / conversion error).
                         // Fall back to the old route_message shim for any message
                         // type not yet handled by collect_dist_events (e.g.
-                        // SpawnRequest, AliasSend, AltactSigSend). These return
+                        // AliasSend, AltactSigSend). These return
                         // RouteOutcome::Skipped and produce no side effects.
+                        // NOTE: SpawnRequest IS collected (router.rs pushes a
+                        // DistEvent::SpawnRequest) and handled by
+                        // apply_events_to_table above -- it never reaches here.
                         let outcome = route_message(msg, proc_table, atom_table);
                         match outcome {
                             RouteOutcome::SignalPushedWithReply { reply, .. }
@@ -694,11 +708,15 @@ impl PeerConnection {
                                 .await?;
                         }
                     }
-                    // If collect returned false (unsupported variant: SpawnRequest,
-                    // AliasSend, AltactSigSend), the message is silently dropped in
-                    // the inbox path. No proc_table shim is available here. These
-                    // variants are deferred to the same degree as in the legacy path
-                    // (route_message returns Skipped for them too).
+                    // If collect returned false (genuinely unsupported variant:
+                    // AliasSend, AltactSigSend), the message is silently dropped
+                    // in the inbox path. No proc_table shim is available here.
+                    //
+                    // NOTE: SpawnRequest IS collected here (returns true) and
+                    // drained scheduler-side by `drain_dist_inbox`, which parks
+                    // a `PendingDistSpawnReply`; the daemon's
+                    // `flush_pending_dist_spawn_req_replies` flushes the wire
+                    // reply and records the dist-side link. It is NOT dropped.
                 }
                 DistEvent::Closed { reason } => {
                     let cause = match reason {

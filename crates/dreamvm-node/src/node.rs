@@ -1623,6 +1623,17 @@ impl DreamNode {
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(peer_node) {
+            // Record the dist-side reverse link before sending the reply: a
+            // successful SPAWN_REQUEST-with-link establishes a link between the
+            // remote requester (`to`) and the new local child (`result_pid`).
+            // The `dist_links` entry drives the reverse DOP_EXIT when the child
+            // later exits (`PeerConnection::notify_local_exit`). Mirrors the
+            // single-peer `route_events` path, which records the same pair from
+            // `ApplyOutcome::spawn_links`. OTP: `erts_link_dist_insert` on the
+            // child's `ERTS_LNK_TYPE_DIST_PROC` link (`erl_process.c:13065`).
+            if link_setup && let Some(child) = result_pid.as_ref() {
+                peer.conn.dist_links.insert(child.clone(), to.clone());
+            }
             peer.conn
                 .send_spawn_reply(
                     to,

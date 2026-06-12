@@ -29,10 +29,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{
-    ExitReason, ProcessTable, RegName, SpawnIntent, SpawnLimitError, SpawnOpts,
-    signal_queue::Signal,
-};
+use dreamvm_process::{DistSpawnOutcome, ExitReason, ProcessTable, RegName, signal_queue::Signal};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
@@ -991,6 +988,13 @@ pub struct ApplyOutcome {
     /// that were silently dropped (dead pid, unregistered name) are not
     /// counted.
     pub delivered: usize,
+    /// `(local_child, remote_parent)` link pairs established by a
+    /// `SPAWN_REQUEST` carrying the link option. The caller inserts each into
+    /// the peer connection's `dist_links` so the reverse `DOP_EXIT` fires when
+    /// the local child exits (the process table has no handle to the
+    /// per-connection table). OTP analogue: `erts_link_dist_insert` on the
+    /// child's `ERTS_LNK_TYPE_DIST_PROC` link (`erl_process.c:13065`).
+    pub spawn_links: Vec<(erly_symbols::Pid, erly_symbols::Pid)>,
 }
 
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
@@ -1328,140 +1332,91 @@ pub fn apply_events_to_table(
                 args,
                 link,
             } => {
-                // Intern the module and function atoms into the shared atom table.
-                let module_idx = match atom_table.intern(&module) {
-                    Ok(idx) => idx,
-                    Err(_) => {
-                        // Atom table full: reply with system_limit.
-                        let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
-                            .expect("system_limit is valid");
-                        outcome.replies.push(DistMessage::SpawnReply {
-                            request_id: request_id.into_inner(),
-                            to: from.into_inner(),
-                            flags: SpawnReplyFlags::from_raw(0),
-                            result: SpawnResult::Error(system_limit),
-                            trace_token: None,
-                        });
-                        outcome.delivered += 1;
-                        continue;
-                    }
-                };
-                let func_idx = match atom_table.intern(&function) {
-                    Ok(idx) => idx,
-                    Err(_) => {
-                        let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
-                            .expect("system_limit is valid");
-                        outcome.replies.push(DistMessage::SpawnReply {
-                            request_id: request_id.into_inner(),
-                            to: from.into_inner(),
-                            flags: SpawnReplyFlags::from_raw(0),
-                            result: SpawnResult::Error(system_limit),
-                            trace_token: None,
-                        });
-                        outcome.delivered += 1;
-                        continue;
-                    }
-                };
-
                 let from_inner = from.inner().clone();
-                let child_erl = if link {
-                    match table.try_spawn_link(&from_inner, SpawnOpts::default()) {
-                        Ok(Some(pid)) => pid,
-                        Ok(None) => {
-                            let badarg =
-                                erly_symbols::Atom::from_utf8(b"badarg").expect("badarg is valid");
-                            outcome.replies.push(DistMessage::SpawnReply {
-                                request_id: request_id.into_inner(),
-                                to: from.into_inner(),
-                                flags: SpawnReplyFlags::from_raw(0),
-                                result: SpawnResult::Error(badarg),
-                                trace_token: None,
-                            });
-                            outcome.delivered += 1;
-                            continue;
-                        }
-                        Err(SpawnLimitError) => {
-                            let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
-                                .expect("system_limit is valid");
-                            outcome.replies.push(DistMessage::SpawnReply {
-                                request_id: request_id.into_inner(),
-                                to: from.into_inner(),
-                                flags: SpawnReplyFlags::from_raw(0),
-                                result: SpawnResult::Error(system_limit),
-                                trace_token: None,
-                            });
-                            outcome.delivered += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    match table.try_spawn(SpawnOpts::default()) {
-                        Ok(pid) => pid,
-                        Err(SpawnLimitError) => {
-                            let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
-                                .expect("system_limit is valid");
-                            outcome.replies.push(DistMessage::SpawnReply {
-                                request_id: request_id.into_inner(),
-                                to: from.into_inner(),
-                                flags: SpawnReplyFlags::from_raw(0),
-                                result: SpawnResult::Error(system_limit),
-                                trace_token: None,
-                            });
-                            outcome.delivered += 1;
-                            continue;
-                        }
-                    }
+
+                // Atom-table exhaustion is the one pre-spawn failure: a
+                // flooding peer cannot mint unbounded module/function atoms.
+                // OTP replies `system_limit` on the post-option failure path
+                // (`dist.c:3003`); an interning failure is the same class of
+                // resource-cap failure.
+                let (Ok(module_idx), Ok(func_idx)) =
+                    (atom_table.intern(&module), atom_table.intern(&function))
+                else {
+                    let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                        .expect("system_limit is valid");
+                    outcome.replies.push(DistMessage::SpawnReply {
+                        request_id: request_id.into_inner(),
+                        to: from.into_inner(),
+                        flags: SpawnReplyFlags::from_raw(0),
+                        result: SpawnResult::Error(system_limit),
+                        trace_token: None,
+                    });
+                    outcome.delivered += 1;
+                    continue;
                 };
 
-                // Record the MFA spawn intent so the scheduler knows what
-                // to execute when it first runs the new process.
+                // Collect the ETF-derived arg list (already a DREAM Term).
                 let spawn_args = match &args.0 {
-                    Repr::Nil => Vec::new(),
                     Repr::Cons(_) => {
-                        // Collect the list elements.
                         let mut cur = &args;
                         let mut v = Vec::new();
-                        loop {
-                            match &cur.0 {
-                                Repr::Nil => break,
-                                Repr::Cons(pair) => {
-                                    v.push(pair.0.clone());
-                                    cur = &pair.1;
-                                }
-                                _ => break,
-                            }
+                        while let Repr::Cons(pair) = &cur.0 {
+                            v.push(pair.0.clone());
+                            cur = &pair.1;
                         }
                         v
                     }
                     _ => Vec::new(),
                 };
-                if let Some(proc) = table.get_mut(&child_erl) {
-                    proc.spawn_intent = Some(SpawnIntent::Mfa {
-                        module: module_idx,
-                        function: func_idx,
-                        args: spawn_args,
-                    });
-                    // DOP_SPAWN_REQUEST carries the requester's group leader
-                    // on the wire; the child runs under it, same as a local
-                    // spawn inheriting the parent's GL.
-                    //
-                    // OTP: `dist.c` SPAWN_REQUEST `{29, ReqId, From, GL, MFA,
-                    // OptList}`; `erl_create_process` applies
-                    // `so->group_leader`.
-                    proc.group_leader = Some(group_leader.clone().into_inner());
-                }
-                table.pending_wakeups.push(child_erl.clone());
 
-                // Reply: spawn succeeded.
-                // Bit 0 (link_setup) set when a link was established.
-                let flags_raw: u64 = if link { 1 } else { 0 };
-                outcome.replies.push(DistMessage::SpawnReply {
-                    request_id: request_id.into_inner(),
-                    to: from.into_inner(),
-                    flags: SpawnReplyFlags::from_raw(flags_raw),
-                    result: SpawnResult::Spawned(child_erl),
-                    trace_token: None,
-                });
+                // Transport-neutral application (shared with the sched
+                // inbox-drain path). Spawns the child locally without
+                // requiring the remote parent in the local table and records
+                // the link in the child's link set when requested.
+                let reply = match table.apply_dist_spawn_request(
+                    &from_inner,
+                    group_leader.into_inner(),
+                    module_idx,
+                    func_idx,
+                    spawn_args,
+                    link,
+                ) {
+                    DistSpawnOutcome::Spawned { child, link_setup } => {
+                        // Record the dist-side reverse-link entry so the child's
+                        // death fires a DOP_EXIT back to the remote parent. The
+                        // legacy single-peer path (`route_events`) owns the
+                        // PeerConnection's `dist_links`; it inserts the
+                        // (child, remote_parent) pair from `ApplyOutcome` after
+                        // this returns (it cannot be reached from here -- the
+                        // process table has no handle to the connection table).
+                        // Bit 0 (link_setup) per `dist.h:185`
+                        // ERTS_DIST_SPAWN_FLAG_LINK.
+                        if link_setup {
+                            outcome
+                                .spawn_links
+                                .push((child.clone(), from_inner.clone()));
+                        }
+                        DistMessage::SpawnReply {
+                            request_id: request_id.into_inner(),
+                            to: from.into_inner(),
+                            flags: SpawnReplyFlags::from_raw(u64::from(link_setup)),
+                            result: SpawnResult::Spawned(child),
+                            trace_token: None,
+                        }
+                    }
+                    DistSpawnOutcome::Failed => {
+                        let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
+                            .expect("system_limit is valid");
+                        DistMessage::SpawnReply {
+                            request_id: request_id.into_inner(),
+                            to: from.into_inner(),
+                            flags: SpawnReplyFlags::from_raw(0),
+                            result: SpawnResult::Error(system_limit),
+                            trace_token: None,
+                        }
+                    }
+                };
+                outcome.replies.push(reply);
                 outcome.delivered += 1;
             }
 
@@ -4845,6 +4800,125 @@ mod tests {
             result.unwrap().creation(),
             0,
             "already-zero creation must remain 0"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // SPAWN_REQUEST with the link option from a REMOTE parent.
+    //
+    // BEAM-compat regression: both SPAWN_REQUEST adapters used to call
+    // `try_spawn_link(remote_parent, ...)`, which requires the parent in the
+    // LOCAL table and returned `Ok(None)` for a remote pid -- so a
+    // `spawn_link(Node, M, F, A)` from a C BEAM peer never linked, and the two
+    // adapters even disagreed on the error (router `badarg` vs sched
+    // `system_limit`). The fix routes both through
+    // `ProcessTable::apply_dist_spawn_request`.
+    //
+    // OTP: `erl_process.c::erl_create_process` creates the child + a DIST_PROC
+    // link to the remote parent (~13061); the reply sets
+    // `ERTS_DIST_SPAWN_FLAG_LINK` (`dist.h:185`, bit 0).
+    // -----------------------------------------------------------------------
+
+    /// A SPAWN_REQUEST WITH the link option from a remote parent must spawn the
+    /// child, set the reply's link_setup flag (bit 0), and surface the
+    /// `(child, remote_parent)` pair in `ApplyOutcome::spawn_links` so the
+    /// caller records the dist-side reverse link.
+    #[test]
+    fn apply_spawn_request_with_link_from_remote_parent_links_and_flags() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+
+        // A remote requester (different node) -- never in the local table.
+        let remote_parent = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
+        let req_ref = DreamRef::new(make_erl_ref(7));
+
+        let event = DistEvent::SpawnRequest {
+            request_id: req_ref,
+            from: DreamPid::new(remote_parent.clone()),
+            group_leader: DreamPid::new(remote_parent.clone()),
+            module: "erlang".to_owned(),
+            function: "apply".to_owned(),
+            arity: 0,
+            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            link: true,
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+
+        // Reply: spawned, link_setup bit (bit 0) set.
+        assert_eq!(outcome.replies.len(), 1, "exactly one SPAWN_REPLY");
+        let (child, link_flag) = match &outcome.replies[0] {
+            DistMessage::SpawnReply {
+                result: SpawnResult::Spawned(child),
+                flags,
+                ..
+            } => (child.clone(), flags.link_setup),
+            other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
+        };
+        assert!(
+            link_flag,
+            "reply flags bit 0 (ERTS_DIST_SPAWN_FLAG_LINK) must be set"
+        );
+
+        // The child carries the remote parent in its local link set.
+        let proc = table.get(&child).expect("child must be in the table");
+        assert!(
+            proc.links.contains(&remote_parent),
+            "child's link set must contain the remote parent pid"
+        );
+
+        // The dist-side reverse link pair is surfaced for the caller to record
+        // in `dist_links` (drives the reverse DOP_EXIT on the child's death).
+        assert_eq!(
+            outcome.spawn_links,
+            vec![(child.clone(), remote_parent.clone())],
+            "spawn_links must carry (child, remote_parent) for dist_links insert"
+        );
+    }
+
+    /// A SPAWN_REQUEST WITHOUT the link option spawns the child but leaves the
+    /// flag clear and surfaces no `spawn_links` entry.
+    #[test]
+    fn apply_spawn_request_no_link_from_remote_parent_no_link_no_flag() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let remote_parent = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
+
+        let event = DistEvent::SpawnRequest {
+            request_id: DreamRef::new(make_erl_ref(8)),
+            from: DreamPid::new(remote_parent.clone()),
+            group_leader: DreamPid::new(remote_parent.clone()),
+            module: "erlang".to_owned(),
+            function: "apply".to_owned(),
+            arity: 0,
+            args: dreamvm_term::Term(dreamvm_term::Repr::Nil),
+            link: false,
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+
+        let (child, link_flag) = match &outcome.replies[0] {
+            DistMessage::SpawnReply {
+                result: SpawnResult::Spawned(child),
+                flags,
+                ..
+            } => (child.clone(), flags.link_setup),
+            other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
+        };
+        assert!(!link_flag, "no-link request: flag bit 0 must be clear");
+        assert!(
+            table.get(&child).expect("child present").links.is_empty(),
+            "no-link spawn must leave the child's link set empty"
+        );
+        assert!(
+            outcome.spawn_links.is_empty(),
+            "no-link spawn must surface no dist_links pair"
         );
     }
 

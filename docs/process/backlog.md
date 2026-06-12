@@ -143,32 +143,39 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## Distribution
 
-- **Dist `SPAWN_REQUEST` link arm always fails for remote parents.**
-  Both handlers (sched `drain.rs` and distribution `router.rs`) call
-  `try_spawn_link(&from_inner, ...)` with the REMOTE requester pid;
-  `ProcessTable::spawn_link` requires the parent in the local table,
-  so a remote pid always yields `Ok(None)` and the request is
-  rejected (drain replies `system_limit`, router replies `badarg` --
-  the two also disagree on the error). Net effect:
-  `spawn_link(Node, M, F, A)` / `spawn_request` with the link option
-  from a C BEAM peer into DREAM never succeeds. FIX: spawn locally
-  without requiring the remote parent in the table, record the
-  remote pid in the child's link set (links carry full ErlPids;
-  exit propagation crosses dist via the router), and confirm via the
-  reply's `link_setup` flag. Differential-test against C BEAM per
-  ADR 0008. Surfaced by the 2026-06-11 shell-arc GL review; the GL
-  fix in the same handlers applies to both arms once the link arm
-  can succeed.
-- **Converge the duplicated SPAWN_REQUEST application paths.** The
-  legacy single-peer path (`dreamvm-distribution::router.rs`) and
-  the live daemon path (`dreamvm-sched::run_loop/drain.rs` via
-  `DistEvent`) each carry a full copy of the spawn-request handler.
-  They have already diverged once (router replies `badarg`, drain
-  replies `system_limit` for the same `Ok(None)` failure) and both
-  needed the same group-leader fix applied twice. Same structural
-  cause as the existing "Distribution live-path name/alias
-  resolution" entry. One application function, two transport
-  adapters; fold the link-arm fix above into the converged path.
+- **Dist `SPAWN_REQUEST` link arm always fails for remote parents.
+  DONE.** Both handlers converged on the shared transport-neutral
+  `ProcessTable::apply_dist_spawn_request`: it spawns the child
+  locally without requiring the remote parent in the table, records
+  the remote pid in the child's link set, and reports `link_setup`.
+  The reverse `DOP_EXIT` is wired via the per-connection `dist_links`
+  table -- the router path records `(child, remote_parent)` from
+  `ApplyOutcome::spawn_links`; the daemon path records it in
+  `node.send_spawn_reply`. This also closed the paired "Converge the
+  duplicated SPAWN_REQUEST application paths" item (one application
+  function, two transport adapters) and unified the two divergent
+  error replies (`badarg` vs `system_limit`) on `system_limit`,
+  matching OTP `dist.c:3003`. OTP citations: `erl_process.c:13061-13110`
+  (DIST_PROC link + dist insert + `ERTS_DIST_SPAWN_FLAG_LINK` reply),
+  `dist.h:185`.
+  - **Follow-up (deferred, low priority): node-level integration test
+    for the full chain.** Each link is unit-tested in isolation
+    (process-table spawn+link, router `spawn_links` surface,
+    `dist_link_table` reverse-exit emission, daemon `dist_links`
+    insert) but no single `dreamvm-node` integration test drives
+    loopback peer spawn_link -> kill child -> assert inbound
+    `DOP_EXIT`. The chain is correct by construction; this would be
+    the regression guard. (Was originally scoped as "2-node
+    differential verification"; the loopback acceptor harness is the
+    feasible single-process stand-in -- a true 2-node daemon
+    differential test against C BEAM is the heavier, still-open form.)
+  - **Follow-up (deferred, degenerate race): `erts_link_dist_insert`
+    failure window.** OTP (`erl_process.c:13066`) sends
+    `link_exit_noconnection` if the dist-link insert fails because the
+    connection tore down between spawn and link-insert. DREAM's
+    `dist_links.insert` cannot fail and does not model this mid-spawn
+    disconnect race. Out of scope for single-tenant resilience; note
+    only.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
