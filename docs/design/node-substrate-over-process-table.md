@@ -393,13 +393,32 @@ the round-trip is provable before the file host lands.
    Unit tests on the term construction (both tags) + the channel push.
    No scheduler wiring yet.
 
-2. **C2 -- scheduler `HostOp` drain.** A new per-slot drain step in
-   `run_one` (`run_loop/mod.rs`, alongside the existing drains) that
-   applies `HostOp::{Reply, Send, Register, Unregister, Monitor, ...}`
-   against `&mut ProcessTable`, with `pending_wakeups` for `Reply`/`Send`.
-   The scheduler holds the `HostOp` receiver (mirroring `PgHostEvents`).
-   Test: a fabricated `HostOp::Reply` to a parked process resumes it
-   (constructed-input, no erly host yet).
+2. **C2 -- scheduler `HostOp` drain. LANDED.** A new per-slot drain step
+   `drain_host_ops` in `run_one` (`run_loop/mod.rs`, ordered alongside
+   `drain_dist_inbox`) that applies `HostOp::{Reply, Send, Register,
+   Unregister, TerminateLocal, Monitor, Demonitor, Link, Unlink, Exit,
+   SpawnReply}` against `&mut ProcessTable` via `apply_host_op`, with
+   `pending_wakeups` for `Reply`/`Send`. The scheduler holds the `HostOp`
+   receiver on `SchedulerIo` (`host_op_tx`/`host_op_rx`, a
+   `std::sync::mpsc` pair) and exposes the sender via
+   `Scheduler::host_op_sender()` for C3 to build a `DreamSubstrateTx`
+   around (mirroring `dist_inbox_sender`). Each op maps onto an existing
+   `ProcessTable` / dist-queue primitive -- no new table method was
+   needed. N=1 byte-identical (the channel is empty in every current test
+   until C3 drives it). The N>1 cross-scheduler-routing point is marked in
+   the `drain_host_ops` doc-comment (the `Reply` / local-`Send` arms in
+   `apply_host_op`). Tests (constructed-input, no erly host yet): a
+   `HostOp::Reply` to a parked process delivers `{Tag, Reply}` into its
+   mailbox and flips it Waiting -> Runnable; `HostOp::Send{LocalPid}`
+   delivers; `HostOp::Register` binds the name so `whereis_name` resolves
+   it; an empty channel is a no-op.
+
+   Two op arms are reserved seams (inert for `file_server_2`, completed by
+   a later host): remote `HostOp::Send` and `HostOp::SpawnReply` need a
+   sender / requester pid the `NodeSubstrate` trait does not carry at the
+   seam, so they route onto the dist queues with a node-local sentinel
+   `from`/`to` and a loud comment. The erpc-host chunk that activates
+   `SpawnReply` threads the requester pid through (widening the `HostOp`).
 
 3. **C3 -- the file host drive task + supervisor in `dreamvm-host-runtime`.**
    A `SupervisedFileHost` `RustProcess` that owns a tokio task running

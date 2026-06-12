@@ -8,11 +8,16 @@ use std::sync::Arc;
 
 use dreamvm_interp::{LatencyPolicy, ProcessImpl};
 use dreamvm_ir::DreamModule;
+use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
-use dreamvm_process::{ExitReason, ProcessStatus, SeqTraceToken};
+use dreamvm_process::signal_queue::Signal;
+use dreamvm_process::{
+    DistSendTarget, ExitReason, MonitorRef, PendingDistDemonitor, PendingDistMonitor,
+    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken,
+};
 use dreamvm_resources::{DistEvent, inet_async_inbox, os_signal_inbox, socket_delivery};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, collect_list_terms,
@@ -222,6 +227,330 @@ impl Scheduler {
         let events = self.io.dist_inbox_rx.drain();
         if !events.is_empty() {
             self.apply_dist_events(events);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_host_ops -- erly-host NodeSubstrate effect drain (ADR 0015 C2)
+    // -----------------------------------------------------------------------
+
+    /// Drain the [`HostOp`] effect channel and apply every queued op under the
+    /// scheduler's `&mut ProcessTable`.
+    ///
+    /// This is the scheduler-side half of the two-half `NodeSubstrate` split
+    /// (ADR 0015). The erly host drive task (C3) runs as a tokio task and
+    /// therefore cannot hold `&mut ProcessTable` (ADR 0014: one table per
+    /// scheduler, by value, never shared). Each state-mutating
+    /// `NodeSubstrate` op becomes a typed [`HostOp`] pushed onto
+    /// `SchedulerIo::host_op_tx`; this drain holds the receiver and applies the
+    /// op here, on the scheduler thread, where the `&mut` is available.
+    ///
+    /// Called at slot entry from [`Self::run_one`], ordered alongside
+    /// [`Self::drain_dist_inbox`] and before `pool.dequeue`. Non-blocking:
+    /// `try_recv` returns immediately when the channel is empty, which is every
+    /// current test (no host drives it until C3), so N=1 behaviour is
+    /// byte-identical.
+    ///
+    /// # The op -> primitive mapping
+    ///
+    /// Each variant maps onto an existing `ProcessTable` / dist-queue
+    /// primitive (the design doc's op table):
+    ///
+    /// - [`HostOp::Reply`] -> `send` + `pending_wakeups` (the crux: a parked
+    ///   `gen_server:call` caller's `receive {Tag, Reply}` re-runs).
+    /// - [`HostOp::Send`] -> local `send` / remote `pending_dist_sends`.
+    /// - [`HostOp::Register`] / [`HostOp::Unregister`] -> `register_name` /
+    ///   `unregister_name`.
+    /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)`.
+    /// - [`HostOp::Monitor`] / [`HostOp::Demonitor`] -> the local monitor
+    ///   primitives / the remote dist-monitor queues.
+    /// - [`HostOp::Link`] / [`HostOp::Unlink`] -> `link` / `unlink`.
+    /// - [`HostOp::Exit`] -> a `Signal::Exit` into the target's queue.
+    /// - [`HostOp::SpawnReply`] -> the `pending_dist_spawn_req_replies` queue.
+    ///
+    /// # Cross-scheduler routing seam (N>1, ADR 0014)
+    ///
+    /// At N=1 (v0.6) the host drain and the caller's `ProcessTable` are on the
+    /// same thread, so a [`HostOp::Reply`] is a direct `table.send`. At N>1 a
+    /// reply whose target caller lives on a *different* scheduler than the host
+    /// task's drain must route onto that caller's cross-scheduler inbox (ADR
+    /// 0014 §3) keyed on the caller pid's home scheduler -- the same
+    /// generalisation `pending_dist_sends` gets. The routing decision belongs
+    /// in [`Self::apply_host_op`]'s `Reply` arm (and the local-`Send` arm); it
+    /// is the single point the multi-scheduler series widens. Marked here so
+    /// that series has one place to look.
+    pub(super) fn drain_host_ops(&mut self) {
+        // try_recv loop: drains the channel without blocking. The receiver is
+        // owned by SchedulerIo, so it outlives every host task; a host pushing
+        // after scheduler shutdown gets the closed-channel error on its side.
+        // `try_recv` Err (Empty or Disconnected) both mean "nothing more to
+        // drain this slot", so the `while let Ok` exits the loop on either.
+        while let Ok(op) = self.io.host_op_rx.try_recv() {
+            self.apply_host_op(op);
+        }
+    }
+
+    /// Apply a single [`HostOp`] under `&mut ProcessTable`.
+    ///
+    /// Split out of [`Self::drain_host_ops`] so the per-op mapping reads as a
+    /// flat `match` over the wire enum. Every arm is a thin adapter onto an
+    /// existing primitive -- no new node-state machinery lives here.
+    fn apply_host_op(&mut self, op: HostOp) {
+        match op {
+            // The crux (ADR 0015 step 1): deliver a `'$gen_call'` reply into
+            // the parked caller's mailbox. `msg` is the fully-built, already-
+            // DREAM-converted `{Tag, Reply}` term (the Tx built it; the N0
+            // Repr-boxing lane is untouched here -- we only pass it through).
+            // `send` returns `false` for an already-exited caller, which is the
+            // benign no-op BEAM's "reply to a dead caller is dropped" wants.
+            // The `pending_wakeups` entry flips the parked caller
+            // Waiting -> Runnable in `drain_table_signal_wakeups` so its
+            // `receive {Tag, Reply}` re-runs.
+            //
+            // N>1 seam: at N>1 route to `to`'s home scheduler's inbox instead
+            // of the local table (see the method-level seam note).
+            HostOp::Reply { to, msg } => {
+                if self.table.send(&to, msg) {
+                    self.table.pending_wakeups.push(to);
+                }
+            }
+
+            // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
+            // wakeup; remote targets route onto the existing `pending_dist_sends`
+            // queue the daemon already flushes.
+            HostOp::Send { dest, msg } => self.apply_host_send(dest, msg),
+
+            // Bind `name` -> `pid` in the scheduler's OWN name table (closing
+            // the disjoint-name-table gap, ADR 0015 step 2). A duplicate
+            // registration (name taken / pid already named) is a host-side
+            // logic error; the table returns Err and we drop it -- the host's
+            // `spawn_local_named` already recorded the name in its snapshot, so
+            // the table is the authority on conflict. AtomIndex packs the
+            // canonical atom (equality is on the atom string, not the index).
+            HostOp::Register { name, pid } => {
+                let _ = self.table.register_name(AtomIndex::pack(name, 0, 0), pid);
+            }
+
+            HostOp::Unregister { name } => {
+                self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
+            }
+
+            // Terminate a host-spawned process and reclaim its slot: the full
+            // exit sequence (unregister name, EXIT to links, DOWN to monitors,
+            // free slot). Idempotent on an unknown pid.
+            HostOp::TerminateLocal { pid } => {
+                self.table.exit_process(&pid, ExitReason::Normal);
+            }
+
+            HostOp::Monitor { from, target, ref_ } => self.apply_host_monitor(from, target, ref_),
+
+            HostOp::Demonitor { from, ref_ } => self.apply_host_demonitor(from, ref_),
+
+            // Link / unlink: the bidirectional local primitives. A remote `to`
+            // (the pid carries a non-local node) is the dist link path; at N=1
+            // file_server_2 only links node-local, so the local primitive is
+            // the faithful mapping. (The dist link queue is the seam a host
+            // needing cross-node links widens, parallel to `Send`'s remote arm.)
+            HostOp::Link { from, to } => {
+                self.table.link(&from, &to);
+            }
+
+            HostOp::Unlink { from, to } => {
+                self.table.unlink(&from, &to);
+            }
+
+            // Deliver an exit SIGNAL to `to` (the `exit/2` path): push
+            // `Signal::Exit` into the target's queue + a wakeup, so a trapping
+            // target converts it to `{'EXIT', From, Reason}` and a
+            // non-trapping target dies. Distinct from `TerminateLocal`, which
+            // unconditionally reclaims the slot. Mirrors `do_exit_2` in
+            // `dreamvm-bif-erlang` without the self-exit `normal_kills` quirk
+            // (the host is the sender, never the target).
+            HostOp::Exit { to, reason } => {
+                let exit_reason = term_to_exit_reason_sched(reason);
+                if self.table.is_alive(&to)
+                    && let Some(proc) = self.table.get_mut(&to)
+                {
+                    proc.push_signal(Signal::Exit {
+                        from: DreamPid::new(to.clone()),
+                        reason: exit_reason,
+                        link_exit: false,
+                        normal_kills: false,
+                        trace_token: None,
+                    });
+                    self.table.pending_wakeups.push(to);
+                }
+            }
+
+            // Reply to an inbound SPAWN_REQUEST (erpc): route onto the existing
+            // `pending_dist_spawn_req_replies` queue the daemon flushes as a
+            // DOP_SPAWN_REPLY wire frame. Inert for file_server_2; load-bearing
+            // only for the erpc host, which is sequenced after v0.6.
+            //
+            // INCOMPLETE-by-design seam: the dist SPAWN_REPLY frame needs the
+            // requester pid (`to`) and a faithful `peer_node`, but the
+            // `NodeSubstrate::reply_spawn_request(request_ref, response)` trait
+            // carries only the correlation ref -- the requester identity lives
+            // in the host's per-request context, not the ref. No v0.6 host
+            // produces this op, so the requester is derived from the ref's node
+            // (a node-local sentinel pid stands in for `to`). The erpc-host
+            // chunk that activates this path threads the requester pid through
+            // (widening `HostOp::SpawnReply`); until then this arm only keeps
+            // the wire enum total. Marked loud so the erpc chunk completes it
+            // rather than shipping the sentinel.
+            HostOp::SpawnReply {
+                request_ref,
+                response,
+            } => {
+                let peer_node = request_ref.node().as_str().to_owned();
+                let to = ErlPid::new(request_ref.node().clone(), 0, 0, 0);
+                let reply = match response {
+                    SpawnReplyResponse::Accepted { pid } => PendingDistSpawnReply {
+                        peer_node,
+                        to,
+                        request_id: request_ref,
+                        result: Some(pid),
+                        error_reason: String::new(),
+                        link_setup: false,
+                        monitor_setup: false,
+                    },
+                    SpawnReplyResponse::Refused { reason } => PendingDistSpawnReply {
+                        peer_node,
+                        to,
+                        request_id: request_ref,
+                        result: None,
+                        error_reason: reason.as_str().to_owned(),
+                        link_setup: false,
+                        monitor_setup: false,
+                    },
+                };
+                self.table.pending_dist_spawn_req_replies.push(reply);
+            }
+        }
+    }
+
+    /// Apply a [`HostOp::Send`] (local mailbox or remote dist queue).
+    fn apply_host_send(&mut self, dest: SendDest, msg: Term) {
+        match dest {
+            SendDest::LocalPid(pid) => {
+                if self.table.send(&pid, msg) {
+                    self.table.pending_wakeups.push(pid);
+                }
+            }
+            SendDest::LocalName(name) => {
+                if let Some(dreamvm_process::RegName::Pid(target)) =
+                    self.table.whereis_name(&AtomIndex::pack(name, 0, 0))
+                    && self.table.send(&target, msg)
+                {
+                    self.table.pending_wakeups.push(target);
+                }
+                // Unregistered name: silent drop (OTP `Name ! Msg` semantics).
+            }
+            SendDest::RemotePid(pid) => {
+                self.queue_host_dist_send(DistSendTarget::Pid(pid), msg);
+            }
+            SendDest::RemoteName { node, name } => {
+                self.queue_host_dist_send(
+                    DistSendTarget::RegName {
+                        name: AtomIndex::pack(name, 0, 0),
+                        node: AtomIndex::pack(node, 0, 0),
+                    },
+                    msg,
+                );
+            }
+            SendDest::AliasRef { alias_ref, .. } => {
+                self.queue_host_dist_send(DistSendTarget::AliasRef { alias: alias_ref }, msg);
+            }
+        }
+    }
+
+    /// Queue a host-originated remote send onto `pending_dist_sends`.
+    ///
+    /// The dist `From` field is load-bearing only for the remote wire frame.
+    /// `NodeSubstrate::send` carries no sender pid (the trait is `send(target,
+    /// message)`), and no v0.6 in-process host (file_server_2) does a remote
+    /// send, so the `from` here is the node-local sentinel pid. A host that
+    /// genuinely needs remote sends with a faithful `From` is the seam that
+    /// threads its own pid through -- the same place the N>1 routing widens.
+    fn queue_host_dist_send(&mut self, target: DistSendTarget, msg: Term) {
+        let from = ErlPid::new(self.table.local_node().clone(), 0, 0, 0);
+        self.table.pending_dist_sends.push(PendingDistSend {
+            target,
+            from,
+            msg,
+            trace_token: None,
+        });
+    }
+
+    /// Apply a [`HostOp::Monitor`] (local primitive or remote dist queue).
+    fn apply_host_monitor(&mut self, from: ErlPid, target: HostMonitorTarget, ref_: ErlRef) {
+        match target {
+            HostMonitorTarget::Pid(target_pid) => {
+                if target_pid.node() == self.table.local_node() {
+                    // Local monitor: the Tx already minted `ref_` and returned
+                    // it to the host; record the table-side bookkeeping under
+                    // that exact ref.
+                    self.table.monitor(&from, &target_pid, ref_);
+                } else {
+                    // Remote target: route onto the existing dist-monitor queue
+                    // the daemon flushes as DOP_MONITOR_P.
+                    self.table.pending_dist_monitors.push(PendingDistMonitor {
+                        target_node: target_pid.node().as_str().to_owned(),
+                        watcher: from,
+                        target: target_pid,
+                        ref_,
+                    });
+                }
+            }
+            HostMonitorTarget::Name(name) => {
+                // Local registered name (the seam's MonitorTarget::Name is
+                // always local -- remote named monitoring is a distribution
+                // op, not a substrate op). Resolve and monitor; an unresolved
+                // name is a no-op here (the host's own DOWN-on-noproc path is
+                // not exercised by file_server_2).
+                if let Some(dreamvm_process::RegName::Pid(target_pid)) =
+                    self.table.whereis_name(&AtomIndex::pack(name, 0, 0))
+                {
+                    self.table.monitor(&from, &target_pid, ref_);
+                }
+            }
+        }
+    }
+
+    /// Apply a [`HostOp::Demonitor`].
+    ///
+    /// The host holds only the monitor `ref_` (the trait is `demonitor(from,
+    /// ref)`); the local `ProcessTable::demonitor` primitive needs the target
+    /// pid. Resolve the target from the observer's `monitors_out[ref]`. If the
+    /// observer no longer holds the ref (already demonitored / observer gone),
+    /// it is a no-op locally. A ref minted on a remote node routes onto the
+    /// dist-demonitor queue.
+    fn apply_host_demonitor(&mut self, from: ErlPid, ref_: ErlRef) {
+        // A remote-origin ref (minted on a peer) is a remote demonitor.
+        if ref_.node() != self.table.local_node() {
+            self.table
+                .pending_dist_demonitors
+                .push(PendingDistDemonitor {
+                    target_node: ref_.node().as_str().to_owned(),
+                    watcher: from,
+                    // The remote target pid is not separately carried; the daemon
+                    // resolves the monitor by ref in the connection's
+                    // `local_monitors` table. A node-local sentinel stands in for
+                    // the unused `target` field (the ref is the key).
+                    target: ErlPid::new(ref_.node().clone(), 0, 0, 0),
+                    ref_,
+                });
+            return;
+        }
+        let target = self
+            .table
+            .get(&from)
+            .and_then(|p| p.monitors_out.get(&ref_).cloned());
+        if let Some(target_pid) = target {
+            // flush = false: the host issues a plain demonitor; the
+            // flush-on-down semantics belong to the BEAM `demonitor/2` BIF.
+            self.table
+                .demonitor(&from, &target_pid, &MonitorRef(ref_), false);
         }
     }
 

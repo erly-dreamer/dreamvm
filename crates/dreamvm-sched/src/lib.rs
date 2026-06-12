@@ -930,6 +930,23 @@ impl Scheduler {
         Arc::clone(&self.io.dist_inbox_notify)
     }
 
+    /// Clone the `HostOp` effect-channel sender (ADR 0015 C2).
+    ///
+    /// The erly host drive task (C3) constructs a
+    /// [`dreamvm_node_substrate::DreamSubstrateTx`] around the returned
+    /// sender, then pushes a [`dreamvm_node_substrate::HostOp`] for every
+    /// state-mutating `NodeSubstrate` op. The scheduler drains them at slot
+    /// entry via `drain_host_ops`, applying each under its `&mut ProcessTable`.
+    ///
+    /// This is the C1->C2->C3 wire: C1 built `DreamSubstrateTx` + `HostOp`,
+    /// this exposes the receiver-backed sender the Tx is built around (mirroring
+    /// [`Self::dist_inbox_sender`]), and C3 connects an erly `FileHost` to it.
+    /// Multiple clones may push concurrently; the backing `std::sync::mpsc`
+    /// channel serialises them onto the single scheduler consumer.
+    pub fn host_op_sender(&self) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
+        self.io.host_op_tx.clone()
+    }
+
     /// Borrow the `AtomTable`.
     ///
     /// Exposed for B3 BIFs that need to intern atoms during execution
@@ -3794,6 +3811,133 @@ mod tests {
             proc.mailbox.len(),
             1,
             "DistEvent::Send drained at run_one slot entry must land in mailbox"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_host_ops tests (ADR 0015 C2)
+    // -----------------------------------------------------------------------
+
+    /// A `HostOp::Reply` pushed onto the scheduler's `host_op_sender` delivers
+    /// the pre-built `{Tag, Reply}` term into the target's mailbox AND flips a
+    /// parked caller Waiting -> Runnable after one `run_one` -- the crux of
+    /// C2: the local analogue of erly's peer-transport `gen_server:call` reply.
+    ///
+    /// Mirrors `dist_inbox_drain_delivers_send_via_run_one`: the process is
+    /// spawned directly into the `ProcessTable` (no Task), so `run_one` returns
+    /// `Drained` after the drain; the assertions are on mailbox + status, which
+    /// is exactly the parked-caller resume contract.
+    #[test]
+    fn host_op_reply_delivers_into_mailbox_and_unparks_caller() {
+        use dreamvm_node_substrate::HostOp;
+        use dreamvm_term::{Repr, Term as DreamTerm};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = spawn_waiting_pid(&mut sched);
+
+        // The host (C3) builds the {Tag, Reply} term; here we stand in with a
+        // simple tagged tuple so the assertion does not depend on ref minting.
+        let reply_term = DreamTerm(Repr::Tuple(vec![
+            DreamTerm(Repr::Int(7)),
+            DreamTerm(Repr::Int(99)),
+        ]));
+
+        let tx = sched.host_op_sender();
+        tx.send(HostOp::Reply {
+            to: pid.clone(),
+            msg: reply_term,
+        })
+        .expect("scheduler holds the receiver");
+
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Drained),
+            "no runnable task -> Drained; got {result:?}"
+        );
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "HostOp::Reply must enqueue the reply term into the caller's mailbox"
+        );
+        assert_eq!(
+            proc.status,
+            ProcessStatus::Runnable,
+            "HostOp::Reply must unpark the caller (Waiting -> Runnable) via pending_wakeups"
+        );
+    }
+
+    /// A `HostOp::Send { LocalPid }` lands in the target mailbox after one
+    /// `run_one`, the fire-and-forget local-send mapping.
+    #[test]
+    fn host_op_send_local_pid_delivers() {
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::{Repr, Term as DreamTerm};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = spawn_waiting_pid(&mut sched);
+
+        let tx = sched.host_op_sender();
+        tx.send(HostOp::Send {
+            dest: SendDest::LocalPid(pid.clone()),
+            msg: DreamTerm(Repr::Int(42)),
+        })
+        .expect("scheduler holds the receiver");
+
+        let _ = sched.run_one();
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "HostOp::Send LocalPid must land in the target mailbox"
+        );
+    }
+
+    /// A `HostOp::Register` binds the name in the SCHEDULER's own name table so
+    /// `whereis_name` resolves it -- closing the disjoint-name-table gap that
+    /// motivated ADR 0015 (a host registering `file_server_2` must be visible
+    /// to a DREAM-local `gen_server:call(file_server_2, _)`).
+    #[test]
+    fn host_op_register_binds_name_in_scheduler_table() {
+        use dreamvm_node_substrate::HostOp;
+        use dreamvm_process::RegName;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = spawn_waiting_pid(&mut sched);
+        let name = erly_symbols::Atom::from_utf8(b"file_server_2").expect("valid atom");
+
+        let tx = sched.host_op_sender();
+        tx.send(HostOp::Register {
+            name: name.clone(),
+            pid: pid.clone(),
+        })
+        .expect("scheduler holds the receiver");
+
+        let _ = sched.run_one();
+
+        // Resolve through the scheduler's atom table: AtomIndex equality is on
+        // the atom, so packing the canonical atom is sufficient to look it up.
+        let name_idx = dreamvm_term::AtomIndex::pack(name, 0, 0);
+        let resolved = sched.process_table().whereis_name(&name_idx);
+        assert_eq!(
+            resolved,
+            Some(RegName::Pid(pid)),
+            "HostOp::Register must bind the name in the scheduler's ProcessTable"
+        );
+    }
+
+    /// An empty `HostOp` channel is a no-op: `run_one` on a fresh scheduler
+    /// behaves exactly as before C2 (the N=1 byte-identical guarantee -- no
+    /// host drives the channel in any current test).
+    #[test]
+    fn host_op_drain_empty_channel_is_noop() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Drained),
+            "empty HostOp channel must not perturb the Drained outcome; got {result:?}"
         );
     }
 

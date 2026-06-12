@@ -206,6 +206,19 @@ impl Scheduler {
         // queued externally are not visible until the next slot boundary.
         self.drain_dist_inbox();
 
+        // Drain the HostOp effect channel (ADR 0015 C2) and apply every queued
+        // op to the ProcessTable. The erly host drive task (C3) pushes a
+        // `HostOp` for each state-mutating `NodeSubstrate` op; the crux is
+        // `HostOp::Reply`, which delivers a `gen_server:call` reply into the
+        // parked caller's mailbox + a `pending_wakeups` entry so the caller
+        // resumes (the local analogue of erly's peer-transport reply). Non-
+        // blocking: `try_recv` returns immediately on an empty channel, which is
+        // every current test (no host drives it until C3), so behaviour is
+        // byte-identical at N=1. Runs before pool.dequeue so a reply that
+        // unparks a caller this slot is on the run queue before the Drained
+        // check -- same slot-boundary contract as drain_dist_inbox above.
+        self.drain_host_ops();
+
         // Wedge sentinel (debug builds only, task #54).
         //
         // Invariant: every process with status `Runnable` MUST be in the run

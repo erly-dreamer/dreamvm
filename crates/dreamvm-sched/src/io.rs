@@ -6,6 +6,8 @@
 //! - `port_table`: the port ownership registry.
 //! - `dist_inbox_tx` / `dist_inbox_rx`: the dist-to-scheduler event channel.
 //! - `dist_inbox_notify`: the wake signal for the daemon's idle select.
+//! - `host_op_tx` / `host_op_rx`: the erly-host-to-scheduler `HostOp` effect
+//!   channel (ADR 0015 C2).
 //! - `pending_dist_replies`: pending `DOP_MONITOR_P_EXIT(noproc)` wire replies.
 //! - `pending_halt`: pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
 //!
@@ -15,7 +17,9 @@
 //! multi-scheduler pass. See `docs/design/sched-decomposition.md` Phase 5.
 
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
+use dreamvm_node_substrate::HostOp;
 use dreamvm_port::PortTable;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 
@@ -66,6 +70,31 @@ pub struct SchedulerIo {
     /// Exposed via `Scheduler::dist_inbox_notify`. Lives in the scheduler
     /// (layer 7) so `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
     pub dist_inbox_notify: Arc<tokio::sync::Notify>,
+
+    /// HostOp-to-scheduler effect channel -- producer half (ADR 0015 C2).
+    ///
+    /// The erly host drive task (built in C3) constructs a
+    /// [`dreamvm_node_substrate::DreamSubstrateTx`] around a clone of this
+    /// sender, then pushes a typed [`HostOp`] for every state-mutating
+    /// `NodeSubstrate` op (`reply_gen_call`, `send`, `register`, `monitor`,
+    /// ...). The scheduler drains the receiver at slot entry via
+    /// `drain_host_ops`, applying each op under its `&mut ProcessTable`. This
+    /// mirrors `dist_inbox_tx`: the host task feeds the channel off-thread, the
+    /// scheduler is the sole consumer that touches the table.
+    ///
+    /// Exposed via `Scheduler::host_op_sender`; callers clone it. Held here so
+    /// the receiver outlives every host task -- a closed receiver is what
+    /// surfaces `SubstrateError::ChannelClosed` to a host pushing after
+    /// scheduler shutdown.
+    pub host_op_tx: MpscSender<HostOp>,
+
+    /// HostOp-to-scheduler effect channel -- consumer half (ADR 0015 C2).
+    ///
+    /// Drained at slot entry by `drain_host_ops`, ordered alongside
+    /// `drain_dist_inbox`. Non-blocking: `try_recv` returns immediately when
+    /// the channel is empty, which is every current test (no host drives it
+    /// until C3), so behaviour is byte-identical at N=1.
+    pub host_op_rx: MpscReceiver<HostOp>,
 
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
     ///
@@ -121,11 +150,14 @@ impl SchedulerIo {
     /// Construct a `SchedulerIo` with fresh channel halves and empty queues.
     pub fn new() -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
+        let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         Self {
             port_table: PortTable::new(),
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            host_op_tx,
+            host_op_rx,
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             halt_drain: None,

@@ -1840,6 +1840,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-node-substrate",
  "dreamvm-persistent-term",
  "dreamvm-port",
  "dreamvm-process",

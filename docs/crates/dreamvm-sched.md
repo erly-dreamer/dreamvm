@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -151,6 +151,34 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
 - `ProcessTable` threading: `Scheduler::process_table()` and
   `Scheduler::process_table_mut()` expose the table for B3 BIFs
   (`spawn/1,3`, `send/2,3`, link/monitor BIFs).
+- **`HostOp` drain (ADR 0015 C2).** The scheduler-side half of the
+  in-process erly-host `NodeSubstrate` seam. `SchedulerIo` holds
+  `host_op_tx: Sender<HostOp>` / `host_op_rx: Receiver<HostOp>` (a
+  `std::sync::mpsc` pair, constructed in `SchedulerIo::new`).
+  `Scheduler::host_op_sender()` exposes a clone of the sender so the erly
+  host drive task (C3, in `dreamvm-host-runtime`) can build a
+  `dreamvm_node_substrate::DreamSubstrateTx` around it -- mirroring how
+  `dist_inbox_sender()` exposes the dist producer half. `drain_host_ops()`
+  (private) drains the receiver at each `run_one` slot entry, ordered
+  alongside `drain_dist_inbox`, and applies each `HostOp` under
+  `&mut ProcessTable` via `apply_host_op`. The mapping (each op -> an
+  existing primitive): `Reply` -> `send` + `pending_wakeups` (the crux: a
+  parked `gen_server:call` caller resumes -- the local analogue of erly's
+  peer-transport reply); `Send` -> local `send` / remote `pending_dist_sends`;
+  `Register`/`Unregister` -> `register_name`/`unregister_name` (closing the
+  disjoint-name-table gap so a DREAM caller's `whereis(file_server_2)`
+  resolves the host); `TerminateLocal` -> `exit_process(_, Normal)`;
+  `Monitor`/`Demonitor` -> the local monitor primitives / the remote
+  dist-monitor queues; `Link`/`Unlink` -> `link`/`unlink`; `Exit` -> a
+  `Signal::Exit` into the target's queue + wakeup; `SpawnReply` ->
+  `pending_dist_spawn_req_replies`. No new `ProcessTable` method was needed.
+  N=1 byte-identical: no host drives the channel until C3, so the drained
+  channel is empty in every current test. **N>1 seam:** at N>1 a
+  `HostOp::Reply` whose caller lives on another scheduler routes to that
+  caller's cross-scheduler inbox (ADR 0014 §3); the routing point is
+  `apply_host_op`'s `Reply` arm (and the local-`Send` arm), marked in the
+  `drain_host_ops` doc-comment as the single place the multi-scheduler
+  series widens.
 
 ### Out of scope
 

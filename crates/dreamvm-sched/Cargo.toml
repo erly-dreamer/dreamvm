@@ -40,6 +40,13 @@ dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-timer = { path = "../dreamvm-timer" }
+# ADR 0015 C2: the scheduler drains the HostOp channel a DreamSubstrateTx
+# (the tokio host task, built in C3) pushes onto. dreamvm-sched names
+# dreamvm-node-substrate only to consume the HostOp wire enum + hold the
+# channel receiver. Same layer (7); downward-only edge (node-substrate does
+# NOT name dreamvm-sched), so the same-layer DAG stays acyclic -- verified by
+# `cargo xtask check-layers`.
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 # OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
 # directives into DREAM Terms before spawning. Now unconditional (ADR 0012:
 # the OTP path is the only path; the otp-interp-boot feature gate is gone).
