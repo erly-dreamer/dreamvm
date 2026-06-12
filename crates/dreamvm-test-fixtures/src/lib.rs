@@ -1072,7 +1072,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "error_handler_flag",
-        "process_info_cross_stacktrace",
         "ets_basic_test",
         "ets_foldl_receive_park_test",
         "exceptions",
@@ -1152,6 +1151,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/supervisor",
         "otp/sys",
         "ping_pong_bench",
+        "process_info_cross_stacktrace",
         "put_record_test",
         "rand_pdict_drain",
         "recv_marker_test",
