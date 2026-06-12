@@ -6007,8 +6007,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         }
+        // Hold the active module's `Arc` in a loop-local, detached from the
+        // `&mut self` borrow that `dispatch_instr` needs. This is the A1
+        // optimization: the per-instruction `Arc::clone(&self.cur_module)` was
+        // pure borrow-checker tax (one atomic RMW pair per instruction). The
+        // active module changes only on cross-module call/return/jump, where an
+        // opcode body reassigns `self.cur_module`; we detect that with a cheap
+        // pointer compare and re-clone the `Arc` only on an actual switch, not
+        // once per instruction.
+        let mut module_arc = Arc::clone(&self.cur_module);
         loop {
-            let module_arc = Arc::clone(&self.cur_module);
+            // Refresh the loop-local only when an opcode actually switched the
+            // active module (cross-module call/return, exception unwind into a
+            // handler module). `Arc::ptr_eq` is a non-atomic pointer compare; the
+            // `Arc::clone` (atomic increment) runs only on a real switch.
+            if !Arc::ptr_eq(&module_arc, &self.cur_module) {
+                module_arc = Arc::clone(&self.cur_module);
+            }
             let instr = match module_arc.instructions.get(self.process.ip) {
                 Some(i) => i,
                 None => {
