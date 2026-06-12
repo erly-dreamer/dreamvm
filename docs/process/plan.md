@@ -52,17 +52,23 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Pick the next item from `backlog.md`.** The dynamic-apply pdict
-intercept wiring just completed (see *Last completed*). Candidate
-follow-on in the same class: extend the dynamic-apply intercept
-sweep to the other interp-level families (code / init / file / port
-/ persistent_term), and the HO-BIF `apply_fun` gap the pdict fix
-surfaced (an external `fun erlang:erase/1` dispatched by a native HO
-BIF still raises -- the scheduler-side `BifProcess::apply_fun` wraps
-the dispatch, so the interp-level intercept is bypassed; ignored test
-`pdict_via_higher_order_bif_apply_fun` reproduces it). Both ride the
-"interp-level intercepts unreachable via dynamic apply" backlog
-entry.
+**v0.6 parallel backlog sweep (ongoing, 2026-06-12).** A 4-agent
+worktree-parallel session is working the BEAM-shaped backlog:
+bounded, crate-disjoint parity / gap-fill chunks integrated
+continuously on `main`, each crate-tested + orchestrator-reviewed,
+with `just preflight` gating wave boundaries. ~26 chunks landed this
+session (git log is the record). The refill queue is the stdlib
+coverage sweep's classified v0.6-IN gaps (`backlog.md` "Stdlib
+coverage sweep (2026-06-12)": `erlang:binary_to_list/3`,
+`list_to_pid/1`, `term_to_iovec/1,2`, binary helpers, ETS paginated
+match / select_reverse -- os env triad + ETS `delete_all_objects` +
+`*_lookup` were in flight at this write) plus per-subsystem parity
+residuals (distributed-spawn monitor option; dense channel-number
+index; the HO-BIF `apply_fun` external-fun gap the pdict fix
+surfaced). Orchestration mechanics (disk-route heavy builds;
+orchestrator reviews since worktree agents can't self-dispatch one)
+are captured in the `feedback_four_agent_disk_routing_orchestration`
+memory.
 
 ## Up next
 
@@ -77,27 +83,25 @@ entry.
 
 ## Last completed
 
-**Dynamic-apply pdict intercept wiring (2026-06-12).** Routed the
-seven pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
-`get_keys/{0,1}`) through all five dynamic-apply dispatch sites via
-`Dispatcher::dispatch_pdict_bif_for_apply` (the `&mut self.process`
-sibling of `dispatch_runtime_bif_for_apply`): the `Apply`/`ApplyLast`
-opcodes, the call_fun external-fun branch, and the erlang:apply/2 +
-/3 intercepts. The check is placed BEFORE the static BifTable lookup
-at each site so it preempts the misroute stub (all seven pdict BIFs
-are registered as `error:dream_pdict_misroute` stubs for is_builtin/3
-+ IR-lowering bookkeeping). Six red-before-green fixtures in
-`erlang_runtime_bifs.rs`, one per site (module atom passed as a
-runtime spawn arg to defeat erlc constant-folding; opcode shapes
-verified via `erlc -S`). `dream erl` now serves
-`put/get/erase/get_keys` with OTP-correct values and the
-evaluator-death shell wedge is RESOLVED (shell stays responsive,
-`halt().` exits cleanly without `timeout -k`). Three stale interp
-comments + the stdlib pdict section comment resynced. Fresh-eyes
-reviewed. KNOWN GAP (ignored test + backlog): the HO-BIF
-`apply_fun` path -- an external `fun erlang:erase/1` dispatched by a
-native HO BIF -- still raises; the scheduler-side `BifProcess::apply_fun`
-wraps the dispatch around the interp-level intercept point.
+**v0.6 parallel backlog sweep, 2026-06-12 (continuous; ~26 chunks).**
+Dynamic-apply pdict wiring (the shell-arc closer) then a 4-agent
+worktree-parallel sweep of the BEAM-shaped backlog. Real BEAM
+divergences fixed along the way (each crate-tested + reviewed +
+preflight-gated at wave boundaries): match-spec `dmc_list` silent
+wrong-result, match-spec comparator total-order-vs-arithmetic,
+`erts_internal:term_type/1` badarg, RSA-PSS `saltlen=-2`, EC
+`ECPrivateKey` shape, `{time,bogus}` file-info badarg,
+`prim_inet:async_accept` ref-vs-int, ECDSA verify curve/digest
+coupling (pkix leaf). Parity/gap-fill landed: `halt` flush-drain,
+bif-inet closed-socket einval, ssl `filter_cipher_suites` +
+server-side mTLS client-cert verify, port-exit-on-EOF signal, dist
+SPAWN_REQUEST link-arm convergence + name/alias + alias-demonitor ref
+normalization, match-spec guard_tab completion, `NifStartBifIntercept`
+trap threading, `maps:iterator/2` fun-Order, float-scientific dedup
+into `dreamvm-term`, `raise/2` deletion, `os:env/0`, xtask ETS-oracle
+spot-checks, daemon banner / NodeTerminated shell-mode hygiene, inline
+`-args_file` expansion, persistent_term memory estimate. Git log is
+the authoritative list.
 
 **Parallel backlog batch (3 waves, 2026-06-12), all integrated,
 preflight green.** Concurrency cap now **2 agents** (maintainer
@@ -183,6 +187,24 @@ Genuinely-undecided items only. Decided-but-not-done is
   for each workload class is named in
   `docs/stewardship/performance-bar.md`. The chunk that runs
   the measurement is itself the trigger evaluator.
+- **`unsafe_code = "forbid"` vs the BIF layer's OS wrappers.**
+  Rust edition 2024 made `std::env::set_var`/`remove_var` `unsafe fn`,
+  so the workspace `forbid(unsafe_code)` blocks `os:putenv/2` +
+  `os:unsetenv/1` (surfaced 2026-06-12). BIF crates are thin wrappers
+  over inherently-unsafe OS primitives (env mutation, signals, process
+  title); a narrow per-crate `unsafe` allowance (forbid->deny + a
+  documented, audited wrapper, distinct from ADR 0009's *perf*-unsafe
+  gate) may be the right posture for the BIF tier. Needs a decision /
+  ADR before that family of BIFs can land.
+- **Id-word table keying to retire the ref-normalize helpers.** Timer,
+  monitor, and alias tables all key on the full `ErlRef` (incl.
+  creation), so every locally-minted ref that crosses the dist wire and
+  bounces back misses the lookup -- fixed three times now with
+  `normalize_*_for_lookup` shims (timer, then monitor/alias 2026-06-12).
+  OTP's internal-ref repr carries no creation; keying these tables on
+  id-words alone would collapse all the shims. Spans
+  `dreamvm-term`/`dreamvm-process` keying -- a future cleanup, not yet
+  a backlog entry.
 
 ## North star (post-v0.6)
 
