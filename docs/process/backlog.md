@@ -1028,11 +1028,16 @@ Lower-priority modules classified but not swept at per-BIF resolution:
   alloc_util_allocators, `statistics(run_queues)` MS-1, + the
   backtrace_depth/memory DREAM-EXTRA badarg cleanups (dispatched to a
   bif-erlang key-shape chunk). STILL OPEN (not yet dispatched):
-  - **WS-9 `system_info(cpu_topology)` -- INVESTIGATE.** DREAM returns
-    flat `[{cpu,...}]` tuples; live OTP 29 probe returns the nested
-    `[{processor,[{core,[...]}]}]` form. A DREAM code comment claims it
-    was fixed to the flat form, but the probe disagrees -- reconcile
-    (the comment or the behaviour is wrong). erl_bif_info.c cpu_topology.
+  - ~~**WS-9 `system_info(cpu_topology)`**~~ RESOLVED (2026-06-12).
+    DREAM was emitting the internal ERTS C-struct flat `[{cpu,...}]`
+    form (a stale comment wrongly called it "the OTP read shape" -- OTP
+    builds that flat struct then TRAPS to `format_cpu_topology/1` /
+    `cput_i2e` which converts it to the nested `[{processor,[{core,
+    [{thread,{logical,N}}]}]}]` external form). Since DREAM has no
+    hwloc/cpuid detection it now returns `undefined` -- exactly OTP's own
+    answer when `system_cpudata == NULL` (erl_cpu_topology.c:1564-1566),
+    the only honest answer for a VM that cannot detect topology
+    (a synthetic nesting would mislead CPU-binding tools). Comment fixed.
   - **WS-10 `statistics(run_queue_lengths|...|active_tasks_all)`**
     RECLASSIFIED (2026-06-12): NOT a fix-now divergence. DREAM's
     single-element list `[N]` is TRUTHFUL for its single-scheduler model
