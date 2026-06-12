@@ -17,17 +17,21 @@
 //! |--------------------------------|--------------------|
 //! | `prim_buffer:new/0`            | `new_nif`          |
 //! | `prim_buffer:size/1`           | `size_nif`         |
+//! | `prim_buffer:peek_head/1`      | `peek_head_nif`    |
 //! | `prim_buffer:copying_read/2`   | `copying_read_nif` |
 //! | `prim_buffer:write/2`          | `write_nif`        |
 //! | `prim_buffer:skip/2`           | `skip_nif`         |
 //! | `prim_buffer:wipe/1`           | Erlang: skip(Buf, size(Buf)) |
 //! | `prim_buffer:find_byte_index/2`| `find_nif`         |
+//! | `prim_buffer:try_lock/1`       | `trylock_nif`      |
+//! | `prim_buffer:unlock/1`         | `unlock_nif`       |
 //!
 //! OTP sources:
 //! - `erts/preloaded/src/prim_buffer.erl`
 //! - `erts/emulator/nifs/common/prim_buffer_nif.c`
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
@@ -57,6 +61,36 @@ fn atom_not_found() -> Term {
     Term::atom(a)
 }
 
+fn atom_acquired() -> Term {
+    static ACQUIRED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let a = ACQUIRED
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"acquired").expect("acquired atom"))
+        .clone();
+    Term::atom(a)
+}
+
+fn atom_busy() -> Term {
+    static BUSY: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let a = BUSY
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"busy").expect("busy atom"))
+        .clone();
+    Term::atom(a)
+}
+
+fn exception_lock_order_violation() -> Exception {
+    // OTP: unlock_nif raises lock_order_violation when CAS(1->0) fails
+    // (buffer was not locked). We map this to an error exception carrying
+    // the atom `lock_order_violation`, matching OTP's `enif_raise_exception`.
+    static ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let a = ATOM
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"lock_order_violation")
+                .expect("lock_order_violation atom")
+        })
+        .clone();
+    Exception::error(Term::atom(a))
+}
+
 // ---------------------------------------------------------------------------
 // PrimBufferResource -- the backing growable byte buffer
 // ---------------------------------------------------------------------------
@@ -68,14 +102,23 @@ fn atom_not_found() -> Term {
 /// semantically equivalent for the pure byte-stream operations used by
 /// `file:read_line/1` and similar. The Mutex satisfies `ErasedResource`'s
 /// `Send + Sync` requirement; single-scheduler DREAM sees no contention.
+///
+/// `external_lock` mirrors OTP's `buffer_data_t.external_lock` atomic:
+/// an advisory mutex used by callers of `try_lock/1` and `unlock/1`,
+/// separate from the Mutex guarding the buffer bytes. `false` = unlocked,
+/// `true` = locked (OTP: `0` / `1`).
 struct PrimBufferResource {
     buf: Mutex<Vec<u8>>,
+    /// Advisory lock mirroring OTP's `external_lock` atomic.
+    /// `false` = unlocked, `true` = locked.
+    external_lock: AtomicBool,
 }
 
 impl PrimBufferResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             buf: Mutex::new(Vec::new()),
+            external_lock: AtomicBool::new(false),
         })
     }
 
@@ -104,6 +147,20 @@ impl ErasedResource for PrimBufferResource {
 // Typed downcast helper
 // ---------------------------------------------------------------------------
 
+/// Downcast a term to a `&PrimBufferResource`, returning `badarg` on any
+/// mismatch.
+fn as_prim_buffer(term: &Term) -> Result<&PrimBufferResource, Exception> {
+    let Repr::Resource(r) = &term.0 else {
+        return Err(badarg());
+    };
+    if r.type_name() != std::any::type_name::<PrimBufferResource>() {
+        return Err(badarg());
+    }
+    r.as_erased_any()
+        .downcast_ref::<PrimBufferResource>()
+        .ok_or_else(badarg)
+}
+
 /// Borrow the locked `Vec<u8>` from a `prim_buffer` resource term.
 ///
 /// Validates the `Repr::Resource` type name and downcasts; returns
@@ -112,16 +169,7 @@ fn with_buf<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&mut Vec<u8>) -> Result<R, Exception>,
 {
-    let Repr::Resource(r) = &term.0 else {
-        return Err(badarg());
-    };
-    if r.type_name() != std::any::type_name::<PrimBufferResource>() {
-        return Err(badarg());
-    }
-    let res = r
-        .as_erased_any()
-        .downcast_ref::<PrimBufferResource>()
-        .ok_or_else(badarg)?;
+    let res = as_prim_buffer(term)?;
     let mut guard = res.buf.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut guard)
 }
@@ -335,4 +383,89 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
         ]))),
         None => Ok(atom_not_found()),
     })
+}
+
+// ---------------------------------------------------------------------------
+// prim_buffer:peek_head/1
+// ---------------------------------------------------------------------------
+
+/// `prim_buffer:peek_head(Buf) -> binary()`.
+///
+/// Returns the bytes at the front of the buffer as a binary without
+/// consuming them (the buffer size is unchanged). Returns `badarg` if the
+/// buffer is empty.
+///
+/// OTP source: `prim_buffer_nif.c` `peek_head_nif` --
+/// `enif_ioq_peek_head` returns the first iovec segment without dequeuing.
+/// DREAM's flat `Vec<u8>` is a single iovec segment, so peek_head returns
+/// the entire buffer content as a binary.
+///
+/// Called by `prim_buffer:read_iovec/2` (which is called by
+/// `prim_file:read_line/1`) to obtain the head segment size before
+/// deciding whether to copy or extract a sub-binary.
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_peek_head(buf: Term) -> Result<Term, Exception> {
+    with_buf(&buf, |v| {
+        if v.is_empty() {
+            // OTP: enif_ioq_peek_head fails on an empty queue -> badarg.
+            return Err(badarg());
+        }
+        Ok(Term(Repr::Binary(v.clone())))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// prim_buffer:try_lock/1
+// ---------------------------------------------------------------------------
+
+/// `prim_buffer:try_lock(Buf) -> acquired | busy`.
+///
+/// Attempts to take a unique advisory lock on the buffer. Returns `acquired`
+/// if the lock was free and is now held, or `busy` if already locked.
+///
+/// OTP source: `prim_buffer_nif.c` `trylock_nif` --
+/// CAS(`external_lock`, 0 -> 1); returns `acquired` on success, `busy`
+/// when the lock is already held (CAS returns old value 1).
+///
+/// The lock is advisory and separate from the Mutex guarding the buffer
+/// bytes. Callers use it to serialise concurrent accessors that each hold
+/// a reference to the same buffer resource.
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_try_lock(buf: Term) -> Result<Term, Exception> {
+    let res = as_prim_buffer(&buf)?;
+    // compare_exchange: expected=false (unlocked), new=true (locked).
+    // Ordering mirrors OTP's acquire fence on the CAS.
+    match res
+        .external_lock
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+    {
+        Ok(_) => Ok(atom_acquired()),
+        Err(_) => Ok(atom_busy()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_buffer:unlock/1
+// ---------------------------------------------------------------------------
+
+/// `prim_buffer:unlock(Buf) -> ok`.
+///
+/// Releases the advisory lock. Returns `ok` on success. Raises an
+/// `error:lock_order_violation` exception if the buffer was not locked.
+///
+/// OTP source: `prim_buffer_nif.c` `unlock_nif` --
+/// CAS(`external_lock`, 1 -> 0); raises `lock_order_violation` when the
+/// CAS fails (old value was 0, meaning the lock was already released).
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_unlock(buf: Term) -> Result<Term, Exception> {
+    let res = as_prim_buffer(&buf)?;
+    // compare_exchange: expected=true (locked), new=false (unlocked).
+    // Ordering mirrors OTP's release fence on the CAS.
+    match res
+        .external_lock
+        .compare_exchange(true, false, Ordering::Release, Ordering::Relaxed)
+    {
+        Ok(_) => Ok(atom_ok()),
+        Err(_) => Err(exception_lock_order_violation()),
+    }
 }

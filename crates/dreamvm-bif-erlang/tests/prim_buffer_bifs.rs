@@ -384,6 +384,188 @@ fn wipe_on_non_resource_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
+// peek_head/1 -- non-destructive read of front bytes
+// ---------------------------------------------------------------------------
+//
+// OTP source: `prim_buffer_nif.c` `peek_head_nif` --
+// `enif_ioq_peek_head` returns the first iovec segment as a binary
+// without dequeuing. DREAM's flat Vec is a single segment, so peek_head
+// returns all current bytes as a binary and leaves size unchanged.
+//
+// OTP spec (`prim_buffer.erl`):
+//   peek_head(Buffer :: prim_buffer()) -> binary()
+//
+// Called by `read_iovec/2` to get the head segment size, then `skip/2`
+// to consume it. This makes it a real boot/IO path (file:read_line/1).
+
+#[test]
+fn peek_head_returns_binary_without_consuming() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "write", &[buf.clone(), binary(b"hello world")]).expect("write");
+    let head = call(&t, "peek_head", std::slice::from_ref(&buf)).expect("peek_head");
+    // Returns a binary (the whole flat buffer as a single segment).
+    assert!(
+        matches!(head.0, Repr::Binary(_)),
+        "peek_head must return a binary"
+    );
+    // Non-destructive: size unchanged.
+    assert_eq!(
+        buf_size(&t, &buf),
+        11,
+        "peek_head must not consume buffer bytes"
+    );
+}
+
+#[test]
+fn peek_head_returns_all_buffered_bytes_as_binary() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "write", &[buf.clone(), binary(b"abcde")]).expect("write");
+    let head = call(&t, "peek_head", std::slice::from_ref(&buf)).expect("peek_head");
+    // DREAM has a flat Vec; the single iovec segment is the whole buffer.
+    assert_eq!(
+        head,
+        binary(b"abcde"),
+        "peek_head must return all buffered bytes"
+    );
+}
+
+#[test]
+fn peek_head_on_empty_buffer_is_badarg() {
+    // OTP: enif_ioq_peek_head fails on empty queue -> badarg.
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    assert!(
+        call(&t, "peek_head", std::slice::from_ref(&buf)).is_err(),
+        "peek_head on empty buffer must be badarg"
+    );
+}
+
+#[test]
+fn peek_head_followed_by_skip_matches_read_iovec_pattern() {
+    // read_iovec/2 pattern: peek_head to get segment, then skip(N).
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "write", &[buf.clone(), binary(b"hello\nworld")]).expect("write");
+    let head = call(&t, "peek_head", std::slice::from_ref(&buf)).expect("peek_head");
+    // Simulate read_iovec taking exactly HeadSize bytes via skip.
+    let head_size = match &head.0 {
+        Repr::Binary(v) => v.len() as i64,
+        other => panic!("expected binary, got {other:?}"),
+    };
+    call(&t, "skip", &[buf.clone(), int(head_size)]).expect("skip");
+    assert_eq!(buf_size(&t, &buf), 0, "buffer empty after skip(head_size)");
+}
+
+#[test]
+fn peek_head_on_non_resource_is_badarg() {
+    let t = BifTable::new();
+    assert!(
+        call(&t, "peek_head", &[int(42)]).is_err(),
+        "peek_head on non-resource must be badarg"
+    );
+    assert!(
+        call(&t, "peek_head", &[atom_term("not_a_buf")]).is_err(),
+        "peek_head on atom must be badarg"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// try_lock/1 + unlock/1 -- external mutex (OTP `external_lock` atomic)
+// ---------------------------------------------------------------------------
+//
+// OTP source: `prim_buffer_nif.c` `trylock_nif` / `unlock_nif`.
+// `try_lock` does CAS(0->1): returns `acquired` on success, `busy` if
+// already locked. `unlock` does CAS(1->0): returns `ok` on success,
+// raises `lock_order_violation` if not held.
+//
+// OTP spec (`prim_buffer.erl`):
+//   try_lock(Buffer :: prim_buffer()) -> acquired | busy
+//   unlock(Buffer :: prim_buffer()) -> ok
+//
+// These are a separate external advisory lock, independent of the Mutex
+// that guards the buffer data. DREAM tracks this as an AtomicBool on the
+// resource struct.
+
+#[test]
+fn try_lock_on_fresh_buffer_returns_acquired() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    let result = call(&t, "try_lock", std::slice::from_ref(&buf)).expect("try_lock");
+    assert_eq!(
+        result,
+        atom_term("acquired"),
+        "try_lock on unlocked buffer must return acquired"
+    );
+}
+
+#[test]
+fn try_lock_when_already_locked_returns_busy() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "try_lock", std::slice::from_ref(&buf)).expect("first try_lock");
+    let result = call(&t, "try_lock", std::slice::from_ref(&buf)).expect("second try_lock");
+    assert_eq!(
+        result,
+        atom_term("busy"),
+        "try_lock on already-locked buffer must return busy"
+    );
+}
+
+#[test]
+fn unlock_after_try_lock_returns_ok() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "try_lock", std::slice::from_ref(&buf)).expect("try_lock");
+    let result = call(&t, "unlock", std::slice::from_ref(&buf)).expect("unlock");
+    assert_eq!(result, atom_term("ok"), "unlock after lock must return ok");
+}
+
+#[test]
+fn unlock_without_lock_is_error() {
+    // OTP: CAS(1->0) fails when lock is 0 -> raise lock_order_violation.
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    assert!(
+        call(&t, "unlock", std::slice::from_ref(&buf)).is_err(),
+        "unlock on unlocked buffer must raise an exception"
+    );
+}
+
+#[test]
+fn try_lock_reacquire_after_unlock() {
+    let t = BifTable::new();
+    let buf = new_buf(&t);
+    call(&t, "try_lock", std::slice::from_ref(&buf)).expect("first lock");
+    call(&t, "unlock", std::slice::from_ref(&buf)).expect("unlock");
+    let result = call(&t, "try_lock", std::slice::from_ref(&buf)).expect("second lock");
+    assert_eq!(
+        result,
+        atom_term("acquired"),
+        "try_lock must succeed after unlock"
+    );
+}
+
+#[test]
+fn try_lock_on_non_resource_is_badarg() {
+    let t = BifTable::new();
+    assert!(
+        call(&t, "try_lock", &[int(42)]).is_err(),
+        "try_lock on non-resource must be badarg"
+    );
+}
+
+#[test]
+fn unlock_on_non_resource_is_badarg() {
+    let t = BifTable::new();
+    assert!(
+        call(&t, "unlock", &[atom_term("garbage")]).is_err(),
+        "unlock on non-resource must be badarg"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // cost registration
 // ---------------------------------------------------------------------------
 
@@ -393,11 +575,14 @@ fn all_prim_buffer_bifs_registered_with_cost_one() {
     for (func, arity) in [
         ("new", 0u32),
         ("size", 1),
+        ("peek_head", 1),
         ("copying_read", 2),
         ("write", 2),
         ("skip", 2),
         ("wipe", 1),
         ("find_byte_index", 2),
+        ("try_lock", 1),
+        ("unlock", 1),
     ] {
         let bif_ref = t
             .lookup("prim_buffer", func, arity)
