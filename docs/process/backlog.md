@@ -909,10 +909,27 @@ Lower-priority modules classified but not swept at per-BIF resolution:
 
 ## Port
 
-- **`port_connect/2` `{Port, connected}` delivery.** OTP-faithful:
-  the BIF does NOT send any message; the bang-op path
-  `Port ! {Owner, {connect, NewOwner}}` sends `{Port, connected}`
-  to the OLD owner. v0.6-IN; no current test consumer.
+- ~~**`port_connect/2` `{Port, connected}` delivery.**~~ RESOLVED
+  (2026-06-12). Confirmed OTP-faithful against `io.c set_port_connected`
+  (:2339-2407): the BIF reparents only and sends NOTHING (the prior
+  DREAM TODO claiming the BIF should deliver `{Port, connected}` was a
+  misread, now corrected); only the bang-op path
+  `Port ! {Owner, {connect, NewOwner}}` delivers `{Port, connected}` to
+  the OLD owner. `op_send` now intercepts `Repr::Port` targets and
+  routes through `dreamvm-port::dispatch_bang_op` (mirroring
+  `erts_port_command` io.c:3971: `{_,{connect,_}}` / `{_,{command,_}}` /
+  `{_,close}`), delivering the ack via the existing `deliver_send` reply
+  path. 5 constructed port tests + 268 interp/69 port green.
+  RESIDUALS (NEW 2026-06-12, deferred):
+  - **`erlang:send/2` BIF not wired for port targets** -- only the `!`
+    opcode (`op_send`) path is fixed; `erlang:send(Port, Msg)` via the
+    BIF still hits `deliver_send`'s `BadTarget` -> `badarg`. Needs a
+    port branch in the send/2 BIF (reuse `dispatch_bang_op`).
+  - **`BangOpResult::Badsig` silently dropped** -- OTP sends a badsig
+    exit signal to the port owner on a malformed control message
+    (`io.c`); DREAM drops it. Wire the badsig exit-signal delivery.
+  - Minor: `port_connect/2`'s now-unused `PortConnectInfo` return is
+    dead code (the BIF correctly never delivers the ack) -- cleanup.
 - ~~**`{Port, eof}` exit-signal delivery.**~~ DONE. By default a natural
   child EOF sends a port-exit signal (`{'EXIT', Port, normal}` to a
   trapping owner, silent for a non-trapping owner); the `eof` option
