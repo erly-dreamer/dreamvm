@@ -87,6 +87,16 @@ sooner is a single-user costume per `simplicity.md`).
 - One layer-7 snapshot mechanism (O4) closes the cross-process
   `process_info` cluster *and* the `soft_purge`/`check_process_code`
   live-frame correctness item -- high leverage from one substrate chunk.
+  The mechanism is decided in `docs/design/observability-o4-introspection.md`:
+  an async self-serve introspection signal routed via the R1/R2
+  `CrossSchedSignal` inbox (mirroring OTP's `process_info` request signal
+  and `ERTS_PSTT_CPC` system task -- the target snapshots *itself* at its
+  next reduction slot and replies, so no scheduler locks or shares another
+  scheduler's `ProcessImpl`, honouring ADR 0014). `soft_purge` bundles into
+  the O4 family as sub-chunk O4d (shared frame-reach substrate; distinct
+  because its per-process op is a frame scan and its aggregation is
+  fan-out/collect). O4 is N=1-shippable on the landed R1/R2 transport; only
+  O4d's N>1 fan-out barrier co-designs with R6.
 - The match-spec evaluator is shared between ETS and trace, mirroring
   OTP's `db_prog_match` (no second engine to maintain).
 
@@ -121,6 +131,12 @@ sooner is a single-user costume per `simplicity.md`).
 - `docs/design/beam-observability-surface.md` -- the full surface
   inventory, per-feature decision + OTP citation, oracle strategy, and
   O1-O8 roadmap (this ADR is the core commitment).
+- `docs/design/observability-o4-introspection.md` -- the O4 layer-7
+  snapshot architecture: the cross-process snapshot mechanism decision
+  (async self-serve signal via the R1/R2 inbox), the process_info key
+  inventory (local vs snapshot route), the soft_purge bundling call
+  (sub-chunk O4d), the O4a-O4e chunked roadmap, and the R-series
+  dependency.
 - `docs/stewardship/beam-compatibility.md` (observability is additive,
   message shapes are compat surface),
   `docs/stewardship/scope-and-completeness.md` (IN/CONTINGENT/OUT
