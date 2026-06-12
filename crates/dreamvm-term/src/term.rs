@@ -1156,6 +1156,39 @@ impl Term {
         }
     }
 
+    /// Construct a map `Term` from an already-built [`SortedMap`].
+    ///
+    /// Named constructor for the `Term(Repr::Map(Box::new(sm)))` shape that a
+    /// handful of map-building call sites wrote inline (narrow-`Term` N3 step 3
+    /// routes those off the bare `Repr::Map` construction). Like every other
+    /// map constructor it upholds the `Repr::Map` <= 32-entry invariant by
+    /// promoting larger maps to `Repr::HamtMap`; inline `Repr::Map`
+    /// construction bypassed that promotion, so this is the canonical path.
+    #[inline]
+    pub fn map_from_sorted_map(sm: SortedMap) -> Term {
+        if sm.len() > MAP_SMALL_MAP_LIMIT {
+            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
+            Term(Repr::HamtMap(Box::new(hamt)))
+        } else {
+            Term(Repr::Map(Box::new(sm)))
+        }
+    }
+
+    /// Construct a large-map `Term` directly from a HAMT, without the
+    /// flat-vs-HAMT promotion check.
+    ///
+    /// Named constructor for the `Term(Repr::HamtMap(Box::new(hamt)))` shape a
+    /// few map-mutation sites wrote inline (narrow-`Term` N3 step 3 routes
+    /// those off the bare `Repr::HamtMap` construction). Unlike
+    /// [`Self::map_from_pairs`], this performs **no** entry-count demotion: the
+    /// caller owns the HAMT representation choice (these sites produce a HAMT
+    /// after an insert/remove and keep it as one). This preserves the exact
+    /// pre-N3 behaviour of the inline construction.
+    #[inline]
+    pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
+        Term(Repr::HamtMap(Box::new(hamt)))
+    }
+
     /// Construct a binary `Term` from owned bytes.
     ///
     /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is
