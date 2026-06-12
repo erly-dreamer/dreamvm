@@ -62,6 +62,11 @@
 #     * ring     -- process spawn + send + receive (ring of N procs).
 #     * sieve    -- compute-bound list sieve of Eratosthenes.
 #     * factorial-- function-call / recursion / bignum hot path.
+#     * fib      -- pure function-call / recursion, fixnum only (no bignum).
+#                   Isolates the plain call/recursion cost that factorial
+#                   conflates with bignum arithmetic. fib(N) for moderate N
+#                   stays in small-integer range; result compared directly
+#                   (not digit-count) since it is a plain integer.
 #   Blocked (skipped with a loud note, NOT faked):
 #     * gen_server ping-pong -- needs cross-module code loading
 #       (g1_counter + OTP gen_server). `dream run` single-shot loads only
@@ -199,6 +204,7 @@ within_bar() { awk -v d="$1" -v c="$2" -v bar="$BAR" 'BEGIN { exit !(c > 0 && d 
 RING_N=1000;  RING_K=1000      # 1,000,000 hops
 SIEVE_N=2000                   # O(N^2)-ish list sieve; DREAM-heavy
 FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
+FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
 erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
@@ -218,6 +224,15 @@ dream_fact()  { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' "
                   | awk '{ print length($0) }'; }   # digit-count of fact(FACT_BIG)
 erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
                   "io:format(\"~p\",[length(integer_to_list(factorial:fact($FACT_BIG)))]), halt()."; }
+
+# fib: naive doubly-recursive Fibonacci. fib(FIB_N) stays in fixnum range
+# (fib(35)=9227465 on 64-bit BEAM -- no bignum). Both VMs call the same MFA
+# with the same arg and return the integer directly; we compare the integer
+# verbatim (no digit-count trick needed -- it is a plain small integer).
+# Isolates function-call / recursion cost without the bignum confound.
+dream_fib()   { "$DREAM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
+erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval \
+                  "io:format(\"~p\",[fib:fib($FIB_N)]), halt()."; }
 
 # ---------------------------------------------------------------------------
 # Drive one workload: measure both VMs, subtract floors, guard correctness.
@@ -280,12 +295,13 @@ echo "  fixtures   : $FIXTURES"
 echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on COMPUTE)"
 echo "  host       : $(uname -sm), $(nproc) CPUs"
 echo "  floors     : DREAM $(ns_to_ms "$DREAM_FLOOR_NS") ms boot, erl $(ns_to_ms "$ERL_FLOOR_NS") ms boot (subtracted)"
-echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)"
+echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)"
 echo
 
 run_workload "ring"      dream_ring  erl_ring
 run_workload "sieve"     dream_sieve erl_sieve
 run_workload "factorial" dream_fact  erl_fact
+run_workload "fib"       dream_fib   erl_fib
 
 echo "workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-${BAR}x?"
 echo "------------+----------+----------+----------+----------+---------+----------------"
@@ -309,8 +325,6 @@ echo "    code-server, so g1_counter:start_link raises 'undef'. erl runs it fine
 echo "    Unblocks when the headless run path resolves --pa modules the way the"
 echo "    daemon code server does. DREAM-side covered by criterion meanwhile"
 echo "    (crates/dreamvm/benches/gen_server_ping_pong.rs)."
-echo "  fibonacci -- no committed fixture; factorial covers the recursion hot"
-echo "    path in the interim (see performance-bar.md Class 2)."
 echo
 
 if [ "$MISMATCH" -ne 0 ]; then

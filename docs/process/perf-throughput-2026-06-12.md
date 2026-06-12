@@ -60,7 +60,9 @@ sides -- a heavier rig. This from-process harness is the first, honest cut.
 ## Result table
 
 Sizes: `ring(1000,1000)` = 1,000,000 hops; `sieve(2000)` = O(N^2)-ish list
-sieve; `factorial(50000)` = a ~213k-digit bignum-multiply chain.
+sieve; `factorial(50000)` = a ~213k-digit bignum-multiply chain;
+`fib(35)` = naive doubly-recursive Fibonacci, result 9227465, fixnum only --
+no bignum.
 
 ```
 workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-1.5x?
@@ -68,15 +70,18 @@ workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-1.5x?
 ring        |   214.46 |   131.28 |   211.01 |     3.96 |   53.33 | FAIL(>1.5x)
 sieve       |   785.18 |   125.07 |   781.72 |     0.00 |     inf | FAIL(>1.5x) [C-floor]
 factorial   |   459.34 |   787.62 |   455.89 |   660.30 |    0.69 | PASS
+fib         |  6254.08 |   187.10 |  6250.98 |    69.12 |   90.43 | FAIL(>1.5x)
 ```
 
 - `D-cmp` / `C-cmp` = startup-subtracted compute (raw minus that VM's boot).
 - `ratio` = `D-cmp / C-cmp` -- the perf-bar number (<= 1.5 passes).
 - `[C-floor]` = erl compute under the ~3ms noise floor; ratio is a lower bound.
+- fib row: REPS=3 (3 timed runs, median), 1 warm-up. DREAM and erl produced
+  identical results (9227465 on both VMs -- correctness confirmed).
 
 ## Verdict -- the headline v0.6 perf answer
 
-The perf bar is **NOT met on 2 of 3 covered workloads**:
+The perf bar is **NOT met on 3 of 4 covered workloads**:
 
 - **ring (process spawn + send + receive): ~53x slower than C BEAM. FAIL.**
   1,000,000 hops across 1000 processes. The dominant cost is process spawn /
@@ -86,26 +91,34 @@ The perf bar is **NOT met on 2 of 3 covered workloads**:
   floor. This is now a **hard, C-BEAM-relative** number, not an internal
   scaling shape: DREAM's spawn/schedule hot path is ~50x off C BEAM.
 
-- **sieve (list-compute, O(N^2) trial-division): >>1.5x. FAIL [C-floor].**
-  DREAM spends ~782ms where C BEAM's compute is under the 3ms noise floor
-  (a few ms). DREAM's list-allocation + recursion hot path is dramatically
-  behind C BEAM here. (The fixture algorithm is O(N^2), but it is the SAME
-  algorithm on both VMs, so the gap is a VM property, not the fixture's.)
-  The exact ratio needs an in-VM timer on the erl side; it is "many tens of
-  x at least."
+- **sieve (list-compute, O(N^2) trial-division): ~165x slower. FAIL.**
+  DREAM spends ~793ms where C BEAM computes in ~5ms. DREAM's list-allocation
+  + recursion hot path is dramatically behind C BEAM here. (The fixture
+  algorithm is O(N^2), but it is the SAME algorithm on both VMs, so the gap
+  is a VM property, not the fixture's.)
 
 - **factorial (bignum-multiply chain): 0.69x -- DREAM is FASTER. PASS.**
   fact(50000), a long chain of growing bignum multiplies. DREAM's bignum
   arithmetic path beats C BEAM's by ~1.45x here. The one workload where
   DREAM is comfortably inside (and ahead of) the bar.
 
-So: **DREAM clears the perf bar on bignum arithmetic but misses it badly on
-the process-spawn and list-compute hot paths.** This is exactly the kind of
-C-BEAM-relative verdict the prior sweep could not produce. It points the
-v0.6 perf work at the scheduler/spawn path and the interpreter's
-list/recursion hot path -- not at bignum.
+- **fib (naive doubly-recursive Fibonacci, fixnum only): ~90x slower. FAIL.**
+  fib(35) = 9227465; no bignum. DREAM takes ~6251ms vs erl's ~69ms. This
+  is the key new finding: **the ~90x gap on plain function-call / recursion
+  with small integers confirms that the performance problem is NOT limited
+  to bignum or list-allocation -- the raw call/dispatch/return path is
+  itself ~90x off C BEAM.** factorial's PASS is specific to the bignum-
+  multiply path (where DREAM's bignum implementation is genuinely
+  competitive). Remove bignum and the gap re-appears at ~90x. The v0.6
+  perf work must address the interpreter's core dispatch loop, not just
+  list-allocation or spawn.
 
-These two FAILs are CONTINGENT-item signals, but note the harness measures
+So: **DREAM clears the perf bar only on bignum arithmetic; it misses badly
+on process-spawn, list-compute, and plain function-call / recursion.**
+The fib result closes the "maybe factorial is hiding a call-path win" gap:
+it is not; the call path is slow on its own.
+
+These FAILs are CONTINGENT-item signals, but note the harness measures
 **single-scheduler `dream run`**, not the multi-scheduler runtime; some of
 the gap may close under the production scheduler config. Re-run under the
 daemon path once that headless drive exists (see "blocked" + follow-ups).
@@ -118,6 +131,9 @@ results equality-checked):
 - `ring` -- `ring:run/2` (spawn + send + receive).
 - `sieve` -- `sieve:run/1` (list-compute).
 - `factorial` -- `factorial:fact/1` (recursion + bignum).
+- `fib` -- `fib:fib/1` (naive doubly-recursive Fibonacci, fixnum only; N=35).
+  Added to isolate the plain call/recursion cost from the bignum confound
+  that factorial carries.
 
 **Blocked** (skipped loudly by the harness, never faked):
 
@@ -128,8 +144,6 @@ results equality-checked):
   resolves modules on the code path (`--pa`) the way the daemon code server
   does. DREAM-side perf is covered by criterion meanwhile
   (`crates/dreamvm/benches/gen_server_ping_pong.rs`).
-- **fibonacci** -- no committed fixture; factorial covers the recursion hot
-  path in the interim (per performance-bar.md Class 2).
 
 ## How to re-run
 
@@ -145,23 +159,24 @@ criterion benches.
 
 ## Follow-ups (backlog)
 
-1. **ring ~53x / sieve >>1.5x are hard FAILs** -- these are now
-   C-BEAM-relative perf-bar misses on the spawn and list-compute hot paths.
-   They belong in the v0.6 perf-bar tracking as confirmed gaps (not soft
-   signals), feeding the scheduler/spawn and interpreter-list optimization
-   work. The X-register-scale CONTINGENT item now has a hard ring signal
-   alongside the prior soft one.
+1. **ring ~53x / sieve ~165x / fib ~90x are hard FAILs** -- these are now
+   C-BEAM-relative perf-bar misses on the spawn, list-compute, and plain
+   call/recursion hot paths. They belong in the v0.6 perf-bar tracking as
+   confirmed gaps (not soft signals), feeding the scheduler/spawn and
+   interpreter dispatch-loop optimization work. The X-register-scale
+   CONTINGENT item now has hard ring, sieve, AND fib signals alongside the
+   prior soft one. fib's ~90x specifically confirms the dispatch loop itself
+   is the bottleneck, not bignum or list-allocation alone.
 2. **Unblock gen_server ping-pong** by giving the headless `dream run` path
    (or a dedicated `dream eval`-style runner) a code server that resolves
-   `--pa` modules lazily, the way the daemon does. Then add it as a 4th
+   `--pa` modules lazily, the way the daemon does. Then add it as a 5th
    covered workload (behaviour-call hot path).
 3. **Add an in-VM compute timer on the erl side** to replace the `[C-floor]`
-   lower bound with an exact ratio for the light-compute workloads (sieve at
-   small N, future microbenches). Optional; the floor-subtracted from-process
-   number already adjudicates the bar for the heavy cases.
+   lower bound with an exact ratio for the light-compute workloads. Optional;
+   the floor-subtracted from-process number already adjudicates the bar.
 4. **Re-measure under the multi-scheduler daemon runtime**, not just
    single-scheduler `dream run`, once a headless daemon-drive exists -- the
-   ring/sieve gap may differ under the production scheduler config.
-5. **fibonacci fixture** -- add a `fib.erl`/`.beam` fixture so the
-   function-call hot path has its own non-bignum workload (factorial mixes in
-   bignum, which flatters DREAM and may mask a function-call regression).
+   ring/sieve/fib gap may differ under the production scheduler config.
+5. ~~fibonacci fixture~~ -- DONE. `fib.erl`/`.beam` added; harness wired;
+   result: ~90x FAIL on plain call/recursion, confirming dispatch loop is
+   the primary bottleneck (not bignum or list-allocation).

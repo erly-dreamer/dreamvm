@@ -104,6 +104,11 @@ static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 // sieve: Sieve of Eratosthenes over a list; compute-bound list-allocation
 //   stress. Used by crates/dreamvm/benches/sieve.rs at N=100/1000/5000.
 //
+// fib: naive doubly-recursive Fibonacci; fixnum only (no bignum). Isolates
+//   function-call / recursion cost from the bignum confound that factorial
+//   carries. Used by crates/dreamvm/benches/fib.rs at N=25/30/35 and by
+//   scripts/perf-throughput.sh at N=35.
+//
 // ping_pong_bench: gen_server round-trip driver; calls g1_counter:increment/1
 //   N times via gen_server:call/2. Used by benches/gen_server_ping_pong.rs
 //   at N=10/100/1000. Requires the full OTP behaviour stack (gen_server, gen,
@@ -112,6 +117,7 @@ static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 // ---------------------------------------------------------------------------
 
 static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
+static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // ---------------------------------------------------------------------------
@@ -733,6 +739,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ring" => RING_BEAM,
         // v0.6 perf-bar benchmark fixtures.
         "sieve" => SIEVE_BEAM,
+        "fib" => FIB_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // G1 user-written callback modules.
         "g1_counter" => G1_COUNTER_BEAM,
@@ -975,6 +982,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_receive_park_test",
         "exceptions",
         "factorial",
+        "fib",
         "file_bif_test",
         "float_arith",
         "foldl_closure_env_test",

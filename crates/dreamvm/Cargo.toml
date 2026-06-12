@@ -65,6 +65,10 @@ name = "sieve"
 harness = false
 
 [[bench]]
+name = "fib"
+harness = false
+
+[[bench]]
 name = "gen_server_ping_pong"
 harness = false
 
