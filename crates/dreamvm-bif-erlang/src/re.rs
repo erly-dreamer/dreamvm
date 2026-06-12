@@ -1382,6 +1382,43 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
 }
 
 // ---------------------------------------------------------------------------
+// re:internal_run/4 -- NIF-backed low-level run for grun2
+// ---------------------------------------------------------------------------
+
+/// `re:internal_run(Subject, RE, Options, FirstCall) -> match | {match,[...]} | nomatch`.
+///
+/// The NIF behind `re.erl::grun2/3`, which drives the `global` option path.
+/// `grun2` calls `re:internal_run(Subject, RE, [{offset, X} | Options], First)`
+/// repeatedly, where `First` is `true` for the initial call and `false` for
+/// continuations (`boolean()` in the OTP spec).
+///
+/// DREAM's `re:run/3` already handles `global` natively inside `run_inner`,
+/// so this is a thin delegation: `internal_run/4` strips `FirstCall` (the
+/// 4th arg) and forwards `Subject`, `RE`, and `Options` to `run_inner`.
+/// The `FirstCall` flag is ignored at DREAM level -- the `run_inner` path is
+/// stateless and does not need it.
+///
+/// OTP source: `lib/stdlib/src/re.erl` line 820 (spec), line 850 (NIF stub).
+/// OTP probe (OTP 29.0.1):
+///   `re:run("aaab", MP, [global])` -> `{match,[[{0,4},{0,3}]]}`.
+/// Called internally as:
+///   `re:internal_run(Subject, RE, [{offset,X}|Opts], FirstBool)` -> same shape.
+///
+/// Return shape: identical to `re:run/3` -- `match | {match, Captures} | nomatch`.
+#[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 10)]
+pub fn bif_re_internal_run_4(
+    subject: Term,
+    re: Term,
+    options: Term,
+    _first_call: Term,
+) -> Result<Term, Exception> {
+    // `_first_call` is a boolean (true|false) indicating whether this is the
+    // first call in a global-match loop. DREAM's run_inner is stateless so
+    // we ignore it; correctness is unaffected.
+    run_inner(&subject, &re, &options)
+}
+
+// ---------------------------------------------------------------------------
 // re:version/0
 // ---------------------------------------------------------------------------
 
@@ -2270,6 +2307,80 @@ mod tests {
                 );
             }
             _ => panic!("expected binary"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // re:internal_run/4 tests
+    // -----------------------------------------------------------------------
+    //
+    // OTP source: lib/stdlib/src/re.erl line 850 (NIF stub); grun2/3 at
+    // line 1817 calls it as `re:internal_run(Subject, RE, [{offset,X}|Opts], First)`
+    // where First is `true` for the initial call and `false` for continuations.
+    //
+    // Signature: internal_run(Subject, RE, Options, FirstCall :: boolean())
+    // Return shape: same as re:run/3.
+    //
+    // OTP probe (OTP 29.0.1):
+    //   re:run("aaab", MP, [global])  -> {match,[[{0,4},{0,3}]]}
+    //   re:run("xyz",  MP, [global])  -> nomatch
+    // internal_run with Options=[] is equivalent to re:run/2.
+
+    #[test]
+    fn internal_run_4_basic_match_first_call_true() {
+        // OTP probe: re:internal_run("aaab", MP, [], true) equivalent to re:run("aaab", MP)
+        let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
+        let mp = match &compile_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("compile failed"),
+        };
+        let r = bif_re_internal_run_4_inner(bin("aaab"), mp, Term::nil(), atom("true")).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn internal_run_4_nomatch_first_call_false() {
+        let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
+        let mp = match &compile_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("compile failed"),
+        };
+        let r = bif_re_internal_run_4_inner(bin("xyz"), mp, Term::nil(), atom("false")).unwrap();
+        assert!(
+            matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "nomatch"),
+            "expected nomatch, got {:?}",
+            r
+        );
+    }
+
+    #[test]
+    fn internal_run_4_with_global_option_returns_all_matches() {
+        // OTP probe: re:run("aaabaaab", "(a+)b", [global]) -> {match,[[{0,4},{0,3}],[{4,4},{4,3}]]}
+        let compile_result = bif_re_compile_1_inner(bin("(a+)b")).unwrap();
+        let mp = match &compile_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("compile failed"),
+        };
+        let opts = list(vec![atom("global")]);
+        let r = bif_re_internal_run_4_inner(bin("aaabaaab"), mp, opts, atom("true")).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+                // Two matches.
+                let mut count = 0;
+                let mut cur = elems[1].clone();
+                while let Repr::Cons(cell) = cur.into_repr() {
+                    count += 1;
+                    cur = cell.1;
+                }
+                assert_eq!(count, 2, "expected 2 global matches");
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
         }
     }
 }

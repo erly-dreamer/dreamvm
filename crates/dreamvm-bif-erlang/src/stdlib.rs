@@ -5108,6 +5108,243 @@ fn atom_named(s: &str) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// string:list_to_float/1 -- strtod-style prefix parse
+// ---------------------------------------------------------------------------
+
+/// `string:list_to_float/1` -- parse a leading float prefix from a charlist.
+///
+/// Returns `{Float, Rest}` where `Rest` is the unconsumed tail, or
+/// `{error, no_float}` / `{error, not_a_list}` on failure.
+///
+/// This is the BIF behind `string:to_float/1`. Unlike `erlang:list_to_float/1`
+/// it accepts trailing garbage and uses strtod-style prefix parsing:
+///   - Leading `+` or `-` sign is accepted.
+///   - Integer part (one or more digits) is required.
+///   - Decimal point (`.`) is required.
+///   - Fractional part (one or more digits) is required.
+///   - Optional exponent (`e` or `E`), sign, digits. If an `e`/`E` is seen
+///     but is not followed by an optional sign and at least one digit, the
+///     `e`/`E` (and any consumed sign) is rolled back -- the float ends before
+///     it and the `e`/`E` stays in the `Rest` list.
+///
+/// Error returns:
+///   - `{error, not_a_list}` -- argument is not a list at all.
+///   - `{error, no_float}` -- nil, improper tail, leading whitespace, or
+///     first non-sign/digit character, missing fractional digits, etc.
+///
+/// OTP source: `erts/emulator/beam/bif.c::string_list_to_float_1`.
+/// OTP probe (OTP 29.0.1):
+///
+/// ```text
+/// string:list_to_float("3.14 rest")  -> {3.14," rest"}
+/// string:list_to_float("abc")        -> {error,no_float}
+/// string:list_to_float("")           -> {error,no_float}
+/// string:list_to_float("-1.5e2 t")   -> {-150.0," t"}
+/// string:list_to_float("+0.0")       -> {0.0,[]}
+/// string:list_to_float("3 is int")   -> {error,no_float}
+/// string:list_to_float(".5")         -> {error,no_float}
+/// string:list_to_float("1.0e foo")   -> {1.0,"e foo"}  (e rolled back)
+/// string:list_to_float("3.e1")       -> {error,no_float}
+/// string:list_to_float(42)           -> {error,not_a_list}
+/// ```
+#[dreamvm_bif_macro::bif(module = "string", name = "list_to_float", arity = 1, cost = 1)]
+pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
+    // Non-list argument -> {error, not_a_list}.
+    match &list.0 {
+        Repr::Nil => {
+            return Ok(Term(Repr::Tuple(vec![
+                atom_named("error"),
+                atom_named("no_float"),
+            ])));
+        }
+        Repr::Cons(_) => {}
+        _ => {
+            return Ok(Term(Repr::Tuple(vec![
+                atom_named("error"),
+                atom_named("not_a_list"),
+            ])));
+        }
+    }
+
+    // Walk the charlist collecting bytes for the float prefix.
+    // States mirror the OTP C state machine (bif.c::string_list_to_float_1):
+    //   SIGN -> INT -> FRAC -> EXP_SIGN -> EXP0 -> EXP1 -> END
+    //
+    // `+` is accepted as a sign but must NOT be pushed to buf (OTP: goto skip).
+    // The numeric value is the same; OTP just doesn't include `+` in the buffer.
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    enum State {
+        Sign,
+        Int,
+        Frac,
+        ExpSign,
+        Exp0,
+        Exp1,
+        End,
+    }
+
+    // Roll back to the saved SAVE_E position. `saved_e` holds (buf_len, rest_tail)
+    // recorded just before pushing the `e`/`E` character.
+    fn rollback_exp(buf: &mut Vec<u8>, rest: &mut Term, saved_e: &mut Option<(usize, Term)>) {
+        if let Some((saved_len, saved_tail)) = saved_e.take() {
+            buf.truncate(saved_len);
+            *rest = saved_tail;
+        }
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut state = State::Sign;
+    // SAVE_E / LOAD_E rollback: saved when we see `e`/`E` in FRAC state.
+    let mut saved_e: Option<(usize, Term)> = None;
+    let mut cur = list.clone();
+    let mut rest: Term = Term::nil();
+
+    'outer: loop {
+        let (head_cp, tail) = match cur.into_repr() {
+            Repr::Nil => {
+                // End of list: roll back ambiguous exponent if needed.
+                if matches!(state, State::ExpSign | State::Exp0) {
+                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                    state = State::Frac;
+                }
+                break 'outer;
+            }
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => {
+                        if matches!(state, State::ExpSign | State::Exp0) {
+                            rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                        }
+                        break 'outer;
+                    }
+                };
+                (cp, tail)
+            }
+            _ => {
+                // Improper list tail.
+                if matches!(state, State::ExpSign | State::Exp0) {
+                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                }
+                break 'outer;
+            }
+        };
+
+        let c = match u8::try_from(head_cp) {
+            Ok(b) => b,
+            Err(_) => {
+                if matches!(state, State::ExpSign | State::Exp0) {
+                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                }
+                break 'outer;
+            }
+        };
+
+        match (state, c) {
+            (State::Sign, b'+') => {
+                // `+` consumed but not pushed (OTP: goto skip skips the push).
+                state = State::Int;
+                rest = tail.clone();
+                cur = tail;
+                continue 'outer;
+            }
+            (State::Sign, b'-') => {
+                state = State::Int;
+                buf.push(c);
+            }
+            (State::Sign, b'0'..=b'9') => {
+                state = State::Int;
+                buf.push(c);
+            }
+            (State::Int, b'0'..=b'9') => {
+                buf.push(c);
+            }
+            (State::Int, b'.') => {
+                state = State::Frac;
+                buf.push(c);
+            }
+            (State::Frac, b'0'..=b'9') => {
+                buf.push(c);
+            }
+            (State::Frac, b'e' | b'E') => {
+                // Save position before e in case exponent is malformed.
+                saved_e = Some((buf.len(), tail.clone()));
+                state = State::ExpSign;
+                buf.push(c);
+            }
+            (State::ExpSign, b'+' | b'-') => {
+                state = State::Exp0;
+                buf.push(c);
+            }
+            (State::ExpSign | State::Exp0, b'0'..=b'9') => {
+                state = State::Exp1;
+                buf.push(c);
+            }
+            (State::Exp1, b'0'..=b'9') => {
+                buf.push(c);
+            }
+            _ => {
+                // Stop; roll back ambiguous exponent if needed.
+                if matches!(state, State::ExpSign | State::Exp0) {
+                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                }
+                state = State::End;
+                break 'outer;
+            }
+        }
+
+        rest = tail.clone();
+        cur = tail;
+    }
+
+    // A well-formed float needs INT + '.' + at least one FRAC digit.
+    // The dot and at least one digit after it must be in buf.
+    let frac_ok = buf
+        .iter()
+        .position(|&b| b == b'.')
+        .is_some_and(|dot| dot + 1 < buf.len() && buf[dot + 1].is_ascii_digit());
+
+    let reached_valid_end = matches!(state, State::Frac | State::End | State::Exp1);
+
+    if !reached_valid_end || !frac_ok {
+        return Ok(Term(Repr::Tuple(vec![
+            atom_named("error"),
+            atom_named("no_float"),
+        ])));
+    }
+
+    // buf contains only ASCII bytes; from_utf8 cannot fail here.
+    let s = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(Term(Repr::Tuple(vec![
+                atom_named("error"),
+                atom_named("no_float"),
+            ])));
+        }
+    };
+    let f: f64 = match s.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(Term(Repr::Tuple(vec![
+                atom_named("error"),
+                atom_named("no_float"),
+            ])));
+        }
+    };
+
+    if !f.is_finite() {
+        return Ok(Term(Repr::Tuple(vec![
+            atom_named("error"),
+            atom_named("no_float"),
+        ])));
+    }
+
+    Ok(Term(Repr::Tuple(vec![Term::from(f), rest])))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:dt_* -- dynamic-tracing tag BIFs (Phase 5)
 // ---------------------------------------------------------------------------
 //
@@ -7157,5 +7394,149 @@ mod phase4_iter_tests {
                 other => panic!("pdict stub #{i} reason must be an atom, got {other:?}"),
             }
         }
+    }
+
+    // ---- string:list_to_float/1 ----
+    // OTP source: erts/emulator/beam/bif.c::string_list_to_float_1.
+    // OTP probe (OTP 29.0.1):
+    //   string:list_to_float("3.14 rest") -> {3.14," rest"}
+    //   string:list_to_float("abc")       -> {error,no_float}
+    //   string:list_to_float("")           -> {error,no_float}
+    //   string:list_to_float("3.14")       -> {3.14,[]}
+    //   string:list_to_float("-1.5e2 tail") -> {-150.0," tail"}
+    //   string:list_to_float("+0.0")        -> {0.0,[]}
+    //   string:list_to_float("3 is int")    -> {error,no_float}
+    //   string:list_to_float(".5")          -> {error,no_float}
+    //   string:list_to_float("1.2e10")      -> {1.2e10,[]}
+    //   string:list_to_float(42)            -> {error,not_a_list}
+    //   string:list_to_float("3.e1")        -> {error,no_float}
+    //   string:list_to_float("-3.14 foo")   -> {-3.14," foo"}
+    //   string:list_to_float("1.0e foo")    -> {1.0,"e foo"}
+
+    #[test]
+    fn string_list_to_float_basic_with_rest() {
+        // Use 1.25 (not close to any named math constant).
+        let input = list_of_ints(&"1.25 rest".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.25).abs() < 1e-10));
+                // rest is " rest"
+                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+            }
+            _ => panic!("expected {{1.25, rest}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_no_float_on_alpha() {
+        let input = list_of_ints(&"abc".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
+    }
+
+    #[test]
+    fn string_list_to_float_empty_list_no_float() {
+        let r = bif_string_list_to_float_1_inner(Term::nil()).unwrap();
+        assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
+    }
+
+    #[test]
+    fn string_list_to_float_exact_match_empty_rest() {
+        // Use 1.25 (not close to any named math constant).
+        let input = list_of_ints(&"1.25".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.25).abs() < 1e-10));
+                assert!(matches!(&elems[1].0, Repr::Nil));
+            }
+            _ => panic!("expected {{1.25,[]}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_negative_exponent() {
+        let input = list_of_ints(&"-1.5e2 tail".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - (-150.0)).abs() < 1e-10));
+                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+            }
+            _ => panic!("expected {{-150.0, \" tail\"}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_positive_sign() {
+        let input = list_of_ints(&"+0.0".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if f.abs() < 1e-15));
+                assert!(matches!(&elems[1].0, Repr::Nil));
+            }
+            _ => panic!("expected {{0.0,[]}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_integer_only_is_no_float() {
+        let input = list_of_ints(&"3 is int".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
+    }
+
+    #[test]
+    fn string_list_to_float_leading_dot_is_no_float() {
+        let input = list_of_ints(&".5".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
+    }
+
+    #[test]
+    fn string_list_to_float_exponent_form() {
+        let input = list_of_ints(&"1.2e10".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.2e10).abs() < 1e5));
+                assert!(matches!(&elems[1].0, Repr::Nil));
+            }
+            _ => panic!("expected {{1.2e10,[]}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_non_list_returns_not_a_list() {
+        let r = bif_string_list_to_float_1_inner(Term::int(42)).unwrap();
+        assert_eq!(
+            r,
+            Term(Repr::Tuple(vec![atom("error"), atom("not_a_list")]))
+        );
+    }
+
+    #[test]
+    fn string_list_to_float_exponent_without_digits_excludes_e() {
+        // OTP: "1.0e foo" -> {1.0, "e foo"} -- the e is rolled back
+        let input = list_of_ints(&"1.0e foo".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Float(f) if (*f - 1.0).abs() < 1e-10));
+                // rest starts with 'e' (104 in ascii)
+                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+            }
+            _ => panic!("expected {{1.0, \"e foo\"}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn string_list_to_float_dot_then_e_is_no_float() {
+        // OTP: "3.e1" -> {error,no_float}  (frac part must have >= 1 digit)
+        let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(input).unwrap();
+        assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
     }
 }

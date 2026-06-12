@@ -50,7 +50,7 @@ Status key:
 | `lists` | faithful | All standard `lists:*` BIFs implemented: append, concat, delete, droplast, duplicate, flatten, key*/keysort, last, max, member, merge, min, nth, nthtail, prefix, reverse, seq, sort, subtract, suffix, sum, umerge, unzip, unzip3, usort, zip, zip3. HO BIFs (foldl/foldr/map/foreach/filter) cannot park on closure-side receive (see backlog `apply_fun` item). |
 | `maps` | faithful | All standard `maps:*` BIFs: find, from_keys, from_list, get, is_key, keys, map_next, merge, new, put, remove, size, take, to_list, update, update_with, values, with, without. HO BIFs (fold, map, filter) have same apply_fun limitation as `lists`. |
 | `binary` | faithful | Part, compile_pattern, match, matches, longest_common_prefix, split, copy, decode_packet, bin_to_list, list_to_binary, at, part. Standard binary module surface. |
-| `string` | auto-loaded | No native BIFs; auto-loaded from OTP `.beam`. Works when the OTP code path is set up; ops that use bit-syntax may hit the `bs_get_integer2` unaligned deferral. |
+| `string` | partial | `string:list_to_float/1` implemented natively (strtod-style prefix parse, returns `{Float,Rest}` or `{error,no_float}`). Remainder auto-loaded from OTP `.beam`. Ops that use bit-syntax may hit the `bs_get_integer2` unaligned deferral. |
 | `unicode` | partial | `characters_to_binary/2`, `characters_to_list/2` implemented natively (erlang module dispatch). Full `unicode` module surface auto-loaded from OTP. |
 | `math` | faithful | All standard math BIFs: sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, exp, log, log2, log10, pow, sqrt, erf, erfc, ceil, floor, fmod. |
 

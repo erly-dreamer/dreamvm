@@ -227,7 +227,9 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
     // `prim_tty:*` terminal-detection BIFs (v0.5 Phase 4 iter 50 --
     // `prim_tty.beam` uses opcode `nif_start`), and the
     // `erts_internal:*` helpers (iter 48 -- the NIF helpers behind
-    // `string:list_to_integer/1`).
+    // `string:list_to_integer/1`),
+    // `string:*` prefix-parse BIFs (`string:list_to_float/1` -- strtod-style
+    // prefix parse; see `crate::stdlib::bif_string_list_to_float_1`).
     // logger:* and error_logger:* moved to the `dreamvm-logging` backend in
     // v0.5 B3 and are no longer registered here. See `crate::io_format`.
     for entry in BIF_REGISTRY.iter() {
@@ -287,6 +289,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "gen_udp"
                     | "inet"
                     | "prim_inet"
+                    | "string"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
