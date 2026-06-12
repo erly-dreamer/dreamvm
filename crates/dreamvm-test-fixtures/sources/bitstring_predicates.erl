@@ -1,0 +1,101 @@
+%% Bit-binary chunk 4 fixture: type-test and size BIFs on sub-byte bitstrings.
+%%
+%% Exercises `bit_size/1`, `byte_size/1`, and `is_binary/1` on `Repr::BitBinary`
+%% values produced by the chunk-2 match path. Before chunk 4 these BIFs had no
+%% `Repr::BitBinary` arm and either raised `badarg` or returned a wrong result.
+%%
+%% Construction strategy: sub-byte tails are obtained by matching a byte-aligned
+%% binary (a safe literal the loader handles without `BIT_BINARY_EXT`), then
+%% extracting a bitstring tail. The tail crosses a function boundary so the
+%% compiler cannot constant-fold `bit_size` / `byte_size` / `is_binary` away.
+%%
+%% `is_bitstring` on a known-bitstring value is constant-folded to `true` by
+%% OTP 29 erlc (the compiler's type system knows the tail is a bitstring), so
+%% we drive it on the byte-aligned input Bin via a {bif, is_bitstring, ...}
+%% opcode -- the opcode path that DREAM's guard dispatcher must handle. The BIF
+%% path (when called via `apply/3` or with a statically-unknown type) is covered
+%% by the type_tests unit tests in dreamvm-bif-erlang.
+%%
+%% OTP source citations:
+%%   bit_size_1:  erts/emulator/beam/erl_bif_guard.c:354
+%%   byte_size_1: erts/emulator/beam/erl_bif_guard.c:376
+%%   NBYTES macro: erts/emulator/beam/erl_bits.h:27 ((x+7) >> 3, ceiling)
+%%   is_binary_1: erts/emulator/beam/erl_bif_op.c:195
+%%   is_bitstring_1: erts/emulator/beam/erl_bif_op.c:209
+%%
+%% Each `%% OTP 29.0.1:` comment records the live result the oracle pins.
+-module(bitstring_predicates).
+
+-export([
+    tail_bit_size_3/1,
+    tail_byte_size_3/1,
+    tail_is_binary_3/1,
+    tail_bit_size_7/1,
+    tail_byte_size_7/1,
+    tail_is_binary_7/1,
+    whole_bit_size/1,
+    whole_byte_size/1,
+    whole_is_binary/1,
+    whole_is_bitstring/1
+]).
+
+%% Helper: extract a 3-bit tail from a single-byte binary.
+%% The tail is a genuine Repr::BitBinary (sub-byte, non-zero bits outside the
+%% chunk-2 match context). The call boundary forces the compiler to treat it
+%% as an opaque bitstring for downstream BIF calls.
+-compile({inline, []}).
+
+make_tail3(<<_:5, Tail/bitstring>>) -> Tail.
+
+%% Helper: extract a 7-bit tail from a two-byte binary.
+%% 2 bytes = 16 bits; skip 9 bits -> 7-bit tail.
+make_tail7(<<_:9, Tail/bitstring>>) -> Tail.
+
+%% --- Sub-byte 3-bit tail tests ---
+
+%% bit_size of a 3-bit tail.
+%% OTP 29.0.1: tail_bit_size_3(<<160>>) = 3
+tail_bit_size_3(Bin) -> erlang:bit_size(make_tail3(Bin)).
+
+%% byte_size of a 3-bit tail: ceil(3/8) = 1.
+%% OTP 29.0.1: tail_byte_size_3(<<160>>) = 1
+tail_byte_size_3(Bin) -> erlang:byte_size(make_tail3(Bin)).
+
+%% is_binary of a 3-bit tail: false (sub-byte, not a whole-byte binary).
+%% OTP 29.0.1: tail_is_binary_3(<<160>>) = false
+tail_is_binary_3(Bin) -> erlang:is_binary(make_tail3(Bin)).
+
+%% --- Sub-byte 7-bit tail tests ---
+
+%% bit_size of a 7-bit tail.
+%% OTP 29.0.1: tail_bit_size_7(<<200,255>>) = 7
+tail_bit_size_7(Bin) -> erlang:bit_size(make_tail7(Bin)).
+
+%% byte_size of a 7-bit tail: ceil(7/8) = 1.
+%% OTP 29.0.1: tail_byte_size_7(<<200,255>>) = 1
+tail_byte_size_7(Bin) -> erlang:byte_size(make_tail7(Bin)).
+
+%% is_binary of a 7-bit tail: false.
+%% OTP 29.0.1: tail_is_binary_7(<<200,255>>) = false
+tail_is_binary_7(Bin) -> erlang:is_binary(make_tail7(Bin)).
+
+%% --- CONTROL: byte-aligned binary (unchanged from pre-chunk-4) ---
+
+%% bit_size of a byte-aligned binary: 8 * byte_size.
+%% OTP 29.0.1: whole_bit_size(<<255>>) = 8
+whole_bit_size(Bin) when is_binary(Bin) -> erlang:bit_size(Bin).
+
+%% byte_size of a byte-aligned binary: exact.
+%% OTP 29.0.1: whole_byte_size(<<255>>) = 1
+whole_byte_size(Bin) when is_binary(Bin) -> erlang:byte_size(Bin).
+
+%% is_binary of a byte-aligned binary: true.
+%% OTP 29.0.1: whole_is_binary(<<255>>) = true
+whole_is_binary(Bin) when is_binary(Bin) -> erlang:is_binary(Bin).
+
+%% is_bitstring of a byte-aligned binary: true.
+%% This drives the {bif, is_bitstring, ...} opcode path (the compiler emits
+%% it here because Bin's static type is plain binary, not a narrower
+%% bitstring type). Guards the DREAM dispatch/guards.rs is_bitstring arm.
+%% OTP 29.0.1: whole_is_bitstring(<<255>>) = true
+whole_is_bitstring(Bin) when is_binary(Bin) -> erlang:is_bitstring(Bin).

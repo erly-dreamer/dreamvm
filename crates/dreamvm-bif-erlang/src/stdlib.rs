@@ -2565,21 +2565,28 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
 /// `erlang:size/1` -- return the size of a tuple or binary.
 ///
 /// For a tuple, returns its arity (element count).
-/// For a binary, returns its byte count.
+/// For a bitstring, returns the number of complete bytes (`floor(bit_count / 8)`).
 /// Raises `error:badarg` for any other type.
 ///
-/// This is the legacy combined BIF superseded by `tuple_size/1` and
-/// `byte_size/1` but still required by OTP stdlib code.
+/// Note: for sub-byte bitstrings, `size/1` uses **floor** division (OTP's
+/// `BYTE_SIZE` = `x >> 3`), while `byte_size/1` uses **ceiling** division
+/// (OTP's `NBYTES` = `(x+7) >> 3`). This is the legacy combined BIF
+/// superseded by `tuple_size/1` and `byte_size/1` but still required by OTP
+/// stdlib code.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `size_1`.
-/// OTP's `size/1` accepts any bitstring (not just byte-aligned binaries)
-/// and returns `ceil(bit_count / 8)`. DREAM has no sub-byte bitstrings at
-/// v0.4; `Repr::Binary` is always byte-aligned, so `len()` is exact.
+/// OTP probed on 29.0.1: `size(<<5:3>>) = 0`, `size(<<0:9>>) = 1`,
+/// `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `size_1`
+/// (`BYTE_SIZE(bitstring_size(BIF_ARG_1))` where `BYTE_SIZE(x) = x >> 3`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
 pub fn bif_size(term: Term) -> Result<Term, Exception> {
     match &term.0 {
         Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
         Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+        // Sub-byte bitstring: floor(bit_len / 8). OTP's BYTE_SIZE macro.
+        // OTP source: erl_bif_guard.c size_1 (BYTE_SIZE = x >> 3).
+        Repr::BitBinary(bb) => Ok(Term::from((bb.bit_len() / 8) as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -2588,27 +2595,30 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
 // erlang:byte_size/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:byte_size/1` -- return the number of bytes in a binary.
+/// `erlang:byte_size/1` -- return the number of bytes needed to hold a bitstring.
 ///
-/// Raises `error:badarg` if the argument is not a binary.
+/// Accepts any bitstring (byte-aligned binary or sub-byte bitstring).
+/// Returns `ceil(bit_count / 8)` -- rounds UP, never raises for a bitstring.
+/// Raises `error:badarg` if the argument is not a bitstring.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `byte_size_1`.
-/// OTP's `byte_size/1` accepts any bitstring and returns `ceil(bit_count / 8)`
-/// (i.e. `NBYTES(bitstring_size(...))`). DREAM has no sub-byte bitstrings at
-/// v0.4: `Repr::Binary(Vec<u8>)` is always byte-aligned, so `len()` equals
-/// `ceil(bit_count / 8)` exactly. When sub-byte bitstrings land, this
-/// implementation will need to account for a fractional trailing byte.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `byte_size_1`
+/// (`NBYTES(bitstring_size(...))` where `NBYTES(x) = (x+7) >> 3`).
+/// Probed on OTP 29.0.1: `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`,
+/// `byte_size(<<255:8>>) = 1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
 pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+        // Sub-byte bitstring: ceil(bit_len / 8). OTP's NBYTES macro.
+        // OTP source: erl_bif_guard.c byte_size_1 + erl_bits.h NBYTES.
+        Repr::BitBinary(bb) => Ok(Term::from(bb.bit_len().div_ceil(8) as i64)),
         // A match context here represents a sub-binary slice produced by binary
         // pattern matching (e.g. the `T` in `<<$\n, T/binary>>`). OTP's
-        // byte_size_1 accepts any bitstring and returns NBYTES(size) =
-        // (size + 7) / 8 -- rounds up, never raises. DREAM mirrors this.
+        // byte_size_1 accepts any bitstring (including a context-backed slice)
+        // and returns NBYTES(size). DREAM mirrors this.
         //
         // OTP source: erts/emulator/beam/erl_bif_guard.c byte_size_1 +
-        // erts/emulator/beam/global.h NBYTES macro.
+        // erts/emulator/beam/erl_bits.h NBYTES macro.
         Repr::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
             Ok(Term::from(bits.div_ceil(8) as i64))
@@ -2621,21 +2631,24 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
 // erlang:bit_size/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:bit_size/1` -- return the number of bits in a binary.
+/// `erlang:bit_size/1` -- return the exact number of bits in a bitstring.
 ///
-/// Raises `error:badarg` if the argument is not a binary.
+/// Accepts any bitstring (byte-aligned binary or sub-byte bitstring).
+/// Returns the raw bit count; never raises for a bitstring.
+/// Raises `error:badarg` if the argument is not a bitstring.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `bit_size_1`.
-/// OTP's `bit_size/1` returns the raw bit count of a bitstring
-/// (`bitstring_size(...)` is already in bits). DREAM has no sub-byte
-/// bitstrings at v0.4: `Repr::Binary(Vec<u8>)` is always byte-aligned, so
-/// `bit_count = len * 8` exactly. When sub-byte bitstrings land, the stored
-/// representation will need to carry the sub-byte count and this will change.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c` `bit_size_1`
+/// (`bitstring_size(BIF_ARG_1)` returns bits directly).
+/// Probed on OTP 29.0.1: `bit_size(<<5:3>>) = 3`, `bit_size(<<0:9>>) = 9`,
+/// `bit_size(<<255:8>>) = 8`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
 pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
-        // Same sub-binary / match-context reasoning as byte_size/1 above.
+        // Sub-byte bitstring: the stored bit_len is the exact count.
+        // OTP source: erts/emulator/beam/erl_bif_guard.c bit_size_1.
+        Repr::BitBinary(bb) => Ok(Term::from(bb.bit_len() as i64)),
+        // Match context: remaining bits (same reasoning as byte_size above).
         // OTP source: erts/emulator/beam/erl_bif_guard.c bit_size_1.
         Repr::MatchContext(ctx) => Ok(Term::from(ctx.bits_remaining() as i64)),
         _ => Err(Exception::badarg_no_interner()),
@@ -7538,5 +7551,114 @@ mod phase4_iter_tests {
         let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
         assert_eq!(r, Term(Repr::Tuple(vec![atom("error"), atom("no_float")])));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for bit_size/1, byte_size/1, and size/1 on BitBinary (chunk 4).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod bitstring_size_bif_tests {
+    use std::sync::Arc;
+
+    use dreamvm_term::Term;
+
+    // Helper: construct a sub-byte BitBinary directly (bypasses ETF; tests the
+    // BIF arm, not the fixture path).
+    fn sub_byte(data: &[u8], bit_offset: u64, bit_len: u64) -> Term {
+        Term::bitstring(Arc::from(data), bit_offset, bit_len)
+    }
+
+    // ---------------------------------------------------------------------------
+    // bit_size/1
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn bit_size_sub_byte_3() {
+        // bit_size(<<5:3>>) = 3.
+        // OTP 29.0.1 probed: bit_size(<<5:3>>) = 3.
+        let t = sub_byte(&[0xA0], 0, 3);
+        assert_eq!(super::bif_bit_size_inner(t).unwrap(), Term::int(3));
+    }
+
+    #[test]
+    fn bit_size_sub_byte_9() {
+        // bit_size(<<0:9>>) = 9.
+        // OTP 29.0.1 probed: bit_size(<<0:9>>) = 9.
+        let t = sub_byte(&[0x00, 0x00], 0, 9);
+        assert_eq!(super::bif_bit_size_inner(t).unwrap(), Term::int(9));
+    }
+
+    #[test]
+    fn bit_size_byte_aligned_unchanged() {
+        // bit_size(<<"ab">>) = 16. Byte-aligned Binary path unchanged.
+        let t = Term::binary(vec![b'a', b'b']);
+        assert_eq!(super::bif_bit_size_inner(t).unwrap(), Term::int(16));
+    }
+
+    #[test]
+    fn bit_size_non_bitstring_raises_badarg() {
+        let r = super::bif_bit_size_inner(Term::int(42));
+        assert!(r.is_err());
+    }
+
+    // ---------------------------------------------------------------------------
+    // byte_size/1
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn byte_size_sub_byte_3_ceiling() {
+        // byte_size(<<5:3>>) = 1 (ceil(3/8) = 1).
+        // OTP 29.0.1 probed: byte_size(<<5:3>>) = 1.
+        let t = sub_byte(&[0xA0], 0, 3);
+        assert_eq!(super::bif_byte_size_inner(t).unwrap(), Term::int(1));
+    }
+
+    #[test]
+    fn byte_size_sub_byte_9_ceiling() {
+        // byte_size(<<0:9>>) = 2 (ceil(9/8) = 2).
+        // OTP 29.0.1 probed: byte_size(<<0:9>>) = 2.
+        let t = sub_byte(&[0x00, 0x00], 0, 9);
+        assert_eq!(super::bif_byte_size_inner(t).unwrap(), Term::int(2));
+    }
+
+    #[test]
+    fn byte_size_byte_aligned_unchanged() {
+        // byte_size(<<"ab">>) = 2. Byte-aligned Binary path unchanged.
+        let t = Term::binary(vec![b'a', b'b']);
+        assert_eq!(super::bif_byte_size_inner(t).unwrap(), Term::int(2));
+    }
+
+    #[test]
+    fn byte_size_non_bitstring_raises_badarg() {
+        let r = super::bif_byte_size_inner(Term::int(42));
+        assert!(r.is_err());
+    }
+
+    // ---------------------------------------------------------------------------
+    // size/1 -- legacy BIF, floor division for sub-byte
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn size_sub_byte_3_floor() {
+        // size(<<5:3>>) = 0 (floor(3/8) = 0).
+        // OTP 29.0.1 probed: size(<<5:3>>) = 0.
+        let t = sub_byte(&[0xA0], 0, 3);
+        assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(0));
+    }
+
+    #[test]
+    fn size_sub_byte_9_floor() {
+        // size(<<0:9>>) = 1 (floor(9/8) = 1).
+        // OTP 29.0.1 probed: size(<<0:9>>) = 1.
+        let t = sub_byte(&[0x00, 0x00], 0, 9);
+        assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(1));
+    }
+
+    #[test]
+    fn size_byte_aligned_unchanged() {
+        // size(<<"ab">>) = 2. Byte-aligned Binary path unchanged.
+        let t = Term::binary(vec![b'a', b'b']);
+        assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(2));
     }
 }

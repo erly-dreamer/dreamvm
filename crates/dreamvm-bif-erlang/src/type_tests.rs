@@ -188,18 +188,21 @@ pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(matched))
 }
 
-/// `erlang:is_bitstring/1` -- `true` for any binary (the BEAM binary type
-/// represents both byte-aligned binaries and arbitrary-bit bitstrings;
-/// `is_bitstring` includes both, `is_binary` includes only the byte-aligned
-/// ones). DREAM's `Term::is_binary` covers the byte-aligned case; the bitstring
-/// vs binary distinction at v0.5 reduces to the same predicate (no
-/// sub-byte-aligned bitstring shape is constructed). Revisit when binary
-/// construction lands a non-byte-aligned path.
+/// `erlang:is_bitstring/1` -- `true` for any bitstring (byte-aligned binary or
+/// sub-byte bitstring). This is the superset of `is_binary/1`.
 ///
-/// OTP source: `erl_bif_op.c::is_bitstring_1` (line 209).
+/// `is_binary/1` returns `true` only for whole-byte values (`Repr::Binary`);
+/// `is_bitstring/1` returns `true` for both `Repr::Binary` and
+/// `Repr::BitBinary` (sub-byte). Under the canonical-repr invariant a
+/// `Repr::BitBinary` is always genuinely sub-byte (a byte-aligned view is
+/// demoted to `Repr::Binary` by `Term::bitstring`), so these two BIFs diverge
+/// exactly on sub-byte values -- which is the correct OTP behaviour.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
+/// Probed on OTP 29.0.1: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
 pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_binary()))
+    Ok(bool_term(term.is_bitstring()))
 }
 
 // ---------------------------------------------------------------------------

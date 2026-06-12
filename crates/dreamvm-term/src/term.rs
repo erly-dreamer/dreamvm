@@ -861,6 +861,50 @@ impl Term {
         matches!(self.0, Repr::Binary(_) | Repr::BitBinary(_))
     }
 
+    /// Returns the number of significant bits in a bitstring term.
+    ///
+    /// Mirrors BEAM's `bit_size/1` BIF (`bit_size_1`,
+    /// `erts/emulator/beam/erl_bif_guard.c`):
+    /// - `Repr::Binary(bytes)` -> `bytes.len() * 8` (byte-aligned; exact).
+    /// - `Repr::BitBinary(bb)` -> `bb.bit_len()` (sub-byte; exact).
+    ///
+    /// Returns `None` for any non-bitstring term (the BIF raises `badarg`
+    /// in that case; the caller decides what to do).
+    ///
+    /// OTP source: `erl_bif_guard.c` `bit_size_1`;
+    /// `erl_bits.h` `bitstring_size` returns bits directly.
+    #[inline]
+    pub fn bit_size(&self) -> Option<u64> {
+        match &self.0 {
+            Repr::Binary(bytes) => Some((bytes.len() as u64) * 8),
+            Repr::BitBinary(bb) => Some(bb.bit_len()),
+            _ => None,
+        }
+    }
+
+    /// Returns the number of bytes required to hold a bitstring term.
+    ///
+    /// Mirrors BEAM's `byte_size/1` BIF (`byte_size_1`,
+    /// `erts/emulator/beam/erl_bif_guard.c`):
+    /// - `Repr::Binary(bytes)` -> `bytes.len()` (byte-aligned; exact).
+    /// - `Repr::BitBinary(bb)` -> `(bb.bit_len() + 7) / 8` (ceiling).
+    ///
+    /// The ceiling matches OTP's `NBYTES(bitstring_size(...))` macro
+    /// (`erl_bits.h:27`: `(x + 7) >> 3`).
+    ///
+    /// Returns `None` for any non-bitstring term (the BIF raises `badarg`).
+    ///
+    /// OTP source: `erl_bif_guard.c` `byte_size_1`;
+    /// `erl_bits.h` `NBYTES` macro.
+    #[inline]
+    pub fn byte_size(&self) -> Option<u64> {
+        match &self.0 {
+            Repr::Binary(bytes) => Some(bytes.len() as u64),
+            Repr::BitBinary(bb) => Some(bb.bit_len().div_ceil(8)),
+            _ => None,
+        }
+    }
+
     /// Returns `true` iff this term is a list (either `Nil` or `Cons`).
     ///
     /// Matches BEAM's `is_list/1` BIF semantics: both `[]` (nil) and cons
@@ -5554,5 +5598,59 @@ mod tests {
             Arc::ptr_eq(bb.data(), &data),
             "clone must share the backing Arc, not copy the bytes"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // bit_size / byte_size helpers (chunk 4)
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn bit_size_helper_byte_aligned() {
+        // bit_size(<<>>) = 0, bit_size(<<255>>) = 8, bit_size(<<1,2,3>>) = 24
+        assert_eq!(Term::binary(vec![]).bit_size(), Some(0));
+        assert_eq!(Term::binary(vec![0xFF]).bit_size(), Some(8));
+        assert_eq!(Term::binary(vec![1, 2, 3]).bit_size(), Some(24));
+    }
+
+    #[test]
+    fn bit_size_helper_sub_byte() {
+        // bit_size of a 3-bit BitBinary = 3; of a 9-bit BitBinary = 9.
+        // OTP 29.0.1: bit_size(<<5:3>>) = 3, bit_size(<<0:9>>) = 9.
+        let t3 = Term::bitstring(Arc::from([0xA0].as_slice()), 0, 3);
+        assert_eq!(t3.bit_size(), Some(3));
+        let t9 = Term::bitstring(Arc::from([0x00, 0x00].as_slice()), 0, 9);
+        assert_eq!(t9.bit_size(), Some(9));
+    }
+
+    #[test]
+    fn bit_size_helper_non_bitstring_returns_none() {
+        assert_eq!(int(42).bit_size(), None);
+    }
+
+    #[test]
+    fn byte_size_helper_byte_aligned() {
+        // byte_size(<<>>) = 0, byte_size(<<255>>) = 1, byte_size(<<1,2>>) = 2
+        assert_eq!(Term::binary(vec![]).byte_size(), Some(0));
+        assert_eq!(Term::binary(vec![0xFF]).byte_size(), Some(1));
+        assert_eq!(Term::binary(vec![1, 2]).byte_size(), Some(2));
+    }
+
+    #[test]
+    fn byte_size_helper_sub_byte_ceiling() {
+        // byte_size uses ceiling: ceil(3/8)=1, ceil(9/8)=2.
+        // OTP 29.0.1: byte_size(<<5:3>>) = 1, byte_size(<<0:9>>) = 2.
+        let t3 = Term::bitstring(Arc::from([0xA0].as_slice()), 0, 3);
+        assert_eq!(t3.byte_size(), Some(1));
+        let t9 = Term::bitstring(Arc::from([0x00, 0x00].as_slice()), 0, 9);
+        assert_eq!(t9.byte_size(), Some(2));
+        // Edge: exactly 8 bits -> 1 byte (byte-aligned, so Repr::Binary, but
+        // the helper still works for the Binary arm).
+        let t8 = Term::binary(vec![0xFF]);
+        assert_eq!(t8.byte_size(), Some(1));
+    }
+
+    #[test]
+    fn byte_size_helper_non_bitstring_returns_none() {
+        assert_eq!(int(42).byte_size(), None);
     }
 }

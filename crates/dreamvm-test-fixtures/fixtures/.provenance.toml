@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-12T12:13:42Z"
-git_commit   = "0b264063deae03275fdd829febe3b76848e289a6"
+generated_at = "2026-06-12T12:27:12Z"
+git_commit   = "a405cb6e3f0da4f5bef5e04f41ba313d0cbd5602"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -22,9 +22,9 @@ bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"
 bin_construct = "d4c8ad292862de8afc466ef8a4dd27a60257bd1dbf9b2332cc4a7016a1f967b7"
-bin_construct_bits = "ea1fef499041049937d6224a01aa793da57e55e46c0225fa902511d1f46f0931"
 bin_match = "f8daaf0fabd7ac94c784fb0ce50540ca6b4271790adef3ff1cc9e1646ee31c5d"
 bin_match_bits = "5b5f64fa16d2adb19b84c2f7c3710b8bbb5985bb44c1c67f4cd102873a217a63"
+bitstring_predicates = "38f2171007a1e74a15d7a4bc0b997c949c3bb170777eed44d3995f6cff3a2145"
 bs_skip_utf_test = "53adccb76bb754fabccf64aee84ed736f3e8dd95d47cc3cd2d7c6a889ce65f11"
 bs_test_tail2_fixture = "8a69891fbd16d351685607d37dd1318900d63826bc0dee19f3b6bad068748019"
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"

@@ -2023,3 +2023,105 @@ args = ["0"]
 expected_exception = "error"
 expected_reason = "badarg"
 scheduled = true
+
+# ---------------------------------------------------------------------------
+# bitstring_predicates fixture: bit-binary chunk 4 -- type-test and size BIFs
+# on sub-byte `BitBinary` values.
+#
+# Sub-byte tails are extracted from byte-aligned inputs via bs_match /
+# bs_get_tail (chunk 2 path). Each function passes the tail across a call
+# boundary so the OTP 29 compiler cannot constant-fold the BIF calls.
+#
+# `is_bitstring` on the byte-aligned control input drives the {bif,
+# is_bitstring, ...} opcode path (the compiler knows the sub-byte tail IS a
+# bitstring and folds is_bitstring to {atom, true}; it cannot fold it for a
+# plain binary input whose type annotation is is_binary-guarded only).
+#
+# Verified against OTP 29.0.1 (erl -noshell, mis exec):
+#   bitstring_predicates:tail_bit_size_3(<<160>>)   = 3
+#   bitstring_predicates:tail_byte_size_3(<<160>>)  = 1
+#   bitstring_predicates:tail_is_binary_3(<<160>>)  = false
+#   bitstring_predicates:tail_bit_size_7(<<200,255>>) = 7
+#   bitstring_predicates:tail_byte_size_7(<<200,255>>) = 1
+#   bitstring_predicates:tail_is_binary_7(<<200,255>>) = false
+#   bitstring_predicates:whole_bit_size(<<255>>)    = 8
+#   bitstring_predicates:whole_byte_size(<<255>>)   = 1
+#   bitstring_predicates:whole_is_binary(<<255>>)   = true
+#   bitstring_predicates:whole_is_bitstring(<<255>>) = true
+#
+# OTP sources:
+#   bit_size_1:   erts/emulator/beam/erl_bif_guard.c:354
+#   byte_size_1:  erts/emulator/beam/erl_bif_guard.c:376
+#   NBYTES macro: erts/emulator/beam/erl_bits.h:27 ((x+7)>>3, ceiling)
+#   is_binary_1:  erts/emulator/beam/erl_bif_op.c:195
+#   is_bitstring_1: erts/emulator/beam/erl_bif_op.c:209
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bitstring_predicates_tail_bit_size_3"
+fixture = "bitstring_predicates"
+function = "tail_bit_size_3"
+args = ["<<160>>"]
+expected_value = "3"
+
+[[entries]]
+name = "bitstring_predicates_tail_byte_size_3"
+fixture = "bitstring_predicates"
+function = "tail_byte_size_3"
+args = ["<<160>>"]
+expected_value = "1"
+
+[[entries]]
+name = "bitstring_predicates_tail_is_binary_3"
+fixture = "bitstring_predicates"
+function = "tail_is_binary_3"
+args = ["<<160>>"]
+expected_value = "false"
+
+[[entries]]
+name = "bitstring_predicates_tail_bit_size_7"
+fixture = "bitstring_predicates"
+function = "tail_bit_size_7"
+args = ["<<200,255>>"]
+expected_value = "7"
+
+[[entries]]
+name = "bitstring_predicates_tail_byte_size_7"
+fixture = "bitstring_predicates"
+function = "tail_byte_size_7"
+args = ["<<200,255>>"]
+expected_value = "1"
+
+[[entries]]
+name = "bitstring_predicates_tail_is_binary_7"
+fixture = "bitstring_predicates"
+function = "tail_is_binary_7"
+args = ["<<200,255>>"]
+expected_value = "false"
+
+[[entries]]
+name = "bitstring_predicates_whole_bit_size"
+fixture = "bitstring_predicates"
+function = "whole_bit_size"
+args = ["<<255>>"]
+expected_value = "8"
+
+[[entries]]
+name = "bitstring_predicates_whole_byte_size"
+fixture = "bitstring_predicates"
+function = "whole_byte_size"
+args = ["<<255>>"]
+expected_value = "1"
+
+[[entries]]
+name = "bitstring_predicates_whole_is_binary"
+fixture = "bitstring_predicates"
+function = "whole_is_binary"
+args = ["<<255>>"]
+expected_value = "true"
+
+[[entries]]
+name = "bitstring_predicates_whole_is_bitstring"
+fixture = "bitstring_predicates"
+function = "whole_is_bitstring"
+args = ["<<255>>"]
+expected_value = "true"

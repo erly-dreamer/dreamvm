@@ -1710,11 +1710,13 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             Some(lov <= ev && ev <= hiv)
         }
         Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings, env)?.is_atom()),
-        // `is_bitstring/1`: superset of is_binary. DREAM's Repr::Binary is
-        // byte-granular only, so this agrees with is_binary on every term
-        // DREAM can build today (see the IsBitstring IR doc + dreamvm-ets.md
-        // deferred note for the sub-byte-bitstring widening point).
-        Guard::IsBitstring(e) => Some(eval_expr(e, obj, bindings, env)?.is_binary()),
+        // `is_bitstring/1`: superset of is_binary. Accepts both byte-aligned
+        // binaries (`Repr::Binary`) and sub-byte bitstrings (`Repr::BitBinary`).
+        // `is_binary/1` (below) accepts only `Repr::Binary`.
+        // OTP source: `erl_db_util.c` `guard_tab[]` `am_is_bitstring` entry;
+        // delegates to `is_bitstring_1` which checks both `BIN_REF_SUBTAG` and
+        // `SUB_BITS_SUBTAG` (DREAM: `Repr::Binary | Repr::BitBinary`).
+        Guard::IsBitstring(e) => Some(eval_expr(e, obj, bindings, env)?.is_bitstring()),
         Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings, env)?.is_float()),
         Guard::IsList(e) => Some(eval_expr(e, obj, bindings, env)?.is_list()),
         Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings, env)?.is_tuple()),

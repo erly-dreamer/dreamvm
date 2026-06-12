@@ -310,7 +310,19 @@ pub(crate) fn is_binary<P: SchedulingPolicy>(
     branch_on(process, module, fail, matches!(v.0, Repr::Binary(_)))
 }
 
-/// is_bitstring {fail, src} -- treated as is_binary at v0.4. OTP opcode 122.
+/// `is_bitstring {fail, src}` -- bitstring test (OTP opcode 122).
+///
+/// Branches to `fail` if `src` is not a bitstring; falls through if it is.
+/// A bitstring is either a byte-aligned binary (`Repr::Binary`) or a
+/// sub-byte bitstring (`Repr::BitBinary`). This is the superset of the
+/// `is_binary` test, which accepts only `Repr::Binary`.
+///
+/// OTP source: `erts/emulator/beam/emu/instrs.tab` opcode 122 (`is_bitstring`);
+/// the test calls `is_bitstring(Src)` which covers both `BIN_REF_SUBTAG` and
+/// `SUB_BITS_SUBTAG` shapes -- the DREAM analogue is `Repr::Binary |
+/// Repr::BitBinary`.
+/// Probed on OTP 29.0.1: `is_bitstring(<<5:3>>) = true`,
+/// `is_bitstring(<<"abc">>) = true`, `is_bitstring(42) = false`.
 pub(crate) fn is_bitstring<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -318,7 +330,12 @@ pub(crate) fn is_bitstring<P: SchedulingPolicy>(
     src: &Operand,
 ) -> Result<(), InterpError> {
     let v = eval_operand(src, process)?;
-    branch_on(process, module, fail, matches!(v.0, Repr::Binary(_)))
+    branch_on(
+        process,
+        module,
+        fail,
+        matches!(v.0, Repr::Binary(_) | Repr::BitBinary(_)),
+    )
 }
 
 /// is_function {fail, src} -- arity-agnostic fun test. OTP opcode 77.

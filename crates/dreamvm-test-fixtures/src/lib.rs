@@ -322,6 +322,18 @@ static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 bit-binary chunk 4: type-test and size BIFs on sub-byte BitBinary.
+// Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
+// values produced by the chunk-2 match path, plus byte-aligned controls.
+// Sub-byte tails are extracted via bs_match / bs_get_tail from byte-aligned
+// binary inputs; the tail crosses a function boundary to prevent compile-time
+// constant folding. This fixture is the oracle vehicle for chunk 4; the BIF
+// correctness (bif_is_bitstring, bif_bit_size, bif_byte_size) is verified
+// against the expected OTP 29.0.1 values in interp_oracle.toml.
+// ---------------------------------------------------------------------------
+static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_predicates.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
@@ -832,6 +844,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match" => BIN_MATCH_BEAM,
         // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
+        // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
+        "bitstring_predicates" => BITSTRING_PREDICATES_BEAM,
         // v0.6 opcode 121: bs_test_tail2 standalone tail-size assertion.
         "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
         // v0.5 A2 binary construction.
@@ -997,6 +1011,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_construct_bits",
         "bin_match",
         "bin_match_bits",
+        "bitstring_predicates",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
         "cfg_reload_cb",
