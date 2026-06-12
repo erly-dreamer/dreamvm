@@ -59,9 +59,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_mutually_exclusive,
-    atom_no_runtime, atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_sni_fun,
-    atom_sni_hosts, atom_socket_options, atom_timeout,
+    atom_badarg, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
+    atom_fail_if_no_peer_cert, atom_incompatible, atom_mutually_exclusive, atom_no_runtime,
+    atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts,
+    atom_socket_options, atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -354,6 +355,259 @@ fn load_certified_key(cert_path: &str, key_path: &str) -> Result<rustls::sign::C
     Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
 }
 
+// ---------------------------------------------------------------------------
+// Server-side client-certificate verification (mutual TLS)
+// ---------------------------------------------------------------------------
+
+/// Parsed `ssl:listen/2` peer-verification options for the server side.
+///
+/// OTP semantics (verified against OTP 29.0.1 `lib/ssl/src/ssl_config.erl`
+/// `opt_verification/3` and a live `ssl:listen`/`ssl:connect` probe):
+///
+/// - The server default is `{verify, verify_none}` -- no client cert is
+///   requested (`default_verify(server) -> verify_none`,
+///   `ssl_config.erl:728`).
+/// - `{verify, verify_peer}` requires CA roots (`cacertfile` or `cacerts`);
+///   OTP rejects `verify_peer` with no roots as
+///   `{error, {options, incompatible, [{verify, verify_peer}, {cacerts, undefined}]}}`.
+/// - `{fail_if_no_peer_cert, FailNoPeerCert}` defaults to `true` when
+///   `Role == server andalso Verify == verify_peer` (changed in OTP 26.0,
+///   `ssl_config.erl:708`). With `true` a client that sends no cert is
+///   rejected; with `false` a missing cert is "considered valid"
+///   (`ssl.erl:2088-2094`).
+/// - `{verify, verify_none}` together with `{fail_if_no_peer_cert, true}` is
+///   incompatible: `{error, {options, incompatible,
+///   [{verify, verify_none}, {fail_if_no_peer_cert, true}]}}`
+///   (`ssl_config.erl:711`).
+struct ServerVerifyOpts {
+    /// `true` for `{verify, verify_peer}`, `false` (default) for verify_none.
+    verify_peer: bool,
+    /// CA roots from `{cacertfile, Path}` and/or `{cacerts, [Der]}`.
+    /// `None` means no roots were supplied.
+    ca_roots: Option<rustls::RootCertStore>,
+    /// `{fail_if_no_peer_cert, Bool}` -- whether a client that sends no cert
+    /// is rejected. `None` means "not explicitly set" (OTP default applies).
+    ///
+    /// Note: OTP rejects `fail_if_no_peer_cert=true` for *any* verify_none --
+    /// explicit *or* default (the server default verify is verify_none). So the
+    /// incompatibility check below keys on `verify_peer == false`, not on
+    /// whether verify_none was passed explicitly. Verified against OTP 29.0.1.
+    fail_if_no_peer_cert: Option<bool>,
+}
+
+/// Parse `{verify, _}`, `{cacertfile, _}`, `{cacerts, _}`, and
+/// `{fail_if_no_peer_cert, _}` from an `ssl:listen/2` options list.
+///
+/// Returns `Err(error_term)` if a cacert PEM/DER fails to parse (the
+/// `{error, ...}` is propagated to the caller); never raises.
+fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
+    let mut verify_peer = false;
+    let mut fail_if_no_peer_cert: Option<bool> = None;
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut have_roots = false;
+
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                {
+                    match k.atom().as_str() {
+                        "verify" => {
+                            if let Repr::Atom(v) = &elems[1].0
+                                && v.atom().as_str() == "verify_peer"
+                            {
+                                verify_peer = true;
+                            }
+                        }
+                        "fail_if_no_peer_cert" => {
+                            if let Repr::Atom(v) = &elems[1].0 {
+                                match v.atom().as_str() {
+                                    "true" => fail_if_no_peer_cert = Some(true),
+                                    "false" => fail_if_no_peer_cert = Some(false),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "cacertfile" => {
+                            if let Ok(path) = extract_path_bytes(&elems[1]) {
+                                let path = String::from_utf8(path).unwrap_or_default();
+                                let file = std::fs::File::open(&path)
+                                    .map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+                                let mut reader = BufReader::new(file);
+                                for cert in rustls_pemfile::certs(&mut reader) {
+                                    match cert {
+                                        Ok(c) => {
+                                            root_store.add(c).ok();
+                                            have_roots = true;
+                                        }
+                                        Err(_) => {
+                                            return Err(error_tuple(Term::atom(atom_einval())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "cacerts" => {
+                            // `{cacerts, [Der | {der, Der}]}` -- a list of
+                            // DER-encoded CA certs. OTP: `ssl_config.erl`
+                            // `opt_cacerts/3`.
+                            let mut cur = &elems[1];
+                            loop {
+                                match &cur.0 {
+                                    Repr::Nil => break,
+                                    Repr::Cons(c) => {
+                                        if let Some(der) = extract_der_cert(&c.0) {
+                                            root_store
+                                                .add(rustls::pki_types::CertificateDer::from(der))
+                                                .ok();
+                                            have_roots = true;
+                                        }
+                                        cur = &c.1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                current = &cell.1;
+            }
+            _ => break,
+        }
+    }
+
+    Ok(ServerVerifyOpts {
+        verify_peer,
+        ca_roots: if have_roots { Some(root_store) } else { None },
+        fail_if_no_peer_cert,
+    })
+}
+
+/// Extract a DER-encoded certificate from a `{cacerts, [...]}` element.
+///
+/// Accepts a bare binary (`Der`) or OTP's `{der, Der}` wrapper.
+fn extract_der_cert(t: &Term) -> Option<Vec<u8>> {
+    match &t.0 {
+        Repr::Binary(b) => Some(b.clone()),
+        Repr::Tuple(elems)
+            if elems.len() == 2
+                && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "der") =>
+        {
+            if let Repr::Binary(b) = &elems[1].0 {
+                Some(b.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the server's client-auth stance from parsed verify options.
+///
+/// Returns:
+/// - `Ok(None)` -- no client-cert verification (verify_none / default).
+/// - `Ok(Some(verifier))` -- a `WebPkiClientVerifier` (mandatory or
+///   optional client auth, per `fail_if_no_peer_cert`).
+/// - `Err(error_term)` -- an OTP option-incompatibility `{error, {options,
+///   incompatible, [...]}}`.
+///
+/// Mapping (verified against OTP 29.0.1):
+/// - `verify_peer` + roots + `fail_if_no_peer_cert != false` ->
+///   `WebPkiClientVerifier::builder(roots).build()` (mandatory: a client
+///   that sends no cert is rejected with a TLS alert).
+/// - `verify_peer` + roots + `fail_if_no_peer_cert == false` ->
+///   `.allow_unauthenticated().build()` (optional: a missing cert is
+///   accepted, but a *present* cert must still chain to the roots).
+/// - `verify_peer` with no roots -> `{error, {options, incompatible,
+///   [{verify, verify_peer}, {cacerts, undefined}]}}`.
+/// - explicit `verify_none` + `fail_if_no_peer_cert == true` ->
+///   `{error, {options, incompatible, [{verify, verify_none},
+///   {fail_if_no_peer_cert, true}]}}`.
+fn resolve_client_verifier(
+    opts: ServerVerifyOpts,
+) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>, Term> {
+    use rustls::server::WebPkiClientVerifier;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    if !opts.verify_peer {
+        // verify_none (explicit or default). OTP rejects the
+        // verify_none + fail_if_no_peer_cert=true combination.
+        // OTP: `ssl_config.erl:711`.
+        if opts.fail_if_no_peer_cert == Some(true) {
+            return Err(options_incompatible(vec![
+                Term(Repr::Tuple(vec![
+                    Term::atom(atom_verify()),
+                    Term::atom(atom_verify_none()),
+                ])),
+                Term(Repr::Tuple(vec![
+                    Term::atom(atom_fail_if_no_peer_cert()),
+                    Term::atom(crate::atoms::atom_true()),
+                ])),
+            ]));
+        }
+        return Ok(None);
+    }
+
+    // verify_peer: roots are required.
+    // OTP: `{error, {options, incompatible,
+    //        [{verify, verify_peer}, {cacerts, undefined}]}}`.
+    let roots = match opts.ca_roots {
+        Some(r) => r,
+        None => {
+            return Err(options_incompatible(vec![
+                Term(Repr::Tuple(vec![
+                    Term::atom(atom_verify()),
+                    Term::atom(atom_verify_peer()),
+                ])),
+                Term(Repr::Tuple(vec![
+                    Term::atom(atom_cacerts()),
+                    Term::atom(crate::atoms::atom_undefined()),
+                ])),
+            ]));
+        }
+    };
+
+    // fail_if_no_peer_cert defaults to true for a verify_peer server
+    // (OTP 26.0+; `ssl_config.erl:708`).
+    let fail_if_no_peer_cert = opts.fail_if_no_peer_cert.unwrap_or(true);
+
+    let builder = WebPkiClientVerifier::builder(Arc::new(roots));
+    let builder = if fail_if_no_peer_cert {
+        builder
+    } else {
+        builder.allow_unauthenticated()
+    };
+    let verifier = builder
+        .build()
+        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+    Ok(Some(verifier))
+}
+
+/// Build `{error, {options, incompatible, Details}}`.
+///
+/// OTP's option-incompatibility shape from `ssl:listen/2`. OTP:
+/// `lib/ssl/src/ssl_config.erl` `option_incompatible/2`.
+fn options_incompatible(details: Vec<Term>) -> Term {
+    let list = details
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| {
+            Term(Repr::Cons(Box::new((head, tail))))
+        });
+    error_tuple(Term(Repr::Tuple(vec![
+        Term::atom(atom_options()),
+        Term::atom(atom_incompatible()),
+        list,
+    ])))
+}
+
 /// Load a `rustls::ServerConfig` from PEM cert + key files.
 ///
 /// Uses `rustls-pemfile` to parse the PEM files into `CertificateDer` and
@@ -362,7 +616,16 @@ fn load_certified_key(cert_path: &str, key_path: &str) -> Result<rustls::sign::C
 ///
 /// OTP: `ssl:listen/2` `{certfile, Path}` + `{keyfile, Path}` options.
 /// `lib/ssl/src/ssl.erl:listen/2`.
-fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, Term> {
+///
+/// `client_verifier` carries the optional mutual-TLS client-cert verifier
+/// built from `{verify, verify_peer}` + CA roots (see `resolve_client_verifier`).
+/// `None` keeps the historical `with_no_client_auth()` stance (verify_none /
+/// default) -- no client cert requested.
+fn load_server_config(
+    cert_path: &str,
+    key_path: &str,
+    client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Load certificate chain.
@@ -389,10 +652,13 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
         .flatten()
         .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
 
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, private_key)
-        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+    let builder = ServerConfig::builder();
+    let config = match client_verifier {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    }
+    .with_single_cert(certs, private_key)
+    .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
 
     Ok(config)
 }
@@ -427,6 +693,7 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
 fn load_server_config_sni(
     sni_hosts: Vec<(String, String, String)>, // (hostname, cert_path, key_path)
     default_cert_key: Option<(String, String)>,
+    client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -455,9 +722,12 @@ fn load_server_config_sni(
         let _ = resolver.add("default.invalid", ck);
     }
 
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
+    let builder = ServerConfig::builder();
+    let config = match client_verifier {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    }
+    .with_cert_resolver(Arc::new(resolver));
 
     Ok(config)
 }
@@ -707,12 +977,26 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         warn_ocsp_stapling_unimplemented();
     }
 
+    // Resolve the mutual-TLS client-cert verifier from `{verify, _}` +
+    // `{cacertfile/cacerts, _}` + `{fail_if_no_peer_cert, _}`. `None` keeps the
+    // historical no-client-auth stance; `Some(verifier)` requests + verifies a
+    // client cert against the configured CA roots. OTP option-incompatibility
+    // shapes (verify_peer with no roots; verify_none + fail_if_no_peer_cert=true)
+    // are returned as `{error, {options, incompatible, [...]}}` here.
+    let client_verifier = match parse_server_verify_opts(&opts_term) {
+        Ok(v) => match resolve_client_verifier(v) {
+            Ok(verifier) => verifier,
+            Err(err_term) => return Ok(err_term),
+        },
+        Err(err_term) => return Ok(err_term),
+    };
+
     // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
     // resolver path; otherwise fall back to the single-cert path.
     let server_config = if !sni_hosts.is_empty() {
         // Optional default cert alongside sni_hosts.
         let default_ck = extract_certkey_paths(&opts_term).ok();
-        match load_server_config_sni(sni_hosts, default_ck) {
+        match load_server_config_sni(sni_hosts, default_ck, client_verifier) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -722,7 +1006,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Ok(pair) => pair,
             Err(err_term) => return Ok(err_term),
         };
-        match load_server_config(&cert_path, &key_path) {
+        match load_server_config(&cert_path, &key_path, client_verifier) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -5336,6 +5620,421 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Server-side mutual TLS: client certificate verification on ssl:listen/2
+    //
+    // The inverse of the connect-side mTLS tests above: here DREAM's
+    // `ssl:listen/2` is the SERVER configured with `{verify, verify_peer}` +
+    // CA roots, and a real rustls client (trusted / untrusted / no cert) drives
+    // the handshake. The authoritative outcome is DREAM's accept/handshake
+    // result.
+    //
+    // OTP 29.0.1 behaviour matrix (verified against a live ssl:listen/connect
+    // probe and `lib/ssl/src/ssl_config.erl` opt_verification/3):
+    //
+    //   verify_peer + roots + trusted client cert       -> {ok, Socket}
+    //   verify_peer + roots + untrusted client cert      -> {error, _} (unknown_ca alert)
+    //   verify_peer + roots + no cert, fail=true         -> {error, _} (handshake_failure)
+    //   verify_peer + roots + no cert, fail=false        -> {ok, Socket}
+    //   verify_none + fail_if_no_peer_cert=true          -> {error, {options, incompatible, _}}
+    //   verify_peer + no roots                            -> {error, {options, incompatible, _}}
+    // -----------------------------------------------------------------------
+
+    /// Generate an *untrusted* (different-CA) client cert.
+    ///
+    /// Returns `(client_cert_pem, client_key_pem)` signed by a throwaway CA that
+    /// the server does NOT trust.
+    fn gen_untrusted_client_cert() -> (Vec<u8>, Vec<u8>) {
+        let (_unused_ca, cert_pem, key_pem) = gen_mtls_certs();
+        (cert_pem, key_pem)
+    }
+
+    /// Build an `ssl:listen/2` verify_peer opts list: certfile + keyfile +
+    /// `{verify, verify_peer}` + `{cacertfile, CaPath}` + optional
+    /// `{fail_if_no_peer_cert, Bool}`.
+    fn verify_peer_listen_opts(
+        cert_path: &str,
+        key_path: &str,
+        ca_path: &str,
+        fail_if_no_peer_cert: Option<bool>,
+    ) -> Term {
+        let mut opts = vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("verify"),
+                atom_term("verify_peer"),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("cacertfile"),
+                binary(ca_path.as_bytes()),
+            ])),
+        ];
+        if let Some(fail) = fail_if_no_peer_cert {
+            opts.push(Term(Repr::Tuple(vec![
+                atom_term("fail_if_no_peer_cert"),
+                atom_term(if fail { "true" } else { "false" }),
+            ])));
+        }
+        list(opts)
+    }
+
+    /// Build a `rustls::ClientConfig` that presents a client cert (mTLS) and
+    /// skips server-cert verification (test-only).
+    ///
+    /// `client_cert_pem` / `client_key_pem` are the credential the client
+    /// presents. The server's `verify_peer` verifier decides whether to accept.
+    fn client_config_with_cert(
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+    ) -> std::sync::Arc<rustls::ClientConfig> {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        #[derive(Debug)]
+        struct AcceptAnyServer;
+        impl ServerCertVerifier for AcceptAnyServer {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(client_cert_pem))
+                .map(|r| r.expect("valid client cert PEM"))
+                .collect();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(client_key_pem))
+            .expect("parse client key PEM")
+            .expect("client key present");
+
+        std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyServer))
+                .with_client_auth_cert(certs, key)
+                .expect("client config with client auth cert"),
+        )
+    }
+
+    /// Spawn a thread that opens a TLS connection to `port` presenting the given
+    /// client config, then waits for the test to drop the sender to disconnect.
+    ///
+    /// The handshake itself is driven server-side by `t_accept_1`; the client
+    /// just needs to attempt the connection and keep the socket alive long
+    /// enough for the server to complete (or reject) the handshake.
+    fn spawn_mtls_client(
+        port: u16,
+        client_config: std::sync::Arc<rustls::ClientConfig>,
+    ) -> std::sync::mpsc::SyncSender<()> {
+        use tokio_rustls::TlsConnector;
+
+        let (hold_tx, hold_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::spawn(move || {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("client thread runtime");
+            rt.block_on(async move {
+                let addr = std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                );
+                let tcp = match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let connector = TlsConnector::from(client_config);
+                let server_name =
+                    rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+                // The handshake may fail (untrusted / missing cert); that is the
+                // point. Drive it and then hold the socket alive so the server
+                // side sees the connection regardless of outcome.
+                let _maybe_stream = connector.connect(server_name, tcp).await;
+                // Block until the test drops `hold_tx` (or the channel closes).
+                let _ = hold_rx.recv();
+            });
+        });
+        hold_tx
+    }
+
+    /// verify_peer server + trusted client cert -> handshake succeeds.
+    #[test]
+    fn listen_verify_peer_accepts_trusted_client_cert() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // CA + client cert from the same CA; server cert is independent.
+        let (ca_pem, client_cert_pem, client_key_pem) = gen_mtls_certs();
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vp-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vp-srv-key", &server_key_pem);
+        let ca_path = write_temp_pem("vp-ca", &ca_pem);
+
+        let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, None);
+        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let lref = rref_term(&listen);
+        let port = listener_port(&lref);
+
+        let _hold = spawn_mtls_client(
+            port,
+            client_config_with_cert(&client_cert_pem, &client_key_pem),
+        );
+
+        let accept = t_accept_1(lref.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept),
+            "verify_peer server must accept a trusted client cert: {accept:?}"
+        );
+
+        if is_ok_tuple(&accept) {
+            let _ = t_close_1(rref_term(&accept));
+        }
+        let _ = t_close_1(lref);
+    }
+
+    /// verify_peer server + untrusted client cert -> handshake fails honestly.
+    ///
+    /// This is the red-before-green guard: before the server-side verifier was
+    /// wired, `ssl:listen` used `with_no_client_auth()`, so the server never
+    /// requested a client cert and this untrusted cert was accepted. With the
+    /// verifier, the handshake fails with an `unknown_ca` TLS alert surfaced as
+    /// `{error, _}`.
+    #[test]
+    fn listen_verify_peer_rejects_untrusted_client_cert() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (ca_pem, _trusted_cert, _trusted_key) = gen_mtls_certs();
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vp-u-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vp-u-srv-key", &server_key_pem);
+        let ca_path = write_temp_pem("vp-u-ca", &ca_pem);
+
+        // Client presents a cert from a DIFFERENT CA the server does not trust.
+        let (untrusted_cert, untrusted_key) = gen_untrusted_client_cert();
+
+        let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, None);
+        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let lref = rref_term(&listen);
+        let port = listener_port(&lref);
+
+        let _hold = spawn_mtls_client(
+            port,
+            client_config_with_cert(&untrusted_cert, &untrusted_key),
+        );
+
+        let accept = t_accept_1(lref.clone()).expect("accept must not raise");
+        assert!(
+            is_error_tuple(&accept),
+            "verify_peer server must REJECT an untrusted client cert, got: {accept:?}"
+        );
+
+        let _ = t_close_1(lref);
+    }
+
+    /// verify_peer + fail_if_no_peer_cert=true + client sends NO cert ->
+    /// handshake fails (handshake_failure alert).
+    #[test]
+    fn listen_verify_peer_fail_true_rejects_missing_client_cert() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (ca_pem, _c, _k) = gen_mtls_certs();
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vp-nc-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vp-nc-srv-key", &server_key_pem);
+        let ca_path = write_temp_pem("vp-nc-ca", &ca_pem);
+
+        let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(true));
+        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let lref = rref_term(&listen);
+        let port = listener_port(&lref);
+
+        // Client presents NO cert (insecure_client_config uses no_client_auth).
+        let _hold = spawn_mtls_client(port, insecure_client_config());
+
+        let accept = t_accept_1(lref.clone()).expect("accept must not raise");
+        assert!(
+            is_error_tuple(&accept),
+            "verify_peer + fail_if_no_peer_cert=true must reject a missing client cert: {accept:?}"
+        );
+
+        let _ = t_close_1(lref);
+    }
+
+    /// verify_peer + fail_if_no_peer_cert=false + client sends NO cert ->
+    /// handshake succeeds (optional client auth).
+    #[test]
+    fn listen_verify_peer_fail_false_accepts_missing_client_cert() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (ca_pem, _c, _k) = gen_mtls_certs();
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vp-of-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vp-of-srv-key", &server_key_pem);
+        let ca_path = write_temp_pem("vp-of-ca", &ca_pem);
+
+        let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(false));
+        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let lref = rref_term(&listen);
+        let port = listener_port(&lref);
+
+        // Client presents NO cert.
+        let _hold = spawn_mtls_client(port, insecure_client_config());
+
+        let accept = t_accept_1(lref.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept),
+            "verify_peer + fail_if_no_peer_cert=false must accept a missing client cert: {accept:?}"
+        );
+
+        if is_ok_tuple(&accept) {
+            let _ = t_close_1(rref_term(&accept));
+        }
+        let _ = t_close_1(lref);
+    }
+
+    /// `{verify, verify_none}` + `{fail_if_no_peer_cert, true}` is an incompatible
+    /// option combination -> `{error, {options, incompatible, [...]}}`.
+    ///
+    /// OTP 29.0.1: `{error, {options, incompatible,
+    /// [{verify, verify_none}, {fail_if_no_peer_cert, true}]}}`
+    /// (`ssl_config.erl:711`).
+    #[test]
+    fn listen_verify_none_with_fail_true_is_incompatible() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vn-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vn-srv-key", &server_key_pem);
+
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("verify"),
+                atom_term("verify_none"),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("fail_if_no_peer_cert"),
+                atom_term("true"),
+            ])),
+        ]);
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert_options_incompatible(&result);
+    }
+
+    /// `{verify, verify_peer}` with no CA roots -> `{error, {options,
+    /// incompatible, [{verify, verify_peer}, {cacerts, undefined}]}}`.
+    ///
+    /// OTP 29.0.1 (`ssl_config.erl` opt_cacerts).
+    #[test]
+    fn listen_verify_peer_without_cacerts_is_incompatible() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("vpnc-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("vpnc-srv-key", &server_key_pem);
+
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("verify"),
+                atom_term("verify_peer"),
+            ])),
+        ]);
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert_options_incompatible(&result);
+    }
+
+    /// Helper: assert a term is `{error, {options, incompatible, _}}`.
+    fn assert_options_incompatible(t: &Term) {
+        match &t.0 {
+            Repr::Tuple(e) if e.len() == 2 => {
+                assert!(
+                    matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "expected error tuple, got {t:?}"
+                );
+                match &e[1].0 {
+                    Repr::Tuple(inner) if inner.len() == 3 => {
+                        assert!(
+                            matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "options"),
+                            "expected options tag, got {t:?}"
+                        );
+                        assert!(
+                            matches!(&inner[1].0, Repr::Atom(a) if a.atom().as_str() == "incompatible"),
+                            "expected incompatible tag, got {t:?}"
+                        );
+                    }
+                    _ => panic!("expected {{options, incompatible, _}}, got {t:?}"),
+                }
+            }
+            _ => panic!("expected {{error, {{options, incompatible, _}}}}, got {t:?}"),
+        }
+    }
+
+    /// Helper: is the term an `{error, _}` 2-tuple?
+    fn is_error_tuple(t: &Term) -> bool {
+        matches!(&t.0, Repr::Tuple(e) if e.len() == 2
+            && matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"))
+    }
+
+    // -----------------------------------------------------------------------
     // Task #63: owner-EOL sweep (close_owned_sockets_for_owner)
     // -----------------------------------------------------------------------
 
@@ -5355,8 +6054,8 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-sweep", &cert_pem);
         let key_path = write_temp_pem("key-sweep", &key_pem);
-        let server_config =
-            load_server_config(&cert_path, &key_path).expect("server config from self-signed");
+        let server_config = load_server_config(&cert_path, &key_path, None)
+            .expect("server config from self-signed");
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let listener = rt()

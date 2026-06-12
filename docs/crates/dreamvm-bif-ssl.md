@@ -8,7 +8,8 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   `dreamvm_bif_inet::trap_io`; global TLS resource tables);
   v0.6 Network/TLS surface (ssl:connect/3,4; setopts/getopts real kernel
   socket options; ssl:cipher_suites/2,3; ssl:filter_cipher_suites/2;
-  ssl:connection_information/1,2; ssl:getstat/{1,2} stub counters)
+  ssl:connection_information/1,2; ssl:getstat/{1,2} stub counters;
+  server-side mutual TLS -- verify_peer client-cert verification)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -55,16 +56,19 @@ BIF list (all in module `ssl`):
 `ssl:listen/2`'s `Opts` list must include `{certfile, Path}` and
 `{keyfile, Path}`. `rustls-pemfile` parses the PEM file into
 `CertificateDer` and `PrivateKeyDer`. `rustls::ServerConfig` is
-built from these with the ring crypto backend and `with_no_client_auth`
-(mutual TLS deferred to v0.5).
+built from these with the ring crypto backend. The client-auth arm is
+`with_no_client_auth` (default / `{verify, verify_none}`) or
+`with_client_cert_verifier` when `{verify, verify_peer}` + CA roots are
+configured -- see *Server-side mutual TLS* below.
 
 ## Deferred from v0.4 scope
 
 - ~~**`ssl:connect/3,4`** (client-side TLS).~~ LANDED (v0.6). See
   *v0.6 Network/TLS surface* section below.
-- **Mutual TLS (client certificate verification on the server side)**.
-  `with_no_client_auth` is still the server stance. v0.6-IN (BEAM
-  parity); see *v0.6 Network/TLS surface -- still deferred* below.
+- ~~**Mutual TLS (client certificate verification on the server side)**.~~
+  LANDED (v0.6). `ssl:listen/2` with `{verify, verify_peer}` + CA roots
+  now requests + verifies the client cert. See *Server-side mutual TLS*
+  below.
 - ~~**Full `ssl:setopts/2` enforcement**.~~ LANDED (v0.6): `SO_NODELAY`,
   `keepalive`, `recbuf`, `sndbuf` applied via `socket2::SockRef`. See
   *v0.6 Network/TLS surface* section below.
@@ -470,6 +474,81 @@ required. If both `sni_fun` and `sni_hosts` are present,
 matching OTP's mutual-exclusion rule (`lib/ssl/src/ssl.erl:1836`).
 Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 
+### Server-side mutual TLS -- client certificate verification
+
+`ssl:listen/2` now honours `{verify, verify_peer}` for full server-side
+client-certificate verification. When `verify_peer` is set with CA roots
+(`{cacertfile, Path}` and/or `{cacerts, [Der | {der, Der}]}`), the server
+*requests* a client certificate during the handshake and *verifies* it
+against the configured roots via a `rustls::server::WebPkiClientVerifier`.
+`{verify, verify_none}` (default for a server) keeps the historical
+`with_no_client_auth()` stance -- no client cert requested.
+
+`{fail_if_no_peer_cert, Bool}` maps to the verifier's client-auth mode:
+
+- `true` (the OTP default when `Role == server andalso Verify ==
+  verify_peer`, changed in OTP 26.0) -> mandatory client auth
+  (`WebPkiClientVerifier::builder(roots).build()`): a client that sends
+  no cert is rejected with a TLS alert.
+- `false` -> optional client auth
+  (`.allow_unauthenticated().build()`): a missing cert is accepted, but
+  a *present* cert must still chain to the roots.
+
+The verified chain is surfaced to `ssl:peercert/1` via the existing
+`TlsSessionInfo` peer-cert capture (the same plumbing the client-side
+verify path uses).
+
+OTP 29.0.1 option-to-behaviour matrix (verified against a live
+`ssl:listen`/`ssl:connect` probe and `lib/ssl/src/ssl_config.erl`
+`opt_verification/3`):
+
+| Server options | Client | Outcome |
+|---|---|---|
+| `verify_peer` + roots | trusted cert | `{ok, Socket}` |
+| `verify_peer` + roots | untrusted cert | `{error, _}` (`unknown_ca` alert) |
+| `verify_peer` + roots + `fail=true` | no cert | `{error, _}` (`handshake_failure`) |
+| `verify_peer` + roots + `fail=false` | no cert | `{ok, Socket}` |
+| `verify_none` + `fail=true` | -- | `{error, {options, incompatible, [{verify,verify_none},{fail_if_no_peer_cert,true}]}}` |
+| `verify_peer` + no roots | -- | `{error, {options, incompatible, [{verify,verify_peer},{cacerts,undefined}]}}` |
+
+The two option-incompatibility shapes are returned from `ssl:listen/2`
+before binding (OTP: `ssl_config.erl:711` for the verify_none +
+fail_if_no_peer_cert=true case; `opt_cacerts/3` for the verify_peer +
+no-roots case). An untrusted or missing-when-required client cert fails
+the handshake honestly: the rustls verifier sends a TLS alert, surfaced
+through `ssl:transport_accept/1` / `ssl:handshake/1,2` as `{error, _}` --
+never a silent accept.
+
+Code: `parse_server_verify_opts` + `resolve_client_verifier` in
+`crates/dreamvm-bif-ssl/src/tls.rs` build the verifier;
+`load_server_config` / `load_server_config_sni` select the client-auth
+arm; `bif_listen_2` threads it through. Six real-handshake tests
+(`listen_verify_peer_*`, `listen_verify_none_with_fail_true_is_incompatible`,
+`listen_verify_peer_without_cacerts_is_incompatible`) drive a live rustls
+client (trusted / untrusted / no-cert) against a DREAM `ssl:listen` server
+and assert the OTP-probed outcomes.
+
+OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
+`opt_verification/3`, `lib/ssl/src/ssl.erl:2088-2094`
+(`fail_if_no_peer_cert` semantics).
+
+**Deferred (routed to backlog):**
+
+- **Custom `{verify_fun, {Fun, State}}`.** OTP lets callers override the
+  default chain-verification predicate with an Erlang fun called per cert
+  in the chain. rustls has no equivalent hook on `WebPkiClientVerifier`,
+  and (like `sni_fun`) calling an Erlang fun from inside the rustls
+  handshake task would require crossing the tokio/scheduler boundary.
+  This chunk scopes to the standard `verify_peer` + CA-roots +
+  `fail_if_no_peer_cert` path; `verify_fun` is a separate backlog item.
+- **Server-side mTLS differential oracle entry.** The handshake oracle
+  (`tests/tls_handshake_oracle.rs`) currently drives only the *client*
+  side (`ssl:connect` against a rustls server). Adding a server-driving
+  harness (DREAM `ssl:listen` vs a rustls client) is a larger oracle
+  refactor; the server-side outcomes are pinned by the six
+  real-handshake `src/tls.rs` tests (differential-by-construction from
+  the live OTP 29.0.1 probe). Backlog Network/TLS cluster.
+
 ## v0.6 Network/TLS surface -- still deferred
 
 - **`ssl:controlling_process/2` process-context dispatch wiring.** The mailbox
@@ -488,18 +567,6 @@ Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 - **`ssl:connection_information` `sni_hostname` field.** rustls server-side
   does not expose the SNI value post-handshake without additional config. A
   `{sni_fun, F}` callback could capture it during the handshake. Deferred.
-
-- **Mutual TLS (client certificate verification, server side).** The server
-  stance is `with_no_client_auth()`. Full mTLS (`{verify, verify_peer}` on
-  the server's `ssl:listen/2`) requires building a
-  `rustls::server::WebPkiClientVerifier` from a CA root store and threading the
-  `{cacertfile, _}` / `{verify, verify_peer}` / `{fail_if_no_peer_cert, _}`
-  options through `ssl:listen/2`'s `ServerConfig` build path, which currently
-  has a single `with_no_client_auth()` arm. The peer-cert plumbing that
-  surfaces the verified chain to `ssl:peercert/1` (`TlsSessionInfo` capture)
-  already exists from the client-side verify path; the residual is the
-  server-side verifier construction and option parsing. v0.6-IN; tracked in the
-  backlog Network/TLS cluster.
 
 - **Mutual TLS (client certificate on the client side).** `ssl:connect/3,4`
   options `{certfile, Path}` + `{keyfile, Path}` for presenting a client cert
@@ -531,4 +598,6 @@ Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 - `ssl:connection_information/1,2`:     `lib/ssl/src/ssl.erl:connection_information/1,2`
 - `ssl:cipher_suites/2,3`:             `lib/ssl/src/ssl.erl:cipher_suites/2,3`
 - `ssl:filter_cipher_suites/2`:         `lib/ssl/src/ssl.erl:filter_cipher_suites/2`
+- `ssl:listen/2` `verify_peer` opts:    `lib/ssl/src/ssl_config.erl:opt_verification/3`
+- `fail_if_no_peer_cert` semantics:     `lib/ssl/src/ssl.erl:2088` + `ssl_config.erl:708-712`
 - `inet:setopts/2` kernel options:      `erts/preloaded/src/prim_inet.erl:setopts/2`
