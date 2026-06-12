@@ -889,16 +889,32 @@ reduction-accounting cluster (see the K3 deferral below).
   `ProcessBifCtx` enables the signal drain loop in `dispatch_loop` to
   construct EXIT/DOWN message terms without a separate parameter.
 
-- **`fcalls` reset every slot instead of carried forward** (K3). v0.6-IN.
-  `Scheduler::run_one` resets `task.interp.fcalls = SLOT_BUDGET` at the
-  top of every slot. C BEAM sets `c_p->fcalls = CONTEXT_REDS` once at
-  process init (`beam_common.c:196-198`) and carries the remaining count
-  forward on scheduler re-entry; it does not refill the budget each slot.
-  Engineering reason: this is one half of the same reduction-accounting
-  mechanism as GC reduction charging (`dreamvm-gc` reduction-cost defer).
-  Both land together as the K3 cluster so the reduction-count oracle
-  validates the whole path at once. OTP ref: `erl_vm.h:53`
-  (`CONTEXT_REDS 4000`), `beam_common.c:196-198`.
+- **`fcalls` boundary-op overshoot carried into the reduction tally**
+  (multi-sched R4). LANDED. `Scheduler::run_one` resets
+  `task.interp.fcalls = SLOT_BUDGET` at the top of every slot -- which is
+  OTP-correct: C BEAM refreshes the per-process budget to a full
+  `context_reds` on *every* schedule-in (`erl_process.c:10183`, `reds =
+  context_reds`, then `p->fcalls = reds`), exactly as DREAM resets each
+  slot. (An earlier reading of `beam_common.c:198` -- which sets `fcalls`
+  at process *init* -- as "OTP carries the count forward, never refills"
+  was a misread of OTP; verified against `erl_process.c:10100-10185`. The
+  per-slot reset stays.) The sole divergence was the *accounting*: the
+  boundary instruction or BIF of a slot can charge more reductions than
+  remain, driving `fcalls` negative (`saturating_sub`). DREAM previously
+  tallied `SLOT_BUDGET - max(0, fcalls)`, silently dropping that
+  overshoot. OTP counts it: at schedule-out `actual_reds = context_reds -
+  reds` where the leftover `reds` may be negative, so `actual_reds >
+  context_reds` for an overshooting boundary op (`erl_process.c:10437`;
+  same in the normal-scheduler `calls = REDS_IN - fcalls` path). R4
+  removes the clamp -- `spent = (SLOT_BUDGET - fcalls).max(0)` in `i64`,
+  so a negative `fcalls` widens the spend past the budget. N=1
+  byte-identical: no `.beam` fixture asserts exact reduction counts (the
+  `statistics(reductions)`/`exact_reductions` shape tests assert the
+  `{Total, Delta}` tuple shape, not magnitudes). Unit-pinned by
+  `boundary_op_overshoot_is_counted_in_reductions_r4` (a real cost-2-BIF
+  loop whose slot boundary lands on the BIF charge; reds = 4002 > 4000;
+  fails under the old clamp). OTP ref: `erl_vm.h:53` (`CONTEXT_REDS
+  4000`), `erl_process.c:10183,10437`.
 
 - **No differential oracle for signal propagation.** v0.6-IN.
   `signal_drain.rs` asserts on the exit-reason term (not just

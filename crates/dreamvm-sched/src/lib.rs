@@ -1854,6 +1854,54 @@ mod tests {
         )
     }
 
+    /// Build a tight loop that calls a multi-cost BIF every iteration:
+    /// `Label(1); CallExt os:timestamp/0; CallExt os:timestamp/0; Jump Label(1)`.
+    ///
+    /// `os:timestamp/0` has a declared reduction cost of 2 (charged inside the
+    /// BIF dispatch), the two `CallExt` instructions cost 1 each, and the
+    /// `Jump` costs 1, so each iteration burns 1+2+1+2+1 = 7 reductions.
+    /// Because `SLOT_BUDGET` (4000 = 2^5 * 5^3) is not a multiple of 7, the
+    /// final iteration of a slot charges a multi-cost op when fewer reductions
+    /// remain than the op spends, driving `fcalls` *negative* -- a
+    /// deterministic overshoot. Used to prove the R4 overshoot carry-forward
+    /// accounting (the per-process reduction tally must count the overshoot,
+    /// not clamp it at the budget). The loop never returns; the scheduler
+    /// preempts it at the reduction boundary.
+    fn timestamp_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+        let os = atom_table.intern("os").unwrap();
+        let timestamp_fn = atom_table.intern("timestamp").unwrap();
+        let timestamp_call = |module: AtomIndex, function: AtomIndex| Instruction::CallExt {
+            arity: 0,
+            dest: ExtFunc {
+                module,
+                function,
+                arity: 0,
+            },
+        };
+        let ok = atom_table.intern("ok").unwrap();
+        make_module(
+            atom_table,
+            name,
+            "run",
+            0,
+            1,
+            vec![
+                Instruction::Label { n: 1 },
+                // One cost-1 Move shifts the budget's parity so the slot's
+                // reduction boundary falls on a cost-2 BIF charge (which skips
+                // over zero into the negatives) rather than on a cost-1 op
+                // (which lands exactly on zero). This makes the overshoot
+                // deterministic.
+                Instruction::Move {
+                    src: Operand::Literal(Term(dreamvm_term::Repr::Atom(ok))),
+                    dst: Register::X(0),
+                },
+                timestamp_call(os.clone(), timestamp_fn.clone()),
+                Instruction::Jump { label: Label(1) },
+            ],
+        )
+    }
+
     /// Build a scheduler wired with a fresh atom table and BIF table.
     fn make_scheduler_with_atom_table(atom_table: AtomTable) -> Scheduler {
         let bif_table = BifTable::new();
@@ -2362,6 +2410,65 @@ mod tests {
             result
         );
         assert_eq!(sched.process_count(), 0, "pool must be empty after exit");
+    }
+
+    // -----------------------------------------------------------------------
+    // Test (multi-sched R4): boundary-op overshoot is carried into the
+    // per-process reduction tally, not clamped at the budget.
+    // -----------------------------------------------------------------------
+    //
+    // The final BIF of a slot can charge more reductions than remain in
+    // `fcalls`, driving it negative (`saturating_sub`). OTP counts that
+    // overshoot: at schedule-out `actual_reds = context_reds - reds` where
+    // `reds` (the leftover budget) may be negative, so `actual_reds >
+    // context_reds` (`erl_process.c:10437`). DREAM previously clamped with
+    // `SLOT_BUDGET - max(0, fcalls)`, silently dropping the overshoot. R4
+    // removes the clamp.
+    //
+    // The `os:timestamp/0` loop charges 3 reductions per iteration (CallExt 1
+    // + BIF 2); 4000 is not a multiple of 3, so the slot is guaranteed to
+    // overshoot. The reduction tally after the yield slot must therefore be
+    // STRICTLY GREATER than SLOT_BUDGET. Before the fix it was exactly
+    // SLOT_BUDGET. A passing assertion on `> SLOT_BUDGET` would have failed
+    // under the old clamp.
+    #[test]
+    fn boundary_op_overshoot_is_counted_in_reductions_r4() {
+        use dreamvm_interp::SchedulingPolicy;
+
+        let atom_table = AtomTable::default();
+        let (module, loop_fn) = timestamp_loop_module(&atom_table, "overshooter");
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: loop_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // One slot: the loop burns the budget and yields at the reduction
+        // boundary, overshooting on the final BIF charge.
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Yielded(ref p) if p == &pid),
+            "the timestamp loop must yield after exhausting its budget; got: {:?}",
+            result
+        );
+
+        let reds = sched
+            .process_table()
+            .get(&pid)
+            .expect("yielded process is still live")
+            .reductions;
+        let budget = LatencyPolicy::SLOT_BUDGET as u64;
+        assert!(
+            reds > budget,
+            "overshoot must be carried into the reduction tally: reductions \
+             ({reds}) must exceed SLOT_BUDGET ({budget}); the old clamp \
+             reported exactly the budget"
+        );
     }
 
     // -----------------------------------------------------------------------

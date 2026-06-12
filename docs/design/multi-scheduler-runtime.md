@@ -436,19 +436,34 @@ sieve). When Tier 1 grows yield-safe suspension points, it slots into the
 same `Yielded` machinery the interpreter already uses. Multi-scheduler
 does not block on it, and it does not block multi-scheduler.
 
-### `fcalls` reset vs carry-forward
+### `fcalls` budget reset (OTP-correct) and boundary-op overshoot (R4)
 
-DREAM resets `fcalls = SLOT_BUDGET` at every slot entry
-(`run_loop/mod.rs:292`); OTP carries the reduction watermark forward
-(`erl_process.c`'s context-switch math, with `ERTS_CHECK_TIME_REDS` and
-the half-budget delayed-wakeup constant). The observable difference is
-fairness granularity, not correctness. This is the **"fcalls carry-
-forward" backlog item (K3 cluster)**, and it is *orthogonal* to thread
-count: it is wrong (vs OTP) at N=1 too. Decision: **fix fcalls carry-
-forward as its own chunk, independent of the thread-count flip.** It can
-land before or after the N>1 flip; sequencing it before keeps the
-fairness oracle (when it exists) honest under multi-scheduler. Recorded
-in the roadmap as a parallel track, not a dependency edge.
+DREAM resets `fcalls = SLOT_BUDGET` at every slot entry. **Verified
+against OTP source, this is correct, not a divergence:** OTP refreshes
+the per-process budget to a full `context_reds` on *every* schedule-in
+(`erl_process.c:10183`, immediately after picking the process from the
+run queue: `reds = context_reds; ... p->fcalls = reds`). OTP does *not*
+carry the remaining count forward across a normal yield/reschedule. The
+"carries the watermark forward" framing was a misread: `beam_common.c:198`
+(`c_p->fcalls = CONTEXT_REDS`) is the process-*init* set, and the
+scheduler-level `function_calls` atomic (the `ERTS_CHECK_TIME_REDS` /
+`fcalls > 2*context_reds` cadence in `erl_process.c:9692,9947`) drives the
+`check_io` poll cadence, not per-process budget carry. The per-slot reset
+stays as-is.
+
+The *genuine* R4 divergence was reduction **accounting** of the boundary
+op. The last instruction or BIF of a slot can charge more than the
+remaining `fcalls`, so `fcalls` ends negative (`saturating_sub`). DREAM
+tallied `SLOT_BUDGET - max(0, fcalls)`, silently dropping that overshoot.
+OTP counts it: at schedule-out `actual_reds = context_reds - reds` where
+the leftover `reds` may be negative, so `actual_reds > context_reds`
+(`erl_process.c:10437`). R4 removes the `.max(0)` clamp (widening the
+subtraction to `i64` so a negative `fcalls` carries the overshoot into
+`Process.reductions`). It is N-independent: the accounting is wrong at
+N=1 too, and `statistics(reductions)` (the VM-total summed across the
+single table at N=1) inherits the corrected per-process count. N=1
+byte-identical for the real-`.beam`-fixture suite (no fixture asserts
+exact reduction magnitudes).
 
 ### Reduction reporting stays per-process
 
@@ -673,17 +688,36 @@ cross-scheduler transport + its loom harness in `dreamvm-resources`).
 crossbeam-deque ships its own loom suite for the deque internals, so the
 DREAM-side test asserts the *integration* invariant directly with real threads.
 
-### R4: `fcalls` carry-forward (parallel track, N-independent)
+### R4: `fcalls` boundary-op overshoot accounting (parallel track, N-independent) -- LANDED
 
-Carry the reduction watermark across slots instead of resetting to
-`SLOT_BUDGET`, matching OTP's context-switch accounting. Independent of
-thread count; fixes a fairness divergence present at N=1. Sequenced here
-so the fairness oracle is honest before the N>1 flip, but revertable on
-its own.
-DoD: `fcalls` carries forward; reduction reporting unchanged in total;
-the K3 reduction-cost fixtures green; a fairness micro-fixture (two
-busy loops interleave at the OTP cadence) matches the oracle.
-Commit: `fix(sched): carry fcalls watermark across slots (multi-sched R4)`.
+Count the boundary op's reduction overshoot into the per-process tally
+instead of clamping it at `SLOT_BUDGET`, matching OTP's schedule-out
+accounting. Independent of thread count; fixes an accounting divergence
+present at N=1.
+DoD: a slot whose boundary op overshoots reports `> SLOT_BUDGET`
+reductions (OTP-faithful); the per-slot budget reset stays (verified
+OTP-correct, see "`fcalls` budget reset" above); N=1 byte-identical for
+the real-`.beam`-fixture suite.
+Commit: `feat(sched): fcalls carry-forward (multi-sched R4)`.
+
+**Landed shape (R4).** The fix is a single accounting site in
+`run_loop/mod.rs`: `spent = (SLOT_BUDGET as i64 - fcalls as i64).max(0)
+as u64` (was `(SLOT_BUDGET - fcalls.max(0)) as u64`). Widening to `i64`
+lets a negative `fcalls` (the overshoot) widen the spend past the budget
+rather than being clamped to zero. **No change to the per-slot reset** --
+that was already OTP-correct (above). The investigation reversed the
+ADR/scope-doc "OTP carries the budget forward" claim: OTP refreshes to a
+full `context_reds` per schedule-in (`erl_process.c:10183`), so DREAM's
+reset matches; the only real gap was the overshoot clamp. Pinned by
+`dreamvm-sched::tests::boundary_op_overshoot_is_counted_in_reductions_r4`
+(a real cost-2-BIF `os:timestamp` loop whose per-iteration cost (6) does
+not divide `SLOT_BUDGET` (4000), so the boundary falls on the BIF charge,
+driving `fcalls` to -2 and reds to 4002; the test fails under the old
+`.max(0)` clamp). The planned "fairness micro-fixture / K3 reduction-cost
+oracle" stays a follow-on: it needs the differential signal/scheduling
+oracle harness (a separate K3 chunk), and the overshoot fix is a
+strict, locally-provable arithmetic correction that the unit test
+nails without it.
 
 ### R5: VM-shutdown coordinator + per-scheduler trap/timer drains
 

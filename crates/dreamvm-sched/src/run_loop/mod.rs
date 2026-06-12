@@ -463,19 +463,36 @@ impl Scheduler {
             self.register_module(dm);
         }
 
-        // Accumulate per-process reduction counter.
+        // Accumulate per-process reduction counter (multi-sched R4: overshoot
+        // carry-forward).
         //
-        // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down as instructions
-        // execute.  Reductions consumed this slot = SLOT_BUDGET - max(0, fcalls).
-        // We add this to `Process::reductions` so `process_info(Pid, reductions)`
-        // can report a real value without accessing the interpreter's `ProcessImpl`.
+        // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down by each
+        // instruction's / BIF's cost. Reductions consumed this slot =
+        // `SLOT_BUDGET - fcalls`. The final instruction or BIF of a slot can
+        // overshoot the budget (a BIF charging more than the remaining `fcalls`
+        // drives `fcalls` negative via `saturating_sub`), so `fcalls` may be < 0
+        // at slot end. We must NOT clamp it: counting only `SLOT_BUDGET -
+        // max(0, fcalls)` would silently drop the overshoot of the boundary op.
         //
-        // OTP: `rp->reds` is updated at context-switch time in
-        // `erts_context_switch` (`erl_process.c`).  DREAM mirrors this by
-        // accumulating at slot-boundary time (equivalent point in the DREAM
-        // schedule cycle).
+        // OTP carries that overshoot into the reduction count: at schedule-out
+        // `actual_reds = context_reds - reds` where `reds` (the leftover budget)
+        // may be negative, so `actual_reds > context_reds` for an overshooting
+        // boundary op (`erl_process.c:10437`; the same in the `calls = REDS_IN -
+        // fcalls` normal-scheduler path, `erts_current_reductions`). DREAM
+        // mirrors it by subtracting the raw (possibly negative) `fcalls`.
+        //
+        // Note this is *overshoot* carry-forward into the per-process reduction
+        // tally, NOT per-slot budget carry: OTP refreshes the per-process budget
+        // to a full `context_reds` on every schedule-in (`erl_process.c:10183`,
+        // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
+        // at slot entry. The reset is OTP-correct and stays; the clamp was the
+        // sole divergence.
         if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-            let spent = (LatencyPolicy::SLOT_BUDGET - task.interp.fcalls.max(0)) as u64;
+            // `i64` so a negative `fcalls` (overshoot) widens the spend past
+            // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
+            // because `fcalls` only reaches < 0 after consuming the full budget.
+            let spent =
+                (LatencyPolicy::SLOT_BUDGET as i64 - task.interp.fcalls as i64).max(0) as u64;
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.reductions = proc.reductions.saturating_add(spent);
             }
